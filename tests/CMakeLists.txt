@@ -54,6 +54,9 @@ target_link_libraries(cas_test_working_tree_delta PRIVATE cas_core)
 add_executable(cas_test_tree_rebuild unit/test_tree_rebuild.cpp)
 target_link_libraries(cas_test_tree_rebuild PRIVATE cas_core)
 
+add_executable(cas_test_tree_v2_read unit/test_tree_v2_read.cpp)
+target_link_libraries(cas_test_tree_v2_read PRIVATE cas_core)
+
 add_executable(cas_test_write_buffer unit/test_write_buffer.cpp)
 target_link_libraries(cas_test_write_buffer PRIVATE cas_core)
 
@@ -307,6 +310,7 @@ set(AGENTVFS_STANDALONE_TEST_TARGETS
     cas_test_working_tree
     cas_test_working_tree_delta
     cas_test_tree_rebuild
+    cas_test_tree_v2_read
     cas_test_write_buffer
     cas_test_branch_router
     cas_test_cgroup_watch

@@ -64,7 +64,12 @@ public:
     int blob_payload_size(const Hash& hash, uint64_t& size_out) const;
 
     Hash write_tree(const std::vector<uint8_t>& serialized);
+    Hash write_tree(const uint8_t* body, size_t body_len);
     bool read_tree(const Hash& hash, std::vector<uint8_t>& out);
+
+    // v2 attrs side-table (type tag "attrs"). Mirror write_tree/read_tree.
+    Hash write_attrs(const uint8_t* body, size_t body_len);
+    bool read_attrs(const Hash& hash, std::vector<uint8_t>& out);
 
     Hash write_commit(const std::vector<uint8_t>& serialized);
     bool read_commit(const Hash& hash, std::vector<uint8_t>& out);

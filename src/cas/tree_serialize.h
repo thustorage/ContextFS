@@ -12,7 +12,8 @@ std::vector<uint8_t> serialize_tree_entries(
 
 bool deserialize_tree_entries(
     const std::vector<uint8_t>& body,
-    std::vector<std::tuple<std::string, uint32_t, EntryKind, Hash>>& out);
+    std::vector<std::tuple<std::string, uint32_t, EntryKind, Hash,
+                           uint32_t, uint32_t, Hash>>& out);
 
 Hash serialize_working_tree(
     const WorkingTree& wt,

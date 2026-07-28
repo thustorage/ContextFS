@@ -12,12 +12,19 @@
 
 namespace cas {
 
-enum class EntryKind : uint8_t { Blob = 0, Tree = 1, Symlink = 2, Deleted = 3 };
+enum class EntryKind : uint8_t { Blob = 0, Tree = 1, Symlink = 2, Deleted = 3,
+                                  Device = 4, Fifo = 5, Socket = 6 };
 
 struct WorkingTreeEntry {
     EntryKind kind;
     Hash hash;
     uint32_t mode;
+    // v2-only fields. Default member initializers keep every existing
+    // three-field brace-initializer (e.g. {kind, hash, mode}) compiling and
+    // yield uid=gid=0, attrs=ZERO_HASH for the v1 read/write paths.
+    uint32_t uid = 0;
+    uint32_t gid = 0;
+    Hash attrs = ZERO_HASH;
 };
 
 struct WorkingTreeMemoryStats {

@@ -105,3 +105,23 @@ fn test2_v1_read_compatibility() {
         let _ = std::fs::remove_dir_all(&store);
     }
 }
+
+#[test]
+fn test2b_cpp_reads_rust_v2_store() {
+    // Rust writes a v2 store; the C++ oracle rebuilds and dumps it; the
+    // listings must agree on path/kind/mode (uid/gid/attrs ride along on the
+    // C++ side after Task 15).
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(src.join("etc")).unwrap();
+    std::fs::write(src.join("etc/issue"), b"v2 cross-check\n").unwrap();
+    let store = tmp.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let root = rust_digest(&["--v2", "--store", store.to_str().unwrap(),
+                             src.to_str().unwrap()]);
+    let dump_cpp = cpp(&["--v1", "--rebuild", root.trim(), "--store",
+                         store.to_str().unwrap(), "--dump"]);
+    let dump_rust = rust_digest(&["--v1", "--rebuild", root.trim(), "--store",
+                                  store.to_str().unwrap(), "--dump"]);
+    assert_eq!(dump_cpp, dump_rust);
+}

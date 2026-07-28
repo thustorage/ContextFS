@@ -466,8 +466,20 @@ Hash ObjectStore::write_tree(const std::vector<uint8_t>& serialized) {
     return write_object("tree", serialized.data(), serialized.size());
 }
 
+Hash ObjectStore::write_tree(const uint8_t* body, size_t body_len) {
+    return write_object("tree", body, body_len);
+}
+
 bool ObjectStore::read_tree(const Hash& hash, std::vector<uint8_t>& out) {
     return read_object(hash, "tree", out);
+}
+
+Hash ObjectStore::write_attrs(const uint8_t* body, size_t body_len) {
+    return write_object("attrs", body, body_len);
+}
+
+bool ObjectStore::read_attrs(const Hash& hash, std::vector<uint8_t>& out) {
+    return read_object(hash, "attrs", out);
 }
 
 Hash ObjectStore::write_commit(const std::vector<uint8_t>& serialized) {

@@ -54,13 +54,14 @@ bool GcRunner::mark_tree_recursive(const Hash& tree, GcMarkSet& marked,
         error = "mark: tree object missing: " + hash_to_hex(tree);
         return false;
     }
-    std::vector<std::tuple<std::string, uint32_t, EntryKind, Hash>> entries;
+    std::vector<std::tuple<std::string, uint32_t, EntryKind, Hash,
+                           uint32_t, uint32_t, Hash>> entries;
     if (!deserialize_tree_entries(body, entries)) {
         error = "mark: corrupt tree object: " + hash_to_hex(tree);
         return false;
     }
-    for (auto& [name, mode, kind, h] : entries) {
-        (void)name; (void)mode;
+    for (auto& [name, mode, kind, h, uid, gid, attrs] : entries) {
+        (void)name; (void)mode; (void)uid; (void)gid; (void)attrs;
         if (kind == EntryKind::Tree) {
             if (!mark_tree_recursive(h, marked, traversal, error)) return false;
         } else if (kind != EntryKind::Deleted && !(h == ZERO_HASH)) {

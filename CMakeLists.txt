@@ -118,6 +118,7 @@ set(CAS_CORE_PORTABLE_SOURCES
     src/cas/working_tree.cpp
     src/cas/write_buffer.cpp
     src/cas/tree_serialize.cpp
+    src/cas/attrs_block.cpp
     src/cas/commit.cpp
     src/cas/checkpoint.cpp
     src/cas/daemon.cpp

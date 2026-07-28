@@ -9,16 +9,20 @@
 
 AgentVFS becomes the **writable, branchable, checkpointable layer** inside a Nydus
 virtio-fs daemon. Nydus owns cold immutable data and the virtio transport;
-AgentVFS owns everything mutable.
+AgentVFS owns everything mutable. The target capability is **forking a running
+sandbox — memory and filesystem together** — with the filesystem half branching by
+reference instead of by copy.
 
 ```text
-QEMU guest virtio-fs
-  -> QEMU vhost-user-fs frontend
-  -> nydusd (--features virtiofs) vhost-user backend
-  -> fuse-backend-rs FileSystem trait
-  -> agentvfs crate   <-- the writable branchable layer (new)
-  -> RafsSuper + BlobDevice (immutable base)  |  ObjectStore (mutable CAS)
+guest  ──virtio-fs──▶  nydusd  ──▶  agentvfs        (new: mutable, branchable)
+                                    ├─ ObjectStore  (writes)
+                                    └─ RafsSuper    (immutable base, lazy)
 ```
+
+Only one box is new. The transport (`guest ─ nydusd`) is vendored as-is; the
+`agentvfs` crate slots into the writable position via `fuse-backend-rs`'s
+`FileSystem` trait, where Nydus currently puts `PassthroughFs` over a host
+directory.
 
 Four decisions define this revision:
 
@@ -41,9 +45,10 @@ proves nothing.
 
 ## Research Question
 
-Can a writable AgentVFS layer over an immutable RAFS base provide file-granular
-checkpoint, rollback, and branch semantics to a running guest sandbox, at
-acceptable overhead, with sandbox-level (memory + filesystem) snapshot and fork?
+Can a running sandbox be forked — memory and filesystem together — in
+milliseconds and near-zero bytes, using a writable AgentVFS layer over an
+immutable RAFS base, while that layer also provides file-granular checkpoint,
+rollback, and branch semantics at acceptable overhead?
 
 Hypotheses, in decreasing order of confidence:
 
@@ -57,25 +62,46 @@ Hypotheses, in decreasing order of confidence:
    dentry caches must be invalidated for host-initiated rollback to be visible
    and safe. If this fails, "live rollback" degrades to "rollback across restart"
    and the value claim weakens substantially.
-4. **Sandbox snapshot is a fork in the road, not a later phase.** virtio-fs and
-   block-device paths have different snapshot maturity. The choice determines the
-   architecture and must be gated early.
+4. **Sandbox fork is the payoff, and atomicity is its hard part.** Filesystem
+   branching and VMM memory snapshot are individually tractable. Making them
+   consistent with each other — one instant, one guest, no torn state — is the
+   unsolved piece. virtio-fs and block-device paths differ in snapshot maturity,
+   so the transport is gated early, but **both tracks must deliver fork.**
 
 ## Value Claim
 
 The claim is **not** "removing a host FUSE layer is faster." That is a
 constant-factor plumbing win measured against a baseline nobody deploys.
 
-The claim is: **file-granular branch, checkpoint, and rollback of a running
-sandbox's filesystem, with CAS dedup across sandboxes, on top of a lazy-loaded
-immutable base.**
+The claim is: **fork a running sandbox — memory *and* filesystem — in
+milliseconds and near-zero bytes, then checkpoint, branch, and roll back its
+filesystem at file granularity, on top of a lazy-loaded immutable base.**
+
+A filesystem checkpoint alone is not a sandbox checkpoint: guest memory holds the
+rest of the state. The two halves have to compose, and each half is useless
+without the other:
+
+- **VMM snapshot without CAS branching** duplicates the whole rootfs per child.
+  Fork cost scales with image size, so *N* children cost *N* rootfs copies.
+- **CAS branching without VMM snapshot** forces every child to boot cold and
+  re-derive its own in-memory state — process tables, JIT caches, loaded models,
+  open connections.
+- **Together**: a paused sandbox forks into *N* children that each resume from
+  the parent's exact memory image and share the parent's filesystem by reference,
+  diverging copy-on-write.
+
+That combination is the reason to do this work. It is what
+`docs/SpeculativeActions.pdf` needs — fork, explore, commit or discard — and it is
+what `benchmarks/speculative-chess` currently approximates with processes and
+cgroups instead of hardware isolation.
 
 Primary metrics follow from that claim:
 
-- time and bytes to fork the *N*th sandbox from a shared base;
+- time and bytes to fork the *N*th sandbox from a running parent (memory + fs);
+- physical bytes for *N* forked sandboxes versus *N* independent ones;
 - rollback latency with the guest running;
-- physical bytes for *N* branched rootfs images;
-- checkpoint latency under write load.
+- checkpoint latency under write load;
+- resume-to-first-useful-work for a forked child versus a cold boot.
 
 Latency versus native ext4/virtio-blk is a **budget, not a goal**: virtio-fs over virtqueues will not beat an in-kernel filesystem on a block device at metadata operations. The target is "within a stated factor on the workload," not "faster."
 
@@ -374,15 +400,45 @@ device, so rollback means swapping the device, not mutating a live tree.
 
 ### The gate
 
-These are not sequential phases. Write down, before starting, **which property
-you would sacrifice**: file granularity (choose B) or working snapshot today
-(choose A). Phase 0 and Phase 4 supply the evidence.
+These are not sequential phases, and **neither track is allowed to drop sandbox
+fork.** Fork is the value claim; it is the one requirement both tracks must
+satisfy. What the gate decides is which *cost* you pay to get it:
 
-### Quiescence applies to both
+| | Track A | Track B |
+|---|---|---|
+| Sandbox fork (memory + fs) | required | required |
+| File-granular fs branch | yes | no — block-level |
+| Guest-visible live rollback | yes, if Gate 5 passes | no — swap the device |
+| Snapshot mechanism | must implement device-state | works today |
+| Firecracker | needs a new virtio device | near-free |
 
-A snapshot taken mid-write captures guest page cache the backend has never seen,
-producing a torn tree. Guest quiescence is required on both tracks. AgentVFS
-already has the primitive: the cooperative `agentvfs_runtime_boundary()` model.
+Write down, before starting, which cost is acceptable. Phase 0 and Phase 5 supply
+the evidence. If Track A's device-state work proves infeasible, Track B still
+delivers sandbox fork with weaker filesystem semantics — that is a real fallback,
+not a failure. If *neither* track forks a sandbox, the project has failed its
+central claim (see Failure Conditions).
+
+### Atomicity applies to both
+
+Both tracks face the same hard requirement, independent of transport: the memory
+image and the filesystem checkpoint must name **one instant**.
+
+Two ways this breaks:
+
+- **Torn tree.** A checkpoint taken mid-write captures guest page cache the
+  backend has never seen. The tree is internally inconsistent.
+- **Skewed pair.** Memory captured at *t*, filesystem at *t'*. Each half is
+  internally consistent; together they describe a machine that never existed —
+  processes holding file descriptors to content that has moved.
+
+The second is worse because it looks like success. A child boots, runs, and
+produces wrong results later.
+
+Mitigation is the cooperative boundary AgentVFS already has:
+`agentvfs_runtime_boundary()` marks points where no write is in flight, so quiesce
+→ capture both halves → resume is well defined. This makes the durability contract
+of Phase 4 a prerequisite for Phase 6 rather than an independent concern.
+
 The interface shape to copy is AgentENV's `SandboxBackend`: `pause` → `snapshot`
 → `fork`, including the terminal-vs-recoverable capture error distinction.
 
@@ -463,9 +519,10 @@ authorization and branch isolation.
 not achievable, record the degraded claim ("rollback across restart") and
 re-evaluate the value proposition before continuing.
 
-### Phase 6 — Track A/B gate on snapshot
+### Phase 6 — Sandbox fork (the deliverable)
 
-Decide using Phase 0 and Phase 5 evidence. Then implement one:
+Decide the track using Phase 0 and Phase 5 evidence, then implement its snapshot
+mechanism:
 
 - **A:** `SET_DEVICE_STATE_FD` / `CHECK_DEVICE_STATE` in the nydusd backend;
   serialize inode table, handles, branch, dirty state; test QEMU
@@ -473,10 +530,32 @@ Decide using Phase 0 and Phase 5 evidence. Then implement one:
 - **B:** materialize branch state through `block_device` or `block_uffd`;
   present as virtio-blk; test VMM snapshot and fork.
 
-Either way, integrate with the cooperative quiescence boundary and adopt the
-`pause`/`snapshot`/`fork` interface shape.
+Then build fork on top, which is the part neither Nydus nor any VMM provides:
 
-Deliverable: sandbox fork — memory plus filesystem — with timing.
+1. **Quiesce** the guest at a cooperative boundary
+   (`agentvfs_runtime_boundary()`), so no write is in flight.
+2. **Capture atomically** — VMM memory snapshot and AgentVFS tree checkpoint must
+   name the same instant. Record the pairing (memory image ↔ tree ref) as one
+   unit; a child that resumes memory from *t* and filesystem from *t'* is a
+   correctness bug, not a performance one.
+3. **Resume the parent**, verifying it survives capture. Adopt AgentENV's
+   terminal-vs-recoverable error distinction: a capture that mutated the runtime
+   before failing means the parent is no longer safely runnable
+   (`SandboxCaptureError::Terminal`).
+4. **Fan out *N* children** concurrently, each branching the tree by reference and
+   restoring the shared memory image. Children start independently; one failing
+   must not affect its siblings.
+5. **Diverge copy-on-write** — memory via the VMM's snapshot backing, filesystem
+   via AgentVFS branches.
+
+Interface shape follows `SandboxBackend` (`AgentENV/src/sandbox/backend.rs:214`):
+`pause` → `snapshot` → `fork`, with per-child results.
+
+Deliverable: *N*-way fork of a running sandbox with fork latency, per-child
+resume-to-first-useful-work, and physical bytes for *N* children versus *N*
+independent sandboxes. Plus a correctness test that a forked child observes a
+filesystem consistent with its resumed memory — a file written immediately before
+the fork boundary must be visible to every child exactly as the parent left it.
 
 ### Phase 7 — Performance gate
 
@@ -488,7 +567,11 @@ Controls, each answering a distinct question:
 
 Measure, primary first:
 
-- Nth-sandbox fork time and bytes; physical bytes for N branched rootfs;
+- **fork latency for the Nth child** of a running sandbox, and its bytes;
+- **physical bytes for N forked sandboxes versus N independent ones** — the dedup
+  claim;
+- **resume-to-first-useful-work for a forked child versus a cold boot** — the
+  memory-reuse claim;
 - rollback latency with the guest running; checkpoint latency under write load;
 - boot-to-first-command; filesystem-ready latency;
 - p50/p95/p99 lookup, stat, open, readdir, read, write, create, rename, unlink;
@@ -534,8 +617,10 @@ Only after Phase 7. Each is a deployment or optimization track:
   and crash behaviour match the declared contract.
 - **Gate 5 — Live rollback.** Host-initiated rollback is visible and safe to a
   running guest, or the degraded claim is recorded.
-- **Gate 6 — Snapshot.** Sandbox fork (memory + filesystem) works on the chosen
-  track.
+- **Gate 6 — Sandbox fork.** *N*-way fork of a running sandbox works on the chosen
+  track: children resume from the parent's memory image, share its filesystem by
+  reference, and observe filesystem state consistent with that memory image. This
+  is the gate the project exists to pass.
 - **Gate 7 — Performance.** Fork/rollback/dedup metrics justify the layer; latency
   within the stated budget.
 
@@ -543,11 +628,20 @@ Only after Phase 7. Each is a deployment or optimization track:
 
 Declared in advance:
 
+**Fatal — the central claim fails:**
+
+- neither track produces a working sandbox fork (memory + filesystem);
+- fork cannot be made atomic: children observe torn filesystem state relative to
+  the memory image they resumed from, and no quiescence protocol fixes it;
+- fork cost scales with rootfs size rather than with divergence, erasing the
+  reason to branch at all.
+
+**Serious — the claim narrows:**
+
 - the inode/handle model cannot maintain correctness under FORGET and rename;
 - guest boot requires filesystem semantics the extended format cannot express;
 - live rollback is unachievable **and** rollback-across-restart is judged too weak
   to justify the work;
-- neither snapshot track produces a working sandbox fork;
 - the AgentVFS layer's overhead over stock RAFS exceeds the stated budget;
 - CAS write amplification makes the target workload unusable.
 
@@ -583,8 +677,8 @@ spike (boot / invalidation / device-state)
   -> agentvfs crate: core port + format extension
   -> impl FileSystem: inode table, resolution order
   -> boot + mutate + durability contract
-  -> control plane + live rollback   <-- value claim stands or falls
-  -> Track A/B gate: snapshot + fork
+  -> control plane + live rollback        <-- file granularity stands or falls
+  -> SANDBOX FORK (memory + filesystem)   <-- the deliverable
   -> performance gate
   -> dragonfly (config)
   -> optional: firecracker / kata / DAX / fscache

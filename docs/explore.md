@@ -35,7 +35,7 @@ Four decisions define this revision:
 4. **Two snapshot tracks, one gate.** Track A (virtio-fs semantics) and Track B
    (block device) are pursued to a decision point, not sequenced.
 
-Rejected, unchanged from revision 1: exporting an AgentVFS FUSE mount through
+Rejected: exporting an AgentVFS FUSE mount through
 `virtiofsd` or `PassthroughFs`. That retains two userspace filesystem layers and
 proves nothing.
 
@@ -77,9 +77,7 @@ Primary metrics follow from that claim:
 - physical bytes for *N* branched rootfs images;
 - checkpoint latency under write load.
 
-Latency versus native ext4/virtio-blk is a **budget, not a goal**: virtio-fs over
-virtqueues will not beat an in-kernel filesystem on a block device at metadata
-operations. The target is "within a stated factor on the workload," not "faster."
+Latency versus native ext4/virtio-blk is a **budget, not a goal**: virtio-fs over virtqueues will not beat an in-kernel filesystem on a block device at metadata operations. The target is "within a stated factor on the workload," not "faster."
 
 ## Verified Implementation Facts
 

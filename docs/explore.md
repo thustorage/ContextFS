@@ -58,10 +58,13 @@ Hypotheses, in decreasing order of confidence:
 2. **The writable branchable layer is the open problem.** No existing lazy-loading
    image filesystem (RAFS, overlaybd, eStargz) offers checkpoint/branch/rollback
    of the mutable layer. This is where AgentVFS's contribution is defensible.
-3. **Rollback under a running guest is the load-bearing unknown.** Guest page and
-   dentry caches must be invalidated for host-initiated rollback to be visible
-   and safe. If this fails, "live rollback" degrades to "rollback across restart"
-   and the value claim weakens substantially.
+3. ~~**Rollback under a running guest is the load-bearing unknown.**~~
+   **Downgraded from unknown to engineering, 2026-07-28.** Measured: a running
+   guest observes a host-side mutation in ~2 s under stock 5 s cache timeouts, and
+   the guest negotiates `AUTO_INVAL_DATA` and `EXPLICIT_INVAL_DATA`. Visibility is
+   a tunable, not a barrier. What remains is *atomicity* — attribute and data
+   caches expire independently, so a naive rollback shows new content with stale
+   size and mtime — and mmap'd pages, which no timeout reaches.
 4. **Sandbox fork is the payoff, and atomicity is its hard part.** Filesystem
    branching and VMM memory snapshot are individually tractable. Making them
    consistent with each other — one instant, one guest, no torn state — is the
@@ -70,40 +73,37 @@ Hypotheses, in decreasing order of confidence:
 
 ## Value Claim
 
-The claim is **not** "removing a host FUSE layer is faster." That is a
-constant-factor plumbing win measured against a baseline nobody deploys.
+Not "removing a host FUSE layer is faster" — that is a constant-factor plumbing
+win against a baseline nobody deploys.
 
 The claim is: **fork a running sandbox — memory *and* filesystem — in
 milliseconds and near-zero bytes, then checkpoint, branch, and roll back its
 filesystem at file granularity, on top of a lazy-loaded immutable base.**
 
-A filesystem checkpoint alone is not a sandbox checkpoint: guest memory holds the
-rest of the state. The two halves have to compose, and each half is useless
-without the other:
+Each half is useless alone. VMM snapshot without CAS branching copies the whole
+rootfs per child, so *N* children cost *N* images. CAS branching without VMM
+snapshot makes every child boot cold and re-derive its in-memory state — process
+tables, JIT caches, loaded models, open connections. Together, a paused sandbox
+forks into *N* children that resume from the parent's exact memory image and share
+its filesystem by reference, diverging copy-on-write.
 
-- **VMM snapshot without CAS branching** duplicates the whole rootfs per child.
-  Fork cost scales with image size, so *N* children cost *N* rootfs copies.
-- **CAS branching without VMM snapshot** forces every child to boot cold and
-  re-derive its own in-memory state — process tables, JIT caches, loaded models,
-  open connections.
-- **Together**: a paused sandbox forks into *N* children that each resume from
-  the parent's exact memory image and share the parent's filesystem by reference,
-  diverging copy-on-write.
+That combination is what `docs/SpeculativeActions.pdf` needs — fork, explore,
+commit or discard — and what `benchmarks/speculative-chess` currently approximates
+with processes and cgroups instead of hardware isolation.
 
-That combination is the reason to do this work. It is what
-`docs/SpeculativeActions.pdf` needs — fork, explore, commit or discard — and it is
-what `benchmarks/speculative-chess` currently approximates with processes and
-cgroups instead of hardware isolation.
-
-Primary metrics follow from that claim:
+Primary metrics:
 
 - time and bytes to fork the *N*th sandbox from a running parent (memory + fs);
 - physical bytes for *N* forked sandboxes versus *N* independent ones;
-- rollback latency with the guest running;
-- checkpoint latency under write load;
-- resume-to-first-useful-work for a forked child versus a cold boot.
+- resume-to-first-useful-work for a forked child versus a cold boot;
+- rollback latency with the guest running; checkpoint latency under write load.
 
-Latency versus native ext4/virtio-blk is a **budget, not a goal**: virtio-fs over virtqueues will not beat an in-kernel filesystem on a block device at metadata operations. The target is "within a stated factor on the workload," not "faster."
+Latency is a **budget, not a goal**. The budget is measured against **stock nydusd
+RAFS**, since that delta isolates the cost of our layer — the only overhead this
+project controls. **Native ext4 + virtio-blk** is a reference point, reported and
+not competed with: virtio-fs over virtqueues will not beat an in-kernel filesystem
+on a block device at metadata operations. Losing to native on stat latency while
+winning decisively on fork cost and dedup is the trade this design makes.
 
 ## Verified Implementation Facts
 
@@ -175,94 +175,107 @@ Absent:
 
 ### The pinned crates already expose device state (Phase 0 Q3: answered)
 
-Checked against the crates pinned in `thirdparty/nydus/Cargo.lock`, downloaded and
-read at their exact versions.
+Read at the versions pinned in `thirdparty/nydus/Cargo.lock`.
 
-`vhost 0.15.0`:
+`vhost 0.15.0` has `SET_DEVICE_STATE_FD = 42` and `CHECK_DEVICE_STATE = 43`
+(`src/vhost_user/message.rs:168,171`), the `DEVICE_STATE = 0x0008_0000` protocol
+bit (`:436`), and validated direction/phase enums (`:919,930`).
 
-- `SET_DEVICE_STATE_FD = 42`, `CHECK_DEVICE_STATE = 43`
-  (`src/vhost_user/message.rs:168,171`);
-- `VhostUserProtocolFeatures::DEVICE_STATE = 0x0008_0000` (`message.rs:436`);
-- `VhostTransferStateDirection` (SAVE/LOAD) and `VhostTransferStatePhase`
-  (STOPPED) enums with validation (`message.rs:919,930`).
+`vhost-user-backend 0.21.0` exposes `set_device_state_fd` and `check_device_state`
+as `VhostUserBackend` methods (`src/backend.rs:160,177`) — **defaulted to
+`ErrorKind::Unsupported`**, which is exactly why nydusd compiles without them.
+Request routing is already wired (`src/handler.rs:660,671`), and blanket impls for
+`Arc`/`Mutex`/`RwLock` (`backend.rs:402,492,584`) mean the existing
+`Arc<Mutex<VhostUserFsBackend>>` needs no restructuring. The trait requires
+transfer I/O to happen off the request path.
 
-`vhost-user-backend 0.21.0`:
+**No dependency patch is required.** Track A's snapshot work is: override two
+defaulted methods, advertise `DEVICE_STATE`, and serialize AgentVFS state to the
+passed fd. The remaining unknown is *content* — which structures to serialize, how
+to drain in-flight requests, and whether QEMU's internal-migration-only path
+(`vuf_is_internal_migration` hardcoded `true`) covers fork.
 
-- `VhostUserBackend::set_device_state_fd(&self, direction, phase, file) ->
-  Result<Option<File>>` and `check_device_state(&self) -> Result<()>`
-  (`src/backend.rs:160,177`), both with **default implementations returning
-  `ErrorKind::Unsupported`** — which is exactly why nydusd compiles today without
-  them;
-- request routing already wired in `src/handler.rs:660,671`;
-- blanket forwarding impls for `Arc<T>`, `Mutex<T>`, `RwLock<T>` wrappers
-  (`backend.rs:402,492,584`) — so the existing `Arc<Mutex<VhostUserFsBackend>>`
-  shape needs no restructuring.
-
-The trait doc states the contract precisely: "this function must not block during
-transfer, i.e. I/O to/from `file` must be done outside of this function."
-
-**No patch to any dependency is required.** Track A's snapshot work is: override
-two defaulted trait methods, add `DEVICE_STATE` to the advertised
-`protocol_features`, and serialize AgentVFS state to the passed fd off the request
-path. This is the single largest scope reduction of this revision — the cost line
-in the Track A/B table moves from "unproven protocol work in a pinned dependency"
-to "implement a documented trait method."
-
-### virtio-fs has no notification queue (Phase 0 Q2: mechanism answered, negatively)
-
-The same source-reading method answers the mechanism half of Q2 before any VM is
-booted, and the answer constrains the design.
+### virtio-fs has no notification queue (Phase 0 Q2: mechanism)
 
 Host-initiated cache invalidation in FUSE uses unsolicited
-`FUSE_NOTIFY_INVAL_INODE` / `FUSE_NOTIFY_INVAL_ENTRY` messages — server-to-kernel,
-outside the request/response flow. `fuse-backend-rs 0.14.0` implements them:
+`FUSE_NOTIFY_INVAL_INODE` / `FUSE_NOTIFY_INVAL_ENTRY` — server-to-kernel, outside
+the request/response flow. `fuse-backend-rs 0.14.0` implements all three notify
+calls (`src/api/server/sync_io.rs:30,62,95`), but every one is
+`#[cfg(feature = "fusedev")]` and takes a `FuseDevWriter`. There is no `virtiofs`
+equivalent; the API exists only for `/dev/fuse`.
 
-- `Server::notify_inval_entry` (`src/api/server/sync_io.rs:30`),
-  `notify_inval_inode` (`:62`), `notify_resend` (`:95`).
+QEMU 11.0 shows this is a transport gap, not a crate omission:
+`vhost-user-fs.c:248-257` creates one hiprio queue plus `num_request_queues` and
+sets `nvqs = 1 + num_request_queues`. No notification virtqueue, no
+`VIRTIO_FS_F_NOTIFICATION` bit anywhere in the tree. The backend has no channel
+for pushing an unsolicited message to the guest.
 
-All three are `#[cfg(feature = "fusedev")]` and take a `FuseDevWriter`. There is
-no `virtiofs` equivalent — grep for `notify` under `src/transport/virtiofs/`
-returns nothing. The API exists only for `/dev/fuse`.
+**This is survivable, and the measurement below shows why.** The guest negotiates
+`AUTO_INVAL_DATA` and `EXPLICIT_INVAL_DATA` and picks up host mutations in ~2 s
+with no notification queue: invalidation is timeout-driven rather than
+push-driven, and the timeout is a parameter AgentVFS sets. Two things do not
+follow from that:
 
-QEMU 11.0 confirms this is a transport-level gap, not a crate omission:
-`vhost-user-fs.c:248-257` creates one hiprio queue plus `num_request_queues`, and
-sets `nvqs = 1 + num_request_queues`. There is no notification virtqueue and no
-`VIRTIO_FS_F_NOTIFICATION` feature bit anywhere in the tree. The device has no
-channel for the backend to push an unsolicited message to the guest.
+- **mmap'd pages.** A rolled-back executable the guest has mapped stays mapped
+  from stale page cache regardless of timeouts. Unmeasured, and the residual risk.
+- **Attribute/data skew.** The caches expire independently, so the guest can see
+  new content with stale size and mtime — a correctness problem, not a latency
+  one, and what Phase 5 must design against.
 
-Consequences, in order of importance:
-
-1. **Push-based live rollback is unavailable on the virtio-fs path.** AgentVFS
-   cannot tell a running guest "inode 42 changed underneath you."
-2. **What remains is pull-based and timeout-bound.** With `cache=auto` the guest
-   revalidates after attribute/entry timeouts expire; with `cache=always` it may
-   never revalidate. So live rollback becomes "eventually visible, bounded by the
-   timeout" — not "atomically visible."
-3. **Already-mapped pages are the hard case.** A rolled-back executable that the
-   guest has mmap'd stays mapped from stale page cache regardless of timeouts.
-
-This reframes Phase 0 Q2 and Phase 5. The remaining empirical question is not
-"does invalidation work" — the mechanism is absent. It is: **with zero timeouts
-under `cache=auto`, is the resulting staleness window small enough, and are
-mapped pages handled safely enough, for a useful live-rollback claim?** If not,
-the honest claim is rollback across a guest remount or restart, and the guest-side
-cooperative agent (Phase 7) becomes load-bearing rather than optional — it can
-drop caches and re-exec from inside the guest, which the host cannot force from
-outside.
-
-Escape hatches, in increasing cost: zero timeouts plus fsync/drop-caches from a
-guest agent; guest remount of the virtio-fs mount; adding a notification queue to
-QEMU and the guest driver (upstream work, kills "boot a stock image"); or Track B,
-where block-device semantics sidestep FUSE caching entirely.
-
-The remaining unknown is not capability but **content**: what exactly must be
-serialized (inode table, handle table, dirty `WorkingTree` delta, in-flight
-requests) and whether QEMU's internal-migration-only path
-(`vuf_is_internal_migration` hardcoded `true`) covers the fork use case.
+Escape hatches for mmap, in increasing cost: zero timeouts plus drop-caches from a
+guest agent; guest remount; adding a notification queue to QEMU and the guest
+driver (upstream work, kills "boot a stock image"); or Track B, where block-device
+semantics sidestep FUSE caching entirely.
 
 The dependency stack is `fuse-backend-rs 0.14.0`, `vhost 0.15.0`,
 `vhost-user-backend 0.21.0`, `virtio-queue 0.17.0`, `vm-memory =0.17.1`. Nydus
 pins Rust 1.94.0.
+
+### Phase 0 Q1 and Q2: executed 2026-07-28
+
+Reproduce with `scripts/spike/gate0-virtiofs.sh`. No root needed.
+
+System QEMU **8.2.2** was sufficient — `vhost-user-fs-pci` and
+`memory-backend-memfd` are both present, so QEMU 11.0 is only required for Phase 6
+device state. Three environment traps worth recording: `/boot/vmlinuz-*` is
+`0600 root:root` (extract the kernel from the `linux-image-*` `.deb` instead — no
+root, and CI can do it too); `nydusd` defaults `--rlimit-nofile` to 1000000, above
+this host's 524288 hard limit, and exits `EPERM` (pass `0`); and
+`nydus-image create` takes `-B` for the bootstrap, not `-o`.
+
+**Q1 — does the stack boot? Yes.** A RAFS image built from an `ubuntu:24.04`
+export (84 MB tree → 31 MB blob + 616 KB bootstrap) mounted in-guest over
+`vhost-user-fs-pci`; the full tree was listable and readable. From a fixture
+planted in the source tree:
+
+- **Hardlinks survive** — both paths reported `links=2` and reading through the
+  link returned the payload. RAFS represents link identity; the AgentVFS CAS tree
+  format does not, which localizes the gap to AgentVFS.
+- **FIFOs and unix sockets survive** (`prw-`, `srwx`); symlinks resolve.
+- **xattrs untested** — `security.capability` needs privilege to plant. Note that
+  `docker export | tar -x` silently drops xattrs; extraction must pass
+  `--xattrs --xattrs-include='*'` or the result measures the extractor, not RAFS.
+- In-guest exec failures (`bin/echo: not found`) were the initramfs lacking a
+  loader path, not a RAFS defect.
+
+**Q2 — is host-side mutation visible to a running guest? Yes in ~2 s, but the
+view tears.** Measured against `nydusd --shared-dir` (PassthroughFs) — the exact
+slot AgentVFS replaces, since immutable RAFS cannot answer this. The guest warmed
+caches, the host overwrote the file, and the guest saw **new content within ~2 s
+while `stat` still reported the pre-mutation size and mtime**.
+
+- `AUTO_INVAL_DATA` and `EXPLICIT_INVAL_DATA` are negotiated on (confirmed in
+  `out_opts`), so invalidation works without a notification queue — the guest
+  revalidates on timeout expiry.
+- The window is a timeout nydus hardcodes: `fs_service.rs:387-394` builds the
+  writable layer with `..Default::default()`, and
+  `fuse-backend-rs-0.14.0/src/passthrough/config.rs` defaults `entry_timeout` and
+  `attr_timeout` to **5 s** with `CachePolicy::Auto`. Neither is exposed in nydus
+  config — but both are AgentVFS's to set once it owns that layer.
+
+The tear is the real finding: a rollback landing data before attributes gives the
+guest a file whose size disagrees with its contents. Attribute and data
+invalidation must be one atomic step.
 
 ### Kata: a boot harness, with a hypervisor constraint
 
@@ -463,8 +476,9 @@ mechanism, and at what semantic cost."
 ### Track A — virtio-fs, semantics-first
 
 AgentVFS as the writable `FileSystem` in nydusd. File-granular branch,
-checkpoint, and rollback — visible to a running guest only within the limits set
-by FUSE cache timeouts, since virtio-fs has no notification queue (see above).
+checkpoint, and rollback — visible to a running guest within the FUSE cache
+timeouts AgentVFS sets, since virtio-fs revalidates on timeout rather than on a
+backend push (measured at ~2 s under the 5 s defaults; see above).
 
 Snapshot means overriding `set_device_state_fd` and `check_device_state` on the
 nydusd backend and adding `DEVICE_STATE` to its advertised `protocol_features`:
@@ -475,10 +489,11 @@ starting point. The trait requires transfer I/O to happen off the request path.
 Keeps: file granularity, timeout-bounded guest-visible rollback, CAS dedup at file
 level.
 Risks: state *content* is undefined (which structures, and how in-flight requests
-are drained); QEMU exercises only the internal-migration path; **no push
-invalidation exists on this transport**, so rollback visibility is bounded by
-cache timeouts and mapped pages stay stale. The protocol plumbing itself is no
-longer a risk.
+are drained); QEMU exercises only the internal-migration path; **attribute and
+data caches expire independently**, so a naive rollback shows the guest new
+content with stale size and mtime; mapped pages stay stale regardless of
+timeouts. Rollback visibility itself is measured and adequate, and the protocol
+plumbing is no longer a risk.
 
 ### Track B — block device, snapshot-first
 
@@ -541,29 +556,43 @@ The interface shape to copy is AgentENV's `SandboxBackend`: `pause` → `snapsho
 
 ## Research Sequence
 
-### Phase 0 — Spike: answer the three unknowns (days, not weeks)
+### Phase 0 — Spike: the three unknowns (COMPLETE, 2026-07-28)
 
-Before any porting. Three independent questions, each capable of redirecting the
-project:
+Q3 by source reading, Q1 and Q2 by execution — full method and results in
+"Phase 0 Q1 and Q2: executed" above. None redirected the project; one improved
+the outlook.
 
-1. **Does the stack boot?** Build vendored nydusd with `--features virtiofs`,
-   build a RAFS image from a directory with upstream `nydus-image`, boot a QEMU
-   guest with `CONFIG_VIRTIO_FS` against it. Confirms transport, image build, and
-   guest mount in one shot.
-2. **Is host-side mutation visible to a running guest?** Mutate a file behind the
-   guest's back; read it from the guest under each cache mode. `cache=none`
-   cripples mmap, which is required to exec binaries, so caching is not optional.
-   This is the live-rollback question, and it gates Track A. **The mechanism half
-   is already answered, negatively** — see below. What remains is measuring what
-   the guest actually does under `cache=auto` timeouts and `cache=always`.
-3. ~~**Can the backend implement device state?**~~ **Answered** — yes, with no
-   dependency patch. `vhost-user-backend 0.21.0` exposes
+1. ~~**Does the stack boot?**~~ **Yes.** Stock `nydusd virtiofs` + QEMU 8.2.2
+   `vhost-user-fs-pci` + a RAFS image built from `ubuntu:24.04`: guest mounted
+   and read the tree. Hardlinks, FIFOs, sockets, and symlinks all survive RAFS,
+   which localizes those format gaps to the AgentVFS CAS tree. xattrs remain
+   untested (planting `security.capability` needs root).
+2. ~~**Is host-side mutation visible to a running guest?**~~ **Yes — in ~2 s,
+   with a torn attr/data view.** `AUTO_INVAL_DATA` and `EXPLICIT_INVAL_DATA` are
+   negotiated on, so the missing notification queue does not block invalidation;
+   it makes invalidation timeout-driven. The 5 s `entry_timeout`/`attr_timeout`
+   defaults are hardcoded by nydus but are AgentVFS's parameter to own.
+3. ~~**Can the backend implement device state?**~~ **Yes**, with no dependency
+   patch. `vhost-user-backend 0.21.0` exposes
    `set_device_state_fd`/`check_device_state` as defaulted trait methods; see
    "The pinned crates already expose device state" above. Residual work is
    deciding *what* to serialize, which Phase 6 owns.
 
-Deliverable: a written answer to each remaining question, and a Track A/B
-recommendation.
+Consequences that now bind later phases:
+
+- **Track A survives.** Live rollback needs no guest agent for the data path.
+  Phase 5 must make attribute and data invalidation one atomic step and set
+  timeouts explicitly instead of inheriting `Default::default()`. An in-guest
+  cooperative agent drops from mandatory to an mmap optimization.
+- **Phase 3's inode table owns the generation counter**, as runtime state. It is
+  deliberately *not* a CAS format field: `write_object` discards the body on a
+  dedup hit, so a hash-excluded field could never be updated, and a hash-included
+  one would break dedup. See the Phase 1+2 spec.
+- **Phase 2's format work must include link identity** alongside xattrs and
+  special files. One migration, not two.
+
+Cheap residue: plant an xattr fixture under `sudo` and re-run Q1; measure the
+throughput cost of `entry_timeout=attr_timeout=0` against Gate 7's budget.
 
 ### Phase 1 — Vendor Nydus
 
@@ -617,14 +646,26 @@ Correctness tests: rollback with open guest handles; stale-handle behaviour;
 checkpoint with I/O in flight; backend restart from a committed ref; control-channel
 authorization and branch isolation.
 
-**This phase resolves Phase 0's question 2 definitively.** Since push invalidation
-does not exist on virtio-fs, the deliverable is a *measured staleness envelope*,
-not a yes/no: with zero attribute and entry timeouts, how long after a host
-rollback does the guest observe the new tree, for cold files, cached files, open
-handles, and mmap'd executables. If that envelope is too wide to be useful,
-record the degraded claim ("rollback across remount or restart"), promote the
-Phase 7 guest agent to a requirement, and re-evaluate the value proposition
-before continuing.
+Feasibility is settled — the guest picks up host mutations on timeout expiry. Two
+deliverables remain.
+
+**Atomic invalidation.** The spike saw new content behind stale size and mtime,
+because attribute and data caches expire independently. Rollback must present one
+consistent view: bump the inode generation (runtime state in Phase 3's inode
+table, not a stored field) so entry and attribute caches invalidate together with
+data, and set `entry_timeout`/`attr_timeout` explicitly instead of inheriting the
+5 s default. Test that no guest read ever mixes content from one revision with
+attributes from another.
+
+**The staleness envelope** at the chosen timeouts: how long after a rollback the
+guest observes the new tree, for cold files, cached files, open handles, and
+mmap'd executables — plus the throughput cost of zero timeouts, which trades
+against Gate 7. Mapped pages are expected to stay stale; if they cannot be
+handled, promote the in-guest cooperative agent (drop-caches and re-exec from
+inside the guest — the one thing the host cannot force) to a requirement and
+record the narrowed
+claim ("rollback visible to new opens; re-exec required for running binaries")
+rather than dropping the claim.
 
 ### Phase 6 — Sandbox fork (the deliverable)
 
@@ -669,9 +710,13 @@ the fork boundary must be visible to every child exactly as the parent left it.
 
 Controls, each answering a distinct question:
 
-- native ext4 + virtio-blk — native block/filesystem baseline;
-- stock nydusd virtiofs (RAFS read-only, no AgentVFS) — the cost of our layer;
-- upstream `virtiofsd` over a host directory — virtio-fs transport baseline.
+- stock nydusd virtiofs (RAFS read-only, no AgentVFS) — **the budget baseline**;
+  the delta is the cost of our layer and the only overhead we control;
+- *N* independent sandboxes, no sharing — **the claim baseline**; the delta is
+  what fork and CAS dedup buy;
+- upstream `virtiofsd` over a host directory — virtio-fs transport baseline,
+  separating transport cost from RAFS cost;
+- native ext4 + virtio-blk — reference point only, reported not competed with.
 
 Measure, primary first:
 
@@ -715,10 +760,11 @@ Only after Phase 7. Each is a deployment or optimization track:
 
 ## Decision Gates
 
-- **Gate 0 — Spike.** Guest boots on stock vendored nydusd; staleness envelope
-  measured and written down. (Device-state: answered — the pinned crates expose
-  it. Push invalidation: answered — virtio-fs has no notification queue, so the
-  remaining question is quantitative, not existential.)
+- **Gate 0 — Spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
+  `vhost-user-fs-pci` and reads a RAFS image; host-side mutation of the writable
+  layer is guest-visible in ~2 s. All three Phase 0 questions answered. Two
+  residues carried into later phases, neither blocking: xattr fixture needs root
+  to plant, and the attr/data cache tear is Phase 5's correctness requirement.
 - **Gate 1 — Conformance.** Rust and C++ cores agree on root hashes.
 - **Gate 2 — Read path.** Guest reads a RAFS base through the AgentVFS layer;
   lookup, attributes, traversal, symlinks, executables, repeated opens correct.
@@ -731,8 +777,21 @@ Only after Phase 7. Each is a deployment or optimization track:
   track: children resume from the parent's memory image, share its filesystem by
   reference, and observe filesystem state consistent with that memory image. This
   is the gate the project exists to pass.
-- **Gate 7 — Performance.** Fork/rollback/dedup metrics justify the layer; latency
-  within the stated budget.
+- **Gate 7 — Performance.** Two conditions against two baselines; both required.
+
+  *Decides the claim*, versus *N* independent sandboxes: fork of the *N*th child
+  is sublinear in rootfs size and its bytes scale with divergence, not image size;
+  physical bytes for *N* forked sandboxes stay far below *N* independent ones;
+  resume-to-first-useful-work beats a cold boot by a stateable margin.
+
+  *Bounds the cost*, versus stock nydusd RAFS: the layer's metadata and I/O
+  overhead, and rollback/checkpoint latency under write load, are within the
+  budget — with the budget numbers fixed **before** the run, not after seeing
+  results.
+
+  Native ext4 + virtio-blk is a reference point, not a pass/fail comparison. A run
+  that loses to it on stat latency and wins decisively on fork cost and dedup is a
+  **pass**: that is the trade the design makes.
 
 ## Failure Conditions
 
@@ -752,7 +811,9 @@ Declared in advance:
 - guest boot requires filesystem semantics the extended format cannot express;
 - live rollback is unachievable **and** rollback-across-restart is judged too weak
   to justify the work;
-- the AgentVFS layer's overhead over stock RAFS exceeds the stated budget;
+- the AgentVFS layer's overhead over **stock nydusd RAFS** exceeds the budget
+  declared before the run — note the baseline: losing to native ext4 +
+  virtio-blk on metadata latency is expected and is not a failure condition;
 - CAS write amplification makes the target workload unusable.
 
 ## Non-Goals

@@ -4,7 +4,8 @@
 - Date: 2026-07-28
 - Scope: `explore.md` revision 2, Phases 1 and 2
 - Baseline: `explore` at `7695afe`
-- Prerequisite: Phase 0 spike (not gated on it — see Assumptions)
+- Prerequisite: Phase 0 spike — **complete, 2026-07-28**; two results folded into
+  Phase 2 (see Assumptions)
 
 ## Context
 
@@ -43,12 +44,16 @@ against the existing C++ implementation.
 
 ## Assumptions
 
-Phase 0 answers three questions (stock boot, guest cache invalidation, backend
-device-state support). None of them change Phase 1 or Phase 2 deliverables: the
-vendoring boundary and the CAS format are the same whichever way Phase 0 resolves.
-If Phase 0 shows the stock stack cannot boot at all, stop before Phase 3 — but
-Phases 1 and 2 remain sound work, since the Rust CAS core is also what Track B
-needs.
+Phase 0 is complete (2026-07-28, executed — see `docs/explore.md`). Two results
+bind this spec:
+
+1. **Hardlinks, FIFOs, and sockets survive RAFS** (`links=2`, `prw-`, `srwx`
+   in-guest). The lower layer represents what the upper layer cannot, so the
+   format gaps are measured rather than inferred.
+2. **Guest cache invalidation is timeout-driven and tears** — data refreshed in
+   ~2 s while `stat` still showed the old size. Making invalidation atomic is
+   Phase 3/5 work on the inode table, *not* a format field; see "No generation
+   counter here".
 
 ## Phase 1 — Vendor Nydus
 
@@ -181,27 +186,24 @@ hash.
 
 ### The format gaps, measured
 
-I checked this host rather than reasoning about it:
+Checked on this host, not reasoned about:
 
 - **Hardlinks** — 54 files under `/usr` have link count > 1, including
-  `/usr/bin/git` and `/usr/bin/sleep`. The current format has no way to express
-  "these two paths are one inode," so a rootfs round-trip silently converts them
-  to independent copies. Content dedups via CAS, but link semantics are lost:
-  `st_nlink` is wrong, and a write through one path is not visible through the
-  other.
-- **xattrs** — `/usr/bin/ping` carries `cap_net_raw=ep`, a real
-  `security.capability` xattr. Dropping it means `ping` cannot open a raw socket
-  in the guest. AgentVFS has zero xattr support today; the macOS adapter
-  documents them as deliberately `ENOSYS` (`fuse_t_adapter.cpp:484`). RAFS, by
-  contrast, implements `getxattr`/`listxattr` — so as the upper layer we would be
-  *losing* what the lower layer already represents.
-- **Special files** — no `mknod`, no `EntryKind` variant for device nodes, FIFOs,
-  or sockets. devtmpfs covers `/dev` at runtime, but `dpkg`/`rpm` create device
-  nodes during install, and ordinary software creates unix sockets inside the
-  tree.
+  `/usr/bin/git`. The format cannot express "these two paths are one inode," so a
+  rootfs round-trip converts them to independent copies: content still dedups via
+  CAS, but `st_nlink` is wrong and a write through one path is invisible through
+  the other.
+- **xattrs** — `/usr/bin/ping` carries `cap_net_raw=ep`; dropping it means `ping`
+  cannot open a raw socket. AgentVFS has zero xattr support
+  (`fuse_t_adapter.cpp:484` documents the `ENOSYS`), while RAFS implements
+  `getxattr`/`listxattr` — so the upper layer would lose what the lower already
+  represents.
+- **Special files** — no `mknod`, no `EntryKind` variant. devtmpfs covers `/dev`
+  at runtime, but `dpkg`/`rpm` create device nodes during install and ordinary
+  software creates unix sockets in-tree.
 
-These are the reasons the port and the format extension must be **one change**.
-Porting first and extending later means migrating a format twice.
+This is why the port and the format extension are **one change**: doing them
+separately means migrating a format twice.
 
 ### The extended format (v2)
 
@@ -237,11 +239,33 @@ tree object body:
   repeated entry:
     name_len_u16 || name_bytes
     mode_u32
+    uid_u32                   # see "Ownership" below
+    gid_u32
     kind_u8                   # Blob=0 Tree=1 Symlink=2 Deleted=3 Device=4 Fifo=5 Socket=6
     flags_u8                  # bit0: attrs present
     hash_32                   # content hash; ZERO_HASH for special files
     [attrs_hash_32]           # iff flags bit0
 ```
+
+**Ownership.** `uid`/`gid` go in the entry record, not the attrs block. A rootfs
+has many non-root-owned files, so the common-path argument for side-tabling does
+not apply — side-tabling would spend a 32-byte hash to save 8 bytes on a majority
+of entries.
+
+**No generation counter here.** An earlier draft put a hash-excluded
+`generation_u64` in this record to serve Phase 5's atomic invalidation. That is
+unsound: `write_object` returns early on a dedup hit and discards the body
+(`object_store.cpp:160-176`), so a field excluded from the hash is never
+re-written once the hash exists — the counter would silently freeze at its first
+value. Including it in the hash instead would break CAS dedup, which Gate 7
+measures. A per-branch epoch in the branch ref or commit object would store
+correctly, but that is one value per branch, not per entry.
+
+The general rule, since this will recur: **everything inside a CAS object is
+content and is hashed.** Generation is per-inode mutation history, not content,
+so no field placement inside an immutable object fixes it. **Phase 3's inode
+table owns it as runtime state** — FUSE generation guards nodeid reuse and never
+needs to survive a restart, since every guest nodeid is invalid after one.
 
 Version detection: v1 bodies begin with `count_u32` little-endian. Reading
 `b"AVT2"` as an LE u32 gives 0x32545641 = 843,468,353 entries, which at a 39-byte
@@ -376,8 +400,9 @@ test that would have caught all three format gaps.
 **Test 6 — property tests.** `proptest` over random tree shapes: serialize →
 deserialize → serialize is a fixpoint; hash equality iff tree equality.
 
-CI runs 1–4 and 6 on every commit. Test 5 needs a downloaded rootfs, so it runs
-nightly or on demand.
+CI runs 1–4 and 6 on every commit. Test 5 is the one that would have caught all
+three format gaps, so run it on every commit against a small fixture rootfs and
+nightly against a full downloaded one.
 
 ### Error handling
 
@@ -474,9 +499,12 @@ tests/
    xattrs, and device numbers preserved.
 4. The fuzz target survives a soak with no panic and no OOM.
 5. C++ reads v2 stores.
-6. `#![deny(...)]` lints hold on the serialization module with no
+6. **Mutation changes the tree hash**: mutating any entry — content, mode, owner,
+   or attrs — produces a different root hash, and an unchanged tree re-serializes
+   to the same hash. No field is excluded from the hash.
+7. `#![deny(...)]` lints hold on the serialization module with no
    `#[allow]` escapes.
-7. `cargo test`, `cargo clippy -- -D warnings`, and the existing C++ suite all
+8. `cargo test`, `cargo clippy -- -D warnings`, and the existing C++ suite all
    pass.
 
 Not required to exit: any FUSE surface, any `RafsSuper` integration, any guest.
@@ -497,28 +525,30 @@ Ordered by risk:
 2. **v1 byte-exactness** — mechanical but unforgiving. The `ZERO_HASH` skip rule
    and byte-wise name sorting are the two most likely misses. Diagnosed by
    comparing bodies, not hashes.
-3. **Non-UTF-8 paths** — a Rust-specific hazard with no C++ counterpart. Choosing
+3. **Mutable state in immutable objects** — the trap the generation counter fell
+   into, and it will recur. `write_object` discards the body on a dedup hit, so
+   any field not covered by the hash can never be updated once the hash exists.
+   Rule: everything in a CAS object is content and is hashed; per-inode or
+   per-session state lives in the inode table or the branch ref.
+4. **Non-UTF-8 paths** — a Rust-specific hazard with no C++ counterpart. Choosing
    `Vec<u8>`/`OsStr` at the interface boundary on day one avoids a painful later
    refactor.
-4. **Vendored-crate build friction** — Nydus crates have feature flags
+5. **Vendored-crate build friction** — Nydus crates have feature flags
    (`virtiofs`, `block-device`, `block-nbd`, `fusedev`) whose interactions are not
    all exercised upstream. Budget time for feature-flag archaeology.
-5. **Two-implementation drift** — bounded by conformance tests running on every
+6. **Two-implementation drift** — bounded by conformance tests running on every
    commit, plus the C++ v2 reader keeping both sides honest.
 
 ## Open questions
 
-None blocking. Two to decide during implementation:
+**`link_group` derivation.** The spec derives it as
+`blake3("linkgroup" || first_path_in_sort_order)`, which is deterministic but
+*unstable*: adding a lexicographically-earlier path to a group changes the id.
+Decide before implementing — a content-hash-plus-disambiguator or a recorded
+random id both avoid this.
 
-- Whether `link_group` derivation should hash the first path in sort order (chosen
-  above, deterministic) or use a random id recorded per group (simpler to mutate
-  when paths are added). The former is preferred for reproducibility; revisit if
-  adding a link to an existing group proves awkward.
-- Whether the attrs block should also carry ownership (`uid`/`gid`). The current
-  `WorkingTreeEntry` has `mode` but no owner, which a rootfs also needs. This is a
-  real gap of the same family as the other three — decide during Phase 2 whether
-  to add `uid_u32`/`gid_u32` to the entry record (they are near-universal, so
-  side-tabling them wastes a hash) or to the attrs block. Recommendation: entry
-  record, since a rootfs has many non-root-owned files and the common-path argument
-  for side-tabling does not apply.
+**xattr survival through RAFS is inferred, not measured** — the Phase 0 fixture
+could not plant `security.capability` without root. Cheap to close, and should be
+closed before the v2 encoding is frozen, since it is the one gap whose
+representation is unverified.
 

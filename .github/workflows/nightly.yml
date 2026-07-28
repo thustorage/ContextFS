@@ -1,0 +1,32 @@
+name: nightly
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+jobs:
+  rust-nightly:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init thirdparty/nydus
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl pkg-config attr docker.io
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - name: Build oracles
+        run: |
+          cmake -B build -DAGENTVFS_EBPF=OFF -DAGENTVFS_LDPRELOAD=ON
+          cmake --build build --target cas-digest -j
+          scripts/vendor/build-nydus-tools.sh
+      - name: Full rootfs round-trip (test 5, full fixture)
+        run: |
+          docker create --name nx ubuntu:24.04 true
+          docker export nx | tar -x --xattrs --xattrs-include='*' -C /tmp --one-top-level=rootfs
+          docker rm nx
+          AGENTVFS_ROOTFS_PATH=/tmp/rootfs cargo test -p agentvfs --test rootfs_roundtrip -- --nocapture
+        env:
+          # Absolute path: cargo test runs test binaries with cwd = package dir.
+          CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
+      - name: Fuzz soak (15 min)
+        run: |
+          cargo install cargo-fuzz
+          cd src/agentvfs && cargo +nightly fuzz run deserialize_tree -- -max_total_time=900 -timeout=5

@@ -158,3 +158,36 @@ jobs:
         run: |
           bash tests/system/test_macos_e2e.sh
           bash tests/system/macos/test_workspace_cli.sh
+
+  rust-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Checkout nydus submodule (reference for re-sync check)
+        run: git submodule update --init thirdparty/nydus
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl pkg-config libfuse3-dev attr
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@1.94.0
+      - name: Vendor re-sync check
+        run: scripts/vendor/check-nydus-sync.sh
+      - name: Build C++ cas-digest oracle
+        run: cmake -B build -DAGENTVFS_EBPF=OFF -DAGENTVFS_LDPRELOAD=ON && cmake --build build --target cas-digest -j
+      - name: Build nydus-image tool
+        run: scripts/vendor/build-nydus-tools.sh
+      - name: cargo build
+        run: cargo build --workspace
+      - name: cargo test
+        run: cargo test --workspace
+        env:
+          # Absolute paths: `cargo test` runs each test binary with cwd set to
+          # the package dir (src/agentvfs), not the repo root, so relative paths
+          # here would resolve to src/agentvfs/<path> and fail with NotFound.
+          CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
+          NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
+      - name: clippy
+        run: cargo clippy --workspace -- -D warnings

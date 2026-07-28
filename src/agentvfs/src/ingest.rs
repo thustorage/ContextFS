@@ -425,8 +425,10 @@ fn read_xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         return Ok(Vec::new());
     }
     let mut list_buf = vec![0u8; size as usize];
-    // Read pass: may race with concurrent xattr changes; if the returned size
-    // differs from the probe, retry once at the new size (ERANGE-safe).
+    // Single read pass at the probed size. There is no ERANGE retry loop:
+    // the snapshot model assumes a quiescent tree, so a concurrent xattr
+    // mutation between probe and read is a caller error (and `got` may then
+    // be short or overlong, truncated to `got` below).
     let got = unsafe { libc::llistxattr(cpath.as_ptr(), list_buf.as_mut_ptr() as *mut _, list_buf.len()) };
     if got < 0 {
         return Err(io_from_errno("llistxattr read"));
@@ -464,9 +466,10 @@ fn read_xattrs(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 /// Turn a failed libc syscall (`errno` set) into a `CasError::Io` carrying the
 /// OS error string. `what` names the call for the message.
 fn io_from_errno(what: &str) -> CasError {
+    let e = std::io::Error::last_os_error();
     CasError::Io(std::io::Error::new(
-        std::io::Error::last_os_error().kind(),
-        format!("ingest_v2: {what} failed: {}", std::io::Error::last_os_error()),
+        e.kind(),
+        format!("ingest_v2: {what} failed: {e}"),
     ))
 }
 

@@ -52,12 +52,14 @@ impl ObjectStore {
             std::fs::create_dir_all(self.root.join(d))?;
         }
         let ver = self.root.join("version");
-        if !ver.exists() {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&ver)?;
-            f.write_all(b"1\n")?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ver)
+        {
+            Ok(mut f) => f.write_all(b"1\n")?,
+            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
         Ok(())
     }

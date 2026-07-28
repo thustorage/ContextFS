@@ -80,7 +80,7 @@ pub fn serialize_tree_v2(children: &[(Vec<u8>, Entry)]) -> Vec<u8> {
 /// v2, otherwise v1.
 ///
 /// Rationale (carried per spec): a v1 body begins with `count_u32`. Reading
-/// the magic `b"AVT2"` as a little-endian u32 yields 843,468,353 entries,
+/// the magic `b"AVT2"` as a little-endian u32 yields 844,387,905 entries,
 /// which at a 39-byte minimum per entry would need a ~32 GiB tree object —
 /// physically unrepresentable. The magic is therefore an unambiguous
 /// discriminator; it is compared as LITERAL BYTES, never as an integer.

@@ -1,2 +1,13 @@
-//! AgentVFS Rust core. Phase 2 fills this in; see
-//! docs/superpowers/plans/2026-07-28-agentvfs-rust-core-phase1-2.md.
+//! AgentVFS Rust core: content-addressed store, working tree, tree
+//! serialization. Ports src/cas/{hash,object_store,working_tree,tree_serialize}
+//! to Rust per docs/superpowers/specs/2026-07-28-agentvfs-rust-core-design.md.
+//!
+//! Unix-only: path keys are raw bytes (Vec<u8>) because Linux filenames are
+//! not necessarily UTF-8.
+#![cfg(unix)]
+
+pub mod error;
+pub mod hash;
+
+pub use error::{CasError, Result};
+pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};

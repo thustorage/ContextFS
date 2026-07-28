@@ -6,6 +6,10 @@ rust-version = "1.94.0"
 license = "Apache-2.0"
 description = "Writable, branchable, checkpointable CAS layer (Rust core)"
 
+[[bin]]
+name = "cas_digest"
+path = "src/bin/cas_digest.rs"
+
 [dependencies]
 blake3 = "1"
 libc = "0.2"

@@ -43,14 +43,22 @@ impl ObjectStore {
     pub fn init_layout(&self) -> Result<()> {
         // Mirror object_store.cpp:92-122: root, objects/, tmp/, refs/,
         // telemetry/, then version file "1\n" with create_new (O_EXCL).
+        // C++ uses fs::create_directory (no error if dir exists) and
+        // O_CREAT|O_EXCL on the version file but IGNORES a -1/EEXIST return,
+        // so a re-init on an existing store is a silent no-op. create_dir_all
+        // matches the dir behavior; the version file write is only attempted
+        // when the file does not yet exist, matching C++'s "fd >= 0" guard.
         for d in ["objects", "tmp", "refs", "telemetry"] {
             std::fs::create_dir_all(self.root.join(d))?;
         }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.root.join("version"))?;
-        f.write_all(b"1\n")?;
+        let ver = self.root.join("version");
+        if !ver.exists() {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ver)?;
+            f.write_all(b"1\n")?;
+        }
         Ok(())
     }
 

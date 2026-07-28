@@ -497,6 +497,14 @@ if(NOT MSVC)
 endif()
 target_compile_features(agentvfs-ctl PRIVATE cxx_std_17)
 
+# ── cas-digest conformance oracle ───────────────────────────────────
+add_executable(cas-digest src/cas/digest_main.cpp)
+target_link_libraries(cas-digest PRIVATE cas_core)
+if(NOT MSVC)
+    target_compile_options(cas-digest PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+target_compile_features(cas-digest PRIVATE cxx_std_17)
+
 # ── install rules ───────────────────────────────────────────────────
 include(GNUInstallDirs)
 if(LINUX)

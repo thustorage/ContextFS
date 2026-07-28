@@ -10,3 +10,9 @@
 [submodule "thirdparty/firecracker"]
 	path = thirdparty/firecracker
 	url = https://github.com/firecracker-microvm/firecracker
+[submodule "thirdparty/nydus"]
+	path = thirdparty/nydus
+	url = https://github.com/dragonflyoss/nydus
+[submodule "thirdparty/dragonfly"]
+	path = thirdparty/dragonfly
+	url = https://github.com/dragonflyoss/dragonfly

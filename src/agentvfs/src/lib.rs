@@ -6,6 +6,7 @@
 //! not necessarily UTF-8.
 #![cfg(unix)]
 
+pub mod attrs;
 pub mod error;
 pub mod hash;
 pub mod ingest;
@@ -13,11 +14,15 @@ pub mod object_store;
 pub mod tree_serialize;
 pub mod working_tree;
 
+pub use attrs::{
+    decode_attrs_block, encode_attrs_block, read_attrs_block, write_attrs_block, AttrsBlock,
+};
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 pub use ingest::{encode_mode_v1, ingest_v1};
 pub use object_store::{BlobHandle, BLOB_PAYLOAD_OFFSET, ObjectStore};
 pub use tree_serialize::{
-    deserialize_tree_entries, rebuild_working_tree, serialize_tree_v1, serialize_working_tree_v1,
+    deserialize_tree_entries, rebuild_working_tree, serialize_tree_v1, serialize_tree_v2,
+    serialize_working_tree_v1, serialize_working_tree_v2,
 };
 pub use working_tree::{Entry, EntryKind, WorkingTree};

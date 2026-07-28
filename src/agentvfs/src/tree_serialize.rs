@@ -36,9 +36,51 @@ pub fn serialize_tree_v1(children: &[(Vec<u8>, Entry)]) -> Vec<u8> {
     buf
 }
 
+/// v2 tree body encoder. Layout (magic is LITERAL BYTES):
+/// `b"AVT2"` || version_u32_le(2) || count_u32_le || per entry (sorted by name):
+/// name_len_u16 || name || mode_u32 || uid_u32 || gid_u32 || kind_u8 ||
+/// flags_u8 || hash_32 || [attrs_hash_32 iff flags bit0].
+///
+/// The flags byte carries a single bit today: bit0 = an attrs side-table is
+/// attached (attrs_hash follows). Reserved bits are written zero.
+pub fn serialize_tree_v2(children: &[(Vec<u8>, Entry)]) -> Vec<u8> {
+    let mut sorted: Vec<&(Vec<u8>, Entry)> = children.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"AVT2");
+    buf.extend_from_slice(&2u32.to_le_bytes());
+    buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    for (name, e) in sorted {
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&e.mode.to_le_bytes());
+        buf.extend_from_slice(&e.uid.to_le_bytes());
+        buf.extend_from_slice(&e.gid.to_le_bytes());
+        buf.push(e.kind as u8);
+        let flags: u8 = if e.attrs.is_some() { 0x01 } else { 0x00 };
+        buf.push(flags);
+        buf.extend_from_slice(&e.hash.0);
+        if let Some(ah) = e.attrs {
+            buf.extend_from_slice(&ah.0);
+        }
+    }
+    buf
+}
+
+/// Dispatches on the magic literal bytes: a body beginning with `b"AVT2"` is
+/// v2, otherwise v1.
+///
+/// Rationale (carried per spec): a v1 body begins with `count_u32`. Reading
+/// the magic `b"AVT2"` as a little-endian u32 yields 843,468,353 entries,
+/// which at a 39-byte minimum per entry would need a ~32 GiB tree object —
+/// physically unrepresentable. The magic is therefore an unambiguous
+/// discriminator; it is compared as LITERAL BYTES, never as an integer.
 pub fn deserialize_tree_entries(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
-    // v2 dispatch lands here in Task 12 (magic b"AVT2").
-    deserialize_tree_entries_v1(body)
+    if body.first_chunk::<4>() == Some(b"AVT2") {
+        deserialize_tree_entries_v2(body)
+    } else {
+        deserialize_tree_entries_v1(body)
+    }
 }
 
 fn deserialize_tree_entries_v1(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
@@ -89,6 +131,98 @@ fn deserialize_tree_entries_v1(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
     Ok(out)
 }
 
+/// Maps a serialized kind byte to `EntryKind`. Shared by the v1/v2 readers so
+/// the v2 special kinds (Device/Fifo/Socket) resolve identically everywhere.
+/// Returns `None` for an unknown discriminant (caller raises `Corrupt`).
+fn kind_from_u8(b: u8) -> Option<EntryKind> {
+    match b {
+        0 => Some(EntryKind::Blob),
+        1 => Some(EntryKind::Tree),
+        2 => Some(EntryKind::Symlink),
+        3 => Some(EntryKind::Deleted),
+        4 => Some(EntryKind::Device),
+        5 => Some(EntryKind::Fifo),
+        6 => Some(EntryKind::Socket),
+        _ => None,
+    }
+}
+
+/// Strict v2 reader. Validates the `b"AVT2"` literal magic and `version == 2`,
+/// then walks `count` entries with full bounds checking. An attrs_hash is read
+/// iff the flags byte's bit0 is set; reserved flag bits are tolerated (forward
+/// compat) but currently always zero. Unknown kind bytes are `Corrupt`.
+fn deserialize_tree_entries_v2(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        if *pos + n > body.len() {
+            return Err(CasError::Corrupt("tree body truncated".into()));
+        }
+        let s = body.get(*pos..*pos + n).ok_or_else(|| {
+            CasError::Corrupt("tree body truncated".into())
+        })?;
+        *pos += n;
+        Ok(s)
+    };
+    // Magic already matched by the dispatcher; re-assert as literal bytes for
+    // defense-in-depth (a future caller could invoke this reader directly).
+    let magic = take(&mut pos, 4)?;
+    if magic != b"AVT2" {
+        return Err(CasError::Corrupt("tree body: bad magic".into()));
+    }
+    let version = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
+        CasError::Corrupt("tree version field".into())
+    })?);
+    if version != 2 {
+        return Err(CasError::Corrupt(format!(
+            "tree body: unsupported version {version}"
+        )));
+    }
+    let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
+        CasError::Corrupt("tree count field".into())
+    })?);
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().map_err(|_| {
+            CasError::Corrupt("name_len field".into())
+        })?) as usize;
+        let name = take(&mut pos, name_len)?.to_vec();
+        let mode = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
+            CasError::Corrupt("mode field".into())
+        })?);
+        let uid = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
+            CasError::Corrupt("uid field".into())
+        })?);
+        let gid = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
+            CasError::Corrupt("gid field".into())
+        })?);
+        let kind = match take(&mut pos, 1)?.first() {
+            Some(k) => kind_from_u8(*k).ok_or_else(|| {
+                CasError::Corrupt(format!("unknown entry kind {k}"))
+            })?,
+            None => return Err(CasError::Corrupt("tree body truncated".into())),
+        };
+        let flags = match take(&mut pos, 1)?.first() {
+            Some(f) => *f,
+            None => return Err(CasError::Corrupt("tree body truncated".into())),
+        };
+        let mut h = [0u8; 32];
+        h.copy_from_slice(take(&mut pos, 32)?);
+        // bit0 = attrs present; reserved bits tolerated (forward compat).
+        let attrs = if flags & 0x01 != 0 {
+            let mut ah = [0u8; 32];
+            ah.copy_from_slice(take(&mut pos, 32)?);
+            Some(Hash(ah))
+        } else {
+            None
+        };
+        out.push((name, Entry { kind, hash: Hash(h), mode, uid, gid, attrs }));
+    }
+    if pos != body.len() {
+        return Err(CasError::Corrupt("trailing bytes after tree entries".into()));
+    }
+    Ok(out)
+}
+
 /// Serializes a `WorkingTree` into a tree-object DAG rooted at the returned
 /// hash. Ports `tree_serialize.cpp:65-158`.
 ///
@@ -104,9 +238,74 @@ pub fn serialize_working_tree_v1(
     written_hashes: &mut Vec<Hash>,
     referenced_leaf_hashes: Option<&mut Vec<Hash>>,
 ) -> Result<Hash> {
+    serialize_working_tree_impl(
+        wt,
+        store,
+        written_hashes,
+        referenced_leaf_hashes,
+        Version::V1,
+    )
+}
+
+/// v2 serialize. Same collection/patching skeleton as v1 (factored into
+/// `serialize_working_tree_impl`); only the per-dir body encoder differs — the
+/// v2 encoder additionally writes uid/gid and the flags/attrs fields, which it
+/// reads from each `Entry`. The skip rule is unchanged (Blob/Symlink only), so
+/// special kinds (Device/Fifo/Socket) carrying ZERO_HASH serialize normally.
+pub fn serialize_working_tree_v2(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    written_hashes: &mut Vec<Hash>,
+    referenced_leaf_hashes: Option<&mut Vec<Hash>>,
+) -> Result<Hash> {
+    serialize_working_tree_impl(
+        wt,
+        store,
+        written_hashes,
+        referenced_leaf_hashes,
+        Version::V2,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Version {
+    V1,
+    V2,
+}
+
+impl Version {
+    /// The body encoder for this format version. Both sort children by name
+    /// (unsigned byte compare) internally; v2 adds uid/gid/kind/flags/hash and
+    /// the optional attrs_hash per entry.
+    fn encode(self, children: &[(Vec<u8>, Entry)]) -> Vec<u8> {
+        match self {
+            Version::V1 => serialize_tree_v1(children),
+            Version::V2 => serialize_tree_v2(children),
+        }
+    }
+}
+
+/// Shared walk for both format versions. Ports `tree_serialize.cpp:65-158`.
+///
+/// Layout: collect every (parent_vpath → children) pair into `dirs`; every
+/// Tree path is added even when childless so empty directories survive. Dirs
+/// are processed deepest-first so each Tree child's hash can be patched from
+/// the already-computed child-tree hash before that directory's body is
+/// written. Children are sorted by unsigned byte compare on name inside the
+/// chosen encoder, matching the C++ `std::string` ordering. The only per-
+/// version difference is the encoder (`serialize_tree_v1` vs
+/// `serialize_tree_v2`); the skip rule, dir collection, deepest-first
+/// processing, and empty-root fallback are identical.
+fn serialize_working_tree_impl(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    written_hashes: &mut Vec<Hash>,
+    referenced_leaf_hashes: Option<&mut Vec<Hash>>,
+    version: Version,
+) -> Result<Hash> {
     // dirs: parent_vpath → Vec<(name, entry)>. BTreeMap<Vec<u8>> matches the
     // C++ std::map<std::string> unsigned-byte ordering, though ordering here is
-    // only used to derive dir_paths; the per-dir sort happens in serialize_tree_v1.
+    // only used to derive dir_paths; the per-dir sort happens in the encoder.
     let mut dirs: std::collections::BTreeMap<Vec<u8>, Vec<(Vec<u8>, Entry)>> =
         std::collections::BTreeMap::new();
 
@@ -116,7 +315,10 @@ pub fn serialize_working_tree_v1(
     // under its parent vpath (tree_serialize.cpp:73-98).
     wt.for_each_including_deleted(&mut |path, entry| {
         // Skip rule (:73-77): never-materialized Blob/Symlink entries are
-        // dropped. Tombstones (Deleted) and Tree entries pass through.
+        // dropped. Tombstones (Deleted) and Tree entries pass through. Special
+        // kinds (Device/Fifo/Socket) legitimately carry ZERO_HASH and are NOT
+        // skipped — the skip rule is Blob/Symlink ONLY (v2 roundtrip asserts
+        // all 8 entries survive, including the special files).
         if (entry.kind == EntryKind::Blob || entry.kind == EntryKind::Symlink)
             && entry.hash == ZERO_HASH
         {
@@ -205,8 +407,10 @@ pub fn serialize_working_tree_v1(
         }
         // Encode and write. The C++ uses ZERO_HASH as a write-failure sentinel
         // with a side-channel error string; the Rust ObjectStore returns
-        // Result<Hash>, so just propagate the error.
-        let body = serialize_tree_v1(children);
+        // Result<Hash>, so just propagate the error. The encoder is selected by
+        // `version`; v2's body additionally carries uid/gid/flags/attrs, but
+        // the walk itself is identical.
+        let body = version.encode(children);
         let h = store.write_tree(&body)?;
         written_hashes.push(h);
         dir_hashes.insert(dir.clone(), h);
@@ -217,7 +421,7 @@ pub fn serialize_working_tree_v1(
     if let Some(root_hash) = dir_hashes.get(b"/".as_slice()) {
         Ok(*root_hash)
     } else {
-        let body = serialize_tree_v1(&[]);
+        let body = version.encode(&[]);
         let h = store.write_tree(&body)?;
         written_hashes.push(h);
         Ok(h)
@@ -318,6 +522,7 @@ pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attrs::write_attrs_block;
     use crate::object_store::ObjectStore;
     use crate::working_tree::{Entry, EntryKind, WorkingTree};
     use crate::hash::{object_hash, Hash, ZERO_HASH};
@@ -497,4 +702,134 @@ mod tests {
     }
 
     use std::collections::BTreeMap;
+
+    // ---- v2 (task 12) ----
+
+    fn blob2(attrs: Option<Hash>) -> Entry {
+        Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"c"),
+                mode: 0o100644, uid: 1000, gid: 100, attrs }
+    }
+
+    #[test]
+    fn v2_roundtrip_with_uid_gid_attrs_special_kinds() {
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        // file with three xattrs (attrs block in CAS)
+        let ah = write_attrs_block(&s, &crate::attrs::AttrsBlock {
+            xattrs: vec![
+                (b"user.one".to_vec(), b"1".to_vec()),
+                (b"user.two".to_vec(), b"22".to_vec()),
+                (b"security.capability".to_vec(), vec![1, 0, 0, 2, 0, 0x20]),
+            ],
+            device: None, link_group: None,
+        }).unwrap();
+        wt.upsert(b"/bin/ping", blob2(Some(ah)));
+        // intermediate dirs must exist as Tree entries — serialize only
+        // patches hashes for Tree entries present in the tree; an uninserted
+        // parent would orphan the whole subtree (C++ behaves identically).
+        wt.upsert(b"/bin", tree_e());
+        wt.upsert(b"/run", tree_e());
+        // special files
+        wt.upsert(b"/dev", tree_e());
+        let dev_attrs = write_attrs_block(&s, &crate::attrs::AttrsBlock {
+            xattrs: vec![], device: Some((1, 3)), link_group: None }).unwrap();
+        wt.upsert(b"/dev/null", Entry { kind: EntryKind::Device, hash: ZERO_HASH,
+            mode: 0o20666, uid: 0, gid: 0, attrs: Some(dev_attrs) });
+        wt.upsert(b"/dev/loop0", Entry { kind: EntryKind::Device, hash: ZERO_HASH,
+            mode: 0o60660, uid: 0, gid: 6, attrs: Some(write_attrs_block(&s,
+                &crate::attrs::AttrsBlock { xattrs: vec![], device: Some((7, 0)), link_group: None }).unwrap()) });
+        wt.upsert(b"/run/fifo", Entry { kind: EntryKind::Fifo, hash: ZERO_HASH,
+            mode: 0o10644, uid: 0, gid: 0, attrs: None });
+        wt.upsert(b"/run/sock", Entry { kind: EntryKind::Socket, hash: ZERO_HASH,
+            mode: 0o140755, uid: 0, gid: 0, attrs: None });
+        let mut written = Vec::new();
+        let root = serialize_working_tree_v2(&wt, &s, &mut written, None).unwrap();
+        // magic + version at the head of the root tree object
+        let body = s.read_tree(&root).unwrap();
+        assert_eq!(&body[0..4], b"AVT2");
+        assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 2);
+        // rebuild and compare entry-for-entry
+        let rebuilt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
+        let ping = rebuilt.lookup(b"/bin/ping").unwrap();
+        assert_eq!((ping.uid, ping.gid), (1000, 100));
+        let attrs = crate::attrs::read_attrs_block(&s, &ping.attrs.unwrap()).unwrap();
+        assert_eq!(attrs.xattrs.len(), 3);
+        let null = rebuilt.lookup(b"/dev/null").unwrap();
+        assert_eq!(null.kind, EntryKind::Device);
+        assert_eq!(crate::attrs::read_attrs_block(&s, &null.attrs.unwrap()).unwrap().device, Some((1, 3)));
+        assert_eq!(rebuilt.lookup(b"/run/fifo").unwrap().kind, EntryKind::Fifo);
+        assert_eq!(rebuilt.lookup(b"/run/sock").unwrap().kind, EntryKind::Socket);
+        // special files carry ZERO_HASH but are NOT skipped (skip rule is Blob/Symlink only)
+        let mut n = 0;
+        rebuilt.for_each_including_deleted(&mut |_, _| n += 1);
+        assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn v2_determinism_insertion_order_independent() {
+        // Test 4: same logical tree, two insertion orders -> same hash.
+        let (_d, s) = tmp();
+        let mk = |order: &[&[u8]]| {
+            let wt = WorkingTree::new();
+            wt.set_base(Default::default());
+            for p in order {
+                wt.upsert(p, blob2(None));
+            }
+            let mut w = Vec::new();
+            serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap()
+        };
+        assert_eq!(
+            mk(&[b"/a", b"/b", b"/c", b"/d"]),
+            mk(&[b"/d", b"/c", b"/b", b"/a"]),
+        );
+    }
+
+    #[test]
+    fn mutation_changes_root_hash_and_unchanged_tree_reserializes_identically() {
+        // Phase 2 exit criterion 6: no field is excluded from the hash.
+        let (_d, s) = tmp();
+        let base = |mode: u32, uid: u32, attrs: Option<Hash>| {
+            let wt = WorkingTree::new();
+            wt.set_base(Default::default());
+            wt.upsert(b"/f", Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"c"),
+                                     mode, uid, gid: 0, attrs });
+            wt
+        };
+        let root_of = |wt: &WorkingTree| {
+            let mut w = Vec::new();
+            serialize_working_tree_v2(wt, &s, &mut w, None).unwrap()
+        };
+        let r0 = root_of(&base(0o100644, 0, None));
+        assert_eq!(r0, root_of(&base(0o100644, 0, None)), "unchanged tree, same hash");
+        assert_ne!(r0, root_of(&base(0o100755, 0, None)), "mode is hashed");
+        assert_ne!(r0, root_of(&base(0o100644, 1, None)), "uid is hashed");
+        let ah = write_attrs_block(&s, &crate::attrs::AttrsBlock {
+            xattrs: vec![(b"user.x".to_vec(), b"y".to_vec())], device: None, link_group: None }).unwrap();
+        assert_ne!(r0, root_of(&base(0o100644, 0, Some(ah))), "attrs are hashed");
+        // content mutation
+        let wt = base(0o100644, 0, None);
+        wt.upsert(b"/f", Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"different"),
+                                 mode: 0o100644, uid: 0, gid: 0, attrs: None });
+        assert_ne!(r0, root_of(&wt), "content is hashed");
+    }
+
+    #[test]
+    fn v1_reader_untouched_and_v2_magic_dispatch() {
+        // v1 bodies still read (migration: read both, write v2)
+        let kids = vec![(b"a".to_vec(), blob(0o100644))];
+        let v1_body = serialize_tree_v1(&kids);
+        let entries = deserialize_tree_entries(&v1_body).unwrap();
+        assert_eq!(entries.len(), 1);
+        // a v2 body dispatches to the v2 reader
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        wt.upsert(b"/f", blob2(None));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let body = s.read_tree(&root).unwrap();
+        assert_eq!(deserialize_tree_entries(&body).unwrap().len(), 1);
+    }
 }

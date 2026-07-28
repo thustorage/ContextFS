@@ -30,6 +30,11 @@ pub enum EntryKind {
     Tree = 1,
     Symlink = 2,
     Deleted = 3,
+    // v2 extended kinds (task 12). Special files carry ZERO_HASH legitimately
+    // and are NOT subject to the v1 skip rule (Blob/Symlink only).
+    Device = 4,
+    Fifo = 5,
+    Socket = 6,
 }
 
 /// `uid`/`gid`/`attrs` are v2 fields; v1 paths keep `0/0/None` (deviation 2).

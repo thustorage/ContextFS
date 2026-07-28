@@ -8,6 +8,8 @@
 
 pub mod error;
 pub mod hash;
+pub mod object_store;
 
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
+pub use object_store::{BlobHandle, BLOB_PAYLOAD_OFFSET, ObjectStore};

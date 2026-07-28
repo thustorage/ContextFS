@@ -133,7 +133,7 @@ Caveat: `vuf_is_internal_migration` returns `true` unconditionally with a `TODO`
 for external migration (line 355). Only the internal (through-QEMU) path is
 exercised.
 
-### Nydus: transport present, device-state absent
+### Nydus: transport present, device-state unimplemented
 
 Pinned at `e3190057` (2026-07-26).
 
@@ -164,13 +164,54 @@ Present and reusable:
 
 Absent:
 
-- **No `VHOST_USER_SET_DEVICE_STATE_FD` support.** Grep for `DEVICE_STATE` across
-  `src/bin/nydusd/virtiofs.rs` and `service/src/` returns nothing. `vhost` 0.15.0
-  and `vhost-user-backend` 0.21.0 are pinned; whether they expose the callback
-  must be checked at spike time.
+- **No `VHOST_USER_SET_DEVICE_STATE_FD` support in nydusd.** Grep for
+  `DEVICE_STATE` across `src/bin/nydusd/virtiofs.rs` and `service/src/` returns
+  nothing, and `virtiofs.rs:167` advertises only
+  `VhostUserProtocolFeatures::MQ | BACKEND_REQ`. This is a nydusd gap, not a
+  dependency gap — see below.
 - No writable CAS layer. `service/src/fs_service.rs:296-370` composes
   `OverlayFs(upper = PassthroughFs(host dir), lower = [Rafs])`. The upper is a
   plain host directory: no CAS, no checkpoint, no branch, no rollback.
+
+### The pinned crates already expose device state (Phase 0 Q3: answered)
+
+Checked against the crates pinned in `thirdparty/nydus/Cargo.lock`, downloaded and
+read at their exact versions.
+
+`vhost 0.15.0`:
+
+- `SET_DEVICE_STATE_FD = 42`, `CHECK_DEVICE_STATE = 43`
+  (`src/vhost_user/message.rs:168,171`);
+- `VhostUserProtocolFeatures::DEVICE_STATE = 0x0008_0000` (`message.rs:436`);
+- `VhostTransferStateDirection` (SAVE/LOAD) and `VhostTransferStatePhase`
+  (STOPPED) enums with validation (`message.rs:919,930`).
+
+`vhost-user-backend 0.21.0`:
+
+- `VhostUserBackend::set_device_state_fd(&self, direction, phase, file) ->
+  Result<Option<File>>` and `check_device_state(&self) -> Result<()>`
+  (`src/backend.rs:160,177`), both with **default implementations returning
+  `ErrorKind::Unsupported`** — which is exactly why nydusd compiles today without
+  them;
+- request routing already wired in `src/handler.rs:660,671`;
+- blanket forwarding impls for `Arc<T>`, `Mutex<T>`, `RwLock<T>` wrappers
+  (`backend.rs:402,492,584`) — so the existing `Arc<Mutex<VhostUserFsBackend>>`
+  shape needs no restructuring.
+
+The trait doc states the contract precisely: "this function must not block during
+transfer, i.e. I/O to/from `file` must be done outside of this function."
+
+**No patch to any dependency is required.** Track A's snapshot work is: override
+two defaulted trait methods, add `DEVICE_STATE` to the advertised
+`protocol_features`, and serialize AgentVFS state to the passed fd off the request
+path. This is the single largest scope reduction of this revision — the cost line
+in the Track A/B table moves from "unproven protocol work in a pinned dependency"
+to "implement a documented trait method."
+
+The remaining unknown is not capability but **content**: what exactly must be
+serialized (inode table, handle table, dirty `WorkingTree` delta, in-flight
+requests) and whether QEMU's internal-migration-only path
+(`vuf_is_internal_migration` hardcoded `true`) covers the fork use case.
 
 The dependency stack is `fuse-backend-rs 0.14.0`, `vhost 0.15.0`,
 `vhost-user-backend 0.21.0`, `virtio-queue 0.17.0`, `vm-memory =0.17.1`. Nydus
@@ -367,23 +408,26 @@ guest-facing parse path and forfeits the main safety argument.
 
 ## Snapshot: Two Tracks, One Gate
 
-QEMU supports vhost-user-fs migration; Nydus's backend does not implement
-device-state transfer. That gap is the decision point.
+QEMU supports vhost-user-fs migration and the pinned crates expose device-state
+transfer; nydusd simply does not implement the two trait methods. The decision
+point is therefore no longer "is the protocol reachable" but "which snapshot
+mechanism, and at what semantic cost."
 
 ### Track A — virtio-fs, semantics-first
 
 AgentVFS as the writable `FileSystem` in nydusd. File-granular branch,
 checkpoint, and rollback, visible to a running guest.
 
-Snapshot requires implementing `VHOST_USER_SET_DEVICE_STATE_FD` and
-`VHOST_USER_CHECK_DEVICE_STATE` in the nydusd backend: serialize inode table,
-open handles, branch id, and dirty state; restore on the far side.
-`fuse-backend-rs`'s `persist` feature and `Vfs::save_to_bytes` are a starting
-point. Whether `vhost-user-backend 0.21.0` exposes the callback is an open
-question for the spike.
+Snapshot means overriding `set_device_state_fd` and `check_device_state` on the
+nydusd backend and adding `DEVICE_STATE` to its advertised `protocol_features`:
+serialize inode table, open handles, branch id, and dirty state; restore on the
+far side. `fuse-backend-rs`'s `persist` feature and `Vfs::save_to_bytes` are a
+starting point. The trait requires transfer I/O to happen off the request path.
 
 Keeps: file granularity, guest-visible rollback, CAS dedup at file level.
-Risks: device-state implementation is unproven; live cache invalidation unproven.
+Risks: state *content* is undefined (which structures, and how in-flight requests
+are drained); QEMU exercises only the internal-migration path; live cache
+invalidation unproven. The protocol plumbing itself is no longer a risk.
 
 ### Track B — block device, snapshot-first
 
@@ -409,11 +453,13 @@ satisfy. What the gate decides is which *cost* you pay to get it:
 | Sandbox fork (memory + fs) | required | required |
 | File-granular fs branch | yes | no — block-level |
 | Guest-visible live rollback | yes, if Gate 5 passes | no — swap the device |
-| Snapshot mechanism | must implement device-state | works today |
+| Snapshot mechanism | implement 2 defaulted trait methods | works today |
 | Firecracker | needs a new virtio device | near-free |
 
 Write down, before starting, which cost is acceptable. Phase 0 and Phase 5 supply
-the evidence. If Track A's device-state work proves infeasible, Track B still
+the evidence. Q3's answer tilts the gate toward Track A: its snapshot cost dropped
+from unproven protocol work to implementing a documented trait. If Track A's
+device-state work nonetheless proves infeasible, Track B still
 delivers sandbox fork with weaker filesystem semantics — that is a real fallback,
 not a failure. If *neither* track forks a sandbox, the project has failed its
 central claim (see Failure Conditions).
@@ -457,11 +503,14 @@ project:
    guest's back; read it from the guest under each cache mode. `cache=none`
    cripples mmap, which is required to exec binaries, so caching is not optional.
    This is the live-rollback question, and it gates Track A.
-3. **Can the backend implement device state?** Inspect `vhost 0.15.0` /
-   `vhost-user-backend 0.21.0` for `SET_DEVICE_STATE_FD` support. If the crates
-   do not expose it, cost the patch.
+3. ~~**Can the backend implement device state?**~~ **Answered** — yes, with no
+   dependency patch. `vhost-user-backend 0.21.0` exposes
+   `set_device_state_fd`/`check_device_state` as defaulted trait methods; see
+   "The pinned crates already expose device state" above. Residual work is
+   deciding *what* to serialize, which Phase 6 owns.
 
-Deliverable: a written answer to each, and a Track A/B recommendation.
+Deliverable: a written answer to each remaining question, and a Track A/B
+recommendation.
 
 ### Phase 1 — Vendor Nydus
 
@@ -524,9 +573,10 @@ re-evaluate the value proposition before continuing.
 Decide the track using Phase 0 and Phase 5 evidence, then implement its snapshot
 mechanism:
 
-- **A:** `SET_DEVICE_STATE_FD` / `CHECK_DEVICE_STATE` in the nydusd backend;
-  serialize inode table, handles, branch, dirty state; test QEMU
-  snapshot/restore and migrate-to-file.
+- **A:** override `set_device_state_fd` / `check_device_state` on the nydusd
+  backend and advertise `DEVICE_STATE`; serialize inode table, handles, branch,
+  dirty state off the request path; test QEMU snapshot/restore and
+  migrate-to-file.
 - **B:** materialize branch state through `block_device` or `block_uffd`;
   present as virtio-blk; test VMM snapshot and fork.
 
@@ -607,8 +657,9 @@ Only after Phase 7. Each is a deployment or optimization track:
 
 ## Decision Gates
 
-- **Gate 0 — Spike.** Guest boots on stock vendored nydusd; live-invalidation and
-  device-state questions answered in writing.
+- **Gate 0 — Spike.** Guest boots on stock vendored nydusd; live-invalidation
+  question answered in writing. (Device-state: already answered — the pinned
+  crates expose it.)
 - **Gate 1 — Conformance.** Rust and C++ cores agree on root hashes.
 - **Gate 2 — Read path.** Guest reads a RAFS base through the AgentVFS layer;
   lookup, attributes, traversal, symlinks, executables, repeated opens correct.
@@ -672,7 +723,7 @@ guest-controlled FUSE messages on the host and is therefore the weakest link.
 ## Expected Progression
 
 ```text
-spike (boot / invalidation / device-state)
+spike (boot / invalidation)
   -> vendor nydus
   -> agentvfs crate: core port + format extension
   -> impl FileSystem: inode table, resolution order
@@ -691,6 +742,10 @@ Verified in-tree:
 - [QEMU vhost-user-fs device + migration](../thirdparty/qemu/hw/virtio/vhost-user-fs.c)
 - [QEMU vhost-user device-state protocol](../thirdparty/qemu/hw/virtio/vhost-user.c)
 - [Nydus virtiofs backend](../thirdparty/nydus/src/bin/nydusd/virtiofs.rs)
+- Crate sources read at pinned versions from `thirdparty/nydus/Cargo.lock`:
+  `vhost 0.15.0` (`src/vhost_user/message.rs`), `vhost-user-backend 0.21.0`
+  (`src/backend.rs`, `src/handler.rs`) — not vendored in-tree; fetched from
+  crates.io for inspection.
 - [Nydus RAFS filesystem (read-only)](../thirdparty/nydus/rafs/src/fs.rs)
 - [Nydus RafsSuper](../thirdparty/nydus/rafs/src/metadata/mod.rs)
 - [Nydus fs_backend_factory (composition point)](../thirdparty/nydus/service/src/fs_service.rs)

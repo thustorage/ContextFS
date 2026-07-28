@@ -208,6 +208,53 @@ path. This is the single largest scope reduction of this revision — the cost l
 in the Track A/B table moves from "unproven protocol work in a pinned dependency"
 to "implement a documented trait method."
 
+### virtio-fs has no notification queue (Phase 0 Q2: mechanism answered, negatively)
+
+The same source-reading method answers the mechanism half of Q2 before any VM is
+booted, and the answer constrains the design.
+
+Host-initiated cache invalidation in FUSE uses unsolicited
+`FUSE_NOTIFY_INVAL_INODE` / `FUSE_NOTIFY_INVAL_ENTRY` messages — server-to-kernel,
+outside the request/response flow. `fuse-backend-rs 0.14.0` implements them:
+
+- `Server::notify_inval_entry` (`src/api/server/sync_io.rs:30`),
+  `notify_inval_inode` (`:62`), `notify_resend` (`:95`).
+
+All three are `#[cfg(feature = "fusedev")]` and take a `FuseDevWriter`. There is
+no `virtiofs` equivalent — grep for `notify` under `src/transport/virtiofs/`
+returns nothing. The API exists only for `/dev/fuse`.
+
+QEMU 11.0 confirms this is a transport-level gap, not a crate omission:
+`vhost-user-fs.c:248-257` creates one hiprio queue plus `num_request_queues`, and
+sets `nvqs = 1 + num_request_queues`. There is no notification virtqueue and no
+`VIRTIO_FS_F_NOTIFICATION` feature bit anywhere in the tree. The device has no
+channel for the backend to push an unsolicited message to the guest.
+
+Consequences, in order of importance:
+
+1. **Push-based live rollback is unavailable on the virtio-fs path.** AgentVFS
+   cannot tell a running guest "inode 42 changed underneath you."
+2. **What remains is pull-based and timeout-bound.** With `cache=auto` the guest
+   revalidates after attribute/entry timeouts expire; with `cache=always` it may
+   never revalidate. So live rollback becomes "eventually visible, bounded by the
+   timeout" — not "atomically visible."
+3. **Already-mapped pages are the hard case.** A rolled-back executable that the
+   guest has mmap'd stays mapped from stale page cache regardless of timeouts.
+
+This reframes Phase 0 Q2 and Phase 5. The remaining empirical question is not
+"does invalidation work" — the mechanism is absent. It is: **with zero timeouts
+under `cache=auto`, is the resulting staleness window small enough, and are
+mapped pages handled safely enough, for a useful live-rollback claim?** If not,
+the honest claim is rollback across a guest remount or restart, and the guest-side
+cooperative agent (Phase 7) becomes load-bearing rather than optional — it can
+drop caches and re-exec from inside the guest, which the host cannot force from
+outside.
+
+Escape hatches, in increasing cost: zero timeouts plus fsync/drop-caches from a
+guest agent; guest remount of the virtio-fs mount; adding a notification queue to
+QEMU and the guest driver (upstream work, kills "boot a stock image"); or Track B,
+where block-device semantics sidestep FUSE caching entirely.
+
 The remaining unknown is not capability but **content**: what exactly must be
 serialized (inode table, handle table, dirty `WorkingTree` delta, in-flight
 requests) and whether QEMU's internal-migration-only path
@@ -416,7 +463,8 @@ mechanism, and at what semantic cost."
 ### Track A — virtio-fs, semantics-first
 
 AgentVFS as the writable `FileSystem` in nydusd. File-granular branch,
-checkpoint, and rollback, visible to a running guest.
+checkpoint, and rollback — visible to a running guest only within the limits set
+by FUSE cache timeouts, since virtio-fs has no notification queue (see above).
 
 Snapshot means overriding `set_device_state_fd` and `check_device_state` on the
 nydusd backend and adding `DEVICE_STATE` to its advertised `protocol_features`:
@@ -424,10 +472,13 @@ serialize inode table, open handles, branch id, and dirty state; restore on the
 far side. `fuse-backend-rs`'s `persist` feature and `Vfs::save_to_bytes` are a
 starting point. The trait requires transfer I/O to happen off the request path.
 
-Keeps: file granularity, guest-visible rollback, CAS dedup at file level.
+Keeps: file granularity, timeout-bounded guest-visible rollback, CAS dedup at file
+level.
 Risks: state *content* is undefined (which structures, and how in-flight requests
-are drained); QEMU exercises only the internal-migration path; live cache
-invalidation unproven. The protocol plumbing itself is no longer a risk.
+are drained); QEMU exercises only the internal-migration path; **no push
+invalidation exists on this transport**, so rollback visibility is bounded by
+cache timeouts and mapped pages stay stale. The protocol plumbing itself is no
+longer a risk.
 
 ### Track B — block device, snapshot-first
 
@@ -502,7 +553,9 @@ project:
 2. **Is host-side mutation visible to a running guest?** Mutate a file behind the
    guest's back; read it from the guest under each cache mode. `cache=none`
    cripples mmap, which is required to exec binaries, so caching is not optional.
-   This is the live-rollback question, and it gates Track A.
+   This is the live-rollback question, and it gates Track A. **The mechanism half
+   is already answered, negatively** — see below. What remains is measuring what
+   the guest actually does under `cache=auto` timeouts and `cache=always`.
 3. ~~**Can the backend implement device state?**~~ **Answered** — yes, with no
    dependency patch. `vhost-user-backend 0.21.0` exposes
    `set_device_state_fd`/`check_device_state` as defaulted trait methods; see
@@ -564,9 +617,14 @@ Correctness tests: rollback with open guest handles; stale-handle behaviour;
 checkpoint with I/O in flight; backend restart from a committed ref; control-channel
 authorization and branch isolation.
 
-**This phase resolves Phase 0's question 2 definitively.** If live rollback is
-not achievable, record the degraded claim ("rollback across restart") and
-re-evaluate the value proposition before continuing.
+**This phase resolves Phase 0's question 2 definitively.** Since push invalidation
+does not exist on virtio-fs, the deliverable is a *measured staleness envelope*,
+not a yes/no: with zero attribute and entry timeouts, how long after a host
+rollback does the guest observe the new tree, for cold files, cached files, open
+handles, and mmap'd executables. If that envelope is too wide to be useful,
+record the degraded claim ("rollback across remount or restart"), promote the
+Phase 7 guest agent to a requirement, and re-evaluate the value proposition
+before continuing.
 
 ### Phase 6 — Sandbox fork (the deliverable)
 
@@ -657,9 +715,10 @@ Only after Phase 7. Each is a deployment or optimization track:
 
 ## Decision Gates
 
-- **Gate 0 — Spike.** Guest boots on stock vendored nydusd; live-invalidation
-  question answered in writing. (Device-state: already answered — the pinned
-  crates expose it.)
+- **Gate 0 — Spike.** Guest boots on stock vendored nydusd; staleness envelope
+  measured and written down. (Device-state: answered — the pinned crates expose
+  it. Push invalidation: answered — virtio-fs has no notification queue, so the
+  remaining question is quantitative, not existential.)
 - **Gate 1 — Conformance.** Rust and C++ cores agree on root hashes.
 - **Gate 2 — Read path.** Guest reads a RAFS base through the AgentVFS layer;
   lookup, attributes, traversal, symlinks, executables, repeated opens correct.
@@ -723,7 +782,7 @@ guest-controlled FUSE messages on the host and is therefore the weakest link.
 ## Expected Progression
 
 ```text
-spike (boot / invalidation)
+spike (boot / staleness envelope)
   -> vendor nydus
   -> agentvfs crate: core port + format extension
   -> impl FileSystem: inode table, resolution order

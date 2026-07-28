@@ -1,16 +1,18 @@
 //! Rust cas-digest: same CLI and dump format as the C++ oracle
-//! (src/cas/digest_main.cpp). --v1 byte-parity is Gate 1.
+//! (src/cas/digest_main.cpp). --v1 byte-parity is Gate 1. --v2 selects the v2
+//! write path (`ingest_v2` + `serialize_working_tree_v2`); the C++ has no v2
+//! write path, so the Rust v2 output IS the reference (task 14).
 use std::path::PathBuf;
 
 use agentvfs::hash::{hash_to_hex, hex_to_hash_strict, Hash};
-use agentvfs::ingest::ingest_v1;
+use agentvfs::ingest::{ingest_v1, ingest_v2};
 use agentvfs::object_store::ObjectStore;
-use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v1};
+use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v1, serialize_working_tree_v2};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cas_digest --v1 [--store DIR] [--apply OPS] <dir>\n       cas_digest --v1 --rebuild <hex> --store DIR --dump"
+        "usage: cas_digest [--v1|--v2] [--store DIR] [--apply OPS] <dir>\n       cas_digest --v1 --rebuild <hex> --store DIR --dump"
     );
     std::process::exit(2);
 }
@@ -68,11 +70,15 @@ fn main() {
     let mut rebuild_hex: Option<String> = None;
     let mut src: Option<String> = None;
     let mut dump_mode = false;
+    // v2 opt-in. Default (no flag, or --v1) keeps the v1 write path so the
+    // Gate 1 byte-parity oracle is untouched; --v2 selects ingest_v2 +
+    // serialize_working_tree_v2.
+    let mut v2 = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--v1" => {} // Task 12 wires --v2 (ingest_v2 + serialize_working_tree_v2)
-            "--v2" => { eprintln!("v2 not implemented yet"); std::process::exit(2); }
+            "--v1" => {} // default; explicit for clarity / parity with the C++ CLI
+            "--v2" => v2 = true,
             "--store" => store_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--apply" => ops = Some(args.next().unwrap_or_else(|| usage())),
             "--rebuild" => rebuild_hex = Some(args.next().unwrap_or_else(|| usage())),
@@ -95,7 +101,14 @@ fn main() {
         return;
     }
     let src = src.unwrap_or_else(|| usage());
-    ingest_v1(std::path::Path::new(&src), &store, &wt).expect("ingest");
+    // --apply ops are a v1 test harness (they upsert raw Blob entries with no
+    // attrs); a v2 ingest still runs first so the source tree is populated, but
+    // ops stay v1-shaped. v2 determinism is asserted in lib tests, not here.
+    if v2 {
+        ingest_v2(std::path::Path::new(&src), &store, &wt).expect("ingest_v2");
+    } else {
+        ingest_v1(std::path::Path::new(&src), &store, &wt).expect("ingest_v1");
+    }
     if let Some(ops) = ops {
         apply_ops(&ops, &store, &wt);
     }
@@ -104,6 +117,10 @@ fn main() {
         return;
     }
     let mut written = Vec::new();
-    let root = serialize_working_tree_v1(&wt, &store, &mut written, None).expect("serialize");
+    let root = if v2 {
+        serialize_working_tree_v2(&wt, &store, &mut written, None).expect("serialize_v2")
+    } else {
+        serialize_working_tree_v1(&wt, &store, &mut written, None).expect("serialize_v1")
+    };
     println!("{}", hash_to_hex(&root));
 }

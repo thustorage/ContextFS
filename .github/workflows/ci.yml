@@ -182,7 +182,12 @@ jobs:
       - name: cargo build
         run: cargo build --workspace
       - name: cargo test
-        run: cargo test --workspace
+        # Scoped to the agentvfs package: `cargo test --workspace` would also run
+        # the vendored nydus crates' own upstream tests, one of which
+        # (nydus-rafs::test_rafs_iterator) needs the `rafs-v5.boot` fixture from
+        # thirdparty/nydus/tests/ that Task 1 deliberately did not vendor. We own
+        # and verify the agentvfs tests; build/clippy above stay at --workspace.
+        run: cargo test -p agentvfs
         env:
           # Absolute paths: `cargo test` runs each test binary with cwd set to
           # the package dir (src/agentvfs), not the repo root, so relative paths

@@ -12,3 +12,10 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+nydus-api = { path = "../vendor/nydus/api" }
+nydus-rafs = { path = "../vendor/nydus/rafs" }
+nydus-storage = { path = "../vendor/nydus/storage" }
+serde_json = "1"
+xattr = "1"
+fuse-backend-rs = { workspace = true }
+vm-memory = { workspace = true }

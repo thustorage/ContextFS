@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/agentvfs",
+    "src/vendor/nydus/api",
+    "src/vendor/nydus/utils",
+    "src/vendor/nydus/rafs",
+    "src/vendor/nydus/storage",
+    "src/vendor/nydus/service",
+    "src/vendor/nydus/upgrade",
+]
+
+# Versions the vendored crates reference with `workspace = true`.
+# Pinned to the exact versions in thirdparty/nydus/Cargo.lock (2026-07-26).
+[workspace.dependencies]
+vm-memory = "=0.17.1"        # exact: GuestMemory traits are not semver-stable
+fuse-backend-rs = "0.14.0"
+vhost = "0.15.0"
+vhost-user-backend = "0.21.0"
+virtio-queue = "0.17.0"
+virtio-bindings = "0.2.7"
+vmm-sys-util = "0.15.0"

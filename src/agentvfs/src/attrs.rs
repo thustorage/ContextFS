@@ -20,6 +20,7 @@
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
 use crate::object_store::ObjectStore;
+use crate::working_tree::Entry;
 
 /// Record tag discriminants (spec).
 const TAG_XATTR: u8 = 1;
@@ -245,6 +246,44 @@ pub fn write_attrs_block(store: &ObjectStore, b: &AttrsBlock) -> Result<Hash> {
 pub fn read_attrs_block(store: &ObjectStore, h: &Hash) -> Result<AttrsBlock> {
     let body = store.read_attrs(h)?;
     decode_attrs_block(&body)
+}
+
+/// Deterministic link-group id (deviation 4, resolves the spec open question):
+/// `group_id = blake3("linkgroup" || content_hash || for each member path in
+/// BYTE-SORTED order: len_u32_le || path)`.
+///
+/// Properties pinned by the tests: deterministic across identical ingestions;
+/// stable under unrelated tree changes; changes exactly when membership
+/// changes; two groups with identical content but DISJOINT path sets get
+/// DISTINCT ids (avoids a false merge that would corrupt st_nlink and write
+/// propagation); order-independent in input (we sort before hashing).
+///
+/// Caller's slice is never mutated — we clone the paths into a scratch Vec
+/// and sort the clones bytewise.
+pub fn derive_link_group_id(content_hash: &Hash, member_paths: &[Vec<u8>]) -> Hash {
+    // Copy + sort bytewise so we never mutate the caller's slice (which may be
+    // borrowed / shared). Order-independent input → canonical byte order.
+    let mut sorted: Vec<&Vec<u8>> = member_paths.iter().collect();
+    sorted.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"linkgroup");
+    hasher.update(&content_hash.0);
+    for path in &sorted {
+        hasher.update(&(path.len() as u32).to_le_bytes());
+        hasher.update(path);
+    }
+    Hash(*hasher.finalize().as_bytes())
+}
+
+/// Resolves `entry.attrs` → attrs block → `link_group`. Returns `Ok(None)`
+/// when `entry.attrs` is `None` OR the block carries no link_group record.
+pub fn read_link_group(store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>> {
+    let Some(attrs_h) = entry.attrs else {
+        return Ok(None);
+    };
+    let block = read_attrs_block(store, &attrs_h)?;
+    Ok(block.link_group)
 }
 
 #[cfg(test)]

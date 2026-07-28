@@ -21,7 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::attrs::read_link_group;
+use crate::error::{CasError, Result};
 use crate::hash::{Hash, ZERO_HASH};
+use crate::object_store::ObjectStore;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -353,6 +356,107 @@ impl Default for WorkingTree {
     }
 }
 
+/// Write-through-any-path-updates-all (deviation 7: `WorkingTree` holds no
+/// `ObjectStore` reference, so the store is threaded in as a parameter).
+///
+/// Resolves the entry's link group via `read_link_group`. If the path has no
+/// group, upsert just that path with the new hash and return 1. Otherwise
+/// collect every LIVE (non-Deleted) working-tree path whose resolved group id
+/// equals the target, and upsert each with `hash = new_hash` while preserving
+/// its own `mode`/`uid`/`gid`/`attrs`. Returns the number of updated entries.
+///
+/// O(tree) per group write is acceptable for Phase 2 — a group index (path →
+/// group-id) is a Phase 3+ optimization that collapses this to O(members).
+pub fn update_link_group(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    path: &[u8],
+    new_hash: Hash,
+) -> Result<usize> {
+    // Resolve the target group id from the named path.
+    let Some(target) = read_link_group(store, &wt.lookup(path).ok_or_else(|| {
+        CasError::InvalidInput(format!(
+            "update_link_group: path {} not present",
+            String::from_utf8_lossy(path)
+        ))
+    })?)?
+    else {
+        // No group → upsert just this path (preserve its metadata, only the
+        // hash changes).
+        let e = wt.lookup(path).ok_or_else(|| {
+            CasError::InvalidInput(format!(
+                "update_link_group: path {} vanished",
+                String::from_utf8_lossy(path)
+            ))
+        })?;
+        wt.upsert(
+            path,
+            Entry {
+                hash: new_hash,
+                ..e
+            },
+        );
+        return Ok(1);
+    };
+
+    // Collect live members of the target group. We cannot upsert during
+    // `for_each_including_deleted` (it holds the lock), so collect first.
+    let mut members: Vec<(Vec<u8>, Entry)> = Vec::new();
+    wt.for_each_including_deleted(&mut |p, e| {
+        if e.kind == EntryKind::Deleted {
+            return; // tombstones are not live members
+        }
+        // read_link_group is a CAS read; safe to perform inside the callback
+        // because it takes the store lock, not the tree lock. Ignore decode
+        // errors on foreign attrs blocks (no group on read failure → skip).
+        if let Ok(Some(g)) = read_link_group(store, e) {
+            if g == target {
+                members.push((p.to_vec(), *e));
+            }
+        }
+    });
+
+    for (p, e) in &members {
+        // Only the hash changes; mode/uid/gid/attrs are preserved.
+        wt.upsert(
+            p,
+            Entry {
+                hash: new_hash,
+                ..*e
+            },
+        );
+    }
+
+    Ok(members.len())
+}
+
+/// `st_nlink`: the group's LIVE (non-Deleted) path count. A path with no
+/// group reports 1 (itself).
+pub fn link_count(wt: &WorkingTree, store: &ObjectStore, path: &[u8]) -> Result<usize> {
+    let entry = wt.lookup(path).ok_or_else(|| {
+        CasError::InvalidInput(format!(
+            "link_count: path {} not present",
+            String::from_utf8_lossy(path)
+        ))
+    })?;
+    let Some(target) = read_link_group(store, &entry)? else {
+        return Ok(1);
+    };
+
+    let mut count = 0usize;
+    wt.for_each_including_deleted(&mut |_p, e| {
+        if e.kind == EntryKind::Deleted {
+            return;
+        }
+        if let Ok(Some(g)) = read_link_group(store, e) {
+            if g == target {
+                count += 1;
+            }
+        }
+    });
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +627,92 @@ mod tests {
             x ^= x << 13; x ^= x >> 7; x ^= x << 17;
             self.0 = x; x
         }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use crate::attrs::{derive_link_group_id, read_link_group, AttrsBlock};
+    use crate::hash::object_hash;
+    use crate::object_store::ObjectStore;
+    use crate::working_tree::{Entry, EntryKind, WorkingTree};
+
+    fn tmp() -> (tempfile::TempDir, ObjectStore) {
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::new(d.path());
+        s.init_layout().unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn group_id_is_deterministic_and_membership_scoped() {
+        let content = object_hash(b"blob", b"data");
+        let g1 = derive_link_group_id(&content, &[b"/a".to_vec(), b"/b".to_vec()]);
+        let g2 = derive_link_group_id(&content, &[b"/b".to_vec(), b"/a".to_vec()]); // order-indep
+        assert_eq!(g1, g2);
+        // adding a member changes the id (membership IS the identity)
+        let g3 = derive_link_group_id(&content, &[b"/a".to_vec(), b"/b".to_vec(), b"/0".to_vec()]);
+        assert_ne!(g1, g3);
+        // same content, disjoint path sets -> distinct ids (no false merge)
+        let g4 = derive_link_group_id(&content, &[b"/x".to_vec(), b"/y".to_vec()]);
+        assert_ne!(g1, g4);
+    }
+
+    #[test]
+    fn write_through_one_path_updates_all_members() {
+        let (_d, s) = tmp();
+        let content = object_hash(b"blob", b"shared");
+        let members = [b"/a".to_vec(), b"/usr/bin/b".to_vec(), b"/c".to_vec()];
+        let gid = derive_link_group_id(&content, &members);
+        let attrs = crate::attrs::write_attrs_block(&s, &AttrsBlock {
+            xattrs: vec![], device: None, link_group: Some(gid) }).unwrap();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        for m in &members {
+            wt.upsert(m, Entry { kind: EntryKind::Blob, hash: content,
+                                 mode: 0o100644, uid: 0, gid: 0, attrs: Some(attrs) });
+        }
+        assert_eq!(crate::working_tree::link_count(&wt, &s, b"/a").unwrap(), 3);
+        let newc = object_hash(b"blob", b"edited");
+        let n = crate::working_tree::update_link_group(&wt, &s, b"/usr/bin/b", newc).unwrap();
+        assert_eq!(n, 3);
+        for m in &members {
+            assert_eq!(wt.lookup(m).unwrap().hash, newc, "{:?} not updated", String::from_utf8_lossy(m));
+        }
+    }
+
+    #[test]
+    fn unlink_one_member_keeps_rest_of_group() {
+        let (_d, s) = tmp();
+        let content = object_hash(b"blob", b"shared");
+        let members = [b"/a".to_vec(), b"/b".to_vec(), b"/c".to_vec()];
+        let gid = derive_link_group_id(&content, &members);
+        let attrs = crate::attrs::write_attrs_block(&s, &AttrsBlock {
+            xattrs: vec![], device: None, link_group: Some(gid) }).unwrap();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        for m in &members {
+            wt.upsert(m, Entry { kind: EntryKind::Blob, hash: content,
+                                 mode: 0o100644, uid: 0, gid: 0, attrs: Some(attrs) });
+        }
+        wt.remove(b"/b");
+        assert_eq!(crate::working_tree::link_count(&wt, &s, b"/a").unwrap(), 2);
+        // write still propagates to the surviving members only
+        let newc = object_hash(b"blob", b"v2");
+        assert_eq!(crate::working_tree::update_link_group(&wt, &s, b"/c", newc).unwrap(), 2);
+        assert_eq!(wt.lookup(b"/a").unwrap().hash, newc);
+        assert!(wt.lookup(b"/b").is_none());
+    }
+
+    #[test]
+    fn ungrouped_path_updates_only_itself() {
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        wt.upsert(b"/solo", Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"x"),
+                                    mode: 0o100644, uid: 0, gid: 0, attrs: None });
+        let n = crate::working_tree::update_link_group(&wt, &s, b"/solo", object_hash(b"blob", b"y")).unwrap();
+        assert_eq!(n, 1);
+        assert!(read_link_group(&s, &wt.lookup(b"/solo").unwrap()).unwrap().is_none());
     }
 }

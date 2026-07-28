@@ -1,0 +1,24 @@
+AgentVFS
+Copyright 2026 The AgentVFS Authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+====================================================================
+This repository contains vendored source code from the Nydus project
+(src/vendor/nydus/):
+
+  Nydus — https://github.com/dragonflyoss/nydus
+  Upstream commit e3190057422fee17f594bb3a5c10741b45dac6ce (2026-07-26)
+  Copyright 2020-2026 Ant Group, Alibaba Cloud, Intel, and the Nydus authors.
+
+  Crates rafs, storage, api, utils: licensed under Apache-2.0 OR BSD-3-Clause
+  (see src/vendor/nydus/LICENSE-APACHE and src/vendor/nydus/LICENSE-BSD-3-Clause).
+  Crates service, upgrade: licensed under Apache-2.0.
+
+  SPDX-License-Identifier headers are preserved verbatim in every vendored
+  file. Local modifications, if any, are marked with
+  "AGENTVFS LOCAL CHANGE" blocks and listed in src/vendor/nydus/README.md.
+
+====================================================================
+This repository bundles the BLAKE3 reference C sources (include/blake3/),
+whose licensing is documented in include/blake3/LICENSE_A2,
+include/blake3/LICENSE_A2LLVM, and include/blake3/LICENSE_CC0.

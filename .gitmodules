@@ -1,0 +1,12 @@
+[submodule "thirdparty/AgentENV"]
+	path = thirdparty/AgentENV
+	url = https://github.com/kvcache-ai/AgentENV
+[submodule "thirdparty/overlaybd"]
+	path = thirdparty/overlaybd
+	url = https://github.com/containerd/overlaybd
+[submodule "thirdparty/qemu"]
+	path = thirdparty/qemu
+	url = https://github.com/qemu/QEMU
+[submodule "thirdparty/firecracker"]
+	path = thirdparty/firecracker
+	url = https://github.com/firecracker-microvm/firecracker

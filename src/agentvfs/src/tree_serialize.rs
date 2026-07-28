@@ -10,6 +10,15 @@ use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::object_store::ObjectStore;
 use crate::working_tree::{Entry, EntryKind, WorkingTree};
 
+/// Minimum serialized size of one v1 tree entry (zero-length name, no attrs):
+/// name_len_u16(2) + mode_u32(4) + kind_u8(1) + hash(32) = 39 bytes.
+const MIN_V1_ENTRY_BYTES: usize = 39;
+
+/// Minimum serialized size of one v2 tree entry (zero-length name, no attrs):
+/// name_len_u16(2) + mode_u32(4) + uid_u32(4) + gid_u32(4) + kind_u8(1)
+/// + flags_u8(1) + hash(32) = 48 bytes.
+const MIN_V2_ENTRY_BYTES: usize = 48;
+
 /// Splits `s` at the LAST occurrence of `sep`, returning `(before, after)`
 /// with `sep` removed from both halves. Mirrors C++ `path.rfind('/')` used by
 /// the parent/name split in `serialize_working_tree`. Written with `.iter()`
@@ -98,7 +107,15 @@ fn deserialize_tree_entries_v1(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
     let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
         CasError::Corrupt("tree count field".into())
     })?);
-    let mut out = Vec::with_capacity(count as usize);
+    // `count` is guest-controlled: a hand-crafted body can claim billions of
+    // entries in a 4-byte prefix. Cap the pre-allocation hint at the most
+    // entries that could actually fit in the remaining body (each entry is at
+    // least MIN_V1_ENTRY_BYTES), so a bogus count can't trigger an OOM here.
+    // This is only a hint; the loop's `take` calls bounds-check every byte and
+    // return Corrupt long before `out` could grow past the cap, and `Vec::push`
+    // grows dynamically regardless.
+    let cap = (count as usize).min(body.len() / MIN_V1_ENTRY_BYTES);
+    let mut out = Vec::with_capacity(cap);
     for _ in 0..count {
         let name_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().map_err(|_| {
             CasError::Corrupt("name_len field".into())
@@ -180,7 +197,13 @@ fn deserialize_tree_entries_v2(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
     let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
         CasError::Corrupt("tree count field".into())
     })?);
-    let mut out = Vec::with_capacity(count as usize);
+    // `count` is guest-controlled: cap the pre-allocation hint at the most
+    // entries that could actually fit in the body (each v2 entry is at least
+    // MIN_V2_ENTRY_BYTES), so a bogus count can't trigger an OOM here. Only a
+    // hint; the loop's `take` bounds-checks every byte and returns Corrupt long
+    // before `out` could exceed the cap, and `Vec::push` grows dynamically.
+    let cap = (count as usize).min(body.len() / MIN_V2_ENTRY_BYTES);
+    let mut out = Vec::with_capacity(cap);
     for _ in 0..count {
         let name_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().map_err(|_| {
             CasError::Corrupt("name_len field".into())
@@ -661,6 +684,24 @@ mod tests {
         let idx = 4 + 2 + 1 + 4; // count + name_len + name + mode
         badkind[idx] = 99;
         assert!(deserialize_tree_entries(&badkind).is_err());
+    }
+
+    #[test]
+    fn deserialize_huge_bogus_count_does_not_oom() {
+        // Regression for the fuzz-found OOM (task-18 short soak): a 4-byte v1
+        // body whose count_u32 decodes to ~3.29e9 used to drive
+        // `Vec::with_capacity(count)` into a ~119 GiB allocation that ASan's
+        // RSS limit killed. The count is now capped at body.len()/MIN_*_BYTES,
+        // so this must return Corrupt (truncated) without allocating.
+        let crash = [0x3f, 0x0a, 0x10, 0xc4]; // count = 3_289_385_535 (LE), v1 path
+        assert!(deserialize_tree_entries(&crash).is_err());
+
+        // Same class for v2: magic + version + a huge count. Body is far too
+        // short to hold even one entry, so this is Corrupt, not an allocation.
+        let mut v2 = b"AVT2".to_vec();
+        v2.extend_from_slice(&2u32.to_le_bytes()); // version
+        v2.extend_from_slice(&u32::MAX.to_le_bytes()); // count = 4_294_967_295
+        assert!(deserialize_tree_entries(&v2).is_err());
     }
 
     #[test]

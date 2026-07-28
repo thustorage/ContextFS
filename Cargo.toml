@@ -9,6 +9,11 @@ members = [
     "src/vendor/nydus/service",
     "src/vendor/nydus/upgrade",
 ]
+# The fuzz crate uses nightly + libfuzzer-sys and its own manifest, so it is
+# kept out of the workspace build. Run it via `cargo +nightly fuzz ...`.
+exclude = [
+    "src/agentvfs/fuzz",
+]
 
 # Versions the vendored crates reference with `workspace = true`.
 # Pinned to the exact versions in thirdparty/nydus/Cargo.lock (2026-07-26).

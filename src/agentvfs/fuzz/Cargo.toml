@@ -1,0 +1,26 @@
+[package]
+name = "agentvfs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.agentvfs]
+path = ".."
+
+# Keep this fuzz crate out of the parent workspace so cargo-fuzz can build it
+# standalone under nightly + libfuzzer-sys. It is also listed in the root
+# Cargo.toml's `workspace.exclude`.
+[workspace]
+
+[[bin]]
+name = "deserialize_tree"
+path = "fuzz_targets/deserialize_tree.rs"
+test = false
+doc = false
+bench = false

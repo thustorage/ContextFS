@@ -9,9 +9,13 @@
 pub mod error;
 pub mod hash;
 pub mod object_store;
+pub mod tree_serialize;
 pub mod working_tree;
 
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 pub use object_store::{BlobHandle, BLOB_PAYLOAD_OFFSET, ObjectStore};
+pub use tree_serialize::{
+    deserialize_tree_entries, rebuild_working_tree, serialize_tree_v1, serialize_working_tree_v1,
+};
 pub use working_tree::{Entry, EntryKind, WorkingTree};

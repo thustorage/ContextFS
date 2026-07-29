@@ -1,3 +1,5 @@
+LICENSE-APACHE
+LICENSE-BSD-3-Clause
 api/Cargo.toml
 api/LICENSE-APACHE
 api/LICENSE-BSD-3-Clause

@@ -14,6 +14,8 @@ bool parse_attrs_block(const uint8_t* body, size_t len, AttrsBlockInfo& out) {
     std::memcpy(&count, body + 4, 4);
     size_t pos = 8;
     out.count = count;
+    constexpr size_t kMinRecordBytes = 1 + 4; // tag + payload length
+    if (count > (len - pos) / kMinRecordBytes) return false;
     out.records.reserve(count);
 
     for (uint32_t i = 0; i < count; i++) {

@@ -63,6 +63,16 @@ static std::vector<uint8_t> bytes_of(const std::string& s) {
     return std::vector<uint8_t>(s.begin(), s.end());
 }
 
+static void put_u16(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xff));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+}
+
+static void put_u32(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; i++)
+        b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+}
+
 // Serialize a flat working tree of path -> blob, returning the root tree
 // hash. Writes tree objects to the store and drains pending so the GC sweep
 // sees them as ordinary on-disk objects.
@@ -176,17 +186,68 @@ static void test_live_roots_marked() {
     GcFixture fx;
     fx.checkpoint("base");
     Hash uncommitted = fx.store.write_blob(reinterpret_cast<const uint8_t*>("wip"), 3);
+    std::vector<uint8_t> attrs_body = {'A', 'V', 'A', 'T'};
+    put_u32(attrs_body, 0);
+    Hash attrs = fx.store.write_attrs(attrs_body.data(), attrs_body.size());
+    REQUIRE(!(attrs == ZERO_HASH));
     (void)fx.store.drain_pending();
+    fx.wt.insert("/wip", {EntryKind::Blob, uncommitted, 0100644, 0, 0, attrs});
     Hash pending = fx.store.write_blob(reinterpret_cast<const uint8_t*>("pend"), 4);
 
     GcLiveRoots live;
-    live.wt_hashes.push_back(uncommitted);
+    append_working_tree_gc_roots(fx.wt, live);
     live.pending = fx.store.pending_snapshot();
     GcRunner gc(fx.store, fx.refs);
     GcMarkSet marked; GcResult stats; std::string err;
     REQUIRE(gc.mark(live, GcPolicy{}, marked, stats, err));
     REQUIRE(marked.count(uncommitted) == 1);
+    REQUIRE(marked.count(attrs) == 1);
     REQUIRE(marked.count(pending) == 1);
+}
+
+// A retained v2 tree's attrs side table is part of the committed object graph.
+// Sweep must preserve it, and verify must report it if it later disappears.
+static void test_v2_attrs_are_retained_and_verified() {
+    GcFixture fx;
+    Hash content = fx.store.write_blob(bytes_of("v2-content"));
+
+    std::vector<uint8_t> attrs_body = {'A', 'V', 'A', 'T'};
+    put_u32(attrs_body, 0);
+    Hash attrs = fx.store.write_attrs(attrs_body.data(), attrs_body.size());
+    REQUIRE(!(attrs == ZERO_HASH));
+
+    std::vector<uint8_t> tree_body = {'A', 'V', 'T', '2'};
+    put_u32(tree_body, 2); // version
+    put_u32(tree_body, 1); // count
+    put_u16(tree_body, 1);
+    tree_body.push_back('f');
+    put_u32(tree_body, 0100644);
+    put_u32(tree_body, 1000);
+    put_u32(tree_body, 100);
+    tree_body.push_back(static_cast<uint8_t>(EntryKind::Blob));
+    tree_body.push_back(1); // attrs present
+    tree_body.insert(tree_body.end(), content.begin(), content.end());
+    tree_body.insert(tree_body.end(), attrs.begin(), attrs.end());
+    Hash tree = fx.store.write_tree(tree_body);
+    REQUIRE(!(tree == ZERO_HASH));
+
+    Hash commit = write_commit_raw(fx, tree, {}, "v2-attrs");
+    REQUIRE(fx.refs.write_ref("main", commit, fx.store.tmp_dir()));
+    age_all_objects(fx);
+
+    GcRunner gc(fx.store, fx.refs);
+    GcMarkSet marked; GcResult stats; std::string err;
+    REQUIRE(gc.mark(GcLiveRoots{}, GcPolicy{}, marked, stats, err));
+    REQUIRE(marked.count(attrs) == 1);
+
+    GcResult swept = gc.run(GcLiveRoots{}, GcPolicy{});
+    REQUIRE(swept.ok);
+    REQUIRE(fx.store.object_exists(attrs));
+
+    REQUIRE(std::remove(fx.store.object_path(attrs).c_str()) == 0);
+    GcResult verified = gc.verify(GcLiveRoots{}, GcPolicy{});
+    REQUIRE(!verified.ok);
+    REQUIRE(verified.missing_objects == 1);
 }
 
 // 4. State-record closure: a state latest ref retains its record, payload,
@@ -636,6 +697,7 @@ int main() {
     test_mark_orphan_vs_reachable();
     test_retention_compacts_old_data();
     test_live_roots_marked();
+    test_v2_attrs_are_retained_and_verified();
     test_state_records_retain_fs_commit();
     test_mark_fails_closed_on_missing_record();
     test_sweep_and_age_fence();

@@ -13,14 +13,57 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <system_error>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace cas;
+
+namespace {
+
+// `mkdtemp` is POSIX-only.  The oracle is part of the default CMake build,
+// including the Windows job, so create a uniquely named directory through the
+// C++17 filesystem API instead.  `create_directory` is atomic for a candidate
+// path; retrying handles the (unlikely) timestamp collision without relying on
+// a platform-specific process-id API.
+struct TempDirectory {
+    std::filesystem::path path;
+
+    ~TempDirectory() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
+static std::filesystem::path make_temp_directory() {
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    if (ec) return {};
+
+    const auto nonce = static_cast<unsigned long long>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    for (unsigned int attempt = 0; attempt < 100; ++attempt) {
+        const auto candidate = base /
+            ("cas-digest-" + std::to_string(nonce) + "-" +
+             std::to_string(attempt));
+        ec.clear();
+        if (std::filesystem::create_directory(candidate, ec)) return candidate;
+        // Some standard-library implementations report an existing directory
+        // as `false` with a clear error_code, while others set file_exists.
+        if (!ec || ec == std::errc::file_exists) continue;
+        return {};
+    }
+    return {};
+}
+
+} // namespace
 
 static int usage() {
     std::fprintf(stderr,
@@ -84,10 +127,11 @@ int main(int argc, char** argv) {
         else if (!a.empty() && a[0] != '-') src = a;
         else return usage();
     }
+    TempDirectory temp_store;
     if (store_dir.empty()) {
-        char tmpl[] = "/tmp/cas-digest-XXXXXX";
-        if (!mkdtemp(tmpl)) return 1;
-        store_dir = tmpl;
+        temp_store.path = make_temp_directory();
+        if (temp_store.path.empty()) return 1;
+        store_dir = temp_store.path.string();
     }
     ObjectStore store(store_dir);
     if (!store.init_layout()) {

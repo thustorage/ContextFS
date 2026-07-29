@@ -88,6 +88,27 @@ fn test1_v1_byte_exactness() {
 }
 
 #[test]
+fn test1b_spaced_write_content_matches_cpp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let ops = tmp.path().join("ops.txt");
+    std::fs::write(&ops, "write /message hello  world\n").unwrap();
+    let args = [
+        "--v1",
+        "--apply",
+        ops.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ];
+
+    assert_eq!(
+        cpp(&args),
+        rust_digest(&args),
+        "write content with repeated spaces diverged"
+    );
+}
+
+#[test]
 fn test2_v1_read_compatibility() {
     // Rust reads a v1 store written by C++; compare full entry listings so a
     // mismatch localizes to a path.

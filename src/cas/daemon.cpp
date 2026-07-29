@@ -703,19 +703,13 @@ static GcLiveRoots collect_live_roots_locked(
     std::unordered_map<uint64_t, std::shared_ptr<FhState>>& fh_table,
     std::mutex& fh_mu, ObjectStore& store, RuntimeSupervisor& sup) {
     GcLiveRoots live;
-    // Every WT entry across every branch (both base and delta layers,
-    // including Deleted whiteouts — a Deleted entry's hash is ZERO_HASH and
-    // is filtered below). branches is a std::map keyed by branch_id, so this
-    // iteration is in ascending id order, matching the lock order.
+    // Every direct CAS reference held by every WT across both base and delta
+    // layers. branches is a std::map keyed by branch_id, so this iteration is
+    // in ascending id order, matching the lock order.
     for (auto& [id, br] : branches) {
         (void)id;
         live.expected_branch_refs.push_back(br->name);
-        br->wt.for_each_including_deleted(
-            [&](const std::string&, const WorkingTreeEntry& e) {
-                if ((e.kind == EntryKind::Blob || e.kind == EntryKind::Symlink) &&
-                    !(e.hash == ZERO_HASH))
-                    live.wt_hashes.push_back(e.hash);
-            });
+        append_working_tree_gc_roots(br->wt, live);
     }
     {
         std::lock_guard<std::mutex> lk(fh_mu);

@@ -3,6 +3,7 @@
 #include "commit.h"
 #include "runtime_state.h"
 #include "tree_serialize.h"
+#include "working_tree.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -15,6 +16,17 @@ namespace cas {
 namespace fs = std::filesystem;
 
 GcRunner::GcRunner(ObjectStore& store, Refs& refs) : store_(store), refs_(refs) {}
+
+void append_working_tree_gc_roots(const WorkingTree& wt, GcLiveRoots& live) {
+    wt.for_each_including_deleted(
+        [&](const std::string&, const WorkingTreeEntry& entry) {
+            if ((entry.kind == EntryKind::Blob || entry.kind == EntryKind::Symlink) &&
+                !(entry.hash == ZERO_HASH)) {
+                live.wt_hashes.push_back(entry.hash);
+            }
+            if (!(entry.attrs == ZERO_HASH)) live.wt_hashes.push_back(entry.attrs);
+        });
+}
 
 // Agent-state payload_ref is a typed CAS reference. Empty means unset; a
 // non-empty malformed value is a corrupt state record and must fail closed.
@@ -61,7 +73,8 @@ bool GcRunner::mark_tree_recursive(const Hash& tree, GcMarkSet& marked,
         return false;
     }
     for (auto& [name, mode, kind, h, uid, gid, attrs] : entries) {
-        (void)name; (void)mode; (void)uid; (void)gid; (void)attrs;
+        (void)name; (void)mode; (void)uid; (void)gid;
+        if (!(attrs == ZERO_HASH)) marked.insert(attrs);
         if (kind == EntryKind::Tree) {
             if (!mark_tree_recursive(h, marked, traversal, error)) return false;
         } else if (kind != EntryKind::Deleted && !(h == ZERO_HASH)) {

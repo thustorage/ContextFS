@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: git submodule update --init thirdparty/nydus
       - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl pkg-config attr docker.io
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl pkg-config libfuse3-dev attr libcap2-bin python3 docker.io
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: dtolnay/rust-toolchain@nightly
         with:
@@ -22,9 +22,11 @@ jobs:
           scripts/vendor/build-nydus-tools.sh
       - name: Full rootfs round-trip (test 5, full fixture)
         run: |
+          mkdir -p /tmp/rootfs
           docker create --name nx ubuntu:24.04 true
-          docker export nx | tar -x --xattrs --xattrs-include='*' -C /tmp --one-top-level=rootfs
+          docker export nx | tar -x --xattrs --xattrs-include='*' -C /tmp/rootfs
           docker rm nx
+          AGENTVFS_FIXTURE_SUDO=1 tests/fixtures/gen_mini_rootfs.sh /tmp/rootfs/agentvfs-acceptance
           AGENTVFS_ROOTFS_PATH=/tmp/rootfs cargo test -p agentvfs --test rootfs_roundtrip -- --nocapture
         env:
           # Absolute path: cargo test runs test binaries with cwd = package dir.

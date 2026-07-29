@@ -22,6 +22,29 @@ pub struct BlobHandle {
     pub payload_size: u64,
 }
 
+struct TempObjectGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempObjectGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempObjectGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub struct ObjectStore {
     root: PathBuf,
     /// Pending-fsync set. Also serializes the target-path
@@ -61,6 +84,7 @@ impl ObjectStore {
             Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
+        validate_object_shards_writable(&self.root.join("objects"))?;
         Ok(())
     }
 
@@ -84,9 +108,11 @@ impl ObjectStore {
                 hash_to_hex(hash)
             )));
         }
-        let size = u64::from_le_bytes(body[..8].try_into().map_err(|_| {
-            CasError::Corrupt("read blob: length field".into())
-        })?);
+        let size = u64::from_le_bytes(
+            body[..8]
+                .try_into()
+                .map_err(|_| CasError::Corrupt("read blob: length field".into()))?,
+        );
         if body.len() as u64 - 8 != size {
             return Err(CasError::Corrupt(format!(
                 "read blob {}: size mismatch",
@@ -100,21 +126,23 @@ impl ObjectStore {
         // Port of object_store.cpp:404-444: tag check, EOVERFLOW check,
         // physical size == 12 + payload_size, exactly.
         let path = self.object_path(hash);
-        let mut file = std::fs::File::open(&path)?; // NotFound -> CasError::Io
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?; // NotFound/symlink -> CasError::Io
         let physical_size = file.metadata()?.len();
         let mut header = [0u8; BLOB_PAYLOAD_OFFSET as usize];
         use std::io::Read;
-        file.read_exact(&mut header).map_err(|e| {
-            CasError::Corrupt(format!("open blob view: short header: {e}"))
-        })?;
+        file.read_exact(&mut header)
+            .map_err(|e| CasError::Corrupt(format!("open blob view: short header: {e}")))?;
         if &header[0..4] != b"blob" {
-            return Err(CasError::Corrupt(
-                "open blob view: invalid type tag".into(),
-            ));
+            return Err(CasError::Corrupt("open blob view: invalid type tag".into()));
         }
-        let payload_size = u64::from_le_bytes(header[4..12].try_into().map_err(|_| {
-            CasError::Corrupt("open blob view: length field".into())
-        })?);
+        let payload_size = u64::from_le_bytes(
+            header[4..12]
+                .try_into()
+                .map_err(|_| CasError::Corrupt("open blob view: length field".into()))?,
+        );
         if payload_size > (i64::MAX as u64) - BLOB_PAYLOAD_OFFSET {
             return Err(CasError::Corrupt(
                 "open blob view: payload size overflows offset".into(),
@@ -134,9 +162,10 @@ impl ObjectStore {
     pub fn blob_payload_size(&self, hash: &Hash) -> Result<u64> {
         // Cache hit short-circuits before any disk access.
         {
-            let lk = self.size_cache.read().map_err(|_| {
-                CasError::InvalidInput("size cache lock poisoned".into())
-            })?;
+            let lk = self
+                .size_cache
+                .read()
+                .map_err(|_| CasError::InvalidInput("size cache lock poisoned".into()))?;
             if let Some(size) = lk.get(hash) {
                 return Ok(*size);
             }
@@ -146,9 +175,10 @@ impl ObjectStore {
         // here and the result is NOT cached — every call re-probes.
         let view = self.open_blob(hash)?;
         let size = view.payload_size;
-        let mut lk = self.size_cache.write().map_err(|_| {
-            CasError::InvalidInput("size cache lock poisoned".into())
-        })?;
+        let mut lk = self
+            .size_cache
+            .write()
+            .map_err(|_| CasError::InvalidInput("size cache lock poisoned".into()))?;
         // Clear-on-full: published objects are immutable between GC sweeps,
         // so a full cache means it predates a sweep and is stale wholesale.
         if lk.len() >= SIZE_CACHE_CAP {
@@ -243,11 +273,7 @@ impl ObjectStore {
     /// dedup adoption. Removes only when mtime is strictly less than
     /// `age_fence`. Pending, missing, or too-new objects return Ok(false)
     /// (skipped); filesystem failures return Err. Ports :324-355.
-    pub fn remove_object_if_older_than(
-        &self,
-        hash: &Hash,
-        age_fence: SystemTime,
-    ) -> Result<bool> {
+    pub fn remove_object_if_older_than(&self, hash: &Hash, age_fence: SystemTime) -> Result<bool> {
         let path = self.object_path(hash);
         let lk = self
             .pending
@@ -273,7 +299,10 @@ impl ObjectStore {
             Err(e) => {
                 return Err(CasError::Io(std::io::Error::new(
                     e.kind(),
-                    format!("stat object '{}' before removal failed: {e}", path.display()),
+                    format!(
+                        "stat object '{}' before removal failed: {e}",
+                        path.display()
+                    ),
                 )));
             }
         };
@@ -297,7 +326,6 @@ impl ObjectStore {
     /// filenames; per-file stat failures skip the file. Only directory
     /// enumeration failure returns Err. Ports object_store.cpp:283-322.
     pub fn for_each_object(&self, f: &mut dyn FnMut(&Hash)) -> Result<()> {
-        use crate::hash::hex_to_hash_strict;
         let objects_dir = self.root.join("objects");
         let shards = match std::fs::read_dir(&objects_dir) {
             Ok(it) => it,
@@ -334,26 +362,7 @@ impl ObjectStore {
                     )));
                 }
             };
-            for obj in objs {
-                let obj = match obj {
-                    Ok(o) => o,
-                    Err(_) => continue, // racing rename: skip the file
-                };
-                let name = obj.file_name();
-                let name = name.to_string_lossy();
-                // Skip stray non-object filenames (length != 64 hex chars).
-                if name.len() != 64 {
-                    continue;
-                }
-                let Some(h) = hex_to_hash_strict(&name) else {
-                    continue;
-                };
-                // Per-file stat failure (e.g. racing rename) skips the file.
-                if obj.metadata().is_err() {
-                    continue;
-                }
-                f(&h);
-            }
+            visit_shard_entries(objs, f)?;
         }
         Ok(())
     }
@@ -378,9 +387,10 @@ impl ObjectStore {
         // removal wins and this write falls through to republish the object.
         // (object_store.cpp:158-176 — port the comment too.)
         {
-            let _lk = self.pending.lock().map_err(|_| {
-                CasError::InvalidInput("pending lock poisoned".into())
-            })?;
+            let _lk = self
+                .pending
+                .lock()
+                .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
             match utime_now(&target) {
                 Ok(()) => return Ok(hash),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -400,46 +410,36 @@ impl ObjectStore {
         // Write tmp_<16 hex> in root/tmp, mode 0444, tag then body
         // (object_store.cpp:189-207). No fsync before rename — durability is
         // deferred to checkpoint/fsync_pending.
-        let tmp = self.root.join("tmp").join(format!(
-            "tmp_{:016x}",
-            tmp_counter()
-        ));
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o444)
-                .open(&tmp)?;
-            f.write_all(tag)?;
-            f.write_all(body)?;
-        }
+        let (tmp, mut f) = create_tmp_object(&self.root.join("tmp"))?;
+        let mut tmp_guard = TempObjectGuard::new(tmp.clone());
+        let write_result = f.write_all(tag).and_then(|()| f.write_all(body));
+        drop(f);
+        write_result?;
         // shard dir, created lazily outside the lock (object_store.cpp:177-187)
         let hex = hash_to_hex(&hash);
         std::fs::create_dir_all(self.root.join("objects").join(&hex[..2]))?;
 
-        let mut pending = self.pending.lock().map_err(|_| {
-            CasError::InvalidInput("pending lock poisoned".into())
-        })?;
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
         // Another writer may have published the same hash while this thread
         // wrote its temporary file. Adopt that object instead of replacing it.
         match utime_now(&target) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(hash);
-            }
+            Ok(()) => return Ok(hash),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(CasError::Io(e));
-            }
+            Err(e) => return Err(CasError::Io(e)),
         }
         std::fs::rename(&tmp, &target).map_err(|e| {
             CasError::Io(std::io::Error::new(
                 e.kind(),
-                format!("write {} object: rename failed: {e}", String::from_utf8_lossy(tag)),
+                format!(
+                    "write {} object: rename failed: {e}",
+                    String::from_utf8_lossy(tag)
+                ),
             ))
         })?;
+        tmp_guard.disarm();
         pending.insert(hash);
         Ok(hash)
     }
@@ -490,13 +490,93 @@ impl ObjectStore {
     }
 }
 
+fn create_tmp_object(tmp_dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    const MAX_ATTEMPTS: usize = 128;
+    for _ in 0..MAX_ATTEMPTS {
+        let path = tmp_dir.join(format!("tmp_{:016x}", tmp_counter()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate a unique temporary object path",
+    ))
+}
+
+fn validate_object_shards_writable(objects_dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    for entry in std::fs::read_dir(objects_dir)? {
+        let entry = entry?;
+        let is_dir = match entry.metadata() {
+            Ok(metadata) => metadata.is_dir(),
+            Err(_) => continue,
+        };
+        if !is_dir {
+            continue;
+        }
+
+        let path = entry.path();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) };
+        if rc != 0 {
+            let source = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                source.kind(),
+                format!(
+                    "object shard '{}' is not writable/searchable: {source}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn visit_shard_entries<I>(entries: I, f: &mut dyn FnMut(&Hash)) -> Result<()>
+where
+    I: IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
+{
+    use crate::hash::hex_to_hash_strict;
+
+    for obj in entries {
+        let obj = obj.map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                format!("enumerate shard failed: {e}"),
+            ))
+        })?;
+        let name = obj.file_name();
+        let name = name.to_string_lossy();
+        // Skip stray non-object filenames (length != 64 hex chars).
+        if name.len() != 64 {
+            continue;
+        }
+        let Some(h) = hex_to_hash_strict(&name) else {
+            continue;
+        };
+        // Per-file stat failure (e.g. racing rename) skips the file.
+        if obj.metadata().is_err() {
+            continue;
+        }
+        f(&h);
+    }
+    Ok(())
+}
+
 /// utimensat(path, now) — same syscall C++ fs::last_write_time uses.
 fn utime_now(path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let rc = unsafe {
-        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0)
-    };
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) };
     if rc == 0 {
         Ok(())
     } else {
@@ -519,6 +599,7 @@ fn tmp_counter() -> u64 {
 mod tests {
     use super::*;
     use crate::hash::ZERO_HASH;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::time::{Duration, SystemTime};
 
     fn tmp_store() -> (tempfile::TempDir, ObjectStore) {
@@ -586,6 +667,93 @@ mod tests {
     }
 
     #[test]
+    fn open_blob_rejects_symlink_object_path() {
+        let (dir, s) = tmp_store();
+        let h = s.write_blob(b"hello").expect("write_blob");
+        let object = s.object_path(&h);
+        std::fs::remove_file(&object).unwrap();
+
+        let external = dir.path().join("external-blob");
+        let mut raw = b"blob".to_vec();
+        raw.extend_from_slice(&5u64.to_le_bytes());
+        raw.extend_from_slice(b"hello");
+        std::fs::write(&external, raw).unwrap();
+        symlink(&external, &object).unwrap();
+
+        assert!(
+            s.open_blob(&h).is_err(),
+            "symlink must not escape the store"
+        );
+    }
+
+    #[test]
+    fn init_layout_rejects_unwritable_existing_shard() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (dir, _s) = tmp_store();
+        let shard = dir.path().join("objects/aa");
+        std::fs::create_dir(&shard).unwrap();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let reopened = ObjectStore::new(dir.path());
+        let result = reopened.init_layout();
+
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn write_failure_removes_temporary_object() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (dir, s) = tmp_store();
+        let objects = dir.path().join("objects");
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = s.write_blob(b"hello");
+        let leftovers = std::fs::read_dir(dir.path().join("tmp")).unwrap().count();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(
+            leftovers, 0,
+            "failed publish left a temporary object behind"
+        );
+    }
+
+    #[test]
+    fn for_each_object_enumerates_objects_and_skips_strays() {
+        let (dir, s) = tmp_store();
+        let h1 = s.write_blob(b"one").expect("write one");
+        let h2 = s.write_blob(b"two").expect("write two");
+        let shard = dir.path().join("objects/aa");
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join("not-an-object"), b"stray").unwrap();
+
+        let mut seen = BTreeSet::new();
+        s.for_each_object(&mut |h| {
+            seen.insert(*h);
+        })
+        .expect("enumerate objects");
+        assert!(seen.contains(&h1));
+        assert!(seen.contains(&h2));
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn for_each_object_propagates_shard_entry_errors() {
+        let injected = std::io::Error::other("injected readdir failure");
+        let mut called = false;
+        let result = visit_shard_entries(
+            std::iter::once(Err::<std::fs::DirEntry, _>(injected)),
+            &mut |_| called = true,
+        );
+        assert!(result.is_err());
+        assert!(!called);
+    }
+
+    #[test]
     fn dedup_hit_does_not_readd_to_pending_and_refreshes_mtime() {
         let (_d, s) = tmp_store();
         let h1 = s.write_blob(b"same").expect("w1");
@@ -610,7 +778,9 @@ mod tests {
         // remove it, contradicting the adoption-refresh protection under test.
         let fence = SystemTime::now() - Duration::from_secs(2);
         // still pending -> skipped
-        assert!(!s.remove_object_if_older_than(&h, fence).expect("rm pending"));
+        assert!(!s
+            .remove_object_if_older_than(&h, fence)
+            .expect("rm pending"));
         s.drain_pending();
         // not pending, but mtime refreshed by a dedup hit just now -> fresh -> kept.
         // (object_store.cpp:158-176 adoption: refresh wins, removal observes a fresh object)
@@ -624,7 +794,9 @@ mod tests {
         let h3 = s.write_blob(b"x").expect("republish");
         filetime_set_mtime(&s.object_path(&h3), past);
         s.drain_pending();
-        assert!(s.remove_object_if_older_than(&h3, SystemTime::now()).expect("rm old"));
+        assert!(s
+            .remove_object_if_older_than(&h3, SystemTime::now())
+            .expect("rm old"));
         assert!(!s.object_exists(&h3));
     }
 
@@ -634,8 +806,14 @@ mod tests {
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
         let d = t.duration_since(SystemTime::UNIX_EPOCH).unwrap();
         let times = [
-            libc::timespec { tv_sec: d.as_secs() as i64, tv_nsec: 0 },
-            libc::timespec { tv_sec: d.as_secs() as i64, tv_nsec: 0 },
+            libc::timespec {
+                tv_sec: d.as_secs() as i64,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: d.as_secs() as i64,
+                tv_nsec: 0,
+            },
         ];
         let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
         assert_eq!(rc, 0, "utimensat failed");

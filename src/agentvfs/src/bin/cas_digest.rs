@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use agentvfs::hash::{hash_to_hex, hex_to_hash_strict, Hash};
 use agentvfs::ingest::{ingest_v1, ingest_v2};
 use agentvfs::object_store::ObjectStore;
-use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v1, serialize_working_tree_v2};
+use agentvfs::tree_serialize::{
+    rebuild_working_tree, serialize_working_tree_v1, serialize_working_tree_v2,
+};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
 
 fn usage() -> ! {
@@ -17,36 +19,55 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Consume one shell-like whitespace-delimited token and return the untouched
+/// remainder.  This mirrors the `operator>>` calls in the C++ oracle while
+/// leaving the post-path remainder intact for `write <path> <content...>`.
+fn next_token(input: &str) -> (&str, &str) {
+    let trimmed = input.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let end = trimmed
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    trimmed.split_at(end)
+}
+
 fn apply_ops(ops_path: &str, store: &ObjectStore, wt: &WorkingTree) {
     let text = std::fs::read_to_string(ops_path).expect("read ops file");
     for line in text.lines() {
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let mut it = line.splitn(4, ' ');
-        match it.next().unwrap_or("") {
+        let (op, rest) = next_token(line);
+        match op {
             "write" => {
-                let path = it.next().unwrap_or("");
-                let content = it.next().unwrap_or("");
+                let (path, remainder) = next_token(rest);
+                // C++ uses getline after extracting the path and removes one
+                // leading ASCII space. Preserve any additional spaces in the
+                // content verbatim (and preserve a leading tab, which C++ does
+                // not strip).
+                let content = remainder.strip_prefix(' ').unwrap_or(remainder);
                 let h = store.write_blob(content.as_bytes()).expect("write_blob");
                 wt.upsert(
                     path.as_bytes(),
-                    Entry { kind: EntryKind::Blob, hash: h, mode: 0o100644,
-                            uid: 0, gid: 0, attrs: None },
+                    Entry {
+                        kind: EntryKind::Blob,
+                        hash: h,
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        attrs: None,
+                    },
                 );
             }
             "remove" => {
-                let path = it.next().unwrap_or("");
+                let (path, _) = next_token(rest);
                 wt.remove(path.as_bytes());
             }
             "rename" => {
                 // C++ reads `ss >> a >> b` (two whitespace-delimited tokens).
-                // splitn(4) yields [op, src, dst, ...] so the two paths land in
-                // distinct slots; re-splitting a single slot (as the literal
-                // splitn(3) form did) collapses src into dst and renames to "".
-                let a = it.next().unwrap_or("");
-                let b = it.next().unwrap_or("");
-                wt.rename_entry(a.as_bytes(), b.as_bytes());
+                let (a, rest) = next_token(rest);
+                let (b, _) = next_token(rest);
+                wt.rename_entry_with_store(store, a.as_bytes(), b.as_bytes())
+                    .expect("rename_entry_with_store");
             }
             other => eprintln!("ignoring unknown op: {other}"),
         }
@@ -57,8 +78,12 @@ fn dump(wt: &WorkingTree) {
     wt.for_each_including_deleted(&mut |path, e| {
         println!(
             "{:02x}{:02x}{:02x}{:02x} {} {:o} {}",
-            e.hash.0[0], e.hash.0[1], e.hash.0[2], e.hash.0[3],
-            e.kind as u8, e.mode,
+            e.hash.0[0],
+            e.hash.0[1],
+            e.hash.0[2],
+            e.hash.0[3],
+            e.kind as u8,
+            e.mode,
             String::from_utf8_lossy(path)
         );
     });
@@ -123,4 +148,37 @@ fn main() {
         serialize_working_tree_v1(&wt, &store, &mut written, None).expect("serialize_v1")
     };
     println!("{}", hash_to_hex(&root));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaced_write_content_matches_cpp_oracle_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ops = tmp.path().join("ops");
+        std::fs::write(&ops, "write /message hello  world\n").unwrap();
+        let store_path = tmp.path().join("store");
+        let store = ObjectStore::new(&store_path);
+        store.init_layout().unwrap();
+        let wt = WorkingTree::new();
+
+        apply_ops(ops.to_str().unwrap(), &store, &wt);
+
+        let entry = wt.lookup(b"/message").expect("write op entry");
+        assert_eq!(store.read_blob(&entry.hash).unwrap(), b"hello  world");
+    }
+
+    #[test]
+    fn next_token_preserves_cpp_remainder_rules() {
+        let (op, rest) = next_token("  write   /p  hello world");
+        assert_eq!(op, "write");
+        let (path, remainder) = next_token(rest);
+        assert_eq!(path, "/p");
+        assert_eq!(
+            remainder.strip_prefix(' ').unwrap_or(remainder),
+            " hello world"
+        );
+    }
 }

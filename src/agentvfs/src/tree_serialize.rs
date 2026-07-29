@@ -98,15 +98,17 @@ fn deserialize_tree_entries_v1(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
         if *pos + n > body.len() {
             return Err(CasError::Corrupt("tree body truncated".into()));
         }
-        let s = body.get(*pos..*pos + n).ok_or_else(|| {
-            CasError::Corrupt("tree body truncated".into())
-        })?;
+        let s = body
+            .get(*pos..*pos + n)
+            .ok_or_else(|| CasError::Corrupt("tree body truncated".into()))?;
         *pos += n;
         Ok(s)
     };
-    let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-        CasError::Corrupt("tree count field".into())
-    })?);
+    let count = u32::from_le_bytes(
+        take(&mut pos, 4)?
+            .try_into()
+            .map_err(|_| CasError::Corrupt("tree count field".into()))?,
+    );
     // `count` is guest-controlled: a hand-crafted body can claim billions of
     // entries in a 4-byte prefix. Cap the pre-allocation hint at the most
     // entries that could actually fit in the remaining body (each entry is at
@@ -117,13 +119,17 @@ fn deserialize_tree_entries_v1(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
     let cap = (count as usize).min(body.len() / MIN_V1_ENTRY_BYTES);
     let mut out = Vec::with_capacity(cap);
     for _ in 0..count {
-        let name_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().map_err(|_| {
-            CasError::Corrupt("name_len field".into())
-        })?) as usize;
+        let name_len = u16::from_le_bytes(
+            take(&mut pos, 2)?
+                .try_into()
+                .map_err(|_| CasError::Corrupt("name_len field".into()))?,
+        ) as usize;
         let name = take(&mut pos, name_len)?.to_vec();
-        let mode = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-            CasError::Corrupt("mode field".into())
-        })?);
+        let mode = u32::from_le_bytes(
+            take(&mut pos, 4)?
+                .try_into()
+                .map_err(|_| CasError::Corrupt("mode field".into()))?,
+        );
         // `take(.., 1)?` yields `&[u8]`; `.first()` collapses the empty/multi
         // cases into `None` (take already guarantees length 1, but the slice
         // type can't prove it, so the brief's `[k]` pattern is non-exhaustive).
@@ -133,17 +139,27 @@ fn deserialize_tree_entries_v1(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
             Some(1) => EntryKind::Tree,
             Some(2) => EntryKind::Symlink,
             Some(3) => EntryKind::Deleted,
-            Some(k) => {
-                return Err(CasError::Corrupt(format!("unknown entry kind {k}")))
-            }
+            Some(k) => return Err(CasError::Corrupt(format!("unknown entry kind {k}"))),
             None => return Err(CasError::Corrupt("tree body truncated".into())),
         };
         let mut h = [0u8; 32];
         h.copy_from_slice(take(&mut pos, 32)?);
-        out.push((name, Entry { kind, hash: Hash(h), mode, uid: 0, gid: 0, attrs: None }));
+        out.push((
+            name,
+            Entry {
+                kind,
+                hash: Hash(h),
+                mode,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        ));
     }
     if pos != body.len() {
-        return Err(CasError::Corrupt("trailing bytes after tree entries".into()));
+        return Err(CasError::Corrupt(
+            "trailing bytes after tree entries".into(),
+        ));
     }
     Ok(out)
 }
@@ -164,6 +180,13 @@ fn kind_from_u8(b: u8) -> Option<EntryKind> {
     }
 }
 
+fn is_v2_only_kind(kind: EntryKind) -> bool {
+    matches!(
+        kind,
+        EntryKind::Device | EntryKind::Fifo | EntryKind::Socket
+    )
+}
+
 /// Strict v2 reader. Validates the `b"AVT2"` literal magic and `version == 2`,
 /// then walks `count` entries with full bounds checking. An attrs_hash is read
 /// iff the flags byte's bit0 is set; reserved flag bits are tolerated (forward
@@ -174,9 +197,9 @@ fn deserialize_tree_entries_v2(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
         if *pos + n > body.len() {
             return Err(CasError::Corrupt("tree body truncated".into()));
         }
-        let s = body.get(*pos..*pos + n).ok_or_else(|| {
-            CasError::Corrupt("tree body truncated".into())
-        })?;
+        let s = body
+            .get(*pos..*pos + n)
+            .ok_or_else(|| CasError::Corrupt("tree body truncated".into()))?;
         *pos += n;
         Ok(s)
     };
@@ -186,17 +209,21 @@ fn deserialize_tree_entries_v2(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
     if magic != b"AVT2" {
         return Err(CasError::Corrupt("tree body: bad magic".into()));
     }
-    let version = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-        CasError::Corrupt("tree version field".into())
-    })?);
+    let version = u32::from_le_bytes(
+        take(&mut pos, 4)?
+            .try_into()
+            .map_err(|_| CasError::Corrupt("tree version field".into()))?,
+    );
     if version != 2 {
         return Err(CasError::Corrupt(format!(
             "tree body: unsupported version {version}"
         )));
     }
-    let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-        CasError::Corrupt("tree count field".into())
-    })?);
+    let count = u32::from_le_bytes(
+        take(&mut pos, 4)?
+            .try_into()
+            .map_err(|_| CasError::Corrupt("tree count field".into()))?,
+    );
     // `count` is guest-controlled: cap the pre-allocation hint at the most
     // entries that could actually fit in the body (each v2 entry is at least
     // MIN_V2_ENTRY_BYTES), so a bogus count can't trigger an OOM here. Only a
@@ -205,23 +232,30 @@ fn deserialize_tree_entries_v2(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
     let cap = (count as usize).min(body.len() / MIN_V2_ENTRY_BYTES);
     let mut out = Vec::with_capacity(cap);
     for _ in 0..count {
-        let name_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().map_err(|_| {
-            CasError::Corrupt("name_len field".into())
-        })?) as usize;
+        let name_len = u16::from_le_bytes(
+            take(&mut pos, 2)?
+                .try_into()
+                .map_err(|_| CasError::Corrupt("name_len field".into()))?,
+        ) as usize;
         let name = take(&mut pos, name_len)?.to_vec();
-        let mode = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-            CasError::Corrupt("mode field".into())
-        })?);
-        let uid = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-            CasError::Corrupt("uid field".into())
-        })?);
-        let gid = u32::from_le_bytes(take(&mut pos, 4)?.try_into().map_err(|_| {
-            CasError::Corrupt("gid field".into())
-        })?);
+        let mode = u32::from_le_bytes(
+            take(&mut pos, 4)?
+                .try_into()
+                .map_err(|_| CasError::Corrupt("mode field".into()))?,
+        );
+        let uid = u32::from_le_bytes(
+            take(&mut pos, 4)?
+                .try_into()
+                .map_err(|_| CasError::Corrupt("uid field".into()))?,
+        );
+        let gid = u32::from_le_bytes(
+            take(&mut pos, 4)?
+                .try_into()
+                .map_err(|_| CasError::Corrupt("gid field".into()))?,
+        );
         let kind = match take(&mut pos, 1)?.first() {
-            Some(k) => kind_from_u8(*k).ok_or_else(|| {
-                CasError::Corrupt(format!("unknown entry kind {k}"))
-            })?,
+            Some(k) => kind_from_u8(*k)
+                .ok_or_else(|| CasError::Corrupt(format!("unknown entry kind {k}")))?,
             None => return Err(CasError::Corrupt("tree body truncated".into())),
         };
         let flags = match take(&mut pos, 1)?.first() {
@@ -238,10 +272,22 @@ fn deserialize_tree_entries_v2(body: &[u8]) -> Result<Vec<(Vec<u8>, Entry)>> {
         } else {
             None
         };
-        out.push((name, Entry { kind, hash: Hash(h), mode, uid, gid, attrs }));
+        out.push((
+            name,
+            Entry {
+                kind,
+                hash: Hash(h),
+                mode,
+                uid,
+                gid,
+                attrs,
+            },
+        ));
     }
     if pos != body.len() {
-        return Err(CasError::Corrupt("trailing bytes after tree entries".into()));
+        return Err(CasError::Corrupt(
+            "trailing bytes after tree entries".into(),
+        ));
     }
     Ok(out)
 }
@@ -333,10 +379,17 @@ fn serialize_working_tree_impl(
         std::collections::BTreeMap::new();
 
     let mut leaves: Option<&mut Vec<Hash>> = referenced_leaf_hashes;
+    let mut unsupported_v1: Option<(Vec<u8>, EntryKind)> = None;
 
     // Pass 1: walk the merged view (including Deleted) and bucket each entry
     // under its parent vpath (tree_serialize.cpp:73-98).
     wt.for_each_including_deleted(&mut |path, entry| {
+        if matches!(version, Version::V1) && is_v2_only_kind(entry.kind) {
+            if unsupported_v1.is_none() {
+                unsupported_v1 = Some((path.to_vec(), entry.kind));
+            }
+            return;
+        }
         // Skip rule (:73-77): never-materialized Blob/Symlink entries are
         // dropped. Tombstones (Deleted) and Tree entries pass through. Special
         // kinds (Device/Fifo/Socket) legitimately carry ZERO_HASH and are NOT
@@ -372,6 +425,14 @@ fn serialize_working_tree_impl(
         }
         dirs.entry(parent).or_default().push((name, *entry));
     });
+
+    if let Some((path, kind)) = unsupported_v1 {
+        return Err(CasError::InvalidInput(format!(
+            "cannot serialize v2-only entry kind {} in v1 tree at {}",
+            kind as u8,
+            String::from_utf8_lossy(&path)
+        )));
+    }
 
     // dir_hashes accumulates each directory's published tree hash.
     let mut dir_hashes: std::collections::BTreeMap<Vec<u8>, Hash> =
@@ -465,8 +526,7 @@ fn serialize_working_tree_impl(
 pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) -> Result<()> {
     // Scratch map accumulates every entry (including Deleted tombstones); only
     // published on full success (:166, :216).
-    let mut scratch: std::collections::BTreeMap<Vec<u8>, Entry> =
-        std::collections::BTreeMap::new();
+    let mut scratch: std::collections::BTreeMap<Vec<u8>, Entry> = std::collections::BTreeMap::new();
 
     struct DirWork {
         hash: Hash,
@@ -493,10 +553,7 @@ pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) 
                         // read, perms, …) → not GC compaction.
                         CasError::Unreadable(format!("tree object unreadable: {hex}"))
                     }
-                    Err(stat_err)
-                        if stat_err.kind() == std::io::ErrorKind::NotFound
-                            || stat_err.kind() == std::io::ErrorKind::NotADirectory =>
-                    {
+                    Err(stat_err) if stat_err.kind() == std::io::ErrorKind::NotFound => {
                         CasError::Missing(format!("tree object missing: {hex}"))
                     }
                     Err(stat_err) => CasError::Unreadable(format!(
@@ -546,9 +603,9 @@ pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) 
 mod tests {
     use super::*;
     use crate::attrs::write_attrs_block;
+    use crate::hash::{object_hash, Hash, ZERO_HASH};
     use crate::object_store::ObjectStore;
     use crate::working_tree::{Entry, EntryKind, WorkingTree};
-    use crate::hash::{object_hash, Hash, ZERO_HASH};
 
     fn tmp() -> (tempfile::TempDir, ObjectStore) {
         let d = tempfile::tempdir().unwrap();
@@ -557,21 +614,31 @@ mod tests {
         (d, s)
     }
     fn blob(mode: u32) -> Entry {
-        Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"c"),
-                mode, uid: 0, gid: 0, attrs: None }
+        Entry {
+            kind: EntryKind::Blob,
+            hash: object_hash(b"blob", b"c"),
+            mode,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        }
     }
     fn tree_e() -> Entry {
-        Entry { kind: EntryKind::Tree, hash: ZERO_HASH, mode: 0o40755, uid: 0, gid: 0, attrs: None }
+        Entry {
+            kind: EntryKind::Tree,
+            hash: ZERO_HASH,
+            mode: 0o40755,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        }
     }
 
     #[test]
     fn v1_body_layout_byte_exact() {
         // one dir, two children; verify exact bytes (spec: name_len || name ||
         // mode || kind || hash; children sorted by name bytes)
-        let kids = vec![
-            (b"b".to_vec(), blob(0o100644)),
-            (b"a".to_vec(), tree_e()),
-        ];
+        let kids = vec![(b"b".to_vec(), blob(0o100644)), (b"a".to_vec(), tree_e())];
         let body = serialize_tree_v1(&kids);
         let mut expect = 2u32.to_le_bytes().to_vec();
         // "a" sorts first
@@ -595,8 +662,17 @@ mod tests {
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         wt.upsert(b"/real", blob(0o100644));
-        wt.upsert(b"/ghost", Entry { kind: EntryKind::Blob, hash: ZERO_HASH,
-                                      mode: 0o100644, uid: 0, gid: 0, attrs: None });
+        wt.upsert(
+            b"/ghost",
+            Entry {
+                kind: EntryKind::Blob,
+                hash: ZERO_HASH,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
         let mut written = Vec::new();
         let root = serialize_working_tree_v1(&wt, &s, &mut written, None).unwrap();
         let body = s.read_tree(&root).unwrap();
@@ -621,7 +697,9 @@ mod tests {
         rebuild_working_tree(&root, &s, &rebuilt).unwrap();
         let mut kinds: Vec<(Vec<u8>, EntryKind)> = Vec::new();
         rebuilt.for_each_including_deleted(&mut |p, e| kinds.push((p.to_vec(), e.kind)));
-        assert!(kinds.iter().any(|(p, k)| p == b"/d/gone" && *k == EntryKind::Deleted));
+        assert!(kinds
+            .iter()
+            .any(|(p, k)| p == b"/d/gone" && *k == EntryKind::Deleted));
         assert!(rebuilt.lookup(b"/d").is_some());
     }
 
@@ -633,8 +711,17 @@ mod tests {
         wt.upsert(b"/etc", tree_e());
         wt.upsert(b"/etc/hostname", blob(0o100644));
         wt.upsert(b"/bin", tree_e());
-        wt.upsert(b"/bin/sh", Entry { kind: EntryKind::Symlink,
-            hash: object_hash(b"blob", b"busybox"), mode: 0o120777, uid: 0, gid: 0, attrs: None });
+        wt.upsert(
+            b"/bin/sh",
+            Entry {
+                kind: EntryKind::Symlink,
+                hash: object_hash(b"blob", b"busybox"),
+                mode: 0o120777,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
         let mut written = Vec::new();
         let mut leaves = Vec::new();
         let root = serialize_working_tree_v1(&wt, &s, &mut written, Some(&mut leaves)).unwrap();
@@ -657,12 +744,37 @@ mod tests {
         // missing: no such object at all
         let gone = object_hash(b"tree", b"never-written");
         let err = rebuild_working_tree(&gone, &s, &wt).unwrap_err();
-        assert!(err.to_string().starts_with("tree object missing: "), "{}", err);
+        assert!(
+            err.to_string().starts_with("tree object missing: "),
+            "{}",
+            err
+        );
         // corrupt: object exists, body claims 5 entries but carries no data
         let bad = s.write_tree(&5u32.to_le_bytes()).unwrap();
         let err2 = rebuild_working_tree(&bad, &s, &wt).unwrap_err();
-        assert!(err2.to_string().starts_with("corrupt tree object: "), "{}", err2);
+        assert!(
+            err2.to_string().starts_with("corrupt tree object: "),
+            "{}",
+            err2
+        );
         // and wt is untouched on failure (test_tree_rebuild.cpp:95-97)
+        assert!(wt.lookup(b"/anything").is_none());
+    }
+
+    #[test]
+    fn non_directory_shard_is_inspection_failure_not_missing() {
+        let (dir, s) = tmp();
+        let wt = WorkingTree::new();
+        let hash = object_hash(b"tree", b"blocked-by-nondirectory-shard");
+        let hex = hash_to_hex(&hash);
+        std::fs::write(dir.path().join("objects").join(&hex[..2]), b"not a directory").unwrap();
+
+        let err = rebuild_working_tree(&hash, &s, &wt).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("failed to inspect tree object: "),
+            "{err}"
+        );
         assert!(wt.lookup(b"/anything").is_none());
     }
 
@@ -738,8 +850,10 @@ mod tests {
         let mut written = Vec::new();
         let root = serialize_working_tree_v1(&wt, &s, &mut written, None).unwrap();
         // blake3("tree" || le32(0)) — the C++ empty-root vector
-        assert_eq!(crate::hash::hash_to_hex(&root),
-                   "a54658e3e0c0d04b4f424999f78ea2fc8a937c6c0d8752d2aeb67f967ab8ac42");
+        assert_eq!(
+            crate::hash::hash_to_hex(&root),
+            "a54658e3e0c0d04b4f424999f78ea2fc8a937c6c0d8752d2aeb67f967ab8ac42"
+        );
     }
 
     use std::collections::BTreeMap;
@@ -747,8 +861,14 @@ mod tests {
     // ---- v2 (task 12) ----
 
     fn blob2(attrs: Option<Hash>) -> Entry {
-        Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"c"),
-                mode: 0o100644, uid: 1000, gid: 100, attrs }
+        Entry {
+            kind: EntryKind::Blob,
+            hash: object_hash(b"blob", b"c"),
+            mode: 0o100644,
+            uid: 1000,
+            gid: 100,
+            attrs,
+        }
     }
 
     #[test]
@@ -757,14 +877,19 @@ mod tests {
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         // file with three xattrs (attrs block in CAS)
-        let ah = write_attrs_block(&s, &crate::attrs::AttrsBlock {
-            xattrs: vec![
-                (b"user.one".to_vec(), b"1".to_vec()),
-                (b"user.two".to_vec(), b"22".to_vec()),
-                (b"security.capability".to_vec(), vec![1, 0, 0, 2, 0, 0x20]),
-            ],
-            device: None, link_group: None,
-        }).unwrap();
+        let ah = write_attrs_block(
+            &s,
+            &crate::attrs::AttrsBlock {
+                xattrs: vec![
+                    (b"user.one".to_vec(), b"1".to_vec()),
+                    (b"user.two".to_vec(), b"22".to_vec()),
+                    (b"security.capability".to_vec(), vec![1, 0, 0, 2, 0, 0x20]),
+                ],
+                device: None,
+                link_group: None,
+            },
+        )
+        .unwrap();
         wt.upsert(b"/bin/ping", blob2(Some(ah)));
         // intermediate dirs must exist as Tree entries — serialize only
         // patches hashes for Tree entries present in the tree; an uninserted
@@ -773,17 +898,69 @@ mod tests {
         wt.upsert(b"/run", tree_e());
         // special files
         wt.upsert(b"/dev", tree_e());
-        let dev_attrs = write_attrs_block(&s, &crate::attrs::AttrsBlock {
-            xattrs: vec![], device: Some((1, 3)), link_group: None }).unwrap();
-        wt.upsert(b"/dev/null", Entry { kind: EntryKind::Device, hash: ZERO_HASH,
-            mode: 0o20666, uid: 0, gid: 0, attrs: Some(dev_attrs) });
-        wt.upsert(b"/dev/loop0", Entry { kind: EntryKind::Device, hash: ZERO_HASH,
-            mode: 0o60660, uid: 0, gid: 6, attrs: Some(write_attrs_block(&s,
-                &crate::attrs::AttrsBlock { xattrs: vec![], device: Some((7, 0)), link_group: None }).unwrap()) });
-        wt.upsert(b"/run/fifo", Entry { kind: EntryKind::Fifo, hash: ZERO_HASH,
-            mode: 0o10644, uid: 0, gid: 0, attrs: None });
-        wt.upsert(b"/run/sock", Entry { kind: EntryKind::Socket, hash: ZERO_HASH,
-            mode: 0o140755, uid: 0, gid: 0, attrs: None });
+        let dev_attrs = write_attrs_block(
+            &s,
+            &crate::attrs::AttrsBlock {
+                xattrs: vec![],
+                device: Some((1, 3)),
+                link_group: None,
+            },
+        )
+        .unwrap();
+        wt.upsert(
+            b"/dev/null",
+            Entry {
+                kind: EntryKind::Device,
+                hash: ZERO_HASH,
+                mode: 0o20666,
+                uid: 0,
+                gid: 0,
+                attrs: Some(dev_attrs),
+            },
+        );
+        wt.upsert(
+            b"/dev/loop0",
+            Entry {
+                kind: EntryKind::Device,
+                hash: ZERO_HASH,
+                mode: 0o60660,
+                uid: 0,
+                gid: 6,
+                attrs: Some(
+                    write_attrs_block(
+                        &s,
+                        &crate::attrs::AttrsBlock {
+                            xattrs: vec![],
+                            device: Some((7, 0)),
+                            link_group: None,
+                        },
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+        wt.upsert(
+            b"/run/fifo",
+            Entry {
+                kind: EntryKind::Fifo,
+                hash: ZERO_HASH,
+                mode: 0o10644,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
+        wt.upsert(
+            b"/run/sock",
+            Entry {
+                kind: EntryKind::Socket,
+                hash: ZERO_HASH,
+                mode: 0o140755,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
         let mut written = Vec::new();
         let root = serialize_working_tree_v2(&wt, &s, &mut written, None).unwrap();
         // magic + version at the head of the root tree object
@@ -799,13 +976,47 @@ mod tests {
         assert_eq!(attrs.xattrs.len(), 3);
         let null = rebuilt.lookup(b"/dev/null").unwrap();
         assert_eq!(null.kind, EntryKind::Device);
-        assert_eq!(crate::attrs::read_attrs_block(&s, &null.attrs.unwrap()).unwrap().device, Some((1, 3)));
+        assert_eq!(
+            crate::attrs::read_attrs_block(&s, &null.attrs.unwrap())
+                .unwrap()
+                .device,
+            Some((1, 3))
+        );
         assert_eq!(rebuilt.lookup(b"/run/fifo").unwrap().kind, EntryKind::Fifo);
-        assert_eq!(rebuilt.lookup(b"/run/sock").unwrap().kind, EntryKind::Socket);
+        assert_eq!(
+            rebuilt.lookup(b"/run/sock").unwrap().kind,
+            EntryKind::Socket
+        );
         // special files carry ZERO_HASH but are NOT skipped (skip rule is Blob/Symlink only)
         let mut n = 0;
         rebuilt.for_each_including_deleted(&mut |_, _| n += 1);
         assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn v1_writer_rejects_v2_only_kinds_before_writing() {
+        let (_d, s) = tmp();
+        for kind in [EntryKind::Device, EntryKind::Fifo, EntryKind::Socket] {
+            let wt = WorkingTree::new();
+            wt.set_base(Default::default());
+            wt.upsert(
+                b"/special",
+                Entry {
+                    kind,
+                    hash: ZERO_HASH,
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    attrs: None,
+                },
+            );
+            let mut written = Vec::new();
+            let err = serialize_working_tree_v1(&wt, &s, &mut written, None)
+                .expect_err("v1 must reject v2-only entry kinds");
+            assert!(err.to_string().contains("v2-only entry kind"));
+            assert!(written.is_empty());
+            assert!(s.pending_snapshot().is_empty());
+        }
     }
 
     #[test]
@@ -834,8 +1045,17 @@ mod tests {
         let base = |mode: u32, uid: u32, attrs: Option<Hash>| {
             let wt = WorkingTree::new();
             wt.set_base(Default::default());
-            wt.upsert(b"/f", Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"c"),
-                                     mode, uid, gid: 0, attrs });
+            wt.upsert(
+                b"/f",
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: object_hash(b"blob", b"c"),
+                    mode,
+                    uid,
+                    gid: 0,
+                    attrs,
+                },
+            );
             wt
         };
         let root_of = |wt: &WorkingTree| {
@@ -843,16 +1063,40 @@ mod tests {
             serialize_working_tree_v2(wt, &s, &mut w, None).unwrap()
         };
         let r0 = root_of(&base(0o100644, 0, None));
-        assert_eq!(r0, root_of(&base(0o100644, 0, None)), "unchanged tree, same hash");
+        assert_eq!(
+            r0,
+            root_of(&base(0o100644, 0, None)),
+            "unchanged tree, same hash"
+        );
         assert_ne!(r0, root_of(&base(0o100755, 0, None)), "mode is hashed");
         assert_ne!(r0, root_of(&base(0o100644, 1, None)), "uid is hashed");
-        let ah = write_attrs_block(&s, &crate::attrs::AttrsBlock {
-            xattrs: vec![(b"user.x".to_vec(), b"y".to_vec())], device: None, link_group: None }).unwrap();
-        assert_ne!(r0, root_of(&base(0o100644, 0, Some(ah))), "attrs are hashed");
+        let ah = write_attrs_block(
+            &s,
+            &crate::attrs::AttrsBlock {
+                xattrs: vec![(b"user.x".to_vec(), b"y".to_vec())],
+                device: None,
+                link_group: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            r0,
+            root_of(&base(0o100644, 0, Some(ah))),
+            "attrs are hashed"
+        );
         // content mutation
         let wt = base(0o100644, 0, None);
-        wt.upsert(b"/f", Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"different"),
-                                 mode: 0o100644, uid: 0, gid: 0, attrs: None });
+        wt.upsert(
+            b"/f",
+            Entry {
+                kind: EntryKind::Blob,
+                hash: object_hash(b"blob", b"different"),
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
         assert_ne!(r0, root_of(&wt), "content is hashed");
     }
 

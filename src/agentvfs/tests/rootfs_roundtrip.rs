@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentvfs::attrs::{read_attrs_block, read_link_group};
+use agentvfs::hash::Hash;
 use agentvfs::ingest::ingest_v2;
 use agentvfs::object_store::ObjectStore;
 use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
@@ -30,14 +31,14 @@ fn fixture() -> PathBuf {
     if let Ok(p) = std::env::var("AGENTVFS_ROOTFS_PATH") {
         return PathBuf::from(p); // nightly: full downloaded rootfs
     }
-    let dir = std::env::temp_dir().join("agentvfs-mini-rootfs");
-    if !dir.join("usr/bin/git").exists() {
-        let st = std::process::Command::new(workspace_root().join("tests/fixtures/gen_mini_rootfs.sh"))
-            .arg(&dir)
-            .status()
-            .expect("run gen_mini_rootfs.sh");
-        assert!(st.success());
-    }
+    // Regenerate on every run so fixture changes (new special-file probes,
+    // privileged mode, etc.) cannot be hidden by a stale shared /tmp tree.
+    let dir = std::env::temp_dir().join(format!("agentvfs-mini-rootfs-{}", std::process::id()));
+    let st = std::process::Command::new(workspace_root().join("tests/fixtures/gen_mini_rootfs.sh"))
+        .arg(&dir)
+        .status()
+        .expect("run gen_mini_rootfs.sh");
+    assert!(st.success());
     dir
 }
 
@@ -45,7 +46,13 @@ fn list_xattrs(p: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     use std::os::unix::ffi::OsStrExt as _;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
     let size = unsafe { libc::llistxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
-    if size <= 0 {
+    assert!(
+        size >= 0,
+        "llistxattr({}): {}",
+        p.display(),
+        std::io::Error::last_os_error()
+    );
+    if size == 0 {
         return Vec::new();
     }
     let mut buf = vec![0u8; size as usize];
@@ -59,7 +66,12 @@ fn list_xattrs(p: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
         assert!(vsz >= 0);
         let mut val = vec![0u8; vsz as usize];
         let vn = unsafe {
-            libc::lgetxattr(c.as_ptr(), cname.as_ptr(), val.as_mut_ptr() as *mut core::ffi::c_void, val.len())
+            libc::lgetxattr(
+                c.as_ptr(),
+                cname.as_ptr(),
+                val.as_mut_ptr() as *mut core::ffi::c_void,
+                val.len(),
+            )
         };
         assert_eq!(vn, vsz);
         out.push((name.to_vec(), val));
@@ -70,6 +82,7 @@ fn list_xattrs(p: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[test]
 fn rootfs_roundtrip_preserves_everything() {
+    let full_rootfs = std::env::var_os("AGENTVFS_ROOTFS_PATH").is_some();
     let src = fixture();
     let store_dir = tempfile::tempdir().unwrap();
     let store = ObjectStore::new(store_dir.path());
@@ -83,14 +96,22 @@ fn rootfs_roundtrip_preserves_everything() {
 
     // walk the source, compare every path
     let mut ino_groups: HashMap<(u64, u64), Vec<Vec<u8>>> = HashMap::new();
+    let mut group_inodes: HashMap<Hash, (u64, u64)> = HashMap::new();
     let mut stack = vec![src.clone()];
     let mut checked = 0usize;
+    let mut xattr_paths = 0usize;
+    let mut capability_paths = 0usize;
+    let mut char_devices = 0usize;
+    let mut block_devices = 0usize;
+    let mut fifos = 0usize;
+    let mut sockets = 0usize;
     while let Some(dir) = stack.pop() {
         for ent in std::fs::read_dir(&dir).unwrap() {
             let ent = ent.unwrap();
             let name = ent.file_name();
             if dir == src
-                && (name.as_bytes() == b".agentvfs-store" || name.as_bytes() == b".agentvfs-control")
+                && (name.as_bytes() == b".agentvfs-store"
+                    || name.as_bytes() == b".agentvfs-control")
             {
                 continue;
             }
@@ -99,25 +120,59 @@ fn rootfs_roundtrip_preserves_everything() {
             let mut vpath = b"/".to_vec();
             vpath.extend_from_slice(rel.as_os_str().as_bytes());
             let md = std::fs::symlink_metadata(&host_path).unwrap();
-            let e = rebuilt
-                .lookup(&vpath)
-                .unwrap_or_else(|| panic!("{:?} missing after round-trip", String::from_utf8_lossy(&vpath)));
+            let e = rebuilt.lookup(&vpath).unwrap_or_else(|| {
+                panic!(
+                    "{:?} missing after round-trip",
+                    String::from_utf8_lossy(&vpath)
+                )
+            });
 
             // type bits + permissions
-            assert_eq!(e.mode, md.mode() & 0o177777, "{:?} mode", String::from_utf8_lossy(&vpath));
+            assert_eq!(
+                e.mode,
+                md.mode() & 0o177777,
+                "{:?} mode",
+                String::from_utf8_lossy(&vpath)
+            );
             // ownership
-            assert_eq!((e.uid, e.gid), (md.uid(), md.gid()), "{:?} owner", String::from_utf8_lossy(&vpath));
+            assert_eq!(
+                (e.uid, e.gid),
+                (md.uid(), md.gid()),
+                "{:?} owner",
+                String::from_utf8_lossy(&vpath)
+            );
             let ty = md.mode() & 0o170000;
             match ty {
                 0o100000 => {
                     assert_eq!(e.kind, EntryKind::Blob);
                     let data = std::fs::read(&host_path).unwrap();
-                    assert_eq!(store.read_blob(&e.hash).unwrap(), data, "{:?} content",
-                               String::from_utf8_lossy(&vpath));
+                    assert_eq!(
+                        store.read_blob(&e.hash).unwrap(),
+                        data,
+                        "{:?} content",
+                        String::from_utf8_lossy(&vpath)
+                    );
                     if md.nlink() > 1 {
-                        ino_groups.entry((md.dev(), md.ino()))
+                        ino_groups
+                            .entry((md.dev(), md.ino()))
                             .or_default()
                             .push(vpath.clone());
+                    }
+                    let link_group = read_link_group(&store, &e).unwrap();
+                    if md.nlink() > 1 {
+                        let gid = link_group.expect("multi-link file missing link group");
+                        if let Some(previous) = group_inodes.insert(gid, (md.dev(), md.ino())) {
+                            assert_eq!(
+                                previous,
+                                (md.dev(), md.ino()),
+                                "link group merged distinct source inodes"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            link_group.is_none(),
+                            "single-link file unexpectedly belongs to a link group"
+                        );
                     }
                 }
                 0o040000 => {
@@ -127,35 +182,77 @@ fn rootfs_roundtrip_preserves_everything() {
                 0o120000 => {
                     assert_eq!(e.kind, EntryKind::Symlink);
                     let target = std::fs::read_link(&host_path).unwrap();
-                    assert_eq!(store.read_blob(&e.hash).unwrap(),
-                               target.as_os_str().as_bytes());
+                    assert_eq!(
+                        store.read_blob(&e.hash).unwrap(),
+                        target.as_os_str().as_bytes()
+                    );
                 }
-                0o020000 | 0o060000 => {
+                0o020000 => {
                     assert_eq!(e.kind, EntryKind::Device);
                     let dev = read_attrs_block(&store, &e.attrs.expect("device attrs"))
                         .unwrap()
                         .device
                         .expect("device numbers");
                     assert_eq!(dev, (libc::major(md.rdev()), libc::minor(md.rdev())));
+                    char_devices += 1;
                 }
-                0o010000 => assert_eq!(e.kind, EntryKind::Fifo),
-                0o140000 => assert_eq!(e.kind, EntryKind::Socket),
+                0o060000 => {
+                    assert_eq!(e.kind, EntryKind::Device);
+                    let dev = read_attrs_block(&store, &e.attrs.expect("device attrs"))
+                        .unwrap()
+                        .device
+                        .expect("device numbers");
+                    assert_eq!(dev, (libc::major(md.rdev()), libc::minor(md.rdev())));
+                    block_devices += 1;
+                }
+                0o010000 => {
+                    assert_eq!(e.kind, EntryKind::Fifo);
+                    fifos += 1;
+                }
+                0o140000 => {
+                    assert_eq!(e.kind, EntryKind::Socket);
+                    sockets += 1;
+                }
                 other => panic!("unexpected file type {other:o}"),
             }
-            // xattrs equal (sorted set compare)
+            // Xattrs must match in both directions. An attrs block may exist
+            // only for a device/link group, so compare its xattr subset even
+            // when the source has none; this catches both dropped and invented
+            // xattrs.
             let expect_x = list_xattrs(&host_path);
+            let mut got_x = match e.attrs {
+                Some(attrs) => read_attrs_block(&store, &attrs).unwrap().xattrs,
+                None => Vec::new(),
+            };
+            got_x.sort();
+            assert_eq!(
+                got_x,
+                expect_x,
+                "{:?} xattrs",
+                String::from_utf8_lossy(&vpath)
+            );
             if !expect_x.is_empty() {
-                let block = read_attrs_block(&store, &e.attrs.expect("xattr attrs")).unwrap();
-                let mut got_x = block.xattrs.clone();
-                got_x.sort();
-                assert_eq!(got_x, expect_x, "{:?} xattrs", String::from_utf8_lossy(&vpath));
+                xattr_paths += 1;
+                if expect_x
+                    .iter()
+                    .any(|(name, _)| name.as_slice() == b"security.capability")
+                {
+                    capability_paths += 1;
+                }
             }
             checked += 1;
         }
     }
     assert!(checked > 5, "fixture sanity");
+    let mut rebuilt_count = 0usize;
+    rebuilt.for_each(&mut |_, _| rebuilt_count += 1);
+    assert_eq!(rebuilt_count, checked, "round-trip produced extra entries");
+    assert!(xattr_paths > 0, "fixture must contain at least one xattr");
+    assert!(fifos > 0, "fixture must contain a FIFO");
+    assert!(sockets > 0, "fixture must contain a Unix socket");
 
     // hardlink groups: same (dev,ino) -> same group id, nlink == group size
+    let mut hardlink_groups_checked = 0usize;
     for paths in ino_groups.values() {
         if paths.len() < 2 {
             continue;
@@ -169,23 +266,39 @@ fn rootfs_roundtrip_preserves_everything() {
                 Some(gid)
             );
         }
-        let md = std::fs::symlink_metadata(src.join(
-            std::path::PathBuf::from(std::ffi::OsString::from_vec(paths[0][1..].to_vec())),
-        ))
+        let md = std::fs::symlink_metadata(src.join(std::path::PathBuf::from(
+            std::ffi::OsString::from_vec(paths[0][1..].to_vec()),
+        )))
         .unwrap();
         assert_eq!(
             link_count(&rebuilt, &store, &paths[0]).unwrap() as u64,
             md.nlink(),
             "st_nlink"
         );
+        hardlink_groups_checked += 1;
     }
-    // the disjoint content copy must NOT be in git's group
-    let git = rebuilt.lookup(b"/usr/bin/git").unwrap();
-    let copy = rebuilt.lookup(b"/usr/bin/git-copy").unwrap();
-    assert_ne!(
-        read_link_group(&store, &git).unwrap(),
-        read_link_group(&store, &copy).unwrap()
+    assert!(
+        hardlink_groups_checked > 0,
+        "fixture must contain a hardlink group"
     );
+
+    // The nightly fixture augments a real container rootfs with privileged
+    // probes so the acceptance gate cannot go green without exercising device
+    // numbers and a real security.capability value.
+    if full_rootfs {
+        assert!(
+            char_devices > 0,
+            "full rootfs fixture must contain a char device"
+        );
+        assert!(
+            block_devices > 0,
+            "full rootfs fixture must contain a block device"
+        );
+        assert!(
+            capability_paths > 0,
+            "full rootfs fixture must contain security.capability"
+        );
+    }
 
     // fixpoint: the rebuilt tree re-serializes to the same root hash
     let mut written2 = Vec::new();

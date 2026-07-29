@@ -11,6 +11,8 @@
 
 namespace cas {
 
+class WorkingTree;
+
 struct GcHashHasher {
     size_t operator()(const Hash& h) const noexcept {
         size_t v; std::memcpy(&v, h.data(), sizeof(v)); return v;
@@ -31,12 +33,19 @@ struct GcLiveRoots {
     // corresponding durable ref to be present, so disappearance cannot look
     // like an intentionally smaller root set.
     std::vector<std::string> expected_branch_refs;
-    std::vector<Hash> wt_hashes;          // every branch, both layers, != ZERO_HASH
+    // Every CAS object referenced directly by live WorkingTrees (blob/symlink
+    // contents and v2 attrs side tables), across both base and delta layers.
+    std::vector<Hash> wt_hashes;
     std::vector<Hash> fh_blob_hashes;     // FhState::base_blob per open fh
     std::vector<Hash> fh_pinned_commits;  // commit blobs marked (metadata only)
     std::vector<Hash> pending;            // ObjectStore::pending_snapshot()
     std::vector<Hash> runtime_union_states; // live supervisor union-state ids
 };
+
+// Appends every direct CAS reference held by `wt` to `live.wt_hashes`.
+// Shared by the daemon's root snapshot and unit tests so v2 attrs references
+// cannot be omitted from the live-root set.
+void append_working_tree_gc_roots(const WorkingTree& wt, GcLiveRoots& live);
 
 struct GcResult {
     bool ok = false;

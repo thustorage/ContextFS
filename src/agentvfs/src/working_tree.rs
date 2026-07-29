@@ -168,21 +168,66 @@ impl WorkingTree {
         );
     }
 
-    pub fn rename_entry(&self, from: &[u8], to: &[u8]) {
-        let mut inner = self.lock();
-        let Some(entry) = Self::lookup_raw_locked(&inner, from) else {
+    fn rename_entry_locked(inner: &mut Inner, from: &[u8], to: &[u8]) {
+        let Some(entry) = Self::lookup_raw_locked(inner, from) else {
             return;
         };
-        Self::remove_locked(&mut inner, from);
+        Self::remove_locked(inner, from);
         if entry.kind == EntryKind::Deleted {
             // Moving a whiteout: route the destination through remove_locked
             // so a non-base path is hygienically erased (no spurious
             // tombstone) while a base path still receives its whiteout.
             // Mirrors rename_dir.
-            Self::remove_locked(&mut inner, to);
+            Self::remove_locked(inner, to);
         } else {
             inner.delta.insert(to.to_vec(), entry);
         }
+    }
+
+    /// C++-parity rename for v1 entries, which carry no hardlink identity.
+    /// Call [`Self::rename_entry_with_store`] for v2 trees where two distinct
+    /// paths may name the same inode.
+    pub fn rename_entry(&self, from: &[u8], to: &[u8]) {
+        let mut inner = self.lock();
+        Self::rename_entry_locked(&mut inner, from, to);
+    }
+
+    /// Hardlink-aware rename. POSIX requires renaming one existing hardlink
+    /// over another name for the same inode to succeed without removing either
+    /// path. Link identity lives in the attrs object, so the store is required;
+    /// content or metadata equality alone is not sufficient because two
+    /// independent files may be byte-identical.
+    ///
+    /// Missing or corrupt attrs are returned before any tree mutation.
+    pub fn rename_entry_with_store(
+        &self,
+        store: &ObjectStore,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+
+        let mut inner = self.lock();
+        let Some(source) = Self::lookup_raw_locked(&inner, from) else {
+            return Ok(());
+        };
+
+        if source.kind != EntryKind::Deleted {
+            if let Some(destination) = Self::lookup_raw_locked(&inner, to) {
+                if destination.kind != EntryKind::Deleted {
+                    if let Some(source_group) = read_link_group(store, &source)? {
+                        if read_link_group(store, &destination)? == Some(source_group) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        Self::rename_entry_locked(&mut inner, from, to);
+        Ok(())
     }
 
     pub fn rename_dir(&self, from: &[u8], to: &[u8]) {
@@ -356,6 +401,115 @@ impl Default for WorkingTree {
     }
 }
 
+impl Clone for WorkingTree {
+    /// Shares the immutable base while copying this branch's private overlay
+    /// and source-walk lifecycle state, matching C++ `WorkingTree::clone()`.
+    fn clone(&self) -> Self {
+        let inner = self.lock();
+        Self {
+            inner: Mutex::new(Inner {
+                base: inner.base.clone(),
+                delta: inner.delta.clone(),
+                source_origin_paths: inner.source_origin_paths.clone(),
+                base_authoritative: inner.base_authoritative,
+            }),
+        }
+    }
+}
+
+fn live_entries_locked(inner: &Inner) -> Vec<(Vec<u8>, Entry)> {
+    let mut entries = Vec::new();
+    WorkingTree::merged_for_each_locked(inner, &mut |p, e| {
+        if e.kind != EntryKind::Deleted {
+            entries.push((p.to_vec(), *e));
+        }
+    });
+    entries
+}
+
+fn update_link_group_with_resolver<F>(
+    wt: &WorkingTree,
+    path: &[u8],
+    new_hash: Hash,
+    mut resolve_group: F,
+) -> Result<usize>
+where
+    F: FnMut(&Entry) -> Result<Option<Hash>>,
+{
+    // One lock covers target resolution, the coherent member scan, and every
+    // delta mutation. A concurrent unlink/rename therefore happens wholly
+    // before or wholly after this group update; it cannot be overwritten by a
+    // stale member snapshot.
+    let mut inner = wt.lock();
+    let entry = WorkingTree::lookup_raw_locked(&inner, path)
+        .filter(|e| e.kind != EntryKind::Deleted)
+        .ok_or_else(|| {
+            CasError::InvalidInput(format!(
+                "update_link_group: path {} not present",
+                String::from_utf8_lossy(path)
+            ))
+        })?;
+
+    let Some(target) = resolve_group(&entry)? else {
+        inner.delta.insert(
+            path.to_vec(),
+            Entry {
+                hash: new_hash,
+                ..entry
+            },
+        );
+        return Ok(1);
+    };
+
+    // Resolve every live entry before mutating anything. Missing/corrupt attrs
+    // abort the operation, leaving the entire group unchanged.
+    let live_entries = live_entries_locked(&inner);
+    let mut members = Vec::new();
+    for (member_path, member_entry) in live_entries {
+        if resolve_group(&member_entry)? == Some(target) {
+            members.push((member_path, member_entry));
+        }
+    }
+
+    for (member_path, member_entry) in &members {
+        inner.delta.insert(
+            member_path.clone(),
+            Entry {
+                hash: new_hash,
+                ..*member_entry
+            },
+        );
+    }
+
+    Ok(members.len())
+}
+
+fn link_count_with_resolver<F>(wt: &WorkingTree, path: &[u8], mut resolve_group: F) -> Result<usize>
+where
+    F: FnMut(&Entry) -> Result<Option<Hash>>,
+{
+    let inner = wt.lock();
+    let entry = WorkingTree::lookup_raw_locked(&inner, path)
+        .filter(|e| e.kind != EntryKind::Deleted)
+        .ok_or_else(|| {
+            CasError::InvalidInput(format!(
+                "link_count: path {} not present",
+                String::from_utf8_lossy(path)
+            ))
+        })?;
+    let Some(target) = resolve_group(&entry)? else {
+        return Ok(1);
+    };
+
+    let mut count = 0usize;
+    for (_member_path, member_entry) in live_entries_locked(&inner) {
+        if resolve_group(&member_entry)? == Some(target) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Write-through-any-path-updates-all (deviation 7: `WorkingTree` holds no
 /// `ObjectStore` reference, so the store is threaded in as a parameter).
 ///
@@ -373,88 +527,13 @@ pub fn update_link_group(
     path: &[u8],
     new_hash: Hash,
 ) -> Result<usize> {
-    // Resolve the target group id from the named path.
-    let Some(target) = read_link_group(store, &wt.lookup(path).ok_or_else(|| {
-        CasError::InvalidInput(format!(
-            "update_link_group: path {} not present",
-            String::from_utf8_lossy(path)
-        ))
-    })?)?
-    else {
-        // No group → upsert just this path (preserve its metadata, only the
-        // hash changes).
-        let e = wt.lookup(path).ok_or_else(|| {
-            CasError::InvalidInput(format!(
-                "update_link_group: path {} vanished",
-                String::from_utf8_lossy(path)
-            ))
-        })?;
-        wt.upsert(
-            path,
-            Entry {
-                hash: new_hash,
-                ..e
-            },
-        );
-        return Ok(1);
-    };
-
-    // Collect live members of the target group. We cannot upsert during
-    // `for_each_including_deleted` (it holds the lock), so collect first.
-    let mut members: Vec<(Vec<u8>, Entry)> = Vec::new();
-    wt.for_each_including_deleted(&mut |p, e| {
-        if e.kind == EntryKind::Deleted {
-            return; // tombstones are not live members
-        }
-        // read_link_group is a CAS read; safe to perform inside the callback
-        // because it takes the store lock, not the tree lock. Ignore decode
-        // errors on foreign attrs blocks (no group on read failure → skip).
-        if let Ok(Some(g)) = read_link_group(store, e) {
-            if g == target {
-                members.push((p.to_vec(), *e));
-            }
-        }
-    });
-
-    for (p, e) in &members {
-        // Only the hash changes; mode/uid/gid/attrs are preserved.
-        wt.upsert(
-            p,
-            Entry {
-                hash: new_hash,
-                ..*e
-            },
-        );
-    }
-
-    Ok(members.len())
+    update_link_group_with_resolver(wt, path, new_hash, |entry| read_link_group(store, entry))
 }
 
 /// `st_nlink`: the group's LIVE (non-Deleted) path count. A path with no
 /// group reports 1 (itself).
 pub fn link_count(wt: &WorkingTree, store: &ObjectStore, path: &[u8]) -> Result<usize> {
-    let entry = wt.lookup(path).ok_or_else(|| {
-        CasError::InvalidInput(format!(
-            "link_count: path {} not present",
-            String::from_utf8_lossy(path)
-        ))
-    })?;
-    let Some(target) = read_link_group(store, &entry)? else {
-        return Ok(1);
-    };
-
-    let mut count = 0usize;
-    wt.for_each_including_deleted(&mut |_p, e| {
-        if e.kind == EntryKind::Deleted {
-            return;
-        }
-        if let Ok(Some(g)) = read_link_group(store, e) {
-            if g == target {
-                count += 1;
-            }
-        }
-    });
-    Ok(count)
+    link_count_with_resolver(wt, path, |entry| read_link_group(store, entry))
 }
 
 #[cfg(test)]
@@ -462,8 +541,14 @@ mod tests {
     use super::*;
 
     fn blob_entry() -> Entry {
-        Entry { kind: EntryKind::Blob, hash: crate::hash::object_hash(b"blob", b"x"),
-                mode: 0o100644, uid: 0, gid: 0, attrs: None }
+        Entry {
+            kind: EntryKind::Blob,
+            hash: crate::hash::object_hash(b"blob", b"x"),
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        }
     }
 
     #[test]
@@ -476,7 +561,9 @@ mod tests {
         assert!(wt.lookup(b"/a").is_none());
         let mut saw_deleted = false;
         wt.for_each_including_deleted(&mut |p, e| {
-            if p == b"/a" { saw_deleted = e.kind == EntryKind::Deleted; }
+            if p == b"/a" {
+                saw_deleted = e.kind == EntryKind::Deleted;
+            }
         });
         assert!(saw_deleted, "tombstone must be present pre-authoritative");
     }
@@ -490,7 +577,11 @@ mod tests {
         wt.upsert(b"/tmp-x", blob_entry());
         wt.remove(b"/tmp-x");
         let mut found = false;
-        wt.for_each_including_deleted(&mut |p, _| if p == b"/tmp-x" { found = true; });
+        wt.for_each_including_deleted(&mut |p, _| {
+            if p == b"/tmp-x" {
+                found = true;
+            }
+        });
         assert!(!found, "delta-only path removal must erase outright");
 
         // path present in base -> whiteout kept
@@ -499,7 +590,11 @@ mod tests {
         wt.set_base(base);
         wt.remove(b"/keep");
         let mut kinds = Vec::new();
-        wt.for_each_including_deleted(&mut |p, e| if p == b"/keep" { kinds.push(e.kind); });
+        wt.for_each_including_deleted(&mut |p, e| {
+            if p == b"/keep" {
+                kinds.push(e.kind);
+            }
+        });
         assert_eq!(kinds, vec![EntryKind::Deleted]);
         assert!(wt.lookup(b"/keep").is_none());
     }
@@ -512,9 +607,14 @@ mod tests {
         wt.remove(b"/src");
         let mut found_deleted = false;
         wt.for_each_including_deleted(&mut |p, e| {
-            if p == b"/src" { found_deleted = e.kind == EntryKind::Deleted; }
+            if p == b"/src" {
+                found_deleted = e.kind == EntryKind::Deleted;
+            }
         });
-        assert!(found_deleted, "source-origin path removal must leave a whiteout");
+        assert!(
+            found_deleted,
+            "source-origin path removal must leave a whiteout"
+        );
     }
 
     #[test]
@@ -522,7 +622,13 @@ mod tests {
         let wt = WorkingTree::new();
         let mut base = BTreeMap::new();
         base.insert(b"/b".to_vec(), blob_entry());
-        base.insert(b"/d".to_vec(), Entry { kind: EntryKind::Symlink, ..blob_entry() });
+        base.insert(
+            b"/d".to_vec(),
+            Entry {
+                kind: EntryKind::Symlink,
+                ..blob_entry()
+            },
+        );
         wt.set_base(base);
         let mut marker = blob_entry();
         marker.mode = 0o100777; // distinguishable
@@ -530,8 +636,10 @@ mod tests {
         wt.upsert(b"/a", blob_entry());
         let mut seen: Vec<(Vec<u8>, u32)> = Vec::new();
         wt.for_each_including_deleted(&mut |p, e| seen.push((p.to_vec(), e.mode)));
-        assert_eq!(seen.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
-                   vec![b"/a".to_vec(), b"/b".to_vec(), b"/d".to_vec()]);
+        assert_eq!(
+            seen.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            vec![b"/a".to_vec(), b"/b".to_vec(), b"/d".to_vec()]
+        );
         assert_eq!(seen[1].1, 0o100777, "delta must shadow base");
     }
 
@@ -549,6 +657,46 @@ mod tests {
     }
 
     #[test]
+    fn clone_shares_base_and_copies_private_state() {
+        let wt = WorkingTree::new();
+        let mut base = BTreeMap::new();
+        base.insert(b"/base".to_vec(), blob_entry());
+        wt.set_base(base);
+        wt.upsert(b"/delta", blob_entry());
+        wt.insert_source(b"/source", blob_entry());
+
+        let child = wt.clone();
+        {
+            let parent_inner = wt.lock();
+            let child_inner = child.lock();
+            let parent_base = parent_inner.base.as_ref().expect("parent base");
+            let child_base = child_inner.base.as_ref().expect("child base");
+            assert!(Arc::ptr_eq(parent_base, child_base));
+            assert_eq!(parent_inner.delta, child_inner.delta);
+            assert_eq!(
+                parent_inner.source_origin_paths,
+                child_inner.source_origin_paths
+            );
+            assert_eq!(
+                parent_inner.base_authoritative,
+                child_inner.base_authoritative
+            );
+        }
+
+        child.upsert(b"/child-only", blob_entry());
+        wt.remove(b"/base");
+        child.remove(b"/source");
+
+        assert!(wt.lookup(b"/child-only").is_none());
+        assert!(child.lookup(b"/base").is_some());
+        assert_eq!(
+            child.lookup_raw(b"/source").map(|entry| entry.kind),
+            Some(EntryKind::Deleted)
+        );
+        assert!(wt.lookup(b"/source").is_some());
+    }
+
+    #[test]
     fn randomized_parity_vs_reference_model() {
         // Port of test_working_tree_delta.cpp's RefModel test: 5000 ops,
         // seeds 42 and 1337. Model: pre-authority removes leave whiteouts,
@@ -561,8 +709,14 @@ mod tests {
             // phase 1: pre-authoritative ops
             for _ in 0..2000 {
                 let p = format!("/p{}", rng.next() % 50).into_bytes();
-                if rng.next() % 3 == 0 { wt.remove(&p); model_delta.insert(p, None); }
-                else { let e = blob_entry(); wt.upsert(&p, e); model_delta.insert(p, Some(e)); }
+                if rng.next() % 3 == 0 {
+                    wt.remove(&p);
+                    model_delta.insert(p, None);
+                } else {
+                    let e = blob_entry();
+                    wt.upsert(&p, e);
+                    model_delta.insert(p, Some(e));
+                }
             }
             // publish base
             let mut merged = model_base.clone();
@@ -571,7 +725,14 @@ mod tests {
             // `std::mem::take` is the stable idiom with identical semantics:
             // empty the map, yield all entries by value. (See report.)
             for (p, v) in std::mem::take(&mut model_delta) {
-                match v { Some(e) => { merged.insert(p, e); } None => { merged.remove(&p); } }
+                match v {
+                    Some(e) => {
+                        merged.insert(p, e);
+                    }
+                    None => {
+                        merged.remove(&p);
+                    }
+                }
             }
             wt.set_base(merged.clone());
             model_base = merged;
@@ -583,8 +744,11 @@ mod tests {
                     0 => {
                         wt.remove(&p);
                         let in_base = model_base.contains_key(&p);
-                        if !in_base && !origins.contains(&p) { model_delta.remove(&p); }
-                        else { model_delta.insert(p, None); }
+                        if !in_base && !origins.contains(&p) {
+                            model_delta.remove(&p);
+                        } else {
+                            model_delta.insert(p, None);
+                        }
                     }
                     1 => {
                         let e = blob_entry();
@@ -624,18 +788,26 @@ mod tests {
     impl XorShift {
         fn next(&mut self) -> u64 {
             let mut x = self.0;
-            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-            self.0 = x; x
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
         }
     }
 }
 
 #[cfg(test)]
 mod link_tests {
+    use super::update_link_group_with_resolver;
     use crate::attrs::{derive_link_group_id, read_link_group, AttrsBlock};
-    use crate::hash::object_hash;
+    use crate::hash::{object_hash, Hash};
     use crate::object_store::ObjectStore;
     use crate::working_tree::{Entry, EntryKind, WorkingTree};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
 
     fn tmp() -> (tempfile::TempDir, ObjectStore) {
         let d = tempfile::tempdir().unwrap();
@@ -664,20 +836,41 @@ mod link_tests {
         let content = object_hash(b"blob", b"shared");
         let members = [b"/a".to_vec(), b"/usr/bin/b".to_vec(), b"/c".to_vec()];
         let gid = derive_link_group_id(&content, &members);
-        let attrs = crate::attrs::write_attrs_block(&s, &AttrsBlock {
-            xattrs: vec![], device: None, link_group: Some(gid) }).unwrap();
+        let attrs = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![],
+                device: None,
+                link_group: Some(gid),
+            },
+        )
+        .unwrap();
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         for m in &members {
-            wt.upsert(m, Entry { kind: EntryKind::Blob, hash: content,
-                                 mode: 0o100644, uid: 0, gid: 0, attrs: Some(attrs) });
+            wt.upsert(
+                m,
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: content,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: Some(attrs),
+                },
+            );
         }
         assert_eq!(crate::working_tree::link_count(&wt, &s, b"/a").unwrap(), 3);
         let newc = object_hash(b"blob", b"edited");
         let n = crate::working_tree::update_link_group(&wt, &s, b"/usr/bin/b", newc).unwrap();
         assert_eq!(n, 3);
         for m in &members {
-            assert_eq!(wt.lookup(m).unwrap().hash, newc, "{:?} not updated", String::from_utf8_lossy(m));
+            assert_eq!(
+                wt.lookup(m).unwrap().hash,
+                newc,
+                "{:?} not updated",
+                String::from_utf8_lossy(m)
+            );
         }
     }
 
@@ -687,19 +880,38 @@ mod link_tests {
         let content = object_hash(b"blob", b"shared");
         let members = [b"/a".to_vec(), b"/b".to_vec(), b"/c".to_vec()];
         let gid = derive_link_group_id(&content, &members);
-        let attrs = crate::attrs::write_attrs_block(&s, &AttrsBlock {
-            xattrs: vec![], device: None, link_group: Some(gid) }).unwrap();
+        let attrs = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![],
+                device: None,
+                link_group: Some(gid),
+            },
+        )
+        .unwrap();
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         for m in &members {
-            wt.upsert(m, Entry { kind: EntryKind::Blob, hash: content,
-                                 mode: 0o100644, uid: 0, gid: 0, attrs: Some(attrs) });
+            wt.upsert(
+                m,
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: content,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: Some(attrs),
+                },
+            );
         }
         wt.remove(b"/b");
         assert_eq!(crate::working_tree::link_count(&wt, &s, b"/a").unwrap(), 2);
         // write still propagates to the surviving members only
         let newc = object_hash(b"blob", b"v2");
-        assert_eq!(crate::working_tree::update_link_group(&wt, &s, b"/c", newc).unwrap(), 2);
+        assert_eq!(
+            crate::working_tree::update_link_group(&wt, &s, b"/c", newc).unwrap(),
+            2
+        );
         assert_eq!(wt.lookup(b"/a").unwrap().hash, newc);
         assert!(wt.lookup(b"/b").is_none());
     }
@@ -709,10 +921,204 @@ mod link_tests {
         let (_d, s) = tmp();
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
-        wt.upsert(b"/solo", Entry { kind: EntryKind::Blob, hash: object_hash(b"blob", b"x"),
-                                    mode: 0o100644, uid: 0, gid: 0, attrs: None });
-        let n = crate::working_tree::update_link_group(&wt, &s, b"/solo", object_hash(b"blob", b"y")).unwrap();
+        wt.upsert(
+            b"/solo",
+            Entry {
+                kind: EntryKind::Blob,
+                hash: object_hash(b"blob", b"x"),
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
+        let n =
+            crate::working_tree::update_link_group(&wt, &s, b"/solo", object_hash(b"blob", b"y"))
+                .unwrap();
         assert_eq!(n, 1);
-        assert!(read_link_group(&s, &wt.lookup(b"/solo").unwrap()).unwrap().is_none());
+        assert!(read_link_group(&s, &wt.lookup(b"/solo").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn group_update_is_atomic_against_concurrent_unlink() {
+        let wt = Arc::new(WorkingTree::new());
+        wt.set_base(Default::default());
+        let old_hash = object_hash(b"blob", b"old");
+        let new_hash = object_hash(b"blob", b"new");
+        let group = Hash([9; 32]);
+        let attrs_a = Hash([1; 32]);
+        let attrs_b = Hash([2; 32]);
+        let make_entry = |attrs| Entry {
+            kind: EntryKind::Blob,
+            hash: old_hash,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: Some(attrs),
+        };
+        wt.upsert(b"/a", make_entry(attrs_a));
+        wt.upsert(b"/b", make_entry(attrs_b));
+
+        // Pause group resolution while the updater owns the tree lock. The
+        // remover announces that it is about to call remove(), then blocks on
+        // that same lock. Therefore the only valid ordering is: complete the
+        // entire group update, then unlink /b. A stale snapshot implementation
+        // would be able to reinsert /b after the unlink.
+        let scan_reached = Arc::new(Barrier::new(2));
+        let remove_attempted = Arc::new(AtomicBool::new(false));
+        let remove_tree = Arc::clone(&wt);
+        let remove_barrier = Arc::clone(&scan_reached);
+        let remove_flag = Arc::clone(&remove_attempted);
+        let remover = std::thread::spawn(move || {
+            remove_barrier.wait();
+            remove_flag.store(true, Ordering::SeqCst);
+            remove_tree.remove(b"/b");
+        });
+
+        let update_barrier = Arc::clone(&scan_reached);
+        let update_flag = Arc::clone(&remove_attempted);
+        let updated = update_link_group_with_resolver(
+            &wt,
+            b"/a",
+            new_hash,
+            |entry| -> crate::error::Result<Option<Hash>> {
+                if entry.attrs == Some(attrs_b) {
+                    update_barrier.wait();
+                    while !update_flag.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(Some(group))
+            },
+        )
+        .unwrap();
+        remover.join().unwrap();
+
+        assert_eq!(updated, 2);
+        assert_eq!(wt.lookup(b"/a").unwrap().hash, new_hash);
+        assert!(wt.lookup(b"/b").is_none());
+    }
+
+    #[test]
+    fn missing_member_attrs_abort_update_and_link_count() {
+        let (_d, s) = tmp();
+        let content = object_hash(b"blob", b"shared");
+        let new_content = object_hash(b"blob", b"edited");
+        let members = [b"/a".to_vec(), b"/b".to_vec()];
+        let gid = derive_link_group_id(&content, &members);
+        let attrs_a = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![(b"user.a".to_vec(), b"1".to_vec())],
+                device: None,
+                link_group: Some(gid),
+            },
+        )
+        .unwrap();
+        let attrs_b = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![(b"user.b".to_vec(), b"2".to_vec())],
+                device: None,
+                link_group: Some(gid),
+            },
+        )
+        .unwrap();
+        assert_ne!(attrs_a, attrs_b);
+
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        let make_entry = |attrs| Entry {
+            kind: EntryKind::Blob,
+            hash: content,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: Some(attrs),
+        };
+        wt.upsert(b"/a", make_entry(attrs_a));
+        wt.upsert(b"/b", make_entry(attrs_b));
+        std::fs::remove_file(s.object_path(&attrs_b)).unwrap();
+
+        assert!(crate::working_tree::update_link_group(&wt, &s, b"/a", new_content).is_err());
+        assert_eq!(wt.lookup(b"/a").unwrap().hash, content);
+        assert_eq!(wt.lookup(b"/b").unwrap().hash, content);
+        assert!(crate::working_tree::link_count(&wt, &s, b"/a").is_err());
+    }
+
+    #[test]
+    fn hardlink_rename_is_noop_but_identical_files_are_not_conflated() {
+        let (_d, s) = tmp();
+        let content = object_hash(b"blob", b"same bytes");
+        let members = [b"/a".to_vec(), b"/b".to_vec()];
+        let gid = derive_link_group_id(&content, &members);
+        let attrs_a = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![(b"user.a".to_vec(), b"1".to_vec())],
+                device: None,
+                link_group: Some(gid),
+            },
+        )
+        .unwrap();
+        let attrs_b = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![(b"user.b".to_vec(), b"2".to_vec())],
+                device: None,
+                link_group: Some(gid),
+            },
+        )
+        .unwrap();
+        assert_ne!(attrs_a, attrs_b);
+
+        let linked = WorkingTree::new();
+        linked.set_base(Default::default());
+        let linked_entry = |attrs| Entry {
+            kind: EntryKind::Blob,
+            hash: content,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: Some(attrs),
+        };
+        linked.upsert(b"/a", linked_entry(attrs_a));
+        linked.upsert(b"/b", linked_entry(attrs_b));
+        linked.rename_entry_with_store(&s, b"/a", b"/b").unwrap();
+        assert!(linked.lookup(b"/a").is_some());
+        assert!(linked.lookup(b"/b").is_some());
+        assert_eq!(
+            crate::working_tree::link_count(&linked, &s, b"/a").unwrap(),
+            2
+        );
+
+        // Same content and the same attrs object are insufficient evidence of
+        // inode identity when the attrs block has no link_group record.
+        let plain_attrs = crate::attrs::write_attrs_block(
+            &s,
+            &AttrsBlock {
+                xattrs: vec![(b"user.same".to_vec(), b"value".to_vec())],
+                device: None,
+                link_group: None,
+            },
+        )
+        .unwrap();
+        let separate = WorkingTree::new();
+        separate.set_base(Default::default());
+        let separate_entry = Entry {
+            kind: EntryKind::Blob,
+            hash: content,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: Some(plain_attrs),
+        };
+        separate.upsert(b"/a", separate_entry);
+        separate.upsert(b"/b", separate_entry);
+        separate.rename_entry_with_store(&s, b"/a", b"/b").unwrap();
+        assert!(separate.lookup(b"/a").is_none());
+        assert!(separate.lookup(b"/b").is_some());
     }
 }

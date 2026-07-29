@@ -539,18 +539,22 @@ mod tests {
 
     #[test]
     fn it_should_create_rafs_backend() {
+        // === AGENTVFS LOCAL CHANGE BEGIN: keep the vendored workspace test hermetic ===
+        let cache = vmm_sys_util::tempdir::TempDir::new().unwrap();
         let config = r#"
         {
             "device": {
               "backend": {
-                "type": "oss",
+                "type": "localfs",
                 "config": {
-                  "endpoint": "test",
-                  "access_key_id": "test",
-                  "access_key_secret": "test",
-                  "bucket_name": "antsys-nydus",
-                  "object_prefix":"nydus_v2/",
-                  "scheme": "http"
+                  "dir": "../tests/texture/blobs"
+                }
+              },
+              "cache": {
+                "type": "blobcache",
+                "compressed": false,
+                "config": {
+                  "work_dir": "CACHE_DIR"
                 }
               }
             },
@@ -563,8 +567,10 @@ mod tests {
               "merging_size": 131072,
               "bandwidth_rate": 10485760
             }
-          }"#;
-        let bootstrap = "../tests/texture/bootstrap/nydusd_daemon_test_bootstrap";
+          }"#
+        .replace("CACHE_DIR", &cache.as_path().display().to_string());
+        let bootstrap = "../tests/texture/bootstrap/rafs-v6-2.2.boot";
+        // === AGENTVFS LOCAL CHANGE END ===
         if fs_backend_factory(&FsBackendMountCmd {
             fs_type: FsBackendType::Rafs,
             config: config.to_string(),

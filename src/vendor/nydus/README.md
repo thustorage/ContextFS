@@ -7,8 +7,11 @@
   `upgrade` is vendored in addition to the five listed in the design spec because
   `service/Cargo.toml` has a hard path dependency on it.
 - Not vendored: builder (base images are built with the upstream `nydus-image`
-  binary, see scripts/vendor/build-nydus-tools.sh), clib, tests, the root
-  `nydus-rs` package (nydusd/nydusctl/nydus-image binaries).
+  binary, see scripts/vendor/build-nydus-tools.sh), clib, and the root
+  `nydus-rs` package (nydusd/nydusctl/nydus-image binaries). The upstream test
+  tree is exposed only through the explicit `tests` symlink used by
+  the vendored crates' own fixture-backed unit tests; it is not copied or used
+  by the library build.
 
 ## Rules
 
@@ -18,7 +21,8 @@
    `// === AGENTVFS LOCAL CHANGE END ===`
 3. If a change can live in the agentvfs crate instead, it goes there.
 4. thirdparty/nydus remains the upstream reference for diffing; nothing in src/
-   may path-depend on it.
+   may build against it. The sole path reference is the explicit `tests`
+   fixture symlink used only while running the vendored crates' upstream tests.
 
 ## License files
 
@@ -36,5 +40,11 @@ see nydus-files.txt in this directory.
 
 ## Local modifications
 
-(None yet. Every future modification is listed here with rationale and is
-wrapped in AGENTVFS LOCAL CHANGE markers.)
+- `service/src/fs_service.rs`: the fixture-backed backend-construction test
+  uses the localfs backend and the pinned RAFS v6 texture instead of attempting
+  to construct an OSS backend against the placeholder endpoint `test`.
+  The change is test-only and wrapped in AGENTVFS LOCAL CHANGE markers.
+- `utils/src/metrics.rs`: the two tests that mutate the global backend-metrics
+  registry share a test-only mutex, preventing parallel execution from making
+  their single-entry assertions flaky. The change is wrapped in local-change
+  markers.

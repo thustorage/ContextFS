@@ -806,6 +806,9 @@ impl BlobcacheMetrics {
 mod tests {
     use super::*;
 
+    // === AGENTVFS LOCAL CHANGE BEGIN: serialize global backend metrics tests ===
+    static BACKEND_METRICS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // === AGENTVFS LOCAL CHANGE END ===
     #[test]
     fn test_request_size_index() {
         assert_eq!(request_size_index(0x0), 0);
@@ -1076,6 +1079,9 @@ mod tests {
 
     #[test]
     fn test_backend_metric() {
+        // === AGENTVFS LOCAL CHANGE BEGIN: isolate the shared backend registry ===
+        let _guard = BACKEND_METRICS_TEST_LOCK.lock().unwrap();
+        // === AGENTVFS LOCAL CHANGE END ===
         let id0: Option<String> = Some("id-0".to_string());
         let id1: Option<String> = Some("id-1".to_string());
         let none: Option<String> = None;
@@ -1155,6 +1161,9 @@ mod tests {
 
     #[test]
     fn test_backend_metrics_error_flag() {
+        // === AGENTVFS LOCAL CHANGE BEGIN: isolate the shared backend registry ===
+        let _guard = BACKEND_METRICS_TEST_LOCK.lock().unwrap();
+        // === AGENTVFS LOCAL CHANGE END ===
         let backend = BackendMetrics::new("test-error-flag-backend", "test");
         let begin = backend.begin();
         backend.end(&begin, 4096, false);

@@ -8,6 +8,11 @@
 namespace cas {
 namespace fs = std::filesystem;
 
+static bool is_v1_entry_kind(EntryKind kind) {
+    return kind == EntryKind::Blob || kind == EntryKind::Tree ||
+           kind == EntryKind::Symlink || kind == EntryKind::Deleted;
+}
+
 std::vector<uint8_t> serialize_tree_entries(
     const std::vector<std::pair<std::string, WorkingTreeEntry>>& children) {
     auto sorted = children;
@@ -44,6 +49,8 @@ static bool deserialize_tree_entries_v1(
     std::memcpy(&count, body.data(), 4);
     size_t pos = 4;
     out.clear();
+    constexpr size_t kMinV1EntryBytes = 2 + 4 + 1 + 32;
+    if (count > (body.size() - pos) / kMinV1EntryBytes) return false;
     out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         if (pos + 2 > body.size()) return false;
@@ -89,6 +96,8 @@ static bool deserialize_tree_entries_v2(
     std::memcpy(&count, body.data() + 8, 4);
     size_t pos = 12;
     out.clear();
+    constexpr size_t kMinV2EntryBytes = 2 + 4 + 4 + 4 + 1 + 1 + 32;
+    if (count > (body.size() - pos) / kMinV2EntryBytes) return false;
     out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         if (pos + 2 > body.size()) return false;
@@ -159,7 +168,18 @@ Hash serialize_working_tree(
     std::string* error) {
 
     std::map<std::string, std::vector<std::pair<std::string, WorkingTreeEntry>>> dirs;
+    bool unsupported_v1_kind = false;
+    std::string unsupported_path;
+    EntryKind unsupported_kind = EntryKind::Blob;
     wt.for_each_including_deleted([&](const std::string& path, const WorkingTreeEntry& entry) {
+        if (!is_v1_entry_kind(entry.kind)) {
+            if (!unsupported_v1_kind) {
+                unsupported_v1_kind = true;
+                unsupported_path = path;
+                unsupported_kind = entry.kind;
+            }
+            return;
+        }
         if ((entry.kind == EntryKind::Blob || entry.kind == EntryKind::Symlink) &&
             entry.hash == ZERO_HASH) {
             return;
@@ -185,6 +205,16 @@ Hash serialize_working_tree(
         }
         dirs[parent].push_back({name, entry});
     });
+    if (unsupported_v1_kind) {
+        if (error) {
+            std::ostringstream os;
+            os << "cannot serialize v2-only entry kind "
+               << static_cast<unsigned>(unsupported_kind)
+               << " in v1 tree at " << unsupported_path;
+            *error = os.str();
+        }
+        return ZERO_HASH;
+    }
 
     std::map<std::string, Hash> dir_hashes;
 

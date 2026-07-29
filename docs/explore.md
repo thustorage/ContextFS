@@ -1,9 +1,10 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: proposed research sequence (revision 2)
+- Status: proposed research sequence (revision 3)
 - Branch baseline: `explore` at `d17c2e0`
-- Date: 2026-07-28
-- Supersedes: revision 1, "QEMU-First Research Sequence: Direct AgentVFS vhost-user-fs"
+- Date: 2026-07-29
+- Supersedes: revision 2 (2026-07-28), which superseded revision 1,
+  "QEMU-First Research Sequence: Direct AgentVFS vhost-user-fs"
 
 ## Decision
 
@@ -24,7 +25,7 @@ Only one box is new. The transport (`guest ─ nydusd`) is vendored as-is; the
 `FileSystem` trait, where Nydus currently puts `PassthroughFs` over a host
 directory.
 
-Four decisions define this revision:
+Four decisions define revision 2:
 
 1. **AgentVFS is the writable layer, not a whole filesystem.** RAFS is read-only
    by construction. Nydus fills the writable slot with `PassthroughFs` over a
@@ -42,6 +43,20 @@ Four decisions define this revision:
 Rejected: exporting an AgentVFS FUSE mount through
 `virtiofsd` or `PassthroughFs`. That retains two userspace filesystem layers and
 proves nothing.
+
+Revision 3 (2026-07-29) adds three decisions:
+
+5. **One daemon.** The `agentvfs` crate composes into nydusd — the vendored
+   `src/bin/nydusd/` — as a new `FsBackendType`. There is no separate backend
+   binary: nydusd's API socket is Phase 5's control channel, and its vhost-user
+   backend is where Phase 6 Track A's device-state override lands.
+6. **Single-file CAS.** The Rust storage engine is one append-only data file
+   plus one append-only metadata file per sandbox; branch, fork, and rollback
+   are offset records, not directory operations. See "Single-File CAS" below.
+   Lands as Phase 2.5, before Phase 3 builds on the storage engine.
+7. **EROFS-over-fscache stays parked in Phase 9.** It is a base-read-path
+   optimization and Track B's natural companion, not a change to the core
+   architecture. Phase 7's numbers decide whether it is adopted.
 
 ## Research Question
 
@@ -347,8 +362,10 @@ Verified absent, and required for a rootfs:
 - **Whole-file blobs** — bootstrap reads whole files; dirty flush writes a whole
   new blob (`bootstrap.cpp`, `write_buffer.cpp`, `daemon.cpp`).
 
-These are addressed **once**, in the Rust port, together with chunk addressing —
-not as a later migration.
+Hardlinks, xattrs, and special files were addressed **once**, in the Rust port
+(format v2, Phase 2 — complete). Chunk addressing was deliberately deferred by
+the Phase 1+2 spec (the v2 format reserves space for it) and lands naturally
+with the single-file storage engine: the data file is already a chunk sequence.
 
 ## Vendoring Policy
 
@@ -361,9 +378,12 @@ src/vendor/nydus/
   README.md          # upstream commit, date, list of files, local changes
   rafs/              # metadata, chunk, layout — RafsSuper and inode traits
   storage/           # backend, cache, device, meta
-  service/           # virtiofs backend, fs_service composition, block_uffd
-  api/               # config types
+  service/           # fs_service composition, block_device, block_uffd, fs_cache
+  nydusd/            # the daemon: main, virtiofs vhost-user backend, API socket
+                     # (revision 3 — vendored in Phase 3; one daemon, no new binary)
+  api/               # config types and HTTP-over-uds API machinery
   utils/             # digest, compress, metrics
+  upgrade/           # Vfs persist/restore (save_to_bytes / restore_from_bytes)
 ```
 
 Rules:
@@ -375,7 +395,9 @@ Rules:
    (`e3190057`, 2026-07-26), the copy date, the file list, and every local
    modification with rationale.
 3. **Copy only what is reachable.** Start from `rafs`, `storage`, `service`,
-   `api`, `utils`. `builder` is a build-time tool — vendor `builder/src/directory.rs`
+   `api`, `utils`, `upgrade` — plus, per revision 3, `src/bin/nydusd/`: the one
+   daemon is the composition host for the AgentVfs backend (see Phase 3).
+   `builder` is a build-time tool — vendor `builder/src/directory.rs`
    only if base-image generation must be in-tree; otherwise invoke upstream
    `nydus-image` as an external binary in the harness.
 4. **Segregate local changes.** Modifications to vendored files go in clearly
@@ -395,7 +417,7 @@ A new Rust crate at `src/agentvfs/`. It implements
 pub struct AgentVfs {
     base: Option<Arc<RafsSuper>>,   // immutable lower; None for a bare tree
     device: Option<BlobDevice>,     // chunk reads for base files
-    store: ObjectStore,             // mutable CAS (Rust port)
+    store: ObjectStore,             // mutable CAS — single-file engine ("Single-File CAS")
     tree: RwLock<WorkingTree>,      // COW overlay (Rust port)
     inodes: InodeTable,             // nodeid + generation + refcount
     handles: HandleTable,
@@ -431,8 +453,13 @@ Design constraints:
 - **Branch selection is explicit.** `fuse_get_context()->pid` and cgroup routing
   are meaningless across a VM boundary. One branch per backend process initially;
   a session token later. This is roadmap L1.2 arriving by another road.
-- **Entry format extends here.** Hardlink identity, xattr storage, special-file
-  `EntryKind` variants, and chunk-addressed blobs land in the Rust port, once.
+- **One daemon (revision 3).** The crate composes into the vendored nydusd as a
+  new `FsBackendType`; no separate backend binary. The daemon's API socket
+  carries the Phase 5 control verbs, and its vhost-user backend is where
+  Phase 6's `set_device_state_fd` override lands.
+- **Entry format extended in Phase 2 (done).** Hardlink identity, xattr storage,
+  and special-file `EntryKind` variants landed in format v2. Chunk addressing
+  rides the single-file storage engine (see "Single-File CAS").
 
 ### Language and scope
 
@@ -460,11 +487,59 @@ Not a rewrite of AgentVFS:
 Accepted cost: two implementations of the CAS format. Mitigated by
 **cross-implementation conformance tests** — the same source tree must produce
 the same blake3 root hash from the C++ and Rust implementations. The existing
-13,602 lines of tests are the oracle.
+13,602 lines of tests are the oracle. Conformance compares tree root hashes,
+which are storage-layout-independent, so the single-file storage engine (below)
+conforms through the same oracle.
 
 Rejected alternative: a C ABI around the C++ core called from the Rust
 `FileSystem` impl. Cheaper up front, but it puts C++ memory-unsafety back on the
 guest-facing parse path and forfeits the main safety argument.
+
+## Single-File CAS
+
+Revision 3 replaces the storage engine inside the Rust crate: **one append-only
+data file plus one append-only metadata file per sandbox**, with branch, fork,
+and rollback expressed as offset records. This is the shape RAFS itself uses
+(blob + bootstrap), the shape overlaybd uses (LSMT — the format AgentENV
+reimplemented in Rust), and the shape git packfiles use; file-per-object was
+the outlier.
+
+Layout:
+
+- **Data file** — append-only object and chunk payloads, never overwritten.
+- **Metadata file** — append-only records: the hash → (offset, len) index, tree
+  objects, and branch-head records. A branch is a `(root_tree_hash,
+  head_offset)` record. Commit appends payloads, fsyncs, appends a head record,
+  fsyncs. Rollback appends a head record naming an older tree. Fork appends a
+  head record naming the same tree. All O(1), all by offset.
+- **Crash recovery** — length-prefixed, checksummed records; valid-up-to is the
+  last complete record. One ordering rule (data before metadata) replaces
+  per-file fsync discipline.
+
+Consequences:
+
+- **Dedup needs an explicit index.** File-per-object CAS gets dedup from the
+  filesystem namespace (`write_object` discards the body on a hash hit);
+  single-file consults the hash → offset index on every write. This is the same
+  index chunk addressing needs, and chunk-addressed blobs stop being a format
+  extension — the data file is already a chunk sequence.
+- **GC becomes compaction.** Rolled-back tails and superseded objects are
+  garbage bytes, not unlinked files; reclaim rewrites the live set to a fresh
+  file pair and swaps (git repack). Starts offline.
+- **Track B gets easier.** A single data file is far simpler to expose as a
+  block device or uffd-serve than an object forest.
+- **Conformance is unaffected.** Gate 1 compares tree root hashes, which are
+  storage-layout-independent. The storage engine sits behind a trait: a
+  directory backend (C++ parity, keeps the existing oracle) and the single-file
+  backend (what the daemon runs).
+
+Timing: lands as Phase 2.5, **before Phase 3**. Phase 3's resolution layer and
+Phase 4's durability contract build on the storage engine, and the contract must
+be written against append/fsync ordering, not file-per-object semantics.
+
+Parked optionality: if the data file's chunk tables ever converge toward
+nydus-blob layout, a checkpoint could be exported as a RAFS image — bootable by
+stock nydusd or EROFS. Not designed for; not precluded.
 
 ## Snapshot: Two Tracks, One Gate
 
@@ -594,7 +669,7 @@ Consequences that now bind later phases:
 Cheap residue: plant an xattr fixture under `sudo` and re-run Q1; measure the
 throughput cost of `entry_timeout=attr_timeout=0` against Gate 7's budget.
 
-### Phase 1 — Vendor Nydus
+### Phase 1 — Vendor Nydus (COMPLETE, 2026-07-29)
 
 Copy `rafs`, `storage`, `service`, `api`, `utils` into `src/vendor/nydus/` under
 the vendoring policy above. Build them in-tree. Record provenance. No behavioural
@@ -603,22 +678,66 @@ changes yet.
 Deliverable: `cargo build` produces a working nydusd equivalent from vendored
 sources.
 
-### Phase 2 — The `agentvfs` crate: core port
+Status: `api`, `rafs`, `storage`, `service`, `upgrade`, `utils` are workspace
+members with dependency versions pinned to upstream `Cargo.lock`; the workspace
+builds clean. `src/agentvfs/tests/rafs_smoke.rs` proves `RafsSuper` +
+`BlobDevice` work as a library — including the `alloc_bio_vecs(...,
+user_io=true)` read recipe Phase 3 needs — and answers the Phase 0 xattr
+residue for `user.*` (survives RAFS). `nydus-image` is invoked as an external
+binary (`builder` not vendored). The one remaining vendoring addition is the
+`nydusd` binary itself (revision 3, Phase 3).
+
+### Phase 2 — The `agentvfs` crate: core port (COMPLETE, 2026-07-29)
 
 Port `WorkingTree`, `ObjectStore`, `tree_serialize`, `commit`, `checkpoint`, and
 `gc` to Rust, extending the entry format in the same change: hardlink identity,
-xattr storage, special-file kinds, chunk-addressed blobs.
+xattr storage, special-file kinds. (Chunk addressing was deferred by the Phase
+1+2 spec — the v2 format reserves space — and rides the single-file engine.)
 
 Deliverable: conformance tests proving the Rust and C++ implementations produce
 identical blake3 root hashes for the same source tree.
 
+Status: ~4,500 LOC in `src/agentvfs/src/`; format v2 (attrs blocks, hardlink
+group ids with write-through-group semantics, special-file kinds, uid/gid);
+read-only v2 support in the C++ implementation; Gate 1 conformance oracles
+(`cas-digest`), property tests (serialization fixpoint, hash equality), a fuzz
+target for the tree and attrs deserializers, and a rootfs round-trip preserving
+links, xattrs, and devices. CI runs the Rust workspace tests and nightly
+rootfs/fuzz jobs. Full suite green locally on 2026-07-29.
+
+### Phase 2.5 — Single-file storage engine
+
+Add the pluggable storage trait and the single-file backend described in
+"Single-File CAS": append-only data file; metadata file with the hash → offset
+index and branch-head records; crash recovery by record scan. The directory
+backend stays, for C++ parity and the Gate 1 oracle.
+
+Deliverable: both backends pass the existing conformance and property tests
+unchanged; commit, rollback, and fork are offset operations; the crash matrix
+(kill at each append point) is verified by fault-injection tests.
+
 ### Phase 3 — `impl FileSystem for AgentVfs`
 
 Inode table with generation and FORGET refcounting; handle table; the three-level
-resolution order; base reads via `BlobDevice`. Read-only first, then mutation.
+resolution order; base reads via `BlobDevice` (the `rafs_smoke.rs` recipe:
+`alloc_bio_vecs(..., user_io=true)` → `BlobDevice::read_to`). Read-only first,
+then mutation.
 
 Compose it into `fs_backend_factory` as a new `FsBackendType`, replacing the
-`OverlayFs`/`PassthroughFs` composition.
+`OverlayFs`/`PassthroughFs` composition. **One daemon (revision 3):** vendor
+`src/bin/nydusd/` and add the backend there — no separate backend binary.
+Vendored edits (`service/src/lib.rs`, `fs_service.rs`, the bin) go in marked
+blocks per the vendoring policy.
+
+The inode table is new work and the phase's top risk: nodeid + generation +
+refcount, with the nodeid namespace partitioned between RAFS inos and
+overlay-allocated ids, and correct behaviour for rename/unlink of open nodeids
+and `readdirplus` reference handout. `fuse-backend-rs`'s passthrough
+`InodeStore` is the refcounting prior art. The generation counter is runtime
+state here — bumped on mutation, never stored (Phase 1+2 spec) — and Phase 5's
+atomic invalidation consumes it, so the bump rules are defined in this phase.
+Timeouts (`entry_timeout`/`attr_timeout`) are per-reply fields; set them
+explicitly from the start rather than inheriting defaults.
 
 Deliverable: unit-testable filesystem operations without mounting anything, plus
 a guest that mounts and reads a RAFS base through the AgentVFS layer.
@@ -632,6 +751,9 @@ files; random writes.
 
 Define the durability contract **before** optimizing it: what a guest `FSYNC`
 guarantees, what a backend crash loses, when a tree/ref checkpoint is required.
+The contract is written against the single-file engine's append/fsync ordering
+(data before metadata — see "Single-File CAS"), and writeback-cache enablement
+is a contractual decision, deferred until the contract exists.
 
 Deliverable: boot-to-first-command measurements; a read/write workload with
 explicit crash and restart results; the documented tmpfs/devtmpfs/procfs/sysfs
@@ -639,8 +761,12 @@ path list.
 
 ### Phase 5 — Control plane and live rollback
 
-Expose checkpoint, rollback, branch-create, branch-select, and status over vsock
-or a host control socket — never overloaded onto ordinary filesystem operations.
+Expose checkpoint, rollback, branch-create, branch-select, and status over the
+daemon's existing API socket (revision 3: nydusd's `--apisock` and the vendored
+`nydus-api` HTTP-over-uds machinery, extended with agentvfs verbs) — never
+overloaded onto ordinary filesystem operations. vsock remains the
+guest-reachable variant if the in-guest cooperative agent is promoted to a
+requirement.
 
 Correctness tests: rollback with open guest handles; stale-handle behaviour;
 checkpoint with I/O in flight; backend restart from a committed ref; control-channel
@@ -756,7 +882,17 @@ Only after Phase 7. Each is a deployment or optimization track:
 - **Kata** as a deployment target — QEMU or Cloud Hypervisor only.
 - **DAX** via `FsCacheReqHandler`, already present in the vendored backend.
 - **EROFS-over-fscache** (`service/src/fs_cache.rs`) removes FUSE and virtio-fs
-  from the data path entirely, for read-mostly workloads.
+  from the *base* read path entirely: the guest mounts the image with the
+  in-kernel EROFS driver and a userspace daemon services cache misses over
+  `/dev/cachefiles` (fscache on-demand mode; guest kernel ≥ 5.19). The guest
+  stack is kernel overlayfs — lower = EROFS (lazy), upper = AgentVFS over
+  virtio-fs — so the writable branchable layer is unchanged; only the immutable
+  base bypasses the backend. Adopt if Phase 7 shows the base read path blows
+  the budget; the costs are a second mount stack in the guest, the kernel
+  floor, and loss of backend visibility into base reads. It is also Track B's
+  natural companion: RAFSv6-as-block plus uffd (`block_device.rs` /
+  `block_uffd.rs`) *is* EROFS on-demand loading with the fetch served
+  host-side, and it pairs with the single-file CAS for the writable half.
 
 ## Decision Gates
 
@@ -765,7 +901,11 @@ Only after Phase 7. Each is a deployment or optimization track:
   layer is guest-visible in ~2 s. All three Phase 0 questions answered. Two
   residues carried into later phases, neither blocking: xattr fixture needs root
   to plant, and the attr/data cache tear is Phase 5's correctness requirement.
-- **Gate 1 — Conformance.** Rust and C++ cores agree on root hashes.
+- **Gate 1 — Conformance. PASSED 2026-07-29.** Rust and C++ cores agree on root
+  hashes (`cas-digest` oracles: v1 byte-exactness, v1 read compatibility, C++
+  reading the Rust v2 store; full `cargo test -p agentvfs` green). Tree hashes
+  are storage-layout-independent: the Phase 2.5 single-file backend conforms
+  through the same oracle.
 - **Gate 2 — Read path.** Guest reads a RAFS base through the AgentVFS layer;
   lookup, attributes, traversal, symlinks, executables, repeated opens correct.
 - **Gate 3 — Boot.** Minimal guest boots and runs a command from the layer.
@@ -825,7 +965,8 @@ Declared in advance:
   push/pull;
 - a new `virtio-agentvfs` driver — virtio-fs already carries arbitrary FUSE
   opcodes, and a custom device means an out-of-tree guest driver forever, killing
-  every stock-image story. AgentVFS control verbs go on vsock;
+  every stock-image story. AgentVFS control verbs go on the daemon API socket
+  (vsock only for a guest-reachable variant, if the in-guest agent is needed);
 - multiple guest branches in one backend process (initially);
 - replacing the C++ FUSE/fuse-t/WinFsp adapters.
 
@@ -843,16 +984,17 @@ guest-controlled FUSE messages on the host and is therefore the weakest link.
 ## Expected Progression
 
 ```text
-spike (boot / staleness envelope)
-  -> vendor nydus
-  -> agentvfs crate: core port + format extension
-  -> impl FileSystem: inode table, resolution order
+spike (boot / staleness envelope)                 [done]
+  -> vendor nydus                                 [done]
+  -> agentvfs crate: core port + format extension [done]
+  -> single-file storage engine
+  -> impl FileSystem: inode table, resolution order, one nydusd
   -> boot + mutate + durability contract
   -> control plane + live rollback        <-- file granularity stands or falls
   -> SANDBOX FORK (memory + filesystem)   <-- the deliverable
   -> performance gate
   -> dragonfly (config)
-  -> optional: firecracker / kata / DAX / fscache
+  -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 
 ## References

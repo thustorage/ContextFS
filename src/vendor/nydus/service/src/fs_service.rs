@@ -319,6 +319,135 @@ pub fn agentvfs_checkpoint_handle() -> Option<agentvfs::CheckpointHandle> {
     agentvfs_checkpoint_handle_cell().get().cloned()
 }
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+
+/// Look up the default fs service's root ("/") backend and downcast it to
+/// the mounted AgentVfs layer (the `export_backend_info`/`Rafs` precedent).
+/// `Unsupported` (HTTP 501) when nothing is mounted at "/" or the mounted
+/// backend is not AgentVfs.
+fn with_agentvfs_root<R>(
+    fs: &Arc<dyn FsService>,
+    f: impl FnOnce(&agentvfs::AgentVfs) -> nydus_api::ApiResult<R>,
+) -> nydus_api::ApiResult<R> {
+    let (backend, _) = fs
+        .backend_from_mountpoint("/")
+        .map_err(|e| nydus_api::ApiError::DaemonAbnormal(e.into()))?
+        .ok_or(nydus_api::ApiError::DaemonAbnormal(
+            nydus_api::DaemonErrorKind::Unsupported,
+        ))?;
+    let vfs = backend
+        .deref()
+        .as_any()
+        .downcast_ref::<agentvfs::AgentVfs>()
+        .ok_or(nydus_api::ApiError::DaemonAbnormal(
+            nydus_api::DaemonErrorKind::Unsupported,
+        ))?;
+    f(vfs)
+}
+
+/// Map an AgentVfs control-verb io error to the nydus API error convention:
+/// unknown/corrupt root, unknown branch, bad ref name (raw ENOENT,
+/// `NotFound`, `InvalidInput`) read as client errors (`UnexpectedEvent`,
+/// HTTP 400); anything else is a daemon error (`Other`, HTTP 500).
+fn agentvfs_io_error(e: std::io::Error) -> nydus_api::ApiError {
+    let kind = if e.raw_os_error() == Some(libc::ENOENT)
+        || matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+        ) {
+        nydus_api::DaemonErrorKind::UnexpectedEvent(format!("{e}"))
+    } else {
+        nydus_api::DaemonErrorKind::Other(format!("{e}"))
+    };
+    nydus_api::ApiError::DaemonAbnormal(kind)
+}
+
+/// Parse a 64-char hex root hash; malformed input is a client error
+/// (`UnexpectedEvent`, HTTP 400).
+fn agentvfs_parse_root(hex: &str) -> nydus_api::ApiResult<agentvfs::Hash> {
+    agentvfs::hex_to_hash_strict(hex).ok_or_else(|| {
+        nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::UnexpectedEvent(
+            format!("agentvfs: malformed root hash: {hex:?}"),
+        ))
+    })
+}
+
+/// The shared `{"branch","head"}` response body of the rollback and branch
+/// verbs.
+fn agentvfs_branch_json(branch: &str, head: &agentvfs::Hash) -> String {
+    serde_json::json!({
+        "branch": branch,
+        "head": agentvfs::hash_to_hex(head),
+    })
+    .to_string()
+}
+
+/// `POST /api/v2/agentvfs/checkpoint`: commit the working tree and advance
+/// the mounted branch ref. Responds `{"root","objects"}`.
+pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        let (root, objects) = vfs
+            .checkpoint_handle()
+            .commit()
+            .map_err(agentvfs_io_error)?;
+        Ok(serde_json::json!({
+            "root": agentvfs::hash_to_hex(&root),
+            "objects": objects,
+        })
+        .to_string())
+    })
+}
+
+/// `POST /api/v2/agentvfs/rollback`: move the mounted branch to the
+/// committed tree `root` (git `reset --hard` semantics). Responds
+/// `{"branch","head"}`.
+pub fn agentvfs_api_rollback(fs: &Arc<dyn FsService>, root: &str) -> nydus_api::ApiResult<String> {
+    let root = agentvfs_parse_root(root)?;
+    with_agentvfs_root(fs, |vfs| {
+        vfs.rollback(&root).map_err(agentvfs_io_error)?;
+        Ok(agentvfs_branch_json(&vfs.branch(), &root))
+    })
+}
+
+/// `POST /api/v2/agentvfs/branch/create`: a new ref `name` pointing at
+/// `from` (default: the mounted branch's current head). Responds
+/// `{"branch","head"}`.
+pub fn agentvfs_api_branch_create(
+    fs: &Arc<dyn FsService>,
+    name: &str,
+    from: Option<&str>,
+) -> nydus_api::ApiResult<String> {
+    let from = from.map(agentvfs_parse_root).transpose()?;
+    with_agentvfs_root(fs, |vfs| {
+        let head = vfs
+            .branch_create(name, from.as_ref())
+            .map_err(agentvfs_io_error)?;
+        Ok(agentvfs_branch_json(name, &head))
+    })
+}
+
+/// `POST /api/v2/agentvfs/branch/select`: switch the mounted branch to
+/// `name`. Responds `{"branch","head"}`.
+pub fn agentvfs_api_branch_select(
+    fs: &Arc<dyn FsService>,
+    name: &str,
+) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        let head = vfs.branch_select(name).map_err(agentvfs_io_error)?;
+        Ok(agentvfs_branch_json(name, &head))
+    })
+}
+
+/// `GET /api/v2/agentvfs/status`: the serialized `AgentVfsStatus` (mounted
+/// branch and head, every ref, table/store gauges).
+pub fn agentvfs_api_status(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        let status = vfs.status().map_err(agentvfs_io_error)?;
+        serde_json::to_string(&status)
+            .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+    })
+}
+// === AGENTVFS LOCAL CHANGE END ===
 fn fs_backend_factory(cmd: &FsBackendMountCmd) -> Result<BackFileSystem> {
     let prefetch_files = validate_prefetch_file_list(&cmd.prefetch_files)?;
 

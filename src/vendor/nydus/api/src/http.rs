@@ -125,6 +125,19 @@ pub enum ApiRequest {
     DeleteBlobObject(BlobCacheObjectId),
     /// Delete a blob cache file
     DeleteBlobFile(String),
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+
+    /// Checkpoint the mounted AgentVfs layer (Phase 5 control verb).
+    AgentVfsCheckpoint,
+    /// Roll back the mounted AgentVfs layer to a committed root hash (hex).
+    AgentVfsRollback(String),
+    /// Create an AgentVfs branch `(name, optional from-root hex)`.
+    AgentVfsBranchCreate(String, Option<String>),
+    /// Select the mounted AgentVfs branch by name.
+    AgentVfsBranchSelect(String),
+    /// Get the mounted AgentVfs layer's status.
+    AgentVfsStatus,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 /// Kinds for daemon related error messages.
@@ -204,6 +217,11 @@ pub enum ApiResponsePayload {
 
     /// List of blob objects, v2
     BlobObjectList(String),
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+
+    /// AgentVfs control-verb response body (JSON), v2.
+    AgentVfsInfo(String),
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 /// Specialized version of [`std::result::Result`] for value returned by backend services.
@@ -263,6 +281,11 @@ pub enum HttpError {
     DeleteBlobFile(ApiError),
     /// Failed to list existing blob objects
     GetBlobObjects(ApiError),
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+
+    /// Failed to execute an AgentVfs control operation.
+    AgentVfsControl(ApiError),
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 #[derive(Serialize, Debug)]

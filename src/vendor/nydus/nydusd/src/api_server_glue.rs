@@ -26,6 +26,13 @@ use nydus_utils::metrics;
 
 use crate::DAEMON_CONTROLLER;
 
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+use nydus::{
+    agentvfs_api_branch_create, agentvfs_api_branch_select, agentvfs_api_checkpoint,
+    agentvfs_api_rollback, agentvfs_api_status,
+};
+
+// === AGENTVFS LOCAL CHANGE END ===
 struct ApiServer {
     to_http: Sender<ApiResponse>,
 }
@@ -68,6 +75,15 @@ impl ApiServer {
             ApiRequest::CreateBlobObject(entry) => self.create_blob_cache_entry(&entry),
             ApiRequest::DeleteBlobObject(param) => self.remove_blob_cache_entry(&param),
             ApiRequest::DeleteBlobFile(blob_id) => self.blob_cache_gc(blob_id),
+            // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+            ApiRequest::AgentVfsCheckpoint => self.agentvfs_checkpoint(),
+            ApiRequest::AgentVfsRollback(root) => self.agentvfs_rollback(&root),
+            ApiRequest::AgentVfsBranchCreate(name, from) => {
+                self.agentvfs_branch_create(&name, from.as_deref())
+            }
+            ApiRequest::AgentVfsBranchSelect(name) => self.agentvfs_branch_select(&name),
+            ApiRequest::AgentVfsStatus => self.agentvfs_status(),
+            // === AGENTVFS LOCAL CHANGE END ===
         };
 
         self.respond(resp);
@@ -347,6 +363,36 @@ impl ApiServer {
         let config: Config = config_map;
         Ok(ApiResponsePayload::Config(config))
     }
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+
+    // The AgentVfs verbs dispatch to the nydus-service helpers, which own the
+    // root-backend downcast and error mapping; nydusd keeps no direct
+    // agentvfs dependency.
+    fn agentvfs_checkpoint(&self) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_checkpoint(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_rollback(&self, root: &str) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_rollback(&fs, root).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_branch_create(&self, name: &str, from: Option<&str>) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_branch_create(&fs, name, from).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_branch_select(&self, name: &str) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_branch_select(&fs, name).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_status(&self) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_status(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 struct ApiServerHandler {

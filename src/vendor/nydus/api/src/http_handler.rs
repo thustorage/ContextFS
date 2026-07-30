@@ -28,6 +28,12 @@ use crate::http_endpoint_v1::{
     MetricsFsFilesHandler, MetricsFsGlobalHandler, MetricsFsInflightHandler, HTTP_ROOT_V1,
 };
 use crate::http_endpoint_v2::{BlobObjectListHandlerV2, InfoV2Handler, HTTP_ROOT_V2};
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+use crate::http_endpoint_v2::{
+    AgentVfsBranchCreateHandlerV2, AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2,
+    AgentVfsRollbackHandlerV2, AgentVfsStatusHandlerV2,
+};
+// === AGENTVFS LOCAL CHANGE END ===
 
 const EXIT_TOKEN: Token = Token(usize::MAX);
 const REQUEST_TOKEN: Token = Token(1);
@@ -164,6 +170,29 @@ lazy_static! {
         r.routes.insert(endpoint_v2!("/daemon"), Box::new(InfoV2Handler{}));
         r.routes.insert(endpoint_v2!("/blobs"), Box::new(BlobObjectListHandlerV2{}));
 
+        // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/checkpoint"),
+            Box::new(AgentVfsCheckpointHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/rollback"),
+            Box::new(AgentVfsRollbackHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/branch/create"),
+            Box::new(AgentVfsBranchCreateHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/branch/select"),
+            Box::new(AgentVfsBranchSelectHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/status"),
+            Box::new(AgentVfsStatusHandlerV2{}),
+        );
+
+        // === AGENTVFS LOCAL CHANGE END ===
         r
     };
 }
@@ -355,6 +384,21 @@ mod tests {
     fn test_http_api_routes_v2() {
         assert!(HTTP_ROUTES.routes.contains_key("/api/v2/daemon"));
         assert!(HTTP_ROUTES.routes.contains_key("/api/v2/blobs"));
+        // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/checkpoint"));
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/rollback"));
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/branch/create"));
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/branch/select"));
+        assert!(HTTP_ROUTES.routes.contains_key("/api/v2/agentvfs/status"));
+        // === AGENTVFS LOCAL CHANGE END ===
     }
 
     #[test]

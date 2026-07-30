@@ -38,10 +38,13 @@
 //! copy-up (fresh lookups of an alias afterwards see base content); atime
 //! and ctime report the overlay mtime; overlay directories report nlink 2.
 //!
-//! Lock order (never inverted): InodeTable -> WorkingTree -> ObjectStore.
-//! In practice the three locks are held only sequentially, never nested;
-//! the handle-table mutex nests inside nothing and takes nothing that would
-//! invert the order either.
+//! Lock order (never inverted): Control -> InodeTable -> WorkingTree ->
+//! ObjectStore. The Control mutex (Phase 5) serializes commit/rollback/
+//! branch operations against each other, not against filesystem mutation;
+//! the three filesystem locks are in practice held only sequentially, never
+//! nested, except store reads under the WorkingTree lock during a locked
+//! rebuild (the correct direction). The handle-table mutex nests inside
+//! nothing and takes nothing that would invert the order either.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
@@ -69,7 +72,7 @@ use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, InodeTable, Node, NodeKey};
 use crate::object_store::ObjectStore;
-use crate::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
+use crate::tree_serialize::{rebuild_working_tree, rebuild_working_tree_locked, serialize_working_tree_v2};
 use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
 
 // ---------------------------------------------------------------------------
@@ -116,6 +119,28 @@ pub struct AgentVfsMountConfig {
 pub struct AgentVfsConfigDoc {
     /// The `"agentvfs"` side key.
     pub agentvfs: AgentVfsMountConfig,
+}
+
+/// Phase 5 status-verb payload (`AgentVfs::status`). Hashes are hex;
+/// `head == None` means the mounted branch was never committed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentVfsStatus {
+    /// The mounted branch.
+    pub branch: String,
+    /// Hex root hash the branch ref heads at, if committed.
+    pub head: Option<String>,
+    /// Every ref in the store, `(name, hex head)`.
+    pub refs: Vec<(String, String)>,
+    /// Live inode-table nodes.
+    pub live_nodes: usize,
+    /// Nodeids ever allocated (monotone; `allocated - live` = retired).
+    pub allocated_nodes: usize,
+    /// Objects appended since the last pack fsync.
+    pub pending_objects: usize,
+    /// Kernel entry-cache timeout in seconds.
+    pub entry_timeout_secs: f64,
+    /// Kernel attr-cache timeout in seconds.
+    pub attr_timeout_secs: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -472,16 +497,26 @@ impl ZeroCopyWriter for VecWriter {
 // AgentVfs
 // ---------------------------------------------------------------------------
 
+/// Phase 5 control state, under the control mutex. `commit`, `rollback`,
+/// `branch_create`, and `branch_select` all hold it, so a checkpoint can
+/// never interleave with a branch-head move (which would otherwise let the
+/// checkpoint's `write_ref` re-advance the ref past the move).
+struct ControlState {
+    branch: String,
+}
+
 /// A cloneable handle to everything a Tier 3 checkpoint needs: the
-/// WorkingTree, the ObjectStore, and the branch name. Phase 4 v1
-/// control-plane plumbing: the auto-checkpoint thread and the vendored
-/// nydusd signal hooks (SIGTERM shutdown path, SIGUSR1) checkpoint through
-/// this handle; Phase 5 replaces the hook side with API-socket control.
+/// WorkingTree, the ObjectStore, and the shared control state. The
+/// auto-checkpoint thread, the vendored nydusd signal hooks (SIGTERM
+/// shutdown path, SIGUSR1), and the Phase 5 API-socket verbs checkpoint
+/// through this handle. The branch name is read from the control state per
+/// commit, so checkpoints follow a Phase 5 `branch_select` instead of
+/// advancing a dead ref.
 #[derive(Clone)]
 pub struct CheckpointHandle {
     wt: Arc<WorkingTree>,
     store: Arc<ObjectStore>,
-    branch: Arc<str>,
+    control: Arc<Mutex<ControlState>>,
 }
 
 impl CheckpointHandle {
@@ -490,19 +525,27 @@ impl CheckpointHandle {
     /// boundary (data fsync → head record → meta fsync). Atomic with respect
     /// to filesystem mutation: the serialization reads a single locked
     /// snapshot of the tree, so a write lands entirely before or entirely
-    /// after the checkpoint. Returns the new root hash and the number of
-    /// tree objects written (for the checkpoint log line).
+    /// after the checkpoint. Serialized with the Phase 5 control verbs by
+    /// the control mutex. Returns the new root hash and the number of tree
+    /// objects written (for the checkpoint log line).
     pub fn commit(&self) -> io::Result<(Hash, usize)> {
+        let control = self.control.lock().expect("control mutex poisoned");
         let mut written = Vec::new();
         let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
             .map_err(map_cas)?;
-        self.store.write_ref(&self.branch, &root).map_err(map_cas)?;
+        self.store
+            .write_ref(&control.branch, &root)
+            .map_err(map_cas)?;
         Ok((root, written.len()))
     }
 
-    /// The branch ref this handle advances.
-    pub fn branch(&self) -> &str {
-        &self.branch
+    /// The branch ref this handle currently advances.
+    pub fn branch(&self) -> String {
+        self.control
+            .lock()
+            .expect("control mutex poisoned")
+            .branch
+            .clone()
     }
 }
 
@@ -542,13 +585,13 @@ fn checkpoint_loop(handle: CheckpointHandle, interval: Duration, stop: Arc<Atomi
 
 /// The Phase 3 filesystem: a writable, branchable CAS layer over an
 /// immutable RAFS base. All `FileSystem` methods take `&self`; interior
-/// mutability via `InodeTable` (one mutex), `WorkingTree` (its own mutex)
-/// and the handle table (one mutex).
+/// mutability via `InodeTable` (one mutex), `WorkingTree` (its own mutex),
+/// the handle table (one mutex), and the Phase 5 control mutex.
 pub struct AgentVfs {
     store: Arc<ObjectStore>,
     store_root: std::path::PathBuf,
     wt: Arc<WorkingTree>,
-    branch: String,
+    control: Arc<Mutex<ControlState>>,
     sb: RafsSuper,
     device: BlobDevice,
     root_rafs_ino: u64,
@@ -610,7 +653,9 @@ impl AgentVfs {
             store,
             store_root: std::path::PathBuf::from(&cfg.store),
             wt,
-            branch: cfg.branch.clone(),
+            control: Arc::new(Mutex::new(ControlState {
+                branch: cfg.branch.clone(),
+            })),
             sb,
             device,
             root_rafs_ino,
@@ -646,8 +691,8 @@ impl AgentVfs {
     }
 
     /// The mounted branch name.
-    pub fn branch(&self) -> &str {
-        &self.branch
+    pub fn branch(&self) -> String {
+        self.control_lock().branch.clone()
     }
 
     /// Tier 3 — Committed: serialize the WorkingTree (v2) and advance the
@@ -660,13 +705,160 @@ impl AgentVfs {
     }
 
     /// A checkpoint handle for the control plane: the auto-checkpoint
-    /// thread, the vendored nydusd signal hooks (v1), and Phase 5 verbs.
+    /// thread, the vendored nydusd signal hooks, and the Phase 5 verbs.
     pub fn checkpoint_handle(&self) -> CheckpointHandle {
         CheckpointHandle {
             wt: self.wt.clone(),
             store: self.store.clone(),
-            branch: Arc::from(self.branch.as_str()),
+            control: self.control.clone(),
         }
+    }
+
+    // -- Phase 5 control verbs ---------------------------------------------
+
+    /// Rollback: move the mounted branch to the committed tree `root` —
+    /// git `reset --hard` semantics. Rebuilds the WorkingTree from `root`
+    /// (discarding the uncommitted delta and all staged write state),
+    /// advances the branch ref (O(1) pack head record), and bumps the
+    /// generation of every live inode-table node so guest entry/attr/data
+    /// caches revalidate together (atomic invalidation; the Phase 5 spec).
+    ///
+    /// The target is validated by a full rebuild before any state moves: a
+    /// bad hash or a missing/corrupt tree object fails with the `map_cas`
+    /// mapping (Missing -> ENOENT, corrupt/unreadable -> EIO) and leaves
+    /// tree, table, handles, and ref untouched. Open handles stay valid;
+    /// post-rollback reads resolve against the new tree (no per-handle
+    /// snapshot isolation), post-rollback writes re-stage via copy-up from
+    /// it, and paths absent from the target fail resolution naturally
+    /// (ESTALE/ENOENT). Crash between the tree publish and `write_ref`
+    /// restarts at the pre-rollback ref; crash after, at the rolled-back
+    /// ref — both consistent (the Phase 4 Tier-3 promise).
+    pub fn rollback(&self, root: &Hash) -> io::Result<()> {
+        let control = self.control_lock();
+        let branch = control.branch.clone();
+        self.swap_tree(root, Some(&branch))
+    }
+
+    /// Branch-create: a new ref `name` pointing at `from` (default: the
+    /// mounted branch's current head). O(1) — one pack head record; the
+    /// mounted branch and tree are unchanged. Ref names are validated by
+    /// the store (`[A-Za-z0-9._/-]+`, no `..`, max 128). Fails with
+    /// `NotFound` when `from` is None and the mounted branch was never
+    /// committed, or with `InvalidInput` when an explicit `from` names no
+    /// stored object. Returns the head the new branch points at.
+    pub fn branch_create(&self, name: &str, from: Option<&Hash>) -> io::Result<Hash> {
+        let control = self.control_lock();
+        let head = match from {
+            Some(h) => {
+                if !self.store.object_exists(h) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("agentvfs: branch from unknown object {}", hash_to_hex(h)),
+                    ));
+                }
+                *h
+            }
+            None => self
+                .store
+                .read_ref(&control.branch)
+                .map_err(map_cas)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "agentvfs: branch '{}' has no head to branch from (never committed)",
+                            control.branch
+                        ),
+                    )
+                })?,
+        };
+        self.store.write_ref(name, &head).map_err(map_cas)?;
+        Ok(head)
+    }
+
+    /// Branch-select: switch the mounted branch to `name` — a
+    /// rollback-style tree swap to the ref's head (same uncommitted-delta
+    /// discard, staged-state drop, and generation bumps), then the branch
+    /// name swap. No ref moves: `name` already heads at the target tree,
+    /// and the previous branch keeps its last checkpoint. Subsequent
+    /// commits (including the auto-checkpoint thread and the nydusd signal
+    /// hooks) advance `name`. Fails with `NotFound` for an unknown or
+    /// never-committed ref and leaves the old branch mounted. Returns the
+    /// selected head.
+    pub fn branch_select(&self, name: &str) -> io::Result<Hash> {
+        let mut control = self.control_lock();
+        let root = self
+            .store
+            .read_ref(name)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: no such branch (or never committed): {name}"),
+                )
+            })?;
+        self.swap_tree(&root, None)?;
+        control.branch = name.to_string();
+        Ok(root)
+    }
+
+    /// The status verb's payload: mounted branch and head, every ref, and
+    /// the table/store gauges the gate asserts on.
+    pub fn status(&self) -> io::Result<AgentVfsStatus> {
+        let control = self.control_lock();
+        let head = self.store.read_ref(&control.branch).map_err(map_cas)?;
+        let refs = self.store.list_refs().map_err(map_cas)?;
+        Ok(AgentVfsStatus {
+            branch: control.branch.clone(),
+            head: head.map(|h| hash_to_hex(&h)),
+            refs: refs
+                .iter()
+                .map(|(n, h)| (n.clone(), hash_to_hex(h)))
+                .collect(),
+            live_nodes: self.table.len(),
+            allocated_nodes: self.table.allocated_count() as usize,
+            pending_objects: self.store.pending_snapshot().len(),
+            entry_timeout_secs: self.entry_timeout.as_secs_f64(),
+            attr_timeout_secs: self.attr_timeout.as_secs_f64(),
+        })
+    }
+
+    /// The shared body of `rollback` and `branch_select`: rebuild and
+    /// publish the tree for `root` under one WorkingTree lock hold (the
+    /// mutation barrier — concurrent mutations block rather than being
+    /// acknowledged and discarded), optionally advance `advance_branch`'s
+    /// ref, drop staged write state (handles stay open; post-swap reads
+    /// resolve from the new tree, writes re-stage from it), and bump every
+    /// live node's generation. Callers hold the control mutex.
+    ///
+    /// Lock nesting: the handles guard is taken BEFORE the rebuild and held
+    /// across it, matching `write()`'s own nesting (handles -> tree ->
+    /// store; vfs.rs `fn write` holds the guard across `current_content`).
+    /// Taking the tree lock first would invert against a writer blocked in
+    /// `wt.lookup` with the handles guard held. Held across the rebuild, the
+    /// guard also stops a racing write from re-staging old-tree content onto
+    /// the new tree mid-swap.
+    fn swap_tree(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+        let mut handles = self.handles_lock();
+        rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+        for fh in handles.files.values_mut() {
+            fh.staged = None;
+            fh.dirty = false;
+        }
+        drop(handles);
+        if let Some(branch) = advance_branch {
+            self.store.write_ref(branch, root).map_err(map_cas)?;
+        }
+        // Conservative atomic invalidation: bump every live node (root
+        // included). An unchanged node costs one revalidation; a missed
+        // change is a correctness bug. A precise tree-diff predicate is a
+        // documented later refinement (Phase 5 spec, risks).
+        self.table.bump_generations(&|n: &Node| !n.deleted);
+        Ok(())
+    }
+
+    fn control_lock(&self) -> std::sync::MutexGuard<'_, ControlState> {
+        self.control.lock().expect("control mutex poisoned")
     }
 
     /// Spawn the auto-checkpoint thread when `interval_secs` > 0 (default 0

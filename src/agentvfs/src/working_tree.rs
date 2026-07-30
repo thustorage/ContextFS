@@ -343,6 +343,25 @@ impl WorkingTree {
     /// and source-origin markers are cleared (working_tree.cpp:229-235).
     pub fn set_base(&self, map: BTreeMap<Vec<u8>, Entry>) {
         let mut inner = self.lock();
+        Self::publish_base_locked(&mut inner, map);
+    }
+
+    /// Phase 5 rollback support: build and publish a new base under a
+    /// single lock hold. `build` runs with the tree lock held, so a racing
+    /// mutation blocks for the rebuild instead of being acknowledged to the
+    /// guest and then silently discarded by the publish. On build error the
+    /// tree is left pristine (same contract as `rebuild_working_tree`).
+    pub fn set_base_locked<E>(
+        &self,
+        build: impl FnOnce() -> std::result::Result<BTreeMap<Vec<u8>, Entry>, E>,
+    ) -> std::result::Result<(), E> {
+        let mut inner = self.lock();
+        let map = build()?;
+        Self::publish_base_locked(&mut inner, map);
+        Ok(())
+    }
+
+    fn publish_base_locked(inner: &mut Inner, map: BTreeMap<Vec<u8>, Entry>) {
         inner.base = Some(Arc::new(map));
         inner.delta.clear();
         inner.source_origin_paths.clear();

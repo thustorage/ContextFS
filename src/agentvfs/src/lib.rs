@@ -27,8 +27,8 @@ pub use ingest::{encode_mode_v1, ingest_v1, ingest_v2};
 pub use inode_table::{Backing, InodeTable, Node, NodeKey};
 pub use object_store::{BlobHandle, BLOB_PAYLOAD_OFFSET, ObjectStore};
 pub use tree_serialize::{
-    deserialize_tree_entries, rebuild_working_tree, serialize_tree_v1, serialize_tree_v2,
-    serialize_working_tree_v1, serialize_working_tree_v2,
+    deserialize_tree_entries, rebuild_working_tree, rebuild_working_tree_locked,
+    serialize_tree_v1, serialize_tree_v2, serialize_working_tree_v1, serialize_working_tree_v2,
 };
-pub use vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, CheckpointHandle};
+pub use vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, AgentVfsStatus, CheckpointHandle};
 pub use working_tree::{link_count, update_link_group, Entry, EntryKind, WorkingTree};

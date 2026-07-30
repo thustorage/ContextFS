@@ -541,6 +541,33 @@ fn serialize_working_tree_impl(
 pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) -> Result<()> {
     // Scratch map accumulates every entry (including Deleted tombstones); only
     // published on full success (:166, :216).
+    let scratch = build_base_map(root, store)?;
+    // Publish only on full success (:216). On any error path above we return
+    // without touching `wt`, so a rebuild failure leaves it pristine.
+    wt.set_base(scratch);
+    Ok(())
+}
+
+/// Phase 5 rollback: the same rebuild, but the WorkingTree lock is held
+/// across the scratch build AND the publish. A mutation racing a rollback
+/// blocks for the rebuild duration instead of being acknowledged and then
+/// discarded by `set_base`'s delta clear. Store reads under the tree lock
+/// follow the WorkingTree -> ObjectStore lock order.
+pub fn rebuild_working_tree_locked(
+    root: &Hash,
+    store: &ObjectStore,
+    wt: &WorkingTree,
+) -> Result<()> {
+    wt.set_base_locked(|| build_base_map(root, store))
+}
+
+/// The scratch build half of `rebuild_working_tree`: DFS from `root`
+/// accumulating every entry (including Deleted tombstones) into a fresh
+/// base map. Pure store reads; no WorkingTree access.
+fn build_base_map(
+    root: &Hash,
+    store: &ObjectStore,
+) -> Result<std::collections::BTreeMap<Vec<u8>, Entry>> {
     let mut scratch: std::collections::BTreeMap<Vec<u8>, Entry> = std::collections::BTreeMap::new();
 
     struct DirWork {
@@ -612,10 +639,7 @@ pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) 
         }
     }
 
-    // Publish only on full success (:216). On any error path above we return
-    // without touching `wt`, so a rebuild failure leaves it pristine.
-    wt.set_base(scratch);
-    Ok(())
+    Ok(scratch)
 }
 
 #[cfg(test)]

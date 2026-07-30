@@ -1,0 +1,710 @@
+//! Phase 5 control-plane matrix for `AgentVfs` (spec:
+//! `docs/superpowers/specs/2026-07-30-agentvfs-phase5-control-rollback-design.md`).
+//! Rollback, branch-create/select, status, and the commit↔rollback race —
+//! exercised through the `FileSystem` trait and the new control methods
+//! directly; nothing is mounted, no API socket involved (the HTTP plumbing
+//! has its own parsing tests in the vendored api crate). Fixture pattern
+//! mirrors `tests/vfs.rs`: a source tree packed by `nydus-image`, per-test
+//! pack store in a tempdir.
+
+use std::ffi::CString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use agentvfs::inode_table::ROOT_ID;
+use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
+use agentvfs::{hash_to_hex, Hash};
+use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
+use fuse_backend_rs::api::filesystem::{
+    Context, Entry, FileSystem, GetxattrReply, ZeroCopyReader, ZeroCopyWriter,
+};
+use nydus_api::ConfigV2;
+
+// ---------------------------------------------------------------------------
+// Fixture: build the RAFS image once, share it across tests (read-only)
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    bootstrap: PathBuf,
+    blobs: PathBuf,
+}
+
+static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+
+fn nydus_image() -> PathBuf {
+    std::env::var("NYDUS_IMAGE").map(PathBuf::from).unwrap_or_else(|_| {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        manifest
+            .ancestors()
+            .nth(2)
+            .unwrap_or_else(|| manifest.parent().unwrap())
+            .join("thirdparty/nydus/target/debug/nydus-image")
+    })
+}
+
+fn fixture() -> &'static Fixture {
+    FIXTURE.get_or_init(|| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("etc")).expect("mkdir etc");
+        std::fs::create_dir_all(src.join("bin")).expect("mkdir bin");
+        std::fs::write(src.join("hello.txt"), b"hello, agentvfs\n").expect("write hello");
+        std::fs::write(src.join("etc/issue"), b"issue file\n").expect("write issue");
+        std::fs::write(src.join("etc/motd"), b"motd\n").expect("write motd");
+        std::fs::write(src.join("bin/tool"), b"tool-binary\n").expect("write tool");
+        xattr::set(src.join("hello.txt"), "user.agentvfs", b"phase3").expect("set xattr");
+
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("mkdir blobs");
+        let bootstrap = root.join("boot.rafs");
+        let out = Command::new(nydus_image())
+            .arg("create")
+            .arg("-t")
+            .arg("dir-rafs")
+            .arg("-B")
+            .arg(&bootstrap)
+            .arg("-D")
+            .arg(&blobs)
+            .arg(&src)
+            .output()
+            .expect("run nydus-image (build it: scripts/vendor/build-nydus-tools.sh)");
+        assert!(
+            out.status.success(),
+            "nydus-image failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Fixture {
+            _tmp: tmp,
+            bootstrap,
+            blobs,
+        }
+    })
+}
+
+fn config_json(blobs: &Path, cache: &Path, store: &Path, branch: &str) -> String {
+    format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "{}" }}
+}}"#,
+        blobs.display(),
+        cache.display(),
+        store.display(),
+        branch
+    )
+}
+
+/// A fresh mount: per-test pack store and blob cache under one tempdir.
+fn mount(branch: &str) -> (tempfile::TempDir, AgentVfs) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let f = fixture();
+    let json = config_json(&f.blobs, &cache, &store, branch);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    let fs = AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new");
+    (tmp, fs)
+}
+
+fn mount_at(store: &Path, cache: &Path, branch: &str) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = config_json(&f.blobs, cache, store, branch);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+// ---------------------------------------------------------------------------
+// ZeroCopyReader/Writer test doubles (same as tests/vfs.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct VecWriter(Vec<u8>);
+
+impl io::Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ZeroCopyWriter for VecWriter {
+    fn available_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn write_from(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let start = self.0.len();
+        self.0.resize(start + count, 0);
+        // SAFETY: the FileVolatileSlice borrows the Vec tail for the duration
+        // of the read only; read_exact_at_volatile fills it or errors.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.0[start..start + count],
+            )
+        };
+        f.read_exact_at_volatile(slice, off)?;
+        Ok(count)
+    }
+}
+
+struct SliceReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl SliceReader {
+    fn new(data: &[u8]) -> Self {
+        Self {
+            data: data.to_vec(),
+            pos: 0,
+        }
+    }
+}
+
+impl io::Read for SliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = std::cmp::min(buf.len(), self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl ZeroCopyReader for SliceReader {
+    fn read_to(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let n = std::cmp::min(count, self.data.len() - self.pos);
+        // SAFETY: the FileVolatileSlice borrows our bytes for the duration of
+        // the write only.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.data[self.pos..self.pos + n],
+            )
+        };
+        let mut written = 0;
+        while written < n {
+            let s = slice
+                .offset(written)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let k = f.write_at_volatile(s, off + written as u64)?;
+            if k == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "volatile write"));
+            }
+            written += k;
+        }
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trait-call helpers
+// ---------------------------------------------------------------------------
+
+fn ctx() -> Context {
+    Context::default()
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+/// Lookup every component of `path` from the root, forgetting intermediate
+/// refs. The CALLER owns one lookup ref on the returned entry and must
+/// `fs.forget` it when done.
+fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
+    let c = ctx();
+    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.is_empty() {
+        return fs.lookup(&c, ROOT_ID, &cstr("."));
+    }
+    let mut ino = ROOT_ID;
+    let mut entry = None;
+    for comp in comps {
+        let e = fs.lookup(&c, ino, &cstr(comp))?;
+        if ino != ROOT_ID {
+            fs.forget(&c, ino, 1);
+        }
+        ino = e.inode;
+        entry = Some(e);
+    }
+    Ok(entry.expect("non-empty component list"))
+}
+
+fn read_file(fs: &AgentVfs, path: &str) -> io::Result<Vec<u8>> {
+    let c = ctx();
+    let e = lp(fs, path)?;
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0)?;
+    let h = h.expect("handle");
+    let mut out = Vec::new();
+    loop {
+        let mut w = VecWriter::default();
+        let n = fs.read(&c, e.inode, h, &mut w, 1 << 20, out.len() as u64, None, 0)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&w.0[..n]);
+        if n < (1 << 20) {
+            break;
+        }
+    }
+    fs.release(&c, e.inode, 0, h, false, false, None)?;
+    fs.forget(&c, e.inode, 1);
+    Ok(out)
+}
+
+fn write_file(fs: &AgentVfs, path: &str, data: &[u8]) -> io::Result<()> {
+    let c = ctx();
+    match lp(fs, path) {
+        Ok(e) => {
+            let (h, _, _) = fs.open(&c, e.inode, (libc::O_WRONLY | libc::O_TRUNC) as u32, 0)?;
+            let h = h.expect("handle");
+            if !data.is_empty() {
+                let mut r = SliceReader::new(data);
+                fs.write(&c, e.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)?;
+            }
+            fs.flush(&c, e.inode, h, 0)?;
+            fs.release(&c, e.inode, 0, h, false, false, None)?;
+            fs.forget(&c, e.inode, 1);
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            let (parent, name) = split_parent(path);
+            let pino = lp(fs, &parent)?.inode;
+            let args = CreateIn {
+                flags: 0,
+                mode: 0o644,
+                umask: 0,
+                fuse_flags: 0,
+            };
+            let (e, h, _, _) = fs.create(&c, pino, &cstr(name), args)?;
+            let h = h.expect("handle");
+            if !data.is_empty() {
+                let mut r = SliceReader::new(data);
+                fs.write(&c, e.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)?;
+            }
+            fs.flush(&c, e.inode, h, 0)?;
+            fs.release(&c, e.inode, 0, h, false, false, None)?;
+            fs.forget(&c, pino, 1);
+            fs.forget(&c, e.inode, 1);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn split_parent(path: &str) -> (String, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/".to_string(), &path[1..]),
+        Some(i) => (path[..i].to_string(), &path[i + 1..]),
+        None => ("/".to_string(), path),
+    }
+}
+
+fn getattr(fs: &AgentVfs, path: &str) -> io::Result<stat64> {
+    let c = ctx();
+    let e = lp(fs, path)?;
+    let (st, _) = fs.getattr(&c, e.inode, None)?;
+    fs.forget(&c, e.inode, 1);
+    Ok(st)
+}
+
+fn errno(e: &io::Error) -> i32 {
+    e.raw_os_error().expect("errno")
+}
+
+fn zeroed_stat() -> stat64 {
+    // Safe: stat64 is POD.
+    unsafe { std::mem::zeroed() }
+}
+
+fn read_ref(fs: &AgentVfs, branch: &str) -> Option<Hash> {
+    fs.object_store().read_ref(branch).expect("read_ref")
+}
+
+/// v1/v2 revision pair on /etc/issue, committed; returns (v1_root, v2_root).
+fn two_revisions(fs: &AgentVfs) -> (Hash, Hash) {
+    write_file(fs, "/etc/issue", b"AAAA").unwrap();
+    let r1 = fs.commit().expect("commit v1");
+    write_file(fs, "/etc/issue", b"BBBBBB").unwrap();
+    let r2 = fs.commit().expect("commit v2");
+    assert_ne!(r1, r2);
+    (r1, r2)
+}
+
+// ---------------------------------------------------------------------------
+// Rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rollback_roundtrip_and_restart() {
+    let (tmp, fs) = mount("main");
+    let (r1, _r2) = two_revisions(&fs);
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"BBBBBB");
+
+    fs.rollback(&r1).expect("rollback");
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"AAAA");
+    assert_eq!(read_ref(&fs, "main"), Some(r1));
+
+    // Restart durability: drop (= crash) and remount the same store.
+    let store = tmp.path().join("store");
+    let cache2 = tmp.path().join("cache2");
+    drop(fs);
+    let fs2 = mount_at(&store, &cache2, "main");
+    assert_eq!(read_file(&fs2, "/etc/issue").unwrap(), b"AAAA");
+    assert_eq!(read_ref(&fs2, "main"), Some(r1));
+}
+
+#[test]
+fn rollback_unknown_root_is_atomic_noop() {
+    let (_t, fs) = mount("main");
+    let (_r1, r2) = two_revisions(&fs);
+
+    let bogus: Hash = Hash([0x42; 32]);
+    let err = fs.rollback(&bogus).expect_err("unknown root must fail");
+    assert_eq!(errno(&err), libc::ENOENT, "CasError::Missing -> ENOENT");
+    // Nothing moved: ref, tree, and lookups all still at v2.
+    assert_eq!(read_ref(&fs, "main"), Some(r2));
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"BBBBBB");
+}
+
+#[test]
+fn rollback_discards_uncommitted_delta() {
+    let (_t, fs) = mount("main");
+    let (_r1, r2) = two_revisions(&fs);
+    write_file(&fs, "/etc/issue", b"uncommitted").unwrap();
+
+    fs.rollback(&r2).expect("rollback");
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"BBBBBB");
+    assert_eq!(read_ref(&fs, "main"), Some(r2));
+}
+
+#[test]
+fn rollback_bumps_all_live_generations() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let (r1, _r2) = two_revisions(&fs);
+
+    // /hello.txt: untouched by both revisions (base node). /etc/issue:
+    // copied up (overlay node), differs between revisions.
+    let hello = lp(&fs, "/hello.txt").unwrap();
+    let issue = lp(&fs, "/etc/issue").unwrap();
+    let root = lp(&fs, "/").unwrap();
+
+    fs.rollback(&r1).expect("rollback");
+
+    let hello2 = lp(&fs, "/hello.txt").unwrap();
+    assert_eq!(hello2.inode, hello.inode, "unchanged base node identity");
+    assert!(
+        hello2.generation > hello.generation,
+        "unchanged node revalidates (conservative bump): {} -> {}",
+        hello.generation,
+        hello2.generation
+    );
+
+    let issue2 = lp(&fs, "/etc/issue").unwrap();
+    assert_eq!(issue2.inode, issue.inode, "overlay node identity by key");
+    assert!(issue2.generation > issue.generation);
+    assert_eq!(
+        issue2.attr.st_size,
+        4,
+        "attrs come from the rolled-back revision"
+    );
+
+    let root2 = lp(&fs, "/").unwrap();
+    assert_eq!(root2.inode, ROOT_ID);
+    assert!(root2.generation > root.generation, "root bumps too");
+
+    fs.forget(&c, hello.inode, 1);
+    fs.forget(&c, hello2.inode, 1);
+    fs.forget(&c, issue.inode, 1);
+    fs.forget(&c, issue2.inode, 1);
+    fs.forget(&c, ROOT_ID, 2);
+}
+
+#[test]
+fn rollback_vanished_path_goes_stale() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/etc/issue", b"AAAA").unwrap();
+    let r1 = fs.commit().expect("commit v1");
+    write_file(&fs, "/newfile", b"new in v2").unwrap();
+    fs.commit().expect("commit v2");
+
+    // Hold a lookup ref on the v2-only file across the rollback.
+    let e = lp(&fs, "/newfile").unwrap();
+    fs.getattr(&c, e.inode, None).expect("getattr pre-rollback");
+
+    fs.rollback(&r1).expect("rollback");
+
+    // The node is not force-deleted: resolution fails naturally.
+    let err = fs.getattr(&c, e.inode, None).expect_err("stale after rollback");
+    assert_eq!(errno(&err), libc::ESTALE);
+    let err = lp(&fs, "/newfile").expect_err("fresh lookup is ENOENT");
+    assert_eq!(errno(&err), libc::ENOENT);
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn open_handle_across_rollback() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let (r1, _r2) = two_revisions(&fs);
+
+    // Open RDWR, read two bytes of v2, stage an unflushed write.
+    let e = lp(&fs, "/etc/issue").unwrap();
+    let (h, _, _) = fs
+        .open(&c, e.inode, libc::O_RDWR as u32, 0)
+        .expect("open");
+    let h = h.expect("handle");
+    let mut w = VecWriter::default();
+    fs.read(&c, e.inode, h, &mut w, 2, 0, None, 0).unwrap();
+    assert_eq!(&w.0, b"BB");
+    let mut r = SliceReader::new(b"CCCC");
+    fs.write(&c, e.inode, h, &mut r, 4, 0, None, false, 0, 0)
+        .unwrap();
+
+    fs.rollback(&r1).expect("rollback");
+
+    // The staged write is dropped: reads on the same handle resolve against
+    // the rolled-back tree.
+    let mut w = VecWriter::default();
+    let n = fs.read(&c, e.inode, h, &mut w, 64, 0, None, 0).unwrap();
+    assert_eq!(&w.0[..n], b"AAAA");
+
+    // A write on the same handle re-stages from the new tree and commits.
+    let mut r = SliceReader::new(b"ZZ");
+    fs.write(&c, e.inode, h, &mut r, 2, 0, None, false, 0, 0)
+        .unwrap();
+    fs.flush(&c, e.inode, h, 0).unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    fs.forget(&c, e.inode, 1);
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"ZZAA");
+    fs.commit().expect("commit v3");
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"ZZAA");
+}
+
+#[test]
+fn rollback_preserves_reserved_attrs() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+
+    // v1: content + a user xattr + an explicit mtime (agentvfs.mtime is a
+    // reserved attrs-block key; the xattr rides the same block).
+    write_file(&fs, "/etc/motd", b"v1-mdata").unwrap();
+    let e = lp(&fs, "/etc/motd").unwrap();
+    fs.setxattr(&c, e.inode, &cstr("user.keep"), b"k1", 0).unwrap();
+    let mut st = zeroed_stat();
+    st.st_mtime = 1_700_000_000;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::MTIME).unwrap();
+    fs.forget(&c, e.inode, 1);
+    let r1 = fs.commit().expect("commit v1");
+
+    // v2: new content, xattr removed, different mtime.
+    write_file(&fs, "/etc/motd", b"v2-different-content").unwrap();
+    let e = lp(&fs, "/etc/motd").unwrap();
+    fs.removexattr(&c, e.inode, &cstr("user.keep")).unwrap();
+    let mut st = zeroed_stat();
+    st.st_mtime = 1_800_000_000;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::MTIME).unwrap();
+    fs.forget(&c, e.inode, 1);
+    fs.commit().expect("commit v2");
+
+    fs.rollback(&r1).expect("rollback");
+
+    assert_eq!(read_file(&fs, "/etc/motd").unwrap(), b"v1-mdata");
+    let st = getattr(&fs, "/etc/motd").unwrap();
+    assert_eq!(st.st_mtime, 1_700_000_000, "reserved mtime key restored");
+    let e = lp(&fs, "/etc/motd").unwrap();
+    match fs.getxattr(&c, e.inode, &cstr("user.keep"), 64).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"k1"),
+        _ => panic!("expected Value"),
+    }
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn commit_rollback_concurrent_consistent() {
+    let (_t, fs) = mount("main");
+    let (r1, r2) = two_revisions(&fs);
+    let fs = Arc::new(fs);
+
+    // Two writers commit in a loop while the main thread rolls back.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut joins = Vec::new();
+    for name in ["w1", "w2"] {
+        let fs = Arc::clone(&fs);
+        let stop = Arc::clone(&stop);
+        joins.push(std::thread::spawn(move || {
+            let path = format!("/etc/{name}.txt");
+            let mut i = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                write_file(&fs, &path, format!("{name}-{i}").as_bytes()).unwrap();
+                fs.commit().expect("writer commit");
+                i += 1;
+            }
+        }));
+    }
+    for _ in 0..20 {
+        fs.rollback(&r1).expect("rollback r1");
+        fs.rollback(&r2).expect("rollback r2");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for j in joins {
+        j.join().expect("writer join");
+    }
+
+    // Final rollback lands cleanly: ref and content are exactly r1, and the
+    // writers' files are gone (they postdate r1).
+    fs.rollback(&r1).expect("final rollback");
+    assert_eq!(read_ref(&fs, "main"), Some(r1));
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"AAAA");
+    let err = lp(&fs, "/etc/w1.txt").expect_err("writer file absent");
+    assert_eq!(errno(&err), libc::ENOENT);
+}
+
+// ---------------------------------------------------------------------------
+// Branch verbs and status
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_create_select_and_status() {
+    let (tmp, fs) = mount("main");
+
+    // Fresh mount: no head yet.
+    let st = fs.status().expect("status");
+    assert_eq!(st.branch, "main");
+    assert_eq!(st.head, None);
+    assert!(st.refs.is_empty());
+    assert_eq!(st.entry_timeout_secs, 1.0);
+    assert_eq!(st.attr_timeout_secs, 1.0);
+
+    write_file(&fs, "/etc/issue", b"AAAA").unwrap();
+    let r1 = fs.commit().expect("commit v1");
+    assert_eq!(fs.status().unwrap().head, Some(hash_to_hex(&r1)));
+
+    // branch-create defaults to the mounted branch's current head.
+    let head = fs.branch_create("exp", None).expect("branch_create");
+    assert_eq!(head, r1);
+    assert_eq!(read_ref(&fs, "exp"), Some(r1));
+
+    // main advances; exp stays.
+    write_file(&fs, "/etc/issue", b"BBBBBB").unwrap();
+    let r2 = fs.commit().expect("commit v2");
+    let st = fs.status().expect("status");
+    assert_eq!(
+        st.refs,
+        vec![
+            ("exp".to_string(), hash_to_hex(&r1)),
+            ("main".to_string(), hash_to_hex(&r2))
+        ]
+    );
+
+    // Select swaps tree + branch; subsequent commits advance exp only.
+    let head = fs.branch_select("exp").expect("branch_select");
+    assert_eq!(head, r1);
+    assert_eq!(fs.branch(), "exp");
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"AAAA");
+    write_file(&fs, "/etc/motd", b"exp-only").unwrap();
+    let r3 = fs.commit().expect("commit on exp");
+    assert_eq!(read_ref(&fs, "exp"), Some(r3));
+    assert_eq!(read_ref(&fs, "main"), Some(r2), "main ref untouched");
+
+    // The checkpoint handle (auto-thread / signal-hook path) follows select.
+    let handle = fs.checkpoint_handle();
+    assert_eq!(handle.branch(), "exp");
+    let (root, _) = handle.commit().expect("handle commit");
+    assert_eq!(read_ref(&fs, "exp"), Some(root));
+    assert_eq!(read_ref(&fs, "main"), Some(r2));
+
+    // Restart on the selected branch reads its own state.
+    let store = tmp.path().join("store");
+    let cache2 = tmp.path().join("cache2");
+    drop(fs);
+    let fs2 = mount_at(&store, &cache2, "exp");
+    assert_eq!(fs2.branch(), "exp");
+    assert_eq!(read_file(&fs2, "/etc/issue").unwrap(), b"AAAA");
+    assert_eq!(read_file(&fs2, "/etc/motd").unwrap(), b"exp-only");
+}
+
+#[test]
+fn branch_create_from_explicit_root() {
+    let (_t, fs) = mount("main");
+    let (r1, r2) = two_revisions(&fs);
+
+    let head = fs
+        .branch_create("at-v1", Some(&r1))
+        .expect("branch_create from hash");
+    assert_eq!(head, r1);
+    assert_eq!(read_ref(&fs, "at-v1"), Some(r1));
+    // The mounted branch is unchanged.
+    assert_eq!(fs.branch(), "main");
+    assert_eq!(read_ref(&fs, "main"), Some(r2));
+}
+
+#[test]
+fn branch_errors() {
+    let (_t, fs) = mount("main");
+
+    // Select of an unknown ref.
+    let err = fs.branch_select("nope").expect_err("unknown branch");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(fs.branch(), "main", "failed select leaves branch mounted");
+
+    // branch-create on a never-committed branch has no head to copy.
+    let err = fs.branch_create("exp", None).expect_err("no head");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // branch-create from an object the store does not hold.
+    let bogus: Hash = Hash([0x24; 32]);
+    let err = fs
+        .branch_create("exp", Some(&bogus))
+        .expect_err("unknown object");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Ref-name validation happens in the store.
+    fs.commit().expect("commit");
+    for bad in ["", "has space", "has/slash/../dots", "exclaim!"] {
+        assert!(
+            fs.branch_create(bad, None).is_err(),
+            "invalid ref name accepted: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn status_tracks_mutation() {
+    let (_t, fs) = mount("main");
+    let before = fs.status().expect("status");
+    assert_eq!(before.live_nodes, 1, "root only");
+
+    write_file(&fs, "/etc/issue", b"AAAA").unwrap();
+    let e = lp(&fs, "/etc/issue").unwrap();
+    let st = fs.status().expect("status");
+    assert!(st.live_nodes > before.live_nodes, "lookup allocated nodes");
+    assert!(st.allocated_nodes >= st.live_nodes as _);
+    fs.forget(&ctx(), e.inode, 1);
+}

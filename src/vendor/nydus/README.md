@@ -94,3 +94,32 @@ see nydus-files.txt in this directory.
   on by default. `fuse` subcommand support stays (nydus-service default
   features), matching upstream.
 
+### AgentVfs control verbs (Phase 5, 2026-07-30)
+
+- `api/src/http.rs`: `ApiRequest` variants `AgentVfsCheckpoint`,
+  `AgentVfsRollback(String)` (root hex), `AgentVfsBranchCreate(String,
+  Option<String>)` (name, optional from-root hex), `AgentVfsBranchSelect(String)`,
+  `AgentVfsStatus`; `ApiResponsePayload::AgentVfsInfo(String)` (the JSON
+  response body of all five verbs); `HttpError::AgentVfsControl(ApiError)`.
+- `api/src/http_endpoint_v2.rs`: five `EndpointHandler` impls
+  (`AgentVfsCheckpointHandlerV2`, `AgentVfsRollbackHandlerV2`,
+  `AgentVfsBranchCreateHandlerV2`, `AgentVfsBranchSelectHandlerV2`,
+  `AgentVfsStatusHandlerV2`) plus their request-body serde structs, an
+  `AgentVfsInfo` arm in this file's `convert_to_response`, and the
+  request-parsing unit-test module `agentvfs_tests`.
+- `api/src/http_handler.rs`: the five `/api/v2/agentvfs/*` routes in the
+  `HTTP_ROUTES` v2 section, their handler imports, and their assertions in
+  `test_http_api_routes_v2`.
+- `service/src/fs_service.rs`: `agentvfs_api_{checkpoint, rollback,
+  branch_create, branch_select, status}` helpers — `backend_from_mountpoint("/")`
+  + `downcast_ref::<AgentVfs>()` (the `export_backend_info`/`Rafs` precedent;
+  `Unsupported`/501 when the mounted backend is not AgentVfs), crate-method
+  call, JSON response body. Error mapping: raw ENOENT / `NotFound` /
+  `InvalidInput` -> `UnexpectedEvent` (400), malformed hex -> `UnexpectedEvent`
+  (400), other io errors -> `Other` (500). Re-exported from
+  `service/src/lib.rs` (the fs_service re-export marked block).
+- `nydusd/src/api_server_glue.rs`: `process_request` dispatch arms and five
+  thin `ApiServer` methods wrapping the nydus-service helpers'
+  `ApiResult<String>` in `ApiResponsePayload::AgentVfsInfo`. nydusd gains no
+  direct agentvfs dependency.
+

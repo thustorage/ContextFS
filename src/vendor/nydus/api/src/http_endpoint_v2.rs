@@ -34,6 +34,9 @@ fn convert_to_response<O: FnOnce(ApiError) -> HttpError>(api_resp: ApiResponse, 
                 Empty => success_response(None),
                 DaemonInfo(d) => success_response(Some(d)),
                 BlobObjectList(d) => success_response(Some(d)),
+                // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+                AgentVfsInfo(d) => success_response(Some(d)),
+                // === AGENTVFS LOCAL CHANGE END ===
                 _ => panic!("Unexpected response message from API service"),
             }
         }
@@ -111,6 +114,119 @@ impl EndpointHandler for BlobObjectListHandlerV2 {
     }
 }
 
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+/// Request body of `POST /agentvfs/rollback`.
+#[derive(Deserialize)]
+struct AgentVfsRollbackCmd {
+    root: String,
+}
+
+/// Request body of `POST /agentvfs/branch/create`.
+#[derive(Deserialize)]
+struct AgentVfsBranchCreateCmd {
+    name: String,
+    from: Option<String>,
+}
+
+/// Request body of `POST /agentvfs/branch/select`.
+#[derive(Deserialize)]
+struct AgentVfsBranchSelectCmd {
+    name: String,
+}
+
+/// Checkpoint the mounted AgentVfs layer (Phase 5 control verb).
+pub struct AgentVfsCheckpointHandlerV2 {}
+impl EndpointHandler for AgentVfsCheckpointHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, None) => {
+                let r = kicker(ApiRequest::AgentVfsCheckpoint);
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Roll back the mounted AgentVfs layer to a committed root hash.
+pub struct AgentVfsRollbackHandlerV2 {}
+impl EndpointHandler for AgentVfsRollbackHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsRollbackCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsRollback(cmd.root));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Create an AgentVfs branch pointing at `from` (default: current head).
+pub struct AgentVfsBranchCreateHandlerV2 {}
+impl EndpointHandler for AgentVfsBranchCreateHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsBranchCreateCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsBranchCreate(cmd.name, cmd.from));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Select the mounted AgentVfs branch.
+pub struct AgentVfsBranchSelectHandlerV2 {}
+impl EndpointHandler for AgentVfsBranchSelectHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsBranchSelectCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsBranchSelect(cmd.name));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Get the mounted AgentVfs layer's status.
+pub struct AgentVfsStatusHandlerV2 {}
+impl EndpointHandler for AgentVfsStatusHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Get, None) => {
+                let r = kicker(ApiRequest::AgentVfsStatus);
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,3 +355,241 @@ mod tests {
         assert!(result.is_ok());
     }
 }
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
+
+#[cfg(test)]
+mod agentvfs_tests {
+    use super::*;
+    use crate::http::DaemonErrorKind;
+    use dbs_uhttp::StatusCode;
+    use std::cell::RefCell;
+
+    const ROOT_HEX: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn get_req(url: &str) -> Request {
+        let raw = format!("GET {} HTTP/1.0\r\n\r\n", url);
+        Request::try_from(raw.as_bytes(), None).unwrap()
+    }
+
+    fn put_req(url: &str) -> Request {
+        let raw = format!("PUT {} HTTP/1.0\r\n\r\n", url);
+        Request::try_from(raw.as_bytes(), None).unwrap()
+    }
+
+    fn post_req_body(url: &str, body: &str) -> Request {
+        let raw = format!(
+            "POST {} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{}",
+            url,
+            body.len(),
+            body
+        );
+        Request::try_from(raw.as_bytes(), None).unwrap()
+    }
+
+    fn ok_info() -> ApiResponse {
+        Ok(ApiResponsePayload::AgentVfsInfo("{}".to_string()))
+    }
+
+    // Kick `handler` with `req`, capturing the ApiRequest it produces.
+    fn kick_capturing(
+        handler: &dyn EndpointHandler,
+        req: &Request,
+    ) -> (HttpResult, Option<ApiRequest>) {
+        let captured: RefCell<Option<ApiRequest>> = RefCell::new(None);
+        let result = handler.handle_request(req, &|r| {
+            *captured.borrow_mut() = Some(r);
+            ok_info()
+        });
+        (result, captured.into_inner())
+    }
+
+    #[test]
+    fn test_agentvfs_checkpoint_handler_post() {
+        let raw = b"POST http://localhost/api/v2/agentvfs/checkpoint HTTP/1.0\r\n\r\n";
+        let req = Request::try_from(raw.as_slice(), None).unwrap();
+        let (result, captured) = kick_capturing(&AgentVfsCheckpointHandlerV2 {}, &req);
+        assert!(matches!(captured, Some(ApiRequest::AgentVfsCheckpoint)));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_checkpoint_handler_bad_method() {
+        let handler = AgentVfsCheckpointHandlerV2 {};
+        let req = get_req("http://localhost/api/v2/agentvfs/checkpoint");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_rollback_handler_post() {
+        let handler = AgentVfsRollbackHandlerV2 {};
+        let body = format!(r#"{{"root":"{}"}}"#, ROOT_HEX);
+        let req = post_req_body("http://localhost/api/v2/agentvfs/rollback", &body);
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            Some(ApiRequest::AgentVfsRollback(root)) => assert_eq!(root, ROOT_HEX),
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_rollback_handler_malformed_body() {
+        let handler = AgentVfsRollbackHandlerV2 {};
+        // Not JSON.
+        let req = post_req_body("http://localhost/api/v2/agentvfs/rollback", "not json");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::ParseBody(_))));
+        // Missing the required `root` field.
+        let req = post_req_body("http://localhost/api/v2/agentvfs/rollback", "{}");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::ParseBody(_))));
+    }
+
+    #[test]
+    fn test_agentvfs_rollback_handler_bad_method() {
+        let handler = AgentVfsRollbackHandlerV2 {};
+        // GET carries no body.
+        let req = get_req("http://localhost/api/v2/agentvfs/rollback");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+        // POST without a body.
+        let raw = b"POST http://localhost/api/v2/agentvfs/rollback HTTP/1.0\r\n\r\n";
+        let req = Request::try_from(raw.as_slice(), None).unwrap();
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_branch_create_handler_post_default_from() {
+        let handler = AgentVfsBranchCreateHandlerV2 {};
+        let req = post_req_body(
+            "http://localhost/api/v2/agentvfs/branch/create",
+            r#"{"name":"exp-1"}"#,
+        );
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            Some(ApiRequest::AgentVfsBranchCreate(name, from)) => {
+                assert_eq!(name, "exp-1");
+                assert!(from.is_none());
+            }
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_branch_create_handler_post_explicit_from() {
+        let handler = AgentVfsBranchCreateHandlerV2 {};
+        let body = format!(r#"{{"name":"exp-1","from":"{}"}}"#, ROOT_HEX);
+        let req = post_req_body("http://localhost/api/v2/agentvfs/branch/create", &body);
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            Some(ApiRequest::AgentVfsBranchCreate(name, from)) => {
+                assert_eq!(name, "exp-1");
+                assert_eq!(from.as_deref(), Some(ROOT_HEX));
+            }
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_branch_create_handler_malformed_body() {
+        let handler = AgentVfsBranchCreateHandlerV2 {};
+        // Missing the required `name` field.
+        let req = post_req_body(
+            "http://localhost/api/v2/agentvfs/branch/create",
+            r#"{"from":"ab"}"#,
+        );
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::ParseBody(_))));
+    }
+
+    #[test]
+    fn test_agentvfs_branch_create_handler_bad_method() {
+        let handler = AgentVfsBranchCreateHandlerV2 {};
+        let req = get_req("http://localhost/api/v2/agentvfs/branch/create");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_branch_select_handler_post() {
+        let handler = AgentVfsBranchSelectHandlerV2 {};
+        let req = post_req_body(
+            "http://localhost/api/v2/agentvfs/branch/select",
+            r#"{"name":"exp-1"}"#,
+        );
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            Some(ApiRequest::AgentVfsBranchSelect(name)) => assert_eq!(name, "exp-1"),
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_branch_select_handler_malformed_body() {
+        let handler = AgentVfsBranchSelectHandlerV2 {};
+        let req = post_req_body("http://localhost/api/v2/agentvfs/branch/select", "{}");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::ParseBody(_))));
+    }
+
+    #[test]
+    fn test_agentvfs_branch_select_handler_bad_method() {
+        let handler = AgentVfsBranchSelectHandlerV2 {};
+        let req = put_req("http://localhost/api/v2/agentvfs/branch/select");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_status_handler_get() {
+        let handler = AgentVfsStatusHandlerV2 {};
+        let req = get_req("http://localhost/api/v2/agentvfs/status");
+        let (result, captured) = kick_capturing(&handler, &req);
+        assert!(matches!(captured, Some(ApiRequest::AgentVfsStatus)));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_status_handler_bad_method() {
+        let handler = AgentVfsStatusHandlerV2 {};
+        let raw = b"POST http://localhost/api/v2/agentvfs/status HTTP/1.0\r\n\r\n";
+        let req = Request::try_from(raw.as_slice(), None).unwrap();
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_handler_api_error_status_mapping() {
+        let handler = AgentVfsStatusHandlerV2 {};
+        let req = get_req("http://localhost/api/v2/agentvfs/status");
+
+        // Backend is not AgentVfs → 501.
+        let result = handler.handle_request(&req, &|_| {
+            Err(ApiError::DaemonAbnormal(DaemonErrorKind::Unsupported))
+        });
+        assert_eq!(result.unwrap().status(), StatusCode::NotImplemented);
+
+        // Bad/unknown root or branch → 400.
+        let result = handler.handle_request(&req, &|_| {
+            Err(ApiError::DaemonAbnormal(DaemonErrorKind::UnexpectedEvent(
+                "unknown root".to_string(),
+            )))
+        });
+        assert_eq!(result.unwrap().status(), StatusCode::BadRequest);
+
+        // Other io errors → 500.
+        let result = handler.handle_request(&req, &|_| {
+            Err(ApiError::DaemonAbnormal(DaemonErrorKind::Other(
+                "boom".to_string(),
+            )))
+        });
+        assert_eq!(result.unwrap().status(), StatusCode::InternalServerError);
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===

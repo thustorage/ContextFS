@@ -95,6 +95,9 @@ KVER=$(uname -r)
 STORE=$OUT/store6
 VMSTATE=$OUT/parent.vmstate
 QMPY=$OUT/gate6-qmp.py
+# Bootstrap image is env-overridable (Gate 7 arm E runs this gate against the
+# 10x bulk-padded variant); default is byte-identical to previous behavior.
+G6_BOOTSTRAP=${G6_BOOTSTRAP:-$OUT/boot-workbench.rafs}
 NCHILD=4
 FORK_STR='FORK-BOUNDARY-G6-3f9c27d1'
 
@@ -445,7 +448,7 @@ JSON
   : > "$nlog"
   ( umask 077; exec "$nydusd" virtiofs --sock "$OUT/vhost6-$tag.sock" --rlimit-nofile 0 \
       --apisock "$OUT/api6-$tag.sock" --log-file "$nlog" \
-      --config "$OUT/nydusd-gate6-$tag.json" --bootstrap "$OUT/boot-workbench.rafs" ) &
+      --config "$OUT/nydusd-gate6-$tag.json" --bootstrap "$G6_BOOTSTRAP" ) &
   LAST_DAEMON_PID=$!
   for _ in $(seq 100); do [[ -S $OUT/vhost6-$tag.sock && -S $OUT/api6-$tag.sock ]] && break; sleep 0.1; done
   if [[ ! -S $OUT/vhost6-$tag.sock || ! -S $OUT/api6-$tag.sock ]]; then

@@ -11,6 +11,7 @@ pub mod error;
 pub mod hash;
 pub mod ingest;
 pub mod object_store;
+pub mod pack_store;
 pub mod tree_serialize;
 pub mod working_tree;
 

@@ -372,6 +372,14 @@ fn serialize_working_tree_impl(
     referenced_leaf_hashes: Option<&mut Vec<Hash>>,
     version: Version,
 ) -> Result<Hash> {
+    // Single locked snapshot of the merged tree (Phase 4 checkpoint
+    // atomicity): both passes below read only this snapshot, never the tree
+    // again. `for_each_including_deleted` holds the WorkingTree lock across
+    // the whole walk, so a mutation lands entirely before or entirely after
+    // this point — the snapshot IS the checkpoint's serialization boundary.
+    let mut snapshot: Vec<(Vec<u8>, Entry)> = Vec::new();
+    wt.for_each_including_deleted(&mut |p, e| snapshot.push((p.to_vec(), *e)));
+
     // dirs: parent_vpath → Vec<(name, entry)>. BTreeMap<Vec<u8>> matches the
     // C++ std::map<std::string> unsigned-byte ordering, though ordering here is
     // only used to derive dir_paths; the per-dir sort happens in the encoder.
@@ -381,14 +389,14 @@ fn serialize_working_tree_impl(
     let mut leaves: Option<&mut Vec<Hash>> = referenced_leaf_hashes;
     let mut unsupported_v1: Option<(Vec<u8>, EntryKind)> = None;
 
-    // Pass 1: walk the merged view (including Deleted) and bucket each entry
-    // under its parent vpath (tree_serialize.cpp:73-98).
-    wt.for_each_including_deleted(&mut |path, entry| {
+    // Pass 1: bucket each snapshot entry under its parent vpath
+    // (tree_serialize.cpp:73-98).
+    for (path, entry) in &snapshot {
         if matches!(version, Version::V1) && is_v2_only_kind(entry.kind) {
             if unsupported_v1.is_none() {
-                unsupported_v1 = Some((path.to_vec(), entry.kind));
+                unsupported_v1 = Some((path.clone(), entry.kind));
             }
-            return;
+            continue;
         }
         // Skip rule (:73-77): never-materialized Blob/Symlink entries are
         // dropped. Tombstones (Deleted) and Tree entries pass through. Special
@@ -398,7 +406,7 @@ fn serialize_working_tree_impl(
         if (entry.kind == EntryKind::Blob || entry.kind == EntryKind::Symlink)
             && entry.hash == ZERO_HASH
         {
-            return;
+            continue;
         }
 
         // rsplit_byte('/') mirrors the C++ rfind('/'): splits at the LAST
@@ -410,10 +418,10 @@ fn serialize_working_tree_impl(
         let (parent, name): (Vec<u8>, Vec<u8>) = match rsplit_byte(path, b'/') {
             Some(([], after)) => (b"/".to_vec(), after.to_vec()),
             Some((before, after)) => (before.to_vec(), after.to_vec()),
-            None => (b"/".to_vec(), path.to_vec()),
+            None => (b"/".to_vec(), path.clone()),
         };
         if name.is_empty() {
-            return; // :91
+            continue; // :91
         }
         // referenced_leaf_hashes: Blob/Symlink with a real hash (:92-96).
         if let Some(out) = leaves.as_deref_mut() {
@@ -424,7 +432,7 @@ fn serialize_working_tree_impl(
             }
         }
         dirs.entry(parent).or_default().push((name, *entry));
-    });
+    }
 
     if let Some((path, kind)) = unsupported_v1 {
         return Err(CasError::InvalidInput(format!(
@@ -442,14 +450,15 @@ fn serialize_working_tree_impl(
     let mut dir_paths: Vec<Vec<u8>> = dirs.keys().cloned().collect();
 
     // Pass 2 (:104-111): every visible Tree path becomes a directory even when
-    // it has no children of its own (empty-dir survival). Visible iteration
-    // (for_each) is correct: a Deleted directory entry is not a directory.
-    wt.for_each(&mut |path, entry| {
+    // it has no children of its own (empty-dir survival). Read from the same
+    // snapshot: Deleted entries have kind Deleted, so filtering on kind == Tree
+    // matches the old visible-iteration (for_each) walk exactly.
+    for (path, entry) in &snapshot {
         if entry.kind == EntryKind::Tree && !dirs.contains_key(path) {
-            dirs.insert(path.to_vec(), Vec::new());
-            dir_paths.push(path.to_vec());
+            dirs.insert(path.clone(), Vec::new());
+            dir_paths.push(path.clone());
         }
-    });
+    }
 
     // Process deepest-first (:112-113) so a Tree child's hash is already in
     // dir_hashes when its parent directory is encoded. Ties (same byte length)
@@ -523,6 +532,12 @@ fn serialize_working_tree_impl(
 ///     - stat error      → `"failed to inspect tree object: <hex>: <msg>"`
 ///     - otherwise       → `CasError::Unreadable("tree object unreadable: <hex>")`
 ///   parse failure       → `CasError::Corrupt("corrupt tree object: <hex>")`
+///
+/// Backend note: the pack backend resolves absence through its index, so its
+/// read_tree already returns `CasError::Missing` with the verbatim prefix;
+/// that is propagated directly (stat-ing its data.pack would wrongly report
+/// "unreadable"). The directory backend never returns Missing from
+/// read_tree, so the stat dance above is unchanged for it.
 pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) -> Result<()> {
     // Scratch map accumulates every entry (including Deleted tombstones); only
     // published on full success (:166, :216).
@@ -540,6 +555,10 @@ pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) 
     while let Some(work) = stack.pop() {
         let body = match store.read_tree(&work.hash) {
             Ok(b) => b,
+            // Pack backend: absence is an index miss, reported directly as
+            // Missing with the verbatim prefix — propagate it (stat-ing
+            // data.pack would misreport it as unreadable).
+            Err(e @ CasError::Missing(_)) => return Err(e),
             Err(_read_err) => {
                 // tree_serialize.cpp:180-199: distinguish missing (GC
                 // compaction) from unreadable/corrupt by stat-ing the object

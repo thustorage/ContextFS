@@ -1,8 +1,10 @@
-//! Content-addressed object store. Ports src/cas/object_store.{h,cpp}.
-//! On-disk object = type_tag ASCII || body. Blobs prepend an 8-byte LE
-//! payload length to the payload, so a blob object file is
-//! "blob"(4) || len(8) || payload = 12-byte header (BLOB_PAYLOAD_OFFSET).
-//! Trees/commits/attrs carry no length field.
+//! Content-addressed object store. Ports src/cas/object_store.{h,cpp} (the
+//! directory backend) and dispatches to the pack backend (pack_store.rs,
+//! spec 2026-07-29-agentvfs-single-file-cas-design.md). On-disk object =
+//! type_tag ASCII || body. Blobs prepend an 8-byte LE payload length to the
+//! payload, so a blob object file is "blob"(4) || len(8) || payload =
+//! 12-byte header (BLOB_PAYLOAD_OFFSET). Trees/commits/attrs carry no length
+//! field.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -11,15 +13,20 @@ use std::sync::{Mutex, RwLock};
 use std::time::SystemTime;
 
 use crate::error::{CasError, Result};
-use crate::hash::{hash_to_hex, object_hash, Hash};
+use crate::hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash};
+use crate::pack_store::PackStore;
 use std::os::unix::fs::OpenOptionsExt;
 
 pub const BLOB_PAYLOAD_OFFSET: u64 = 12;
 const SIZE_CACHE_CAP: usize = 65536; // object_store.h:156
 
+/// A blob opened for zero-copy reading. Callers seek to `payload_offset`
+/// and read `payload_size` bytes: BLOB_PAYLOAD_OFFSET (12) for the directory
+/// backend, the record's payload start for the pack backend.
 pub struct BlobHandle {
     pub file: std::fs::File,
     pub payload_size: u64,
+    pub payload_offset: u64,
 }
 
 struct TempObjectGuard {
@@ -49,21 +56,53 @@ pub struct ObjectStore {
     root: PathBuf,
     /// Pending-fsync set. Also serializes the target-path
     /// publication/adoption/removal handshake (comment from object_store.h:138-139).
+    /// On the pack backend it is the one mutex serializing appends (spec:
+    /// Write path); mutating PackStore calls take this guard as proof.
     pending: Mutex<BTreeSet<Hash>>,
     /// object_store.h:157-158 — blob sizes are immutable per content hash.
     size_cache: RwLock<HashMap<Hash, u64>>,
+    backend: Backend,
+}
+
+/// Storage-engine dispatch (spec: Dispatch). `ObjectStore` keeps its name
+/// and every signature; the backend selects the on-disk layout.
+enum Backend {
+    /// File-per-object layout; byte-identical to the C++ store.
+    Dir,
+    /// Append-only two-file layout (pack_store.rs).
+    Pack(PackStore),
 }
 
 impl ObjectStore {
+    /// Directory layout (the C++ parity target), unchanged.
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
             pending: Mutex::new(BTreeSet::new()),
             size_cache: RwLock::new(HashMap::new()),
+            backend: Backend::Dir,
+        }
+    }
+
+    /// Pack layout: one append-only data file plus one append-only metadata
+    /// file per store.
+    pub fn new_pack(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            pending: Mutex::new(BTreeSet::new()),
+            size_cache: RwLock::new(HashMap::new()),
+            backend: Backend::Pack(PackStore::new(root)),
         }
     }
 
     pub fn init_layout(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Dir => self.init_layout_dir(),
+            Backend::Pack(p) => p.init_layout(),
+        }
+    }
+
+    fn init_layout_dir(&self) -> Result<()> {
         // Mirror object_store.cpp:92-122: root, objects/, tmp/, refs/,
         // telemetry/, then version file "1\n" with create_new (O_EXCL).
         // C++ uses fs::create_directory (no error if dir exists) and
@@ -81,16 +120,35 @@ impl ObjectStore {
             .open(&ver)
         {
             Ok(mut f) => f.write_all(b"1\n")?,
-            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A store root is exactly one layout (pack spec): an existing
+                // version file must name the directory layout.
+                let content = std::fs::read(&ver)?;
+                if content != b"1\n" {
+                    return Err(CasError::InvalidInput(format!(
+                        "store root '{}' is not a directory-layout store (version: {})",
+                        self.root.display(),
+                        String::from_utf8_lossy(&content[..content.len().min(16)])
+                    )));
+                }
+            }
             Err(e) => return Err(e.into()),
         }
         validate_object_shards_writable(&self.root.join("objects"))?;
         Ok(())
     }
 
+    /// The file that contains the object: the shard path for the directory
+    /// backend, data.pack for the pack backend (diagnostics only; tests that
+    /// read object files directly are Dir-gated).
     pub fn object_path(&self, hash: &Hash) -> PathBuf {
-        let hex = hash_to_hex(hash);
-        self.root.join("objects").join(&hex[..2]).join(&hex)
+        match &self.backend {
+            Backend::Dir => {
+                let hex = hash_to_hex(hash);
+                self.root.join("objects").join(&hex[..2]).join(&hex)
+            }
+            Backend::Pack(p) => p.object_path(),
+        }
     }
 
     pub fn write_blob(&self, data: &[u8]) -> Result<Hash> {
@@ -123,6 +181,13 @@ impl ObjectStore {
     }
 
     pub fn open_blob(&self, hash: &Hash) -> Result<BlobHandle> {
+        match &self.backend {
+            Backend::Dir => self.open_blob_dir(hash),
+            Backend::Pack(p) => p.open_blob(hash),
+        }
+    }
+
+    fn open_blob_dir(&self, hash: &Hash) -> Result<BlobHandle> {
         // Port of object_store.cpp:404-444: tag check, EOVERFLOW check,
         // physical size == 12 + payload_size, exactly.
         let path = self.object_path(hash);
@@ -153,7 +218,11 @@ impl ObjectStore {
                 "open blob view: encoded size does not match object".into(),
             ));
         }
-        Ok(BlobHandle { file, payload_size })
+        Ok(BlobHandle {
+            file,
+            payload_size,
+            payload_offset: BLOB_PAYLOAD_OFFSET,
+        })
     }
 
     /// Header-validated payload size for a blob, served from a bounded
@@ -206,8 +275,11 @@ impl ObjectStore {
     }
 
     pub fn object_exists(&self, hash: &Hash) -> bool {
-        // object_store.cpp:481-484: exists with error_code (swallows ec).
-        std::fs::exists(self.object_path(hash)).unwrap_or(false)
+        match &self.backend {
+            // object_store.cpp:481-484: exists with error_code (swallows ec).
+            Backend::Dir => std::fs::exists(self.object_path(hash)).unwrap_or(false),
+            Backend::Pack(p) => p.object_exists(hash),
+        }
     }
 
     /// Drains the pending set (checkpoint path); the only way to clear it.
@@ -243,10 +315,24 @@ impl ObjectStore {
         lk.clone()
     }
 
-    /// Subset-safe fsync: fsyncs exactly the requested objects + their shard
-    /// dirs, then erases exactly those hashes from `pending`. Ports
-    /// object_store.cpp:554-568.
+    /// Subset-safe fsync. Directory backend: fsyncs exactly the requested
+    /// objects + their shard dirs (ports object_store.cpp:554-568). Pack
+    /// backend: whole-file cost — data.pack then meta.log, never the reverse
+    /// (the fsync ordering rule). Both erase exactly `hashes` from `pending`.
     pub fn fsync_pending(&self, hashes: &[Hash]) -> Result<()> {
+        match &self.backend {
+            Backend::Dir => self.fsync_pending_dir(hashes),
+            Backend::Pack(p) => {
+                let mut lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.fsync_pending(hashes, &mut lk)
+            }
+        }
+    }
+
+    fn fsync_pending_dir(&self, hashes: &[Hash]) -> Result<()> {
         self.fsync_objects(hashes).map_err(|e| {
             CasError::Io(std::io::Error::new(
                 e.kind(),
@@ -273,7 +359,16 @@ impl ObjectStore {
     /// dedup adoption. Removes only when mtime is strictly less than
     /// `age_fence`. Pending, missing, or too-new objects return Ok(false)
     /// (skipped); filesystem failures return Err. Ports :324-355.
+    /// The pack backend has nothing age-fenceable and always returns
+    /// Ok(false); its reclaim is `compact()`.
     pub fn remove_object_if_older_than(&self, hash: &Hash, age_fence: SystemTime) -> Result<bool> {
+        match &self.backend {
+            Backend::Dir => self.remove_object_if_older_than_dir(hash, age_fence),
+            Backend::Pack(_) => Ok(false),
+        }
+    }
+
+    fn remove_object_if_older_than_dir(&self, hash: &Hash, age_fence: SystemTime) -> Result<bool> {
         let path = self.object_path(hash);
         let lk = self
             .pending
@@ -322,10 +417,19 @@ impl ObjectStore {
         }
     }
 
-    /// Iterate every object file in the store: f(hash). Skips non-64-hex
-    /// filenames; per-file stat failures skip the file. Only directory
-    /// enumeration failure returns Err. Ports object_store.cpp:283-322.
+    /// Iterate every object in the store: f(hash). Directory backend: walks
+    /// the shard dirs, skipping non-64-hex filenames; per-file stat failures
+    /// skip the file; only directory enumeration failure returns Err (ports
+    /// object_store.cpp:283-322). Pack backend: the in-memory index in
+    /// append order.
     pub fn for_each_object(&self, f: &mut dyn FnMut(&Hash)) -> Result<()> {
+        match &self.backend {
+            Backend::Dir => self.for_each_object_dir(f),
+            Backend::Pack(p) => p.for_each_object(f),
+        }
+    }
+
+    fn for_each_object_dir(&self, f: &mut dyn FnMut(&Hash)) -> Result<()> {
         let objects_dir = self.root.join("objects");
         let shards = match std::fs::read_dir(&objects_dir) {
             Ok(it) => it,
@@ -377,7 +481,81 @@ impl ObjectStore {
         lk.clear();
     }
 
+    /// Mark-and-copy compaction (pack backend only; spec: GC = compaction).
+    /// Quiesced, offline: the pending set must be empty, so run it right
+    /// after a checkpoint. The directory backend reclaims with
+    /// `remove_object_if_older_than` instead.
+    pub fn compact(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Dir => Err(CasError::InvalidInput(
+                "compact is a pack-backend operation; the directory backend \
+                 reclaims with remove_object_if_older_than"
+                    .into(),
+            )),
+            Backend::Pack(p) => {
+                let lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.compact(&lk)
+            }
+        }
+    }
+
+    /// Read a branch ref. Ok(None) = no such ref. Names are validated
+    /// identically on both backends (`[A-Za-z0-9._/-]+`, no `..`, max 128).
+    pub fn read_ref(&self, name: &str) -> Result<Option<Hash>> {
+        validate_ref_name(name)?;
+        match &self.backend {
+            Backend::Dir => dir_read_ref(&self.root, name),
+            Backend::Pack(p) => p.read_ref(name),
+        }
+    }
+
+    /// Write a branch ref, durable per backend rules. Directory backend:
+    /// `refs/<name>` file (64 lowercase hex + LF), tmp-then-rename — the C++
+    /// layout, so the C++ ctl tools read what the Rust daemon writes. Pack
+    /// backend: appends a Head record and fsyncs meta.log (after a data
+    /// fsync if any object is pending — the ordering rule applies to refs
+    /// too), so the head is durable when this returns Ok.
+    pub fn write_ref(&self, name: &str, hash: &Hash) -> Result<()> {
+        validate_ref_name(name)?;
+        match &self.backend {
+            Backend::Dir => dir_write_ref(&self.root, name, hash),
+            Backend::Pack(p) => {
+                let lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.write_ref(name, hash, &lk)
+            }
+        }
+    }
+
+    /// All refs, sorted by name.
+    pub fn list_refs(&self) -> Result<Vec<(String, Hash)>> {
+        match &self.backend {
+            Backend::Dir => dir_list_refs(&self.root),
+            Backend::Pack(p) => p.list_refs(),
+        }
+    }
+
     fn write_object(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
+        match &self.backend {
+            Backend::Dir => self.write_object_dir(tag, body),
+            Backend::Pack(p) => {
+                let hash = object_hash(tag, body);
+                let mut lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.write_object(tag, body, &hash, &mut lk)?;
+                Ok(hash)
+            }
+        }
+    }
+
+    fn write_object_dir(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
         let hash = object_hash(tag, body);
         let target = self.object_path(&hash);
 
@@ -445,6 +623,13 @@ impl ObjectStore {
     }
 
     fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
+        match &self.backend {
+            Backend::Dir => self.read_object_dir(tag, hash),
+            Backend::Pack(p) => p.read_object(tag, hash),
+        }
+    }
+
+    fn read_object_dir(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
         let raw = std::fs::read(self.object_path(hash))?; // NotFound -> CasError::Io
         if raw.len() < tag.len() || &raw[..tag.len()] != tag {
             return Err(CasError::Corrupt(format!(
@@ -511,6 +696,173 @@ fn create_tmp_object(tmp_dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)
     ))
 }
 
+/// Ref name rule (spec: Refs API): `[A-Za-z0-9._/-]+`, no `..`, max 128
+/// bytes, enforced identically on both backends. Path components that are
+/// empty, `.`, or `..` are rejected so a name can never escape the refs
+/// directory when joined under it; that also rejects leading/trailing and
+/// doubled slashes.
+fn validate_ref_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && !name
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..");
+    if valid {
+        Ok(())
+    } else {
+        Err(CasError::InvalidInput(format!("invalid ref name '{name}'")))
+    }
+}
+
+/// Directory-backend ref read: `refs/<name>` holding exactly 64 hex chars
+/// plus LF. Ports refs.cpp:57-74, including the read-one-extra-byte trick so
+/// trailing garbage fails closed. NotFound -> Ok(None); present but
+/// malformed -> Corrupt.
+fn dir_read_ref(root: &Path, name: &str) -> Result<Option<Hash>> {
+    use std::io::Read;
+
+    let path = root.join("refs").join(name);
+    let mut file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut buf = Vec::with_capacity(66);
+    std::io::Read::by_ref(&mut file)
+        .take(66)
+        .read_to_end(&mut buf)?;
+    if buf.len() != 65 || buf[64] != b'\n' {
+        return Err(CasError::Corrupt(format!(
+            "malformed ref '{}' in {}",
+            name,
+            path.display()
+        )));
+    }
+    let hex = std::str::from_utf8(&buf[..64])
+        .map_err(|_| CasError::Corrupt(format!("malformed ref '{name}'")))?;
+    match hex_to_hash_strict(hex) {
+        Some(h) => Ok(Some(h)),
+        None => Err(CasError::Corrupt(format!(
+            "malformed ref '{}' in {}",
+            name,
+            path.display()
+        ))),
+    }
+}
+
+/// Directory-backend ref write: tmp-then-rename with an fsync before the
+/// rename and a directory fsync after it, so a crash sees the old ref or the
+/// new one, never a window. Ports refs.cpp:76-159 (tmp file in root/tmp,
+/// mode 0644, content = 64 lowercase hex + LF).
+fn dir_write_ref(root: &Path, name: &str, hash: &Hash) -> Result<()> {
+    let ref_path = root.join("refs").join(name);
+    if let Some(parent) = ref_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (tmp, mut f) = create_tmp_ref(&root.join("tmp"))?;
+    let mut tmp_guard = TempObjectGuard::new(tmp.clone());
+    let content = format!("{}\n", hash_to_hex(hash));
+    let write_result = f.write_all(content.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    write_result?;
+    std::fs::rename(&tmp, &ref_path).map_err(|e| {
+        CasError::Io(std::io::Error::new(
+            e.kind(),
+            format!("write ref '{name}': rename failed: {e}"),
+        ))
+    })?;
+    tmp_guard.disarm();
+    // fsync the directory containing the ref (refs/ itself for flat names,
+    // exactly the C++ dance).
+    let parent = match ref_path.parent() {
+        Some(p) => p.to_path_buf(),
+        None => root.join("refs"),
+    };
+    let dir = std::fs::File::open(&parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+/// Directory-backend ref enumeration: regular files under refs/, recursing
+/// into subdirectories (names may contain '/'), sorted by name. Non-regular
+/// entries are skipped; a malformed ref file fails the whole listing (the
+/// error-reporting list_refs contract, refs.cpp:19-48).
+fn dir_list_refs(root: &Path) -> Result<Vec<(String, Hash)>> {
+    let refs_dir = root.join("refs");
+    let mut out: Vec<(String, Hash)> = Vec::new();
+    let mut stack = vec![refs_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                format!("enumerate refs directory failed: {e}"),
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                CasError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("enumerate refs directory failed: {e}"),
+                ))
+            })?;
+            let ft = entry.file_type().map_err(|e| {
+                CasError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("inspect ref entry failed: {e}"),
+                ))
+            })?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let rel = match entry.path().strip_prefix(&refs_dir) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => continue,
+            };
+            // Ref names are ASCII; a non-UTF-8 filename can never be one.
+            let Some(name) = rel.to_str().map(str::to_string) else {
+                continue;
+            };
+            // A ref that vanished between listing and reading is skipped.
+            if let Some(h) = dir_read_ref(root, &name)? {
+                out.push((name, h));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// tmp file for a ref write: refs.cpp names it `ref_<16 random hex>` in the
+/// store's tmp dir, mode 0644.
+fn create_tmp_ref(tmp_dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    const MAX_ATTEMPTS: usize = 128;
+    for _ in 0..MAX_ATTEMPTS {
+        let path = tmp_dir.join(format!("ref_{:016x}", tmp_counter()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate a unique temporary ref path",
+    ))
+}
+
+
 fn validate_object_shards_writable(objects_dir: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -545,8 +897,6 @@ fn visit_shard_entries<I>(entries: I, f: &mut dyn FnMut(&Hash)) -> Result<()>
 where
     I: IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
 {
-    use crate::hash::hex_to_hash_strict;
-
     for obj in entries {
         let obj = obj.map_err(|e| {
             CasError::Io(std::io::Error::new(

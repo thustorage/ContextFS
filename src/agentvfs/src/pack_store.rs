@@ -1,0 +1,929 @@
+//! Pack storage engine: the append-only single-file CAS backend.
+//! Implements docs/superpowers/specs/2026-07-29-agentvfs-single-file-cas-design.md.
+//!
+//! Layout (`<root>/`):
+//!   version    "2\n" (pack layout; "1\n" is the directory layout)
+//!   data.pack  8-byte magic "avpdata1", then self-framing object records
+//!   meta.log   8-byte magic "avpmeta1", then Index and Head envelopes
+//!
+//! data.pack record:
+//!   "AVD1"(4) ‖ payload_len u32 LE ‖ tag_len u8 ‖ tag ‖ body ‖ checksum u64 LE
+//!   payload_len counts (tag_len ‖ tag ‖ body); the checksum is
+//!   blake3(all preceding record bytes)[..8]. record_len = 16 + payload_len.
+//!
+//! meta.log envelope:
+//!   kind u8 (1 = Index, 2 = Head) ‖ payload_len u32 LE ‖ payload ‖
+//!   checksum u64 LE (blake3(kind ‖ len ‖ payload)[..8]).
+//!   Index payload (48 bytes): hash(32) ‖ offset u64 LE ‖ record_len u64 LE.
+//!   Head payload: name_len u16 LE ‖ name ‖ root_hash(32) ‖ seqno u64 LE ‖
+//!   data_sync_offset u64 LE.
+//!
+//! Durability contract: writes are volatile until checkpoint. The checkpoint
+//! fsyncs data.pack BEFORE meta.log, never the reverse, so an Index record
+//! visible after recovery implies its data record was fsynced first. Branch
+//! heads are ordinary Head records: fork and rollback are single appends.
+//!
+//! Recovery scans both files and truncates each to its last consistent
+//! prefix. A torn tail is the expected crash signature and never an error;
+//! corruption inside the fsynced region anchored by the last Head's
+//! data_sync_offset means the storage stack violated the ordering rule and
+//! is `Corrupt` — continuing would invent state.
+//!
+//! Locking: the owning ObjectStore's pending mutex serializes all appends;
+//! mutating PackStore methods take the caller's pending guard as proof.
+//! Internal lock order: pending → append → read.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+
+use crate::error::{CasError, Result};
+use crate::hash::{hash_to_hex, Hash};
+use crate::object_store::BlobHandle;
+use crate::tree_serialize::deserialize_tree_entries;
+use crate::working_tree::EntryKind;
+
+pub const DATA_PACK_FILE: &str = "data.pack";
+pub const META_LOG_FILE: &str = "meta.log";
+pub const PACK_VERSION: &[u8; 2] = b"2\n";
+pub const DATA_FILE_MAGIC: &[u8; 8] = b"avpdata1";
+pub const META_FILE_MAGIC: &[u8; 8] = b"avpmeta1";
+/// Every offset in either file is anchored after the immutable 8-byte magic.
+const MAGIC_LEN: u64 = 8;
+const RECORD_MAGIC: &[u8; 4] = b"AVD1";
+const META_KIND_INDEX: u8 = 1;
+const META_KIND_HEAD: u8 = 2;
+/// magic(4) + payload_len(4) + checksum(8).
+const DATA_RECORD_OVERHEAD: u64 = 16;
+/// kind(1) + payload_len(4) + checksum(8).
+const META_ENVELOPE_OVERHEAD: u64 = 13;
+const INDEX_PAYLOAD_LEN: usize = 48;
+/// Largest accepted meta payload. Legitimate records are 48 (Index) or at
+/// most 2 + 128 + 48 (Head); anything larger is garbage and ends the prefix.
+const MAX_META_PAYLOAD: u64 = 4096;
+/// Read chunk for streaming record checksums at recovery.
+const SCAN_CHUNK: usize = 65536;
+
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    offset: u64,
+    record_len: u64,
+}
+
+#[derive(Clone, Copy)]
+struct HeadState {
+    root: Hash,
+    seqno: u64,
+}
+
+/// Append-side file handles and lengths. Only touched while the caller holds
+/// the ObjectStore pending mutex (lock order: pending → append).
+struct AppendState {
+    data: std::fs::File,
+    meta: std::fs::File,
+    data_len: u64,
+    meta_len: u64,
+}
+
+/// Read-side state: index, branch heads, and the pread fd for data.pack.
+/// Compaction replaces all three under one write lock so readers never see
+/// new offsets against the old file.
+struct ReadState {
+    index: HashMap<Hash, IndexEntry>,
+    heads: BTreeMap<String, HeadState>,
+    data: Option<std::fs::File>,
+}
+
+pub struct PackStore {
+    root: PathBuf,
+    /// None until init_layout completes.
+    append: Mutex<Option<AppendState>>,
+    read: RwLock<ReadState>,
+}
+
+fn lock_poisoned(name: &str) -> CasError {
+    CasError::InvalidInput(format!("{name} lock poisoned"))
+}
+
+fn not_initialized() -> CasError {
+    CasError::InvalidInput("pack store not initialized (call init_layout)".into())
+}
+
+/// blake3(bytes)[..8] as u64 LE — the record checksum (spec: the store's
+/// hash doubles as the record checksum; no new crate dependency).
+fn checksum8(bytes: &[u8]) -> u64 {
+    let digest = blake3::hash(bytes);
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(b)
+}
+
+fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
+    if tag.len() > u8::MAX as usize {
+        return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
+    }
+    let payload_len = 1 + tag.len() + body.len();
+    if payload_len > u32::MAX as usize {
+        return Err(CasError::InvalidInput(
+            "object too large for a pack record".into(),
+        ));
+    }
+    let mut rec = Vec::with_capacity(DATA_RECORD_OVERHEAD as usize + payload_len);
+    rec.extend_from_slice(RECORD_MAGIC);
+    rec.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    rec.push(tag.len() as u8);
+    rec.extend_from_slice(tag);
+    rec.extend_from_slice(body);
+    let c = checksum8(&rec);
+    rec.extend_from_slice(&c.to_le_bytes());
+    Ok(rec)
+}
+
+fn encode_meta_envelope(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(META_ENVELOPE_OVERHEAD as usize + payload.len());
+    rec.push(kind);
+    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec.extend_from_slice(payload);
+    let c = checksum8(&rec);
+    rec.extend_from_slice(&c.to_le_bytes());
+    rec
+}
+
+fn encode_index_record(hash: &Hash, offset: u64, record_len: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(INDEX_PAYLOAD_LEN);
+    p.extend_from_slice(&hash.0);
+    p.extend_from_slice(&offset.to_le_bytes());
+    p.extend_from_slice(&record_len.to_le_bytes());
+    encode_meta_envelope(META_KIND_INDEX, &p)
+}
+
+fn encode_head_record(name: &str, root: &Hash, seqno: u64, data_sync_offset: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(2 + name.len() + 32 + 8 + 8);
+    p.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    p.extend_from_slice(name.as_bytes());
+    p.extend_from_slice(&root.0);
+    p.extend_from_slice(&seqno.to_le_bytes());
+    p.extend_from_slice(&data_sync_offset.to_le_bytes());
+    encode_meta_envelope(META_KIND_HEAD, &p)
+}
+
+enum MetaRecord {
+    Index {
+        hash: Hash,
+        offset: u64,
+        record_len: u64,
+    },
+    Head {
+        name: String,
+        root: Hash,
+        seqno: u64,
+        data_sync_offset: u64,
+    },
+}
+
+/// Parse the envelope at `pos`. Ok(Some) = valid record and its total length;
+/// Ok(None) = torn or garbage tail (stop the prefix scan here); Err = io
+/// failure (not a crash signature — propagated).
+fn parse_meta_envelope(
+    file: &std::fs::File,
+    pos: u64,
+    file_len: u64,
+) -> Result<Option<(MetaRecord, u64)>> {
+    if pos + 5 > file_len {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 5];
+    file.read_exact_at(&mut hdr, pos)?;
+    let kind = hdr[0];
+    if kind != META_KIND_INDEX && kind != META_KIND_HEAD {
+        return Ok(None);
+    }
+    let payload_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as u64;
+    if payload_len > MAX_META_PAYLOAD {
+        return Ok(None);
+    }
+    let total = META_ENVELOPE_OVERHEAD + payload_len;
+    if pos + total > file_len {
+        return Ok(None);
+    }
+    let mut rest = vec![0u8; (payload_len + 8) as usize];
+    file.read_exact_at(&mut rest, pos + 5)?;
+    let (payload, cksum) = rest.split_at(payload_len as usize);
+    let mut h = blake3::Hasher::new();
+    h.update(&hdr);
+    h.update(payload);
+    if h.finalize().as_bytes()[..8] != cksum[..] {
+        return Ok(None);
+    }
+    let rec = match kind {
+        k if k == META_KIND_INDEX => {
+            if payload.len() != INDEX_PAYLOAD_LEN {
+                return Ok(None);
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&payload[..32]);
+            let offset = u64::from_le_bytes(payload[32..40].try_into().map_err(|_| {
+                CasError::Corrupt("meta index record: offset field".into())
+            })?);
+            let record_len = u64::from_le_bytes(payload[40..48].try_into().map_err(|_| {
+                CasError::Corrupt("meta index record: record_len field".into())
+            })?);
+            MetaRecord::Index {
+                hash: Hash(hash),
+                offset,
+                record_len,
+            }
+        }
+        _ => {
+            // Head: name_len u16 ‖ name ‖ root(32) ‖ seqno(8) ‖ dso(8).
+            if payload.len() < 2 + 32 + 8 + 8 {
+                return Ok(None);
+            }
+            let name_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            if payload.len() != 2 + name_len + 32 + 8 + 8 {
+                return Ok(None);
+            }
+            let name = match std::str::from_utf8(&payload[2..2 + name_len]) {
+                Ok(n) => n.to_string(),
+                Err(_) => return Ok(None),
+            };
+            let base = 2 + name_len;
+            let mut root = [0u8; 32];
+            root.copy_from_slice(&payload[base..base + 32]);
+            let seqno = u64::from_le_bytes(
+                payload[base + 32..base + 40]
+                    .try_into()
+                    .map_err(|_| CasError::Corrupt("meta head record: seqno field".into()))?,
+            );
+            let data_sync_offset = u64::from_le_bytes(
+                payload[base + 40..base + 48]
+                    .try_into()
+                    .map_err(|_| CasError::Corrupt("meta head record: data_sync_offset".into()))?,
+            );
+            MetaRecord::Head {
+                name,
+                root: Hash(root),
+                seqno,
+                data_sync_offset,
+            }
+        }
+    };
+    Ok(Some((rec, total)))
+}
+
+/// Validate framing + checksum of the data record at `pos`; returns its total
+/// length. Ok(None) = incomplete/invalid record (torn tail or garbage);
+/// Err = io failure.
+fn scan_data_record(file: &std::fs::File, pos: u64, file_len: u64) -> Result<Option<u64>> {
+    if pos + 8 > file_len {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 8];
+    file.read_exact_at(&mut hdr, pos)?;
+    if hdr[..4] != RECORD_MAGIC[..] {
+        return Ok(None);
+    }
+    let payload_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+    let total = DATA_RECORD_OVERHEAD + payload_len;
+    if pos + total > file_len {
+        return Ok(None);
+    }
+    // Stream-hash the record bytes [pos, pos + 8 + payload_len).
+    let mut h = blake3::Hasher::new();
+    let mut remaining = 8 + payload_len;
+    let mut off = pos;
+    let mut chunk = [0u8; SCAN_CHUNK];
+    while remaining > 0 {
+        let n = remaining.min(SCAN_CHUNK as u64) as usize;
+        file.read_exact_at(&mut chunk[..n], off)?;
+        h.update(&chunk[..n]);
+        off += n as u64;
+        remaining -= n as u64;
+    }
+    let mut expected = [0u8; 8];
+    file.read_exact_at(&mut expected, pos + 8 + payload_len)?;
+    if h.finalize().as_bytes()[..8] != expected[..] {
+        return Ok(None);
+    }
+    Ok(Some(total))
+}
+
+struct RecoveredState {
+    index: HashMap<Hash, IndexEntry>,
+    heads: BTreeMap<String, HeadState>,
+    data_len: u64,
+    meta_len: u64,
+}
+
+/// Open-path recovery (spec: Recovery). Both files' magics are already
+/// validated by the caller. Truncates both files to the consistent prefix.
+fn recover(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState> {
+    let data_file_len = data.metadata()?.len();
+    let meta_file_len = meta.metadata()?.len();
+
+    // 1. Scan meta.log envelope-by-envelope to the last record with a valid
+    //    length+checksum; the first bad record stops the scan (extent M1).
+    let mut records: Vec<(u64, MetaRecord)> = Vec::new();
+    let mut pos = MAGIC_LEN;
+    while let Some((rec, len)) = parse_meta_envelope(meta, pos, meta_file_len)? {
+        pos += len;
+        records.push((pos, rec));
+    }
+
+    // 2. The last Head in the scanned prefix anchors the trusted data extent
+    //    D0 (default: just the magic).
+    let d0 = records
+        .iter()
+        .rev()
+        .find_map(|(_, r)| match r {
+            MetaRecord::Head {
+                data_sync_offset, ..
+            } => Some(*data_sync_offset),
+            _ => None,
+        })
+        .unwrap_or(MAGIC_LEN);
+
+    // 3. Scan data.pack forward. Records before D0 are inside the fsynced
+    //    region: corruption there means the ordering rule was violated by the
+    //    storage stack -> Corrupt (refuse to open). From D0 on, the first
+    //    incomplete or invalid record ends the prefix (extent D1).
+    let mut d1 = MAGIC_LEN;
+    let mut p = MAGIC_LEN;
+    while p < data_file_len {
+        match scan_data_record(data, p, data_file_len)? {
+            Some(len) => {
+                p += len;
+                d1 = p;
+            }
+            None => {
+                if p < d0 {
+                    return Err(CasError::Corrupt(format!(
+                        "data.pack: invalid record at offset {p} inside the fsynced region (anchor {d0})"
+                    )));
+                }
+                break;
+            }
+        }
+    }
+    if d1 < d0 {
+        return Err(CasError::Corrupt(format!(
+            "data.pack: extent {d1} is short of the fsynced anchor {d0}"
+        )));
+    }
+
+    // 4. Keep the longest meta prefix in which every Index record resolves
+    //    within D1; Heads are position-independent (latest per name wins).
+    let mut index = HashMap::new();
+    let mut heads: BTreeMap<String, HeadState> = BTreeMap::new();
+    let mut kept_end = MAGIC_LEN;
+    for (end, rec) in records {
+        match rec {
+            MetaRecord::Index {
+                hash,
+                offset,
+                record_len,
+            } => {
+                let beyond = match offset.checked_add(record_len) {
+                    Some(record_end) => record_end > d1,
+                    None => true,
+                };
+                if beyond {
+                    break;
+                }
+                index.insert(hash, IndexEntry { offset, record_len });
+            }
+            MetaRecord::Head {
+                name, root, seqno, ..
+            } => {
+                heads.insert(name, HeadState { root, seqno });
+            }
+        }
+        kept_end = end;
+    }
+
+    // 5. Truncate crash garbage. The removed bytes were never fsynced, so no
+    //    fsync is owed here; the next checkpoint covers the kept prefix.
+    data.set_len(d1)?;
+    meta.set_len(kept_end)?;
+
+    Ok(RecoveredState {
+        index,
+        heads,
+        data_len: d1,
+        meta_len: kept_end,
+    })
+}
+
+/// Read and validate the (tag_len ‖ tag ‖ body) payload of the record
+/// described by `entry`; returns the body. Tag and lengths are checked with
+/// the same rigor as the directory backend (which checks the tag, not the
+/// hash); record checksums are verified at open, not per read.
+fn read_object_from(
+    file: &std::fs::File,
+    entry: &IndexEntry,
+    tag: &[u8],
+    hash: &Hash,
+) -> Result<Vec<u8>> {
+    let hex = hash_to_hex(hash);
+    if entry.record_len < DATA_RECORD_OVERHEAD + 1 {
+        return Err(CasError::Corrupt(format!("read object {hex}: short record")));
+    }
+    let payload_len = entry.record_len - DATA_RECORD_OVERHEAD;
+    let mut payload = vec![0u8; payload_len as usize];
+    file.read_exact_at(&mut payload, entry.offset + 8)
+        .map_err(|e| CasError::Corrupt(format!("read object {hex}: short record: {e}")))?;
+    let tag_len = payload[0] as usize;
+    if payload.len() < 1 + tag_len {
+        return Err(CasError::Corrupt(format!(
+            "read object {hex}: truncated tag"
+        )));
+    }
+    if payload[1..1 + tag_len] != tag[..] {
+        return Err(CasError::Corrupt(format!(
+            "read object {hex}: invalid type tag"
+        )));
+    }
+    Ok(payload[1 + tag_len..].to_vec())
+}
+
+impl PackStore {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            append: Mutex::new(None),
+            read: RwLock::new(ReadState {
+                index: HashMap::new(),
+                heads: BTreeMap::new(),
+                data: None,
+            }),
+        }
+    }
+
+    /// Create (or validate) the pack layout and run open-path recovery.
+    /// Idempotent: a second call on an initialized store is a no-op, matching
+    /// the directory backend's re-init behavior.
+    pub(crate) fn init_layout(&self) -> Result<()> {
+        {
+            let ap = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+            if ap.is_some() {
+                return Ok(());
+            }
+        }
+        std::fs::create_dir_all(&self.root)?;
+        // version file: "2\n" = pack layout. A store root is exactly one
+        // layout; a version file naming the directory layout is an error.
+        let ver = self.root.join("version");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ver)
+        {
+            Ok(mut f) => f.write_all(PACK_VERSION)?,
+            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let content = std::fs::read(&ver)?;
+                if content != PACK_VERSION {
+                    return Err(CasError::InvalidInput(format!(
+                        "store root '{}' is not a pack-layout store (version: {})",
+                        self.root.display(),
+                        String::from_utf8_lossy(&content[..content.len().min(16)])
+                    )));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let data = self.open_or_create(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
+        let meta = self.open_or_create(META_LOG_FILE, META_FILE_MAGIC)?;
+        let recovered = recover(&data, &meta)?;
+        let data_read = std::fs::OpenOptions::new()
+            .read(true)
+            .open(self.root.join(DATA_PACK_FILE))?;
+        {
+            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.index = recovered.index;
+            wr.heads = recovered.heads;
+            wr.data = Some(data_read);
+        }
+        let mut ap = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        *ap = Some(AppendState {
+            data,
+            meta,
+            data_len: recovered.data_len,
+            meta_len: recovered.meta_len,
+        });
+        Ok(())
+    }
+
+    /// Open an existing pack file (validating its magic) or create it with
+    /// the magic written. Opened read+append: appends go to the end, pread
+    /// serves the recovery scan, set_len truncates crash garbage.
+    fn open_or_create(&self, name: &str, magic: &[u8; 8]) -> Result<std::fs::File> {
+        let path = self.root.join(name);
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(magic)?;
+                Ok(f)
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let f = std::fs::OpenOptions::new().read(true).append(true).open(&path)?;
+                let mut buf = [0u8; MAGIC_LEN as usize];
+                match f.read_exact_at(&mut buf, 0) {
+                    Ok(()) if &buf == magic => Ok(f),
+                    _ => Err(CasError::Corrupt(format!(
+                        "{}: bad magic (not a pack file)",
+                        path.display()
+                    ))),
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Append an object (spec: Write path). Caller holds the pending mutex,
+    /// which serializes appends; `hash` is object_hash(tag, body).
+    pub(crate) fn write_object(
+        &self,
+        tag: &[u8],
+        body: &[u8],
+        hash: &Hash,
+        pending: &mut BTreeSet<Hash>,
+    ) -> Result<()> {
+        // Dedup hit: the adoption-equivalent — no append, no pending entry.
+        {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            if rd.index.contains_key(hash) {
+                return Ok(());
+            }
+        }
+        let record = encode_data_record(tag, body)?;
+        let record_len = record.len() as u64;
+        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
+        let offset = ap.data_len;
+        let index_record = encode_index_record(hash, offset, record_len);
+        // No fsync on either append — durability is deferred to checkpoint.
+        if let Err(e) = ap.data.write_all(&record) {
+            let _ = ap.data.set_len(offset); // roll back a partial append
+            return Err(CasError::Io(e));
+        }
+        ap.data_len += record_len;
+        let meta_before = ap.meta_len;
+        if let Err(e) = ap.meta.write_all(&index_record) {
+            let _ = ap.meta.set_len(meta_before);
+            let _ = ap.data.set_len(offset);
+            ap.data_len = offset;
+            return Err(CasError::Io(e));
+        }
+        ap.meta_len += index_record.len() as u64;
+        drop(ap_lk);
+        let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+        wr.index.insert(*hash, IndexEntry { offset, record_len });
+        pending.insert(*hash);
+        Ok(())
+    }
+
+    pub(crate) fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let entry = match rd.index.get(hash) {
+            Some(e) => *e,
+            None => {
+                // Verbatim prefix the C++ control plane matches on.
+                return Err(CasError::Missing(format!(
+                    "tree object missing: {}",
+                    hash_to_hex(hash)
+                )));
+            }
+        };
+        let file = rd.data.as_ref().ok_or_else(not_initialized)?;
+        read_object_from(file, &entry, tag, hash)
+    }
+
+    /// Header-validated blob view (spec: Reads). The returned handle carries
+    /// a fresh read fd for data.pack and the record's payload start; callers
+    /// seek to payload_offset and read payload_size bytes, the same
+    /// discipline as the directory backend with payload_offset = 12.
+    pub(crate) fn open_blob(&self, hash: &Hash) -> Result<BlobHandle> {
+        let hex = hash_to_hex(hash);
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let entry = match rd.index.get(hash) {
+            Some(e) => *e,
+            None => {
+                return Err(CasError::Missing(format!("tree object missing: {hex}")));
+            }
+        };
+        let file = rd.data.as_ref().ok_or_else(not_initialized)?;
+        if entry.record_len < DATA_RECORD_OVERHEAD + 1 {
+            return Err(CasError::Corrupt("open blob view: short record".into()));
+        }
+        let payload_len = entry.record_len - DATA_RECORD_OVERHEAD;
+        let mut hdr = [0u8; 9];
+        file.read_exact_at(&mut hdr, entry.offset)
+            .map_err(|e| CasError::Corrupt(format!("open blob view: short record: {e}")))?;
+        if hdr[..4] != RECORD_MAGIC[..] {
+            return Err(CasError::Corrupt(
+                "open blob view: invalid record magic".into(),
+            ));
+        }
+        if u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64 != payload_len {
+            return Err(CasError::Corrupt(
+                "open blob view: record length mismatch".into(),
+            ));
+        }
+        let tag_len = hdr[8] as u64;
+        // blob body = le64(len) ‖ payload: tag + length field must fit.
+        if payload_len < 1 + tag_len + 8 {
+            return Err(CasError::Corrupt("open blob view: short body".into()));
+        }
+        let mut tb = vec![0u8; (tag_len + 8) as usize];
+        file.read_exact_at(&mut tb, entry.offset + 9)
+            .map_err(|e| CasError::Corrupt(format!("open blob view: short record: {e}")))?;
+        if tb[..tag_len as usize] != b"blob"[..] {
+            return Err(CasError::Corrupt("open blob view: invalid type tag".into()));
+        }
+        let payload_size = u64::from_le_bytes(
+            tb[tag_len as usize..tag_len as usize + 8]
+                .try_into()
+                .map_err(|_| CasError::Corrupt("open blob view: length field".into()))?,
+        );
+        if payload_size != payload_len - 1 - tag_len - 8 {
+            return Err(CasError::Corrupt(
+                "open blob view: encoded size does not match object".into(),
+            ));
+        }
+        let payload_offset = entry.offset + 9 + tag_len + 8;
+        if payload_size > (i64::MAX as u64) - payload_offset {
+            return Err(CasError::Corrupt(
+                "open blob view: payload size overflows offset".into(),
+            ));
+        }
+        drop(rd);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.root.join(DATA_PACK_FILE))?;
+        Ok(BlobHandle {
+            file,
+            payload_size,
+            payload_offset,
+        })
+    }
+
+    pub(crate) fn object_exists(&self, hash: &Hash) -> bool {
+        match self.read.read() {
+            Ok(rd) => rd.index.contains_key(hash),
+            Err(_) => false,
+        }
+    }
+
+    /// Diagnostics: the file that contains the object (spec: Dispatch).
+    pub(crate) fn object_path(&self) -> PathBuf {
+        self.root.join(DATA_PACK_FILE)
+    }
+
+    /// Iterate every object in the store in append order.
+    pub(crate) fn for_each_object(&self, f: &mut dyn FnMut(&Hash)) -> Result<()> {
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let mut entries: Vec<(&Hash, &IndexEntry)> = rd.index.iter().collect();
+        entries.sort_by_key(|(_, e)| e.offset);
+        for (h, _) in entries {
+            f(h);
+        }
+        Ok(())
+    }
+
+    /// Checkpoint (spec: the fsync ordering rule). Subset semantics
+    /// preserved, whole-file cost: data.pack before meta.log, never the
+    /// reverse; then erase exactly `hashes` from the pending set.
+    pub(crate) fn fsync_pending(&self, hashes: &[Hash], pending: &mut BTreeSet<Hash>) -> Result<()> {
+        let ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let ap = ap_lk.as_ref().ok_or_else(not_initialized)?;
+        ap.data.sync_data().map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                "failed to fsync pack data file",
+            ))
+        })?;
+        ap.meta.sync_data().map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                "failed to fsync pack metadata file",
+            ))
+        })?;
+        drop(ap_lk);
+        for h in hashes {
+            pending.remove(h);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_ref(&self, name: &str) -> Result<Option<Hash>> {
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        Ok(rd.heads.get(name).map(|h| h.root))
+    }
+
+    pub(crate) fn list_refs(&self) -> Result<Vec<(String, Hash)>> {
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        Ok(rd.heads.iter().map(|(n, h)| (n.clone(), h.root)).collect())
+    }
+
+    /// Append a Head record and fsync meta.log — a branch head is durable
+    /// when this returns Ok, which is what makes rollback and fork O(1) and
+    /// safe. Caller holds the pending mutex; the name is already validated.
+    pub(crate) fn write_ref(&self, name: &str, root: &Hash, pending: &BTreeSet<Hash>) -> Result<()> {
+        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
+        // The ordering rule applies to refs too: if any object is pending,
+        // fsync data.pack first so data_sync_offset names a fsynced extent.
+        if !pending.is_empty() {
+            ap.data.sync_data().map_err(|e| {
+                CasError::Io(std::io::Error::new(
+                    e.kind(),
+                    "failed to fsync pack data file before ref update",
+                ))
+            })?;
+        }
+        let data_sync_offset = ap.data_len;
+        let seqno = {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            rd.heads.get(name).map(|h| h.seqno).unwrap_or(0) + 1
+        };
+        let record = encode_head_record(name, root, seqno, data_sync_offset);
+        let meta_before = ap.meta_len;
+        if let Err(e) = ap.meta.write_all(&record) {
+            let _ = ap.meta.set_len(meta_before);
+            return Err(CasError::Io(e));
+        }
+        ap.meta_len += record.len() as u64;
+        ap.meta.sync_data().map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                "failed to fsync pack metadata file for ref update",
+            ))
+        })?;
+        drop(ap_lk);
+        let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+        wr.heads.insert(name.to_string(), HeadState { root: *root, seqno });
+        Ok(())
+    }
+
+    /// Mark-and-copy compaction (spec: GC = compaction). Offline and
+    /// quiesced: caller holds the pending mutex and the pending set must be
+    /// empty (run right after a checkpoint).
+    pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
+        if !pending.is_empty() {
+            return Err(CasError::InvalidInput(
+                "compact requires an empty pending set (checkpoint first)".into(),
+            ));
+        }
+        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
+
+        // Snapshot the read state (index + heads + a dup of the read fd).
+        let (index_snap, heads_snap, read_fd) = {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let fd = rd
+                .data
+                .as_ref()
+                .ok_or_else(not_initialized)?
+                .try_clone()?;
+            (rd.index.clone(), rd.heads.clone(), fd)
+        };
+
+        // Mark (same walk semantics as the C++ gc): roots are all Head root
+        // hashes; walk trees following blob/tree/attrs hashes. A missing or
+        // corrupt tree fails closed — nothing is collected.
+        let mut marked: BTreeSet<Hash> = BTreeSet::new();
+        let mut stack: Vec<Hash> = heads_snap.values().map(|h| h.root).collect();
+        let mut seen_trees: BTreeSet<Hash> = BTreeSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen_trees.insert(t) {
+                continue;
+            }
+            marked.insert(t);
+            let entry = match index_snap.get(&t) {
+                Some(e) => *e,
+                None => {
+                    return Err(CasError::Missing(format!(
+                        "tree object missing: {}",
+                        hash_to_hex(&t)
+                    )));
+                }
+            };
+            let body = read_object_from(&read_fd, &entry, b"tree", &t)?;
+            let entries = deserialize_tree_entries(&body).map_err(|_| {
+                CasError::Corrupt(format!("mark: corrupt tree object: {}", hash_to_hex(&t)))
+            })?;
+            for (_name, e) in entries {
+                if let Some(ah) = e.attrs {
+                    if !ah.is_zero() {
+                        marked.insert(ah);
+                    }
+                }
+                match e.kind {
+                    EntryKind::Tree => stack.push(e.hash),
+                    EntryKind::Deleted => {}
+                    _ => {
+                        if !e.hash.is_zero() {
+                            marked.insert(e.hash);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Copy reachable objects, in original append order, to fresh files
+        // with fresh offsets and fresh index records.
+        let mut reachable: Vec<(Hash, IndexEntry)> = index_snap
+            .iter()
+            .filter(|(h, _)| marked.contains(*h))
+            .map(|(h, e)| (*h, *e))
+            .collect();
+        reachable.sort_by_key(|(_, e)| e.offset);
+
+        let data_new_path = self.root.join("data.pack.new");
+        let meta_new_path = self.root.join("meta.log.new");
+        let mut data_new = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&data_new_path)?;
+        let mut meta_new = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&meta_new_path)?;
+        data_new.write_all(DATA_FILE_MAGIC)?;
+        meta_new.write_all(META_FILE_MAGIC)?;
+        let mut new_index: HashMap<Hash, IndexEntry> = HashMap::new();
+        let mut data_len = MAGIC_LEN;
+        let mut meta_len = MAGIC_LEN;
+        for (h, entry) in reachable {
+            let mut buf = vec![0u8; entry.record_len as usize];
+            read_fd.read_exact_at(&mut buf, entry.offset)?;
+            data_new.write_all(&buf)?;
+            let index_record = encode_index_record(&h, data_len, entry.record_len);
+            meta_new.write_all(&index_record)?;
+            new_index.insert(
+                h,
+                IndexEntry {
+                    offset: data_len,
+                    record_len: entry.record_len,
+                },
+            );
+            data_len += entry.record_len;
+            meta_len += index_record.len() as u64;
+        }
+        // Heads replayed last; their data_sync_offset is the full new data
+        // extent, which the fsync below (data before metadata) makes true.
+        for (name, head) in &heads_snap {
+            let record = encode_head_record(name, &head.root, head.seqno, data_len);
+            meta_new.write_all(&record)?;
+            meta_len += record.len() as u64;
+        }
+        data_new.sync_data()?;
+        meta_new.sync_data()?;
+        drop(data_new);
+        drop(meta_new);
+
+        // Rename swap, then fsync the root dir so the renames are durable.
+        std::fs::rename(&data_new_path, self.root.join(DATA_PACK_FILE))?;
+        std::fs::rename(&meta_new_path, self.root.join(META_LOG_FILE))?;
+        let dir = std::fs::File::open(&self.root)?;
+        dir.sync_all()?;
+
+        // Rebuild: swap the append handles (the old fds point at unlinked
+        // inodes) and the read state atomically under the write lock.
+        let data_append = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.root.join(DATA_PACK_FILE))?;
+        let meta_append = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.root.join(META_LOG_FILE))?;
+        let data_read = std::fs::OpenOptions::new()
+            .read(true)
+            .open(self.root.join(DATA_PACK_FILE))?;
+        {
+            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.index = new_index;
+            wr.heads = heads_snap;
+            wr.data = Some(data_read);
+        }
+        *ap = AppendState {
+            data: data_append,
+            meta: meta_append,
+            data_len,
+            meta_len,
+        };
+        Ok(())
+    }
+}

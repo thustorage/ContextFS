@@ -795,7 +795,7 @@ marked block). Known v1 cost, measured: staged whole-file writes peaked at
 VmHWM 2.66 GB for one 512 MiB file (~5×) — Phase 8 chunking is the fix.
 133 tests green; gate runs below.
 
-### Phase 5 — Control plane and live rollback
+### Phase 5 — Control plane and live rollback (COMPLETE, 2026-07-30)
 
 Expose checkpoint, rollback, branch-create, branch-select, and status over the
 daemon's existing API socket (revision 3: nydusd's `--apisock` and the vendored
@@ -828,6 +828,23 @@ inside the guest — the one thing the host cannot force) to a requirement and
 record the narrowed
 claim ("rollback visible to new opens; re-exec required for running binaries")
 rather than dropping the claim.
+
+Status: landed per
+`docs/superpowers/specs/2026-07-30-agentvfs-phase5-control-rollback-design.md`.
+`src/agentvfs/src/vfs.rs` — control mutex (`ControlState`; serializes
+commit/rollback/branch ops), `CheckpointHandle` rework (branch read per commit,
+so the auto-thread and signal hooks follow select),
+`AgentVfs::{rollback, branch_create, branch_select, status}`, `swap_tree`
+(locked rebuild under the handles guard — handles→tree nesting matching
+`write()` — staged-state drop, bump-all-live generations), `AgentVfsStatus`.
+Vendored: five verbs on the apisock
+(`/api/v2/agentvfs/{checkpoint,rollback,branch/create,branch/select,status}`) —
+api-crate handlers/routes/enums, nydus-service downcast helpers, nydusd glue —
+all in marked blocks, sync checker green. Tests: 12 in
+`src/agentvfs/tests/control.rs` (semantics matrix incl. commit↔rollback
+concurrency) + 15 in the api crate (parsing/status mapping); full suite 145
+green locally on 2026-07-30. Gate 5 below, including two measured claim
+narrowings recorded in the spec's implementation notes.
 
 ### Phase 6 — Sandbox fork (the deliverable)
 
@@ -964,8 +981,29 @@ Only after Phase 7. Each is a deployment or optimization track:
   (Tier 2 ≠ Tier 3, demonstrated); SIGTERM → checkpoint + exit; SIGUSR1
   boundary exact; kill during checkpoint loop → ref consistent; sqlite
   integrity in a fresh guest.
-- **Gate 5 — Live rollback.** Host-initiated rollback is visible and safe to a
-  running guest, or the degraded claim is recorded.
+- **Gate 5 — Live rollback. PASSED 2026-07-30.** Host-initiated rollback is
+  visible and safe to a running guest; two claim narrowings recorded (spec
+  implementation notes 2–3). `scripts/gate5-rollback.sh`, 12 checks, 3
+  consecutive runs (+1 independent verification): API checkpoint == SIGUSR1
+  root; **zero MIXED observations past the envelope** — the atomic-view claim
+  holds as written; staleness envelope 1013/1014/1026/1031 ms at 1.0 s
+  timeouts (bound 3.0 s); rollback operation 9–11 ms (rebuild-under-lock at
+  ~3.5k entries); final state atomic (content+size+mtime from one revision);
+  uncommitted delta discarded; backend restart at the rolled-back ref
+  (`store_dump` root == R1); branch create/select/status with guest-visible
+  select; 400/400/400/501 error paths; apisock owner-only under `umask 077`
+  (upstream default 755 recorded). Zero-timeout cost for Gate 7's budget: the
+  find+head workload runs **~2.2×** at 0.0 s vs 1.0 s timeouts.
+  Recorded narrowings: (1) within the cache window (<1.0 s) an `open()`+read
+  can observe new content behind old size (zero-filled tail) — `open()` drops
+  the page cache while the attr cache is valid; converges at expiry, never
+  past the envelope; Phase 6 fork is unaffected (it quiesces first). (2) a fd
+  pinned across a rollback of a changed file fails clean with EIO after
+  kernel revalidation (the generation bump drops the old incarnation) —
+  reopen to observe the new tree; no hang, no daemon error. Mapped pages stay
+  stale as anticipated; the narrowed claim stands: **rollback visible to new
+  opens within the envelope; re-exec/remap required for running binaries and
+  mapped files.**
 - **Gate 6 — Sandbox fork.** *N*-way fork of a running sandbox works on the chosen
   track: children resume from the parent's memory image, share its filesystem by
   reference, and observe filesystem state consistent with that memory image. This
@@ -1040,10 +1078,10 @@ guest-controlled FUSE messages on the host and is therefore the weakest link.
 spike (boot / staleness envelope)                 [done]
   -> vendor nydus                                 [done]
   -> agentvfs crate: core port + format extension [done]
-  -> single-file storage engine
-  -> impl FileSystem: inode table, resolution order, one nydusd
-  -> boot + mutate + durability contract
-  -> control plane + live rollback        <-- file granularity stands or falls
+  -> single-file storage engine                   [done]
+  -> impl FileSystem: inode table, resolution order, one nydusd [done]
+  -> boot + mutate + durability contract          [done]
+  -> control plane + live rollback                [done]
   -> SANDBOX FORK (memory + filesystem)   <-- the deliverable
   -> performance gate
   -> dragonfly (config)

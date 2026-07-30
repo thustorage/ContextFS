@@ -74,6 +74,16 @@ impl FsBackendCollection {
                 // Passthrough Fs has no configuration information.
                 None
             }
+            // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs backend type ===
+            FsBackendType::AgentVfs => {
+                // Same config shape as Rafs: the document is a ConfigV2 (the
+                // "agentvfs" side key is ignored by ConfigV2).
+                let cfg = ConfigV2::from_str(&cmd.config)
+                    .map_err(|e| Error::InvalidConfig(format!("{}", e)))?;
+                let cfg = cfg.clone_without_secrets();
+                Some(cfg)
+            }
+            // === AGENTVFS LOCAL CHANGE END ===
         };
 
         let desc = FsBackendDescriptor {
@@ -293,6 +303,22 @@ fn validate_prefetch_file_list(input: &Option<Vec<String>>) -> Result<Option<Vec
     }
 }
 
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs checkpoint handle stash ===
+/// Phase 4 v1 checkpoint plumbing: the AgentVfs factory arm stashes a
+/// checkpoint handle for the mounted layer here, so nydusd's signal hooks
+/// (SIGTERM shutdown path, SIGUSR1) can commit checkpoints without owning
+/// the filesystem object. Phase 5 replaces this with API-socket control.
+fn agentvfs_checkpoint_handle_cell(
+) -> &'static std::sync::OnceLock<agentvfs::CheckpointHandle> {
+    static CELL: std::sync::OnceLock<agentvfs::CheckpointHandle> = std::sync::OnceLock::new();
+    &CELL
+}
+
+/// The stashed checkpoint handle of the mounted AgentVfs layer, if any.
+pub fn agentvfs_checkpoint_handle() -> Option<agentvfs::CheckpointHandle> {
+    agentvfs_checkpoint_handle_cell().get().cloned()
+}
+// === AGENTVFS LOCAL CHANGE END ===
 fn fs_backend_factory(cmd: &FsBackendMountCmd) -> Result<BackFileSystem> {
     let prefetch_files = validate_prefetch_file_list(&cmd.prefetch_files)?;
 
@@ -374,6 +400,26 @@ fn fs_backend_factory(cmd: &FsBackendMountCmd) -> Result<BackFileSystem> {
                 }
             }
         }
+        // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs factory branch ===
+        FsBackendType::AgentVfs => {
+            // Double-parse of the same JSON document: ConfigV2 ignores the
+            // "agentvfs" side key; AgentVfsConfigDoc reads only that key.
+            // `cmd.source` is the RAFS bootstrap path, same as the Rafs arm.
+            let config = ConfigV2::from_str(cmd.config.as_str()).map_err(RafsError::LoadConfig)?;
+            let config = Arc::new(config);
+            let doc: agentvfs::AgentVfsConfigDoc =
+                serde_json::from_str(cmd.config.as_str()).map_err(|e| {
+                    Error::InvalidConfig(format!("invalid agentvfs config: {}", e))
+                })?;
+            let fs = agentvfs::AgentVfs::new(&doc.agentvfs, config, Path::new(&cmd.source))
+                .map_err(|e| Error::InvalidConfig(format!("failed to mount agentvfs: {}", e)))?;
+            // Phase 4 v1: stash a checkpoint handle for nydusd's signal
+            // hooks (SIGTERM shutdown path, SIGUSR1). First mount wins.
+            let _ = agentvfs_checkpoint_handle_cell().set(fs.checkpoint_handle());
+            info!("AgentVfs filesystem imported");
+            Ok(Box::new(fs))
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
         FsBackendType::PassthroughFs => {
             #[cfg(target_os = "macos")]
             return Err(Error::InvalidArguments(String::from(

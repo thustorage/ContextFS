@@ -10,9 +10,11 @@ pub mod attrs;
 pub mod error;
 pub mod hash;
 pub mod ingest;
+pub mod inode_table;
 pub mod object_store;
 pub mod pack_store;
 pub mod tree_serialize;
+pub mod vfs;
 pub mod working_tree;
 
 pub use attrs::{
@@ -22,9 +24,11 @@ pub use attrs::{
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 pub use ingest::{encode_mode_v1, ingest_v1, ingest_v2};
+pub use inode_table::{Backing, InodeTable, Node, NodeKey};
 pub use object_store::{BlobHandle, BLOB_PAYLOAD_OFFSET, ObjectStore};
 pub use tree_serialize::{
     deserialize_tree_entries, rebuild_working_tree, serialize_tree_v1, serialize_tree_v2,
     serialize_working_tree_v1, serialize_working_tree_v2,
 };
+pub use vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, CheckpointHandle};
 pub use working_tree::{link_count, update_link_group, Entry, EntryKind, WorkingTree};

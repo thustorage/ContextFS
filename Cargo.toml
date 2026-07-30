@@ -8,6 +8,7 @@ members = [
     "src/vendor/nydus/storage",
     "src/vendor/nydus/service",
     "src/vendor/nydus/upgrade",
+    "src/vendor/nydus/nydusd",
 ]
 # The fuzz crate uses nightly + libfuzzer-sys and its own manifest, so it is
 # kept out of the workspace build. Run it via `cargo +nightly fuzz ...`.

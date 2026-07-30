@@ -1,0 +1,250 @@
+//! store_dump: host-side inspection of an AgentVFS pack store (Phase 4).
+//! Reads a branch ref, rebuilds the committed tree, and prints paths,
+//! sizes, and hashes; stats one path; or lists orphaned objects (durable
+//! blobs no ref's tree references — Tier 2 payloads after a crash, e.g.).
+//!
+//! Host debug/assertion tool for the gate scripts; std-only argument
+//! parsing (no clap). Phase 5 decides whether it grows into the control
+//! client.
+//!
+//! usage: store_dump <store-root> [--branch <name>] [--list] [--stat <path>] [--orphans]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::ExitCode;
+
+use agentvfs::hash::{hash_to_hex, Hash};
+use agentvfs::object_store::ObjectStore;
+use agentvfs::tree_serialize::deserialize_tree_entries;
+use agentvfs::working_tree::{Entry, EntryKind};
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: store_dump <store-root> [--branch <name>] [--list] [--stat <path>] [--orphans]\n\
+         \n\
+         Opens the pack store at <store-root> and inspects committed state.\n\
+         \n\
+         Options:\n\
+         \x20 --branch <name>  branch ref to read (default \"main\")\n\
+         \x20 --list           print every tree entry (default when no action is given)\n\
+         \x20 --stat <path>    print a single path's entry\n\
+         \x20 --orphans        list objects unreachable from ALL refs (mark-walk\n\
+         \x20                  from every ref head, same semantics as compaction)\n\
+         \n\
+         Entry lines: path=<p> kind=<k> size=<n|-> mode=<octal> uid=<u> gid=<g> \\\n\
+         hash=<hex> attrs=<hex|->"
+    );
+    std::process::exit(2);
+}
+
+fn kind_name(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Blob => "blob",
+        EntryKind::Tree => "tree",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Deleted => "deleted",
+        EntryKind::Device => "device",
+        EntryKind::Fifo => "fifo",
+        EntryKind::Socket => "socket",
+    }
+}
+
+/// Rebuild the full path → entry map of the committed tree at `root`
+/// (explicit-stack DFS, same walk as `rebuild_working_tree` but keeping the
+/// per-tree hashes so --orphans and --list see identical state).
+fn load_tree(store: &ObjectStore, root: &Hash) -> Result<BTreeMap<Vec<u8>, Entry>, String> {
+    let mut out: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+    let mut stack: Vec<(Hash, Vec<u8>)> = vec![(*root, b"/".to_vec())];
+    while let Some((hash, prefix)) = stack.pop() {
+        let body = store
+            .read_tree(&hash)
+            .map_err(|e| format!("read tree {}: {e}", hash_to_hex(&hash)))?;
+        let entries = deserialize_tree_entries(&body)
+            .map_err(|e| format!("corrupt tree object {}: {e}", hash_to_hex(&hash)))?;
+        for (name, entry) in entries {
+            let path: Vec<u8> = if prefix.as_slice() == b"/" {
+                let mut p = b"/".to_vec();
+                p.extend_from_slice(&name);
+                p
+            } else {
+                let mut p = prefix.clone();
+                p.push(b'/');
+                p.extend_from_slice(&name);
+                p
+            };
+            if entry.kind == EntryKind::Tree {
+                stack.push((entry.hash, path.clone()));
+            }
+            out.insert(path, entry);
+        }
+    }
+    Ok(out)
+}
+
+/// Payload size line field: blobs and symlinks with a materialized object
+/// report their payload size; everything else `-`.
+fn size_field(store: &ObjectStore, e: &Entry) -> String {
+    match e.kind {
+        EntryKind::Blob | EntryKind::Symlink if !e.hash.is_zero() => store
+            .blob_payload_size(&e.hash)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| "?".to_string()),
+        _ => "-".to_string(),
+    }
+}
+
+fn print_entry(store: &ObjectStore, path: &[u8], e: &Entry) {
+    let attrs = e.attrs.map(|h| hash_to_hex(&h)).unwrap_or_else(|| "-".to_string());
+    println!(
+        "path={} kind={} size={} mode={:06o} uid={} gid={} hash={} attrs={}",
+        String::from_utf8_lossy(path),
+        kind_name(e.kind),
+        size_field(store, e),
+        e.mode,
+        e.uid,
+        e.gid,
+        hash_to_hex(&e.hash),
+        attrs,
+    );
+}
+
+/// Orphaned objects: every object in the store minus the mark-walk closure
+/// of ALL ref heads (same semantics as pack compaction: trees followed via
+/// tree/attrs/blob hashes; a missing or corrupt tree fails closed).
+fn orphans(store: &ObjectStore) -> Result<Vec<Hash>, String> {
+    let refs = store.list_refs().map_err(|e| format!("list refs: {e}"))?;
+    let mut marked: BTreeSet<Hash> = BTreeSet::new();
+    let mut stack: Vec<Hash> = refs.iter().map(|(_, root)| *root).collect();
+    let mut seen_trees: BTreeSet<Hash> = BTreeSet::new();
+    while let Some(t) = stack.pop() {
+        if !seen_trees.insert(t) {
+            continue;
+        }
+        marked.insert(t);
+        let body = store
+            .read_tree(&t)
+            .map_err(|e| format!("mark: read tree {}: {e}", hash_to_hex(&t)))?;
+        let entries = deserialize_tree_entries(&body)
+            .map_err(|e| format!("mark: corrupt tree object {}: {e}", hash_to_hex(&t)))?;
+        for (_name, e) in entries {
+            if let Some(ah) = e.attrs {
+                if !ah.is_zero() {
+                    marked.insert(ah);
+                }
+            }
+            match e.kind {
+                EntryKind::Tree => stack.push(e.hash),
+                EntryKind::Deleted => {}
+                _ => {
+                    if !e.hash.is_zero() {
+                        marked.insert(e.hash);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    store
+        .for_each_object(&mut |h| {
+            if !marked.contains(h) {
+                out.push(*h);
+            }
+        })
+        .map_err(|e| format!("enumerate objects: {e}"))?;
+    Ok(out)
+}
+
+fn main() -> ExitCode {
+    let mut store_root: Option<String> = None;
+    let mut branch = "main".to_string();
+    let mut list = false;
+    let mut stat_path: Option<String> = None;
+    let mut want_orphans = false;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--branch" => branch = args.next().unwrap_or_else(|| usage()),
+            "--list" => list = true,
+            "--stat" => stat_path = Some(args.next().unwrap_or_else(|| usage())),
+            "--orphans" => want_orphans = true,
+            s if !s.starts_with('-') && store_root.is_none() => store_root = Some(s.to_string()),
+            _ => usage(),
+        }
+    }
+    let store_root = store_root.unwrap_or_else(|| usage());
+    // No action flag defaults to --list (the tree is the primary view).
+    if !list && stat_path.is_none() && !want_orphans {
+        list = true;
+    }
+
+    let store = ObjectStore::new_pack(Path::new(&store_root));
+    if let Err(e) = store.init_layout() {
+        eprintln!("store_dump: open store '{}': {e}", store_root);
+        return ExitCode::FAILURE;
+    }
+
+    if list || stat_path.is_some() {
+        let root = match store.read_ref(&branch) {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                eprintln!("store_dump: branch '{branch}' not found");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("store_dump: read ref '{branch}': {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!("branch={} root={}", branch, hash_to_hex(&root));
+        let tree = match load_tree(&store, &root) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("store_dump: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if list {
+            for (path, entry) in &tree {
+                print_entry(&store, path, entry);
+            }
+            println!("entries={}", tree.len());
+        }
+        if let Some(p) = &stat_path {
+            let normalized = if p.starts_with('/') {
+                p.clone()
+            } else {
+                format!("/{p}")
+            };
+            let normalized = if normalized.len() > 1 && normalized.ends_with('/') {
+                normalized.trim_end_matches('/').to_string()
+            } else {
+                normalized
+            };
+            match tree.get(normalized.as_bytes()) {
+                Some(entry) => print_entry(&store, normalized.as_bytes(), entry),
+                None => {
+                    eprintln!("store_dump: no such path: {normalized}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    if want_orphans {
+        match orphans(&store) {
+            Ok(found) => {
+                for h in &found {
+                    println!("{}", hash_to_hex(h));
+                }
+                println!("orphans={}", found.len());
+            }
+            Err(e) => {
+                eprintln!("store_dump: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}

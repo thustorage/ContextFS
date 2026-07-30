@@ -3,12 +3,20 @@
 - Upstream: https://github.com/dragonflyoss/nydus
 - Upstream commit: e3190057422fee17f594bb3a5c10741b45dac6ce (2026-07-26)
 - Copied: 2026-07-28 into the AgentVFS tree, per docs/explore.md rev 2 vendoring policy.
-- Crates: api, utils, rafs, storage, service, upgrade.
+  nydusd/ added 2026-07-29 per revision 3 (Phase 3: one daemon, no new binary).
+- Crates: api, utils, rafs, storage, service, upgrade, nydusd.
   `upgrade` is vendored in addition to the five listed in the design spec because
   `service/Cargo.toml` has a hard path dependency on it.
+  `nydusd/` is the daemon: the upstream `src/bin/nydusd/` sources (`main.rs`,
+  `virtiofs.rs`, `api_server_glue.rs`) plus the upstream root-package files they
+  import as `nydus::` (`src/lib.rs`, `src/logger.rs`, `src/signal.rs`,
+  `build.rs`). Its `[lib] name = "nydus"` keeps the `use nydus::...` lines
+  unmodified. `nydusd/Cargo.toml` is an original, trimmed-down manifest (no
+  upstream counterpart), with dependency versions pinned to the upstream
+  Cargo.lock.
 - Not vendored: builder (base images are built with the upstream `nydus-image`
-  binary, see scripts/vendor/build-nydus-tools.sh), clib, and the root
-  `nydus-rs` package (nydusd/nydusctl/nydus-image binaries). The upstream test
+  binary, see scripts/vendor/build-nydus-tools.sh), clib, nydusctl, and the rest
+  of the root `nydus-rs` package. The upstream test
   tree is exposed only through the explicit `tests` symlink used by
   the vendored crates' own fixture-backed unit tests; it is not copied or used
   by the library build.
@@ -19,6 +27,7 @@
 2. Local changes only inside marked blocks:
    `// === AGENTVFS LOCAL CHANGE BEGIN: <reason> ===` ...
    `// === AGENTVFS LOCAL CHANGE END ===`
+   (TOML manifests use `#`-comment markers; the sync checker accepts both.)
 3. If a change can live in the agentvfs crate instead, it goes there.
 4. thirdparty/nydus remains the upstream reference for diffing; nothing in src/
    may build against it. The sole path reference is the explicit `tests`
@@ -31,6 +40,8 @@
 - service/ and upgrade/ are Apache-2.0 only (per their Cargo.toml `license`
   fields); repo-root LICENSE-APACHE / LICENSE-BSD-3-Clause are copied alongside
   this README.
+- nydusd/ sources are Apache-2.0 OR BSD-3-Clause, the license of the upstream
+  root package they were copied from (root Cargo.toml `license` field).
 - Attribution lives in the repo-root NOTICE file.
 
 ## File inventory
@@ -48,3 +59,38 @@ see nydus-files.txt in this directory.
   registry share a test-only mutex, preventing parallel execution from making
   their single-entry assertions flaky. The change is wrapped in local-change
   markers.
+
+### AgentVfs backend (Phase 3, 2026-07-29)
+
+- `service/src/lib.rs`: `FsBackendType::AgentVfs` enum variant (appended last
+  so Versionize variant indices are unchanged) plus its `FromStr` arm
+  (`"agentvfs"`). `Display` is the derived `{:?}` format, unchanged.
+- `service/src/fs_service.rs`: a `FsBackendType::AgentVfs` arm in
+  `FsBackendCollection::add` (config washed like Rafs) and in
+  `fs_backend_factory`: the mount config JSON is parsed twice from the same
+  document — `ConfigV2` (ignores the `"agentvfs"` side key) and
+  `agentvfs::AgentVfsConfigDoc` (reads only that key) — then
+  `AgentVfs::new(&doc.agentvfs, config, cmd.source)`.
+- `service/src/fusedev.rs`: `create_vfs_backend` AgentVfs arm — like
+  passthroughfs, `no_open`/`no_opendir` are false (the backend is writable and
+  keeps per-handle staged writes) and `killpriv_v2` is on (HANDLE_KILLPRIV is
+  advertised by the backend).
+- `service/Cargo.toml`: path dependency on the `agentvfs` crate
+  (`../../../agentvfs`). Direction nydus-service -> agentvfs ->
+  {nydus-rafs, nydus-storage, nydus-api}: no cycle.
+- `nydusd/src/main.rs`: two marked changes.
+  1. `#![deny(warnings)]` relaxed to `#![warn(warnings)]`: the pinned code
+     trips warnings on the newer rustc (the `nydus_storage::cache::CasMgr`
+     import is unused with `dedup` trimmed off; an `unused_mut` under clap 4).
+     Warnings stay visible, they are no longer fatal.
+  2. "AgentVfs backend selection" in `process_fs_service`: a `--bootstrap`
+     config document that carries the `"agentvfs"` side key mounts the
+     AgentVfs backend instead of Rafs. No new CLI flag; the invocation is
+     `nydusd virtiofs --sock S --config C --bootstrap B` with the key in C.
+- nydusd feature trims relative to the upstream root package (all off by
+  default, declared but disabled): storage backends registry/oss/s3/
+  http-proxy/dragonfly-proxy dropped, localfs (via nydus-rafs) + localdisk
+  kept; `dedup` off (drops rusqlite); `block-nbd`/`block-uffd` off; `virtiofs`
+  on by default. `fuse` subcommand support stays (nydus-service default
+  features), matching upstream.
+

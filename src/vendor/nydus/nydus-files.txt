@@ -14,6 +14,14 @@ api/src/http_endpoint_v1.rs
 api/src/http_endpoint_v2.rs
 api/src/http_handler.rs
 api/src/lib.rs
+nydusd/Cargo.toml
+nydusd/build.rs
+nydusd/src/api_server_glue.rs
+nydusd/src/lib.rs
+nydusd/src/logger.rs
+nydusd/src/main.rs
+nydusd/src/signal.rs
+nydusd/src/virtiofs.rs
 rafs/Cargo.toml
 rafs/LICENSE-APACHE
 rafs/LICENSE-BSD-3-Clause

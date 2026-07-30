@@ -1,0 +1,85 @@
+# Vendored from the upstream `nydus-rs` root package (thirdparty/nydus/Cargo.toml),
+# trimmed to what `src/bin/nydusd` reaches, per the vendoring policy in
+# src/vendor/nydus/README.md. Dependency versions are pinned to the upstream
+# Cargo.lock (commit e3190057, 2026-07-26).
+#
+# Trims relative to the upstream root package (see README.md, "Local
+# modifications"): storage backends reduced to localfs + localdisk (registry,
+# oss, s3, http-proxy, dragonfly-proxy dropped); `dedup` off by default
+# (drops rusqlite); nydusctl/nydus-image/nydus-builder not vendored.
+[package]
+name = "nydusd"
+version = "0.0.0-git"
+description = "Nydus Image Service daemon (vendored, AgentVFS composition host)"
+authors = ["The Nydus Developers"]
+license = "Apache-2.0 OR BSD-3-Clause"
+homepage = "https://nydus.dev/"
+repository = "https://github.com/dragonflyoss/nydus"
+edition = "2021"
+resolver = "2"
+build = "build.rs"
+
+# The upstream nydusd sources refer to the root crate facade as `nydus::`
+# (SubCmdArgs, setup_logging, register_signal_handler, dump_program_info,
+# get_build_time_info, plus re-exported nydus-service items). Naming the lib
+# target `nydus` keeps those `use nydus::...` lines unmodified.
+[lib]
+name = "nydus"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nydusd"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "=4.5.27", features = ["derive", "cargo"] }
+flexi_logger = { version = "=0.28.0", features = ["compress"] }
+lazy_static = "1.5.0"
+libc = "0.2.184"
+log = "0.4.25"
+log-panics = { version = "=2.1.0", features = ["with-backtrace"] }
+mio = { version = "0.8.11", features = ["os-poll", "os-ext"] }
+nix = "0.24.3"
+rlimit = "=0.9.1"
+serde_json = "1.0.137"
+
+fuse-backend-rs = { workspace = true }
+nydus-api = { version = "0.4.1", path = "../api", features = [
+    "error-backtrace",
+    "handler",
+] }
+nydus-service = { version = "0.4.0", path = "../service" }
+nydus-storage = { version = "0.7.2", path = "../storage", features = [
+    "backend-localdisk",
+    "backend-localdisk-gpt",
+] }
+nydus-utils = { version = "0.5.1", path = "../utils" }
+
+vhost = { workspace = true, features = ["vhost-user"], optional = true }
+vhost-user-backend = { workspace = true, optional = true }
+virtio-bindings = { workspace = true, optional = true }
+virtio-queue = { workspace = true, optional = true }
+vm-memory = { workspace = true, features = [
+    "backend-mmap",
+    "backend-atomic",
+], optional = true }
+vmm-sys-util = { workspace = true, optional = true }
+
+[build-dependencies]
+time = { version = "0.3.14", features = ["formatting"] }
+
+[features]
+default = ["virtiofs"]
+virtiofs = [
+    "nydus-service/virtiofs",
+    "vhost",
+    "vhost-user-backend",
+    "virtio-bindings",
+    "virtio-queue",
+    "vm-memory",
+    "vmm-sys-util",
+]
+# Off by default (upstream has them on): keep the daemon surface minimal.
+dedup = ["nydus-storage/dedup"]
+block-nbd = ["nydus-service/block-nbd"]
+block-uffd = ["nydus-service/block-uffd"]

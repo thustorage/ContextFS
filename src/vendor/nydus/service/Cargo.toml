@@ -35,6 +35,12 @@ nydus-storage = { version = "0.7.2", path = "../storage" }
 nydus-upgrade = { version = "0.2.0", path = "../upgrade" }
 nydus-utils = { version = "0.5.1", path = "../utils" }
 
+# === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs backend ===
+# The fs_backend_factory AgentVfs branch composes the agentvfs crate.
+# Direction nydus-service -> agentvfs -> {nydus-rafs, nydus-storage,
+# nydus-api}: no cycle.
+agentvfs = { path = "../../../agentvfs" }
+# === AGENTVFS LOCAL CHANGE END ===
 vhost = { workspace = true, features = ["vhost-user"], optional = true }
 vhost-user-backend = { workspace = true, optional = true }
 virtio-bindings = { workspace = true, optional = true }

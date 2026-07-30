@@ -1,0 +1,2992 @@
+//! `AgentVfs`: a `fuse_backend_rs::api::filesystem::FileSystem` over
+//! `RafsSuper` + `BlobDevice` + `ObjectStore` (pack) + `WorkingTree`.
+//! Phase 3 of the AgentVFS design
+//! (docs/superpowers/specs/2026-07-29-agentvfs-phase3-filesystem-design.md).
+//!
+//! Resolution order for every path: WorkingTree delta (tombstone -> ENOENT,
+//! live entry -> overlay node) -> WorkingTree base map -> RafsSuper (base
+//! node). All mutation goes through the WorkingTree; the RAFS base is
+//! immutable.
+//!
+//! v2-format carriers for filesystem state the tree body has no room for —
+//! kept in the attrs side-table as reserved xattr keys, hidden from the
+//! guest's xattr verbs:
+//!   - `agentvfs.mtime`       — overlay mtime (sec i64 LE || nsec u32 LE).
+//!     Format v2 entries carry no time fields; every mutation stamps it.
+//!   - `agentvfs.base_prefix` — dir-rename anchor: the renamed dir's
+//!     pre-rename RAFS path. Resolution under the dir falls back to
+//!     `RafsSuper` at `base_prefix + rest` before ENOENT, which keeps a
+//!     base-populated directory's unshadowed children reachable after a
+//!     rename (the spec's base-prefix rule) and survives inode eviction.
+//!   - `agentvfs.opaque`      — set by mkdir over a base-visible path: the
+//!     new dir must NOT merge the image's children.
+//!   - `agentvfs.virtual`     — chain-completeness marker on synthesized
+//!     ancestor dirs (`ensure_ancestors`): the tree serializer only links
+//!     directory tree objects for paths present as WorkingTree entries, so
+//!     a sparse delta under a base directory (copy-up of
+//!     /usr/local/bin/probe, a whiteout at /etc/issue) would otherwise be
+//!     written but unreachable from the root — silently lost at commit.
+//!     Attribute and xattr reads on a virtual dir fall through to the RAFS
+//!     base while the path exists there (live values — exactly the
+//!     pre-commit behavior, when the path had no WorkingTree entry); the
+//!     first metadata write against one materializes it like a base copy-up.
+//!     An empty virtual dir left behind by a later unlink/rmdir lingers
+//!     until the next commit (harmless by design).
+//!
+//! Documented v1 narrowings (per spec): copy-up is whole-file; concurrent
+//! writers to one file are last-flush-wins; image hardlink identity ends at
+//! copy-up (fresh lookups of an alias afterwards see base content); atime
+//! and ctime report the overlay mtime; overlay directories report nlink 2.
+//!
+//! Lock order (never inverted): InodeTable -> WorkingTree -> ObjectStore.
+//! In practice the three locks are held only sequentially, never nested;
+//! the handle-table mutex nests inside nothing and takes nothing that would
+//! invert the order either.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fuse_backend_rs::abi::fuse_abi::{
+    stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid,
+};
+use fuse_backend_rs::api::filesystem::{
+    Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, ZeroCopyReader,
+    ZeroCopyWriter,
+};
+use nydus_api::ConfigV2;
+use nydus_rafs::metadata::{RafsInode, RafsSuper};
+use nydus_storage::device::BlobDevice;
+use serde::{Deserialize, Serialize};
+
+use crate::attrs::{read_attrs_block, read_link_group, write_attrs_block, AttrsBlock};
+use crate::error::CasError;
+use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
+use crate::inode_table::{Backing, InodeTable, Node, NodeKey};
+use crate::object_store::ObjectStore;
+use crate::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
+use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
+
+// ---------------------------------------------------------------------------
+// Mount configuration
+// ---------------------------------------------------------------------------
+
+fn default_branch() -> String {
+    "main".to_string()
+}
+
+fn default_timeout_secs() -> f64 {
+    1.0
+}
+
+/// The `"agentvfs"` side key of the mount config JSON (same document as
+/// nydus `ConfigV2`, which ignores this key). Both timeouts default to
+/// 1.0 s and are set explicitly on every `Entry` reply — never inherited.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentVfsMountConfig {
+    /// Path of the pack store directory (required).
+    pub store: String,
+    /// Branch ref to mount (default "main"). A missing ref mounts an empty
+    /// tree over the RAFS base (first boot).
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    /// Kernel entry-cache timeout in seconds (default 1.0).
+    #[serde(default = "default_timeout_secs")]
+    pub entry_timeout_secs: f64,
+    /// Kernel attr-cache timeout in seconds (default 1.0).
+    #[serde(default = "default_timeout_secs")]
+    pub attr_timeout_secs: f64,
+    /// Auto-checkpoint interval in seconds (default 0 = off). A tuning knob,
+    /// not part of the durability contract (Phase 4): when >0, a background
+    /// thread commits every N seconds until `destroy()`/drop.
+    #[serde(default)]
+    pub checkpoint_interval_secs: u64,
+}
+
+/// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
+/// the `ConfigV2` keys. Run B's factory parses the same string twice:
+/// `serde_json::from_str::<ConfigV2>` and
+/// `serde_json::from_str::<AgentVfsConfigDoc>`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentVfsConfigDoc {
+    /// The `"agentvfs"` side key.
+    pub agentvfs: AgentVfsMountConfig,
+}
+
+// ---------------------------------------------------------------------------
+// Reserved attrs-block xattr keys (hidden from guest xattr verbs)
+// ---------------------------------------------------------------------------
+
+const XATTR_BASE_PREFIX: &[u8] = b"agentvfs.base_prefix";
+const XATTR_MTIME: &[u8] = b"agentvfs.mtime";
+const XATTR_OPAQUE: &[u8] = b"agentvfs.opaque";
+const XATTR_VIRTUAL: &[u8] = b"agentvfs.virtual";
+const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
+
+fn is_reserved_xattr(name: &[u8]) -> bool {
+    name == XATTR_BASE_PREFIX
+        || name == XATTR_MTIME
+        || name == XATTR_OPAQUE
+        || name == XATTR_VIRTUAL
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers
+// ---------------------------------------------------------------------------
+
+fn io_err(errno: i32) -> io::Error {
+    io::Error::from_raw_os_error(errno)
+}
+
+/// Spec errno mapping for CAS errors: Missing -> ENOENT; corrupt/unreadable
+/// -> EIO with a log line; InvalidInput -> EINVAL; io passes through.
+fn map_cas(e: CasError) -> io::Error {
+    match e {
+        CasError::Missing(_) => io_err(libc::ENOENT),
+        CasError::InvalidInput(_) => io_err(libc::EINVAL),
+        CasError::Corrupt(m) | CasError::Unreadable(m) => {
+            eprintln!("agentvfs: CAS error: {m}");
+            io_err(libc::EIO)
+        }
+        CasError::Io(e) => e,
+    }
+}
+
+/// The vendored RAFS API returns `std::io::Result` (metadata/mod.rs imports
+/// `std::io::{Error, Result}`). Raw errnos pass through; nydus's
+/// `enoent!()`/`einval!()` macros rebuild errors by *kind* and lose the raw
+/// errno, so recover it from the kind; anything else is logged and reported
+/// as EIO ("cross-namespace weirdness"). The `let e: io::Error` binding
+/// makes the macro fail to compile if a call site ever changes error type.
+macro_rules! map_rafs {
+    ($e:expr) => {
+        ($e).map_err(|e| {
+            let e: io::Error = e;
+            match e.raw_os_error() {
+                Some(errno) => io_err(errno),
+                None => match e.kind() {
+                    io::ErrorKind::NotFound => io_err(libc::ENOENT),
+                    io::ErrorKind::InvalidInput => io_err(libc::EINVAL),
+                    io::ErrorKind::PermissionDenied => io_err(libc::EACCES),
+                    io::ErrorKind::AlreadyExists => io_err(libc::EEXIST),
+                    io::ErrorKind::NotADirectory => io_err(libc::ENOTDIR),
+                    io::ErrorKind::IsADirectory => io_err(libc::EISDIR),
+                    _ => {
+                        eprintln!("agentvfs: RAFS error: {e}");
+                        io_err(libc::EIO)
+                    }
+                },
+            }
+        })
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers (WorkingTree convention: raw bytes, root `/`)
+// ---------------------------------------------------------------------------
+
+fn join_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = parent.to_vec();
+    if parent != b"/" {
+        out.push(b'/');
+    }
+    out.extend_from_slice(name);
+    out
+}
+
+/// `Some(name)` when `path` is a direct child of `dir` (no deeper slash).
+fn direct_child_name<'a>(dir: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
+    let rest = if dir == b"/" {
+        path.strip_prefix(b"/".as_slice())?
+    } else {
+        let mut prefix = dir.to_vec();
+        prefix.push(b'/');
+        path.strip_prefix(prefix.as_slice())?
+    };
+    if rest.is_empty() || rest.contains(&b'/') {
+        return None;
+    }
+    Some(rest)
+}
+
+fn check_name(name: &[u8]) -> io::Result<()> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        return Err(io_err(libc::ENOENT));
+    }
+    if name.len() > 255 {
+        return Err(io_err(libc::ENAMETOOLONG));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Attrs-block helpers (mtime, base_prefix, opaque, xattrs, device)
+// ---------------------------------------------------------------------------
+
+fn empty_attrs() -> AttrsBlock {
+    AttrsBlock {
+        xattrs: vec![],
+        device: None,
+        link_group: None,
+    }
+}
+
+fn clone_attrs(block: &AttrsBlock) -> AttrsBlock {
+    AttrsBlock {
+        xattrs: block.xattrs.clone(),
+        device: block.device,
+        link_group: block.link_group,
+    }
+}
+
+fn attrs_mtime(block: &AttrsBlock) -> Option<(i64, u32)> {
+    block
+        .xattrs
+        .iter()
+        .find(|(n, _)| n.as_slice() == XATTR_MTIME)
+        .and_then(|(_, v)| {
+            if v.len() != 12 {
+                return None;
+            }
+            let sec = i64::from_le_bytes(v.get(0..8)?.try_into().ok()?);
+            let nsec = u32::from_le_bytes(v.get(8..12)?.try_into().ok()?);
+            Some((sec, nsec))
+        })
+}
+
+fn set_reserved(block: &mut AttrsBlock, name: &[u8], value: &[u8]) {
+    if let Some(slot) = block.xattrs.iter_mut().find(|(n, _)| n.as_slice() == name) {
+        slot.1 = value.to_vec();
+    } else {
+        block.xattrs.push((name.to_vec(), value.to_vec()));
+    }
+}
+
+fn set_attrs_mtime(block: &mut AttrsBlock, sec: i64, nsec: u32) {
+    let mut v = sec.to_le_bytes().to_vec();
+    v.extend_from_slice(&nsec.to_le_bytes());
+    set_reserved(block, XATTR_MTIME, &v);
+}
+
+fn attrs_base_prefix(block: &AttrsBlock) -> Option<Vec<u8>> {
+    block
+        .xattrs
+        .iter()
+        .find(|(n, _)| n.as_slice() == XATTR_BASE_PREFIX)
+        .map(|(_, v)| v.clone())
+}
+
+fn attrs_opaque(block: &AttrsBlock) -> bool {
+    block
+        .xattrs
+        .iter()
+        .any(|(n, _)| n.as_slice() == XATTR_OPAQUE)
+}
+
+fn attrs_virtual(block: &AttrsBlock) -> bool {
+    block
+        .xattrs
+        .iter()
+        .any(|(n, _)| n.as_slice() == XATTR_VIRTUAL)
+}
+
+/// `HANDLE_KILLPRIV`: clear suid/sgid bits and any `security.capability`
+/// xattr (on write/truncate of a file that carries them, and on owner or
+/// size change). Returns `(mode, changed)`.
+fn killpriv(mut mode: u32, block: &mut AttrsBlock) -> (u32, bool) {
+    let mut changed = false;
+    if mode & 0o6000 != 0 {
+        mode &= !0o6000;
+        changed = true;
+    }
+    let before = block.xattrs.len();
+    block
+        .xattrs
+        .retain(|(n, _)| n.as_slice() != XATTR_SECURITY_CAPABILITY);
+    if block.xattrs.len() != before {
+        changed = true;
+    }
+    (mode, changed)
+}
+
+fn now_secs() -> (i64, u32) {
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (d.as_secs() as i64, d.subsec_nanos())
+}
+
+/// Linux `makedev(3)` encoding (12-bit major / 20-bit minor), computed
+/// manually so no libc-private helper is needed.
+fn gnu_makedev(major: u32, minor: u32) -> u64 {
+    ((major as u64 & 0xfff) << 8)
+        | (minor as u64 & 0xff)
+        | ((minor as u64 & !0xff) << 12)
+        | ((major as u64 & !0xfff) << 32)
+}
+
+fn gnu_dev_major(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
+fn gnu_dev_minor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
+}
+
+fn dt_from_mode(mode: u32) -> u32 {
+    match mode & libc::S_IFMT {
+        libc::S_IFREG => libc::DT_REG as u32,
+        libc::S_IFDIR => libc::DT_DIR as u32,
+        libc::S_IFLNK => libc::DT_LNK as u32,
+        libc::S_IFCHR => libc::DT_CHR as u32,
+        libc::S_IFBLK => libc::DT_BLK as u32,
+        libc::S_IFIFO => libc::DT_FIFO as u32,
+        libc::S_IFSOCK => libc::DT_SOCK as u32,
+        _ => libc::DT_UNKNOWN as u32,
+    }
+}
+
+fn tombstone_entry() -> WtEntry {
+    WtEntry {
+        kind: EntryKind::Deleted,
+        hash: ZERO_HASH,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    }
+}
+
+/// v1 sparse-file guard: staged writes materialize the whole file in memory,
+/// so a single write at a huge offset would resize the staging buffer to
+/// gigabytes. Writes and truncates past this size fail with EFBIG instead
+/// (the spec's "large/sparse files are a documented v1 limit").
+const MAX_STAGED_FILE_SIZE: u64 = 1 << 30;
+
+/// O_SYNC or O_DSYNC in open/create flags (Linux O_SYNC's mask already
+/// includes O_DSYNC's bit; spelled out for readability).
+fn flags_are_sync(flags: u32) -> bool {
+    flags as i32 & (libc::O_SYNC | libc::O_DSYNC) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Handle table
+// ---------------------------------------------------------------------------
+
+struct FileHandle {
+    node: u64,
+    writable: bool,
+    append: bool,
+    /// O_SYNC/O_DSYNC open: every write persists and Tier-2-fsyncs inline
+    /// (slow, correct — the strongest per-file guarantee short of a
+    /// checkpoint).
+    sync: bool,
+    /// Staged whole-file content; `Some` once the handle has seen a write
+    /// (or an O_TRUNC open/create). `dirty` marks unflushed changes.
+    staged: Option<Vec<u8>>,
+    dirty: bool,
+    /// Overlay blob hash captured at open: keeps a deleted-but-open overlay
+    /// file readable after its WorkingTree entry is tombstoned.
+    fallback_blob: Option<Hash>,
+}
+
+struct DirHandle {
+    node: u64,
+    /// Merged child list built once at opendir; cookies are indices + 1.
+    entries: Vec<DirSnapEntry>,
+}
+
+struct DirSnapEntry {
+    name: Vec<u8>,
+    nodeid: u64,
+    type_: u32,
+}
+
+#[derive(Default)]
+struct HandleTable {
+    next: u64,
+    files: HashMap<u64, FileHandle>,
+    dirs: HashMap<u64, DirHandle>,
+}
+
+impl HandleTable {
+    fn alloc(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VecWriter: ZeroCopyWriter over a Vec (copy-up and staging reads)
+// ---------------------------------------------------------------------------
+
+/// Minimal ZeroCopyWriter over a Vec (the `rafs_smoke.rs` pattern): base
+/// content is read through `BlobDevice::read_to` for whole-file copy-up and
+/// write staging.
+#[derive(Default)]
+struct VecWriter(Vec<u8>);
+
+impl io::Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ZeroCopyWriter for VecWriter {
+    fn available_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn write_from(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let start = self.0.len();
+        self.0.resize(start + count, 0);
+        // SAFETY: FileVolatileSlice::from_mut_slice borrows a &mut [u8] for
+        // the duration of the read; read_exact_at_volatile fills exactly
+        // `count` bytes (or errors) and does not retain the pointer.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.0[start..start + count],
+            )
+        };
+        f.read_exact_at_volatile(slice, off)?;
+        Ok(count)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AgentVfs
+// ---------------------------------------------------------------------------
+
+/// A cloneable handle to everything a Tier 3 checkpoint needs: the
+/// WorkingTree, the ObjectStore, and the branch name. Phase 4 v1
+/// control-plane plumbing: the auto-checkpoint thread and the vendored
+/// nydusd signal hooks (SIGTERM shutdown path, SIGUSR1) checkpoint through
+/// this handle; Phase 5 replaces the hook side with API-socket control.
+#[derive(Clone)]
+pub struct CheckpointHandle {
+    wt: Arc<WorkingTree>,
+    store: Arc<ObjectStore>,
+    branch: Arc<str>,
+}
+
+impl CheckpointHandle {
+    /// Tier 3 — Committed: serialize the WorkingTree (v2) and advance the
+    /// branch ref — one `write_ref` call, the pack engine's atomic durable
+    /// boundary (data fsync → head record → meta fsync). Atomic with respect
+    /// to filesystem mutation: the serialization reads a single locked
+    /// snapshot of the tree, so a write lands entirely before or entirely
+    /// after the checkpoint. Returns the new root hash and the number of
+    /// tree objects written (for the checkpoint log line).
+    pub fn commit(&self) -> io::Result<(Hash, usize)> {
+        let mut written = Vec::new();
+        let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
+            .map_err(map_cas)?;
+        self.store.write_ref(&self.branch, &root).map_err(map_cas)?;
+        Ok((root, written.len()))
+    }
+
+    /// The branch ref this handle advances.
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+}
+
+/// The auto-checkpoint thread handle (checkpoint_interval_secs > 0 only).
+/// Stopped — idempotently — by `destroy()` and by Drop.
+struct CheckpointThread {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Auto-checkpoint loop: commit once per `interval`, sleeping in ≤100 ms
+/// slices so `stop` (destroy/drop) is honored promptly. The log line keeps
+/// the exact contract shape the guest-log greps match:
+/// `agentvfs checkpoint branch=<b> root=<hash> objects=<n>`.
+fn checkpoint_loop(handle: CheckpointHandle, interval: Duration, stop: Arc<AtomicBool>) {
+    loop {
+        let mut waited = Duration::ZERO;
+        while waited < interval {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let slice = (interval - waited).min(Duration::from_millis(100));
+            std::thread::sleep(slice);
+            waited += slice;
+        }
+        match handle.commit() {
+            Ok((root, objects)) => eprintln!(
+                "agentvfs checkpoint branch={} root={} objects={}",
+                handle.branch(),
+                hash_to_hex(&root),
+                objects
+            ),
+            Err(e) => eprintln!("agentvfs: auto-checkpoint failed: {e}"),
+        }
+    }
+}
+
+/// The Phase 3 filesystem: a writable, branchable CAS layer over an
+/// immutable RAFS base. All `FileSystem` methods take `&self`; interior
+/// mutability via `InodeTable` (one mutex), `WorkingTree` (its own mutex)
+/// and the handle table (one mutex).
+pub struct AgentVfs {
+    store: Arc<ObjectStore>,
+    store_root: std::path::PathBuf,
+    wt: Arc<WorkingTree>,
+    branch: String,
+    sb: RafsSuper,
+    device: BlobDevice,
+    root_rafs_ino: u64,
+    table: InodeTable,
+    handles: Mutex<HandleTable>,
+    entry_timeout: Duration,
+    attr_timeout: Duration,
+    mount_time: u64,
+    i_uid: u32,
+    i_gid: u32,
+    checkpoint_thread: Mutex<Option<CheckpointThread>>,
+}
+
+enum ChildKind {
+    Overlay(WtEntry),
+    Base(u64),
+    Hidden,
+}
+
+impl AgentVfs {
+    /// Mount: open the pack store at `cfg.store`, read ref `cfg.branch` ->
+    /// root tree hash -> `rebuild_working_tree` (a missing ref mounts an
+    /// empty authoritative tree over the RAFS base — first boot), then load
+    /// the RAFS superblock and blob device exactly like `rafs_smoke.rs`.
+    pub fn new(
+        cfg: &AgentVfsMountConfig,
+        rafs_cfg: Arc<ConfigV2>,
+        bootstrap: &Path,
+    ) -> io::Result<Self> {
+        if !cfg.entry_timeout_secs.is_finite()
+            || cfg.entry_timeout_secs < 0.0
+            || !cfg.attr_timeout_secs.is_finite()
+            || cfg.attr_timeout_secs < 0.0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: timeouts must be finite, non-negative seconds",
+            ));
+        }
+
+        let store = Arc::new(ObjectStore::new_pack(Path::new(&cfg.store)));
+        store.init_layout().map_err(map_cas)?;
+        let wt = Arc::new(WorkingTree::new());
+        match store.read_ref(&cfg.branch).map_err(map_cas)? {
+            Some(root) => rebuild_working_tree(&root, &store, &wt).map_err(map_cas)?,
+            None => wt.set_base(BTreeMap::new()),
+        }
+
+        rafs_cfg.internal.set_blob_accessible(true);
+        let (sb, _reader) =
+            map_rafs!(RafsSuper::load_from_file(bootstrap, rafs_cfg.clone(), false))?;
+        map_rafs!(sb.create_blob_device(rafs_cfg.clone()))?;
+        let blob_infos = sb.superblock.get_blob_infos();
+        let device = BlobDevice::new(&rafs_cfg, &blob_infos, "/")?;
+        let root_rafs_ino = sb.superblock.root_ino();
+
+        let (sec, _) = now_secs();
+        let fs = Self {
+            store,
+            store_root: std::path::PathBuf::from(&cfg.store),
+            wt,
+            branch: cfg.branch.clone(),
+            sb,
+            device,
+            root_rafs_ino,
+            table: InodeTable::new(root_rafs_ino),
+            handles: Mutex::new(HandleTable {
+                next: 1,
+                ..Default::default()
+            }),
+            entry_timeout: Duration::from_secs_f64(cfg.entry_timeout_secs),
+            attr_timeout: Duration::from_secs_f64(cfg.attr_timeout_secs),
+            mount_time: sec as u64,
+            i_uid: unsafe { libc::geteuid() },
+            i_gid: unsafe { libc::getegid() },
+            checkpoint_thread: Mutex::new(None),
+        };
+        fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
+        Ok(fs)
+    }
+
+    /// The mounted WorkingTree (host-side assertions and Phase 5 verbs).
+    pub fn working_tree(&self) -> &WorkingTree {
+        &self.wt
+    }
+
+    /// The pack object store.
+    pub fn object_store(&self) -> &ObjectStore {
+        &self.store
+    }
+
+    /// The inode table (tests; Phase 5 consumes the generation machinery).
+    pub fn inode_table(&self) -> &InodeTable {
+        &self.table
+    }
+
+    /// The mounted branch name.
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    /// Tier 3 — Committed: serialize the WorkingTree (v2) and advance the
+    /// mounted branch ref; after this returns, restart state equals
+    /// checkpoint state exactly. Atomic with respect to filesystem mutation
+    /// (the serialization boundary is a single WorkingTree lock hold), and
+    /// callable while mounted. Returns the new root hash.
+    pub fn commit(&self) -> io::Result<Hash> {
+        self.checkpoint_handle().commit().map(|(root, _)| root)
+    }
+
+    /// A checkpoint handle for the control plane: the auto-checkpoint
+    /// thread, the vendored nydusd signal hooks (v1), and Phase 5 verbs.
+    pub fn checkpoint_handle(&self) -> CheckpointHandle {
+        CheckpointHandle {
+            wt: self.wt.clone(),
+            store: self.store.clone(),
+            branch: Arc::from(self.branch.as_str()),
+        }
+    }
+
+    /// Spawn the auto-checkpoint thread when `interval_secs` > 0 (default 0
+    /// = off; a tuning knob, not part of the durability contract).
+    fn start_checkpoint_thread(&self, interval_secs: u64) -> io::Result<()> {
+        if interval_secs == 0 {
+            return Ok(());
+        }
+        let handle = self.checkpoint_handle();
+        let interval = Duration::from_secs(interval_secs);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let join = std::thread::Builder::new()
+            .name("agentvfs-checkpoint".to_string())
+            .spawn(move || checkpoint_loop(handle, interval, stop_flag))?;
+        let mut slot = self
+            .checkpoint_thread
+            .lock()
+            .expect("checkpoint thread mutex poisoned");
+        *slot = Some(CheckpointThread {
+            stop,
+            join: Some(join),
+        });
+        Ok(())
+    }
+
+    /// Stop the auto-checkpoint thread, if any. Idempotent; called by
+    /// `destroy()` and by Drop.
+    fn stop_checkpoint_thread(&self) {
+        let taken = self
+            .checkpoint_thread
+            .lock()
+            .expect("checkpoint thread mutex poisoned")
+            .take();
+        if let Some(t) = taken {
+            t.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = t.join {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn handles_lock(&self) -> std::sync::MutexGuard<'_, HandleTable> {
+        self.handles.lock().expect("HandleTable mutex poisoned")
+    }
+
+    // -- resolution --------------------------------------------------------
+
+    /// Full resolution of `(parent nodeid, name)` to a node:
+    /// WorkingTree delta/base (tombstone -> ENOENT) then RafsSuper at the
+    /// parent's `rafs_path` (the base-prefix rule). `take_ref` adds one
+    /// kernel lookup ref to the returned node.
+    fn resolve_node(&self, parent: u64, name: &[u8], take_ref: bool) -> io::Result<Node> {
+        check_name(name)?;
+        let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+        if pnode.deleted {
+            return Err(io_err(libc::ENOENT));
+        }
+        if !self.is_dir_node(&pnode)? {
+            return Err(io_err(libc::ENOTDIR));
+        }
+        let child_path = join_path(&pnode.path, name);
+        let child_rafs_path = join_path(&pnode.rafs_path, name);
+
+        // 1+2. WorkingTree delta -> base map (lookup_raw keeps whiteouts).
+        if let Some(e) = self.wt.lookup_raw(&child_path) {
+            if e.kind == EntryKind::Deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            let block = self.read_attrs_opt(&e)?;
+            let key = if e.kind == EntryKind::Tree {
+                NodeKey::Overlay(child_path.clone())
+            } else {
+                match block.link_group {
+                    Some(g) => NodeKey::OverlayGroup(g),
+                    None => NodeKey::Overlay(child_path.clone()),
+                }
+            };
+            // A renamed base directory anchors its RAFS-side location in the
+            // attrs block so the fallback survives node eviction.
+            let rafs_path = if e.kind == EntryKind::Tree {
+                attrs_base_prefix(&block).unwrap_or(child_rafs_path)
+            } else {
+                child_rafs_path
+            };
+            let (node, _) =
+                self.table
+                    .get_or_alloc(key, &child_path, &rafs_path, Backing::Overlay, take_ref)?;
+            return Ok(node);
+        }
+
+        // 3. RafsSuper at the base path. Opaque dirs (mkdir over a base dir)
+        // suppress the fallback entirely.
+        if self.node_is_opaque(&pnode)? {
+            return Err(io_err(libc::ENOENT));
+        }
+        let rafs_ino = self.rafs_ino_at(&child_rafs_path)?;
+        let (node, _) = self.table.get_or_alloc(
+            NodeKey::Base(rafs_ino),
+            &child_path,
+            &child_rafs_path,
+            Backing::Base(rafs_ino),
+            take_ref,
+        )?;
+        Ok(node)
+    }
+
+    /// RAFS inode number at a base path, or ENOENT. `ino_from_path` reports
+    /// every miss as an error; ordinary misses become ENOENT here (genuine
+    /// image corruption stays EIO).
+    fn rafs_ino_at(&self, rafs_path: &[u8]) -> io::Result<u64> {
+        let p = Path::new(std::ffi::OsStr::from_bytes(rafs_path));
+        map_rafs!(self.sb.ino_from_path(p)).map_err(|e| {
+            if e.raw_os_error() == Some(libc::EIO) {
+                e
+            } else {
+                io_err(libc::ENOENT)
+            }
+        })
+    }
+
+    fn rafs_has(&self, rafs_path: &[u8]) -> bool {
+        self.rafs_ino_at(rafs_path).is_ok()
+    }
+
+    /// `Some(rafs_ino)` when `e` (the live WorkingTree entry at `node.path`)
+    /// is a synthesized virtual ancestor dir (`ensure_ancestors`, carrying
+    /// the `agentvfs.virtual` marker) whose base location still resolves in
+    /// the RAFS image. Such dirs fall through to the base for attribute and
+    /// xattr reads, preserving the pre-commit no-WorkingTree-entry semantics
+    /// exactly; a genuine RAFS error (image corruption) still propagates.
+    fn virtual_rafs_ino(&self, node: &Node, e: &WtEntry) -> io::Result<Option<u64>> {
+        if e.kind != EntryKind::Tree {
+            return Ok(None);
+        }
+        let Some(attrs) = e.attrs else {
+            return Ok(None);
+        };
+        if !attrs_virtual(&read_attrs_block(&self.store, &attrs).map_err(map_cas)?) {
+            return Ok(None);
+        }
+        match self.rafs_ino_at(&node.rafs_path) {
+            Ok(ino) => Ok(Some(ino)),
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Chain-completeness at mutation time (Tier 3): the tree serializer
+    /// only links directory tree objects for paths present as WorkingTree
+    /// entries, so a sparse delta under a base directory (copy-up of
+    /// /usr/local/bin/probe, a whiteout at /etc/issue) would be written but
+    /// unreachable from the root — silently lost at commit. Called after
+    /// every successful mutation at `path`: walk its ancestors up to the
+    /// root and synthesize a virtual Tree entry for each one with no
+    /// WorkingTree entry, stopping at the first ancestor that already has
+    /// one (live or tombstone — a tombstoned ancestor means the mutation
+    /// could not have succeeded, which the success-path call sites rule
+    /// out). Synthesized entries carry the `agentvfs.virtual` marker and
+    /// take their attrs from the RAFS base when the path exists there
+    /// (uid/gid resolved like a base stat), else 0755 root:root; reads on
+    /// them fall through to the base (`virtual_rafs_ino`). The walk never
+    /// overwrites a real entry and never synthesizes the root itself.
+    fn ensure_ancestors(&self, path: &[u8]) -> io::Result<()> {
+        let mut anc = path.to_vec();
+        while let Some(pos) = anc.iter().rposition(|&b| b == b'/') {
+            anc.truncate(pos);
+            if anc.is_empty() {
+                break; // the root is never synthesized
+            }
+            if self.wt.lookup_raw(&anc).is_some() {
+                break; // chain complete from here up
+            }
+            let (mode, uid, gid) = match self.rafs_ino_at(&anc) {
+                Ok(ino) => {
+                    let inode = map_rafs!(self.sb.get_inode(ino, false))?;
+                    let mut attr = inode.get_attr();
+                    if !self.sb.meta.explicit_uidgid() {
+                        attr.uid = self.i_uid;
+                        attr.gid = self.i_gid;
+                    }
+                    (attr.mode, attr.uid, attr.gid)
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => return Err(e),
+                Err(_) => (libc::S_IFDIR | 0o755, 0, 0),
+            };
+            let mut block = empty_attrs();
+            set_reserved(&mut block, XATTR_VIRTUAL, b"");
+            let attrs = self.write_attrs_opt(&block)?;
+            self.wt.upsert(
+                &anc,
+                WtEntry {
+                    kind: EntryKind::Tree,
+                    hash: ZERO_HASH,
+                    mode,
+                    uid,
+                    gid,
+                    attrs,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn is_dir_node(&self, node: &Node) -> io::Result<bool> {
+        if node.deleted {
+            if let Some(e) = node.deleted_entry {
+                return Ok(e.kind == EntryKind::Tree);
+            }
+            return match node.backing {
+                Backing::Base(ino) => {
+                    let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                    Ok(i.is_dir())
+                }
+                Backing::Overlay => Err(io_err(libc::ESTALE)),
+            };
+        }
+        if let Some(e) = self.wt.lookup(&node.path) {
+            return Ok(e.kind == EntryKind::Tree);
+        }
+        match node.backing {
+            Backing::Base(ino) => {
+                let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                Ok(i.is_dir())
+            }
+            Backing::Overlay => Err(io_err(libc::ESTALE)),
+        }
+    }
+
+    /// Opacity check (the `agentvfs.opaque` anchor): an opaque dir suppresses
+    /// the RAFS fallback for its children.
+    fn node_is_opaque(&self, node: &Node) -> io::Result<bool> {
+        if node.deleted {
+            return Ok(false);
+        }
+        let Some(e) = self.wt.lookup(&node.path) else {
+            return Ok(false);
+        };
+        if e.kind != EntryKind::Tree {
+            return Ok(false);
+        }
+        match e.attrs {
+            Some(h) => Ok(attrs_opaque(
+                &read_attrs_block(&self.store, &h).map_err(map_cas)?,
+            )),
+            None => Ok(false),
+        }
+    }
+
+    // -- attributes --------------------------------------------------------
+
+    fn read_attrs_opt(&self, e: &WtEntry) -> io::Result<AttrsBlock> {
+        match e.attrs {
+            Some(h) => read_attrs_block(&self.store, &h).map_err(map_cas),
+            None => Ok(empty_attrs()),
+        }
+    }
+
+    /// Write an attrs block, or return `None` when it carries nothing (the
+    /// v1-compatible "no side-table" state).
+    fn write_attrs_opt(&self, block: &AttrsBlock) -> io::Result<Option<Hash>> {
+        if block.xattrs.is_empty() && block.device.is_none() && block.link_group.is_none() {
+            return Ok(None);
+        }
+        write_attrs_block(&self.store, block)
+            .map(Some)
+            .map_err(map_cas)
+    }
+
+    fn base_stat(&self, node: &Node, rafs_ino: u64) -> io::Result<stat64> {
+        let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
+        let mut attr = inode.get_attr();
+        // Mirror nydus's get_inode_attr (rafs/src/fs.rs:334-361): uid/gid
+        // override when the image has no explicit ids, runtime timestamp for
+        // mtime-less inodes, and the 0755 root-mode workaround.
+        if !self.sb.meta.explicit_uidgid() {
+            attr.uid = self.i_uid;
+            attr.gid = self.i_gid;
+        }
+        if attr.mtime == 0 {
+            attr.atime = self.mount_time;
+            attr.ctime = self.mount_time;
+            attr.mtime = self.mount_time;
+        }
+        if attr.ino == self.root_rafs_ino {
+            attr.mode = attr.mode & !0o777 | 0o755;
+        }
+        let mut st: stat64 = attr.into();
+        st.st_ino = node.id;
+        Ok(st)
+    }
+
+    fn overlay_stat(&self, node: &Node, e: &WtEntry) -> io::Result<stat64> {
+        let block = self.read_attrs_opt(e)?;
+        let size = match e.kind {
+            EntryKind::Blob | EntryKind::Symlink => {
+                self.store.blob_payload_size(&e.hash).map_err(map_cas)?
+            }
+            _ => 0,
+        };
+        // nlink via link_count for live entries; a deleted node's path is
+        // tombstoned, so count surviving group members directly.
+        let nlink = if e.kind == EntryKind::Tree {
+            2u64
+        } else if node.deleted {
+            match block.link_group {
+                Some(g) => self.group_member_paths(g)?.len().max(1) as u64,
+                None => 1,
+            }
+        } else {
+            link_count(&self.wt, &self.store, &node.path).map_err(map_cas)? as u64
+        };
+        let (sec, nsec) = attrs_mtime(&block).unwrap_or((self.mount_time as i64, 0));
+        let mut st: stat64 = unsafe { std::mem::zeroed() };
+        st.st_ino = node.id;
+        st.st_mode = e.mode;
+        st.st_nlink = nlink;
+        st.st_uid = e.uid;
+        st.st_gid = e.gid;
+        st.st_size = size as i64;
+        st.st_blocks = (size as i64 + 511) / 512;
+        st.st_blksize = 4096;
+        st.st_rdev = block
+            .device
+            .map(|(maj, min)| gnu_makedev(maj, min))
+            .unwrap_or(0);
+        st.st_mtime = sec;
+        st.st_mtime_nsec = nsec as i64;
+        st.st_atime = sec;
+        st.st_atime_nsec = nsec as i64;
+        st.st_ctime = sec;
+        st.st_ctime_nsec = nsec as i64;
+        Ok(st)
+    }
+
+    fn attr_for(&self, node: &Node) -> io::Result<stat64> {
+        if node.deleted {
+            if let Some(e) = node.deleted_entry {
+                return self.overlay_stat(node, &e);
+            }
+            return match node.backing {
+                Backing::Base(ino) => self.base_stat(node, ino),
+                Backing::Overlay => Err(io_err(libc::ESTALE)),
+            };
+        }
+        match node.backing {
+            Backing::Base(ino) => self.base_stat(node, ino),
+            Backing::Overlay => {
+                let e = self
+                    .wt
+                    .lookup(&node.path)
+                    .ok_or_else(|| io_err(libc::ESTALE))?;
+                // A synthesized virtual ancestor dir falls through to the
+                // base: serve the live RAFS attrs while the path exists
+                // there — exactly the pre-commit behavior, when the path
+                // had no WorkingTree entry and fell through to base_stat.
+                if let Some(ino) = self.virtual_rafs_ino(node, &e)? {
+                    return self.base_stat(node, ino);
+                }
+                self.overlay_stat(node, &e)
+            }
+        }
+    }
+
+    fn entry_for(&self, node: &Node) -> io::Result<Entry> {
+        let attr = self.attr_for(node)?;
+        Ok(Entry {
+            inode: node.id,
+            generation: node.generation,
+            attr,
+            attr_flags: 0,
+            attr_timeout: self.attr_timeout,
+            entry_timeout: self.entry_timeout,
+        })
+    }
+
+    // -- copy-up -----------------------------------------------------------
+
+    /// Whole-file copy-up: read the full base content through `BlobDevice`,
+    /// `write_blob` it into the CAS, and upsert a WorkingTree entry at
+    /// `node.path` (mode/uid/gid/xattrs from the RAFS inode, mtime stamped,
+    /// link group NOT inherited — image hardlink identity ends at copy-up).
+    /// The node's backing flips in place and it is re-keyed
+    /// `Base(ino)` -> `Overlay(path)`; nodeid and lookup state are preserved.
+    /// No-op when the node is already overlay, is deleted, or its path is
+    /// already occupied in the WorkingTree (POSIX-unlinked semantics: writes
+    /// through a stale nodeid must not recreate the path).
+    ///
+    /// A synthesized virtual ancestor dir (`ensure_ancestors`, marked
+    /// `agentvfs.virtual`) materializes exactly like a base dir on the first
+    /// metadata write against it — the write must produce a real entry
+    /// (RAFS xattrs copied, marker dropped), or the virtual fall-through
+    /// would keep serving live base values and silently drop the write.
+    /// Both backings can name such a dir: a Base node survives in the inode
+    /// table from before the ancestor synthesis.
+    fn copy_up(&self, node: &Node) -> io::Result<()> {
+        let rafs_ino = match node.backing {
+            Backing::Base(ino) => ino,
+            Backing::Overlay => {
+                let Some(e) = self.wt.lookup(&node.path) else {
+                    return Ok(());
+                };
+                match self.virtual_rafs_ino(node, &e)? {
+                    Some(ino) => ino,
+                    None => return Ok(()), // already a real overlay entry
+                }
+            }
+        };
+        if node.deleted {
+            return Ok(());
+        }
+        if let Some(existing) = self.wt.lookup_raw(&node.path) {
+            // POSIX-unlinked semantics: a real entry at the path must not be
+            // recreated/overwritten through a stale nodeid. A virtual dir
+            // entry is fair game: replacing it IS the materialization.
+            let virtual_dir = existing.kind == EntryKind::Tree
+                && attrs_virtual(&self.read_attrs_opt(&existing)?);
+            if !virtual_dir {
+                return Ok(());
+            }
+        }
+        let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
+        let mut attr = inode.get_attr();
+        if !self.sb.meta.explicit_uidgid() {
+            attr.uid = self.i_uid;
+            attr.gid = self.i_gid;
+        }
+        if attr.mtime == 0 {
+            attr.mtime = self.mount_time;
+        }
+        if attr.ino == self.root_rafs_ino {
+            attr.mode = attr.mode & !0o777 | 0o755;
+        }
+        let (kind, hash) = if inode.is_reg() {
+            let data = self.read_base_content(inode.as_ref())?;
+            (EntryKind::Blob, self.store.write_blob(&data).map_err(map_cas)?)
+        } else if inode.is_symlink() {
+            let target = map_rafs!(inode.get_symlink())?;
+            (
+                EntryKind::Symlink,
+                self.store.write_blob(target.as_bytes()).map_err(map_cas)?,
+            )
+        } else if inode.is_dir() {
+            (EntryKind::Tree, ZERO_HASH)
+        } else if inode.is_fifo() {
+            (EntryKind::Fifo, ZERO_HASH)
+        } else if inode.is_sock() {
+            (EntryKind::Socket, ZERO_HASH)
+        } else if inode.is_chrdev() || inode.is_blkdev() {
+            (EntryKind::Device, ZERO_HASH)
+        } else {
+            eprintln!("agentvfs: copy-up of unknown RAFS inode kind (ino {rafs_ino})");
+            return Err(io_err(libc::EIO));
+        };
+        let mut block = empty_attrs();
+        for name in map_rafs!(inode.get_xattrs())? {
+            if is_reserved_xattr(&name) {
+                continue;
+            }
+            if let Some(value) =
+                map_rafs!(inode.get_xattr(std::ffi::OsStr::from_bytes(&name)))?
+            {
+                block.xattrs.push((name, value));
+            }
+        }
+        if kind == EntryKind::Device {
+            let rdev = inode.rdev() as u64;
+            block.device = Some((gnu_dev_major(rdev), gnu_dev_minor(rdev)));
+        }
+        set_attrs_mtime(&mut block, attr.mtime as i64, attr.mtimensec);
+        let attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(
+            &node.path,
+            WtEntry {
+                kind,
+                hash,
+                mode: attr.mode,
+                uid: attr.uid,
+                gid: attr.gid,
+                attrs,
+            },
+        );
+        // Chain-completeness: the copied-up entry must be reachable from
+        // the root at commit time even when its ancestors are base dirs
+        // with no WorkingTree entries yet.
+        self.ensure_ancestors(&node.path)?;
+        self.table.set_backing(node.id, Backing::Overlay);
+        self.table.rekey(node.id, NodeKey::Overlay(node.path.clone()));
+        Ok(())
+    }
+
+    /// Full base-file content through the blob device (the `rafs_smoke.rs`
+    /// recipe: `alloc_bio_vecs(.., user_io = true)` + `read_to`).
+    fn read_base_content(&self, inode: &dyn RafsInode) -> io::Result<Vec<u8>> {
+        let size = inode.size();
+        if size == 0 {
+            return Ok(vec![]);
+        }
+        let mut writer = VecWriter::default();
+        let mut io_vecs = map_rafs!(inode.alloc_bio_vecs(&self.device, 0, size as usize, true))?;
+        for v in io_vecs.iter_mut() {
+            self.device.read_to(&mut writer, v)?;
+        }
+        Ok(writer.0)
+    }
+
+    // -- staged writes -----------------------------------------------------
+
+    /// Current whole-file content: live WorkingTree blob, else the RAFS base
+    /// (immutable, so a deleted base node still reads), else the open-time
+    /// fallback blob (deleted-but-open overlay file).
+    fn current_content(&self, node: &Node, fallback: Option<Hash>) -> io::Result<Vec<u8>> {
+        if let Some(e) = self.wt.lookup(&node.path) {
+            return match e.kind {
+                EntryKind::Blob => self.store.read_blob(&e.hash).map_err(map_cas),
+                _ => Ok(vec![]),
+            };
+        }
+        match node.backing {
+            Backing::Base(ino) => {
+                let inode = map_rafs!(self.sb.get_inode(ino, false))?;
+                if inode.is_reg() {
+                    self.read_base_content(inode.as_ref())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            Backing::Overlay => match fallback {
+                Some(h) => self.store.read_blob(&h).map_err(map_cas),
+                None => Ok(vec![]),
+            },
+        }
+    }
+
+    /// Persist content: killpriv clearing, mtime stamp, `write_blob`,
+    /// WorkingTree upsert (or `update_link_group` propagation when the file
+    /// is in a hardlink group), generation bump (all group nodes included).
+    fn write_content(&self, node: &Node, data: &[u8]) -> io::Result<()> {
+        let mut e = self
+            .wt
+            .lookup(&node.path)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        if e.kind != EntryKind::Blob {
+            return Err(io_err(libc::EIO));
+        }
+        let mut block = self.read_attrs_opt(&e)?;
+        let (mode, _) = killpriv(e.mode, &mut block);
+        e.mode = mode;
+        let (sec, nsec) = now_secs();
+        set_attrs_mtime(&mut block, sec, nsec);
+        e.attrs = self.write_attrs_opt(&block)?;
+        let new_hash = self.store.write_blob(data).map_err(map_cas)?;
+        match block.link_group {
+            Some(g) => {
+                // Upsert the path first so the group write preserves the
+                // freshly stamped attrs; the group write then propagates the
+                // new content hash to every member.
+                self.wt.upsert(&node.path, e);
+                update_link_group(&self.wt, &self.store, &node.path, new_hash)
+                    .map_err(map_cas)?;
+                self.table
+                    .bump_generations(&|n| n.key == NodeKey::OverlayGroup(g));
+            }
+            None => {
+                e.hash = new_hash;
+                self.wt.upsert(&node.path, e);
+                self.table.bump_generation(node.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// flush/fsync/release persistence of a staged buffer. Idempotent when
+    /// clean; unlinked-while-open content is discarded (POSIX-unlinked
+    /// semantics) while still reporting success.
+    fn persist_staged(&self, node: &Node, staged: Option<Vec<u8>>) -> io::Result<()> {
+        let Some(data) = staged else { return Ok(()) };
+        if node.deleted {
+            return Ok(());
+        }
+        self.write_content(node, &data)
+    }
+
+    /// Tier 2 — Durable bytes: fsync everything appended to the pack files
+    /// so far (data before metadata, the pack ordering rule). Whole-pending
+    /// by design: the pack fsync is whole-file anyway, so subset precision
+    /// would save nothing (spec open question 2). Tier 2 orders bytes into
+    /// the store; only a Tier 3 checkpoint makes the tree durable.
+    fn tier2_fsync(&self) -> io::Result<()> {
+        let pending: Vec<Hash> = self.store.pending_snapshot().into_iter().collect();
+        if pending.is_empty() {
+            // Nothing written since the last fsync/checkpoint: already durable.
+            return Ok(());
+        }
+        self.store.fsync_pending(&pending).map_err(map_cas)
+    }
+
+    // -- tombstones and node severance -------------------------------------
+
+    /// Hide `path`: a WorkingTree-aware remove when the path is not visible
+    /// in the RAFS base (delta-only paths are hygienically erased, base-map
+    /// paths tombstoned by the tree itself), an explicit whiteout otherwise
+    /// (the tree's hygiene does not know about the RAFS base).
+    fn hide_path(&self, path: &[u8], rafs_visible: bool) {
+        if rafs_visible {
+            self.wt.upsert(path, tombstone_entry());
+        } else {
+            self.wt.remove(path);
+        }
+    }
+
+    /// Sever a node's path identity after the path was removed or replaced:
+    /// group nodes survive until the last member goes (generation bumped on
+    /// the link-count change; path re-pointed to a surviving member); every
+    /// other node is marked deleted and retires its key. `snapshot` is the
+    /// path's live WorkingTree entry from before the removal.
+    fn sever_node(&self, node: &Node, snapshot: Option<WtEntry>) -> io::Result<()> {
+        if let NodeKey::OverlayGroup(g) = &node.key {
+            let survivors = self.group_member_paths(*g)?;
+            if !survivors.is_empty() {
+                self.table.bump_generation(node.id);
+                if !survivors.contains(&node.path) {
+                    self.table.update_path(node.id, &survivors[0]);
+                }
+                return Ok(());
+            }
+        }
+        self.table.mark_deleted(node.id, snapshot);
+        Ok(())
+    }
+
+    /// All live WorkingTree paths in a link group (O(tree), acceptable for
+    /// Phase 3; a group index is a later optimization).
+    fn group_member_paths(&self, group: Hash) -> io::Result<Vec<Vec<u8>>> {
+        let mut members = Vec::new();
+        let mut err = None;
+        self.wt.for_each(&mut |p, e| {
+            if err.is_some() {
+                return;
+            }
+            match read_link_group(&self.store, e) {
+                Ok(Some(g)) if g == group => members.push(p.to_vec()),
+                Ok(_) => {}
+                Err(e) => err = Some(e),
+            }
+        });
+        match err {
+            Some(e) => Err(map_cas(e)),
+            None => {
+                members.sort();
+                Ok(members)
+            }
+        }
+    }
+
+    // -- directory merging -------------------------------------------------
+
+    /// Merged children of a directory node: WorkingTree children directly
+    /// under the dir (delta additions/modifications minus tombstones, plus
+    /// base-map entries) merged with RAFS children of the dir's base
+    /// location; overlay shadows base by name, tombstones hide base
+    /// children. Base children carry their RAFS inode so dirents alias image
+    /// hardlinks to one node.
+    fn merged_children(&self, node: &Node) -> io::Result<BTreeMap<Vec<u8>, ChildKind>> {
+        let mut merged: BTreeMap<Vec<u8>, ChildKind> = BTreeMap::new();
+        self.wt.for_each_including_deleted(&mut |p, e| {
+            if let Some(name) = direct_child_name(&node.path, p) {
+                match e.kind {
+                    EntryKind::Deleted => {
+                        merged.insert(name.to_vec(), ChildKind::Hidden);
+                    }
+                    _ => {
+                        merged.insert(name.to_vec(), ChildKind::Overlay(*e));
+                    }
+                }
+            }
+        });
+        // Tombstones stay in the map until the RAFS children are merged so
+        // they keep shadowing their base namesakes; they are filtered at the
+        // very end.
+        if node.deleted || self.node_is_opaque(node)? {
+            merged.retain(|_, v| !matches!(v, ChildKind::Hidden));
+            return Ok(merged);
+        }
+        // RAFS children of the dir's base location. Base-backed nodes go by
+        // inode (rename-proof); overlay dirs resolve their rafs_path (the
+        // base-prefix rule keeps renamed dirs merged).
+        let rafs_dir_ino = match node.backing {
+            Backing::Base(ino) => Some(ino),
+            Backing::Overlay => self.rafs_ino_at(&node.rafs_path).ok(),
+        };
+        if let Some(ino) = rafs_dir_ino {
+            let dir = map_rafs!(self.sb.get_extended_inode(ino, false))?;
+            if dir.is_dir() {
+                for idx in 0..dir.get_child_count() {
+                    let child = map_rafs!(dir.get_child_by_index(idx))?;
+                    let name = child.name().into_vec();
+                    if name == b"." || name == b".." {
+                        continue;
+                    }
+                    merged.entry(name).or_insert(ChildKind::Base(child.ino()));
+                }
+            }
+        }
+        merged.retain(|_, v| !matches!(v, ChildKind::Hidden));
+        Ok(merged)
+    }
+
+    /// `opendir` snapshot: merged children with nodeids get-or-allocated
+    /// WITHOUT taking refs (plain readdir takes no refs; dirent nodeids are
+    /// informational).
+    fn dir_snapshot(&self, node: &Node) -> io::Result<Vec<DirSnapEntry>> {
+        let merged = self.merged_children(node)?;
+        let mut out = Vec::with_capacity(merged.len());
+        for (name, child) in merged {
+            let child_path = join_path(&node.path, &name);
+            let child_rafs_path = join_path(&node.rafs_path, &name);
+            let (nodeid, mode) = match &child {
+                ChildKind::Overlay(e) => {
+                    let block = self.read_attrs_opt(e)?;
+                    let key = if e.kind == EntryKind::Tree {
+                        NodeKey::Overlay(child_path.clone())
+                    } else {
+                        match block.link_group {
+                            Some(g) => NodeKey::OverlayGroup(g),
+                            None => NodeKey::Overlay(child_path.clone()),
+                        }
+                    };
+                    let rafs_path = if e.kind == EntryKind::Tree {
+                        attrs_base_prefix(&block).unwrap_or(child_rafs_path)
+                    } else {
+                        child_rafs_path
+                    };
+                    let (n, _) = self.table.get_or_alloc(
+                        key,
+                        &child_path,
+                        &rafs_path,
+                        Backing::Overlay,
+                        false,
+                    )?;
+                    (n.id, e.mode)
+                }
+                ChildKind::Base(ino) => {
+                    let mode = map_rafs!(self.sb.get_inode(*ino, false))?.get_attr().mode;
+                    let (n, _) = self.table.get_or_alloc(
+                        NodeKey::Base(*ino),
+                        &child_path,
+                        &child_rafs_path,
+                        Backing::Base(*ino),
+                        false,
+                    )?;
+                    (n.id, mode)
+                }
+                ChildKind::Hidden => continue, // filtered in merged_children
+            };
+            out.push(DirSnapEntry {
+                name,
+                nodeid,
+                type_: dt_from_mode(mode),
+            });
+        }
+        Ok(out)
+    }
+
+    // -- link groups -------------------------------------------------------
+
+    /// `link()` group maintenance: after copy-up, establish or extend the
+    /// source's link group to include `new_path`. The deterministic group id
+    /// (`derive_link_group_id`) is a function of content AND membership, so
+    /// adding a member re-derives the id and rewrites every member's attrs
+    /// block. The source node is re-keyed to the (new) group; all group
+    /// nodes are generation-bumped (link-count change).
+    fn link_establish_group(&self, src: &Node, new_path: &[u8]) -> io::Result<Hash> {
+        let e = self
+            .wt
+            .lookup(&src.path)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let block = self.read_attrs_opt(&e)?;
+        let mut members = match block.link_group {
+            Some(g) => self.group_member_paths(g)?,
+            None => vec![src.path.clone()],
+        };
+        if !members.iter().any(|m| m.as_slice() == new_path) {
+            members.push(new_path.to_vec());
+        }
+        let new_gid = crate::attrs::derive_link_group_id(&e.hash, &members);
+        for member in &members {
+            let (mut me, mut mb) = if member.as_slice() == new_path {
+                (e, clone_attrs(&block))
+            } else {
+                let me = self
+                    .wt
+                    .lookup(member)
+                    .ok_or_else(|| io_err(libc::ESTALE))?;
+                let mb = self.read_attrs_opt(&me)?;
+                (me, mb)
+            };
+            mb.link_group = Some(new_gid);
+            me.attrs = self.write_attrs_opt(&mb)?;
+            self.wt.upsert(member, me);
+        }
+        self.table.rekey(src.id, NodeKey::OverlayGroup(new_gid));
+        self.table
+            .bump_generations(&|n| n.key == NodeKey::OverlayGroup(new_gid));
+        Ok(new_gid)
+    }
+
+    // -- read paths --------------------------------------------------------
+
+    /// Overlay read: `open_blob` + pread at `payload_offset + offset` into
+    /// the guest writer. Whole-file blobs; no chunking this phase.
+    fn read_overlay(
+        &self,
+        hash: &Hash,
+        w: &mut dyn ZeroCopyWriter,
+        size: u32,
+        offset: u64,
+    ) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let view = self.store.open_blob(hash).map_err(map_cas)?;
+        if offset >= view.payload_size {
+            return Ok(0);
+        }
+        let real = std::cmp::min(size as u64, view.payload_size - offset) as usize;
+        let mut buf = vec![0u8; real];
+        view.file
+            .read_exact_at(&mut buf, view.payload_offset + offset)?;
+        w.write_all(&buf)?;
+        Ok(real)
+    }
+
+    /// Base read (rafs/src/fs.rs:678): clamp to the inode size, then
+    /// `alloc_bio_vecs(.., user_io = true)` + `read_to` per vec. `user_io =
+    /// true` is mandatory (the blob cache short-circuits internal IO).
+    fn read_base(
+        &self,
+        rafs_ino: u64,
+        w: &mut dyn ZeroCopyWriter,
+        size: u32,
+        offset: u64,
+    ) -> io::Result<usize> {
+        if offset.checked_add(size as u64).is_none() {
+            return Err(io_err(libc::EINVAL));
+        }
+        let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
+        let inode_size = inode.size();
+        if offset >= inode_size {
+            return Ok(0);
+        }
+        let real_size = std::cmp::min(size as u64, inode_size - offset);
+        let mut result = 0usize;
+        let mut io_vecs =
+            map_rafs!(inode.alloc_bio_vecs(&self.device, offset, real_size as usize, true))?;
+        for v in io_vecs.iter_mut() {
+            let r = self.device.read_to(w, v)?;
+            result += r;
+            if r as u64 != v.size() {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    fn base_xattr(&self, node: &Node, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        match node.backing {
+            Backing::Base(ino) => {
+                let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                let v = map_rafs!(i.get_xattr(std::ffi::OsStr::from_bytes(name)))?;
+                Ok(v)
+            }
+            Backing::Overlay => Ok(None),
+        }
+    }
+
+    fn base_xattr_names(&self, node: &Node) -> io::Result<Vec<Vec<u8>>> {
+        match node.backing {
+            Backing::Base(ino) => {
+                let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                let names = map_rafs!(i.get_xattrs())?;
+                Ok(names.into_iter().filter(|n| !is_reserved_xattr(n)).collect())
+            }
+            Backing::Overlay => Ok(vec![]),
+        }
+    }
+
+    // -- rename ------------------------------------------------------------
+
+    /// File rename: copy-up first if base-backed, sever the destination
+    /// occupant, move the WorkingTree entry (hardlink-aware), whiteout the
+    /// source if the base still resolves there, then re-point live nodes.
+    /// Rename does not bump generations.
+    fn rename_file(
+        &self,
+        from_rafs: &[u8],
+        to_rafs: &[u8],
+        from: &[u8],
+        to: &[u8],
+        src: &Node,
+        dst: Option<&Node>,
+    ) -> io::Result<()> {
+        self.copy_up(src)?;
+        if let Some(d) = dst {
+            let d_entry = self.wt.lookup(to);
+            self.hide_path(to, self.rafs_has(to_rafs));
+            self.sever_node(d, d_entry)?;
+        }
+        self.wt
+            .rename_entry_with_store(&self.store, from, to)
+            .map_err(map_cas)?;
+        // rename_entry_with_store is RAFS-unaware: if the base still
+        // resolves the source path it would reappear — whiteout it.
+        if self.rafs_has(from_rafs) {
+            self.wt.upsert(from, tombstone_entry());
+        }
+        // Chain-completeness for the destination: `to` may live under base
+        // dirs with no WorkingTree entries yet. (`from`'s chain was already
+        // completed by the copy-up above, or by the mutation that first
+        // brought the entry into the tree.)
+        self.ensure_ancestors(to)?;
+        self.table.rewrite_prefix(from, to);
+        Ok(())
+    }
+
+    /// Directory rename (the base-prefix rule — the subtlest semantic in the
+    /// spec): `rename_dir` rewrites the WorkingTree subtree prefix; the
+    /// renamed overlay dir records `base_prefix = source rafs_path` in its
+    /// attrs block, and resolution under it falls back to RafsSuper at
+    /// `base_prefix + rest`. This keeps rename O(shadow set), not O(subtree).
+    fn rename_dir(
+        &self,
+        to_rafs: &[u8],
+        from: &[u8],
+        to: &[u8],
+        src: &Node,
+        dst: Option<&Node>,
+    ) -> io::Result<()> {
+        if let Some(d) = dst {
+            let d_entry = self.wt.lookup(to);
+            self.hide_path(to, self.rafs_has(to_rafs));
+            self.sever_node(d, d_entry)?;
+        }
+        // The base->base mapping: children of the renamed dir keep resolving
+        // at the source's RAFS location.
+        let base_prefix = if self.rafs_has(&src.rafs_path) {
+            Some(src.rafs_path.clone())
+        } else {
+            None
+        };
+        // Collect whiteouts under `from` BEFORE the move: they hide RAFS
+        // base entries, and WorkingTree hygiene (which knows only the CAS
+        // base map, not the RAFS image) would erase them when rename_dir
+        // "moves a whiteout" to a path that has no CAS-base entry. They are
+        // re-materialized explicitly below wherever the base actually has
+        // the namesake entry. Visibility is checked at each whiteout's
+        // RAFS-side location, which follows the DEEPEST base_prefix anchor
+        // above it (nested renamed dirs keep their own prefixes).
+        let mut whiteouts: Vec<Vec<u8>> = Vec::new();
+        let mut prefixes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        self.wt.for_each_including_deleted(&mut |p, e| {
+            let under = p.len() > from.len()
+                && p.starts_with(from)
+                && p.get(from.len()) == Some(&b'/');
+            if e.kind == EntryKind::Deleted && under {
+                whiteouts.push(p.to_vec());
+            } else if e.kind == EntryKind::Tree && (under || p == from) {
+                if let Some(h) = e.attrs {
+                    if let Ok(block) = read_attrs_block(&self.store, &h) {
+                        if let Some(bp) = attrs_base_prefix(&block) {
+                            prefixes.push((p.to_vec(), bp));
+                        }
+                    }
+                }
+            }
+        });
+        // The top-level anchor: the source's own RAFS-side location.
+        prefixes.push((from.to_vec(), src.rafs_path.clone()));
+        // Longest path first, so the deepest anchor wins.
+        prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let rafs_side = |p: &[u8]| -> Vec<u8> {
+            for (q, bp) in &prefixes {
+                let at_or_under = p == q
+                    || (p.len() > q.len() && p.starts_with(q.as_slice()) && p.get(q.len()) == Some(&b'/'));
+                if at_or_under {
+                    let mut out = bp.clone();
+                    out.extend_from_slice(&p[q.len()..]);
+                    return out;
+                }
+            }
+            p.to_vec()
+        };
+        self.wt.rename_dir(from, to);
+        for p in &whiteouts {
+            let rest = &p[from.len()..]; // leading '/' included
+            let mut np = to.to_vec();
+            np.extend_from_slice(rest);
+            if self.rafs_has(&rafs_side(p)) {
+                self.wt.upsert(&np, tombstone_entry());
+            }
+        }
+        // Ensure the overlay dir entry at `to` (a pure-base source dir has
+        // no WorkingTree entry to move: build it from the image), then
+        // anchor base_prefix in its attrs block.
+        let mut e = match self.wt.lookup(to) {
+            Some(e) if e.kind == EntryKind::Tree => e,
+            _ => {
+                let rafs_ino = self.rafs_ino_at(&src.rafs_path)?;
+                let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
+                let attr = inode.get_attr();
+                WtEntry {
+                    kind: EntryKind::Tree,
+                    hash: ZERO_HASH,
+                    mode: attr.mode,
+                    uid: attr.uid,
+                    gid: attr.gid,
+                    attrs: None,
+                }
+            }
+        };
+        let mut block = self.read_attrs_opt(&e)?;
+        if let Some(bp) = &base_prefix {
+            set_reserved(&mut block, XATTR_BASE_PREFIX, bp);
+        }
+        let (sec, nsec) = now_secs();
+        set_attrs_mtime(&mut block, sec, nsec);
+        e.attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(to, e);
+        // Whiteout the source if the image still resolves it.
+        if self.rafs_has(&src.rafs_path) {
+            self.wt.upsert(from, tombstone_entry());
+        }
+        // Chain-completeness on both ends: the destination subtree and the
+        // source whiteout must each be reachable from the root at commit
+        // time, even under base dirs with no WorkingTree entries yet.
+        self.ensure_ancestors(to)?;
+        self.ensure_ancestors(from)?;
+        // Node state: a pure-base source node flips to overlay at its old
+        // path (rewrite_prefix then moves it); its rafs_path stays — it IS
+        // the base_prefix. Rename does not bump generations.
+        if matches!(src.backing, Backing::Base(_)) {
+            self.table.set_backing(src.id, Backing::Overlay);
+            self.table.rekey(src.id, NodeKey::Overlay(from.to_vec()));
+        }
+        self.table.rewrite_prefix(from, to);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileSystem implementation
+// ---------------------------------------------------------------------------
+
+impl Drop for AgentVfs {
+    fn drop(&mut self) {
+        // Tests (and crashed-daemon restarts) drop without destroy(); the
+        // auto-checkpoint thread must not outlive the filesystem.
+        self.stop_checkpoint_thread();
+    }
+}
+
+impl FileSystem for AgentVfs {
+    type Inode = u64;
+    type Handle = u64;
+
+    fn init(&self, _capable: FsOptions) -> io::Result<FsOptions> {
+        // Advertised per spec; explicitly NOT: WRITEBACK_CACHE (Phase 4),
+        // ZERO_MESSAGE_OPEN/OPENDIR (optimization), EXPORT_SUPPORT (no NFS).
+        Ok(FsOptions::ASYNC_READ
+            | FsOptions::PARALLEL_DIROPS
+            | FsOptions::BIG_WRITES
+            | FsOptions::ATOMIC_O_TRUNC
+            | FsOptions::HANDLE_KILLPRIV
+            | FsOptions::CACHE_SYMLINKS)
+    }
+
+    fn destroy(&self) {
+        self.stop_checkpoint_thread();
+        let mut handles = self.handles_lock();
+        handles.files.clear();
+        handles.dirs.clear();
+        drop(handles);
+        self.table.clear();
+    }
+
+    fn lookup(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<Entry> {
+        let name_b = name.to_bytes();
+        // Defensive: the VFS resolves dot entries itself and never sends
+        // them; answer cheaply if one ever arrives (".." without parent
+        // tracking is unanswerable — root's ".." is root itself).
+        if name_b == b"." || name_b == b".." {
+            let node = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+            if name_b == b".." && node.id != crate::inode_table::ROOT_ID {
+                return Err(io_err(libc::ENOENT));
+            }
+            self.table.add_lookup(node.id);
+            let node = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
+            return self.entry_for(&node);
+        }
+        let node = self.resolve_node(parent, name_b, true)?;
+        match self.entry_for(&node) {
+            Ok(e) => Ok(e),
+            Err(e) => {
+                // The ref is owed only for a successful reply.
+                self.table.forget(node.id, 1);
+                Err(e)
+            }
+        }
+    }
+
+    fn forget(&self, _ctx: &Context, inode: Self::Inode, count: u64) {
+        self.table.forget(inode, count);
+    }
+
+    fn batch_forget(&self, _ctx: &Context, requests: Vec<(Self::Inode, u64)>) {
+        for (inode, count) in requests {
+            self.table.forget(inode, count);
+        }
+    }
+
+    fn getattr(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        _handle: Option<Self::Handle>,
+    ) -> io::Result<(stat64, Duration)> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        Ok((self.attr_for(&node)?, self.attr_timeout))
+    }
+
+    fn setattr(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        attr: stat64,
+        handle: Option<Self::Handle>,
+        valid: SetattrValid,
+    ) -> io::Result<(stat64, Duration)> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if valid.contains(SetattrValid::SIZE) && attr.st_size > MAX_STAGED_FILE_SIZE as i64 {
+            return Err(io_err(libc::EFBIG));
+        }
+        if node.deleted {
+            // Only size changes through an open handle are meaningful on a
+            // deleted node; the content is discarded at release regardless.
+            if valid.contains(SetattrValid::SIZE) {
+                if let Some(h) = handle {
+                    let fallback = {
+                        let handles = self.handles_lock();
+                        handles.files.get(&h).map(|f| f.fallback_blob)
+                    };
+                    let mut staged = self.current_content(&node, fallback.flatten())?;
+                    staged.resize(attr.st_size.max(0) as usize, 0);
+                    let mut handles = self.handles_lock();
+                    if let Some(fh) = handles.files.get_mut(&h) {
+                        fh.staged = Some(staged);
+                        fh.dirty = true;
+                    }
+                }
+            }
+            let st = self.attr_for(&node)?;
+            return Ok((st, self.attr_timeout));
+        }
+
+        // Copy-up triggers on any setattr against a base node. Re-fetch the
+        // node afterwards: copy-up flips its backing and re-keys it in the
+        // table, so the local snapshot is stale.
+        self.copy_up(&node)?;
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+
+        // SIZE re-stages content (truncate = zero-fill extension or blob
+        // rewrite) and persists immediately (killpriv on size change is
+        // applied by write_content, which also bumps the generation).
+        if valid.contains(SetattrValid::SIZE) {
+            let data = {
+                let handles = self.handles_lock();
+                match handle.and_then(|h| handles.files.get(&h)) {
+                    Some(fh) => {
+                        let mut s = match &fh.staged {
+                            Some(s) => s.clone(),
+                            None => self.current_content(&node, fh.fallback_blob)?,
+                        };
+                        s.resize(attr.st_size.max(0) as usize, 0);
+                        s
+                    }
+                    None => {
+                        let mut c = self.current_content(&node, None)?;
+                        c.resize(attr.st_size.max(0) as usize, 0);
+                        c
+                    }
+                }
+            };
+            self.write_content(&node, &data)?;
+            // Mirror the persisted content back into the handle, clean.
+            if let Some(h) = handle {
+                let mut handles = self.handles_lock();
+                if let Some(fh) = handles.files.get_mut(&h) {
+                    fh.staged = Some(data);
+                    fh.dirty = false;
+                }
+            }
+        }
+
+        let mut e = self
+            .wt
+            .lookup(&node.path)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let mut block = self.read_attrs_opt(&e)?;
+        let mut changed = false;
+
+        if valid.contains(SetattrValid::MODE) {
+            e.mode = (e.mode & libc::S_IFMT) | (attr.st_mode & !libc::S_IFMT);
+            changed = true;
+        }
+        if valid.contains(SetattrValid::UID) {
+            e.uid = attr.st_uid;
+            changed = true;
+        }
+        if valid.contains(SetattrValid::GID) {
+            e.gid = attr.st_gid;
+            changed = true;
+        }
+        if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
+            // HANDLE_KILLPRIV: owner change clears suid/sgid + capability.
+            let (mode, _) = killpriv(e.mode, &mut block);
+            e.mode = mode;
+        }
+        if valid.contains(SetattrValid::MTIME) {
+            set_attrs_mtime(&mut block, attr.st_mtime, attr.st_mtime_nsec.max(0) as u32);
+            changed = true;
+        }
+        if valid.contains(SetattrValid::MTIME_NOW) {
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+            changed = true;
+        }
+        if valid.contains(SetattrValid::KILL_SUIDGID) {
+            let (mode, _) = killpriv(e.mode, &mut block);
+            e.mode = mode;
+            changed = true;
+        }
+        // ATIME / ATIME_NOW: v1 reports atime == mtime; nothing to store.
+
+        if changed {
+            if !valid.intersects(SetattrValid::MTIME | SetattrValid::MTIME_NOW) {
+                let (sec, nsec) = now_secs();
+                set_attrs_mtime(&mut block, sec, nsec);
+            }
+            e.attrs = self.write_attrs_opt(&block)?;
+            self.wt.upsert(&node.path, e);
+            self.table.bump_generation(node.id);
+        }
+        let st = self.attr_for(&node)?;
+        Ok((st, self.attr_timeout))
+    }
+
+    fn readlink(&self, _ctx: &Context, inode: Self::Inode) -> io::Result<Vec<u8>> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if node.deleted {
+            if let Some(e) = node.deleted_entry {
+                if e.kind == EntryKind::Symlink {
+                    return self.store.read_blob(&e.hash).map_err(map_cas);
+                }
+            }
+        } else if let Some(e) = self.wt.lookup(&node.path) {
+            if e.kind == EntryKind::Symlink {
+                return self.store.read_blob(&e.hash).map_err(map_cas);
+            }
+            return Err(io_err(libc::EINVAL));
+        }
+        match node.backing {
+            Backing::Base(ino) => {
+                let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                if !i.is_symlink() {
+                    return Err(io_err(libc::EINVAL));
+                }
+                Ok(map_rafs!(i.get_symlink())?.into_vec())
+            }
+            Backing::Overlay => Err(io_err(libc::ESTALE)),
+        }
+    }
+
+    fn symlink(
+        &self,
+        ctx: &Context,
+        linkname: &CStr,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> io::Result<Entry> {
+        let pnode = self
+            .table
+            .get(parent)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let name_b = name.to_bytes();
+        check_name(name_b)?;
+        if self.resolve_node(parent, name_b, false).is_ok() {
+            return Err(io_err(libc::EEXIST));
+        }
+        let path = join_path(&pnode.path, name_b);
+        // v2 symlink storage: the target is a blob (ingest convention).
+        let hash = self
+            .store
+            .write_blob(linkname.to_bytes())
+            .map_err(map_cas)?;
+        let mut block = empty_attrs();
+        let (sec, nsec) = now_secs();
+        set_attrs_mtime(&mut block, sec, nsec);
+        let attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(
+            &path,
+            WtEntry {
+                kind: EntryKind::Symlink,
+                hash,
+                mode: libc::S_IFLNK | 0o777,
+                uid: ctx.uid,
+                gid: ctx.gid,
+                attrs,
+            },
+        );
+        self.ensure_ancestors(&path)?;
+        let (node, _) = self.table.get_or_alloc(
+            NodeKey::Overlay(path.clone()),
+            &path,
+            &join_path(&pnode.rafs_path, name_b),
+            Backing::Overlay,
+            true,
+        )?;
+        self.entry_for(&node)
+    }
+
+    fn mknod(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        rdev: u32,
+        umask: u32,
+    ) -> io::Result<Entry> {
+        let pnode = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        let name_b = name.to_bytes();
+        check_name(name_b)?;
+        if self.resolve_node(inode, name_b, false).is_ok() {
+            return Err(io_err(libc::EEXIST));
+        }
+        let path = join_path(&pnode.path, name_b);
+        let mut block = empty_attrs();
+        let (kind, hash) = match mode & libc::S_IFMT {
+            libc::S_IFREG => (
+                EntryKind::Blob,
+                self.store.write_blob(b"").map_err(map_cas)?,
+            ),
+            libc::S_IFCHR | libc::S_IFBLK => {
+                block.device = Some((gnu_dev_major(rdev as u64), gnu_dev_minor(rdev as u64)));
+                (EntryKind::Device, ZERO_HASH)
+            }
+            libc::S_IFIFO => (EntryKind::Fifo, ZERO_HASH),
+            libc::S_IFSOCK => (EntryKind::Socket, ZERO_HASH),
+            _ => return Err(io_err(libc::EINVAL)),
+        };
+        let (sec, nsec) = now_secs();
+        set_attrs_mtime(&mut block, sec, nsec);
+        let attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(
+            &path,
+            WtEntry {
+                kind,
+                hash,
+                mode: (mode & libc::S_IFMT) | (mode & !umask & 0o7777),
+                uid: ctx.uid,
+                gid: ctx.gid,
+                attrs,
+            },
+        );
+        self.ensure_ancestors(&path)?;
+        let (node, _) = self.table.get_or_alloc(
+            NodeKey::Overlay(path.clone()),
+            &path,
+            &join_path(&pnode.rafs_path, name_b),
+            Backing::Overlay,
+            true,
+        )?;
+        self.entry_for(&node)
+    }
+
+    fn mkdir(
+        &self,
+        ctx: &Context,
+        parent: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        umask: u32,
+    ) -> io::Result<Entry> {
+        let pnode = self
+            .table
+            .get(parent)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let name_b = name.to_bytes();
+        check_name(name_b)?;
+        if self.resolve_node(parent, name_b, false).is_ok() {
+            return Err(io_err(libc::EEXIST));
+        }
+        let path = join_path(&pnode.path, name_b);
+        let rafs_path = join_path(&pnode.rafs_path, name_b);
+        let mut block = empty_attrs();
+        // Opaque-dir rule: mkdir over a base-visible path (a tombstoned base
+        // dir, or a path still visible in the image) must not merge the
+        // image's children into the new empty dir.
+        if self.rafs_has(&rafs_path) {
+            set_reserved(&mut block, XATTR_OPAQUE, b"");
+        }
+        let (sec, nsec) = now_secs();
+        set_attrs_mtime(&mut block, sec, nsec);
+        let attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(
+            &path,
+            WtEntry {
+                kind: EntryKind::Tree,
+                hash: ZERO_HASH,
+                mode: libc::S_IFDIR | (mode & !umask & 0o7777),
+                uid: ctx.uid,
+                gid: ctx.gid,
+                attrs,
+            },
+        );
+        self.ensure_ancestors(&path)?;
+        let (node, _) = self.table.get_or_alloc(
+            NodeKey::Overlay(path.clone()),
+            &path,
+            &rafs_path,
+            Backing::Overlay,
+            true,
+        )?;
+        self.entry_for(&node)
+    }
+
+    fn unlink(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
+        let name_b = name.to_bytes();
+        check_name(name_b)?;
+        let pnode = self
+            .table
+            .get(parent)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let node = self.resolve_node(parent, name_b, false)?;
+        if self.is_dir_node(&node)? {
+            return Err(io_err(libc::EISDIR));
+        }
+        let path = join_path(&pnode.path, name_b);
+        let wt_entry = self.wt.lookup(&path);
+        let rafs_visible = self.rafs_has(&join_path(&pnode.rafs_path, name_b));
+        self.hide_path(&path, rafs_visible);
+        // A whiteout under a base dir must be reachable from the root at
+        // commit time, or the unlinked file would reappear on restart.
+        self.ensure_ancestors(&path)?;
+        self.sever_node(&node, wt_entry)
+    }
+
+    fn rmdir(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
+        let name_b = name.to_bytes();
+        check_name(name_b)?;
+        let pnode = self
+            .table
+            .get(parent)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let node = self.resolve_node(parent, name_b, false)?;
+        if !self.is_dir_node(&node)? {
+            return Err(io_err(libc::ENOTDIR));
+        }
+        // Emptiness is evaluated over the merged view: a dir whose children
+        // are all tombstoned is empty; one with unshadowed base children is
+        // not.
+        if !self.merged_children(&node)?.is_empty() {
+            return Err(io_err(libc::ENOTEMPTY));
+        }
+        let path = join_path(&pnode.path, name_b);
+        let wt_entry = self.wt.lookup(&path);
+        let rafs_visible = self.rafs_has(&join_path(&pnode.rafs_path, name_b));
+        self.hide_path(&path, rafs_visible);
+        // Same whiteout chain-completeness rule as unlink.
+        self.ensure_ancestors(&path)?;
+        self.sever_node(&node, wt_entry)
+    }
+
+    fn rename(
+        &self,
+        _ctx: &Context,
+        olddir: Self::Inode,
+        oldname: &CStr,
+        newdir: Self::Inode,
+        newname: &CStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        if flags & libc::RENAME_EXCHANGE != 0 {
+            return Err(io_err(libc::ENOSYS));
+        }
+        let old_b = oldname.to_bytes();
+        let new_b = newname.to_bytes();
+        check_name(old_b)?;
+        check_name(new_b)?;
+        let oparent = self.table.get(olddir).ok_or_else(|| io_err(libc::ESTALE))?;
+        let nparent = self.table.get(newdir).ok_or_else(|| io_err(libc::ESTALE))?;
+        let from = join_path(&oparent.path, old_b);
+        let to = join_path(&nparent.path, new_b);
+        if from == to {
+            return Ok(());
+        }
+        // A directory cannot be renamed into its own subtree.
+        if to.len() > from.len() && to.starts_with(&from) && to.get(from.len()) == Some(&b'/') {
+            return Err(io_err(libc::EINVAL));
+        }
+        let from_rafs = join_path(&oparent.rafs_path, old_b);
+        let to_rafs = join_path(&nparent.rafs_path, new_b);
+        let src = self.resolve_node(olddir, old_b, false)?;
+        let src_is_dir = self.is_dir_node(&src)?;
+        let dst = self.resolve_node(newdir, new_b, false).ok();
+        if flags & libc::RENAME_NOREPLACE != 0 && dst.is_some() {
+            return Err(io_err(libc::EEXIST));
+        }
+        if let Some(d) = &dst {
+            let d_is_dir = self.is_dir_node(d)?;
+            if src_is_dir && !d_is_dir {
+                return Err(io_err(libc::ENOTDIR));
+            }
+            if !src_is_dir && d_is_dir {
+                return Err(io_err(libc::EISDIR));
+            }
+            if d_is_dir && !self.merged_children(d)?.is_empty() {
+                return Err(io_err(libc::ENOTEMPTY));
+            }
+        }
+
+        if src_is_dir {
+            self.rename_dir(&to_rafs, &from, &to, &src, dst.as_ref())?;
+        } else {
+            self.rename_file(&from_rafs, &to_rafs, &from, &to, &src, dst.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn link(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        newparent: Self::Inode,
+        newname: &CStr,
+    ) -> io::Result<Entry> {
+        let name_b = newname.to_bytes();
+        check_name(name_b)?;
+        let src = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if src.deleted {
+            return Err(io_err(libc::ENOENT));
+        }
+        if self.is_dir_node(&src)? {
+            return Err(io_err(libc::EPERM));
+        }
+        let nparent = self
+            .table
+            .get(newparent)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        if self.resolve_node(newparent, name_b, false).is_ok() {
+            return Err(io_err(libc::EEXIST));
+        }
+        let new_path = join_path(&nparent.path, name_b);
+        // Copy-up first: link() of a base node materializes it (the image
+        // hardlink group is NOT inherited).
+        self.copy_up(&src)?;
+        let gid = self.link_establish_group(&src, &new_path)?;
+        self.ensure_ancestors(&new_path)?;
+        // The reply node is the group node: get-or-allocate by group key
+        // returns the (re-keyed) source node — hardlink aliasing by nodeid.
+        let (node, _) = self.table.get_or_alloc(
+            NodeKey::OverlayGroup(gid),
+            &new_path,
+            &join_path(&nparent.rafs_path, name_b),
+            Backing::Overlay,
+            true,
+        )?;
+        self.entry_for(&node)
+    }
+
+    fn open(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        flags: u32,
+        _fuse_flags: u32,
+    ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if flags as i32 & libc::O_PATH != 0 {
+            return Ok((None, OpenOptions::empty(), None));
+        }
+        if self.is_dir_node(&node)? {
+            return Err(io_err(libc::EISDIR));
+        }
+        // Only regular files have readable/writable content; symlinks and
+        // special kinds are pure metadata this phase.
+        let kind_err = match self.wt.lookup(&node.path) {
+            Some(e) => match e.kind {
+                EntryKind::Blob => None,
+                EntryKind::Symlink => Some(libc::ELOOP),
+                _ => Some(libc::ENXIO),
+            },
+            None => match node.backing {
+                Backing::Base(ino) => {
+                    let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                    if i.is_reg() {
+                        None
+                    } else if i.is_symlink() {
+                        Some(libc::ELOOP)
+                    } else {
+                        Some(libc::ENXIO)
+                    }
+                }
+                Backing::Overlay => match node.deleted_entry {
+                    Some(e) if e.kind == EntryKind::Blob => None,
+                    _ => Some(libc::ENXIO),
+                },
+            },
+        };
+        if let Some(errno) = kind_err {
+            return Err(io_err(errno));
+        }
+        let accmode = flags as i32 & libc::O_ACCMODE;
+        let writable = accmode != libc::O_RDONLY;
+        let mut staged = None;
+        if writable {
+            self.copy_up(&node)?;
+            if flags as i32 & libc::O_TRUNC != 0 && !node.deleted {
+                // ATOMIC_O_TRUNC is advertised: truncate in open (persists,
+                // killpriv-clears, and bumps the generation).
+                self.write_content(&node, b"")?;
+                staged = Some(vec![]);
+            }
+        }
+        let fallback_blob = self
+            .wt
+            .lookup(&node.path)
+            .filter(|e| e.kind == EntryKind::Blob)
+            .map(|e| e.hash)
+            .or(node
+                .deleted_entry
+                .filter(|e| e.kind == EntryKind::Blob)
+                .map(|e| e.hash));
+        let id = {
+            let mut handles = self.handles_lock();
+            let id = handles.alloc();
+            handles.files.insert(
+                id,
+                FileHandle {
+                    node: node.id,
+                    writable,
+                    append: flags as i32 & libc::O_APPEND != 0,
+                    sync: flags_are_sync(flags),
+                    staged,
+                    dirty: false,
+                    fallback_blob,
+                },
+            );
+            id
+        };
+        self.table.open_handle(node.id);
+        // No KEEP_CACHE: overlay content changes underneath the page cache.
+        Ok((Some(id), OpenOptions::empty(), None))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn create(
+        &self,
+        ctx: &Context,
+        parent: Self::Inode,
+        name: &CStr,
+        args: CreateIn,
+    ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        let name_b = name.to_bytes();
+        check_name(name_b)?;
+        let pnode = self
+            .table
+            .get(parent)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let existing = self.resolve_node(parent, name_b, false).ok();
+        if args.flags as i32 & libc::O_EXCL != 0 && existing.is_some() {
+            return Err(io_err(libc::EEXIST));
+        }
+        if let Some(ex) = &existing {
+            if self.is_dir_node(ex)? {
+                return Err(io_err(libc::EISDIR));
+            }
+        }
+        let path = join_path(&pnode.path, name_b);
+        let rafs_path = join_path(&pnode.rafs_path, name_b);
+        let hash = self.store.write_blob(b"").map_err(map_cas)?;
+        // Create over an existing group member must preserve the link group
+        // and truncate every member (hardlink semantics).
+        let existing_block = match self.wt.lookup(&path) {
+            Some(e0) => Some(self.read_attrs_opt(&e0)?),
+            None => None,
+        };
+        let mut block = empty_attrs();
+        if let Some(eb) = &existing_block {
+            block.link_group = eb.link_group;
+        }
+        let (sec, nsec) = now_secs();
+        set_attrs_mtime(&mut block, sec, nsec);
+        let attrs = self.write_attrs_opt(&block)?;
+        let entry = WtEntry {
+            kind: EntryKind::Blob,
+            hash,
+            mode: libc::S_IFREG | (args.mode & !args.umask & 0o7777),
+            uid: ctx.uid,
+            gid: ctx.gid,
+            attrs,
+        };
+        self.wt.upsert(&path, entry);
+        if let Some(g) = block.link_group {
+            update_link_group(&self.wt, &self.store, &path, hash).map_err(map_cas)?;
+            self.table
+                .bump_generations(&|n| n.key == NodeKey::OverlayGroup(g));
+        }
+        self.ensure_ancestors(&path)?;
+
+        // Create over an existing node (O_TRUNC semantics): an overlay
+        // occupant keeps its identity with a generation bump (content
+        // change); a base occupant's identity is retired (image content is
+        // immutable — the path now names a different file).
+        let node = match &existing {
+            Some(ex) if matches!(ex.backing, Backing::Overlay) => {
+                if block.link_group.is_none() {
+                    self.table.bump_generation(ex.id);
+                }
+                self.table
+                    .get_or_alloc(ex.key.clone(), &path, &rafs_path, Backing::Overlay, true)?
+                    .0
+            }
+            Some(ex) => {
+                self.sever_node(ex, self.wt.lookup(&path))?;
+                self.table
+                    .get_or_alloc(
+                        NodeKey::Overlay(path.clone()),
+                        &path,
+                        &rafs_path,
+                        Backing::Overlay,
+                        true,
+                    )?
+                    .0
+            }
+            None => {
+                self.table
+                    .get_or_alloc(
+                        NodeKey::Overlay(path.clone()),
+                        &path,
+                        &rafs_path,
+                        Backing::Overlay,
+                        true,
+                    )?
+                    .0
+            }
+        };
+
+        let hid = {
+            let mut handles = self.handles_lock();
+            let hid = handles.alloc();
+            // The handle is opened with its (empty) content staged. The
+            // staged blob is already persisted by create itself, so the
+            // handle starts CLEAN, not dirty: persisting on release would
+            // apply killpriv to a file that was never written (documented
+            // deviation from the spec's "staged-dirty" wording; flush stays
+            // idempotent).
+            handles.files.insert(
+                hid,
+                FileHandle {
+                    node: node.id,
+                    writable: true,
+                    append: args.flags as i32 & libc::O_APPEND != 0,
+                    sync: flags_are_sync(args.flags),
+                    staged: Some(vec![]),
+                    dirty: false,
+                    fallback_blob: Some(hash),
+                },
+            );
+            hid
+        };
+        self.table.open_handle(node.id);
+        let entry_reply = self.entry_for(&node)?;
+        Ok((entry_reply, Some(hid), OpenOptions::empty(), None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        handle: Self::Handle,
+        w: &mut dyn ZeroCopyWriter,
+        size: u32,
+        offset: u64,
+        _lock_owner: Option<u64>,
+        _flags: u32,
+    ) -> io::Result<usize> {
+        if size == 0 {
+            return Ok(0);
+        }
+        let (node_id, fallback) = {
+            let handles = self.handles_lock();
+            let fh = handles.files.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
+            if let Some(buf) = &fh.staged {
+                if offset >= buf.len() as u64 {
+                    return Ok(0);
+                }
+                let end = std::cmp::min(buf.len() as u64, offset + size as u64) as usize;
+                w.write_all(&buf[offset as usize..end])?;
+                return Ok(end - offset as usize);
+            }
+            (fh.node, fh.fallback_blob)
+        };
+        let node = self
+            .table
+            .get(node_id)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        // Live WorkingTree blob first (the same shadowing rule as lookup).
+        if let Some(e) = self.wt.lookup(&node.path) {
+            if e.kind != EntryKind::Blob {
+                return Err(io_err(libc::EIO));
+            }
+            return self.read_overlay(&e.hash, w, size, offset);
+        }
+        match node.backing {
+            Backing::Base(ino) => self.read_base(ino, w, size, offset),
+            Backing::Overlay => match fallback {
+                Some(h) => self.read_overlay(&h, w, size, offset),
+                None => Ok(0),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        handle: Self::Handle,
+        r: &mut dyn ZeroCopyReader,
+        size: u32,
+        offset: u64,
+        _lock_owner: Option<u64>,
+        _delayed_write: bool,
+        _flags: u32,
+        _fuse_flags: u32,
+    ) -> io::Result<usize> {
+        let mut handles = self.handles_lock();
+        let fh = handles
+            .files
+            .get_mut(&handle)
+            .ok_or_else(|| io_err(libc::EBADF))?;
+        if !fh.writable {
+            return Err(io_err(libc::EBADF));
+        }
+        let node = self
+            .table
+            .get(fh.node)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        // First write stages the whole current content; later writes patch
+        // the staged buffer (extending as needed). Memory bound: file size
+        // per dirty handle (documented v1 limit).
+        if fh.staged.is_none() {
+            fh.staged = Some(self.current_content(&node, fh.fallback_blob)?);
+        }
+        let staged = fh.staged.as_mut().ok_or_else(|| io_err(libc::EIO))?;
+        let start = if fh.append {
+            staged.len() as u64
+        } else {
+            offset
+        };
+        let end = start
+            .checked_add(size as u64)
+            .ok_or_else(|| io_err(libc::EFBIG))?;
+        if end > MAX_STAGED_FILE_SIZE {
+            return Err(io_err(libc::EFBIG));
+        }
+        if end > staged.len() as u64 {
+            staged.resize(end as usize, 0);
+        }
+        r.read_exact(&mut staged[start as usize..end as usize])?;
+        fh.dirty = true;
+        if !fh.sync {
+            return Ok(size as usize);
+        }
+        // O_SYNC/O_DSYNC (Tier 2 on every write): persist the staged buffer
+        // and fsync the pack files before replying. The staged clone and the
+        // dirty-clear mirror flush() exactly (same documented last-flush-wins
+        // narrowing for concurrent writers on one handle).
+        let node_id = fh.node;
+        let snapshot = fh.staged.clone();
+        drop(handles);
+        let node = self
+            .table
+            .get(node_id)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        self.persist_staged(&node, snapshot)?;
+        self.tier2_fsync()?;
+        let mut handles = self.handles_lock();
+        if let Some(fh) = handles.files.get_mut(&handle) {
+            fh.dirty = false;
+        }
+        Ok(size as usize)
+    }
+
+    fn flush(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        handle: Self::Handle,
+        _lock_owner: u64,
+    ) -> io::Result<()> {
+        let (node_id, staged) = {
+            let handles = self.handles_lock();
+            let fh = handles.files.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
+            (
+                fh.node,
+                if fh.dirty { fh.staged.clone() } else { None },
+            )
+        };
+        if let Some(data) = staged {
+            let node = self
+                .table
+                .get(node_id)
+                .ok_or_else(|| io_err(libc::ESTALE))?;
+            self.persist_staged(&node, Some(data))?;
+            let mut handles = self.handles_lock();
+            if let Some(fh) = handles.files.get_mut(&handle) {
+                fh.dirty = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn fsync(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        _datasync: bool,
+        handle: Self::Handle,
+    ) -> io::Result<()> {
+        // Tier 2 (fsync and fdatasync alike): persist the staged buffer
+        // (Tier 1 mechanics), then fsync the pack files. The bytes are
+        // durable as pack records; the file joins the tree only at the next
+        // Tier 3 checkpoint — fsync orders bytes into the store, only a
+        // checkpoint makes the filesystem durable.
+        self.flush(ctx, inode, handle, 0)?;
+        self.tier2_fsync()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        _flags: u32,
+        handle: Self::Handle,
+        _flush: bool,
+        _flock_release: bool,
+        _lock_owner: Option<u64>,
+    ) -> io::Result<()> {
+        let taken = {
+            let mut handles = self.handles_lock();
+            handles.files.remove(&handle)
+        };
+        if let Some(fh) = taken {
+            let staged = if fh.dirty { fh.staged } else { None };
+            if staged.is_some() {
+                let node = self
+                    .table
+                    .get(fh.node)
+                    .ok_or_else(|| io_err(libc::ESTALE))?;
+                self.persist_staged(&node, staged)?;
+            }
+            self.table.close_handle(fh.node);
+        }
+        Ok(())
+    }
+
+    fn statfs(&self, _ctx: &Context, _inode: Self::Inode) -> io::Result<statvfs64> {
+        // statvfs of the store root (pack layout); faked only where statvfs
+        // is meaningless (namemax 255).
+        let mut out: statvfs64 = unsafe { std::mem::zeroed() };
+        out.f_namemax = 255;
+        let c_path = CString::new(self.store_root.as_os_str().as_bytes())
+            .map_err(|_| io_err(libc::EINVAL))?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        out.f_bsize = st.f_bsize;
+        out.f_frsize = st.f_frsize;
+        out.f_blocks = st.f_blocks;
+        out.f_bfree = st.f_bfree;
+        out.f_bavail = st.f_bavail;
+        out.f_files = st.f_files;
+        out.f_ffree = st.f_ffree;
+        Ok(out)
+    }
+
+    fn setxattr(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        name: &CStr,
+        value: &[u8],
+        flags: u32,
+    ) -> io::Result<()> {
+        let name_b = name.to_bytes();
+        if is_reserved_xattr(name_b) {
+            return Err(io_err(libc::EPERM));
+        }
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if node.deleted {
+            return Err(io_err(libc::ESTALE));
+        }
+        // Base xattrs are read-only until copy-up; an xattr write triggers it.
+        self.copy_up(&node)?;
+        let mut e = self
+            .wt
+            .lookup(&node.path)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let mut block = self.read_attrs_opt(&e)?;
+        let exists = block.xattrs.iter().any(|(n, _)| n.as_slice() == name_b);
+        match flags as i32 {
+            libc::XATTR_CREATE if exists => return Err(io_err(libc::EEXIST)),
+            libc::XATTR_REPLACE if !exists => return Err(io_err(libc::ENODATA)),
+            _ => {}
+        }
+        if let Some(slot) = block.xattrs.iter_mut().find(|(n, _)| n.as_slice() == name_b) {
+            slot.1 = value.to_vec();
+        } else {
+            block.xattrs.push((name_b.to_vec(), value.to_vec()));
+        }
+        e.attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(&node.path, e);
+        self.table.bump_generation(node.id);
+        Ok(())
+    }
+
+    fn getxattr(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        name: &CStr,
+        size: u32,
+    ) -> io::Result<GetxattrReply> {
+        let name_b = name.to_bytes();
+        if is_reserved_xattr(name_b) {
+            return Err(io_err(libc::ENODATA));
+        }
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        let value: Option<Vec<u8>> = if !node.deleted {
+            if let Some(e) = self.wt.lookup(&node.path) {
+                // A synthesized virtual ancestor dir serves xattrs from the
+                // base (the same fall-through as getattr).
+                if let Some(ino) = self.virtual_rafs_ino(&node, &e)? {
+                    let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                    map_rafs!(i.get_xattr(std::ffi::OsStr::from_bytes(name_b)))?
+                } else {
+                    let block = self.read_attrs_opt(&e)?;
+                    block
+                        .xattrs
+                        .into_iter()
+                        .find(|(n, _)| n.as_slice() == name_b)
+                        .map(|(_, v)| v)
+                }
+            } else {
+                self.base_xattr(&node, name_b)?
+            }
+        } else if let Some(e) = node.deleted_entry {
+            let block = self.read_attrs_opt(&e)?;
+            block
+                .xattrs
+                .into_iter()
+                .find(|(n, _)| n.as_slice() == name_b)
+                .map(|(_, v)| v)
+        } else {
+            self.base_xattr(&node, name_b)?
+        };
+        match value {
+            None => Err(io_err(libc::ENODATA)),
+            Some(v) => match size {
+                0 => Ok(GetxattrReply::Count(v.len() as u32)),
+                x if (x as usize) < v.len() => Err(io_err(libc::ERANGE)),
+                _ => Ok(GetxattrReply::Value(v)),
+            },
+        }
+    }
+
+    fn listxattr(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        size: u32,
+    ) -> io::Result<ListxattrReply> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        let names: Vec<Vec<u8>> = if !node.deleted {
+            if let Some(e) = self.wt.lookup(&node.path) {
+                // Virtual ancestor dir: base xattr names (getattr parity).
+                if let Some(ino) = self.virtual_rafs_ino(&node, &e)? {
+                    let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                    map_rafs!(i.get_xattrs())?
+                        .into_iter()
+                        .filter(|n| !is_reserved_xattr(n))
+                        .collect()
+                } else {
+                    let block = self.read_attrs_opt(&e)?;
+                    block
+                        .xattrs
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .filter(|n| !is_reserved_xattr(n))
+                        .collect()
+                }
+            } else {
+                self.base_xattr_names(&node)?
+            }
+        } else if let Some(e) = node.deleted_entry {
+            let block = self.read_attrs_opt(&e)?;
+            block
+                .xattrs
+                .into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| !is_reserved_xattr(n))
+                .collect()
+        } else {
+            self.base_xattr_names(&node)?
+        };
+        let mut count = 0usize;
+        let mut buf = Vec::new();
+        for name in &names {
+            count += name.len() + 1;
+            if size != 0 {
+                buf.extend_from_slice(name);
+                buf.push(0);
+            }
+        }
+        match size {
+            0 => Ok(ListxattrReply::Count(count as u32)),
+            x if (x as usize) < count => Err(io_err(libc::ERANGE)),
+            _ => Ok(ListxattrReply::Names(buf)),
+        }
+    }
+
+    fn removexattr(&self, _ctx: &Context, inode: Self::Inode, name: &CStr) -> io::Result<()> {
+        let name_b = name.to_bytes();
+        if is_reserved_xattr(name_b) {
+            return Err(io_err(libc::ENODATA));
+        }
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if node.deleted {
+            return Err(io_err(libc::ESTALE));
+        }
+        self.copy_up(&node)?;
+        let mut e = self
+            .wt
+            .lookup(&node.path)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let mut block = self.read_attrs_opt(&e)?;
+        let before = block.xattrs.len();
+        block.xattrs.retain(|(n, _)| n.as_slice() != name_b);
+        if block.xattrs.len() == before {
+            return Err(io_err(libc::ENODATA));
+        }
+        e.attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(&node.path, e);
+        self.table.bump_generation(node.id);
+        Ok(())
+    }
+
+    fn opendir(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        _flags: u32,
+    ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if !self.is_dir_node(&node)? {
+            return Err(io_err(libc::ENOTDIR));
+        }
+        // Merge-at-opendir: the child list is built once into the handle;
+        // cookies are indices into this snapshot. A snapshot that outlives a
+        // mutation serves stale directory contents — standard FUSE directory
+        // semantics, bounded by revalidation on the next opendir.
+        let entries = self.dir_snapshot(&node)?;
+        let id = {
+            let mut handles = self.handles_lock();
+            let id = handles.alloc();
+            handles.dirs.insert(id, DirHandle { node: node.id, entries });
+            id
+        };
+        self.table.open_handle(node.id);
+        Ok((Some(id), OpenOptions::empty()))
+    }
+
+    fn readdir(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        handle: Self::Handle,
+        _size: u32,
+        offset: u64,
+        add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let handles = self.handles_lock();
+        let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
+        for (idx, e) in dh.entries.iter().enumerate().skip(offset as usize) {
+            let r = add_entry(DirEntry {
+                ino: e.nodeid,
+                offset: (idx + 1) as u64,
+                type_: e.type_,
+                name: &e.name,
+            })?;
+            if r == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn readdirplus(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        _size: u32,
+        offset: u64,
+        add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let names: Vec<(u64, Vec<u8>, u32)> = {
+            let handles = self.handles_lock();
+            let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
+            dh.entries
+                .iter()
+                .enumerate()
+                .skip(offset as usize)
+                .map(|(i, e)| ((i + 1) as u64, e.name.clone(), e.type_))
+                .collect()
+        };
+        for (cookie, name, type_) in names {
+            // Full lookup per child: the kernel owes a forget per plus
+            // entry. Children that no longer resolve are skipped (the
+            // snapshot is stale by design).
+            let Ok(node) = self.resolve_node(inode, &name, true) else {
+                continue;
+            };
+            let entry = match self.entry_for(&node) {
+                Ok(e) => e,
+                Err(_) => {
+                    self.table.forget(node.id, 1);
+                    continue;
+                }
+            };
+            let r = add_entry(
+                DirEntry {
+                    ino: node.id,
+                    offset: cookie,
+                    type_,
+                    name: &name,
+                },
+                entry,
+            )?;
+            if r == 0 {
+                // Not consumed by the kernel: drop the ref we just took.
+                self.table.forget(node.id, 1);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn fsyncdir(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        _datasync: bool,
+        _handle: Self::Handle,
+    ) -> io::Result<()> {
+        // WorkingTree mutations are immediate, so directory metadata is
+        // already persisted; Tier 2 makes the bytes durable (attrs blocks,
+        // blobs) by fsyncing the pack files.
+        self.tier2_fsync()
+    }
+
+    fn releasedir(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        _flags: u32,
+        handle: Self::Handle,
+    ) -> io::Result<()> {
+        let taken = {
+            let mut handles = self.handles_lock();
+            handles.dirs.remove(&handle)
+        };
+        if let Some(dh) = taken {
+            self.table.close_handle(dh.node);
+        }
+        Ok(())
+    }
+}
+
+
+impl fuse_backend_rs::api::BackendFileSystem for AgentVfs {
+    /// Root entry for the `Vfs` mount, plus the largest nodeid this backend
+    /// can hand out. The root node is pinned in the inode table with its
+    /// initial `nlookup = 1`, which is exactly the mount-time reference, so
+    /// no ref is taken here (mirrors how the kernel never forgets the root
+    /// before unmount). `VFS_MAX_INO` matches PassthroughFs/OverlayFs: the
+    /// table's monotonic u64 counter is bounded by the fuse-backend-rs VFS
+    /// limit, never by the RAFS image's ino space.
+    fn mount(&self) -> io::Result<(Entry, u64)> {
+        let node = self
+            .table
+            .get(crate::inode_table::ROOT_ID)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        Ok((self.entry_for(&node)?, fuse_backend_rs::api::VFS_MAX_INO))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

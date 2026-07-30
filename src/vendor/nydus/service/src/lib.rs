@@ -39,7 +39,12 @@ mod singleton;
 pub mod upgrade;
 
 pub use blob_cache::BlobCacheMgr;
-pub use fs_service::{FsBackendCollection, FsBackendMountCmd, FsBackendUmountCmd, FsService};
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs checkpoint handle re-export ===
+pub use fs_service::{
+    agentvfs_checkpoint_handle, FsBackendCollection, FsBackendMountCmd, FsBackendUmountCmd,
+    FsService,
+};
+// === AGENTVFS LOCAL CHANGE END ===
 pub use fusedev::{create_fuse_daemon, create_vfs_backend, FusedevDaemon};
 pub use singleton::create_daemon;
 
@@ -176,6 +181,12 @@ pub enum FsBackendType {
     Rafs,
     /// Share an underlying directory as a FUSE filesystem.
     PassthroughFs,
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs backend type ===
+    // Appended last so Versionize variant indices for Rafs/PassthroughFs are
+    // unchanged (upgrade-state compatibility).
+    /// Writable CAS layer over an immutable RAFS base (AgentVFS).
+    AgentVfs,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 impl FromStr for FsBackendType {
@@ -187,6 +198,9 @@ impl FromStr for FsBackendType {
             "passthrough" => Ok(FsBackendType::PassthroughFs),
             "passthroughfs" => Ok(FsBackendType::PassthroughFs),
             "passthrough_fs" => Ok(FsBackendType::PassthroughFs),
+            // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs backend type ===
+            "agentvfs" => Ok(FsBackendType::AgentVfs),
+            // === AGENTVFS LOCAL CHANGE END ===
             o => Err(Error::InvalidArguments(format!(
                 "only 'rafs' and 'passthrough_fs' are supported, but {} was specified",
                 o

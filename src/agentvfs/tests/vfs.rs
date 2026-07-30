@@ -1,0 +1,1731 @@
+//! Phase 3 test matrix for `AgentVfs` (spec: Testing). Unit/integration
+//! tests call the `FileSystem` trait directly — nothing is mounted. The
+//! fixture is a source tree (nested dirs, file, hardlink pair, symlink,
+//! fifo, `user.*` xattrs) packed by `nydus-image` (the `rafs_smoke`
+//! pattern), with a per-test pack store in a tempdir.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::CString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use agentvfs::inode_table::ROOT_ID;
+use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
+use agentvfs::working_tree::EntryKind;
+use agentvfs::{serialize_working_tree_v2, Backing, NodeKey};
+use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
+use fuse_backend_rs::api::filesystem::{
+    Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, ZeroCopyReader,
+    ZeroCopyWriter,
+};
+use nydus_api::ConfigV2;
+
+// ---------------------------------------------------------------------------
+// Fixture: build the RAFS image once, share it across tests (read-only)
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    bootstrap: PathBuf,
+    blobs: PathBuf,
+}
+
+static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+
+fn nydus_image() -> PathBuf {
+    std::env::var("NYDUS_IMAGE").map(PathBuf::from).unwrap_or_else(|_| {
+        // `cargo test` sets cwd to the package dir (src/agentvfs), so resolve
+        // the default path against the workspace root via CARGO_MANIFEST_DIR.
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        manifest
+            .ancestors()
+            .nth(2)
+            .unwrap_or_else(|| manifest.parent().unwrap())
+            .join("thirdparty/nydus/target/debug/nydus-image")
+    })
+}
+
+const HELLO_CONTENT: &[u8] = b"hello, agentvfs\n";
+const ISSUE_CONTENT: &[u8] = b"issue file\n";
+const MOTD_CONTENT: &[u8] = b"motd\n";
+const TOOL_CONTENT: &[u8] = b"tool-binary\n";
+const LINK_TARGET: &str = "../hello.txt";
+
+fn fixture() -> &'static Fixture {
+    FIXTURE.get_or_init(|| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("etc")).expect("mkdir etc");
+        std::fs::create_dir_all(src.join("bin")).expect("mkdir bin");
+        std::fs::create_dir_all(src.join("dev")).expect("mkdir dev");
+        std::fs::write(src.join("hello.txt"), HELLO_CONTENT).expect("write hello");
+        std::fs::write(src.join("etc/issue"), ISSUE_CONTENT).expect("write issue");
+        std::fs::write(src.join("etc/motd"), MOTD_CONTENT).expect("write motd");
+        std::fs::write(src.join("bin/tool"), TOOL_CONTENT).expect("write tool");
+        std::fs::hard_link(src.join("bin/tool"), src.join("bin/tool-link")).expect("hardlink");
+        std::os::unix::fs::symlink(LINK_TARGET, src.join("etc/hello-link")).expect("symlink");
+        // fifo: libc::mkfifo (no extra dev-deps).
+        let fifo = CString::new(src.join("dev/fifo0").as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) };
+        assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+        xattr::set(src.join("hello.txt"), "user.agentvfs", b"phase3").expect("set xattr");
+
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("mkdir blobs");
+        let bootstrap = root.join("boot.rafs");
+        let out = Command::new(nydus_image())
+            .arg("create")
+            .arg("-t")
+            .arg("dir-rafs")
+            .arg("-B")
+            .arg(&bootstrap)
+            .arg("-D")
+            .arg(&blobs)
+            .arg(&src)
+            .output()
+            .expect("run nydus-image (build it: scripts/vendor/build-nydus-tools.sh)");
+        assert!(
+            out.status.success(),
+            "nydus-image failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Fixture {
+            _tmp: tmp,
+            bootstrap,
+            blobs,
+        }
+    })
+}
+
+/// Mount config JSON: the `rafs_smoke` ConfigV2 shape plus the `"agentvfs"`
+/// side key, parsed twice (ConfigV2 ignores the side key).
+fn config_json(blobs: &Path, cache: &Path, store: &Path, branch: &str) -> String {
+    format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "{}" }}
+}}"#,
+        blobs.display(),
+        cache.display(),
+        store.display(),
+        branch
+    )
+}
+
+/// A fresh mount: per-test pack store and blob cache under one tempdir.
+fn mount(branch: &str) -> (tempfile::TempDir, AgentVfs) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let f = fixture();
+    let json = config_json(&f.blobs, &cache, &store, branch);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    let fs = AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new");
+    (tmp, fs)
+}
+
+fn mount_at(store: &Path, cache: &Path, branch: &str) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = config_json(&f.blobs, cache, store, branch);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+// ---------------------------------------------------------------------------
+// ZeroCopyReader/Writer test doubles
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct VecWriter(Vec<u8>);
+
+impl io::Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ZeroCopyWriter for VecWriter {
+    fn available_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn write_from(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let start = self.0.len();
+        self.0.resize(start + count, 0);
+        // SAFETY: the FileVolatileSlice borrows the Vec tail for the duration
+        // of the read only; read_exact_at_volatile fills it or errors.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.0[start..start + count],
+            )
+        };
+        f.read_exact_at_volatile(slice, off)?;
+        Ok(count)
+    }
+}
+
+struct SliceReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl SliceReader {
+    fn new(data: &[u8]) -> Self {
+        Self {
+            data: data.to_vec(),
+            pos: 0,
+        }
+    }
+}
+
+impl io::Read for SliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = std::cmp::min(buf.len(), self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl ZeroCopyReader for SliceReader {
+    fn read_to(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let n = std::cmp::min(count, self.data.len() - self.pos);
+        // SAFETY: the FileVolatileSlice borrows our bytes for the duration of
+        // the write only.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.data[self.pos..self.pos + n],
+            )
+        };
+        let mut written = 0;
+        while written < n {
+            let s = slice
+                .offset(written)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let k = f.write_at_volatile(s, off + written as u64)?;
+            if k == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "volatile write"));
+            }
+            written += k;
+        }
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trait-call helpers
+// ---------------------------------------------------------------------------
+
+fn ctx() -> Context {
+    Context::default()
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+/// Lookup every component of `path` from the root, forgetting intermediate
+/// refs. The CALLER owns one lookup ref on the returned entry and must
+/// `fs.forget` it when done.
+fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
+    let c = ctx();
+    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.is_empty() {
+        // Root: a dot lookup takes the ref like any other component.
+        return fs.lookup(&c, ROOT_ID, &cstr("."));
+    }
+    let mut ino = ROOT_ID;
+    let mut entry = None;
+    for comp in comps {
+        let e = fs.lookup(&c, ino, &cstr(comp))?;
+        if ino != ROOT_ID {
+            fs.forget(&c, ino, 1);
+        }
+        ino = e.inode;
+        entry = Some(e);
+    }
+    Ok(entry.expect("non-empty component list"))
+}
+
+/// Read an entire file through the trait (fresh lookup; ref returned).
+fn read_file(fs: &AgentVfs, path: &str) -> io::Result<Vec<u8>> {
+    let c = ctx();
+    let e = lp(fs, path)?;
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0)?;
+    let h = h.expect("handle");
+    let mut out = Vec::new();
+    loop {
+        let mut w = VecWriter::default();
+        let n = fs.read(&c, e.inode, h, &mut w, 1 << 20, out.len() as u64, None, 0)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&w.0[..n]);
+        if n < (1 << 20) {
+            break;
+        }
+    }
+    fs.release(&c, e.inode, 0, h, false, false, None)?;
+    fs.forget(&c, e.inode, 1);
+    Ok(out)
+}
+
+/// Create (or truncate) a file and write `data` to it through the trait.
+fn write_file(fs: &AgentVfs, path: &str, data: &[u8]) -> io::Result<()> {
+    let c = ctx();
+    match lp(fs, path) {
+        Ok(e) => {
+            let (h, _, _) = fs.open(&c, e.inode, (libc::O_WRONLY | libc::O_TRUNC) as u32, 0)?;
+            let h = h.expect("handle");
+            if !data.is_empty() {
+                let mut r = SliceReader::new(data);
+                fs.write(&c, e.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)?;
+            }
+            fs.flush(&c, e.inode, h, 0)?;
+            fs.release(&c, e.inode, 0, h, false, false, None)?;
+            fs.forget(&c, e.inode, 1);
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            let (parent, name) = split_parent(path);
+            let pino = lp(fs, &parent)?.inode;
+            let args = CreateIn {
+                flags: 0,
+                mode: 0o644,
+                umask: 0,
+                fuse_flags: 0,
+            };
+            let (e, h, _, _) = fs.create(&c, pino, &cstr(name), args)?;
+            let h = h.expect("handle");
+            if !data.is_empty() {
+                let mut r = SliceReader::new(data);
+                fs.write(&c, e.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)?;
+            }
+            fs.flush(&c, e.inode, h, 0)?;
+            fs.release(&c, e.inode, 0, h, false, false, None)?;
+            fs.forget(&c, pino, 1);
+            fs.forget(&c, e.inode, 1);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn split_parent(path: &str) -> (String, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/".to_string(), &path[1..]),
+        Some(i) => (path[..i].to_string(), &path[i + 1..]),
+        None => ("/".to_string(), path),
+    }
+}
+
+/// Merged readdir of a directory path: (name, dirent-ino, type) sorted by name.
+fn dir_entries(fs: &AgentVfs, path: &str) -> io::Result<Vec<(Vec<u8>, u64, u32)>> {
+    let c = ctx();
+    let e = lp(fs, path)?;
+    let (h, _) = fs.opendir(&c, e.inode, 0)?;
+    let h = h.expect("dir handle");
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut batch = Vec::new();
+        fs.readdir(&c, e.inode, h, 0, offset, &mut |de: DirEntry| {
+            batch.push((de.name.to_vec(), de.ino, de.type_));
+            Ok(1)
+        })?;
+        if batch.is_empty() {
+            break;
+        }
+        offset += batch.len() as u64;
+        out.extend(batch);
+    }
+    fs.releasedir(&c, e.inode, 0, h)?;
+    if e.inode != ROOT_ID {
+        fs.forget(&c, e.inode, 1);
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn entry_names(entries: &[(Vec<u8>, u64, u32)]) -> Vec<Vec<u8>> {
+    entries.iter().map(|(n, _, _)| n.clone()).collect()
+}
+
+fn errno(e: &io::Error) -> i32 {
+    e.raw_os_error().expect("errno")
+}
+
+fn zeroed_stat() -> stat64 {
+    // Safe: stat64 is POD.
+    unsafe { std::mem::zeroed() }
+}
+
+// ---------------------------------------------------------------------------
+// Mount config / construction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn config_side_key_double_parse() {
+    let json = config_json(
+        Path::new("/blobs"),
+        Path::new("/cache"),
+        Path::new("/store"),
+        "main",
+    );
+    // ConfigV2 parses and ignores the side key.
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2");
+    assert_eq!(cfg.version, 2);
+    // The agentvfs doc reads only the side key.
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("doc");
+    assert_eq!(doc.agentvfs.store, "/store");
+    assert_eq!(doc.agentvfs.branch, "main");
+    assert_eq!(doc.agentvfs.entry_timeout_secs, 1.0);
+    assert_eq!(doc.agentvfs.attr_timeout_secs, 1.0);
+    // Defaults: branch and both timeouts.
+    let minimal = r#"{ "agentvfs": { "store": "/s" } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(minimal).expect("minimal");
+    assert_eq!(doc.agentvfs.branch, "main");
+    assert_eq!(doc.agentvfs.entry_timeout_secs, 1.0);
+    // Explicit values.
+    let explicit = r#"{ "agentvfs": { "store": "/s", "branch": "dev", "entry_timeout_secs": 2.5, "attr_timeout_secs": 0.5 } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(explicit).expect("explicit");
+    assert_eq!(doc.agentvfs.branch, "dev");
+    assert_eq!(doc.agentvfs.entry_timeout_secs, 2.5);
+}
+
+#[test]
+fn new_rejects_bad_timeouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fixture();
+    // Negative, NaN, and infinite timeouts are rejected at construction.
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        let json = config_json(&f.blobs, &tmp.path().join("c"), &tmp.path().join("s"), "main");
+        let mut doc: AgentVfsConfigDoc = serde_json::from_str(&json).unwrap();
+        doc.agentvfs.entry_timeout_secs = bad;
+        let cfg: ConfigV2 = serde_json::from_str(&json).unwrap();
+        assert!(
+            AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).is_err(),
+            "timeout {bad} must be rejected"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lookup_and_getattr_base() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    assert_ne!(e.inode, 0);
+    assert_eq!(e.generation, 1);
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFREG);
+    assert_eq!(e.attr.st_size, HELLO_CONTENT.len() as i64);
+    assert_eq!(e.attr.st_nlink, 1);
+    // Timeouts come from the mount config (1.0 s) and are always set.
+    assert_eq!(e.attr_timeout, std::time::Duration::from_secs(1));
+    assert_eq!(e.entry_timeout, std::time::Duration::from_secs(1));
+    let (st, to) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(st.st_size, HELLO_CONTENT.len() as i64);
+    assert_eq!(to, std::time::Duration::from_secs(1));
+    fs.forget(&c, e.inode, 1);
+
+    let (st, _) = fs.getattr(&c, ROOT_ID, None).unwrap();
+    assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFDIR);
+
+    // Negative lookups: ENOENT (uncached), not a zero-inode entry.
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("nope")).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    let miss = lp(&fs, "/etc/nope").unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    // Not-a-directory traversal.
+    let file = lp(&fs, "/hello.txt").unwrap();
+    let e = fs.lookup(&c, file.inode, &cstr("child")).unwrap_err();
+    assert_eq!(errno(&e), libc::ENOTDIR);
+    fs.forget(&c, file.inode, 1);
+}
+
+#[test]
+fn read_base_file() {
+    let (_t, fs) = mount("main");
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), HELLO_CONTENT);
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), ISSUE_CONTENT);
+    // Offset clamp + EOF.
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    let mut w = VecWriter::default();
+    let n = fs.read(&c, e.inode, h, &mut w, 5, 7, None, 0).unwrap();
+    assert_eq!(&w.0[..n], b"agentvfs\n".get(0..5).unwrap());
+    let mut w = VecWriter::default();
+    let n = fs
+        .read(&c, e.inode, h, &mut w, 100, HELLO_CONTENT.len() as u64, None, 0)
+        .unwrap();
+    assert_eq!(n, 0, "offset at size is EOF");
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    fs.forget(&c, e.inode, 1);
+    // A read-only open must not copy up.
+    assert!(fs.working_tree().lookup(b"/hello.txt").is_none());
+}
+
+#[test]
+fn base_hardlink_aliasing() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let a = lp(&fs, "/bin/tool").unwrap();
+    let b = lp(&fs, "/bin/tool-link").unwrap();
+    assert_eq!(a.inode, b.inode, "image hardlinks alias to one nodeid");
+    assert_eq!(a.attr.st_nlink, 2);
+    assert_eq!(b.attr.st_nlink, 2);
+    // readdir dirents alias too.
+    let entries = dir_entries(&fs, "/bin").unwrap();
+    let by_name: HashMap<_, _> = entries.iter().map(|(n, i, t)| (n.clone(), (*i, *t))).collect();
+    assert_eq!(by_name[b"tool".as_slice()].0, by_name[b"tool-link".as_slice()].0);
+    assert_eq!(by_name[b"tool".as_slice()].1, libc::DT_REG as u32);
+    fs.forget(&c, a.inode, 1);
+    fs.forget(&c, b.inode, 1);
+}
+
+#[test]
+fn symlink_readlink_base() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/etc/hello-link").unwrap();
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFLNK);
+    let target = fs.readlink(&c, e.inode).unwrap();
+    assert_eq!(target, LINK_TARGET.as_bytes());
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn readdir_merged_and_cookies() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let entries = dir_entries(&fs, "/").unwrap();
+    assert_eq!(
+        entry_names(&entries),
+        vec![
+            b"bin".to_vec(),
+            b"dev".to_vec(),
+            b"etc".to_vec(),
+            b"hello.txt".to_vec()
+        ]
+    );
+    // Mutation merge: create shows, tombstone hides.
+    write_file(&fs, "/newfile", b"x").unwrap();
+    fs.unlink(&c, ROOT_ID, &cstr("hello.txt")).unwrap();
+    let entries = dir_entries(&fs, "/").unwrap();
+    assert_eq!(
+        entry_names(&entries),
+        vec![b"bin".to_vec(), b"dev".to_vec(), b"etc".to_vec(), b"newfile".to_vec()]
+    );
+    // Cookies resume: serve the root dir two entries at a time.
+    let (h, _) = fs.opendir(&c, ROOT_ID, 0).unwrap();
+    let h = h.unwrap();
+    let mut seen = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut batch = Vec::new();
+        fs.readdir(&c, ROOT_ID, h, 0, offset, &mut |de: DirEntry| {
+            if batch.len() == 2 {
+                return Ok(0); // buffer full: not consumed
+            }
+            batch.push((de.name.to_vec(), de.offset));
+            Ok(1)
+        })
+        .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        offset = batch.last().unwrap().1;
+        seen.extend(batch.into_iter().map(|(n, _)| n));
+    }
+    fs.releasedir(&c, ROOT_ID, 0, h).unwrap();
+    seen.sort();
+    assert_eq!(seen, entry_names(&dir_entries(&fs, "/").unwrap()));
+}
+
+#[test]
+fn readdirplus_takes_refs_plain_readdir_does_not() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let (h, _) = fs.opendir(&c, ROOT_ID, 0).unwrap();
+    let h = h.unwrap();
+    // Plain readdir: no refs.
+    fs.readdir(&c, ROOT_ID, h, 0, 0, &mut |_de| Ok(1)).unwrap();
+    for n in fs.inode_table().snapshot_all() {
+        if n.id == ROOT_ID {
+            continue;
+        }
+        assert_eq!(n.nlookup, 0, "plain readdir takes no refs");
+    }
+    // readdirplus: one ref per returned child.
+    let mut plus = Vec::new();
+    fs.readdirplus(&c, ROOT_ID, h, 0, 0, &mut |de: DirEntry, e: Entry| {
+        plus.push((de.name.to_vec(), e));
+        Ok(1)
+    })
+    .unwrap();
+    assert_eq!(plus.len(), 4);
+    let mut expected: HashMap<u64, u64> = HashMap::new();
+    for (_, e) in &plus {
+        *expected.entry(e.inode).or_insert(0) += 1;
+        assert_eq!(e.generation, 1);
+        assert_eq!(e.attr_timeout, std::time::Duration::from_secs(1));
+        assert_eq!(e.entry_timeout, std::time::Duration::from_secs(1));
+    }
+    for (id, count) in &expected {
+        let n = fs.inode_table().get(*id).unwrap();
+        assert_eq!(n.nlookup, *count, "readdirplus ref per returned child");
+    }
+    // The kernel owes a forget per plus entry; the refs drain to zero.
+    fs.batch_forget(&c, expected.into_iter().collect());
+    for n in fs.inode_table().snapshot_all() {
+        if n.id != ROOT_ID {
+            assert_eq!(n.nlookup, 0);
+        }
+    }
+    fs.releasedir(&c, ROOT_ID, 0, h).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Mutation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_write_read_back() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let (e, h, _, _) = fs
+        .create(
+            &c,
+            ROOT_ID,
+            &cstr("new.txt"),
+            CreateIn {
+                flags: 0,
+                mode: 0o644,
+                umask: 0,
+                fuse_flags: 0,
+            },
+        )
+        .unwrap();
+    assert_ne!(e.inode, 0);
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFREG);
+    assert_eq!(e.attr.st_mode & 0o777, 0o644);
+    assert_eq!(e.attr.st_size, 0);
+    let h = h.unwrap();
+    // Patch writes: "abc" at 0, "def" at 6 (zero gap).
+    let mut r = SliceReader::new(b"abc");
+    fs.write(&c, e.inode, h, &mut r, 3, 0, None, false, 0, 0).unwrap();
+    let mut r = SliceReader::new(b"def");
+    fs.write(&c, e.inode, h, &mut r, 3, 6, None, false, 0, 0).unwrap();
+    fs.flush(&c, e.inode, h, 0).unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    assert_eq!(read_file(&fs, "/new.txt").unwrap(), b"abc\0\0\0def");
+    let (st, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(st.st_size, 9);
+    // The WorkingTree picked it up (host-side assertion, Gate 2's WRITE_SMOKE).
+    let wt_e = fs.working_tree().lookup(b"/new.txt").unwrap();
+    assert_eq!(wt_e.kind, EntryKind::Blob);
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn copy_up_write_base_file() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDWR as u32, 0).unwrap();
+    let h = h.unwrap();
+    let mut r = SliceReader::new(b"HELLO");
+    fs.write(&c, e.inode, h, &mut r, 5, 0, None, false, 0, 0).unwrap();
+    fs.flush(&c, e.inode, h, 0).unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    // Same nodeid (backing flipped in place) and fresh lookup both see it.
+    let mut w = VecWriter::default();
+    let (h2, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    fs.read(&c, e.inode, h2.unwrap(), &mut w, 64, 0, None, 0).unwrap();
+    fs.release(&c, e.inode, 0, h2.unwrap(), false, false, None).unwrap();
+    let mut expect = b"HELLO".to_vec();
+    expect.extend_from_slice(&HELLO_CONTENT[5..]);
+    assert_eq!(w.0, expect);
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), expect);
+    // The node is now overlay-backed.
+    let node = fs.inode_table().get(e.inode).unwrap();
+    assert_eq!(node.backing, Backing::Overlay);
+    assert_eq!(node.key, NodeKey::Overlay(b"/hello.txt".to_vec()));
+    // Generation bumped on the staged-write flush.
+    assert!(node.generation > 1);
+    fs.forget(&c, e.inode, 1);
+    // Other base files are untouched.
+    assert_eq!(read_file(&fs, "/etc/motd").unwrap(), MOTD_CONTENT);
+}
+
+#[test]
+fn unlink_enoent_and_deleted_but_open() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/etc/issue").unwrap();
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    fs.unlink(&c, lp(&fs, "/etc").unwrap().inode, &cstr("issue")).unwrap();
+    // Gone from the namespace.
+    let miss = fs.lookup(&c, lp(&fs, "/etc").unwrap().inode, &cstr("issue")).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    // ...but still readable through the open handle (deleted-but-open).
+    let mut w = VecWriter::default();
+    let n = fs.read(&c, e.inode, h, &mut w, 64, 0, None, 0).unwrap();
+    assert_eq!(&w.0[..n], ISSUE_CONTENT);
+    // getattr on the node still works (base node: image attrs).
+    let (st, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(st.st_size, ISSUE_CONTENT.len() as i64);
+    // Draining both counters evicts the node.
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    fs.forget(&c, e.inode, 1);
+    assert!(fs.inode_table().get(e.inode).is_none());
+}
+
+#[test]
+fn mkdir_rmdir_and_shadowed_emptiness() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    // /etc has base children: not empty.
+    let etc = lp(&fs, "/etc").unwrap();
+    let err = fs.rmdir(&c, ROOT_ID, &cstr("etc")).unwrap_err();
+    assert_eq!(errno(&err), libc::ENOTEMPTY);
+    // Tombstone every base child -> merged-empty -> rmdir succeeds.
+    fs.unlink(&c, etc.inode, &cstr("issue")).unwrap();
+    fs.unlink(&c, etc.inode, &cstr("motd")).unwrap();
+    fs.unlink(&c, etc.inode, &cstr("hello-link")).unwrap();
+    fs.rmdir(&c, ROOT_ID, &cstr("etc")).unwrap();
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    assert!(!entry_names(&dir_entries(&fs, "/").unwrap()).contains(&b"etc".to_vec()));
+    // mkdir over the tombstoned base dir: the new dir is OPAQUE — the image's
+    // children must not reappear.
+    let e = fs.mkdir(&c, ROOT_ID, &cstr("etc"), 0o755, 0).unwrap();
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFDIR);
+    assert_eq!(e.attr.st_mode & 0o777, 0o755);
+    assert!(dir_entries(&fs, "/etc").unwrap().is_empty(), "opaque dir must not merge base children");
+    // umask masking: 0o777 & !0o022 = 0o755.
+    let e2 = fs.mkdir(&c, ROOT_ID, &cstr("newdir"), 0o777, 0o022).unwrap();
+    assert_eq!(e2.attr.st_mode & 0o777, 0o755);
+    fs.rmdir(&c, ROOT_ID, &cstr("newdir")).unwrap();
+    // rmdir of a non-dir -> ENOTDIR; unlink of a dir -> EISDIR.
+    let err = fs.rmdir(&c, ROOT_ID, &cstr("hello.txt")).unwrap_err();
+    assert_eq!(errno(&err), libc::ENOTDIR);
+    let err = fs.unlink(&c, ROOT_ID, &cstr("bin")).unwrap_err();
+    assert_eq!(errno(&err), libc::EISDIR);
+    fs.forget(&c, etc.inode, 1);
+    fs.forget(&c, e.inode, 1);
+    fs.forget(&c, e2.inode, 1);
+}
+
+#[test]
+fn rename_files() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    // Base file rename (copy-up first, whiteout the source).
+    fs.rename(&c, ROOT_ID, &cstr("hello.txt"), ROOT_ID, &cstr("greeting.txt"), 0)
+        .unwrap();
+    assert!(lp(&fs, "/hello.txt").is_err());
+    assert_eq!(read_file(&fs, "/greeting.txt").unwrap(), HELLO_CONTENT);
+    // Back again.
+    fs.rename(&c, ROOT_ID, &cstr("greeting.txt"), ROOT_ID, &cstr("hello.txt"), 0)
+        .unwrap();
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), HELLO_CONTENT);
+    // Cross-directory rename into a base dir.
+    fs.rename(&c, ROOT_ID, &cstr("hello.txt"), lp(&fs, "/etc").unwrap().inode, &cstr("h"), 0)
+        .unwrap();
+    assert_eq!(read_file(&fs, "/etc/h").unwrap(), HELLO_CONTENT);
+    assert!(lp(&fs, "/hello.txt").is_err());
+    // Overlay file rename.
+    write_file(&fs, "/tmpf", b"data").unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("tmpf"), ROOT_ID, &cstr("tmpf2"), 0).unwrap();
+    assert_eq!(read_file(&fs, "/tmpf2").unwrap(), b"data");
+    // Rename over an existing file replaces it.
+    write_file(&fs, "/victim", b"old").unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("tmpf2"), ROOT_ID, &cstr("victim"), 0).unwrap();
+    assert_eq!(read_file(&fs, "/victim").unwrap(), b"data");
+    // RENAME_NOREPLACE over an existing path -> EEXIST.
+    write_file(&fs, "/n1", b"1").unwrap();
+    write_file(&fs, "/n2", b"2").unwrap();
+    let err = fs
+        .rename(&c, ROOT_ID, &cstr("n1"), ROOT_ID, &cstr("n2"), libc::RENAME_NOREPLACE)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EEXIST);
+    // File over dir -> EISDIR.
+    let err = fs
+        .rename(&c, ROOT_ID, &cstr("n1"), ROOT_ID, &cstr("bin"), 0)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EISDIR);
+}
+
+#[test]
+fn rename_base_populated_dir_prefix_rule() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    // Shadow one base child before the rename (copy-up write).
+    write_file(&fs, "/etc/issue", b"shadowed\n").unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("etc"), ROOT_ID, &cstr("etc2"), 0).unwrap();
+    // The old name is gone.
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    assert!(!entry_names(&dir_entries(&fs, "/").unwrap()).contains(&b"etc".to_vec()));
+    // The WT shadow moved; the unshadowed base children stay reachable
+    // through the base prefix.
+    assert_eq!(read_file(&fs, "/etc2/issue").unwrap(), b"shadowed\n");
+    assert_eq!(read_file(&fs, "/etc2/motd").unwrap(), MOTD_CONTENT);
+    let link = lp(&fs, "/etc2/hello-link").unwrap();
+    assert_eq!(fs.readlink(&c, link.inode).unwrap(), LINK_TARGET.as_bytes());
+    fs.forget(&c, link.inode, 1);
+    // readdir of the renamed dir merges the prefix.
+    assert_eq!(
+        entry_names(&dir_entries(&fs, "/etc2").unwrap()),
+        vec![b"hello-link".to_vec(), b"issue".to_vec(), b"motd".to_vec()]
+    );
+    // Eviction safety: drop every node under /etc2 and re-resolve — the
+    // base_prefix anchor in the attrs block must rebuild the resolution.
+    // (forget(id, 0) is a no-op count-wise that still triggers the drain
+    // check for the 0-ref nodes plain readdir allocated.)
+    let ids: Vec<u64> = fs
+        .inode_table()
+        .snapshot_all()
+        .iter()
+        .filter(|n| n.id != ROOT_ID)
+        .map(|n| n.id)
+        .collect();
+    for id in ids {
+        let n = fs.inode_table().get(id).unwrap();
+        fs.forget(&c, id, n.nlookup);
+    }
+    assert_eq!(fs.inode_table().len(), 1, "only the root survives");
+    assert_eq!(read_file(&fs, "/etc2/motd").unwrap(), MOTD_CONTENT);
+    assert_eq!(read_file(&fs, "/etc2/issue").unwrap(), b"shadowed\n");
+    // Mutation under the renamed dir materializes at the NEW path.
+    write_file(&fs, "/etc2/motd", b"motd v2\n").unwrap();
+    assert_eq!(read_file(&fs, "/etc2/motd").unwrap(), b"motd v2\n");
+    // ...and the whiteout at the old path still hides the image dir.
+    assert!(lp(&fs, "/etc/motd").is_err());
+    // Nested rename of the renamed dir keeps the original prefix.
+    fs.rename(&c, ROOT_ID, &cstr("etc2"), ROOT_ID, &cstr("etc3"), 0).unwrap();
+    assert_eq!(read_file(&fs, "/etc3/motd").unwrap(), b"motd v2\n");
+    assert_eq!(read_file(&fs, "/etc3/issue").unwrap(), b"shadowed\n");
+    assert!(lp(&fs, "/etc2").is_err());
+}
+
+#[test]
+fn setattr_full_matrix() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/s.txt", b"abcdef").unwrap();
+    let e = lp(&fs, "/s.txt").unwrap();
+    // MODE
+    let mut st = zeroed_stat();
+    st.st_mode = libc::S_IFREG | 0o600;
+    let (out, _) = fs.setattr(&c, e.inode, st, None, SetattrValid::MODE).unwrap();
+    assert_eq!(out.st_mode & 0o777, 0o600);
+    // UID/GID
+    st = zeroed_stat();
+    st.st_uid = 1000;
+    st.st_gid = 1001;
+    let (out, _) = fs
+        .setattr(&c, e.inode, st, None, SetattrValid::UID | SetattrValid::GID)
+        .unwrap();
+    assert_eq!((out.st_uid, out.st_gid), (1000, 1001));
+    // SIZE shrink, then zero-fill extension.
+    st = zeroed_stat();
+    st.st_size = 3;
+    let (out, _) = fs.setattr(&c, e.inode, st, None, SetattrValid::SIZE).unwrap();
+    assert_eq!(out.st_size, 3);
+    assert_eq!(read_file(&fs, "/s.txt").unwrap(), b"abc");
+    st = zeroed_stat();
+    st.st_size = 6;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::SIZE).unwrap();
+    assert_eq!(read_file(&fs, "/s.txt").unwrap(), b"abc\0\0\0");
+    // MTIME explicit.
+    st = zeroed_stat();
+    st.st_mtime = 1_234_567_890;
+    st.st_mtime_nsec = 42;
+    let (out, _) = fs.setattr(&c, e.inode, st, None, SetattrValid::MTIME).unwrap();
+    assert_eq!(out.st_mtime, 1_234_567_890);
+    assert_eq!(out.st_mtime_nsec, 42);
+    // MTIME_NOW.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (out, _) = fs.setattr(&c, e.inode, zeroed_stat(), None, SetattrValid::MTIME_NOW).unwrap();
+    assert!(out.st_mtime >= before);
+    fs.forget(&c, e.inode, 1);
+    // setattr on a BASE file triggers copy-up.
+    let b = lp(&fs, "/etc/motd").unwrap();
+    let mut st = zeroed_stat();
+    st.st_mode = libc::S_IFREG | 0o640;
+    let (out, _) = fs.setattr(&c, b.inode, st, None, SetattrValid::MODE).unwrap();
+    assert_eq!(out.st_mode & 0o777, 0o640);
+    assert_eq!(read_file(&fs, "/etc/motd").unwrap(), MOTD_CONTENT);
+    assert!(fs.working_tree().lookup(b"/etc/motd").is_some(), "copy-up materialized the WT entry");
+    fs.forget(&c, b.inode, 1);
+}
+
+#[test]
+fn xattr_roundtrip_and_reserved_keys() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    // Base fallthrough.
+    match fs.getxattr(&c, e.inode, &cstr("user.agentvfs"), 0).unwrap() {
+        GetxattrReply::Count(n) => assert_eq!(n, 6),
+        _ => panic!("expected Count"),
+    }
+    match fs.getxattr(&c, e.inode, &cstr("user.agentvfs"), 64).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"phase3"),
+        _ => panic!("expected Value"),
+    }
+    match fs.listxattr(&c, e.inode, 1024).unwrap() {
+        ListxattrReply::Names(buf) => {
+            let names: Vec<&[u8]> = buf.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+            assert!(names.contains(&b"user.agentvfs".as_slice()), "got {names:?}");
+        }
+        _ => panic!("expected Names"),
+    }
+    // Write on a base node triggers copy-up; then round-trip.
+    fs.setxattr(&c, e.inode, &cstr("user.new"), b"v1", 0).unwrap();
+    assert!(fs.working_tree().lookup(b"/hello.txt").is_some());
+    match fs.getxattr(&c, e.inode, &cstr("user.new"), 64).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v1"),
+        _ => panic!("expected Value"),
+    }
+    // The copied-up node kept the base xattr.
+    match fs.getxattr(&c, e.inode, &cstr("user.agentvfs"), 64).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"phase3"),
+        _ => panic!("expected Value"),
+    }
+    // XATTR_CREATE / XATTR_REPLACE semantics.
+    let err = fs
+        .setxattr(&c, e.inode, &cstr("user.new"), b"x", libc::XATTR_CREATE as u32)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EEXIST);
+    let err = fs
+        .setxattr(&c, e.inode, &cstr("user.missing"), b"x", libc::XATTR_REPLACE as u32)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::ENODATA);
+    fs.setxattr(&c, e.inode, &cstr("user.new"), b"v2", libc::XATTR_REPLACE as u32)
+        .unwrap();
+    match fs.getxattr(&c, e.inode, &cstr("user.new"), 64).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v2"),
+        _ => panic!("expected Value"),
+    }
+    fs.removexattr(&c, e.inode, &cstr("user.new")).unwrap();
+    let err = fs.getxattr(&c, e.inode, &cstr("user.new"), 64).err().expect("ENODATA");
+    assert_eq!(errno(&err), libc::ENODATA);
+    let err = fs.removexattr(&c, e.inode, &cstr("user.new")).unwrap_err();
+    assert_eq!(errno(&err), libc::ENODATA);
+    // Reserved keys are invisible and untouchable from the guest side.
+    let err = fs.getxattr(&c, e.inode, &cstr("agentvfs.mtime"), 64).err().expect("ENODATA");
+    assert_eq!(errno(&err), libc::ENODATA);
+    let err = fs
+        .setxattr(&c, e.inode, &cstr("agentvfs.mtime"), b"x", 0)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EPERM);
+    match fs.listxattr(&c, e.inode, 4096).unwrap() {
+        ListxattrReply::Names(buf) => {
+            assert!(!buf.windows(9).any(|w| w == b"agentvfs."), "reserved keys leaked: {buf:?}");
+        }
+        _ => panic!("expected Names"),
+    }
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn killpriv_clears_suid_sgid_and_capability() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let (e, h, _, _) = fs
+        .create(
+            &c,
+            ROOT_ID,
+            &cstr("priv"),
+            CreateIn {
+                flags: 0,
+                mode: 0o6777,
+                umask: 0,
+                fuse_flags: 0,
+            },
+        )
+        .unwrap();
+    let h = h.unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    let (st, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(st.st_mode & 0o7777, 0o6777);
+    fs.setxattr(&c, e.inode, &cstr("security.capability"), b"\x01\x02", 0).unwrap();
+    // Any write clears the suid/sgid bits and the capability xattr.
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    let mut r = SliceReader::new(b"x");
+    fs.write(&c, e.inode, h, &mut r, 1, 0, None, false, 0, 0).unwrap();
+    fs.flush(&c, e.inode, h, 0).unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    let (st, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(st.st_mode & 0o6000, 0, "suid/sgid cleared on write");
+    let err = fs
+        .getxattr(&c, e.inode, &cstr("security.capability"), 64)
+        .err()
+        .expect("ENODATA");
+    assert_eq!(errno(&err), libc::ENODATA);
+    // Owner change also clears.
+    let mut st = zeroed_stat();
+    st.st_mode = libc::S_IFREG | 0o4755;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::MODE).unwrap();
+    st = zeroed_stat();
+    st.st_uid = 1000;
+    let (out, _) = fs.setattr(&c, e.inode, st, None, SetattrValid::UID).unwrap();
+    assert_eq!(out.st_mode & 0o6000, 0, "suid/sgid cleared on chown");
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn link_group_semantics() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/a", b"shared").unwrap();
+    let a = lp(&fs, "/a").unwrap();
+    // link() replies with the SAME nodeid (group aliasing).
+    let e = fs.link(&c, a.inode, ROOT_ID, &cstr("b")).unwrap();
+    assert_eq!(e.inode, a.inode);
+    let (st_a, _) = fs.getattr(&c, a.inode, None).unwrap();
+    assert_eq!(st_a.st_nlink, 2);
+    // Write through one name is visible through the other.
+    write_file(&fs, "/b", b"v2").unwrap();
+    assert_eq!(read_file(&fs, "/a").unwrap(), b"v2");
+    assert_eq!(read_file(&fs, "/b").unwrap(), b"v2");
+    // Unlink one member: the group count decrements, content survives.
+    fs.unlink(&c, ROOT_ID, &cstr("a")).unwrap();
+    let (st_b, _) = fs.getattr(&c, a.inode, None).unwrap();
+    assert_eq!(st_b.st_nlink, 1);
+    assert_eq!(read_file(&fs, "/b").unwrap(), b"v2");
+    fs.forget(&c, a.inode, 2);
+    // link() of a base file copies up first (group NOT inherited).
+    let h1 = lp(&fs, "/bin/tool").unwrap();
+    let h2 = fs.link(&c, h1.inode, ROOT_ID, &cstr("tool2")).unwrap();
+    assert_eq!(h2.inode, h1.inode, "copied-up node re-keyed to the group");
+    let (st, _) = fs.getattr(&c, h1.inode, None).unwrap();
+    assert_eq!(st.st_nlink, 2);
+    write_file(&fs, "/tool2", b"tool v2").unwrap();
+    assert_eq!(read_file(&fs, "/bin/tool").unwrap(), b"tool v2");
+    // The image alias diverged at copy-up (documented narrowing): tool-link
+    // still reads base content.
+    assert_eq!(read_file(&fs, "/bin/tool-link").unwrap(), TOOL_CONTENT);
+    fs.unlink(&c, ROOT_ID, &cstr("tool2")).unwrap();
+    let (st, _) = fs.getattr(&c, h1.inode, None).unwrap();
+    assert_eq!(st.st_nlink, 1);
+    fs.forget(&c, h1.inode, 2);
+    // link() of a directory is EPERM.
+    let bin = lp(&fs, "/bin").unwrap();
+    let err = fs.link(&c, bin.inode, ROOT_ID, &cstr("bindir2")).unwrap_err();
+    assert_eq!(errno(&err), libc::EPERM);
+    fs.forget(&c, bin.inode, 1);
+}
+
+#[test]
+fn open_trunc_is_atomic() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/t.txt", b"abcdef").unwrap();
+    let e = lp(&fs, "/t.txt").unwrap();
+    let (h, _, _) = fs
+        .open(&c, e.inode, (libc::O_WRONLY | libc::O_TRUNC) as u32, 0)
+        .unwrap();
+    let h = h.unwrap();
+    // The truncation is visible at open time (ATOMIC_O_TRUNC).
+    let (st, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(st.st_size, 0);
+    let mut r = SliceReader::new(b"z");
+    fs.write(&c, e.inode, h, &mut r, 1, 0, None, false, 0, 0).unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    assert_eq!(read_file(&fs, "/t.txt").unwrap(), b"z");
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn mknod_special_files() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    // fifo
+    let e = fs.mknod(&c, ROOT_ID, &cstr("pipe"), libc::S_IFIFO | 0o644, 0, 0).unwrap();
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFIFO);
+    // char device with rdev
+    let rdev = (1u32 << 8) | 3; // makedev(1,3) in the low encoding
+    let e = fs
+        .mknod(&c, ROOT_ID, &cstr("null0"), libc::S_IFCHR | 0o666, rdev, 0)
+        .unwrap();
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(e.attr.st_rdev as u32, rdev);
+    // regular via mknod
+    let e = fs.mknod(&c, ROOT_ID, &cstr("reg"), libc::S_IFREG | 0o600, 0, 0).unwrap();
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFREG);
+    assert_eq!(read_file(&fs, "/reg").unwrap(), b"");
+    // base fifo is visible with the right type
+    let f = lp(&fs, "/dev/fifo0").unwrap();
+    assert_eq!(f.attr.st_mode & libc::S_IFMT, libc::S_IFIFO);
+    // opening a special file is ENXIO
+    let err = fs.open(&c, f.inode, libc::O_RDONLY as u32, 0).unwrap_err();
+    assert_eq!(errno(&err), libc::ENXIO);
+    fs.forget(&c, f.inode, 1);
+}
+
+#[test]
+fn symlink_create_and_readlink() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = fs.symlink(&c, &cstr("hello.txt"), ROOT_ID, &cstr("rel-link")).unwrap();
+    assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFLNK);
+    assert_eq!(e.attr.st_size, "hello.txt".len() as i64);
+    assert_eq!(fs.readlink(&c, e.inode).unwrap(), b"hello.txt");
+    let err = fs.symlink(&c, &cstr("x"), ROOT_ID, &cstr("rel-link")).unwrap_err();
+    assert_eq!(errno(&err), libc::EEXIST);
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn statfs_and_init_options() {
+    let (_t, fs) = mount("main");
+    let opts = fs.init(fuse_backend_rs::abi::fuse_abi::FsOptions::all()).unwrap();
+    use fuse_backend_rs::abi::fuse_abi::FsOptions;
+    let want = FsOptions::ASYNC_READ
+        | FsOptions::PARALLEL_DIROPS
+        | FsOptions::BIG_WRITES
+        | FsOptions::ATOMIC_O_TRUNC
+        | FsOptions::HANDLE_KILLPRIV
+        | FsOptions::CACHE_SYMLINKS;
+    assert_eq!(opts, want);
+    assert!(!opts.contains(FsOptions::WRITEBACK_CACHE));
+    let st = fs.statfs(&ctx(), ROOT_ID).unwrap();
+    assert_eq!(st.f_namemax, 255);
+    assert!(st.f_blocks > 0);
+}
+
+#[test]
+fn remount_reads_committed_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let fs = mount_at(&store, &cache, "main");
+    write_file(&fs, "/committed.txt", b"v1").unwrap();
+    // Commit: serialize the tree, write objects, advance the ref.
+    let mut written = Vec::new();
+    let root = serialize_working_tree_v2(fs.working_tree(), fs.object_store(), &mut written, None)
+        .expect("serialize");
+    fs.object_store().write_ref("main", &root).expect("write_ref");
+    drop(fs);
+    // Remount: the branch head rebuilds the base map.
+    let fs2 = mount_at(&store, tmp.path().join("cache2").as_path(), "main");
+    assert_eq!(read_file(&fs2, "/committed.txt").unwrap(), b"v1");
+    // Delta over the committed base map.
+    write_file(&fs2, "/committed.txt", b"v2").unwrap();
+    assert_eq!(read_file(&fs2, "/committed.txt").unwrap(), b"v2");
+    // Missing branch = empty tree over the RAFS base.
+    let fs3 = mount_at(&store, tmp.path().join("cache3").as_path(), "no-such-branch");
+    assert!(lp(&fs3, "/committed.txt").is_err());
+    assert_eq!(read_file(&fs3, "/hello.txt").unwrap(), HELLO_CONTENT);
+}
+
+// ---------------------------------------------------------------------------
+// forget-stress: random lookup/forget/readdirplus sequences
+// ---------------------------------------------------------------------------
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+struct Mirror {
+    nlookup: u64,
+    open: u32,
+}
+
+/// A lookup walk that mirrors every ref it takes/drops (lp() hides its
+/// intermediate bookkeeping, which the stress test must account for).
+fn stress_lookup(
+    fs: &AgentVfs,
+    mirror: &mut HashMap<u64, Mirror>,
+    dead: &BTreeSet<u64>,
+    seen: &mut BTreeSet<u64>,
+    path: &str,
+) -> Option<u64> {
+    let c = ctx();
+    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.is_empty() {
+        let e = fs.lookup(&c, ROOT_ID, &cstr(".")).ok()?;
+        assert!(!dead.contains(&e.inode), "nodeid {} reused", e.inode);
+        mirror.entry(e.inode).or_default().nlookup += 1;
+        seen.insert(e.inode);
+        return Some(e.inode);
+    }
+    let mut ino = ROOT_ID;
+    for comp in comps {
+        let e = fs.lookup(&c, ino, &cstr(comp)).ok()?;
+        assert!(!dead.contains(&e.inode), "nodeid {} reused", e.inode);
+        mirror.entry(e.inode).or_default().nlookup += 1;
+        seen.insert(e.inode);
+        if ino != ROOT_ID {
+            fs.forget(&c, ino, 1);
+            let m = mirror.get_mut(&ino).expect("mirrored node");
+            m.nlookup = m.nlookup.saturating_sub(1);
+        }
+        ino = e.inode;
+    }
+    Some(ino)
+}
+
+#[test]
+fn forget_stress_never_underflows_never_reuses_and_drains() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/s0", b"0").unwrap();
+    write_file(&fs, "/s1", b"1").unwrap();
+    let dirs = ["/", "/etc", "/bin", "/dev"];
+    let files = [
+        "/hello.txt",
+        "/etc/issue",
+        "/etc/motd",
+        "/bin/tool",
+        "/bin/tool-link",
+        "/s0",
+        "/s1",
+    ];
+
+    let mut mirror: HashMap<u64, Mirror> = HashMap::new();
+    let mut dead: BTreeSet<u64> = BTreeSet::new();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    mirror.insert(
+        ROOT_ID,
+        Mirror {
+            nlookup: 1,
+            open: 0,
+        },
+    );
+    seen.insert(ROOT_ID);
+    let mut handles: Vec<(u64, u64)> = Vec::new(); // (handle, nodeid)
+    let initial_alloc = fs.inode_table().allocated_count();
+
+    let mut rng = XorShift(0x5eed_5eed_5eed_5eed);
+    for step in 0..6000u64 {
+        match rng.next() % 10 {
+            // lookup, sometimes followed by an immediate forget
+            0..=3 => {
+                let pool: Vec<&str> = dirs.iter().chain(files.iter()).copied().collect();
+                let p = pool[(rng.next() as usize) % pool.len()];
+                if let Some(ino) = stress_lookup(&fs, &mut mirror, &dead, &mut seen, p) {
+                    if ino != ROOT_ID && rng.next().is_multiple_of(2) {
+                        let n = 1 + rng.next() % 3;
+                        fs.forget(&c, ino, n);
+                        let m = mirror.get_mut(&ino).unwrap();
+                        m.nlookup = m.nlookup.saturating_sub(n);
+                    }
+                }
+            }
+            // batch_forget over a random subset (root excepted)
+            4 => {
+                let ids: Vec<u64> = mirror.keys().filter(|id| **id != ROOT_ID).copied().collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let take = 1 + (rng.next() as usize) % ids.len().min(4);
+                let mut reqs = Vec::new();
+                for id in ids.iter().take(take) {
+                    let n = rng.next() % 3;
+                    if n > 0 {
+                        reqs.push((*id, n));
+                        let m = mirror.get_mut(id).unwrap();
+                        m.nlookup = m.nlookup.saturating_sub(n);
+                    }
+                }
+                fs.batch_forget(&c, reqs);
+            }
+            // readdirplus (plus refs taken, releasedir drops the dir handle)
+            5 => {
+                let d = dirs[(rng.next() as usize) % dirs.len()];
+                if let Some(dino) = stress_lookup(&fs, &mut mirror, &dead, &mut seen, d) {
+                    let (h, _) = fs.opendir(&c, dino, 0).unwrap();
+                    let h = h.unwrap();
+                    mirror.get_mut(&dino).unwrap().open += 1;
+                    let mut plus = Vec::new();
+                    fs.readdirplus(&c, dino, h, 0, 0, &mut |_d, e| {
+                        plus.push(e);
+                        Ok(1)
+                    })
+                    .unwrap();
+                    for e in plus {
+                        assert!(!dead.contains(&e.inode), "nodeid {} reused", e.inode);
+                        mirror.entry(e.inode).or_default().nlookup += 1;
+                        seen.insert(e.inode);
+                    }
+                    fs.releasedir(&c, dino, 0, h).unwrap();
+                    mirror.get_mut(&dino).unwrap().open -= 1;
+                }
+            }
+            // open a file (the handle keeps the node alive as a zombie)
+            6 => {
+                let f = files[(rng.next() as usize) % files.len()];
+                if let Some(ino) = stress_lookup(&fs, &mut mirror, &dead, &mut seen, f) {
+                    let (h, _, _) = fs.open(&c, ino, libc::O_RDONLY as u32, 0).unwrap();
+                    handles.push((h.unwrap(), ino));
+                    mirror.get_mut(&ino).unwrap().open += 1;
+                }
+            }
+            // release a random open handle
+            7 => {
+                if !handles.is_empty() {
+                    let i = (rng.next() as usize) % handles.len();
+                    let (h, ino) = handles.swap_remove(i);
+                    fs.release(&c, ino, 0, h, false, false, None).unwrap();
+                    mirror.get_mut(&ino).unwrap().open -= 1;
+                }
+            }
+            // read through a random open handle
+            8 => {
+                if !handles.is_empty() {
+                    let i = (rng.next() as usize) % handles.len();
+                    let (h, ino) = handles[i];
+                    let mut w = VecWriter::default();
+                    fs.read(&c, ino, h, &mut w, 64, 0, None, 0).unwrap();
+                }
+            }
+            // single forget with a saturating random count (root excepted)
+            _ => {
+                let ids: Vec<u64> = mirror.keys().filter(|id| **id != ROOT_ID).copied().collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let id = ids[(rng.next() as usize) % ids.len()];
+                let n = 1 + rng.next() % 4;
+                fs.forget(&c, id, n);
+                let m = mirror.get_mut(&id).unwrap();
+                m.nlookup = m.nlookup.saturating_sub(n);
+            }
+        }
+
+        // Invariants after every op: the table mirrors our ref accounting;
+        // drained nodes are evicted.
+        for n in fs.inode_table().snapshot_all() {
+            let m = mirror.get(&n.id).copied().unwrap_or_default();
+            assert_eq!(
+                (n.nlookup, n.open_handles),
+                (m.nlookup, m.open),
+                "step {step}: nodeid {} mirror mismatch",
+                n.id
+            );
+        }
+        for (id, m) in mirror.iter() {
+            if m.nlookup == 0 && m.open == 0 {
+                assert!(
+                    fs.inode_table().get(*id).is_none(),
+                    "step {step}: drained nodeid {id} still in table"
+                );
+            }
+        }
+        mirror.retain(|id, m| {
+            if *id != ROOT_ID && m.nlookup == 0 && m.open == 0 {
+                dead.insert(*id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    // Drain everything: release all handles, forget every remaining ref.
+    for (h, ino) in handles.drain(..) {
+        fs.release(&c, ino, 0, h, false, false, None).unwrap();
+        mirror.get_mut(&ino).unwrap().open -= 1;
+    }
+    let reqs: Vec<(u64, u64)> = mirror.iter().map(|(id, m)| (*id, m.nlookup)).collect();
+    fs.batch_forget(&c, reqs);
+    assert_eq!(
+        fs.inode_table().len(),
+        0,
+        "the table drains to empty after full forget"
+    );
+    // No nodeid was ever reused: every allocation during the stress was
+    // handed out exactly once. (Baseline is taken after the setup files are
+    // created, since their create/evict cycles also advanced the counter.)
+    assert_eq!(
+        fs.inode_table().allocated_count() - initial_alloc,
+        (seen.len() - 1) as u64,
+        "allocated nodeids == distinct nodeids observed (no reuse)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Model proptest: random op sequences against an in-memory model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum M {
+    File(Vec<u8>),
+    Dir,
+    Link(Vec<u8>),
+    /// Special files (fifo): presence-only for set-equality.
+    Other,
+}
+
+fn base_model() -> BTreeMap<String, M> {
+    let mut m = BTreeMap::new();
+    m.insert("/".to_string(), M::Dir);
+    m.insert("/hello.txt".to_string(), M::File(HELLO_CONTENT.to_vec()));
+    m.insert("/etc".to_string(), M::Dir);
+    m.insert("/etc/issue".to_string(), M::File(ISSUE_CONTENT.to_vec()));
+    m.insert("/etc/motd".to_string(), M::File(MOTD_CONTENT.to_vec()));
+    m.insert(
+        "/etc/hello-link".to_string(),
+        M::Link(LINK_TARGET.as_bytes().to_vec()),
+    );
+    m.insert("/bin".to_string(), M::Dir);
+    m.insert("/bin/tool".to_string(), M::File(TOOL_CONTENT.to_vec()));
+    m.insert("/bin/tool-link".to_string(), M::File(TOOL_CONTENT.to_vec()));
+    m.insert("/dev".to_string(), M::Dir);
+    m.insert("/dev/fifo0".to_string(), M::Other);
+    m
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    CreateFile(u8, Vec<u8>),
+    Write(u8, u8, Vec<u8>),
+    Unlink(u8),
+    Mkdir(u8),
+    Rmdir(u8),
+    Rename(u8, u8),
+    Symlink(u8),
+    MknodFifo(u8),
+}
+
+fn op_strategy() -> impl proptest::strategy::Strategy<Value = Op> {
+    use proptest::prelude::*;
+    prop_oneof![
+        3 => (any::<u8>(), prop::collection::vec(any::<u8>(), 1..24usize))
+            .prop_map(|(a, b)| Op::CreateFile(a, b)),
+        4 => (any::<u8>(), any::<u8>(), prop::collection::vec(any::<u8>(), 1..16usize))
+            .prop_map(|(a, b, c)| Op::Write(a, b, c)),
+        2 => any::<u8>().prop_map(Op::Unlink),
+        1 => any::<u8>().prop_map(Op::Mkdir),
+        1 => any::<u8>().prop_map(Op::Rmdir),
+        2 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| Op::Rename(a, b)),
+        1 => any::<u8>().prop_map(Op::Symlink),
+        1 => any::<u8>().prop_map(Op::MknodFifo),
+    ]
+}
+
+fn model_children(model: &BTreeMap<String, M>, dir: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for p in model.keys() {
+        if p == dir {
+            continue;
+        }
+        let (parent, name) = split_parent(p);
+        if parent == dir && !name.is_empty() {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+fn model_dirs(model: &BTreeMap<String, M>) -> Vec<String> {
+    model
+        .iter()
+        .filter(|(_, v)| **v == M::Dir)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+fn model_files(model: &BTreeMap<String, M>) -> Vec<String> {
+    model
+        .iter()
+        .filter(|(_, v)| matches!(v, M::File(_) | M::Link(_) | M::Other))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+const NAMES: &[&str] = &["a", "b", "c", "d", "e", "f"];
+
+fn write_at(fs: &AgentVfs, path: &str, off: u64, data: &[u8]) {
+    let c = ctx();
+    let e = lp(fs, path).expect("write_at lookup");
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    let mut r = SliceReader::new(data);
+    fs.write(&c, e.inode, h, &mut r, data.len() as u32, off, None, false, 0, 0)
+        .unwrap();
+    fs.flush(&c, e.inode, h, 0).unwrap();
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    fs.forget(&c, e.inode, 1);
+}
+
+fn verify_model(
+    fs: &AgentVfs,
+    model: &BTreeMap<String, M>,
+    gone: &BTreeSet<String>,
+    hist: &[String],
+) {
+    let c = ctx();
+    // readdir set-equality over the merged view for every dir in the model.
+    for d in model_dirs(model) {
+        let entries = dir_entries(fs, &d).unwrap_or_else(|e| panic!("readdir {d}: {e}"));
+        let got: BTreeSet<String> = entries
+            .iter()
+            .map(|(n, _, _)| String::from_utf8_lossy(n).into_owned())
+            .collect();
+        let want = model_children(model, &d);
+        assert_eq!(got, want, "readdir {d}\nops so far:\n  {}", hist.join("\n  "));
+    }
+    // content = last write; symlink targets survive.
+    for (p, v) in model {
+        match v {
+            M::File(content) => {
+                assert_eq!(
+                    read_file(fs, p).unwrap_or_else(|e| panic!("read {p}: {e}\nops so far:\n  {}", hist.join("\n  "))),
+                    *content,
+                    "content of {p}\nops so far:\n  {}",
+                    hist.join("\n  ")
+                );
+            }
+            M::Link(target) => {
+                let e = lp(fs, p).unwrap_or_else(|e| panic!("lookup {p}: {e}"));
+                assert_eq!(fs.readlink(&c, e.inode).unwrap(), *target, "target of {p}");
+                fs.forget(&c, e.inode, 1);
+            }
+            _ => {}
+        }
+    }
+    // lookup-after-remove: every gone path is ENOENT.
+    for p in gone {
+        let e = lp(fs, p).unwrap_err();
+        // Unresolvable is what matters: ENOENT for a missing name, ENOTDIR
+        // when a surviving symlink sits mid-path (the trait-level walk does
+        // not follow links; the kernel would resolve it to ENOENT).
+        assert!(
+            matches!(errno(&e), libc::ENOENT | libc::ENOTDIR | libc::ELOOP),
+            "gone path {p} still resolves (errno {})\nops so far:\n  {}",
+            errno(&e),
+            hist.join("\n  ")
+        );
+    }
+}
+
+fn model_run(ops: Vec<Op>) {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let mut model = base_model();
+    let mut gone: BTreeSet<String> = BTreeSet::new();
+    let mut hist: Vec<String> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::CreateFile(d, bytes) => {
+                let dirs = model_dirs(&model);
+                let parent = &dirs[(*d as usize) % dirs.len()];
+                let name = NAMES[(*d as usize >> 3) % NAMES.len()];
+                let path = format!("{parent}/{name}").replace("//", "/");
+                if model.contains_key(&path) {
+                    continue;
+                }
+                write_file(&fs, &path, bytes).unwrap();
+                hist.push(format!("#{i} CreateFile({path})"));
+                model.insert(path.clone(), M::File(bytes.clone()));
+                gone.remove(&path);
+            }
+            Op::Write(f, off, bytes) => {
+                let files = model_files(&model);
+                if files.is_empty() {
+                    continue;
+                }
+                let path = &files[(*f as usize) % files.len()];
+                let M::File(content) = model[path].clone() else {
+                    continue;
+                };
+                let at = (*off as usize) % (content.len() + 8);
+                hist.push(format!("#{i} Write({path} @{at})"));
+                write_at(&fs, path, at as u64, bytes);
+                let mut c = content;
+                if at + bytes.len() > c.len() {
+                    c.resize(at + bytes.len(), 0);
+                }
+                c[at..at + bytes.len()].copy_from_slice(bytes);
+                model.insert(path.clone(), M::File(c));
+            }
+            Op::Unlink(f) => {
+                let files = model_files(&model);
+                if files.is_empty() {
+                    continue;
+                }
+                let path = files[(*f as usize) % files.len()].clone();
+                let (parent, name) = split_parent(&path);
+                let pino = lp(&fs, &parent).unwrap().inode;
+                fs.unlink(&c, pino, &cstr(name)).unwrap();
+                fs.forget(&c, pino, 1);
+                hist.push(format!("#{i} Unlink({path})"));
+                model.remove(&path);
+                gone.insert(path);
+            }
+            Op::Mkdir(d) => {
+                let dirs = model_dirs(&model);
+                let parent = &dirs[(*d as usize) % dirs.len()];
+                let name = NAMES[(*d as usize >> 3) % NAMES.len()];
+                let path = format!("{parent}/{name}").replace("//", "/");
+                if model.contains_key(&path) {
+                    continue;
+                }
+                let pino = lp(&fs, parent).unwrap().inode;
+                fs.mkdir(&c, pino, &cstr(name), 0o755, 0).unwrap();
+                fs.forget(&c, pino, 1);
+                hist.push(format!("#{i} Mkdir({path})"));
+                model.insert(path.clone(), M::Dir);
+                gone.remove(&path);
+            }
+            Op::Rmdir(d) => {
+                let dirs = model_dirs(&model);
+                let path = dirs[(*d as usize) % dirs.len()].clone();
+                if path == "/" {
+                    continue;
+                }
+                let (parent, name) = split_parent(&path);
+                let pino = lp(&fs, &parent).unwrap().inode;
+                if model_children(&model, &path).is_empty() {
+                    fs.rmdir(&c, pino, &cstr(name)).unwrap();
+                    hist.push(format!("#{i} Rmdir({path})"));
+                    model.remove(&path);
+                    gone.insert(path);
+                } else {
+                    let err = fs.rmdir(&c, pino, &cstr(name)).unwrap_err();
+                    assert_eq!(errno(&err), libc::ENOTEMPTY);
+                }
+                fs.forget(&c, pino, 1);
+            }
+            Op::Rename(a, b) => {
+                let froms: Vec<String> = model
+                    .keys()
+                    .filter(|p| p.as_str() != "/")
+                    .cloned()
+                    .collect();
+                let from = froms[(*a as usize) % froms.len()].clone();
+                let dirs = model_dirs(&model);
+                let parent = dirs[(*b as usize) % dirs.len()].clone();
+                let name = NAMES[(*b as usize >> 3) % NAMES.len()];
+                let to = format!("{parent}/{name}").replace("//", "/");
+                if from == to
+                    || model.contains_key(&to)
+                    || to.starts_with(&format!("{from}/"))
+                    || parent.starts_with(&format!("{from}/"))
+                {
+                    continue;
+                }
+                let (fp, fname) = split_parent(&from);
+                let fpino = lp(&fs, &fp).unwrap().inode;
+                let tpino = lp(&fs, &parent).unwrap().inode;
+                fs.rename(&c, fpino, &cstr(fname), tpino, &cstr(name), 0)
+                    .unwrap_or_else(|e| panic!("rename {from} -> {to}: {e}"));
+                hist.push(format!("#{i} Rename({from} -> {to})"));
+                fs.forget(&c, fpino, 1);
+                fs.forget(&c, tpino, 1);
+                // Move the subtree (dir rename exercises the base-prefix rule).
+                let moves: Vec<(String, M)> = model
+                    .iter()
+                    .filter(|(p, _)| {
+                        p.as_str() == from || p.starts_with(&format!("{from}/"))
+                    })
+                    .map(|(p, v)| (p.clone(), v.clone()))
+                    .collect();
+                for (p, _) in &moves {
+                    model.remove(p);
+                    gone.insert(p.clone());
+                }
+                for (p, v) in moves {
+                    let np = format!("{to}{}", &p[from.len()..]);
+                    model.insert(np.clone(), v);
+                    gone.remove(&np);
+                }
+            }
+            Op::Symlink(d) => {
+                let dirs = model_dirs(&model);
+                let parent = &dirs[(*d as usize) % dirs.len()];
+                let name = NAMES[(*d as usize >> 3) % NAMES.len()];
+                let path = format!("{parent}/{name}").replace("//", "/");
+                if model.contains_key(&path) {
+                    continue;
+                }
+                let pino = lp(&fs, parent).unwrap().inode;
+                fs.symlink(&c, &cstr("target/x"), pino, &cstr(name)).unwrap();
+                fs.forget(&c, pino, 1);
+                hist.push(format!("#{i} Symlink({path})"));
+                model.insert(path.clone(), M::Link(b"target/x".to_vec()));
+                gone.remove(&path);
+            }
+            Op::MknodFifo(d) => {
+                let dirs = model_dirs(&model);
+                let parent = &dirs[(*d as usize) % dirs.len()];
+                let name = NAMES[(*d as usize >> 3) % NAMES.len()];
+                let path = format!("{parent}/{name}").replace("//", "/");
+                if model.contains_key(&path) {
+                    continue;
+                }
+                let pino = lp(&fs, parent).unwrap().inode;
+                fs.mknod(&c, pino, &cstr(name), libc::S_IFIFO | 0o644, 0, 0)
+                    .unwrap();
+                fs.forget(&c, pino, 1);
+                hist.push(format!("#{i} MknodFifo({path})"));
+                model.insert(path.clone(), M::Other);
+                gone.remove(&path);
+            }
+        }
+        verify_model(&fs, &model, &gone, &hist);
+        if i > 1000 {
+            break;
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+    #[test]
+    fn model_proptest(ops in proptest::collection::vec(op_strategy(), 45)) {
+        model_run(ops);
+    }
+}

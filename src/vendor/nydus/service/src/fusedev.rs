@@ -816,6 +816,17 @@ pub fn create_vfs_backend(
             // rafs can be readonly and skip open
             opts.no_open = true;
         }
+        // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs backend type ===
+        FsBackendType::AgentVfs => {
+            // AgentVfs is writable and keeps per-handle staged writes, so
+            // open/opendir must reach the backend (same shape as
+            // passthroughfs). killpriv_v2 matches the advertised
+            // HANDLE_KILLPRIV support.
+            opts.no_open = false;
+            opts.no_opendir = false;
+            opts.killpriv_v2 = true;
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
     };
 
     if !is_fuse && hybrid_mode {

@@ -1,0 +1,539 @@
+//! Inode table: nodeid allocation, identity keys, FORGET refcounting, and the
+//! generation machinery. Phase 3 of the AgentVFS design
+//! (docs/superpowers/specs/2026-07-29-agentvfs-phase3-filesystem-design.md).
+//!
+//! Nodeids are u64 allocated from a monotonic counter starting at 2;
+//! [`ROOT_ID`] = 1 is the mount root. Nodeids are never reused in v1: evicted
+//! entries retire their nodeid. u64 does not wrap in practice; on exhaustion
+//! the table returns EMFILE rather than wrapping.
+//!
+//! Identity keys (one node per *file*, not per *path*):
+//!   - base-backed node            -> [`NodeKey::Base`] (RAFS hardlinks share
+//!     one ino, so image hardlinks alias to one node);
+//!   - overlay node in a link group -> [`NodeKey::OverlayGroup`];
+//!   - other overlay nodes         -> [`NodeKey::Overlay`].
+//!
+//! Refcount discipline: a positive lookup and the create-family replies take
+//! one ref; readdirplus takes one ref per returned child; plain readdir takes
+//! none. `forget` subtracts saturating — a mismatch is logged, never a panic
+//! (the count is guest-controlled). A node is evicted only when
+//! `nlookup == 0 && open_handles == 0`; a forget landing while handles are
+//! open leaves a zombie that the last `release` re-checks.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+use crate::hash::Hash;
+use crate::working_tree::Entry as WtEntry;
+
+/// FUSE root nodeid (`FUSE_ROOT_ID`).
+pub const ROOT_ID: u64 = 1;
+
+/// Identity key of a node (the reverse map), one node per *file*.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKey {
+    /// Base-backed node, keyed by RAFS inode number.
+    Base(u64),
+    /// Overlay node belonging to a hardlink group, keyed by the v2
+    /// link-group id from the attrs side-table.
+    OverlayGroup(Hash),
+    /// Overlay node without a group, keyed by its current path.
+    Overlay(Vec<u8>),
+}
+
+/// Where a node's content and attributes are read from. Flips from `Base` to
+/// `Overlay` in place on copy-up; nodeid and lookup state are preserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Reads go to the RAFS image (by inode number, rename-proof).
+    Base(u64),
+    /// Reads go to the CAS via the WorkingTree entry at `Node::path`.
+    Overlay,
+}
+
+/// One inode-table entry. Cloned freely: the table never hands out references
+/// past its mutex, so every accessor returns an owned snapshot.
+#[derive(Clone, Debug)]
+pub struct Node {
+    /// Nodeid.
+    pub id: u64,
+    /// Identity key (reverse-map index).
+    pub key: NodeKey,
+    /// Current path from the mount root (WorkingTree convention: `/a/b`,
+    /// root `/`). Re-pointed by renames and by fresh alias lookups.
+    pub path: Vec<u8>,
+    /// RAFS-side resolution path: where the base fallback looks this node up
+    /// in the image. Equals `path` except under a renamed base directory,
+    /// where it keeps pointing at the pre-rename location (the base-prefix
+    /// rule; the renamed dir itself anchors its `rafs_path` in the attrs
+    /// side-table so it survives node eviction).
+    pub rafs_path: Vec<u8>,
+    /// Current content source.
+    pub backing: Backing,
+    /// Kernel lookup refs (lookup, readdirplus, create-family replies).
+    pub nlookup: u64,
+    /// Entry generation, started at 1; bumped per the spec's rules (content
+    /// change, attribute change, link-count change, Phase 5 rollback).
+    pub generation: u64,
+    /// Open file/dir handles; keeps deleted-but-open and forget-while-open
+    /// nodes resolvable.
+    pub open_handles: u32,
+    /// Unlinked/replaced while still open or looked up. Deleted nodes are
+    /// dropped from the reverse map (their identity is retired) and stay
+    /// reachable by nodeid only, until both counters drain.
+    pub deleted: bool,
+    /// Snapshot of the last live WorkingTree entry, taken at deletion time.
+    /// Deleted overlay nodes serve getattr/readlink/read-fallback from it
+    /// (their WorkingTree path is tombstoned). `None` for base-backed nodes,
+    /// which read from the immutable image instead.
+    pub deleted_entry: Option<WtEntry>,
+}
+
+#[derive(Default)]
+struct Inner {
+    by_id: HashMap<u64, Node>,
+    by_key: HashMap<NodeKey, u64>,
+    /// Next candidate nodeid. Starts at 2 (root is 1); never decreases.
+    next: u64,
+    /// Total nodes ever allocated, root included. Monotone: the difference
+    /// `allocated - live` counts retired nodeids (no-reuse auditing in the
+    /// forget-stress test).
+    allocated: u64,
+}
+
+/// `HashMap<u64, Node>` + `HashMap<NodeKey, u64>` under one `Mutex` (all
+/// table ops are short; contention is not a Phase 3 concern). Lock order:
+/// the table is always taken *before* WorkingTree and ObjectStore locks, and
+/// table methods never touch the other two, so the order cannot invert.
+pub struct InodeTable {
+    inner: Mutex<Inner>,
+}
+
+impl InodeTable {
+    /// A fresh table holding only the root node (nodeid 1, one lookup ref —
+    /// the kernel owes exactly one forget at unmount).
+    pub fn new(root_rafs_ino: u64) -> Self {
+        let root = Node {
+            id: ROOT_ID,
+            key: NodeKey::Base(root_rafs_ino),
+            path: b"/".to_vec(),
+            rafs_path: b"/".to_vec(),
+            backing: Backing::Base(root_rafs_ino),
+            nlookup: 1,
+            generation: 1,
+            open_handles: 0,
+            deleted: false,
+            deleted_entry: None,
+        };
+        let mut inner = Inner {
+            next: ROOT_ID + 1,
+            allocated: 1,
+            ..Default::default()
+        };
+        inner.by_key.insert(root.key.clone(), ROOT_ID);
+        inner.by_id.insert(ROOT_ID, root);
+        Self {
+            inner: Mutex::new(inner),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().expect("InodeTable mutex poisoned")
+    }
+
+    /// Owned snapshot of a node by nodeid.
+    pub fn get(&self, id: u64) -> Option<Node> {
+        self.lock().by_id.get(&id).cloned()
+    }
+
+    /// Owned snapshot of a node by identity key.
+    pub fn get_by_key(&self, key: &NodeKey) -> Option<Node> {
+        let inner = self.lock();
+        inner
+            .by_key
+            .get(key)
+            .and_then(|id| inner.by_id.get(id))
+            .cloned()
+    }
+
+    /// Get-or-allocate by identity key. On a hit the live node's path is
+    /// re-pointed to the resolution's (`path`, `rafs_path`): for shared
+    /// identities (image hardlinks, link groups) the most recent lookup path
+    /// is the one copy-up must materialize. Deleted nodes are absent from the
+    /// reverse map, so a hit is always a live node. `take_ref` adds one
+    /// kernel lookup ref. Returns `(node, created)`; EMFILE on nodeid
+    /// exhaustion (never wraps).
+    pub fn get_or_alloc(
+        &self,
+        key: NodeKey,
+        path: &[u8],
+        rafs_path: &[u8],
+        backing: Backing,
+        take_ref: bool,
+    ) -> std::io::Result<(Node, bool)> {
+        let mut inner = self.lock();
+        if let Some(id) = inner.by_key.get(&key).copied() {
+            let node = inner.by_id.get_mut(&id).ok_or_else(|| {
+                // Reverse map and forward map disagree — table bug, not
+                // guest-reachable in practice; EIO, never a panic.
+                std::io::Error::from_raw_os_error(libc::EIO)
+            })?;
+            if !node.deleted {
+                node.path = path.to_vec();
+                node.rafs_path = rafs_path.to_vec();
+            }
+            if take_ref {
+                node.nlookup = node.nlookup.saturating_add(1);
+            }
+            return Ok((node.clone(), false));
+        }
+        if inner.next == u64::MAX {
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        let id = inner.next;
+        inner.next += 1;
+        inner.allocated += 1;
+        let node = Node {
+            id,
+            key: key.clone(),
+            path: path.to_vec(),
+            rafs_path: rafs_path.to_vec(),
+            backing,
+            nlookup: u64::from(take_ref),
+            generation: 1,
+            open_handles: 0,
+            deleted: false,
+            deleted_entry: None,
+        };
+        inner.by_key.insert(key, id);
+        inner.by_id.insert(id, node.clone());
+        Ok((node, true))
+    }
+
+    /// One more kernel lookup ref on an existing node (dot-entry lookups).
+    pub fn add_lookup(&self, id: u64) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.nlookup = node.nlookup.saturating_add(1);
+        }
+    }
+
+    /// `forget(ino, n)`: subtract `n` lookup refs (saturating; a mismatch is
+    /// logged, never a panic — the count is guest-controlled), then evict if
+    /// both counters drained.
+    pub fn forget(&self, id: u64, n: u64) {
+        let mut inner = self.lock();
+        let Some(node) = inner.by_id.get_mut(&id) else {
+            // Forget for an unknown/evicted nodeid: guest-controlled, log only.
+            eprintln!("agentvfs: forget for unknown nodeid {id} (n={n})");
+            return;
+        };
+        if node.nlookup < n {
+            eprintln!(
+                "agentvfs: forget underflow on nodeid {id}: nlookup {} < {n}",
+                node.nlookup
+            );
+        }
+        node.nlookup = node.nlookup.saturating_sub(n);
+        Self::evict_if_drained(&mut inner, id);
+    }
+
+    /// One more open handle on the node.
+    pub fn open_handle(&self, id: u64) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.open_handles = node.open_handles.saturating_add(1);
+        }
+    }
+
+    /// One fewer open handle; the last close re-checks eviction (zombie rule).
+    pub fn close_handle(&self, id: u64) {
+        let mut inner = self.lock();
+        let Some(node) = inner.by_id.get_mut(&id) else {
+            return;
+        };
+        if node.open_handles == 0 {
+            eprintln!("agentvfs: release without open on nodeid {id}");
+        }
+        node.open_handles = node.open_handles.saturating_sub(1);
+        Self::evict_if_drained(&mut inner, id);
+    }
+
+    /// Mark a node deleted (unlinked/replaced while open or looked up) and
+    /// retire its identity key from the reverse map; the node stays resolvable
+    /// by nodeid until both counters drain (and is evicted at once when they
+    /// already have). `snapshot` is the last live WorkingTree entry for
+    /// overlay nodes (`None` for base-backed nodes).
+    pub fn mark_deleted(&self, id: u64, snapshot: Option<WtEntry>) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            if node.deleted {
+                return;
+            }
+            node.deleted = true;
+            node.deleted_entry = snapshot;
+            let key = node.key.clone();
+            inner.by_key.remove(&key);
+        }
+        Self::evict_if_drained(&mut inner, id);
+    }
+
+    /// Re-key a live node (copy-up flips `Base` -> `Overlay`; the first
+    /// `link()` moves `Overlay` -> `OverlayGroup`): reverse map updated,
+    /// nodeid and lookup state unchanged.
+    pub fn rekey(&self, id: u64, new_key: NodeKey) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            if node.deleted {
+                return;
+            }
+            let old = std::mem::replace(&mut node.key, new_key.clone());
+            inner.by_key.remove(&old);
+            inner.by_key.insert(new_key, id);
+        }
+    }
+
+    /// Flip the content source in place (copy-up). Nodeid and lookup state
+    /// are preserved; all aliases see the flip.
+    pub fn set_backing(&self, id: u64, backing: Backing) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.backing = backing;
+        }
+    }
+
+    /// Re-point a live node's path (group-member re-pointing after unlink).
+    pub fn update_path(&self, id: u64, new_path: &[u8]) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            if node.deleted {
+                return;
+            }
+            node.path = new_path.to_vec();
+            if let NodeKey::Overlay(_) = node.key {
+                let new_key = NodeKey::Overlay(new_path.to_vec());
+                let old = std::mem::replace(&mut node.key, new_key.clone());
+                inner.by_key.remove(&old);
+                inner.by_key.insert(new_key, id);
+            }
+        }
+    }
+
+    /// Rename: rewrite the path prefix of every live node at or under `from`.
+    /// Identity keys keyed by path are re-keyed; `rafs_path` is deliberately
+    /// NOT rewritten — base content stays at the pre-rename location (the
+    /// base-prefix rule). Generation is not bumped (identity and content are
+    /// unchanged). Returns the number of nodes rewritten.
+    pub fn rewrite_prefix(&self, from: &[u8], to: &[u8]) -> usize {
+        let mut inner = self.lock();
+        let mut moved: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (id, node) in inner.by_id.iter() {
+            if node.deleted {
+                continue;
+            }
+            let suffix = if node.path == from
+                || (node.path.len() > from.len()
+                    && node.path.starts_with(from)
+                    && node.path.get(from.len()) == Some(&b'/'))
+            {
+                Some(&node.path[from.len()..])
+            } else {
+                None
+            };
+            if let Some(suffix) = suffix {
+                let mut new_path = to.to_vec();
+                new_path.extend_from_slice(suffix);
+                moved.push((*id, new_path));
+            }
+        }
+        let count = moved.len();
+        for (id, new_path) in moved {
+            if let Some(node) = inner.by_id.get_mut(&id) {
+                node.path = new_path.clone();
+                if let NodeKey::Overlay(_) = node.key {
+                    let new_key = NodeKey::Overlay(new_path);
+                    let old = std::mem::replace(&mut node.key, new_key.clone());
+                    inner.by_key.remove(&old);
+                    inner.by_key.insert(new_key, id);
+                }
+            }
+        }
+        count
+    }
+
+    /// Generation bump for one node (content/attribute change).
+    pub fn bump_generation(&self, id: u64) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.generation = node.generation.saturating_add(1);
+        }
+    }
+
+    /// Phase 5 hook: bump the generation of every node matching `pred`
+    /// (rollback/branch operations invalidate exactly the entries whose
+    /// content or attributes changed between tree revisions).
+    pub fn bump_generations(&self, pred: &dyn Fn(&Node) -> bool) {
+        let mut inner = self.lock();
+        for node in inner.by_id.values_mut() {
+            if pred(node) {
+                node.generation = node.generation.saturating_add(1);
+            }
+        }
+    }
+
+    /// Live (allocated, not yet evicted) node count.
+    pub fn len(&self) -> usize {
+        self.lock().by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Total nodes ever allocated, root included (monotone; used together
+    /// with `len` by the forget-stress test to prove no nodeid reuse:
+    /// `allocated - len` is exactly the count of retired nodeids).
+    pub fn allocated_count(&self) -> u64 {
+        self.lock().allocated
+    }
+
+    /// All nodes, owned snapshots (tests and diagnostics).
+    pub fn snapshot_all(&self) -> Vec<Node> {
+        self.lock().by_id.values().cloned().collect()
+    }
+
+    /// Drop every node (destroy). Nodeids are not reused afterwards either —
+    /// the counter keeps advancing.
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.by_id.clear();
+        inner.by_key.clear();
+    }
+
+    fn evict_if_drained(inner: &mut Inner, id: u64) {
+        let drained = inner
+            .by_id
+            .get(&id)
+            .map(|n| n.nlookup == 0 && n.open_handles == 0)
+            .unwrap_or(false);
+        if drained {
+            if let Some(node) = inner.by_id.remove(&id) {
+                if !node.deleted {
+                    inner.by_key.remove(&node.key);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlay_key(p: &[u8]) -> NodeKey {
+        NodeKey::Overlay(p.to_vec())
+    }
+
+    #[test]
+    fn root_exists_with_one_ref() {
+        let t = InodeTable::new(42);
+        let root = t.get(ROOT_ID).expect("root");
+        assert_eq!(root.nlookup, 1);
+        assert_eq!(root.generation, 1);
+        assert_eq!(root.backing, Backing::Base(42));
+        assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn alloc_hit_and_forget_eviction() {
+        let t = InodeTable::new(1);
+        let (a, created) = t
+            .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
+            .unwrap();
+        assert!(created);
+        let (b, created) = t
+            .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(a.id, b.id);
+        assert_eq!(t.get(a.id).unwrap().nlookup, 2);
+        t.forget(a.id, 1);
+        assert_eq!(t.get(a.id).unwrap().nlookup, 1);
+        t.forget(a.id, 1);
+        assert!(t.get(a.id).is_none(), "drained node must be evicted");
+        // nodeid retired: next allocation is a fresh id
+        let (c, _) = t
+            .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
+            .unwrap();
+        assert_ne!(c.id, a.id);
+        assert_eq!(t.allocated_count(), 3); // root + a + c (b was a hit)
+    }
+
+    #[test]
+    fn zombie_until_last_handle_closes() {
+        let t = InodeTable::new(1);
+        let (n, _) = t
+            .get_or_alloc(overlay_key(b"/z"), b"/z", b"/z", Backing::Overlay, true)
+            .unwrap();
+        t.open_handle(n.id);
+        t.forget(n.id, 1);
+        assert!(t.get(n.id).is_some(), "forget with open handle keeps zombie");
+        t.close_handle(n.id);
+        assert!(t.get(n.id).is_none(), "last close drains the zombie");
+    }
+
+    #[test]
+    fn mark_deleted_retires_key_but_keeps_node() {
+        let t = InodeTable::new(1);
+        let (n, _) = t
+            .get_or_alloc(overlay_key(b"/d"), b"/d", b"/d", Backing::Overlay, true)
+            .unwrap();
+        t.mark_deleted(n.id, None);
+        assert!(t.get_by_key(&overlay_key(b"/d")).is_none());
+        assert!(t.get(n.id).is_some());
+        // a fresh alloc for the same path gets a new nodeid
+        let (m, created) = t
+            .get_or_alloc(overlay_key(b"/d"), b"/d", b"/d", Backing::Overlay, true)
+            .unwrap();
+        assert!(created);
+        assert_ne!(m.id, n.id);
+    }
+
+    #[test]
+    fn rewrite_prefix_moves_live_nodes_only() {
+        let t = InodeTable::new(1);
+        let (a, _) = t
+            .get_or_alloc(overlay_key(b"/old/f"), b"/old/f", b"/old/f", Backing::Overlay, true)
+            .unwrap();
+        let (b, _) = t
+            .get_or_alloc(
+                NodeKey::Base(9),
+                b"/old/base",
+                b"/old/base",
+                Backing::Base(9),
+                true,
+            )
+            .unwrap();
+        let n = t.rewrite_prefix(b"/old", b"/new");
+        assert_eq!(n, 2);
+        let a = t.get(a.id).unwrap();
+        assert_eq!(a.path, b"/new/f");
+        assert_eq!(a.key, overlay_key(b"/new/f"));
+        let b = t.get(b.id).unwrap();
+        assert_eq!(b.path, b"/new/base");
+        // rafs_path is NOT rewritten: base content stays at the old location
+        assert_eq!(b.rafs_path, b"/old/base");
+        assert_eq!(b.key, NodeKey::Base(9));
+    }
+
+    #[test]
+    fn forget_underflow_saturates_and_logs() {
+        let t = InodeTable::new(1);
+        let (n, _) = t
+            .get_or_alloc(overlay_key(b"/u"), b"/u", b"/u", Backing::Overlay, true)
+            .unwrap();
+        t.forget(n.id, 100); // must not panic
+        assert!(t.get(n.id).is_none());
+        t.forget(9999, 1); // unknown nodeid: log only, no panic
+    }
+}

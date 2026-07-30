@@ -12,14 +12,36 @@ DST=src/vendor/nydus
 INVENTORY=$DST/nydus-files.txt
 PINNED_COMMIT=e3190057422fee17f594bb3a5c10741b45dac6ce
 TESTS_LINK_TARGET=../../../thirdparty/nydus/tests
-CRATES=(api utils rafs storage service upgrade)
+CRATES=(api utils rafs storage service upgrade nydusd)
+UPSTREAM_CRATES=(api utils rafs storage service upgrade)
 ROOT_FILES=(LICENSE-APACHE LICENSE-BSD-3-Clause)
+
+# Vendor-relative -> upstream-relative path mapping for vendored files whose
+# upstream home is not the same relative path. The nydusd package copies its
+# sources from the upstream root package: the bin sources plus the root
+# lib.rs/logger.rs/signal.rs facade they import as `nydus::`, and build.rs.
+declare -A UPSTREAM_PATH_OVERRIDE=(
+  [nydusd/src/main.rs]=src/bin/nydusd/main.rs
+  [nydusd/src/virtiofs.rs]=src/bin/nydusd/virtiofs.rs
+  [nydusd/src/api_server_glue.rs]=src/bin/nydusd/api_server_glue.rs
+  [nydusd/src/lib.rs]=src/lib.rs
+  [nydusd/src/logger.rs]=src/logger.rs
+  [nydusd/src/signal.rs]=src/signal.rs
+  [nydusd/build.rs]=build.rs
+)
+# Vendored files with no upstream counterpart (original files written for the
+# vendored tree): tracked in the inventory but exempt from divergence
+# comparison. nydusd/Cargo.toml is a new, trimmed-down manifest (upstream's
+# root Cargo.toml also covers nydusctl/nydus-image/builder).
+NO_UPSTREAM_COUNTERPART=(nydusd/Cargo.toml)
 
 write_expected_inventory() {
   (
     cd "$SRC"
-    find -L "${CRATES[@]}" -type f -not -path '*/target/*'
+    find -L "${UPSTREAM_CRATES[@]}" -type f -not -path '*/target/*'
     printf '%s\n' "${ROOT_FILES[@]}"
+    printf '%s\n' "${!UPSTREAM_PATH_OVERRIDE[@]}"
+    printf '%s\n' "${NO_UPSTREAM_COUNTERPART[@]}"
   ) | LC_ALL=C sort -u
 }
 
@@ -36,25 +58,28 @@ write_vendor_inventory() {
 # Return success when vendor_path differs from upstream_path only by replacing
 # zero or more contiguous upstream regions with balanced local-change blocks.
 # Consequently every byte outside those blocks must still occur verbatim and
-# in the same order as the pinned upstream file.
+# in the same order as the pinned upstream file. The marker comment prefix is
+# `//` everywhere except TOML manifests, where it is `#`.
 check_marked_divergence() {
   local upstream_path=$1
   local vendor_path=$2
   local rel=$3
+  local prefix=//
+  [[ $rel == *.toml ]] && prefix='#'
 
-  python3 - "$upstream_path" "$vendor_path" "$rel" <<'PY'
+  python3 - "$upstream_path" "$vendor_path" "$rel" "$prefix" <<'PY'
 import pathlib
 import sys
 
-upstream_path, vendor_path, rel = sys.argv[1:]
+upstream_path, vendor_path, rel, prefix = sys.argv[1:]
 upstream = pathlib.Path(upstream_path).read_bytes()
 vendor = pathlib.Path(vendor_path).read_bytes()
 
 if upstream == vendor:
     raise SystemExit(0)
 
-begin = b"// === AGENTVFS LOCAL CHANGE BEGIN:"
-end = b"// === AGENTVFS LOCAL CHANGE END ==="
+begin = f"{prefix} === AGENTVFS LOCAL CHANGE BEGIN:".encode()
+end = f"{prefix} === AGENTVFS LOCAL CHANGE END ===".encode()
 segments = []
 outside = bytearray()
 inside = False
@@ -233,7 +258,12 @@ elif [[ $(readlink "$DST/tests") != "$TESTS_LINK_TARGET" ]]; then
 fi
 
 while IFS= read -r rel; do
-  upstream_path=$SRC/$rel
+  skip=0
+  for f in "${NO_UPSTREAM_COUNTERPART[@]}"; do
+    [[ $rel == "$f" ]] && skip=1
+  done
+  [[ $skip = 1 ]] && continue
+  upstream_path=$SRC/${UPSTREAM_PATH_OVERRIDE[$rel]:-$rel}
   vendor_path=$DST/$rel
   if [[ ! -f $upstream_path || ! -f $vendor_path ]]; then
     continue

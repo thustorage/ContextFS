@@ -846,7 +846,7 @@ concurrency) + 15 in the api crate (parsing/status mapping); full suite 145
 green locally on 2026-07-30. Gate 5 below, including two measured claim
 narrowings recorded in the spec's implementation notes.
 
-### Phase 6 — Sandbox fork (the deliverable)
+### Phase 6 — Sandbox fork (COMPLETE, 2026-07-30)
 
 Decide the track using Phase 0 and Phase 5 evidence, then implement its snapshot
 mechanism:
@@ -857,6 +857,36 @@ mechanism:
   migrate-to-file.
 - **B:** materialize branch state through `block_device` or `block_uffd`;
   present as virtio-blk; test VMM snapshot and fork.
+
+**Track decision (recorded 2026-07-30): A, and it passed.** Q3 dropped its
+snapshot cost to two defaulted trait methods; Gate 5 proved the file-granular
+semantics Track A keeps. One correction to Phase 0's record: the vhost-user
+migration-state interface is tagged in QEMU **v8.2.0**, so the system QEMU
+8.2.2 sufficed — "QEMU 11.0 only required for Phase 6 device state" was wrong.
+One addition to Phase 0's record: QEMU also requires the dirty-logging
+handshake for migration (`LOG_SHMFD` + `VHOST_F_LOG_ALL` +
+`GuestMemoryMmap<BitmapMmapRegion>`) — independent of DEVICE_STATE, missed by
+the spike reading, found by the first Gate 6 run. Track B remains the
+sanctioned fallback; it was not needed.
+
+Status: landed per
+`docs/superpowers/specs/2026-07-30-agentvfs-phase6-sandbox-fork-design.md`.
+`src/agentvfs/` — `save_state`/`restore_state`/`flush_all_dirty` (blob:
+branch, root, mount_time, inode table *verbatim* — generations included, so
+the resumed kernel trusts its caches; handle table id-keyed), and the
+**layered pack store** (`"parent_store"` config key; parent opened read-only;
+owned bytes at the layer boundary; merged-index dedup; child-local refs) —
+the fork topology, since the pack store is strictly single-writer. Vendored
+(marked blocks): `DEVICE_STATE` + the dirty-logging handshake in nydusd's
+backend, `set_device_state_fd`/`check_device_state` with an off-request-path
+transfer thread, nydus-service fd-level save/load helpers. Tests: 156 crate
+(9 `tests/fork.rs` + 2 unit), 925 workspace. Capture is QMP `stop` →
+`migrate file:` (the single snapshot stream carries RAM + the AgentVfs blob —
+the memory↔fs pairing is structural); children boot with identical machine
+config + `-incoming`, restore their tables from the blob, and resume paused.
+Honest accounting, recorded in the spec: children get **full private RAM
+copies** (no stock-QEMU COW memory exists); the dedup claim is the
+filesystem half. Gate 6 below.
 
 Then build fork on top, which is the part neither Nydus nor any VMM provides:
 
@@ -1004,10 +1034,24 @@ Only after Phase 7. Each is a deployment or optimization track:
   stale as anticipated; the narrowed claim stands: **rollback visible to new
   opens within the envelope; re-exec/remap required for running binaries and
   mapped files.**
-- **Gate 6 — Sandbox fork.** *N*-way fork of a running sandbox works on the chosen
-  track: children resume from the parent's memory image, share its filesystem by
-  reference, and observe filesystem state consistent with that memory image. This
-  is the gate the project exists to pass.
+- **Gate 6 — Sandbox fork. PASSED 2026-07-30 (Track A).** *N*=4-way fork of a
+  running sandbox works: children resume from the parent's memory image,
+  share its filesystem by reference, and observe filesystem state consistent
+  with that memory image. `scripts/gate6-fork.sh`, 8 checks, 3 consecutive
+  runs (+1 independent verification): parent snapshot (migrate completed,
+  parent `cont` survives); 4/4 children restore and verify;
+  **memory↔filesystem consistency in all 5 instances** — held-fd read ==
+  fresh-open read == the in-RAM expected bytes of a file written immediately
+  before the boundary; branch isolation (shared pre-fork objects identical
+  across stores, per-instance divergence pairwise distinct);
+  child-failure isolation. Measured: capture 927–945 ms; fork latency
+  (stop → last child verified) 1713–1748 ms; per-child
+  resume-to-first-useful-work 304–371 ms versus Gate 3's ~1.7 s cold boot
+  (~5×); **physical bytes 3.7× below N independent sandboxes** (940,696 B
+  vs 3,496,736 B; child packs ≈ 1/38 of the parent store — children pay
+  only their divergence). Snapshot = full 512 MiB RAM copy (recorded
+  stock-QEMU limitation). Gate 5 re-run after the device-state work: 12/12,
+  no request-path regression.
 - **Gate 7 — Performance.** Two conditions against two baselines; both required.
 
   *Decides the claim*, versus *N* independent sandboxes: fork of the *N*th child
@@ -1082,8 +1126,8 @@ spike (boot / staleness envelope)                 [done]
   -> impl FileSystem: inode table, resolution order, one nydusd [done]
   -> boot + mutate + durability contract          [done]
   -> control plane + live rollback                [done]
-  -> SANDBOX FORK (memory + filesystem)   <-- the deliverable
-  -> performance gate
+  -> SANDBOX FORK (memory + filesystem)           [done — Track A; the deliverable]
+  -> performance gate                     <-- next
   -> dragonfly (config)
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```

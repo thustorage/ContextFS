@@ -716,7 +716,17 @@ Deliverable: both backends pass the existing conformance and property tests
 unchanged; commit, rollback, and fork are offset operations; the crash matrix
 (kill at each append point) is verified by fault-injection tests.
 
-### Phase 3 — `impl FileSystem for AgentVfs`
+**Landed 2026-07-29** (spec `docs/superpowers/specs/2026-07-29-agentvfs-single-file-cas-design.md`):
+`src/agentvfs/src/pack_store.rs` (pack engine: records, recovery, refs,
+compaction) behind `enum Backend` dispatch in `src/agentvfs/src/object_store.rs`
+(no public signature changes; `BlobHandle` gained `payload_offset`). Tests:
+`src/agentvfs/tests/pack_store.rs` (unit + the 7-case crash matrix + the O(1)
+commit/rollback/fork microbenchmark) and `src/agentvfs/tests/pack_conformance.rs`
+(dual-backend root-hash equality against `cas-digest`, proptest oracle). The
+dispatch is an enum, not a trait — the "pluggable storage trait" narrowed to
+`Backend::{Dir, Pack}` per the spec.
+
+### Phase 3 — `impl FileSystem for AgentVfs` (COMPLETE, 2026-07-29)
 
 Inode table with generation and FORGET refcounting; handle table; the three-level
 resolution order; base reads via `BlobDevice` (the `rafs_smoke.rs` recipe:
@@ -742,7 +752,19 @@ explicitly from the start rather than inheriting defaults.
 Deliverable: unit-testable filesystem operations without mounting anything, plus
 a guest that mounts and reads a RAFS base through the AgentVFS layer.
 
-### Phase 4 — Boot and mutate
+Status: landed per `docs/superpowers/specs/2026-07-29-agentvfs-phase3-filesystem-design.md`.
+`src/agentvfs/src/{vfs,inode_table}.rs` — full `FileSystem` impl (read +
+mutation), nodeids never reused, generation bump rules as above, explicit 1 s
+timeout defaults from `AgentVfsMountConfig`. Vendored: `src/vendor/nydus/nydusd/`
+(one daemon), `FsBackendType::AgentVfs`, factory branch — all in marked blocks,
+sync checker green. Tests: 122 in `cargo test -p agentvfs` (25 vfs integration +
+model proptest + 6000-op forget-stress, table drains, no reuse). Gate 2 guest
+run below. Notable as-implemented deviations are recorded in the spec's
+implementation notes (mtime/base_prefix/opacity carried as reserved attrs-block
+keys; copy-up re-keys `Base(ino) → Overlay(path)`; `BackendFileSystem` impl
+required by fuse-backend-rs 0.14).
+
+### Phase 4 — Boot and mutate (COMPLETE, 2026-07-29)
 
 Boot a minimal guest from the layer. Then implement and test mutation in
 increasing scope: metadata and small files; executable replacement; source
@@ -758,6 +780,20 @@ is a contractual decision, deferred until the contract exists.
 Deliverable: boot-to-first-command measurements; a read/write workload with
 explicit crash and restart results; the documented tmpfs/devtmpfs/procfs/sysfs
 path list.
+
+Status: landed per `docs/superpowers/specs/2026-07-29-agentvfs-phase4-durability-design.md`.
+The contract is three tiers — Visible (flush/release), Durable bytes (guest
+fsync/O_SYNC → pack fsync), Committed (checkpoint = serialize + `write_ref`;
+triggers: SIGTERM, SIGUSR1, optional interval) — with `WRITEBACK_CACHE` off.
+`AgentVfs::commit()`, Tier-2 fsync, O_SYNC inline persist, bounded daemon
+shutdown (2 s watchdog), and `store_dump` are in. The gate process caught and
+fixed two real bugs: sparse-delta serialization lost every mutation under a
+base directory at commit (fixed by chain-complete `ensure_ancestors` synthesis
+with `agentvfs.virtual` markers), and nydusd would not exit on SIGTERM with a
+live or absent frontend (upstream `VirtiofsDaemon::wait()`; bounded in a
+marked block). Known v1 cost, measured: staged whole-file writes peaked at
+VmHWM 2.66 GB for one 512 MiB file (~5×) — Phase 8 chunking is the fix.
+133 tests green; gate runs below.
 
 ### Phase 5 — Control plane and live rollback
 
@@ -906,11 +942,28 @@ Only after Phase 7. Each is a deployment or optimization track:
   reading the Rust v2 store; full `cargo test -p agentvfs` green). Tree hashes
   are storage-layout-independent: the Phase 2.5 single-file backend conforms
   through the same oracle.
-- **Gate 2 — Read path.** Guest reads a RAFS base through the AgentVFS layer;
-  lookup, attributes, traversal, symlinks, executables, repeated opens correct.
-- **Gate 3 — Boot.** Minimal guest boots and runs a command from the layer.
-- **Gate 4 — Mutation and durability.** Writes, renames, checkpoints, restart,
-  and crash behaviour match the declared contract.
+- **Gate 2 — Read path. PASSED 2026-07-29.** Guest reads a RAFS base through the
+  AgentVFS layer (`scripts/gate2-readpath.sh`, three consecutive runs): mount,
+  full-tree listing (3,457 entries), hardlinks (`links=2`), symlinks, FIFO/unix
+  socket types, loader exec, sha256 equality with the host originals, `user.*`
+  xattr — plus a mutation smoke (guest write → re-read → payload present in
+  `data.pack`). 11/11 checks.
+- **Gate 3 — Boot. PASSED 2026-07-29.** Guest root *is* the layer:
+  `scripts/gate3-boot.sh` switch_roots into the AgentVFS mount, all 10
+  pseudo-fs mounts land, `/bin/bash` runs via the normal loader path.
+  Boot-to-first-command: 1799/1745/1689 ms over 3 consecutive runs (18/18
+  checks).
+- **Gate 4 — Mutation and durability. PASSED 2026-07-29.** Behaviour matches
+  the declared three-tier contract. `scripts/gate4-mutate.sh` (7 rungs +
+  checkpoint): metadata burst, executable replacement (V1→V2 through copy-up
+  + commit), 1,027-entry archive extraction, build-like mix, sqlite 10k rows
+  with guest `integrity_check ok`, 512 MiB large file, sparse-beyond-1 GiB
+  rejected `EFBIG` as designed, random writes sha256-verified.
+  `scripts/gate4-durability.sh` (6 rows): kill -9 during load → tree == last
+  checkpoint; kill -9 after fsync → file absent, bytes in orphan list
+  (Tier 2 ≠ Tier 3, demonstrated); SIGTERM → checkpoint + exit; SIGUSR1
+  boundary exact; kill during checkpoint loop → ref consistent; sqlite
+  integrity in a fresh guest.
 - **Gate 5 — Live rollback.** Host-initiated rollback is visible and safe to a
   running guest, or the degraded claim is recorded.
 - **Gate 6 — Sandbox fork.** *N*-way fork of a running sandbox works on the chosen

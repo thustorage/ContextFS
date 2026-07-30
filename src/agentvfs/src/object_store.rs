@@ -62,6 +62,17 @@ pub struct ObjectStore {
     /// object_store.h:157-158 — blob sizes are immutable per content hash.
     size_cache: RwLock<HashMap<Hash, u64>>,
     backend: Backend,
+    /// Phase 6 fork layering: the read-only lower layer (the parent's pack
+    /// store). Reads (objects, blobs, size lookups, `object_exists`) consult
+    /// it on a miss in this store — by delegating the whole call, so a
+    /// `BlobHandle`/`payload_offset` pair always stays within one backend
+    /// (owned bytes cross the boundary; no cross-layer handles). Writes,
+    /// fsyncs, the pending set, and ALL ref operations stay strictly local
+    /// to this store; only the dedup hash-hit check looks into the parent
+    /// (a parent hit means no child append). Safe while the parent keeps
+    /// appending: objects are immutable and content-addressed, so this
+    /// store's open-time index snapshot of the parent never goes stale.
+    parent: Option<std::sync::Arc<ObjectStore>>,
 }
 
 /// Storage-engine dispatch (spec: Dispatch). `ObjectStore` keeps its name
@@ -81,6 +92,7 @@ impl ObjectStore {
             pending: Mutex::new(BTreeSet::new()),
             size_cache: RwLock::new(HashMap::new()),
             backend: Backend::Dir,
+            parent: None,
         }
     }
 
@@ -92,7 +104,42 @@ impl ObjectStore {
             pending: Mutex::new(BTreeSet::new()),
             size_cache: RwLock::new(HashMap::new()),
             backend: Backend::Pack(PackStore::new(root)),
+            parent: None,
         }
+    }
+
+    /// Phase 6 fork layering: a child pack store at `root` whose reads fall
+    /// through to `parent` on a miss. The child is an ordinary single-writer
+    /// pack store (`init_layout` still applies); the parent is only ever
+    /// read. Reads resolve through the layer that owns the object (whole-call
+    /// delegation, recursively); writes never delegate, and the dedup check
+    /// consults the merged view so content the parent already holds is never
+    /// re-appended to the child. Refs are strictly child-local. `compact()`
+    /// on a layered child is refused (cross-layer GC is future work — the
+    /// recorded caveat: never compact the parent while children live).
+    pub fn new_pack_layered(root: &Path, parent: ObjectStore) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            pending: Mutex::new(BTreeSet::new()),
+            size_cache: RwLock::new(HashMap::new()),
+            backend: Backend::Pack(PackStore::new(root)),
+            parent: Some(std::sync::Arc::new(parent)),
+        }
+    }
+
+    /// Phase 6: open an existing pack store read-only, for use as the parent
+    /// layer of `new_pack_layered`. No create, no append, no recovery
+    /// truncate (PackStore::open_read_only); every write/fsync/ref mutation
+    /// on the returned store fails. Reads behave exactly like a
+    /// writer-opened store's, frozen at the open-time consistent prefix.
+    pub fn new_pack_read_only(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            pending: Mutex::new(BTreeSet::new()),
+            size_cache: RwLock::new(HashMap::new()),
+            backend: Backend::Pack(PackStore::open_read_only(root)?),
+            parent: None,
+        })
     }
 
     pub fn init_layout(&self) -> Result<()> {
@@ -181,9 +228,18 @@ impl ObjectStore {
     }
 
     pub fn open_blob(&self, hash: &Hash) -> Result<BlobHandle> {
-        match &self.backend {
+        let own = match &self.backend {
             Backend::Dir => self.open_blob_dir(hash),
             Backend::Pack(p) => p.open_blob(hash),
+        };
+        // Layered read: delegate the WHOLE call on a miss, so the returned
+        // handle (fd + payload_offset) always stays within one backend.
+        match own {
+            Err(e) if is_miss(&e) => match &self.parent {
+                Some(parent) => parent.open_blob(hash),
+                None => Err(e),
+            },
+            other => other,
         }
     }
 
@@ -275,11 +331,13 @@ impl ObjectStore {
     }
 
     pub fn object_exists(&self, hash: &Hash) -> bool {
-        match &self.backend {
+        let own = match &self.backend {
             // object_store.cpp:481-484: exists with error_code (swallows ec).
             Backend::Dir => std::fs::exists(self.object_path(hash)).unwrap_or(false),
             Backend::Pack(p) => p.object_exists(hash),
-        }
+        };
+        // Layered read: the merged view (recursively).
+        own || self.parent.as_ref().is_some_and(|p| p.object_exists(hash))
     }
 
     /// Drains the pending set (checkpoint path); the only way to clear it.
@@ -484,7 +542,10 @@ impl ObjectStore {
     /// Mark-and-copy compaction (pack backend only; spec: GC = compaction).
     /// Quiesced, offline: the pending set must be empty, so run it right
     /// after a checkpoint. The directory backend reclaims with
-    /// `remove_object_if_older_than` instead.
+    /// `remove_object_if_older_than` instead. Refused on a layered child:
+    /// compaction rewrites the pack files, which would break the read-only
+    /// snapshots living children/parents hold (cross-layer GC is future
+    /// work — the recorded Phase 6 caveat).
     pub fn compact(&self) -> Result<()> {
         match &self.backend {
             Backend::Dir => Err(CasError::InvalidInput(
@@ -493,6 +554,13 @@ impl ObjectStore {
                     .into(),
             )),
             Backend::Pack(p) => {
+                if self.parent.is_some() {
+                    return Err(CasError::InvalidInput(
+                        "compact on a layered child store is refused: the parent \
+                         layer's objects are shared (cross-layer GC is future work)"
+                            .into(),
+                    ));
+                }
                 let lk = self
                     .pending
                     .lock()
@@ -545,6 +613,14 @@ impl ObjectStore {
             Backend::Dir => self.write_object_dir(tag, body),
             Backend::Pack(p) => {
                 let hash = object_hash(tag, body);
+                // Layered dedup: a parent-layer hit means NO child append
+                // (spec: writes consult the merged index; the read-only
+                // parent's open-time snapshot can never go stale).
+                if let Some(parent) = &self.parent {
+                    if parent.object_exists(&hash) {
+                        return Ok(hash);
+                    }
+                }
                 let mut lk = self
                     .pending
                     .lock()
@@ -623,9 +699,18 @@ impl ObjectStore {
     }
 
     fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
-        match &self.backend {
+        let own = match &self.backend {
             Backend::Dir => self.read_object_dir(tag, hash),
             Backend::Pack(p) => p.read_object(tag, hash),
+        };
+        // Layered read: on a miss, delegate the whole call to the parent
+        // (recursively) — owned bytes cross the boundary, never handles.
+        match own {
+            Err(e) if is_miss(&e) => match &self.parent {
+                Some(parent) => parent.read_object(tag, hash),
+                None => Err(e),
+            },
+            other => other,
         }
     }
 
@@ -672,6 +757,18 @@ impl ObjectStore {
         let objects = std::fs::File::open(&objects_dir)?;
         objects.sync_all()?;
         Ok(())
+    }
+}
+
+/// True when `e` is a clean "object absent" report — the one case a layered
+/// store delegates a read to its parent. Pack misses are `Missing`; the
+/// directory backend reports them as `Io(NotFound)` (parent layering is a
+/// pack-store feature today, but the delegation stays backend-agnostic).
+fn is_miss(e: &CasError) -> bool {
+    match e {
+        CasError::Missing(_) => true,
+        CasError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
     }
 }
 

@@ -29,6 +29,11 @@
 //! data_sync_offset means the storage stack violated the ordering rule and
 //! is `Corrupt` — continuing would invent state.
 //!
+//! Phase 6 adds a read-only open mode (`open_read_only`) for the lower layer
+//! of a forked child's layered store: same scan, but no create, no append
+//! handles, and no truncate — the store may stay another live store's
+//! single-writer append target while this snapshot serves reads.
+//!
 //! Locking: the owning ObjectStore's pending mutex serializes all appends;
 //! mutating PackStore methods take the caller's pending guard as proof.
 //! Internal lock order: pending → append → read.
@@ -108,7 +113,7 @@ fn lock_poisoned(name: &str) -> CasError {
 }
 
 fn not_initialized() -> CasError {
-    CasError::InvalidInput("pack store not initialized (call init_layout)".into())
+    CasError::InvalidInput("pack store not initialized (init_layout) or opened read-only".into())
 }
 
 /// blake3(bytes)[..8] as u64 LE — the record checksum (spec: the store's
@@ -320,6 +325,20 @@ struct RecoveredState {
 /// Open-path recovery (spec: Recovery). Both files' magics are already
 /// validated by the caller. Truncates both files to the consistent prefix.
 fn recover(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState> {
+    let recovered = scan_consistent_prefix(data, meta)?;
+    // Truncate crash garbage. The removed bytes were never fsynced, so no
+    // fsync is owed here; the next checkpoint covers the kept prefix.
+    data.set_len(recovered.data_len)?;
+    meta.set_len(recovered.meta_len)?;
+    Ok(recovered)
+}
+
+/// The scan half of recovery, shared with the read-only open: both files are
+/// scanned to their last consistent prefix exactly as `recover` does, but
+/// nothing is truncated (a read-only opener cannot, and must not: the file
+/// may be another live store's append target). Returns the recovered
+/// index/heads and the trusted extents.
+fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState> {
     let data_file_len = data.metadata()?.len();
     let meta_file_len = meta.metadata()?.len();
 
@@ -402,11 +421,6 @@ fn recover(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState>
         }
         kept_end = end;
     }
-
-    // 5. Truncate crash garbage. The removed bytes were never fsynced, so no
-    //    fsync is owed here; the next checkpoint covers the kept prefix.
-    data.set_len(d1)?;
-    meta.set_len(kept_end)?;
 
     Ok(RecoveredState {
         index,
@@ -513,6 +527,61 @@ impl PackStore {
             meta_len: recovered.meta_len,
         });
         Ok(())
+    }
+
+    /// Phase 6: open an EXISTING pack store read-only — the lower layer of a
+    /// forked child's layered store (spec: Layered store). No `create_dir_all`,
+    /// no append-mode handles, no recovery-truncate: the index and heads are
+    /// built by scanning to the meta.log prefix exactly like `init_layout`'s
+    /// recovery, but the files are never modified (the store may be another
+    /// live single-writer store's append target; append-only means the
+    /// offsets frozen into this snapshot never move). Every mutating call on
+    /// the returned store fails `not_initialized`. A missing store, a bad
+    /// version/magic, or corruption inside the fsynced region fails the open.
+    pub(crate) fn open_read_only(root: &Path) -> Result<PackStore> {
+        let store = PackStore::new(root);
+        store.init_layout_read_only()?;
+        Ok(store)
+    }
+
+    /// The read-only half of `init_layout` (see `open_read_only`): validate
+    /// the layout, scan to the consistent prefix, install the read state.
+    /// The append state stays `None` forever.
+    fn init_layout_read_only(&self) -> Result<()> {
+        // No create_dir_all, no create: every file must already exist.
+        let content = std::fs::read(self.root.join("version"))?;
+        if content != PACK_VERSION {
+            return Err(CasError::InvalidInput(format!(
+                "store root '{}' is not a pack-layout store (version: {})",
+                self.root.display(),
+                String::from_utf8_lossy(&content[..content.len().min(16)])
+            )));
+        }
+        let data = self.open_existing_read_only(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
+        let meta = self.open_existing_read_only(META_LOG_FILE, META_FILE_MAGIC)?;
+        // The scan half of recovery only: a torn tail simply ends the prefix
+        // here (nothing is truncated away).
+        let recovered = scan_consistent_prefix(&data, &meta)?;
+        let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+        wr.index = recovered.index;
+        wr.heads = recovered.heads;
+        wr.data = Some(data);
+        Ok(())
+    }
+
+    /// Open an existing pack file read-only, validating its magic. Missing
+    /// files and bad magic fail the open.
+    fn open_existing_read_only(&self, name: &str, magic: &[u8; 8]) -> Result<std::fs::File> {
+        let path = self.root.join(name);
+        let f = std::fs::OpenOptions::new().read(true).open(&path)?;
+        let mut buf = [0u8; MAGIC_LEN as usize];
+        match f.read_exact_at(&mut buf, 0) {
+            Ok(()) if &buf == magic => Ok(f),
+            _ => Err(CasError::Corrupt(format!(
+                "{}: bad magic (not a pack file)",
+                path.display()
+            ))),
+        }
     }
 
     /// Open an existing pack file (validating its magic) or create it with

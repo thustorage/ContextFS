@@ -21,12 +21,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::attrs::read_link_group;
 use crate::error::{CasError, Result};
 use crate::hash::{Hash, ZERO_HASH};
 use crate::object_store::ObjectStore;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum EntryKind {
     Blob = 0,
@@ -48,7 +50,10 @@ pub enum EntryKind {
 /// everywhere, and the brief's verbatim test uses `Entry` values by value
 /// twice (insert into the tree, then into the model). Without `Copy` the
 /// test does not compile. See task-8 report for the full deviation note.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Serde (Phase 6): an inode-table node's `deleted_entry` snapshot rides the
+/// fork state blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub kind: EntryKind,
     pub hash: Hash,

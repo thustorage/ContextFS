@@ -14,6 +14,11 @@ use fuse_backend_rs::api::{server::Server, Vfs};
 use fuse_backend_rs::transport::{FsCacheReqHandler, Reader, VirtioFsWriter};
 use vhost::vhost_user::{message::*, Backend, Listener};
 use vhost_user_backend::bitmap::BitmapReplace;
+// === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging for migration (Phase 6) ===
+// The replaceable per-region dirty bitmap the crate's `set_log_base`
+// installs when QEMU sends SET_LOG_BASE (LOG_SHMFD).
+use vhost_user_backend::bitmap::BitmapMmapRegion;
+// === AGENTVFS LOCAL CHANGE END ===
 use vhost_user_backend::{
     VhostUserBackend, VhostUserBackendMut, VhostUserDaemon, VringMutex, VringState, VringT,
 };
@@ -36,6 +41,12 @@ use nydus::{Error, FsBackendCollection, FsBackendMountCmd, FsService, Result};
 use nydus_api::BuildTimeInfo;
 
 const VIRTIO_F_VERSION_1: u32 = 32;
+// === AGENTVFS LOCAL CHANGE BEGIN: advertise VHOST_F_LOG_ALL (Phase 6) ===
+// Vhost feature bit 26 (linux/vhost.h `VHOST_F_LOG_ALL`): the backend
+// marks the pages it dirties in the frontend's shared migration log.
+// QEMU refuses migration of a vhost device whose features lack it.
+const VHOST_F_LOG_ALL: u32 = 26;
+// === AGENTVFS LOCAL CHANGE END ===
 const QUEUE_SIZE: usize = 1024;
 const NUM_QUEUES: usize = 2;
 
@@ -48,10 +59,23 @@ const REQ_QUEUE_EVENT: u16 = 1;
 
 type VhostUserBackendResult<T> = std::io::Result<T>;
 
+// === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+/// The daemon's guest-memory flavor (upstream: `GuestMemoryMmap` with the
+/// default unit bitmap): the mmap carries the replaceable per-region dirty
+/// bitmap the crate's `set_log_base` installs for migration (LOG_SHMFD).
+/// Type-level only — the `Server`/`process_queue` paths are generic over
+/// the memory type.
+type AgentVfsMmap = GuestMemoryMmap<BitmapMmapRegion>;
+type AgentVfsGuestMem = GuestMemoryAtomic<AgentVfsMmap>;
+// === AGENTVFS LOCAL CHANGE END ===
 struct VhostUserFsBackend {
     event_idx: bool,
     kill_evt: (EventConsumer, EventNotifier),
-    mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
+    // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+    // Guest memory carries the replaceable dirty bitmap (upstream: the
+    // default unit bitmap) so SET_LOG_BASE can install the mmap'd log.
+    mem: Option<AgentVfsGuestMem>,
+    // === AGENTVFS LOCAL CHANGE END ===
     server: Arc<Server<Arc<Vfs>>>,
     // handle request from slave to master
     vu_req: Option<Backend>,
@@ -60,14 +84,23 @@ struct VhostUserFsBackend {
 impl VhostUserFsBackend {
     // There's no way to recover if error happens during processing a virtq, let the caller
     // to handle it.
-    fn process_queue(&mut self, vring_state: &mut MutexGuard<VringState>) -> std::io::Result<bool> {
+    // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+    // Signature re-wrapped so the vring state can carry the
+    // bitmap-carrying guest memory (upstream: `MutexGuard<VringState>`).
+    fn process_queue(
+        &mut self,
+        vring_state: &mut MutexGuard<VringState<AgentVfsGuestMem>>,
+    ) -> std::io::Result<bool> {
+    // === AGENTVFS LOCAL CHANGE END ===
         let mut used_any = false;
         let guest_mem = match &self.mem {
             Some(m) => m,
             None => return Err(Error::QueueMemoryUnset.into()),
         };
 
-        let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>> = vring_state
+        // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+        let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>> = vring_state
+        // === AGENTVFS LOCAL CHANGE END ===
             .get_queue_mut()
             .iter(guest_mem.memory())
             .map_err(|_| Error::IterateQueue)?
@@ -122,12 +155,36 @@ impl VhostUserFsBackend {
     }
 }
 
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+/// Phase 6 (Track A) vhost-user device-state bookkeeping: the mounted Vfs
+/// (stashed at construction, before it moves into `Server::new`) and the
+/// slot recording the transfer thread's outcome, consumed by
+/// `check_device_state`.
+struct DeviceStateTransfer {
+    vfs: Arc<Vfs>,
+    outcome: Mutex<Option<thread::JoinHandle<VhostUserBackendResult<()>>>>,
+}
+// === AGENTVFS LOCAL CHANGE END ===
 struct VhostUserFsBackendHandler {
-    backend: Mutex<VhostUserFsBackend>,
+    // === AGENTVFS LOCAL CHANGE BEGIN: share the drain mutex with the transfer thread (Phase 6) ===
+    // Arc (upstream: bare Mutex) so the spawned device-state transfer
+    // thread can hold the same in-flight-FUSE drain mutex across the
+    // save/load. `Arc<Mutex<_>>` derefs to `Mutex<_>`, so every other use
+    // site (`self.backend.lock().unwrap()`) is unchanged.
+    backend: Arc<Mutex<VhostUserFsBackend>>,
+    // === AGENTVFS LOCAL CHANGE END ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+    device_state: DeviceStateTransfer,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 impl VhostUserFsBackendHandler {
     fn new(vfs: Arc<Vfs>) -> std::io::Result<Self> {
+        // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+        // Stash a clone for the device-state transfer thread before `vfs`
+        // moves into `Server::new` below.
+        let device_state_vfs = vfs.clone();
+        // === AGENTVFS LOCAL CHANGE END ===
         let backend = VhostUserFsBackend {
             event_idx: false,
             kill_evt: vmm_sys_util::event::new_event_consumer_and_notifier(
@@ -140,14 +197,31 @@ impl VhostUserFsBackendHandler {
         };
 
         Ok(VhostUserFsBackendHandler {
-            backend: Mutex::new(backend),
+            // === AGENTVFS LOCAL CHANGE BEGIN: share the drain mutex with the transfer thread (Phase 6) ===
+            backend: Arc::new(Mutex::new(backend)),
+            // === AGENTVFS LOCAL CHANGE END ===
+            // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+            device_state: DeviceStateTransfer {
+                vfs: device_state_vfs,
+                outcome: Mutex::new(None),
+            },
+            // === AGENTVFS LOCAL CHANGE END ===
         })
     }
 }
 
 impl VhostUserBackendMut for VhostUserFsBackendHandler {
-    type Bitmap = ();
-    type Vring = VringMutex;
+    // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+    // The replaceable mmap'd dirty bitmap installed by SET_LOG_BASE
+    // (upstream: `()` — its replace() panics once LOG_SHMFD is set).
+    type Bitmap = BitmapMmapRegion;
+    // === AGENTVFS LOCAL CHANGE END ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+    // Vrings over the bitmap-carrying guest memory (upstream: the
+    // default-parameter `VringMutex`, which is `VringT` only for the unit
+    // bitmap).
+    type Vring = VringMutex<AgentVfsGuestMem>;
+    // === AGENTVFS LOCAL CHANGE END ===
 
     fn num_queues(&self) -> usize {
         NUM_QUEUES
@@ -158,14 +232,28 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
     }
 
     fn features(&self) -> u64 {
+        // === AGENTVFS LOCAL CHANGE BEGIN: advertise VHOST_F_LOG_ALL (Phase 6) ===
+        // VHOST_F_LOG_ALL (bit 26) added to the upstream set: QEMU's
+        // `vhost_dev_check_migration_state` refuses migration without it.
         1 << VIRTIO_F_VERSION_1
             | 1 << VIRTIO_RING_F_INDIRECT_DESC
             | 1 << VIRTIO_RING_F_EVENT_IDX
+            | 1 << VHOST_F_LOG_ALL
             | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
+        // === AGENTVFS LOCAL CHANGE END ===
     }
 
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
-        VhostUserProtocolFeatures::MQ | VhostUserProtocolFeatures::BACKEND_REQ
+        // === AGENTVFS LOCAL CHANGE BEGIN: advertise DEVICE_STATE + LOG_SHMFD (Phase 6) ===
+        // QEMU's `vuf_check_migration_support` fails the save unless the
+        // backend advertises DEVICE_STATE, and `vhost_dev_init` refuses any
+        // migration unless it advertises LOG_SHMFD (upstream: MQ |
+        // BACKEND_REQ only).
+        VhostUserProtocolFeatures::MQ
+            | VhostUserProtocolFeatures::BACKEND_REQ
+            | VhostUserProtocolFeatures::DEVICE_STATE
+            | VhostUserProtocolFeatures::LOG_SHMFD
+        // === AGENTVFS LOCAL CHANGE END ===
     }
 
     fn set_event_idx(&mut self, _enabled: bool) {
@@ -174,7 +262,9 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
 
     fn update_memory(
         &mut self,
-        mem: GuestMemoryAtomic<GuestMemoryMmap>,
+        // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+        mem: AgentVfsGuestMem,
+        // === AGENTVFS LOCAL CHANGE END ===
     ) -> VhostUserBackendResult<()> {
         self.backend.lock().unwrap().mem = Some(mem);
         Ok(())
@@ -197,7 +287,9 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         &mut self,
         device_event: u16,
         evset: EventSet,
-        vrings: &[VringMutex],
+        // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
+        vrings: &[VringMutex<AgentVfsGuestMem>],
+        // === AGENTVFS LOCAL CHANGE END ===
         _thread_id: usize,
     ) -> VhostUserBackendResult<()> {
         if evset != EventSet::IN {
@@ -241,6 +333,71 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
 
         Ok(())
     }
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+    /// Phase 6 (Track A) `VHOST_USER_SET_DEVICE_STATE_FD`: validate the
+    /// phase, then spawn the transfer thread and reply `Ok(None)`
+    /// immediately — QEMU does not touch the pipe until the reply lands,
+    /// so transfer I/O on this request thread would deadlock. The thread
+    /// takes the backend mutex (the in-flight FUSE drain; QEMU already
+    /// stopped the vrings) and holds it across the transfer; the outcome
+    /// is recorded in the slot for `check_device_state`.
+    fn set_device_state_fd(
+        &mut self,
+        direction: VhostTransferStateDirection,
+        phase: VhostTransferStatePhase,
+        file: std::fs::File,
+    ) -> VhostUserBackendResult<Option<std::fs::File>> {
+        if phase != VhostTransferStatePhase::STOPPED {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("agentvfs: unsupported device-state transfer phase {phase:?}"),
+            ));
+        }
+        let backend = Arc::clone(&self.backend);
+        let vfs = Arc::clone(&self.device_state.vfs);
+        let handle = thread::Builder::new()
+            .name("vhost_user_device_state".to_string())
+            .spawn(move || {
+                let mut file = file;
+                let _drain = backend.lock().unwrap();
+                let result = match direction {
+                    VhostTransferStateDirection::SAVE => {
+                        nydus::agentvfs_device_state_save(&vfs, &mut file)
+                    }
+                    VhostTransferStateDirection::LOAD => {
+                        nydus::agentvfs_device_state_load(&vfs, &mut file)
+                    }
+                };
+                if let Err(e) = &result {
+                    eprintln!("agentvfs: device-state {direction:?} transfer failed: {e}");
+                }
+                // Dropping the pipe end is QEMU's EOF on the SAVE side.
+                drop(file);
+                result
+            })?;
+        *self.device_state.outcome.lock().unwrap() = Some(handle);
+        Ok(None)
+    }
+
+    /// Phase 6 (Track A) `VHOST_USER_CHECK_DEVICE_STATE`: join the
+    /// transfer thread and report pass/fail (QEMU learns nothing more
+    /// than the error flag). No recorded transfer is an error,
+    /// defensively.
+    fn check_device_state(&self) -> VhostUserBackendResult<()> {
+        let handle = self.device_state.outcome.lock().unwrap().take();
+        match handle {
+            Some(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::other(
+                    "agentvfs: device-state transfer thread panicked",
+                )),
+            },
+            None => Err(std::io::Error::other(
+                "agentvfs: check_device_state without a recorded transfer",
+            )),
+        }
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 pub struct VirtioFsService {

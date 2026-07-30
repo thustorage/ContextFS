@@ -123,3 +123,54 @@ see nydus-files.txt in this directory.
   `ApiResult<String>` in `ApiResponsePayload::AgentVfsInfo`. nydusd gains no
   direct agentvfs dependency.
 
+### AgentVfs device state (Phase 6, 2026-07-30)
+
+- `service/src/fs_service.rs`: `agentvfs_device_state_{save, load}` helpers —
+  `Vfs::get_rootfs("/")` + `downcast_ref::<AgentVfs>()` (the Phase 5
+  `with_agentvfs_root` precedent adapted to the raw `Arc<Vfs>` the virtio-fs
+  backend handler holds; `Unsupported` io error when the mounted backend is
+  not AgentVfs). SAVE: `flush_all_dirty()` -> `commit()` -> `save_state()` ->
+  `file.write_all(&blob)` (flush, commit, then save — the blob's root is the
+  ref commit just advanced). LOAD: `read_to_end` -> `restore_state(&blob)`.
+  Re-exported from `service/src/lib.rs` (the fs_service re-export marked
+  block). nydusd gains no direct agentvfs dependency.
+- `nydusd/src/virtiofs.rs`: vhost-user `DEVICE_STATE` support.
+  1. `protocol_features()` advertises `DEVICE_STATE` in addition to
+     `MQ | BACKEND_REQ` (a marked block replacing the upstream tail
+     expression, same pattern as main.rs's deny(warnings) block) — QEMU's
+     `vuf_check_migration_support` fails the save without it.
+  2. `VhostUserFsBackendHandler::new` stashes an `Arc<Vfs>` clone (in the new
+     `device_state: DeviceStateTransfer` field) before `vfs` moves into
+     `Server::new`.
+  3. `backend` is `Arc<Mutex<VhostUserFsBackend>>` (a marked block replacing
+     the bare-`Mutex` field declaration and its initializer; `Arc<Mutex<_>>`
+     derefs like the bare Mutex, so no other use site changes) so the spawned
+     transfer thread can hold the in-flight-FUSE drain mutex across the
+     transfer.
+  4. `set_device_state_fd` validates `phase == STOPPED`, then spawns the
+     transfer thread and returns `Ok(None)` immediately (QEMU does not touch
+     the pipe until the reply lands; transfer I/O on the request thread
+     deadlocks). The thread holds the backend drain mutex while running
+     `agentvfs_device_state_save` (SAVE) or `agentvfs_device_state_load`
+     (LOAD, reads to EOF) and drops the pipe file afterwards (SAVE EOF);
+     the JoinHandle is recorded in `device_state.outcome`.
+  5. `check_device_state` joins the recorded thread and reports pass/fail
+     (`Err` when no transfer was recorded, defensively). The daemon's
+     `Arc<RwLock<VhostUserFsBackendHandler>>` blanket impl forwards both
+     calls — no other wiring.
+  6. Dirty-page logging handshake (Gate 6 run: QEMU 8.2.2 refuses any
+     migration of a vhost-user device without it — "vhost-user backend
+     lacks VHOST_USER_PROTOCOL_F_LOG_SHMFD feature", behind it "vhost
+     lacks VHOST_F_LOG_ALL feature"): `protocol_features()` also
+     advertises `LOG_SHMFD`; `features()` adds bit 26 (the new
+     `VHOST_F_LOG_ALL` const, linux/vhost.h); guest memory is
+     `GuestMemoryMmap<BitmapMmapRegion>` (the crate's replaceable mmap'd
+     dirty bitmap — the unit bitmap `()` panics in `replace()` once
+     LOG_SHMFD is set) threaded through the new `AgentVfsMmap` /
+     `AgentVfsGuestMem` aliases: the `mem` field, `process_queue`'s
+     vring-state and `avail_chains` types, `type Bitmap`, `type Vring =
+     VringMutex<AgentVfsGuestMem>`, `handle_event`/`update_memory`
+     signatures. `GuestMemoryMmap::new()` at the daemon construction is
+     unchanged (inference pins the bitmap type from `GM<S::Bitmap>`).
+     Type-level only; `Server`/`process_queue` logic untouched.
+

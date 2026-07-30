@@ -60,6 +60,22 @@ pub fn object_hash(tag: &[u8], body: &[u8]) -> Hash {
     Hash(*hasher.finalize().as_bytes())
 }
 
+/// Serde form: the lowercase hex string (Phase 6 state blobs; spec: hashes
+/// serialize as hex). Deserialization is the strict ref form (exactly 64 hex
+/// chars, either case).
+impl serde::Serialize for Hash {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hash_to_hex(self))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Hash {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <String as serde::Deserialize>::deserialize(d)?;
+        hex_to_hash_strict(&s).ok_or_else(|| serde::de::Error::custom("invalid hash hex"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +117,15 @@ mod tests {
         assert_eq!(hex_to_hash_strict(&hex[..63]), None); // short
         assert_eq!(hex_to_hash_strict("zzzz"), None); // not hex
         assert_eq!(ZERO_HASH, Hash([0u8; 32]));
+    }
+
+    #[test]
+    fn serde_is_hex_string() {
+        let h = object_hash(b"blob", &0u64.to_le_bytes());
+        let json = serde_json::to_string(&h).unwrap();
+        assert_eq!(json, format!("\"{}\"", hash_to_hex(&h)));
+        let back: Hash = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, h);
+        assert!(serde_json::from_str::<Hash>("\"zzzz\"").is_err());
     }
 }

@@ -448,6 +448,72 @@ pub fn agentvfs_api_status(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<Stri
     })
 }
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+use std::io::{Read as _, Write as _};
+
+/// Phase 6 (Track A) vhost-user device-state plumbing: resolve the
+/// service's root ("/") backend via `Vfs::get_rootfs` and downcast it to
+/// the mounted AgentVfs layer (the `with_agentvfs_root` /
+/// `export_backend_info` precedent, adapted to the raw `Arc<Vfs>` the
+/// virtio-fs backend handler holds). `Unsupported` — the 501-style io
+/// error — when nothing is mounted at "/" or the mounted backend is not
+/// AgentVfs.
+fn with_agentvfs_vfs<R>(
+    vfs: &Arc<Vfs>,
+    f: impl FnOnce(&agentvfs::AgentVfs) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    let (backend, _) = vfs
+        .get_rootfs("/")
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "agentvfs: no filesystem mounted at \"/\"",
+            )
+        })?;
+    let avfs = backend
+        .deref()
+        .as_any()
+        .downcast_ref::<agentvfs::AgentVfs>()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "agentvfs: filesystem mounted at \"/\" is not AgentVfs",
+            )
+        })?;
+    f(avfs)
+}
+
+/// SAVE half of vhost-user `SET_DEVICE_STATE_FD`: quiesce the mounted
+/// AgentVfs layer (flush every dirty staged write, then `commit()` so the
+/// committed ref provably equals the WorkingTree's merged view), then
+/// serialize the minimal-faithful state blob and stream it to the
+/// transfer pipe. Order matters — flush, commit, then save: the blob's
+/// `root` is the ref commit just advanced.
+pub fn agentvfs_device_state_save(
+    vfs: &Arc<Vfs>,
+    file: &mut std::fs::File,
+) -> std::io::Result<()> {
+    with_agentvfs_vfs(vfs, |avfs| {
+        avfs.flush_all_dirty()?;
+        avfs.commit()?;
+        let blob = avfs.save_state()?;
+        file.write_all(&blob)
+    })
+}
+
+/// LOAD half of vhost-user `SET_DEVICE_STATE_FD`: read the state blob to
+/// EOF (the blob is EOF-terminated and framing-independent) and restore
+/// it into the mounted AgentVfs layer.
+pub fn agentvfs_device_state_load(
+    vfs: &Arc<Vfs>,
+    file: &mut std::fs::File,
+) -> std::io::Result<()> {
+    let mut blob = Vec::new();
+    file.read_to_end(&mut blob)?;
+    with_agentvfs_vfs(vfs, |avfs| avfs.restore_state(&blob))
+}
+// === AGENTVFS LOCAL CHANGE END ===
 fn fs_backend_factory(cmd: &FsBackendMountCmd) -> Result<BackFileSystem> {
     let prefetch_files = validate_prefetch_file_list(&cmd.prefetch_files)?;
 

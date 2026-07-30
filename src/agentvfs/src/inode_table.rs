@@ -23,6 +23,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
+use serde::{Deserialize, Serialize};
+
 use crate::hash::Hash;
 use crate::working_tree::Entry as WtEntry;
 
@@ -30,7 +32,7 @@ use crate::working_tree::Entry as WtEntry;
 pub const ROOT_ID: u64 = 1;
 
 /// Identity key of a node (the reverse map), one node per *file*.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKey {
     /// Base-backed node, keyed by RAFS inode number.
     Base(u64),
@@ -43,7 +45,7 @@ pub enum NodeKey {
 
 /// Where a node's content and attributes are read from. Flips from `Base` to
 /// `Overlay` in place on copy-up; nodeid and lookup state are preserved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backing {
     /// Reads go to the RAFS image (by inode number, rename-proof).
     Base(u64),
@@ -53,7 +55,12 @@ pub enum Backing {
 
 /// One inode-table entry. Cloned freely: the table never hands out references
 /// past its mutex, so every accessor returns an owned snapshot.
-#[derive(Clone, Debug)]
+///
+/// Serde (Phase 6): the whole node rides the fork state blob verbatim —
+/// generations restored exactly, never bumped (the tree is byte-identical at
+/// the fork boundary, so equal generations are correct and keep the kernel's
+/// caches valid across the fork).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     /// Nodeid.
     pub id: u64,
@@ -397,6 +404,47 @@ impl InodeTable {
         self.lock().allocated
     }
 
+    /// Next candidate nodeid (monotone; starts at 2). Phase 6 serializes it
+    /// verbatim so a forked child keeps the parent's nodeid space.
+    pub fn next_id(&self) -> u64 {
+        self.lock().next
+    }
+
+    /// Phase 6 fork restore: a table built wholesale from a serialized state
+    /// blob. `by_id` comes from the node list, `by_key` is rebuilt from the
+    /// NON-deleted nodes only (deleted nodes retired their keys at deletion
+    /// time and stay reachable by nodeid only), and the counters install
+    /// verbatim — nodeids and generations continue exactly where the parent
+    /// left off.
+    pub fn restore(nodes: Vec<Node>, next: u64, allocated: u64) -> Self {
+        let mut by_id = HashMap::with_capacity(nodes.len());
+        let mut by_key = HashMap::with_capacity(nodes.len());
+        for node in nodes {
+            if !node.deleted {
+                by_key.insert(node.key.clone(), node.id);
+            }
+            by_id.insert(node.id, node);
+        }
+        Self {
+            inner: Mutex::new(Inner {
+                by_id,
+                by_key,
+                next,
+                allocated,
+            }),
+        }
+    }
+
+    /// Phase 6 fork restore: install another table's state wholesale,
+    /// replacing this table's nodes, reverse map, and counters under one
+    /// lock hold. The source is consumed (it is always the freshly built
+    /// `restore` output, so no lock-order concern: only this table's mutex
+    /// is ever taken).
+    pub fn install(&self, other: InodeTable) {
+        let src = other.inner.into_inner().expect("InodeTable mutex poisoned");
+        *self.lock() = src;
+    }
+
     /// All nodes, owned snapshots (tests and diagnostics).
     pub fn snapshot_all(&self) -> Vec<Node> {
         self.lock().by_id.values().cloned().collect()
@@ -535,5 +583,39 @@ mod tests {
         t.forget(n.id, 100); // must not panic
         assert!(t.get(n.id).is_none());
         t.forget(9999, 1); // unknown nodeid: log only, no panic
+    }
+
+    #[test]
+    fn restore_rebuilds_by_key_from_live_nodes_only() {
+        let t = InodeTable::new(1);
+        let (live, _) = t
+            .get_or_alloc(overlay_key(b"/live"), b"/live", b"/live", Backing::Overlay, true)
+            .unwrap();
+        let (dead, _) = t
+            .get_or_alloc(overlay_key(b"/dead"), b"/dead", b"/dead", Backing::Overlay, true)
+            .unwrap();
+        t.open_handle(dead.id);
+        t.mark_deleted(dead.id, None); // zombie: key retired, node kept
+        let nodes = t.snapshot_all();
+        let (next, allocated) = (t.next_id(), t.allocated_count());
+
+        let r = InodeTable::restore(nodes, next, allocated);
+        assert_eq!(r.next_id(), next);
+        assert_eq!(r.allocated_count(), allocated);
+        assert_eq!(r.len(), 3); // root + live + the deleted zombie
+        // Live node resolves by key; the deleted zombie only by nodeid.
+        assert_eq!(r.get_by_key(&overlay_key(b"/live")).unwrap().id, live.id);
+        assert!(r.get_by_key(&overlay_key(b"/dead")).is_none());
+        let dead2 = r.get(dead.id).unwrap();
+        assert!(dead2.deleted);
+        assert_eq!(dead2.open_handles, 1);
+
+        // install moves the built state into an existing table wholesale.
+        let t2 = InodeTable::new(7);
+        t2.install(r);
+        assert_eq!(t2.next_id(), next);
+        assert_eq!(t2.get_by_key(&overlay_key(b"/live")).unwrap().id, live.id);
+        // t2's own root (Base(7)) is gone; the restored root is Base(1).
+        assert_eq!(t2.get(1).unwrap().key, NodeKey::Base(1));
     }
 }

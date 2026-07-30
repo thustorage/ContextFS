@@ -18,6 +18,7 @@ path = "src/bin/store_dump.rs"
 blake3 = "1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 fuse-backend-rs = { workspace = true }
 nydus-api = { path = "../vendor/nydus/api" }
 nydus-rafs = { path = "../vendor/nydus/rafs" }
@@ -26,6 +27,5 @@ nydus-storage = { path = "../vendor/nydus/storage" }
 [dev-dependencies]
 tempfile = "3"
 proptest = "1"
-serde_json = "1"
 xattr = "1"
 vm-memory = { workspace = true }

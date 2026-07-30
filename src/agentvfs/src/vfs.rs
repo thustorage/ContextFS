@@ -40,7 +40,8 @@
 //!
 //! Lock order (never inverted): Control -> InodeTable -> WorkingTree ->
 //! ObjectStore. The Control mutex (Phase 5) serializes commit/rollback/
-//! branch operations against each other, not against filesystem mutation;
+//! branch operations — and the Phase 6 save_state/restore_state capture —
+//! against each other, not against filesystem mutation;
 //! the three filesystem locks are in practice held only sequentially, never
 //! nested, except store reads under the WorkingTree lock during a locked
 //! rebuild (the correct direction). The handle-table mutex nests inside
@@ -51,7 +52,7 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -94,6 +95,15 @@ fn default_timeout_secs() -> f64 {
 pub struct AgentVfsMountConfig {
     /// Path of the pack store directory (required).
     pub store: String,
+    /// Phase 6 sandbox fork: path of the PARENT pack store, opened
+    /// READ-ONLY and never written (no create, no append, no
+    /// recovery-truncate), used as this store's lower read layer — reads
+    /// fall through to it on a miss, writes append only to `store`, and the
+    /// dedup check skips re-appending content the parent already holds.
+    /// Refs stay strictly local to `store`. Absent = today's single-level
+    /// behavior. Caveat: never `compact()` the parent while children live.
+    #[serde(default)]
+    pub parent_store: Option<String>,
     /// Branch ref to mount (default "main"). A missing ref mounts an empty
     /// tree over the RAFS base (first boot).
     #[serde(default = "default_branch")]
@@ -403,6 +413,13 @@ fn flags_are_sync(flags: u32) -> bool {
 // Handle table
 // ---------------------------------------------------------------------------
 
+/// Serde (Phase 6): a file handle rides the fork state blob verbatim EXCEPT
+/// the staged buffer and dirty flag — the pre-capture quiesce
+/// (`flush_all_dirty`) flushes every dirty buffer, so `staged`/`dirty`
+/// serialize as absent and restore as `None`/`false` (a `Some(clean)` buffer
+/// equals tree content anyway). `fallback_blob` is kept: it keeps a
+/// deleted-but-open overlay file readable.
+#[derive(Serialize, Deserialize)]
 struct FileHandle {
     node: u64,
     writable: bool,
@@ -413,19 +430,25 @@ struct FileHandle {
     sync: bool,
     /// Staged whole-file content; `Some` once the handle has seen a write
     /// (or an O_TRUNC open/create). `dirty` marks unflushed changes.
+    #[serde(skip)]
     staged: Option<Vec<u8>>,
+    #[serde(skip)]
     dirty: bool,
     /// Overlay blob hash captured at open: keeps a deleted-but-open overlay
     /// file readable after its WorkingTree entry is tombstoned.
     fallback_blob: Option<Hash>,
 }
 
+/// Serde (Phase 6): dir handles serialize verbatim — the kernel holds
+/// readdir cookies that index the snapshot.
+#[derive(Serialize, Deserialize)]
 struct DirHandle {
     node: u64,
     /// Merged child list built once at opendir; cookies are indices + 1.
     entries: Vec<DirSnapEntry>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct DirSnapEntry {
     name: Vec<u8>,
     nodeid: u64,
@@ -445,6 +468,52 @@ impl HandleTable {
         self.next += 1;
         id
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 fork state blob ("AVFSST01" || one JSON document)
+// ---------------------------------------------------------------------------
+
+/// Magic prefix of the `AgentVfs::save_state` blob.
+const STATE_BLOB_MAGIC: &[u8; 8] = b"AVFSST01";
+/// The only blob layout version so far.
+const STATE_BLOB_VERSION: u32 = 1;
+
+/// The minimal faithful AgentVfs state (Phase 6 spec): the mounted branch
+/// and its committed root, the inode table VERBATIM (generations restored
+/// exactly — the tree is byte-identical at the fork boundary, so equal
+/// generations keep the child's kernel caches valid), the handle table
+/// (staged/dirty asserted clean by the pre-capture quiesce), and
+/// `mount_time`. Explicitly not serialized: the WorkingTree (rebuilt from
+/// the ref), the fuse-backend-rs Vfs superblock, the store pending set, and
+/// the checkpoint thread.
+///
+/// The file/dir maps are keyed by handle id: the resumed kernel's held fds
+/// and readdir cookies name those ids, so they must survive the fork
+/// exactly (the spec sketch's arrays show the VALUE shape; the map
+/// preserves the key). BTreeMaps keep the blob deterministic.
+#[derive(Serialize, Deserialize)]
+struct StateBlob {
+    version: u32,
+    branch: String,
+    root: Hash,
+    mount_time: u64,
+    table: TableState,
+    handles: HandlesState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TableState {
+    next: u64,
+    allocated: u64,
+    nodes: Vec<Node>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HandlesState {
+    next: u64,
+    files: BTreeMap<u64, FileHandle>,
+    dirs: BTreeMap<u64, DirHandle>,
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +668,11 @@ pub struct AgentVfs {
     handles: Mutex<HandleTable>,
     entry_timeout: Duration,
     attr_timeout: Duration,
-    mount_time: u64,
+    /// Default atime/ctime/mtime base (RAFS inodes without timestamps,
+    /// overlay entries without a stamped mtime). Atomic so Phase 6
+    /// `restore_state` can install the parent's value through `&self`,
+    /// keeping default times byte-identical across a fork.
+    mount_time: AtomicU64,
     i_uid: u32,
     i_gid: u32,
     checkpoint_thread: Mutex<Option<CheckpointThread>>,
@@ -632,7 +705,17 @@ impl AgentVfs {
             ));
         }
 
-        let store = Arc::new(ObjectStore::new_pack(Path::new(&cfg.store)));
+        let store = match &cfg.parent_store {
+            // Phase 6 sandbox fork: the child appends only to its own pack
+            // (single-writer respected); the parent store is opened
+            // READ-ONLY and never written, serving as the lower read layer.
+            Some(parent) => {
+                let parent =
+                    ObjectStore::new_pack_read_only(Path::new(parent)).map_err(map_cas)?;
+                Arc::new(ObjectStore::new_pack_layered(Path::new(&cfg.store), parent))
+            }
+            None => Arc::new(ObjectStore::new_pack(Path::new(&cfg.store))),
+        };
         store.init_layout().map_err(map_cas)?;
         let wt = Arc::new(WorkingTree::new());
         match store.read_ref(&cfg.branch).map_err(map_cas)? {
@@ -666,7 +749,7 @@ impl AgentVfs {
             }),
             entry_timeout: Duration::from_secs_f64(cfg.entry_timeout_secs),
             attr_timeout: Duration::from_secs_f64(cfg.attr_timeout_secs),
-            mount_time: sec as u64,
+            mount_time: AtomicU64::new(sec as u64),
             i_uid: unsafe { libc::geteuid() },
             i_gid: unsafe { libc::getegid() },
             checkpoint_thread: Mutex::new(None),
@@ -821,6 +904,202 @@ impl AgentVfs {
             entry_timeout_secs: self.entry_timeout.as_secs_f64(),
             attr_timeout_secs: self.attr_timeout.as_secs_f64(),
         })
+    }
+
+    // -- Phase 6 fork state ------------------------------------------------
+
+    /// The mount-time base for default atime/ctime/mtime. Restored verbatim
+    /// by `restore_state`, so default times stay byte-identical across a
+    /// fork.
+    pub fn mount_time(&self) -> u64 {
+        self.mount_time.load(Ordering::Relaxed)
+    }
+
+    /// Phase 6 quiesce primitive: persist every dirty staged write buffer
+    /// through the same `persist_staged` path `flush()` uses for one handle
+    /// — collect `(node, staged)` under the handles guard, drop the guard,
+    /// persist each, clear the dirty flags. Returns the number of handles
+    /// flushed: at a true cooperative boundary that is zero (a no-op), and
+    /// a persist error here means the boundary was violated.
+    pub fn flush_all_dirty(&self) -> io::Result<usize> {
+        let dirty: Vec<(u64, u64, Option<Vec<u8>>)> = {
+            let handles = self.handles_lock();
+            handles
+                .files
+                .iter()
+                .filter(|(_, fh)| fh.dirty)
+                .map(|(id, fh)| (*id, fh.node, fh.staged.clone()))
+                .collect()
+        };
+        let mut flushed = 0;
+        for (id, node_id, staged) in dirty {
+            let node = self
+                .table
+                .get(node_id)
+                .ok_or_else(|| io_err(libc::ESTALE))?;
+            self.persist_staged(&node, staged)?;
+            let mut handles = self.handles_lock();
+            if let Some(fh) = handles.files.get_mut(&id) {
+                fh.dirty = false;
+            }
+            drop(handles);
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
+    /// Phase 6 capture: serialize the minimal faithful AgentVfs state —
+    /// `"AVFSST01"` || one JSON document (the spec's blob format: version,
+    /// branch, root, mount_time, table{next,allocated,nodes}, handles{next,
+    /// files,dirs}). The caller runs the quiesce first (flush-all-dirty →
+    /// `commit()`), so the committed ref provably equals the WorkingTree's
+    /// merged view; `root` is `read_ref(branch)` at save time. A dirty
+    /// handle at capture means the boundary was violated and fails the save
+    /// (staged/dirty otherwise serialize as None/false). Takes the control
+    /// mutex; handles/table/store are read sequentially under it (the
+    /// Phase 5 lock order, never nested).
+    pub fn save_state(&self) -> io::Result<Vec<u8>> {
+        let control = self.control_lock();
+        let root = self
+            .store
+            .read_ref(&control.branch)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "agentvfs: save_state on never-committed branch '{}' (quiesce commits first)",
+                        control.branch
+                    ),
+                )
+            })?;
+        let handles = {
+            let handles = self.handles_lock();
+            for (id, fh) in &handles.files {
+                if fh.dirty {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("agentvfs: save_state with dirty handle {id} (quiesce violated)"),
+                    ));
+                }
+            }
+            HandlesState {
+                next: handles.next,
+                // Staged buffers do not ride the blob (a Some(clean) buffer
+                // equals tree content anyway); fallback_blob does.
+                files: handles
+                    .files
+                    .iter()
+                    .map(|(id, fh)| {
+                        (
+                            *id,
+                            FileHandle {
+                                node: fh.node,
+                                writable: fh.writable,
+                                append: fh.append,
+                                sync: fh.sync,
+                                staged: None,
+                                dirty: false,
+                                fallback_blob: fh.fallback_blob,
+                            },
+                        )
+                    })
+                    .collect(),
+                dirs: handles
+                    .dirs
+                    .iter()
+                    .map(|(id, dh)| {
+                        (
+                            *id,
+                            DirHandle {
+                                node: dh.node,
+                                entries: dh
+                                    .entries
+                                    .iter()
+                                    .map(|e| DirSnapEntry {
+                                        name: e.name.clone(),
+                                        nodeid: e.nodeid,
+                                        type_: e.type_,
+                                    })
+                                    .collect(),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        };
+        let blob = StateBlob {
+            version: STATE_BLOB_VERSION,
+            branch: control.branch.clone(),
+            root,
+            mount_time: self.mount_time(),
+            table: TableState {
+                next: self.table.next_id(),
+                allocated: self.table.allocated_count(),
+                nodes: self.table.snapshot_all(),
+            },
+            handles,
+        };
+        let mut out = STATE_BLOB_MAGIC.to_vec();
+        serde_json::to_writer(&mut out, &blob).map_err(io::Error::from)?;
+        Ok(out)
+    }
+
+    /// Phase 6 fork: install a `save_state` blob into this filesystem —
+    /// `write_ref(branch, root)` seeds the child-local ref (the head names
+    /// objects that resolve through the parent layer: branching by
+    /// reference), the WorkingTree is rebuilt from `root`, and the inode
+    /// and handle tables install VERBATIM (nodeids, generations, refcounts,
+    /// handle ids — the resumed kernel's dentries/fds/cookies match
+    /// exactly). Branch and `mount_time` come from the blob. Magic and
+    /// version are validated before anything moves (InvalidData on
+    /// mismatch; a rejected blob leaves all state untouched). Apply runs
+    /// under the control mutex with the Phase 5 lock order — the handles
+    /// guard is held across the locked rebuild, matching `swap_tree`.
+    pub fn restore_state(&self, blob: &[u8]) -> io::Result<()> {
+        let json = blob.strip_prefix(STATE_BLOB_MAGIC.as_slice()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agentvfs: state blob: bad magic",
+            )
+        })?;
+        let state: StateBlob = serde_json::from_slice(json).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("agentvfs: state blob: {e}"),
+            )
+        })?;
+        if state.version != STATE_BLOB_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "agentvfs: state blob: version {} (want {STATE_BLOB_VERSION})",
+                    state.version
+                ),
+            ));
+        }
+        let mut control = self.control_lock();
+        self.store
+            .write_ref(&state.branch, &state.root)
+            .map_err(map_cas)?;
+        let mut handles = self.handles_lock();
+        rebuild_working_tree_locked(&state.root, &self.store, &self.wt).map_err(map_cas)?;
+        // Handle table wholesale: next verbatim; files deserialize with
+        // staged None / dirty false (serde-skip defaults); dirs verbatim.
+        handles.next = state.handles.next;
+        handles.files = state.handles.files.into_iter().collect();
+        handles.dirs = state.handles.dirs.into_iter().collect();
+        drop(handles);
+        // Inode table wholesale: by_id from the node list, by_key rebuilt
+        // from the non-deleted nodes, counters verbatim.
+        self.table.install(InodeTable::restore(
+            state.table.nodes,
+            state.table.next,
+            state.table.allocated,
+        ));
+        control.branch = state.branch;
+        self.mount_time.store(state.mount_time, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The shared body of `rollback` and `branch_select`: rebuild and
@@ -1139,9 +1418,9 @@ impl AgentVfs {
             attr.gid = self.i_gid;
         }
         if attr.mtime == 0 {
-            attr.atime = self.mount_time;
-            attr.ctime = self.mount_time;
-            attr.mtime = self.mount_time;
+            attr.atime = self.mount_time();
+            attr.ctime = self.mount_time();
+            attr.mtime = self.mount_time();
         }
         if attr.ino == self.root_rafs_ino {
             attr.mode = attr.mode & !0o777 | 0o755;
@@ -1171,7 +1450,7 @@ impl AgentVfs {
         } else {
             link_count(&self.wt, &self.store, &node.path).map_err(map_cas)? as u64
         };
-        let (sec, nsec) = attrs_mtime(&block).unwrap_or((self.mount_time as i64, 0));
+        let (sec, nsec) = attrs_mtime(&block).unwrap_or((self.mount_time() as i64, 0));
         let mut st: stat64 = unsafe { std::mem::zeroed() };
         st.st_ino = node.id;
         st.st_mode = e.mode;
@@ -1287,7 +1566,7 @@ impl AgentVfs {
             attr.gid = self.i_gid;
         }
         if attr.mtime == 0 {
-            attr.mtime = self.mount_time;
+            attr.mtime = self.mount_time();
         }
         if attr.ino == self.root_rafs_ino {
             attr.mode = attr.mode & !0o777 | 0o755;

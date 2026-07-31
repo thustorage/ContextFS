@@ -819,9 +819,11 @@ echo "G9_MEMSTORE_BYTES growth2=$GROWTH2 (guest dirtied <=1MiB deterministic + ~
 sd_ok=1; sd_why=""
 [[ $GROWTH1 -le $((SNAP_BYTES + 8388608)) ]] || { sd_ok=0; sd_why="M2a: growth1=${GROWTH1}B > stream(${SNAP_BYTES}B)+8MiB"; }
 # M2b corrected budget (frozen 2026-07-31 after run 1's recorded
-# miscalibration — spec implementation notes): 16 MiB = ~5.1MB fixed
-# per-snapshot metadata (manifest 4.33MB + tail ~0.8MB + index) + novel
-# pages (1MiB deterministic + ~4MiB workload/kernel noise) + headroom.
+# miscalibration — spec implementation notes): 16 MiB. Measured components
+# at the correction: ~5.1MB fixed per-snapshot metadata (manifest 4.33MB
+# flat + tail ~0.8MB + index; ~2.2MB with the v2 bitmap manifest that
+# landed after the correction) + novel pages (1MiB deterministic + ~4MiB
+# workload/kernel noise) + headroom.
 [[ $GROWTH2 -le 16777216 ]] || { sd_ok=0; sd_why="$sd_why M2b: growth2=${GROWTH2}B > 16MiB"; }
 if [[ $sd_ok = 1 ]]; then
   ok storage_dedup "(M2a: first capture +${GROWTH1}B <= stream ${SNAP_BYTES}B + 8MiB; M2b: incremental +${GROWTH2}B <= 16MiB (corrected budget; ~5.1MB of it is per-snapshot manifest+tail) vs a second full ${SNAP2_BYTES}B stream)"

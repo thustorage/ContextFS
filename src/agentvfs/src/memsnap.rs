@@ -51,6 +51,13 @@ const RAM_SAVE_FLAG_CONTINUE: u64 = 0x20;
 const FLAG_MASK: u64 = PAGE_SIZE - 1;
 
 const MANIFEST_VERSION: u32 = 1;
+/// v2: per-block slot bitmap + non-zero hashes in slot order (replaces the
+/// flat page_count × 32B array). Chosen over literal RLE (hash‖run): a
+/// bitmap encoding is bounded at page_count/8 + nonzero×32 bytes — never
+/// worse than flat 32 B/slot — while alternating slots make RLE *larger*
+/// (40 B/slot). For a boot snapshot (mostly zero slots with scattered
+/// dirty pages) this is ~1.3 MB vs ~4.3 MB flat.
+const MANIFEST_VERSION_BITMAP: u32 = 2;
 const STATE_BLOB_MAGIC: &[u8] = b"AVFSST01";
 
 fn corrupt(what: impl Into<String>) -> CasError {
@@ -128,19 +135,20 @@ fn rd_be64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
 
 // -- manifest codec ----------------------------------------------------------
 
-/// Encode per the spec's `mman` layout (LE scalars, the captured section
-/// framing in stream order):
+/// Encode as v2 (bitmap form; v1 flat bodies remain readable on decode):
 /// `le32 version ‖ le32 page_bits ‖ le32 prefix_len ‖ prefix ‖
 ///  be32 section_id ‖ be32 instance_id ‖ be32 version_id ‖
 ///  le32 block_count ‖ per block { u8 name_len ‖ name ‖ le64 used_length ‖
-///  le64 page_count ‖ page_count × 32B } ‖ 32B tail_hash ‖
-///  u8 branch_len ‖ branch ‖ 32B fs_root`
+///  le64 page_count ‖ ceil(page_count/8) bitmap (bit i = slot i non-zero,
+///  LSB first) ‖ nonzero_count × 32B hashes in slot order } ‖
+///  32B tail_hash ‖ u8 branch_len ‖ branch ‖ 32B fs_root`
 pub fn encode_manifest(m: &Manifest) -> Result<Vec<u8>> {
     if m.prefix.len() > u32::MAX as usize || m.blocks.len() > u32::MAX as usize {
         return Err(CasError::InvalidInput("manifest field too large".into()));
     }
+    let zero = zero_chunk_hash();
     let mut b = Vec::new();
-    b.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+    b.extend_from_slice(&MANIFEST_VERSION_BITMAP.to_le_bytes());
     b.extend_from_slice(&12u32.to_le_bytes()); // page_bits
     b.extend_from_slice(&(m.prefix.len() as u32).to_le_bytes());
     b.extend_from_slice(&m.prefix);
@@ -164,7 +172,16 @@ pub fn encode_manifest(m: &Manifest) -> Result<Vec<u8>> {
         b.extend_from_slice(&blk.name);
         b.extend_from_slice(&blk.used_length.to_le_bytes());
         b.extend_from_slice(&(blk.page_hashes.len() as u64).to_le_bytes());
-        for h in &blk.page_hashes {
+        let mut bitmap = vec![0u8; blk.page_hashes.len().div_ceil(8)];
+        let mut nonzero: Vec<&Hash> = Vec::new();
+        for (i, h) in blk.page_hashes.iter().enumerate() {
+            if *h != zero {
+                bitmap[i / 8] |= 1 << (i % 8);
+                nonzero.push(h);
+            }
+        }
+        b.extend_from_slice(&bitmap);
+        for h in nonzero {
             b.extend_from_slice(&h.0);
         }
     }
@@ -200,7 +217,7 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
         ]))
     };
     let version = le32(&mut pos, "version")?;
-    if version != MANIFEST_VERSION {
+    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_BITMAP {
         return Err(corrupt(format!("manifest: version {version}")));
     }
     let page_bits = le32(&mut pos, "page_bits")?;
@@ -220,6 +237,7 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
     if block_count == 0 {
         return Err(corrupt("manifest: no ramblocks"));
     }
+    let zero = zero_chunk_hash();
     let mut blocks = Vec::with_capacity(block_count);
     for _ in 0..block_count {
         let name_len = take(&mut pos, 1, "name_len")?[0] as usize;
@@ -232,10 +250,29 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
             )));
         }
         let mut page_hashes = Vec::with_capacity(page_count as usize);
-        for _ in 0..page_count {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(take(&mut pos, 32, "page hash")?);
-            page_hashes.push(Hash(h));
+        if version == MANIFEST_VERSION {
+            // v1 flat: every slot's hash in order (zero slots name the
+            // zero chunk like any other entry).
+            for _ in 0..page_count {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(take(&mut pos, 32, "page hash")?);
+                page_hashes.push(Hash(h));
+            }
+        } else {
+            // v2 bitmap: bit set -> next hash in the non-zero list.
+            let bitmap = take(
+                &mut pos,
+                (page_count as usize).div_ceil(8),
+                "slot bitmap",
+            )?;
+            page_hashes.resize(page_count as usize, zero);
+            for (i, h) in page_hashes.iter_mut().enumerate() {
+                if bitmap[i / 8] >> (i % 8) & 1 == 1 {
+                    let mut b = [0u8; 32];
+                    b.copy_from_slice(take(&mut pos, 32, "page hash")?);
+                    *h = Hash(b);
+                }
+            }
         }
         blocks.push(BlockManifest {
             name,

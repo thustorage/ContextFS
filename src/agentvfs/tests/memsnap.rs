@@ -12,6 +12,8 @@ use agentvfs::memsnap::{
 };
 use agentvfs::object_store::ObjectStore;
 use agentvfs::pack_store::MemStore;
+use agentvfs::tree_serialize::serialize_working_tree_v2;
+use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
 
 // -- synthetic stream builders (QEMU 8.2.2 framing) --------------------------
 
@@ -423,6 +425,49 @@ fn continue_flag_and_multi_block_layouts() {
 }
 
 #[test]
+fn compact_preserves_memory_snapshots() {
+    let (dir, fs) = store();
+    let m1 = split(dir.path(), &sample_stream(&fs_root()));
+    // FS side: a blob reachable from the committed tree, so compaction
+    // has live state to preserve.
+    let blob_hash = fs.write_blob(b"keep me").expect("write blob");
+    let wt = WorkingTree::new();
+    wt.set_base(Default::default());
+    wt.upsert(
+        b"/file",
+        Entry {
+            kind: EntryKind::Blob,
+            hash: blob_hash,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        },
+    );
+    let mut written = Vec::new();
+    let tree_root =
+        serialize_working_tree_v2(&wt, &fs, &mut written, None).expect("serialize tree");
+    let pending: Vec<Hash> = fs.drain_pending().into_iter().collect();
+    fs.fsync_pending(&pending).expect("fsync");
+    fs.write_ref("main", &tree_root).expect("write_ref");
+
+    fs.compact().expect("compact");
+
+    // The memory snapshot survives: manifest resolves, join regenerates.
+    let mem = MemStore::open(dir.path()).expect("mem reopen");
+    assert!(mem.contains(&m1), "manifest lost across compaction");
+    let mut regen = Vec::new();
+    join_stream(&mem, &m1, &mut regen).expect("join after compact");
+    assert_eq!(split(dir.path(), &regen), m1, "regen still splits to the same manifest");
+    // FS side intact.
+    assert_eq!(
+        fs.read_blob(&blob_hash).expect("blob after compact").as_slice(),
+        b"keep me"
+    );
+    assert!(fs.read_ref("main").expect("read_ref").is_some());
+}
+
+#[test]
 fn continue_persists_across_section_boundary() {
     // QEMU splits sections mid-run: a PART/END section may OPEN with a
     // CONTINUE record naming the previous section's block (real 8.2.2
@@ -451,15 +496,19 @@ fn continue_persists_across_section_boundary() {
 
 #[test]
 fn manifest_codec_roundtrip_and_strictness() {
+    // scattered non-zero slots exercise the v2 bitmap placement
+    let mut hashes = vec![zero_chunk_hash(); NPAGES as usize];
+    hashes[1] = object_hash(b"chunk", b"page-1");
+    hashes[4] = object_hash(b"chunk", b"page-4");
     let m = Manifest {
         prefix: stream_header(),
-        section_id: 0,
+        section_id: 3,
         instance_id: 0,
         version_id: 4,
         blocks: vec![BlockManifest {
             name: BLOCK.to_vec(),
             used_length: RAM,
-            page_hashes: vec![zero_chunk_hash(); NPAGES as usize],
+            page_hashes: hashes.clone(),
         }],
         tail_hash: object_hash(b"mtail", b"x"),
         branch: "main".to_string(),
@@ -468,6 +517,7 @@ fn manifest_codec_roundtrip_and_strictness() {
     let body = encode_manifest(&m).expect("encode");
     let back = decode_manifest(&body).expect("decode");
     assert_eq!(back.blocks[0].used_length, RAM);
+    assert_eq!(back.blocks[0].page_hashes, hashes, "bitmap slot placement");
     assert_eq!(back.fs_root, m.fs_root);
     assert!(decode_manifest(&body[..body.len() - 1]).is_err(), "truncated");
     let mut trailing = body.clone();
@@ -476,6 +526,74 @@ fn manifest_codec_roundtrip_and_strictness() {
     let mut bad_version = body.clone();
     bad_version[0] = 0x7f;
     assert!(decode_manifest(&bad_version).is_err(), "bad version");
-    // The zero pairing is a legitimate manifest (plain VM, no AVFSST01).
     assert_eq!(ZERO_HASH, Hash([0u8; 32]));
+}
+
+#[test]
+fn manifest_v2_is_small_for_zero_heavy_snapshots() {
+    // 10,000 slots, 3 non-zero: v2 ~1.3KB vs v1's flat 320KB of slots
+    let mut hashes = vec![zero_chunk_hash(); 10_000];
+    hashes[123] = object_hash(b"chunk", b"a");
+    hashes[5_000] = object_hash(b"chunk", b"b");
+    hashes[9_999] = object_hash(b"chunk", b"c");
+    let m = Manifest {
+        prefix: stream_header(),
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![BlockManifest {
+            name: BLOCK.to_vec(),
+            used_length: 10_000 * PAGE_SIZE,
+            page_hashes: hashes,
+        }],
+        tail_hash: object_hash(b"mtail", b"x"),
+        branch: "main".to_string(),
+        fs_root: fs_root(),
+    };
+    let body = encode_manifest(&m).expect("encode");
+    assert!(
+        body.len() < 10_000 * 32 / 10,
+        "v2 {} bytes vs v1's {} bytes of slot data",
+        body.len(),
+        10_000 * 32
+    );
+    let back = decode_manifest(&body).expect("decode");
+    assert_eq!(back.blocks[0].page_hashes.len(), 10_000);
+    assert_eq!(back.blocks[0].page_hashes[9_999], object_hash(b"chunk", b"c"));
+}
+
+#[test]
+fn manifest_v1_bodies_remain_readable() {
+    // hand-built v1 flat body (the pre-v2 layout)
+    let prefix = stream_header();
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u32.to_le_bytes()); // version 1
+    body.extend_from_slice(&12u32.to_le_bytes()); // page_bits
+    body.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+    body.extend_from_slice(&prefix);
+    body.extend_from_slice(&3u32.to_be_bytes()); // section ids
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&4u32.to_be_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes()); // block count
+    body.push(BLOCK.len() as u8);
+    body.extend_from_slice(BLOCK);
+    body.extend_from_slice(&RAM.to_le_bytes());
+    body.extend_from_slice(&NPAGES.to_le_bytes());
+    let h1 = object_hash(b"chunk", b"p1");
+    for i in 0..NPAGES {
+        if i == 2 {
+            body.extend_from_slice(&h1.0);
+        } else {
+            body.extend_from_slice(&zero_chunk_hash().0);
+        }
+    }
+    body.extend_from_slice(&object_hash(b"mtail", b"x").0);
+    body.push(4);
+    body.extend_from_slice(b"main");
+    body.extend_from_slice(&fs_root().0);
+    let m = decode_manifest(&body).expect("v1 decode");
+    assert_eq!(m.blocks[0].page_hashes[2], h1);
+    assert_eq!(m.blocks[0].page_hashes[1], zero_chunk_hash());
+    assert_eq!(m.branch, "main");
+    assert_eq!(m.fs_root, fs_root());
 }

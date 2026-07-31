@@ -1016,13 +1016,14 @@ impl PackStore {
     /// quiesced: caller holds the pending mutex and the pending set must be
     /// empty (run right after a checkpoint).
     ///
-    /// Phase 9a note: the rewritten meta.log carries Index and Head records
-    /// only — IndexMem envelopes are NOT preserved, so compacting a store
-    /// retires its memory snapshots (mem.pack bytes become orphans; a later
-    /// `join` fails loudly with Missing). Memory-aware GC (manifest-rooted
-    /// marking + mem.pack reclaim) is the recorded future work; until then
-    /// compact() on a store with live memory snapshots is an operator
-    /// decision, exactly like discarding the snapshots explicitly.
+    /// Phase 9a: the memory half is carried across the swap — mem.pack's
+    /// consistent prefix is copied verbatim (append-only, immutable
+    /// offsets) and its IndexMem envelopes are replayed into the new
+    /// meta.log, so memory snapshots survive compaction. A torn mem.pack
+    /// tail is reclaimed by the prefix rule; complete records a crashed
+    /// split never committed IndexMem envelopes for are carried as orphans
+    /// (reachability-based reclaim — which snapshots the world still
+    /// wants, a liveness policy — is the recorded future memory-aware GC).
     pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
@@ -1169,6 +1170,71 @@ impl PackStore {
             data_len += entry.record_len;
             meta_len += index_record.len() as u64;
         }
+        // Phase 9a: carry the memory half across the swap. mem.pack is
+        // append-only with immutable offsets, so copying its consistent
+        // prefix verbatim keeps every harvested IndexMem envelope valid;
+        // the envelopes are replayed into meta_new (before the heads, like
+        // the object index records).
+        let mem_new_path = self.root.join("mem.pack.new");
+        let mut mem_copied = false;
+        if let Ok(mem_old) = std::fs::OpenOptions::new()
+            .read(true)
+            .open(self.root.join(MEM_PACK_FILE))
+        {
+            let mem_file_len = mem_old.metadata()?.len();
+            let mut mem_len = MAGIC_LEN;
+            while mem_len < mem_file_len {
+                match scan_data_record(&mem_old, mem_len, mem_file_len)? {
+                    Some(len) => mem_len += len,
+                    None => break,
+                }
+            }
+            if mem_len > MAGIC_LEN {
+                // Harvest IndexMem envelopes resolving within the copied
+                // prefix from the CURRENT meta.log (the append handle's
+                // pread view; compact is quiesced, so it is complete).
+                let meta_file_len = ap.meta.metadata()?.len();
+                let mut pos = MAGIC_LEN;
+                while let Some((rec, len)) = parse_meta_envelope(&ap.meta, pos, meta_file_len)? {
+                    pos += len;
+                    if let MetaRecord::IndexMem {
+                        hash,
+                        offset,
+                        record_len,
+                    } = rec
+                    {
+                        let beyond = match offset.checked_add(record_len) {
+                            Some(record_end) => record_end > mem_len,
+                            None => true,
+                        };
+                        if beyond {
+                            continue;
+                        }
+                        let env = encode_index_mem_record(&hash, offset, record_len);
+                        meta_new.write_all(&env)?;
+                        meta_len += env.len() as u64;
+                    }
+                }
+                // Copy the consistent prefix verbatim, in bounded reads.
+                let mut mem_new = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&mem_new_path)?;
+                let mut off = 0u64;
+                let mut buf = vec![0u8; SCAN_CHUNK];
+                while off < mem_len {
+                    let n = (mem_len - off).min(SCAN_CHUNK as u64) as usize;
+                    mem_old.read_exact_at(&mut buf[..n], off)?;
+                    mem_new.write_all(&buf[..n])?;
+                    off += n as u64;
+                }
+                mem_new.sync_data()?;
+                drop(mem_new);
+                mem_copied = true;
+            }
+        }
+
         // Heads replayed last; their data_sync_offset is the full new data
         // extent, which the fsync below (data before metadata) makes true.
         for (name, head) in &heads_snap {
@@ -1184,6 +1250,9 @@ impl PackStore {
         // Rename swap, then fsync the root dir so the renames are durable.
         std::fs::rename(&data_new_path, self.root.join(DATA_PACK_FILE))?;
         std::fs::rename(&meta_new_path, self.root.join(META_LOG_FILE))?;
+        if mem_copied {
+            std::fs::rename(&mem_new_path, self.root.join(MEM_PACK_FILE))?;
+        }
         let dir = std::fs::File::open(&self.root)?;
         dir.sync_all()?;
 

@@ -1070,6 +1070,25 @@ the other side. Depends on 9a — you can't uffd-serve an image you haven't
 chunked and indexed. Capture remains frozen at the checkpoint; the "runtime"
 is restore-and-run, not capture.
 
+### Phase 9.5 — Optional: Cross-Host Memory Fetch (transport dedup)
+
+The transport half of 9a's dedup claim. Today's cross-host fork (Gate 8
+arm D4) ships the memory image as a monolithic bundle (vmstate + pack +
+bootstrap, 126–128 MB); two forks ship it twice, a re-fork ships it
+again. With the snapshot content-addressed, the manifest *is* the fetch
+plan: the source's store dir is served as the origin (no upload step),
+and the target range-fetches only the records its own mem.pack lacks —
+each record frame-, checksum-, and re-hash-verified — through the
+Dragonfly proxies (one new URL rule; the same `prefetch: true`
+whole-task P2P path Gate 8 validated for nydus blobs). Ranged pulls of
+the append-only mem.pack ride piece-level P2P caching, so a second host
+forking the same snapshot rides warm pieces, and a re-fork after 1 MiB
+of guest churn fetches ~7 MB, not another bundle. OCI is the wrong
+shape for chunks (sha256/blake3 impedance, 40k tiny blobs, re-upload
+per snapshot) — recorded in the spec. Restore stays the 9a local path
+(join + stock `-incoming`); runtime COW remains 9b. Spec:
+`docs/superpowers/specs/2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md`.
+
 ## Decision Gates
 
 - **Gate 0 — Spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
@@ -1389,7 +1408,8 @@ spike (boot / staleness envelope)                 [done]
   -> chunked writes (write-path VmHWM)            [done — Phase 8.5; Gate 4 re-run 11/11]
   -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
   -> PHASE 9a: CAS-shaped memory snapshots        [done — Gate 9a 12/12; corrected M2b recorded]
-  -> PHASE 9b: uffd-served memory restore         <-- next (optional; runtime COW; needs VMM work)
+  -> PHASE 9.5: cross-host memory fetch           <-- next (optional; transport dedup)
+  -> PHASE 9b: uffd-served memory restore         [runtime COW; needs 9a + VMM work]
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 

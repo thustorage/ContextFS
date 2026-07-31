@@ -792,8 +792,9 @@ base directory at commit (fixed by chain-complete `ensure_ancestors` synthesis
 with `agentvfs.virtual` markers), and nydusd would not exit on SIGTERM with a
 live or absent frontend (upstream `VirtiofsDaemon::wait()`; bounded in a
 marked block). Known v1 cost, measured: staged whole-file writes peaked at
-VmHWM 2.66 GB for one 512 MiB file (~5×) — chunked writes are the fix
-(pending; unnumbered — the Phase 8 slot is Dragonfly).
+VmHWM 2.66 GB for one 512 MiB file (~5×) — **fixed in Phase 8.5
+(2026-07-31)**: chunked writes; daemon-private Anonymous RSS delta on the
+same stage is now flat (−4 KiB…+1.4 MiB).
 133 tests green; gate runs below.
 
 ### Phase 5 — Control plane and live rollback (COMPLETE, 2026-07-30)
@@ -987,6 +988,33 @@ a Range-only client, so without it every peer back-to-sources independently
 and P2P does nothing; `proxy.prefetch: true` (dfdaemon-side, nydus config
 unchanged from Gates 3/7) makes range reads whole-task and peers share.
 
+### Phase 8.5 — Chunked writes (COMPLETE, 2026-07-31)
+
+The deferred fix for the two stamped write-path records (Phase 4's VmHWM
+2.66 GB and Gate 7's 2.9–3.0 GiB on the 512 MiB write): the logical object
+model stays whole-file (tree entries still name content by its whole-file
+blake3; the C++ conformance oracle untouched) while the pack backend stores
+blobs > 1 MiB as deduplicated 1 MiB chunk records plus a manifest keyed by
+the whole-file hash, and the write path produces them streaming with memory
+bounded by a constant (sparse `ChunkedStage` per handle: RMW edge chunks
+via ranged reads, wholesale middle chunks, pass-2 streaming blob hash).
+Copy-up streams; zero-chunk extend dedups naturally.
+
+Status: landed per
+`docs/superpowers/specs/2026-07-31-agentvfs-phase8-5-chunked-writes-design.md`;
+Gate 4 re-run below (11/11, four consecutive runs). The spec's original
+absolute VmHWM budget **failed on the first run and was miscalibrated**:
+smaps showed the 512 MiB stage's VmHWM is the guest's own dirty pages via
+the shared vhost-user memfd (transport-inherent, ~512 MiB on ANY virtio-fs
+backend) — the layer's private overhead is the Anonymous delta, flat at
+−4 KiB…+1.4 MiB in the re-runs (budget ≤ 64 MiB, frozen before the
+re-run). A C2 false-pass (missing `/tmp` in the measurement initramfs) and
+a premature-spill dedup-economy bug (a 1 MiB modification arriving as
+three FUSE slices appended three chunk records) were both caught by the
+gate's own numbers and fixed before the counted runs. `cargo test -p
+agentvfs` 176/176 with both conformance suites passing unmodified;
+regression suite (durability, gates 3/5/6) green.
+
 ### Phase 9 — Optional: Firecracker, Kata, DAX, fscache
 
 Only after Phase 7. Each is a deployment or optimization track:
@@ -1138,7 +1166,10 @@ Only after Phase 7. Each is a deployment or optimization track:
   ≈ stock nydusd (transport is not the differentiator); native ext4 10.8 µs
   (the expected floor; reported, not competed with). Arm A daemon VmHWM
   2.9–3.0 GiB on the 512 MiB staged write — Phase 4's record reproduced
-  (chunked writes remain the fix; pending, unnumbered). Per the spec's failure-handling the miss
+  (**fixed in Phase 8.5, 2026-07-31**; the smaps breakdown showed ~512 MiB
+  of that VmHWM is the guest's own dirty pages via the shared vhost-user
+  memfd — transport-inherent — and ~2.1 GiB was daemon-private staging,
+  now flat). Per the spec's failure-handling the miss
   is stamped as-is; the response (opendir children index + lazy dirent attrs)
   is a new phase with its own spec, then a Gate 7 re-run — no budget retcon.
 
@@ -1195,6 +1226,34 @@ Only after Phase 7. Each is a deployment or optimization track:
   stays off. Cold pull fetches the blob from origin exactly once
   (303,232,882 B = blob + 1-byte probe) however few ranges the guest reads —
   the whole-task consequence, recorded.
+- **Gate 4 re-run (Phase 8.5 — chunked writes). PASSED 2026-07-31, 11/11.**
+  `scripts/gate4-mutate.sh` extended with the Phase 8.5 budgets (spec:
+  `docs/superpowers/specs/2026-07-31-agentvfs-phase8-5-chunked-writes-design.md`,
+  anchors fixed pre-change), 3 consecutive runs + 1 independent
+  verification, all GATE4_MUTATE_PASS; the durability/mutation ladder
+  itself is unchanged (7 rungs + checkpoint). **C1 (memory bound):** the
+  spec's original absolute VmHWM ≤ 512 MB budget **failed on the first run
+  (575,932 K) and was found miscalibrated** — `/proc/<pid>/smaps_rollup`
+  showed the stage's VmHWM is ~512 MiB of shared guest-RAM pages
+  (transport-inherent: the vhost-user memfd counts the guest's own dirty
+  pages on ANY virtio-fs backend) while daemon-private Anonymous RSS was
+  FLAT (6,420 K → 6,420 K). The miss is stamped; the corrected C1 was
+  frozen before the re-run: **Anonymous delta ≤ 64 MiB — measured
+  −4 KiB…+1,440 KiB across the counted runs** (pre-change anonymous
+  staging ≈ 2.1 GiB). **C2 (chunk dedup):** 1 MiB novel modification of
+  the committed 512 MiB file grew `data.pack` by **1,065,958 B** every run
+  (budget ≥ 1 MiB landed, ≤ 8 MiB total — vs ≈512 MiB whole-file rewrite
+  pre-change). **C3 (throughput):** 512 MiB dd+sync 1,754–1,864 ms (budget
+  ≤ 4,732 ms; pre-change anchor 2,366 ms — the chunked path is ~0.76×,
+  beating the whole-file path it replaces). Regression suite on the final
+  binary: `gate4-durability.sh` 6/6, `gate3-boot.sh` 18 checks,
+  `gate5-rollback.sh` 12 checks, `gate6-fork.sh` 8 checks;
+  `cargo test -p agentvfs` 176/176 with both conformance suites
+  **unmodified** (the logical-model-invariance proof); clippy clean.
+  Notable gate-caught issues, recorded in the spec's implementation notes:
+  a C2 false-pass (measurement initramfs missing `/tmp` — assertion made
+  two-sided) and a premature-spill dedup-economy bug (edge slices spilled
+  full-length non-final chunks; fixed — C2 growth 3,163,170 → 1,065,958 B).
 
 ## Failure Conditions
 
@@ -1262,7 +1321,7 @@ spike (boot / staleness envelope)                 [done]
   -> SANDBOX FORK (memory + filesystem)           [done — Track A; the deliverable]
   -> performance gate                             [done — 6/7; C1 readdir narrowing recorded]
   -> readdir/opendir fast path (Gate 7 response)  [done — Gate 7 re-run 7/7; narrowing closed]
-  -> chunked writes (write-path VmHWM)            [pending; unnumbered]
+  -> chunked writes (write-path VmHWM)            [done — Phase 8.5; Gate 4 re-run 11/11]
   -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
   -> optional: firecracker / kata / DAX / EROFS-fscache  <-- next (optional)
 ```

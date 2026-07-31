@@ -1039,6 +1039,37 @@ Only after Phase 7. Each is a deployment or optimization track:
   `block_uffd.rs`) *is* EROFS on-demand loading with the fetch served
   host-side, and it pairs with the single-file CAS for the writable half.
 
+### Phase 9a — Optional: CAS-Shaped Memory Snapshots (recording)
+
+Record guest RAM the way the filesystem is recorded: the `migrate file:`
+stream is split host-side into 4 KiB content-addressed chunks in a separate
+append-only `mem.pack`, a per-snapshot manifest (ramblock layout + page→chunk
+hashes + the verbatim non-RAM device tail + the paired FS root), sharing the
+store's `meta.log`. Capture stays frozen (QMP `stop`); incremental checkpoints
+dedup through the chunk index with no dirty-bitmap work (the vhost log is
+QEMU-owned and read-and-cleared by QEMU's own migration sync — unusable).
+Restore regenerates a valid QEMU migration stream from manifest + chunks +
+tail; children still get full private RAM. No daemon, vendored-code, or QEMU
+changes. Buys: storage dedup (N checkpoints/children ≠ N full streams),
+faster incremental capture, and Phase 8 transport dedup (cross-host fetch of
+missing memory chunks only). This is the recording half only — RAM-side page
+sharing is 9b. Spec:
+`docs/superpowers/specs/2026-07-31-agentvfs-phase9a-memory-snapshots-design.md`.
+
+### Phase 9b — Optional: UFFD-Served Memory Restore (runtime COW)
+
+The run-side half: children resume from the shared snapshot's physical pages
+and copy on write — copy-up for RAM — reducing N× RAM to 1× + Σ(per-child
+dirty). Blocked today by the architecture, not the format: vhost-user forces
+`share=on`; a `MAP_PRIVATE` snapshot restore COW-breaks pages into anonymous
+memory the external daemon's shared mapping can't see; stock QEMU has no
+shared-snapshot restore; and the parent keeps running, so snapshot extraction
+needs uffd-wp machinery that doesn't exist in stock QEMU. `block_uffd.rs`
+(Firecracker-compatible, embeddable `UffdCore`) is the component waiting on
+the other side. Depends on 9a — you can't uffd-serve an image you haven't
+chunked and indexed. Capture remains frozen at the checkpoint; the "runtime"
+is restore-and-run, not capture.
+
 ## Decision Gates
 
 - **Gate 0 — Spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
@@ -1323,7 +1354,9 @@ spike (boot / staleness envelope)                 [done]
   -> readdir/opendir fast path (Gate 7 response)  [done — Gate 7 re-run 7/7; narrowing closed]
   -> chunked writes (write-path VmHWM)            [done — Phase 8.5; Gate 4 re-run 11/11]
   -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
-  -> optional: firecracker / kata / DAX / EROFS-fscache  <-- next (optional)
+  -> PHASE 9a: CAS-shaped memory snapshots        <-- next (optional; recording half)
+  -> PHASE 9b: uffd-served memory restore         [runtime COW; needs 9a + VMM work]
+  -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 
 ## References

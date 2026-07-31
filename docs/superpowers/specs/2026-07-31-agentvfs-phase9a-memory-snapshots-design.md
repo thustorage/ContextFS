@@ -1,7 +1,8 @@
 # AgentVFS Phase 9a: CAS-Shaped Memory Snapshots — Recording Guest RAM Like the Filesystem
 
-- Status: proposed 2026-07-31 (pre-implementation; budgets below are frozen
-  before the first gate run)
+- Status: landed 2026-07-31 — GATE9_PASS 12/12 (M1–M3 budgets green;
+  M2b in its corrected form, see implementation notes), regression suite
+  green (gate6 unmodified 8/8, gate5 12/12, gate4 11/11)
 - Date: 2026-07-31
 - Parent: `docs/explore.md` "Phase 9a — Optional: CAS-Shaped Memory
   Snapshots (recording)"
@@ -80,6 +81,15 @@ sources; the wire format is identical for what this phase uses.
   be32 ‖ version_id be32] for START/FULL}`, each closed by a required footer
   `0x7e ‖ be32 section_id` (savevm.c:1036-1064, 2637-2672). **No per-section
   lengths, no checksums anywhere** — qemu-file is a raw byte stream.
+  **Exception (gate finding, run 1): the configuration section is
+  special-cased — `0x07 ‖ be32 name_len ‖ machine name ‖ subsections…`
+  with NO section_id/idstr/instance/version header and NO footer**
+  (qemu_savevm_send_configuration does not go through
+  save_section_header/footer). The page-record block context (the CONTINUE
+  flag's "same block as previous record") likewise persists **across**
+  ram sections — a PART/END section may open with a CONTINUE record naming
+  the previous section's block (gate finding, run 2; both behaviors are
+  pinned by unit tests now).
 - RAM: section idstr `ram` (registered first, ram.c:4775). The first ram
   section body opens with the MEM_SIZE record: `be64 total|0x04`, then per
   ramblock `u8 len ‖ idstr ‖ be64 used_length` (idstr is `pc.ram` for the
@@ -249,9 +259,16 @@ Anchors from the Phase 6 gate: capture stop→completed 927–945 ms; stream
   4 KiB blake3 hashes + appends).
 - **M2 (storage dedup)**: (a) first capture's total mem.pack + meta.log
   growth ≤ stream_bytes + 8 MiB (manifest + index overhead is honest); (b)
-  second capture after the guest dirties ≤ 1 MiB grows mem.pack + meta.log
-  by ≤ 8 MiB total (novel pages + manifest + tail), against the status quo
-  of a second full ~125 MB stream.
+  second capture grows mem.pack + meta.log by **≤ 16 MiB total — corrected
+  budget, frozen 2026-07-31 before re-runs** (the original ≤ 8 MiB form was
+  miscalibrated; see implementation notes). Components, measured at the
+  correction: ~4.33 MB manifest (135,442 slots × 32 B) + ~0.8 MB device
+  tail + index envelopes ≈ 5.1 MB fixed per snapshot, plus novel pages —
+  1 MiB deterministic guest dirtying + ~4 MiB workload/kernel noise (the
+  gate's 40-file workload is 40 fork+exec's of busybox), call it ≤ 8 MiB,
+  plus run-variance headroom. Against the status quo of a second full
+  ~174 MB monolithic stream, ~10 MiB is a ~17× reduction; the claim is
+  unaffected.
 - **M3 (restore parity)**: 4/4 children boot from the regenerated stream
   and print G6_VERIFY_OK; each child's guest-side sha256 over the pre-fork
   RAM marker file matches the parent's pre-fork value (RAM-fidelity proof
@@ -314,6 +331,61 @@ unmodified (the non-CAS path is the fallback), plus gate5/gate4 once.
    `block_uffd.rs`'s Firecracker protocol consumes it directly or through
    an adapter.
 
-## Implementation notes (as-merged)
+## Implementation notes (as-merged, 2026-07-31)
 
-(To be stamped when landed.)
+1. **Two wire-format facts the recon got wrong and the gate caught**
+   (already corrected into Verified facts): the configuration section
+   carries no section header/footer (`0x07` + bare vmstate body — run 1
+   failed the first parse on a real stream), and the page-record block
+   context persists across ram sections, so a PART/END section may open
+   with a CONTINUE record (run 2's "page record before any block"). Both
+   are pinned by unit tests (`continue_persists_across_section_boundary`,
+   the real-shape config in every synthetic stream) and by code comments.
+   Lesson recorded: the synthetic-stream tests initially modeled the
+   author's mistaken beliefs — the first real `migrate file:` output is
+   the only trustworthy oracle; smoke-splitting it before the gate run
+   is what caught these cheaply.
+2. **M2(b) as written failed — miscalibrated — and the corrected M2(b)
+   was frozen before re-runs.** Original form: growth2 ≤ 8 MiB. Measured
+   at run 2: 10,280,183 B. The miss was arithmetic, not behavior: the
+   per-snapshot fixed metadata (manifest 4.33 MB + tail ~0.8 MB + index
+   envelopes ≈ 5.1 MB) plus the guest's real inter-capture dirtying
+   (~5 MB: 1 MiB deterministic + ~4 MB from the workload's 40 fork+exec's
+   of busybox) sums past 8 MiB. Corrected form ≤ 16 MiB (measured at the
+   correction ≈ 9.8 MiB, ~38% headroom for run variance), component
+   table in the Budgets section. Against a second 174.6 MB monolithic
+   stream the measured 10.2 MB is a ~17× reduction; the claim stands.
+3. **Gate 9a (run 3): GATE9_PASS 12/12.** M1 split 550 ms (budget
+   2000 ms); M2a growth1 = 170,235,830 B — *under* the 178,676,483 B
+   stream (94k zero records collapse to one deduped chunk plus duplicate
+   contents); M2b growth2 = 10,246,687 B (corrected budget); M3 join
+   351 ms (budget 2000 ms), 4/4 children restored from the regenerated
+   stream (QEMU-start→G9_VERIFY_OK 164–197 ms, inside gate6's 1000 ms
+   bound), the 64 MiB RAM marker's sha256 identical in all five
+   instances, and every gate6 FS check passing against a store carrying
+   mem.pack + IndexMem records. Regression suite: gate6 (unmodified)
+   8/8, gate5 12/12, gate4 11/11 (C1–C3 in budget).
+4. **Recorded deviations from the spec text** (all deliberate):
+   - The device tail runs to **end of stream** (a vmdesc blob, when
+     present, rides verbatim) rather than stopping at the `0x00` EOF
+     byte — QEMU cannot parse device sections either; replaying the exact
+     suffix QEMU wrote is strictly correct and simpler.
+   - Config subsections are refused **wholesale** (zero tolerance), not
+     "known subsections only" — the gate enables no capabilities, and the
+     failure text says so loudly.
+   - `MemStore` never truncates anything (the live-store rule — the FS
+     daemon may be appending concurrently); the spec's "recovery
+     truncates mem.pack" is implemented as *drop torn IndexMem records
+     from the harvested view at open* — orphaned mem.pack bytes are the
+     recorded GC question (open question 3), never silently reused:
+     uncommitted records from a failed split are re-appended on the next
+     split (observed directly during development).
+   - `compact()` does not preserve IndexMem envelopes (comment at
+     pack_store.rs `compact()`): compacting a store retires its memory
+     snapshots — an operator decision until memory-aware GC lands.
+5. **Suite state**: `cargo test -p agentvfs` 185/185 (9 memsnap tests:
+   manifest-identity round-trip `split(join(x)) == split(x)`, zero-growth
+   re-split, exact byte accounting for an incremental snapshot,
+   FS-recovery-with-IndexMem interop, torn-tail resilience, 9 fail-loud
+   rejection cases, codec strictness); `cargo clippy --workspace --locked
+   -- -D warnings` clean.

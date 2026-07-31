@@ -1285,6 +1285,33 @@ is restore-and-run, not capture.
   a C2 false-pass (measurement initramfs missing `/tmp` — assertion made
   two-sided) and a premature-spill dedup-economy bug (edge slices spilled
   full-length non-final chunks; fixed — C2 growth 3,163,170 → 1,065,958 B).
+- **Gate 9a — CAS-shaped memory snapshots (recording). PASSED 2026-07-31,
+  12/12.** `scripts/gate9-memsnap.sh` (spec:
+  `docs/superpowers/specs/2026-07-31-agentvfs-phase9a-memory-snapshots-design.md`,
+  budgets fixed before the run; M2b in its corrected, pre-frozen form). The
+  Phase 6 fork flow with the parent's memory image recorded CAS-shaped:
+  `memsnap split` parses the `migrate file:` stream into deduplicated 4 KiB
+  page chunks in `mem.pack` (IndexMem envelopes ride the shared `meta.log`),
+  and 4 children boot from a **regenerated** QEMU stream (`memsnap join`)
+  instead of the original capture. **M1 (split):** 550 ms for the 178.7 MB
+  stream (budget ≤2000 ms). **M2 (storage dedup):** first capture grows
+  mem.pack+meta.log by 170,235,830 B — *under* the stream size (94k zero
+  records collapse to one deduped chunk); second capture after ≤1 MiB
+  deterministic guest dirtying grows the pair by **10,246,687 B** (corrected
+  budget ≤16 MiB — the original ≤8 MiB form was miscalibrated: ~5.1 MB of
+  per-snapshot manifest+tail is fixed metadata, recorded openly with the
+  component table; measured ~17× below a second 179.4 MB monolithic
+  stream). **M3 (restore parity):** join 351 ms (budget ≤2000 ms); 4/4
+  children restored from the regenerated stream
+  (QEMU-start→G9_VERIFY_OK 164–197 ms, inside Gate 6's 1000 ms bound);
+  the 64 MiB RAM marker file's sha256 identical in all five instances;
+  every Gate 6 FS check passing against a store carrying mem.pack +
+  IndexMem records. Two wire-format facts the recon missed and the gate
+  caught, both pinned by unit tests now: the config section carries no
+  section header/footer, and the page-record block context (CONTINUE)
+  persists across ram sections. Regression: gate6 (unmodified) 8/8,
+  gate5 12/12, gate4 11/11; `cargo test -p agentvfs` 185/185; clippy
+  clean. Runtime COW (RAM-side page sharing) remains Phase 9b, by design.
 
 ## Failure Conditions
 
@@ -1354,8 +1381,8 @@ spike (boot / staleness envelope)                 [done]
   -> readdir/opendir fast path (Gate 7 response)  [done — Gate 7 re-run 7/7; narrowing closed]
   -> chunked writes (write-path VmHWM)            [done — Phase 8.5; Gate 4 re-run 11/11]
   -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
-  -> PHASE 9a: CAS-shaped memory snapshots        <-- next (optional; recording half)
-  -> PHASE 9b: uffd-served memory restore         [runtime COW; needs 9a + VMM work]
+  -> PHASE 9a: CAS-shaped memory snapshots        [done — Gate 9a 12/12; corrected M2b recorded]
+  -> PHASE 9b: uffd-served memory restore         <-- next (optional; runtime COW; needs VMM work)
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 

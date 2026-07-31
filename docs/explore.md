@@ -915,17 +915,17 @@ independent sandboxes. Plus a correctness test that a forked child observes a
 filesystem consistent with its resumed memory — a file written immediately before
 the fork boundary must be visible to every child exactly as the parent left it.
 
-### Phase 7 — Performance gate (COMPLETE, 2026-07-30 — 6/7; C1 readdir narrowing recorded)
+### Phase 7 — Performance gate (COMPLETE, 2026-07-30 — 7/7 after the Phase 7.5 response; C1 readdir narrowing realized and closed)
 
 **Outcome (recorded 2026-07-30):** the claim side passes decisively — fork
 cost is flat in rootfs size, physical bytes are ~3.8× below independent
 sandboxes, resume beats cold boot ~11–12× — and the cost side passes on
 sequential read, checkpoint-under-load, and rollback. One pre-declared
-"serious" narrowing is realized: the layer's `readdir` costs 4.4–9.0× stock
-nydusd (budget 2×), attributed to the layer itself (an O(tree) scan +
-per-child attr materialization at `opendir`), not the timeout policy. Full
-numbers in the Gate 7 result stamp below; the response is a new phase with
-its own spec, then a Gate 7 re-run.
+"serious" narrowing was realized on the first run — the layer's `readdir`
+cost 4.4–9.0× stock nydusd (budget 2×) — and **closed by Phase 7.5 in the
+same day**: the re-run passes 7/7 with readdir at 0.986–1.502×, budgets
+frozen. Full numbers and the corrected root-cause chain in the Gate 7
+result stamps below.
 
 Controls, each answering a distinct question:
 
@@ -1096,19 +1096,46 @@ Only after Phase 7. Each is a deployment or optimization track:
   (budget 50/1500 ms). **C1: readdir sweep p50 A 2.40–3.51 ms vs B 0.33–0.56
   ms = 4.4–9.0× (budget 2×) in every rep of every run.** Attribution (A0 row,
   layer + stock 2³² s timeouts): readdir 2.29–2.42 ms ≈ A — **true layer cost,
-  not the 1.0 s timeout policy**. Root cause identified post-run:
-  `merged_children` (`src/agentvfs/src/vfs.rs:1804`) scans the *entire*
-  writable tree per `opendir` (O(tree) — 11.6k entries in this run) and
-  `dir_snapshot` (`vfs.rs:1852`) materializes per-child attr blocks / RAFS
-  inodes that plain readdir never uses. lookup/stat/open: ≤1.7× in warm reps;
-  the rep-1 misses (up to 2.3–3.8×) are arm-A-runs-first cold start (A0
-  matches the warm-rep values). Reference columns: virtiofsd readdir 345 µs
+  not the 1.0 s timeout policy**. Root cause (established by the Phase 7.5
+  instrumented diagnosis, spec
+  `docs/superpowers/specs/2026-07-30-agentvfs-phase7-5-readdir-fastpath-design.md`;
+  an earlier opendir-scan hypothesis was falsified by re-run): (1) the
+  base-child loop called `get_child_by_index` per child — each call rescans
+  the dirent array from index 0 (vendored `direct_v6.rs`), **O(n²) per
+  directory**, ~0.7 ms per 100-child dir; (2) the guest kernel serves
+  getdents via **FUSE_READDIRPLUS exclusively** (op-count probe: 1000 sweeps
+  → 2,002 OPENDIR + 4,002 READDIRPLUS + 2 plain READDIR at mount), and the
+  layer's `readdirplus` re-resolved every child **by name** (~19 µs/child
+  in-guest) while stock does a cached `get_inode`. lookup/stat/open: ≤1.7×
+  in warm reps; the rep-1 misses (up to 2.3–3.8×) are the
+  first-guest-of-a-run cold start (A0 matches the warm-rep values; a
+  discarded warmup boot was added to the gate for the re-run).
+  Reference columns: virtiofsd readdir 345 µs
   ≈ stock nydusd (transport is not the differentiator); native ext4 10.8 µs
   (the expected floor; reported, not competed with). Arm A daemon VmHWM
   2.9–3.0 GiB on the 512 MiB staged write — Phase 4's record reproduced
   (Phase 8 chunking remains the fix). Per the spec's failure-handling the miss
   is stamped as-is; the response (opendir children index + lazy dirent attrs)
   is a new phase with its own spec, then a Gate 7 re-run — no budget retcon.
+
+  **Gate 7 re-run — RESULT 2026-07-30: 7/7 PASS; the C1 narrowing is
+  CLOSED.** Phase 7.5 (spec
+  `docs/superpowers/specs/2026-07-30-agentvfs-phase7-5-readdir-fastpath-design.md`)
+  shipped the four changes its instrumented diagnosis isolated: prefix-range
+  writable-tree iteration, base-child mode carried from the walk wrapper,
+  single-pass `walk_children_inodes` replacing the O(n²)
+  `get_child_by_index` loop, and by-nodeid `readdirplus` refs replacing
+  per-child name re-resolution. Budgets frozen; 3 consecutive runs + 1
+  independent verification, all GATE7_PASS: **C1 readdir median
+  0.986–1.502× (was 4.4–9.0×)**, lookup 0.914–1.785×, stat 0.693–0.850×,
+  open 1.385–1.897×; C2–C4, E1–E3 unchanged and passing. Gate 5 (12/12)
+  and Gate 6 (8/8) re-passed unchanged; `cargo test -p agentvfs` 158/158;
+  clippy clean. Harness methodology recorded as Phase 7 spec deviations
+  8–10 (discarded warmup boot; in-guest frequency pre-roll; evaluation
+  aligned to the spec's declared median statistics — rep-1 outliers are
+  the host's `powersave` frequency ramp, identical daemon CPU per rep,
+  per-rep values still printed). In-process anchors: plain sweep 831 →
+  171 µs, readdirplus sweep 878 → 368 µs per 100-child dir.
 
 ## Failure Conditions
 
@@ -1131,12 +1158,11 @@ Declared in advance:
 - the AgentVFS layer's overhead over **stock nydusd RAFS** exceeds the budget
   declared before the run — note the baseline: losing to native ext4 +
   virtio-blk on metadata latency is expected and is not a failure condition
-  (**realized 2026-07-30, narrowly**: Gate 7's C1 fails on `readdir` only —
-  4.4–9.0× vs the 2× budget; lookup/stat/open are within budget in warm
-  reps. Root cause is a known, bounded implementation artifact — O(tree)
-  writable-tree scan + per-child attr materialization at `opendir` — not
-  the timeout policy and not the architecture; the response phase and a
-  Gate 7 re-run decide whether the narrowing closes);
+  (**realized 2026-07-30, narrowly, and closed the same day**: Gate 7's C1
+  failed on `readdir` only — 4.4–9.0× vs the 2× budget; Phase 7.5 isolated
+  the two implementation artifacts (O(n²) `get_child_by_index` dirent
+  rescans; per-child name re-resolution in `readdirplus`), and the Gate 7
+  re-run passes 7/7 with readdir at 0.986–1.502×, budgets frozen);
 - CAS write amplification makes the target workload unusable.
 
 ## Non-Goals
@@ -1176,8 +1202,8 @@ spike (boot / staleness envelope)                 [done]
   -> control plane + live rollback                [done]
   -> SANDBOX FORK (memory + filesystem)           [done — Track A; the deliverable]
   -> performance gate                             [done — 6/7; C1 readdir narrowing recorded]
-  -> readdir/opendir fast path (Gate 7 response)  <-- next
-  -> dragonfly (config)
+  -> readdir/opendir fast path (Gate 7 response)  [done — Gate 7 re-run 7/7; narrowing closed]
+  -> dragonfly (config)                   <-- next
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 

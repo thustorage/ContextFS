@@ -975,6 +975,18 @@ exactly as in Phase 6, while the immutable base arrives lazily via Dragonfly
 P2P. No crate changes are expected; the work is configuration, orchestration,
 and measurement. Budgets are fixed in the spec before the run.
 
+Status: landed 2026-07-31 per the spec above; Gate 8 below (17/17, four
+consecutive runs). One vendored change was required: the `backend-registry`
+cargo feature re-enabled in the trimmed nydusd manifest (marked block — the
+original trim dropped all remote backends; `nydus-image push` turned out not
+to exist anywhere, so the origin registry is populated by raw OCI blob
+upload — nydusd never reads manifests). No agentvfs crate changes. The
+phase's load-bearing finding: at dfdaemon client v1.4.5 a Range request with
+`proxy.prefetch: false` bypasses scheduler coordination entirely — nydusd is
+a Range-only client, so without it every peer back-to-sources independently
+and P2P does nothing; `proxy.prefetch: true` (dfdaemon-side, nydus config
+unchanged from Gates 3/7) makes range reads whole-task and peers share.
+
 ### Phase 9 — Optional: Firecracker, Kata, DAX, fscache
 
 Only after Phase 7. Each is a deployment or optimization track:
@@ -1148,6 +1160,41 @@ Only after Phase 7. Each is a deployment or optimization track:
   the host's `powersave` frequency ramp, identical daemon CPU per rep,
   per-rep values still printed). In-process anchors: plain sweep 831 →
   171 µs, readdirplus sweep 878 → 368 µs per 100-child dir.
+- **Gate 8 — Distribution: Dragonfly base path + cross-host fork. PASSED
+  2026-07-31, 17/17.** `scripts/gate8-distribution.sh` (spec:
+  `docs/superpowers/specs/2026-07-31-agentvfs-phase8-dragonfly-design.md`,
+  budgets fixed before the run), arms D0–D4 + the five-row failure matrix, 3
+  consecutive runs + 1 independent verification, all GATE8_PASS. Hosts are
+  simulated (one machine, docker network, loopback proxies): byte counts and
+  hit rates are topology-faithful; latencies are loopback-stamped. *Claim
+  side:* **B1** cross-peer origin bytes 1,242,994 (≈0.41% of the 303.2 MB
+  blob; budget ≤2%) with P2P serving 301,989,888 B to the second peer;
+  **B2** warm same-host origin bytes **0** in every run (budget ≤1%);
+  **B3** cross-host fork memory↔filesystem consistency (Gate 6 verbatim) on
+  all instances in every run, post-divergence roots pairwise distinct;
+  **B4** remote child packs 21.9–23.7 KB each (budget ≤106 KB) against an
+  ~0.83 MB fork-point parent pack; the transferred bundle (126–128 MB =
+  QEMU-transferred vmstate + pack + bootstrap) carries no full-rootfs copy;
+  a whole-tree hash oracle returns identical content across localfs,
+  cold-P2P, warm-peer, and cross-peer arms. *Cost side (loopback):* **B5**
+  boots D0 1650–1751, D1 cold 1657–1755 (≤4×), D2 1236–1647 (≤1.5×), D3
+  1238–1443 ms (≤4×); **B6** cross-host fork latency 1670–1702 ms
+  stop→last-child-verified (budget ≤5250 ms; capture 931–937 ms, stop-window
+  pack copy, 29–32 ms loopback transfer, and restore inside it); **B7**
+  per-child resume-to-first-useful-work 242–319 ms (budget ≤1000 ms).
+  *Failure matrix, all pass every run:* origin down warm → boot from peer
+  cache 1648–1656 ms; origin down cold → bounded failure ≤60 s, daemon
+  responsive; dfdaemon down with `fallback=true` → direct-origin boot
+  1649–1753 ms; scheduler down warm → boot 1648–1650 ms; torn bundle (90%
+  `meta.log`) → clean restore failure, no silent wrong tree. One vendored
+  change (`backend-registry` re-enabled in the trimmed nydusd manifest,
+  marked block); no agentvfs crate changes. Key integration finding (spec
+  implementation notes): dfdaemon client v1.4.5 Range requests bypass P2P
+  unless `proxy.prefetch: true` — nydusd is a Range-only client, so that
+  flag is what makes the base distribute P2P at all; nydus `stream_prefetch`
+  stays off. Cold pull fetches the blob from origin exactly once
+  (303,232,882 B = blob + 1-byte probe) however few ranges the guest reads —
+  the whole-task consequence, recorded.
 
 ## Failure Conditions
 
@@ -1216,8 +1263,8 @@ spike (boot / staleness envelope)                 [done]
   -> performance gate                             [done — 6/7; C1 readdir narrowing recorded]
   -> readdir/opendir fast path (Gate 7 response)  [done — Gate 7 re-run 7/7; narrowing closed]
   -> chunked writes (write-path VmHWM)            [pending; unnumbered]
-  -> dragonfly + cross-host fork (config) <-- next
-  -> optional: firecracker / kata / DAX / EROFS-fscache
+  -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
+  -> optional: firecracker / kata / DAX / EROFS-fscache  <-- next (optional)
 ```
 
 ## References

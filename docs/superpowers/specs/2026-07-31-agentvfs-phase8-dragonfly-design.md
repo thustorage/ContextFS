@@ -1,6 +1,7 @@
 # AgentVFS Phase 8: Distribution — Dragonfly Base Path and Cross-Host Fork
 
-- Status: proposed design (pre-run)
+- Status: landed 2026-07-31 — Gate 8 PASSED 17/17 (3 consecutive runs + 1
+  independent verification); see "Implementation notes (as-run)"
 - Date: 2026-07-31
 - Parent: `docs/explore.md` "Phase 8 — Dragonfly"; scope extended by decision
   of 2026-07-31 to include cross-host fork (recorded there)
@@ -36,9 +37,11 @@ the Phase 7 discipline.
 
 ### The pack store is copiable in the stop window
 
-- `src/agentvfs/src/pack_store.rs:6-7,53-54` — the store is two files:
-  `data.pack` (magic `avpdata1`, self-framing object records) and `meta.log`
-  (magic `avpmeta1`, Index and Head envelopes).
+- `src/agentvfs/src/pack_store.rs:5-7,53-55` — the store is three files:
+  `data.pack` (magic `avpdata1`, self-framing object records), `meta.log`
+  (magic `avpmeta1`, Index and Head envelopes), and `version` (`"2\n"` pack
+  layout marker — required by `open_read_only` at `:552`; the transfer bundle
+  must carry all three).
 - `pack_store.rs:22` — commit fsyncs `data.pack` BEFORE `meta.log`, never the
   reverse; recovery scans `meta.log` envelope-by-envelope to the last complete
   record (`:345`) with the fsynced anchor validating `data.pack`'s tail
@@ -150,9 +153,9 @@ Ordering rule — the skewed-pair defense, extended off-host:
 1. **Capture** exactly as Phase 6: cooperative boundary → `stop` →
    `migrate file:` → `query-migrate completed`. The fork ref's Head record is
    fsynced; the parent pack is quiescent.
-2. **Copy the pack inside the stop window**: `cp data.pack meta.log` into the
-   transfer bundle. Local, ~1 MB, milliseconds. Copying after `cont` would
-   race the parent's next commit; copying before capture would miss the
+2. **Copy the pack inside the stop window**: `cp data.pack meta.log version`
+   into the transfer bundle. Local, ~1 MB, milliseconds. Copying after `cont`
+   would race the parent's next commit; copying before capture would miss the
    boundary root. The window is the only correct point.
 3. `cont` — the parent resumes; its own pack diverges from the copy. (Phase 6
    semantics: children branch from the boundary root; later parent commits are
@@ -295,4 +298,105 @@ the report.
 
 ## Implementation notes (as-run)
 
-(to be filled when the phase lands)
+### Gate result (2026-07-31)
+
+**GATE8_PASS 17/17 — four consecutive runs, all consistent** (runs 1–3 + 1
+independent verification; `scripts/gate8-distribution.sh`, budgets frozen from
+this spec). Per-arm numbers are medians-stable across runs; ranges below.
+
+- *Claim side, all pass decisively:* **B1** D3 origin bytes 1,242,994
+  (≈0.41% of the 303,232,881 B blob; budget ≤2%) with P2P serving
+  301,989,888 B to peer B; **B2** D2 origin bytes **0** in every run (budget
+  ≤1%); **B3** D4 memory↔filesystem consistency (Gate 6 verbatim) on all
+  three instances in every run, post-divergence roots pairwise distinct;
+  **B4** child packs 21,872–23,664 B each (budget ≤106 KB, <1/10 of the
+  824,765–832,445 B fork-point parent pack); pack copy ≤1.1× parent (ratio
+  1.0 — identical files); host-B origin bytes 1,242,994 ≤ blob; bundle
+  126.4–128.0 MB = QEMU-transferred vmstate (124.7–126.3 MB) + pack + 0.9 MB
+  bootstrap, no full-rootfs copy. Tree-hash oracle: identical SHA across
+  localfs / cold-P2P / warm-peer / cross-peer arms in every run.
+- *Cost side (loopback-stamped):* **B5** boots D0 1650–1751, D1 1657–1755
+  (≤4×D0), D2 1236–1647 (≤1.5×D0), D3 1238–1443 ms (≤4×D0); **B6** fork
+  latency 1670–1702 ms stop→last-child-verified (budget ≤5250 ms; capture
+  931–937 ms, pack copy + cont + 29–32 ms loopback transfer + restore inside
+  it); **B7** per-child resume-to-first-useful-work 242–319 ms (budget
+  ≤1000 ms).
+- *Failure matrix, all pass in every run:* origin down + warm peer → boot
+  1648–1656 ms from peer cache; origin down + cold peer → no first command
+  within 60 s, nydusd answers status 200 (bounded, no hang); dfdaemon A down
+  with `fallback=true` → direct-origin boot 1649–1753 ms, origin serving
+  303,232,881 B on the direct path; scheduler down + warm peer → boot
+  1648–1650 ms; torn bundle (meta.log truncated to 90%) → migration failed
+  clean in every run (the truncation cuts into the Head record; restore
+  errors visibly — no silent wrong tree).
+- D1 cold pull fetches the blob from origin exactly once (303,232,882 B =
+  blob + a 1-byte stat probe), regardless of how few ranges the guest
+  actually reads — the whole-task consequence of the `proxy.prefetch`
+  finding below. D2/D3 booting faster than D0 is the first-boot-of-run
+  page-cache effect on the localfs anchor, not a budget event.
+
+### Open questions — resolved
+
+1. **Origin = OCI registry (`registry:2`), populated by raw OCI blob upload.**
+   `nydus-image push` does not exist — not in the vendored fork, not in
+   upstream master (checked 2026-07-31); the ecosystem pusher is `nydusify`
+   (Go, no toolchain here). It is also unnecessary: nydusd's registry backend
+   issues only `GET /v2/<repo>/blobs/sha256:<blob_id>` and never reads
+   manifests, and the workbench blob's filename == sha256(content) == RAFS
+   blob_id — so `POST /v2/workbench/blobs/uploads/` + `PUT ?digest=` (201),
+   plus a minimal manifest for tooling realism, populates the origin with no
+   new tooling. Full record: `.gate8/ORIGIN.md`.
+2. **dfdaemon provenance = pinned docker images** (no Go toolchain on the
+   host): `dragonflyoss/scheduler:v2.5.1` (matches the `thirdparty/dragonfly`
+   submodule tag) and `dragonflyoss/client:v1.4.5`; digests and configs in
+   `.gate8/dragonfly/BRINGUP.md`. No vendoring of the Rust client was needed
+   — the peer protocol is untouched. Deployment floor confirmed: 1 origin +
+   1 scheduler + 2 peers, no manager (the pinned scheduler is
+   manager-decoupled), no seed peer.
+3. **Prefetch: the dfdaemon-side knob carries it; nydus `stream_prefetch`
+   stays OFF.** The bring-up isolated the load-bearing behavior of client
+   v1.4.5: a Range request with `proxy.prefetch: false` bypasses scheduler
+   coordination entirely ("interested pieces after downloading from local" →
+   straight back-to-source) — nydusd is a Range-only client, so without the
+   flag every peer fetches its pieces from origin and P2P does nothing
+   (measured: peer B back-to-sourced 2×4 MiB for ranges peer A already held,
+   sequential requests 5 s apart). With `proxy.prefetch: true` a Range
+   request becomes a whole-task download through the scheduler and peers
+   share (verified: blob served by origin to A exactly once; B pulled
+   ~277 MiB `REMOTE_PEER` with zero new origin bytes). nydus config stays
+   identical to Gates 3/7 for comparability.
+
+### Required vendored change
+
+`src/vendor/nydus/nydusd/Cargo.toml`: the `backend-registry` feature
+re-enabled in a marked block (the original trim dropped all remote backends);
+recorded in `src/vendor/nydus/README.md`; `check-nydus-sync.sh` green. No
+agentvfs crate changes were needed — the phase landed as configuration,
+orchestration, and measurement, as designed.
+
+### Corrections and harness deviations (mechanics, not budgets)
+
+- Spec correction applied before stamping: the pack store is **three**
+  files, not two — `open_read_only` requires the `version` layout marker
+  (`pack_store.rs:552`). The "Verified facts" and step-2 text above are
+  amended; the first gate run's child-daemon ENOENT was this document's
+  error, not a code defect.
+- Torn bundle uses a deterministic 90% `meta.log` truncation instead of
+  `kill -9` mid-`cp` (same recovery semantics, reproducible); the gate
+  accepts either specified outcome and asserts "no silent wrong tree" via the
+  status API. Observed outcome in all four runs: clean restore failure.
+- Origin byte accounting: the `registry:2` access log (Apache-style,
+  per-request status + bytes) with line-count snapshots per arm; per-client
+  sums distinguish peers back-to-source (172.31.8.11/.12) from host-direct
+  fallback (172.31.8.1). dfdaemon `download_traffic{type}` counters on
+  4102/4202 for P2P rows.
+- F4 note: cold-pull behavior under a dead scheduler is declared out of
+  scope in the check text (only the warm case is gated).
+- The snapshot is QEMU's *transferred* stream (~124.7–126.3 MB of the
+  512 MiB guest — zero/duplicate pages are skipped by migration), not the
+  full RAM image; honest accounting continues (no memory COW anywhere).
+- Diagnostic peer-traffic rows print post-failure-matrix counter state
+  (peers are recreated during F2; counters reset accordingly).
+- The gate script owns its docker topology end-to-end (registry, scheduler,
+  two dfdaemon peers, configs under `$OUT/gate8-infra/`); the manual
+  bring-up record lives in `.gate8/` and is not a gate input.

@@ -792,7 +792,8 @@ base directory at commit (fixed by chain-complete `ensure_ancestors` synthesis
 with `agentvfs.virtual` markers), and nydusd would not exit on SIGTERM with a
 live or absent frontend (upstream `VirtiofsDaemon::wait()`; bounded in a
 marked block). Known v1 cost, measured: staged whole-file writes peaked at
-VmHWM 2.66 GB for one 512 MiB file (~5×) — Phase 8 chunking is the fix.
+VmHWM 2.66 GB for one 512 MiB file (~5×) — chunked writes are the fix
+(pending; unnumbered — the Phase 8 slot is Dragonfly).
 133 tests green; gate runs below.
 
 ### Phase 5 — Control plane and live rollback (COMPLETE, 2026-07-30)
@@ -963,6 +964,17 @@ its existing `storage/src/backend/http_proxy.rs`. The Go manager and scheduler i
 Measure cold/warm boot bytes, cache hit rate, origin traffic, peer traffic, tail
 latency; test origin, peer, and backend failure.
 
+Scope (decided 2026-07-31; spec
+`docs/superpowers/specs/2026-07-31-agentvfs-phase8-dragonfly-design.md`): Phase 8
+also validates **cross-host fork** — the git-shaped distribution story made
+concrete. The parent's pack is copied inside the capture stop window
+(append-only, quiescent after the fork ref's Head record lands) and transferred
+with the snapshot stream and the RAFS bootstrap as one bundle — the explicit ref
+push. Children on the receiving host open the copy as `parent_store` and restore
+exactly as in Phase 6, while the immutable base arrives lazily via Dragonfly
+P2P. No crate changes are expected; the work is configuration, orchestration,
+and measurement. Budgets are fixed in the spec before the run.
+
 ### Phase 9 — Optional: Firecracker, Kata, DAX, fscache
 
 Only after Phase 7. Each is a deployment or optimization track:
@@ -1114,7 +1126,7 @@ Only after Phase 7. Each is a deployment or optimization track:
   ≈ stock nydusd (transport is not the differentiator); native ext4 10.8 µs
   (the expected floor; reported, not competed with). Arm A daemon VmHWM
   2.9–3.0 GiB on the 512 MiB staged write — Phase 4's record reproduced
-  (Phase 8 chunking remains the fix). Per the spec's failure-handling the miss
+  (chunked writes remain the fix; pending, unnumbered). Per the spec's failure-handling the miss
   is stamped as-is; the response (opendir children index + lazy dirent attrs)
   is a new phase with its own spec, then a Gate 7 re-run — no budget retcon.
 
@@ -1203,7 +1215,8 @@ spike (boot / staleness envelope)                 [done]
   -> SANDBOX FORK (memory + filesystem)           [done — Track A; the deliverable]
   -> performance gate                             [done — 6/7; C1 readdir narrowing recorded]
   -> readdir/opendir fast path (Gate 7 response)  [done — Gate 7 re-run 7/7; narrowing closed]
-  -> dragonfly (config)                   <-- next
+  -> chunked writes (write-path VmHWM)            [pending; unnumbered]
+  -> dragonfly + cross-host fork (config) <-- next
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 

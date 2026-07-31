@@ -52,3 +52,5 @@ CLAUDE.md
 
 # Rust workspace
 /target/
+.venv-pptx/
+/.gate8/

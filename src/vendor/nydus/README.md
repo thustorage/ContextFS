@@ -174,3 +174,13 @@ see nydus-files.txt in this directory.
      unchanged (inference pins the bitmap type from `GM<S::Bitmap>`).
      Type-level only; `Server`/`process_queue` logic untouched.
 
+### Registry backend re-enabled (Phase 8, 2026-07-31)
+
+- `nydusd/Cargo.toml`: `backend-registry` added to the `nydus-storage`
+  features (marked block). The original manifest trim dropped all remote
+  backends; Phase 8 serves the RAFS blob from an OCI registry through a
+  Dragonfly dfdaemon proxy (`RegistryConfig` + `ProxyConfig.url`), so the
+  registry backend — and only it — returns. Source files untouched; the
+  feature gate compiles in the vendored `storage/src/backend/registry.rs`
+  and the factory match arm in `storage/src/factory.rs`.
+

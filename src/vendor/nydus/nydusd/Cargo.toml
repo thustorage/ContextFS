@@ -4,8 +4,9 @@
 # Cargo.lock (commit e3190057, 2026-07-26).
 #
 # Trims relative to the upstream root package (see README.md, "Local
-# modifications"): storage backends reduced to localfs + localdisk (registry,
-# oss, s3, http-proxy, dragonfly-proxy dropped); `dedup` off by default
+# modifications"): storage backends reduced to localfs + localdisk + registry
+# (registry re-enabled for Phase 8, marked block below; oss, s3, http-proxy,
+# dragonfly-proxy dropped); `dedup` off by default
 # (drops rusqlite); nydusctl/nydus-image/nydus-builder not vendored.
 [package]
 name = "nydusd"
@@ -52,6 +53,12 @@ nydus-service = { version = "0.4.0", path = "../service" }
 nydus-storage = { version = "0.7.2", path = "../storage", features = [
     "backend-localdisk",
     "backend-localdisk-gpt",
+    # === AGENTVFS LOCAL CHANGE BEGIN: Phase 8 registry backend ===
+    # Phase 8 (Dragonfly) serves the RAFS blob from an OCI registry through a
+    # dfdaemon proxy (RegistryConfig + ProxyConfig.url). Re-enable the
+    # backend-registry feature that the original trim dropped.
+    "backend-registry",
+    # === AGENTVFS LOCAL CHANGE END ===
 ] }
 nydus-utils = { version = "0.5.1", path = "../utils" }
 

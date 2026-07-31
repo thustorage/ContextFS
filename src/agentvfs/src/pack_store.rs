@@ -8,7 +8,8 @@
 //! Layout (`<root>/`):
 //!   version    "2\n" (pack layout; "1\n" is the directory layout)
 //!   data.pack  8-byte magic "avpdata1", then self-framing object records
-//!   meta.log   8-byte magic "avpmeta1", then Index and Head envelopes
+//!   mem.pack   8-byte magic "avpmem1\0", then memory-snapshot records (9a)
+//!   meta.log   8-byte magic "avpmeta1", then Index, Head, IndexMem envelopes
 //!
 //! data.pack record:
 //!   "AVD1"(4) ‖ payload_len u32 LE ‖ tag_len u8 ‖ tag ‖ body ‖ checksum u64 LE
@@ -38,6 +39,14 @@
 //! handles, and no truncate — the store may stay another live store's
 //! single-writer append target while this snapshot serves reads.
 //!
+//! Phase 9a adds mem.pack (memory snapshots; spec: 2026-07-31 phase-9a
+//! design): page chunks / device tails / manifests live in a second data
+//! file whose index envelopes ride the shared meta.log as kind 3 (IndexMem,
+//! same 48-byte payload; the kind byte is the pack discriminator). The FS
+//! recovery keeps IndexMem records in the meta prefix without indexing them;
+//! MemStore (below) is the only writer/reader of the mem half and never
+//! truncates anything (the FS daemon may be live).
+//!
 //! Locking: the owning ObjectStore's pending mutex serializes all appends;
 //! mutating PackStore methods take the caller's pending guard as proof.
 //! Internal lock order: pending → append → read.
@@ -49,21 +58,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use crate::error::{CasError, Result};
-use crate::hash::{hash_to_hex, Hash};
+use crate::hash::{hash_to_hex, object_hash, Hash};
 use crate::object_store::{manifest_chunk_count, BlobHandle};
 use crate::tree_serialize::deserialize_tree_entries;
 use crate::working_tree::EntryKind;
 
 pub const DATA_PACK_FILE: &str = "data.pack";
 pub const META_LOG_FILE: &str = "meta.log";
+pub const MEM_PACK_FILE: &str = "mem.pack";
 pub const PACK_VERSION: &[u8; 2] = b"2\n";
 pub const DATA_FILE_MAGIC: &[u8; 8] = b"avpdata1";
 pub const META_FILE_MAGIC: &[u8; 8] = b"avpmeta1";
+pub const MEM_FILE_MAGIC: &[u8; 8] = b"avpmem1\0";
 /// Every offset in either file is anchored after the immutable 8-byte magic.
 const MAGIC_LEN: u64 = 8;
 const RECORD_MAGIC: &[u8; 4] = b"AVD1";
 const META_KIND_INDEX: u8 = 1;
 const META_KIND_HEAD: u8 = 2;
+/// Phase 9a: hash → (offset, len) in mem.pack. Same 48-byte payload shape as
+/// Index; the kind byte is the pack discriminator (no pack-id field).
+const META_KIND_INDEX_MEM: u8 = 3;
 /// magic(4) + payload_len(4) + checksum(8).
 const DATA_RECORD_OVERHEAD: u64 = 16;
 /// kind(1) + payload_len(4) + checksum(8).
@@ -190,6 +204,14 @@ enum MetaRecord {
         seqno: u64,
         data_sync_offset: u64,
     },
+    /// Phase 9a: hash → (offset, len) in mem.pack. The FS recovery keeps
+    /// these in the meta prefix (position-advancing) but never indexes them;
+    /// MemStore re-harvests them against mem.pack's own scanned extent.
+    IndexMem {
+        hash: Hash,
+        offset: u64,
+        record_len: u64,
+    },
 }
 
 /// Parse the envelope at `pos`. Ok(Some) = valid record and its total length;
@@ -206,7 +228,7 @@ fn parse_meta_envelope(
     let mut hdr = [0u8; 5];
     file.read_exact_at(&mut hdr, pos)?;
     let kind = hdr[0];
-    if kind != META_KIND_INDEX && kind != META_KIND_HEAD {
+    if kind != META_KIND_INDEX && kind != META_KIND_HEAD && kind != META_KIND_INDEX_MEM {
         return Ok(None);
     }
     let payload_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as u64;
@@ -227,7 +249,7 @@ fn parse_meta_envelope(
         return Ok(None);
     }
     let rec = match kind {
-        k if k == META_KIND_INDEX => {
+        k if k == META_KIND_INDEX || k == META_KIND_INDEX_MEM => {
             if payload.len() != INDEX_PAYLOAD_LEN {
                 return Ok(None);
             }
@@ -239,10 +261,18 @@ fn parse_meta_envelope(
             let record_len = u64::from_le_bytes(payload[40..48].try_into().map_err(|_| {
                 CasError::Corrupt("meta index record: record_len field".into())
             })?);
-            MetaRecord::Index {
-                hash: Hash(hash),
-                offset,
-                record_len,
+            if k == META_KIND_INDEX_MEM {
+                MetaRecord::IndexMem {
+                    hash: Hash(hash),
+                    offset,
+                    record_len,
+                }
+            } else {
+                MetaRecord::Index {
+                    hash: Hash(hash),
+                    offset,
+                    record_len,
+                }
             }
         }
         _ => {
@@ -422,6 +452,12 @@ fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<
             } => {
                 heads.insert(name, HeadState { root, seqno });
             }
+            // Phase 9a: IndexMem names a mem.pack extent, not a data.pack
+            // one — it must not break the FS prefix (resolution is checked
+            // by MemStore's own open against mem.pack's scanned extent), and
+            // it must survive FS recovery-truncate so a live split's
+            // durable index records are not lost.
+            MetaRecord::IndexMem { .. } => {}
         }
         kept_end = end;
     }
@@ -979,6 +1015,14 @@ impl PackStore {
     /// Mark-and-copy compaction (spec: GC = compaction). Offline and
     /// quiesced: caller holds the pending mutex and the pending set must be
     /// empty (run right after a checkpoint).
+    ///
+    /// Phase 9a note: the rewritten meta.log carries Index and Head records
+    /// only — IndexMem envelopes are NOT preserved, so compacting a store
+    /// retires its memory snapshots (mem.pack bytes become orphans; a later
+    /// `join` fails loudly with Missing). Memory-aware GC (manifest-rooted
+    /// marking + mem.pack reclaim) is the recorded future work; until then
+    /// compact() on a store with live memory snapshots is an operator
+    /// decision, exactly like discarding the snapshots explicitly.
     pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
@@ -1168,6 +1212,211 @@ impl PackStore {
             data_len,
             meta_len,
         };
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9a: memory snapshots (mem.pack)
+// ---------------------------------------------------------------------------
+
+fn encode_index_mem_record(hash: &Hash, offset: u64, record_len: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(INDEX_PAYLOAD_LEN);
+    p.extend_from_slice(&hash.0);
+    p.extend_from_slice(&offset.to_le_bytes());
+    p.extend_from_slice(&record_len.to_le_bytes());
+    encode_meta_envelope(META_KIND_INDEX_MEM, &p)
+}
+
+/// Open `root/name` read+append, creating it with the magic written (or
+/// validating the existing magic). Never truncates — the live-store rule.
+fn open_pack_append(root: &Path, name: &str, magic: &[u8; 8]) -> Result<std::fs::File> {
+    let path = root.join(name);
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            f.write_all(magic)?;
+            Ok(f)
+        }
+        Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let f = std::fs::OpenOptions::new().read(true).append(true).open(&path)?;
+            let mut buf = [0u8; MAGIC_LEN as usize];
+            match f.read_exact_at(&mut buf, 0) {
+                Ok(()) if &buf == magic => Ok(f),
+                _ => Err(CasError::Corrupt(format!(
+                    "{}: bad magic (not a pack file)",
+                    path.display()
+                ))),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Phase 9a: the mem.pack half of a store — writer/reader for CAS-shaped
+/// memory snapshots. Opens the store WITHOUT truncating anything: the FS
+/// daemon may be live and appending to data.pack/meta.log, so a torn tail
+/// simply ends the scan prefix here (the same discipline `open_read_only`
+/// applies to the FS half). mem.pack has a single writer (this tool);
+/// meta.log is shared with the daemon, so buffered IndexMem envelopes are
+/// flushed one envelope per write() on O_APPEND — the interleave discipline
+/// the FS writer already relies on.
+pub struct MemStore {
+    mem: std::fs::File,
+    mem_len: u64,
+    meta: std::fs::File,
+    data: Option<std::fs::File>,
+    index: HashMap<Hash, IndexEntry>,
+    pending: Vec<Vec<u8>>,
+}
+
+impl MemStore {
+    /// Open the mem half of an existing pack store. The version file must
+    /// name the pack layout; mem.pack is created lazily; meta.log is opened
+    /// (created with magic if the store was never initialized); data.pack is
+    /// opened when present, only for the closing fsync. The index is
+    /// harvested from IndexMem envelopes resolving within mem.pack's own
+    /// scanned consistent prefix.
+    pub fn open(root: &Path) -> Result<MemStore> {
+        let content = std::fs::read(root.join("version"))?;
+        if content != PACK_VERSION {
+            return Err(CasError::InvalidInput(format!(
+                "store root '{}' is not a pack-layout store (version: {})",
+                root.display(),
+                String::from_utf8_lossy(&content[..content.len().min(16)])
+            )));
+        }
+        let mem = open_pack_append(root, MEM_PACK_FILE, MEM_FILE_MAGIC)?;
+        let meta = open_pack_append(root, META_LOG_FILE, META_FILE_MAGIC)?;
+        let data = std::fs::OpenOptions::new()
+            .read(true)
+            .open(root.join(DATA_PACK_FILE))
+            .ok();
+
+        // mem.pack's consistent prefix: first invalid record ends it. There
+        // is no fsynced-anchor record for mem.pack (Heads anchor data.pack
+        // only); IndexMem resolution below is the cross-check.
+        let mem_file_len = mem.metadata()?.len();
+        let mut mem_len = MAGIC_LEN;
+        while mem_len < mem_file_len {
+            match scan_data_record(&mem, mem_len, mem_file_len)? {
+                Some(len) => mem_len += len,
+                None => break,
+            }
+        }
+
+        // Harvest IndexMem envelopes from meta.log's consistent prefix,
+        // keeping only those resolving within mem_len. A torn meta tail
+        // ends the scan (the daemon may be appending concurrently).
+        let meta_file_len = meta.metadata()?.len();
+        let mut index = HashMap::new();
+        let mut pos = MAGIC_LEN;
+        while let Some((rec, len)) = parse_meta_envelope(&meta, pos, meta_file_len)? {
+            pos += len;
+            if let MetaRecord::IndexMem {
+                hash,
+                offset,
+                record_len,
+            } = rec
+            {
+                let beyond = match offset.checked_add(record_len) {
+                    Some(record_end) => record_end > mem_len,
+                    None => true,
+                };
+                if !beyond {
+                    index.insert(hash, IndexEntry { offset, record_len });
+                }
+            }
+        }
+
+        Ok(MemStore {
+            mem,
+            mem_len,
+            meta,
+            data,
+            index,
+            pending: Vec::new(),
+        })
+    }
+
+    pub fn contains(&self, hash: &Hash) -> bool {
+        self.index.contains_key(hash)
+    }
+
+    /// The current consistent-prefix length of mem.pack (gate accounting).
+    pub fn mem_len(&self) -> u64 {
+        self.mem_len
+    }
+
+    /// Append one record (tag, body) to mem.pack, deduplicated through the
+    /// index; its IndexMem envelope is buffered for `commit`. Returns
+    /// `object_hash(tag, body)` — the record's identity.
+    pub fn write_record(&mut self, tag: &[u8], body: &[u8]) -> Result<Hash> {
+        let hash = object_hash(tag, body);
+        if self.index.contains_key(&hash) {
+            return Ok(hash);
+        }
+        let record = encode_data_record(tag, body)?;
+        let record_len = record.len() as u64;
+        let offset = self.mem_len;
+        if let Err(e) = self.mem.write_all(&record) {
+            let _ = self.mem.set_len(offset); // roll back a partial append
+            return Err(CasError::Io(e));
+        }
+        self.mem_len += record_len;
+        self.pending.push(encode_index_mem_record(&hash, offset, record_len));
+        self.index.insert(hash, IndexEntry { offset, record_len });
+        Ok(hash)
+    }
+
+    /// Read and validate a record by hash; the tag must match. Same rigor as
+    /// the FS read path (framing + tag checked; record checksums were
+    /// verified at scan time).
+    pub fn read_record(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
+        let entry = match self.index.get(hash) {
+            Some(e) => *e,
+            None => {
+                return Err(CasError::Missing(format!(
+                    "mem record missing: {}",
+                    hash_to_hex(hash)
+                )))
+            }
+        };
+        read_object_from(&self.mem, &entry, tag, hash)
+    }
+
+    /// Durability: fsync mem.pack, flush buffered IndexMem envelopes
+    /// (envelope-at-a-time), fsync data.pack, fsync meta.log. The data.pack
+    /// fsync covers the daemon's in-flight FS Index records, so a later
+    /// daemon crash cannot truncate the meta prefix short of these IndexMem
+    /// envelopes behind an unresolvable FS record. An IndexMem envelope
+    /// visible after recovery therefore always names fsynced mem bytes (the
+    /// data-before-metadata rule, extended to the second data file).
+    pub fn commit(&mut self) -> Result<()> {
+        self.mem.sync_data().map_err(|e| {
+            CasError::Io(std::io::Error::new(e.kind(), "failed to fsync mem pack file"))
+        })?;
+        for env in std::mem::take(&mut self.pending) {
+            self.meta.write_all(&env).map_err(CasError::Io)?;
+        }
+        if let Some(d) = &self.data {
+            d.sync_data().map_err(|e| {
+                CasError::Io(std::io::Error::new(
+                    e.kind(),
+                    "failed to fsync pack data file",
+                ))
+            })?;
+        }
+        self.meta.sync_data().map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                "failed to fsync pack metadata file",
+            ))
+        })?;
         Ok(())
     }
 }

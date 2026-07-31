@@ -14,6 +14,10 @@ path = "src/bin/cas_digest.rs"
 name = "store_dump"
 path = "src/bin/store_dump.rs"
 
+[[bin]]
+name = "memsnap"
+path = "src/bin/memsnap.rs"
+
 [dependencies]
 blake3 = "1"
 libc = "0.2"

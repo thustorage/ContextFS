@@ -1312,6 +1312,13 @@ is restore-and-run, not capture.
   persists across ram sections. Regression: gate6 (unmodified) 8/8,
   gate5 12/12, gate4 11/11; `cargo test -p agentvfs` 185/185; clippy
   clean. Runtime COW (RAM-side page sharing) remains Phase 9b, by design.
+  Follow-up fixes the same day: **compact() preserves the memory half**
+  (mem.pack prefix copy + IndexMem replay — snapshots survive compaction;
+  as gated it was documented as retiring them), and **manifest v2**
+  (bitmap + non-zero hashes — bounded at page_count/8 + nonzero×32, never
+  worse than flat, which literal RLE is not on scattered pages): per-
+  snapshot manifest 4.33 MB → ~1.3 MB; gate re-run 12/12 with growth1
+  167,370,194 B and growth2 7,226,294 B.
 
 ## Failure Conditions
 

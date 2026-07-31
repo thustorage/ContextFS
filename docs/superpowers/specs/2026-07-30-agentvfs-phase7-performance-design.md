@@ -48,8 +48,9 @@ cost and dedup is a **pass** — that is the trade the design makes.
   independent (940,696 B vs 3,496,736 B at N=4; child packs ≈ 1/38 of the
   parent store). Snapshot = full 512 MiB RAM copy (stock-QEMU limitation).
 - Phase 4 record: staged whole-file writes peaked **VmHWM 2.66 GB** for one
-  512 MiB file (~5×) — the known large-write cost; Phase 8 chunking is the
-  sanctioned fix. Phase 7 reports it, does not hide it.
+  512 MiB file (~5×) — the known large-write cost; chunking is the
+  sanctioned fix (landed as Phase 8.5, 2026-07-31). Phase 7 reports it,
+  does not hide it.
 
 ### Host and toolchain (measured/verified for this spec)
 

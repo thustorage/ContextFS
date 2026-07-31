@@ -389,3 +389,23 @@ unmodified (the non-CAS path is the fallback), plus gate5/gate4 once.
    FS-recovery-with-IndexMem interop, torn-tail resilience, 9 fail-loud
    rejection cases, codec strictness); `cargo clippy --workspace --locked
    -- -D warnings` clean.
+6. **Follow-up fixes landed on top of the gate (2026-07-31, user-
+   sanctioned):**
+   - **compact() preserves the memory half.** As gated, compaction's
+     meta.log rewrite dropped IndexMem envelopes (documented in code as
+     "retires memory snapshots"). It now copies mem.pack's consistent
+     prefix verbatim (immutable offsets) and replays resolvable IndexMem
+     envelopes into the new meta.log (`compact_preserves_memory_snapshots`
+     test: manifest + join + FS side all survive). Reachability-based
+     reclaim stays future work (open question 3) — a snapshot's liveness
+     is external policy, not store-visible.
+   - **Manifest v2 (bitmap form).** The user-sanctioned "manifest RLE"
+     landed as a bitmap + non-zero-hash-list encoding instead of literal
+     RLE: hash‖run pairs cost 40 B/slot for alternating pages — *worse*
+     than flat 32 B/slot on scattered dirty memory — while a bitmap is
+     bounded at page_count/8 + nonzero×32, never worse than flat. For a
+     boot snapshot: ~1.3 MB vs 4.33 MB. Decode reads v1 (flat) and v2;
+     encode writes v2. Format: v1 layout with the per-block
+     `page_count × 32B` replaced by `ceil(page_count/8)` bitmap bytes
+     (bit i = slot i non-zero, LSB first) followed by the non-zero slots'
+     hashes in slot order.

@@ -1666,6 +1666,25 @@ impl AgentVfs {
         })
     }
 
+    /// Reply construction for create-family ops (create/mkdir/mknod/
+    /// symlink/link): built from the entry the op just wrote, NOT from a
+    /// fresh tree lookup — a rollback landing between the upsert and the
+    /// reply removes the path again (uncommitted delta), and the lookup
+    /// would ESTALE. The op landed before the rollback boundary, so the
+    /// reply reflects it; the kernel's generation revalidation drops the
+    /// dentry afterwards (Gate 5 semantics). The store reads in
+    /// overlay_stat are content-addressed and rollback-immune.
+    fn reply_entry(&self, node: &Node, e: &WtEntry) -> io::Result<Entry> {
+        Ok(Entry {
+            inode: node.id,
+            generation: node.generation,
+            attr: self.overlay_stat(node, e)?,
+            attr_flags: 0,
+            attr_timeout: self.attr_timeout,
+            entry_timeout: self.entry_timeout,
+        })
+    }
+
     // -- copy-up -----------------------------------------------------------
 
     /// Whole-file copy-up: read the full base content through `BlobDevice`
@@ -2499,7 +2518,10 @@ impl AgentVfs {
     /// adding a member re-derives the id and rewrites every member's attrs
     /// block. The source node is re-keyed to the (new) group; all group
     /// nodes are generation-bumped (link-count change).
-    fn link_establish_group(&self, src: &Node, new_path: &[u8]) -> io::Result<Hash> {
+    /// Returns the new group id and the entry written at `new_path`, so the
+    /// caller can build its reply without a racy fresh tree lookup (see
+    /// `reply_entry`).
+    fn link_establish_group(&self, src: &Node, new_path: &[u8]) -> io::Result<(Hash, WtEntry)> {
         let e = self
             .wt
             .lookup(&src.path)
@@ -2513,6 +2535,7 @@ impl AgentVfs {
             members.push(new_path.to_vec());
         }
         let new_gid = crate::attrs::derive_link_group_id(&e.hash, &members);
+        let mut new_member = None;
         for member in &members {
             let (mut me, mut mb) = if member.as_slice() == new_path {
                 (e, clone_attrs(&block))
@@ -2527,11 +2550,17 @@ impl AgentVfs {
             mb.link_group = Some(new_gid);
             me.attrs = self.write_attrs_opt(&mb)?;
             self.wt.upsert(member, me);
+            if member.as_slice() == new_path {
+                new_member = Some(me);
+            }
         }
         self.table.rekey(src.id, NodeKey::OverlayGroup(new_gid));
         self.table
             .bump_generations(&|n| n.key == NodeKey::OverlayGroup(new_gid));
-        Ok(new_gid)
+        // `members` always contains new_path (pushed above when absent), so
+        // the loop always wrote it.
+        let entry = new_member.ok_or_else(|| io_err(libc::EIO))?;
+        Ok((new_gid, entry))
     }
 
     // -- read paths --------------------------------------------------------
@@ -3026,17 +3055,15 @@ impl FileSystem for AgentVfs {
         let (sec, nsec) = now_secs();
         set_attrs_mtime(&mut block, sec, nsec);
         let attrs = self.write_attrs_opt(&block)?;
-        self.wt.upsert(
-            &path,
-            WtEntry {
-                kind: EntryKind::Symlink,
-                hash,
-                mode: libc::S_IFLNK | 0o777,
-                uid: ctx.uid,
-                gid: ctx.gid,
-                attrs,
-            },
-        );
+        let entry = WtEntry {
+            kind: EntryKind::Symlink,
+            hash,
+            mode: libc::S_IFLNK | 0o777,
+            uid: ctx.uid,
+            gid: ctx.gid,
+            attrs,
+        };
+        self.wt.upsert(&path, entry);
         self.ensure_ancestors(&path)?;
         let (node, _) = self.table.get_or_alloc(
             NodeKey::Overlay(path.clone()),
@@ -3045,7 +3072,7 @@ impl FileSystem for AgentVfs {
             Backing::Overlay,
             true,
         )?;
-        self.entry_for(&node)
+        self.reply_entry(&node, &entry)
     }
 
     fn mknod(
@@ -3081,17 +3108,15 @@ impl FileSystem for AgentVfs {
         let (sec, nsec) = now_secs();
         set_attrs_mtime(&mut block, sec, nsec);
         let attrs = self.write_attrs_opt(&block)?;
-        self.wt.upsert(
-            &path,
-            WtEntry {
-                kind,
-                hash,
-                mode: (mode & libc::S_IFMT) | (mode & !umask & 0o7777),
-                uid: ctx.uid,
-                gid: ctx.gid,
-                attrs,
-            },
-        );
+        let entry = WtEntry {
+            kind,
+            hash,
+            mode: (mode & libc::S_IFMT) | (mode & !umask & 0o7777),
+            uid: ctx.uid,
+            gid: ctx.gid,
+            attrs,
+        };
+        self.wt.upsert(&path, entry);
         self.ensure_ancestors(&path)?;
         let (node, _) = self.table.get_or_alloc(
             NodeKey::Overlay(path.clone()),
@@ -3100,7 +3125,7 @@ impl FileSystem for AgentVfs {
             Backing::Overlay,
             true,
         )?;
-        self.entry_for(&node)
+        self.reply_entry(&node, &entry)
     }
 
     fn mkdir(
@@ -3132,17 +3157,15 @@ impl FileSystem for AgentVfs {
         let (sec, nsec) = now_secs();
         set_attrs_mtime(&mut block, sec, nsec);
         let attrs = self.write_attrs_opt(&block)?;
-        self.wt.upsert(
-            &path,
-            WtEntry {
-                kind: EntryKind::Tree,
-                hash: ZERO_HASH,
-                mode: libc::S_IFDIR | (mode & !umask & 0o7777),
-                uid: ctx.uid,
-                gid: ctx.gid,
-                attrs,
-            },
-        );
+        let entry = WtEntry {
+            kind: EntryKind::Tree,
+            hash: ZERO_HASH,
+            mode: libc::S_IFDIR | (mode & !umask & 0o7777),
+            uid: ctx.uid,
+            gid: ctx.gid,
+            attrs,
+        };
+        self.wt.upsert(&path, entry);
         self.ensure_ancestors(&path)?;
         let (node, _) = self.table.get_or_alloc(
             NodeKey::Overlay(path.clone()),
@@ -3151,7 +3174,7 @@ impl FileSystem for AgentVfs {
             Backing::Overlay,
             true,
         )?;
-        self.entry_for(&node)
+        self.reply_entry(&node, &entry)
     }
 
     fn unlink(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
@@ -3284,7 +3307,7 @@ impl FileSystem for AgentVfs {
         // Copy-up first: link() of a base node materializes it (the image
         // hardlink group is NOT inherited).
         self.copy_up(&src)?;
-        let gid = self.link_establish_group(&src, &new_path)?;
+        let (gid, entry) = self.link_establish_group(&src, &new_path)?;
         self.ensure_ancestors(&new_path)?;
         // The reply node is the group node: get-or-allocate by group key
         // returns the (re-keyed) source node — hardlink aliasing by nodeid.
@@ -3295,7 +3318,10 @@ impl FileSystem for AgentVfs {
             Backing::Overlay,
             true,
         )?;
-        self.entry_for(&node)
+        // The new member's attrs are identical to the source member's
+        // post-update block (same content, same hash), so this stats the
+        // same values entry_for would have.
+        self.reply_entry(&node, &entry)
     }
 
     fn open(
@@ -3500,21 +3526,7 @@ impl FileSystem for AgentVfs {
             hid
         };
         self.table.open_handle(node.id);
-        // Reply from the entry this create just wrote, NOT from a fresh tree
-        // lookup: a rollback landing between the upsert and the reply removes
-        // the path again (uncommitted delta), and the lookup would ESTALE.
-        // The create itself landed before the rollback boundary, so the reply
-        // reflects it; the kernel's generation revalidation drops the dentry
-        // afterwards (Gate 5 semantics). The store reads in overlay_stat are
-        // content-addressed and rollback-immune.
-        let entry_reply = Entry {
-            inode: node.id,
-            generation: node.generation,
-            attr: self.overlay_stat(&node, &entry)?,
-            attr_flags: 0,
-            attr_timeout: self.attr_timeout,
-            entry_timeout: self.entry_timeout,
-        };
+        let entry_reply = self.reply_entry(&node, &entry)?;
         Ok((entry_reply, Some(hid), OpenOptions::empty(), None))
     }
 

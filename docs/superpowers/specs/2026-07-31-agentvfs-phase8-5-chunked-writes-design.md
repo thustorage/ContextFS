@@ -304,9 +304,13 @@ each was reachable pre-change but never hit):
   (`rollback_vanished_path_goes_stale` untouched).
 - `create`'s reply is built from the entry it just wrote, not a fresh tree
   lookup (a rollback between upsert and reply removed the path and the
-  lookup ESTALEd). mkdir/mknod/symlink/link replies share the pattern but
-  are not exercised concurrently with rollback anywhere in the suite —
-  recorded as the known follow-up.
+  lookup ESTALEd). mkdir/mknod/symlink/link replies shared the pattern;
+  the follow-up has since landed: all five create-family ops build replies
+  via a shared `reply_entry(node, entry)` helper sourced from the locally
+  written entry (`link_establish_group` returns the entry it writes at
+  `new_path`). Verified by the full unit suite, clippy, and gate5/gate4
+  re-runs; the race window itself remains suite-invisible (no test drives
+  rollback concurrently with these ops).
 - `overlay_stat`'s nlink: `link_count` failing `InvalidInput` on a
   just-vanished path reports 1 instead of EINVAL (the entry in hand
   already landed; generation revalidation drops the dentry).

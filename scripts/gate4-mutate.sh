@@ -13,11 +13,16 @@
 #                         uses a full image)
 #   5 sqlite              static sqlite3, 10k rows across 10 transactions,
 #                         PRAGMA integrity_check
-#   6 large + sparse      512 MiB dd (staged whole-file: backend RSS grows by
-#                         ~file size — printed, not asserted); sparse write
-#                         beyond the 1 GiB Phase 3 v1 limit must fail EFBIG
+#   6 large + sparse      512 MiB dd (Phase 8.5: host-timed dd+sync window
+#                         and VmHWM, both budget-asserted below — C3/C1 of the
+#                         chunked-writes spec); sparse write beyond the 1 GiB
+#                         Phase 3 v1 limit must fail EFBIG
 #   7 random writes       dd conv=notrunc at random offsets, sha256-verified
 #                         guest-side against a ramfs reference copy
+#
+# Phase 8.5 adds: a second boot modifies 1 MiB of the committed bigfile with
+# novel bytes between two checkpoints; the data.pack growth is asserted ≤ 8
+# MiB (C2 — per-chunk dedup, not a whole-file rewrite).
 #
 # Idempotent: reuses $OUT (/tmp/p0) artifacts + the workbench fixture; fresh
 # pack store per run. Prints GATE4_MUTATE_PASS <rung> per rung and one
@@ -156,11 +161,15 @@ else
 fi
 
 # --- rung 6: 512 MiB dd + sparse beyond 1 GiB must fail EFBIG -------------------
+# Phase 8.5 C3: host-timed window (dd + sync); the budget is asserted host-side.
+echo RUNG6_DD_BEGIN
 if dd if=/dev/zero of=$V/bigfile bs=1M count=512 2>/tmp/dd.err; then
   echo RUNG6_DD_OK
 else
   echo "RUNG6_DD_FAIL $(cat /tmp/dd.err)"
 fi
+sync
+echo RUNG6_DD_END
 if dd if=/dev/zero of=$V/sparse bs=1M seek=1025 count=1 2>/tmp/sparse.err; then
   echo RUNG6_EFBIG_MISSING
 else
@@ -189,6 +198,35 @@ exec /bin/sh
 INIT
 chmod +x "$OUT/irfs4m/init"
 ( cd "$OUT/irfs4m" && find . | cpio -o -H newc --quiet | gzip > "$OUT/initramfs4m.cpio.gz" )
+
+# Phase 8.5 C2: mini-init for the chunk-dedup boot — mount, modify 1 MiB of
+# the committed bigfile with NOVEL bytes (urandom — zeros would dedup into
+# the existing zero chunk and prove nothing), sync (Tier 2), marker.
+rm -rf "$OUT/irfs4m-c2"; mkdir -p "$OUT/irfs4m-c2"/{bin,proc,sys,dev,tmp,lib/modules}
+cat > "$OUT/irfs4m-c2/init" <<'INIT'
+#!/bin/sh
+mount -t proc none /proc; mount -t sysfs none /sys; mount -t devtmpfs none /dev
+insmod /lib/modules/virtiofs.ko
+mkdir -p /mnt/vfs
+mount -t virtiofs agentvfs /mnt/vfs || { echo RUNG8_MOUNT_FAILED; exec /bin/sh; }
+dd if=/dev/urandom of=/tmp/patch bs=1M count=1 2>/tmp/patch.err || { echo "RUNG8_MOD_FAILED $(cat /tmp/patch.err)"; exec /bin/sh; }
+dd if=/tmp/patch of=/mnt/vfs/bigfile bs=1M seek=17 conv=notrunc 2>/tmp/dd.err || { echo "RUNG8_MOD_FAILED $(cat /tmp/dd.err)"; exec /bin/sh; }
+sync
+echo RUNG8_MOD_DONE
+exec /bin/sh
+INIT
+cp "$(command -v busybox)" "$OUT/irfs4m-c2/bin/busybox"
+( cd "$OUT/irfs4m-c2/bin" && for f in $(./busybox --list); do
+    [[ $f = busybox ]] && continue; ln -sf busybox "$f"; done )
+ko=$(find "/lib/modules/$KVER" -name 'virtiofs.ko*' | head -1)
+case "$ko" in
+  *.zst) zstd -dq -c "$ko" > "$OUT/irfs4m-c2/lib/modules/virtiofs.ko" ;;
+  *.xz)  xz -dc "$ko" > "$OUT/irfs4m-c2/lib/modules/virtiofs.ko" ;;
+  *.gz)  gzip -dc "$ko" > "$OUT/irfs4m-c2/lib/modules/virtiofs.ko" ;;
+  *)     cp "$ko" "$OUT/irfs4m-c2/lib/modules/virtiofs.ko" ;;
+esac
+chmod +x "$OUT/irfs4m-c2/init"
+( cd "$OUT/irfs4m-c2" && find . | cpio -o -H newc --quiet | gzip > "$OUT/initramfs4m-c2.cpio.gz" )
 
 # --- 3. daemon + guest -----------------------------------------------------------
 rm -rf "$STORE"
@@ -219,6 +257,30 @@ for _ in $(seq 100); do [[ -S $SOCK ]] && break; sleep 0.1; done
 rss0=$(awk '/VmRSS/{print $2}' "/proc/$NYDUS_PID/status")
 
 log "booting guest (rung ladder)"
+# Phase 8.5 C3: fine-grained poller timestamps the RUNG6 dd window (the main
+# wait loop's 0.5 s granularity is too coarse for a ~2.4 s measurement) and
+# samples the daemon's PRIVATE memory (smaps_rollup Anonymous) at the window
+# edges. VmHWM/VmRSS count the guest's own dirty pages (the vhost-user memfd
+# is shared with QEMU — smaps Shared_Dirty grows by ~file size on ANY
+# virtio-fs backend serving a large write); the layer's write-path overhead
+# is the Anonymous delta.
+rm -f "$OUT/rung6-t0" "$OUT/rung6-t1" "$OUT/rung6-anon0" "$OUT/rung6-anon1"
+( for _ in $(seq 6000); do
+    if grep -q RUNG6_DD_BEGIN "$GLOG" 2>/dev/null; then
+      date +%s%N > "$OUT/rung6-t0"
+      awk '/^Anonymous:/{print $2}' "/proc/$NYDUS_PID/smaps_rollup" > "$OUT/rung6-anon0"
+      break
+    fi; sleep 0.05; done
+  m=0
+  for _ in $(seq 6000); do
+    a=$(awk '/^Anonymous:/{print $2}' "/proc/$NYDUS_PID/smaps_rollup" 2>/dev/null || echo 0)
+    [[ $a =~ ^[0-9]+$ && $a -gt $m ]] && m=$a
+    if grep -q RUNG6_DD_END "$GLOG" 2>/dev/null; then
+      date +%s%N > "$OUT/rung6-t1"
+      break
+    fi; sleep 0.1; done
+  echo "$m" > "$OUT/rung6-anon1" ) &
+PIDS+=("$!")
 qemu-system-x86_64 -m 2048 -smp 2 -nographic -no-reboot \
   -enable-kvm -cpu host \
   -object memory-backend-memfd,id=mem,size=2048M,share=on \
@@ -250,7 +312,58 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 kill_pid "$QPID"
+# the first daemon must be dead before the C2 daemon opens the same store
+# (single-writer); its checkpoint is already durable (write_ref fsyncs).
 kill_pid "$NYDUS_PID"
+
+# --- 4b. Phase 8.5 C2: 1 MiB in-place modification of the committed 512 MiB
+# bigfile; data.pack growth must be chunk-sized, not file-sized. A SECOND
+# daemon boots on the same store (nydusd serves one frontend per daemon; the
+# durability gate's fresh-daemon-per-boot pattern), rebuilding the working
+# tree from the checkpoint-#1 ref — the bigfile is Tier-3 committed, so it
+# is visible there.
+log "C2: chunk-dedup modification boot (second daemon on the same store)"
+pack0=$(du -sb "$STORE/data.pack" | cut -f1)
+G2LOG=$OUT/gate4-mutate-guest-c2.log
+N2LOG=$OUT/gate4-mutate-nydusd-c2.log
+SOCK2=$OUT/vhost4m-c2.sock
+rm -f "$SOCK2" "$OUT/api4m-c2.sock"
+: > "$N2LOG"; : > "$G2LOG"
+sed -e 's|cache4m|cache4m-c2|' "$OUT/nydusd-gate4m.json" > "$OUT/nydusd-gate4m-c2.json"
+"$nydusd" virtiofs --sock "$SOCK2" --rlimit-nofile 0 \
+  --apisock "$OUT/api4m-c2.sock" --log-file "$N2LOG" \
+  --config "$OUT/nydusd-gate4m-c2.json" --bootstrap "$OUT/boot-workbench.rafs" &
+NYDUS2_PID=$!; PIDS+=("$NYDUS2_PID")
+for _ in $(seq 100); do [[ -S $SOCK2 ]] && break; sleep 0.1; done
+[[ -S $SOCK2 ]] || { echo "second nydusd never created $SOCK2; see $N2LOG" >&2; tail -20 "$N2LOG" >&2 || true; exit 1; }
+qemu-system-x86_64 -m 2048 -smp 2 -nographic -no-reboot \
+  -enable-kvm -cpu host \
+  -object memory-backend-memfd,id=mem,size=2048M,share=on \
+  -numa node,memdev=mem \
+  -chardev socket,id=vfs,path="$SOCK2" \
+  -device vhost-user-fs-pci,chardev=vfs,tag=agentvfs \
+  -kernel "$OUT/vmlinuz" -initrd "$OUT/initramfs4m-c2.cpio.gz" \
+  -append "console=ttyS0 rdinit=/init" > "$G2LOG" 2>&1 &
+Q2PID=$!; PIDS+=("$Q2PID")
+c2_ok=0
+for _ in $(seq 600); do
+  grep -q RUNG8_MOD_DONE "$G2LOG" 2>/dev/null && { c2_ok=1; break; }
+  kill -0 "$Q2PID" 2>/dev/null || break
+  sleep 0.2
+done
+kill_pid "$Q2PID"
+log "C2: second checkpoint"
+ckpt_before=$(grep -c 'agentvfs checkpoint branch=' "$N2LOG" || true)
+kill -USR1 "$NYDUS2_PID"
+for _ in $(seq 100); do
+  [[ $(grep -c 'agentvfs checkpoint branch=' "$N2LOG" || true) -gt $ckpt_before ]] && break
+  sleep 0.1
+done
+pack1=$(du -sb "$STORE/data.pack" | cut -f1)
+c2_growth=$((pack1 - pack0))
+echo "C2 data.pack growth: $c2_growth bytes (budget ≤ 8388608)"
+
+kill_pid "$NYDUS2_PID"
 PIDS=()
 
 pass=0; fail=0
@@ -334,11 +447,42 @@ else
   bad "rung7 random_writes"
 fi
 
+# Phase 8.5 budgets (spec 2026-07-31-agentvfs-phase8-5-chunked-writes-design.md;
+# anchors measured pre-change on this host: VmHWM 2.53–2.54 GiB, dd+sync 2366 ms.
+# C1 note: the spec's original absolute 512 MiB VmHWM cap was found
+# miscalibrated at the first run — VmHWM counts the guest's own dirty pages
+# via the shared vhost-user memfd (~512 MiB on this workload on ANY virtio-fs
+# backend; smaps evidence in the spec's implementation notes). The corrected
+# C1, frozen before this re-run: daemon-private Anonymous RSS delta ≤ 64 MiB.)
+dd_ms=""
+if [[ -f $OUT/rung6-t0 && -f $OUT/rung6-t1 ]]; then
+  dd_ms=$(( ($(cat "$OUT/rung6-t1") - $(cat "$OUT/rung6-t0")) / 1000000 ))
+fi
+if [[ -n $dd_ms && $dd_ms -le 4732 ]]; then
+  ok "rung6_write_throughput (C3: 512MiB dd+sync ${dd_ms}ms ≤ 4732ms budget — 2× the 2366ms pre-change anchor)"
+else
+  bad "rung6_write_throughput (C3: ${dd_ms:-unmeasured} > 4732ms budget)"
+fi
+anon_delta=""
+if [[ -f $OUT/rung6-anon0 && -f $OUT/rung6-anon1 ]]; then
+  anon_delta=$(( $(cat "$OUT/rung6-anon1") - $(cat "$OUT/rung6-anon0") ))
+fi
+if [[ -n $anon_delta && $anon_delta -le 65536 ]]; then
+  ok "rung6_write_memory (C1: daemon-private Anonymous RSS +${anon_delta}K ≤ 64MiB during the 512MiB stage; VmHWM ${hwm1}K includes ~512MiB shared guest-RAM — transport-inherent, not the layer's)"
+else
+  bad "rung6_write_memory (C1: Anonymous delta ${anon_delta:-unmeasured} > 64MiB — staging regression)"
+fi
+if [[ $c2_ok = 1 && $c2_growth -ge 1048576 && $c2_growth -le 8388608 ]]; then
+  ok "chunk_dedup (C2: 1MiB novel modification of the committed 512MiB file grew data.pack by ${c2_growth}B — ≥1MiB (the novel chunk landed) and ≤ 8MiB (chunk + manifest + tree, not a 512MiB rewrite))"
+else
+  bad "chunk_dedup (C2: boot_ok=$c2_ok growth=${c2_growth}B — need ≥1MiB (write landed) and ≤ 8MiB (dedup in effect))"
+fi
+
 echo
 echo "guest log: $GLOG"
 echo "nydusd log: $NLOG"
 if [[ $fail = 0 && $pass -gt 0 ]]; then
-  echo "GATE4_MUTATE_PASS (7 rungs + checkpoint, $pass checks)"
+  echo "GATE4_MUTATE_PASS (7 rungs + checkpoint + phase-8.5 C1–C3 budgets, $pass checks)"
   exit 0
 else
   echo "GATE4_MUTATE_FAIL ($pass passed, $fail failed) — guest log: $GLOG"

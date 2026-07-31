@@ -1,5 +1,9 @@
 //! Pack storage engine: the append-only single-file CAS backend.
 //! Implements docs/superpowers/specs/2026-07-29-agentvfs-single-file-cas-design.md.
+//! Phase 8.5 adds two ordinary record tags (the format is tag-agnostic):
+//! `b"chunk"` (body = le64(len) ‖ bytes, deduplicated through the index)
+//! and `b"bman"` (blob manifest: le64(total_len) ‖ count u32 ‖ count × 32B
+//! chunk hashes, indexed under the whole-file blob hash).
 //!
 //! Layout (`<root>/`):
 //!   version    "2\n" (pack layout; "1\n" is the directory layout)
@@ -46,7 +50,7 @@ use std::sync::{Mutex, RwLock};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, Hash};
-use crate::object_store::BlobHandle;
+use crate::object_store::{manifest_chunk_count, BlobHandle};
 use crate::tree_serialize::deserialize_tree_entries;
 use crate::working_tree::EntryKind;
 
@@ -430,6 +434,37 @@ fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<
     })
 }
 
+/// Parse the framing of the data record at `entry.offset`: returns
+/// `(payload_len, tag)`. Validates the magic, the index-recorded length,
+/// and the tag extent — the same rigor `open_blob` always applied.
+fn read_record_header(file: &std::fs::File, entry: &IndexEntry) -> Result<(u64, Vec<u8>)> {
+    if entry.record_len < DATA_RECORD_OVERHEAD + 1 {
+        return Err(CasError::Corrupt("record header: short record".into()));
+    }
+    let payload_len = entry.record_len - DATA_RECORD_OVERHEAD;
+    let mut hdr = [0u8; 9];
+    file.read_exact_at(&mut hdr, entry.offset)
+        .map_err(|e| CasError::Corrupt(format!("record header: short record: {e}")))?;
+    if hdr[..4] != RECORD_MAGIC[..] {
+        return Err(CasError::Corrupt(
+            "record header: invalid record magic".into(),
+        ));
+    }
+    if u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64 != payload_len {
+        return Err(CasError::Corrupt(
+            "record header: record length mismatch".into(),
+        ));
+    }
+    let tag_len = hdr[8] as u64;
+    if payload_len < 1 + tag_len {
+        return Err(CasError::Corrupt("record header: truncated tag".into()));
+    }
+    let mut tag = vec![0u8; tag_len as usize];
+    file.read_exact_at(&mut tag, entry.offset + 9)
+        .map_err(|e| CasError::Corrupt(format!("record header: short record: {e}")))?;
+    Ok((payload_len, tag))
+}
+
 /// Read and validate the (tag_len ‖ tag ‖ body) payload of the record
 /// described by `entry`; returns the body. Tag and lengths are checked with
 /// the same rigor as the directory backend (which checks the tag, not the
@@ -677,6 +712,9 @@ impl PackStore {
     /// a fresh read fd for data.pack and the record's payload start; callers
     /// seek to payload_offset and read payload_size bytes, the same
     /// discipline as the directory backend with payload_offset = 12.
+    /// Phase 8.5: self-describing — a `b"bman"` record opens as a chunked
+    /// handle (`chunks = Some`, payload_size = manifest total length) whose
+    /// ranged reads map across chunk records (`pread_chunk`).
     pub(crate) fn open_blob(&self, hash: &Hash) -> Result<BlobHandle> {
         let hex = hash_to_hex(hash);
         let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
@@ -687,60 +725,157 @@ impl PackStore {
             }
         };
         let file = rd.data.as_ref().ok_or_else(not_initialized)?;
-        if entry.record_len < DATA_RECORD_OVERHEAD + 1 {
-            return Err(CasError::Corrupt("open blob view: short record".into()));
+        let (payload_len, tag) = read_record_header(file, &entry)?;
+        let body_offset = entry.offset + 9 + tag.len() as u64;
+        match tag.as_slice() {
+            b"blob" => {
+                // blob body = le64(len) ‖ payload: length field must fit.
+                if payload_len < 1 + tag.len() as u64 + 8 {
+                    return Err(CasError::Corrupt("open blob view: short body".into()));
+                }
+                let mut lb = [0u8; 8];
+                file.read_exact_at(&mut lb, body_offset)
+                    .map_err(|e| CasError::Corrupt(format!("open blob view: short record: {e}")))?;
+                let payload_size = u64::from_le_bytes(lb);
+                if payload_size != payload_len - 1 - tag.len() as u64 - 8 {
+                    return Err(CasError::Corrupt(
+                        "open blob view: encoded size does not match object".into(),
+                    ));
+                }
+                let payload_offset = body_offset + 8;
+                if payload_size > (i64::MAX as u64) - payload_offset {
+                    return Err(CasError::Corrupt(
+                        "open blob view: payload size overflows offset".into(),
+                    ));
+                }
+                drop(rd);
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(self.root.join(DATA_PACK_FILE))?;
+                Ok(BlobHandle {
+                    file,
+                    payload_size,
+                    payload_offset,
+                    chunks: None,
+                })
+            }
+            b"bman" => {
+                // manifest body = le64(total_len) ‖ count u32 ‖ count × 32B.
+                let body_len = payload_len - 1 - tag.len() as u64;
+                if body_len < 12 {
+                    return Err(CasError::Corrupt(
+                        "open blob view: short manifest".into(),
+                    ));
+                }
+                let mut mb = vec![0u8; body_len as usize];
+                file.read_exact_at(&mut mb, body_offset)
+                    .map_err(|e| CasError::Corrupt(format!("open blob view: short manifest: {e}")))?;
+                let total_len = u64::from_le_bytes(
+                    mb[..8]
+                        .try_into()
+                        .map_err(|_| CasError::Corrupt("open blob view: manifest length".into()))?,
+                );
+                let count = u32::from_le_bytes(
+                    mb[8..12]
+                        .try_into()
+                        .map_err(|_| CasError::Corrupt("open blob view: manifest count".into()))?,
+                ) as u64;
+                let expected = manifest_chunk_count(total_len).map_err(|_| {
+                    CasError::Corrupt("open blob view: manifest length".into())
+                })?;
+                if count != expected || body_len != 12 + count * 32 {
+                    return Err(CasError::Corrupt(
+                        "open blob view: encoded size does not match manifest".into(),
+                    ));
+                }
+                let chunks = mb[12..]
+                    .chunks_exact(32)
+                    .map(|c| {
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(c);
+                        Hash(h)
+                    })
+                    .collect();
+                drop(rd);
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(self.root.join(DATA_PACK_FILE))?;
+                Ok(BlobHandle {
+                    file,
+                    payload_size: total_len,
+                    payload_offset: 0,
+                    chunks: Some(chunks),
+                })
+            }
+            _ => Err(CasError::Corrupt(
+                "open blob view: invalid type tag".into(),
+            )),
         }
-        let payload_len = entry.record_len - DATA_RECORD_OVERHEAD;
-        let mut hdr = [0u8; 9];
-        file.read_exact_at(&mut hdr, entry.offset)
-            .map_err(|e| CasError::Corrupt(format!("open blob view: short record: {e}")))?;
-        if hdr[..4] != RECORD_MAGIC[..] {
-            return Err(CasError::Corrupt(
-                "open blob view: invalid record magic".into(),
-            ));
+    }
+
+    /// Ranged read within one chunk record (body = le64(len) ‖ bytes);
+    /// returns the chunk's stored length. A range extending past the stored
+    /// length is `Corrupt` (exact-read semantics).
+    pub(crate) fn pread_chunk(&self, hash: &Hash, offset: u64, buf: &mut [u8]) -> Result<u64> {
+        let hex = hash_to_hex(hash);
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let entry = match rd.index.get(hash) {
+            Some(e) => *e,
+            None => {
+                return Err(CasError::Missing(format!("tree object missing: {hex}")));
+            }
+        };
+        let file = rd.data.as_ref().ok_or_else(not_initialized)?;
+        let (payload_len, tag) = read_record_header(file, &entry)?;
+        if tag != b"chunk" {
+            return Err(CasError::Corrupt(format!(
+                "pread chunk {hex}: invalid type tag"
+            )));
         }
-        if u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64 != payload_len {
-            return Err(CasError::Corrupt(
-                "open blob view: record length mismatch".into(),
-            ));
+        if payload_len < 1 + tag.len() as u64 + 8 {
+            return Err(CasError::Corrupt(format!("pread chunk {hex}: short body")));
         }
-        let tag_len = hdr[8] as u64;
-        // blob body = le64(len) ‖ payload: tag + length field must fit.
-        if payload_len < 1 + tag_len + 8 {
-            return Err(CasError::Corrupt("open blob view: short body".into()));
+        let mut lb = [0u8; 8];
+        let len_offset = entry.offset + 9 + tag.len() as u64;
+        file.read_exact_at(&mut lb, len_offset)
+            .map_err(|e| CasError::Corrupt(format!("pread chunk {hex}: short record: {e}")))?;
+        let len = u64::from_le_bytes(lb);
+        if len != payload_len - 1 - tag.len() as u64 - 8 {
+            return Err(CasError::Corrupt(format!(
+                "pread chunk {hex}: encoded size does not match record"
+            )));
         }
-        let mut tb = vec![0u8; (tag_len + 8) as usize];
-        file.read_exact_at(&mut tb, entry.offset + 9)
-            .map_err(|e| CasError::Corrupt(format!("open blob view: short record: {e}")))?;
-        if tb[..tag_len as usize] != b"blob"[..] {
-            return Err(CasError::Corrupt("open blob view: invalid type tag".into()));
+        if offset + buf.len() as u64 > len {
+            return Err(CasError::Corrupt(format!(
+                "pread chunk {hex}: range [{offset}, +{}) past stored length {len}",
+                buf.len()
+            )));
         }
-        let payload_size = u64::from_le_bytes(
-            tb[tag_len as usize..tag_len as usize + 8]
-                .try_into()
-                .map_err(|_| CasError::Corrupt("open blob view: length field".into()))?,
-        );
-        if payload_size != payload_len - 1 - tag_len - 8 {
-            return Err(CasError::Corrupt(
-                "open blob view: encoded size does not match object".into(),
-            ));
-        }
-        let payload_offset = entry.offset + 9 + tag_len + 8;
-        if payload_size > (i64::MAX as u64) - payload_offset {
-            return Err(CasError::Corrupt(
-                "open blob view: payload size overflows offset".into(),
-            ));
-        }
-        drop(rd);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.root.join(DATA_PACK_FILE))?;
-        Ok(BlobHandle {
-            file,
-            payload_size,
-            payload_offset,
-        })
+        file.read_exact_at(buf, len_offset + 8 + offset)
+            .map_err(|e| CasError::Corrupt(format!("pread chunk {hex}: short record: {e}")))?;
+        Ok(len)
+    }
+
+    /// The stored length of a chunk record.
+    pub(crate) fn chunk_len(&self, hash: &Hash) -> Result<u64> {
+        self.pread_chunk(hash, 0, &mut [])
+    }
+
+    /// The record's type tag (diagnostics: store_dump's orphan-chunk count).
+    pub(crate) fn object_tag(&self, hash: &Hash) -> Result<Vec<u8>> {
+        let hex = hash_to_hex(hash);
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let entry = match rd.index.get(hash) {
+            Some(e) => *e,
+            None => {
+                return Err(CasError::Missing(format!("tree object missing: {hex}")));
+            }
+        };
+        let file = rd.data.as_ref().ok_or_else(not_initialized)?;
+        let (_payload_len, tag) = read_record_header(file, &entry)?;
+        Ok(tag)
     }
 
     pub(crate) fn object_exists(&self, hash: &Hash) -> bool {
@@ -902,6 +1037,46 @@ impl PackStore {
                             marked.insert(e.hash);
                         }
                     }
+                }
+            }
+        }
+
+        // Phase 8.5: extend the mark one level — a marked blob may be stored
+        // as a manifest record whose chunk records are live exactly as long
+        // as the manifest. Unreferenced chunks are reclaimed like
+        // unreferenced blobs. A corrupt manifest fails closed, like a
+        // corrupt tree.
+        {
+            let marked_snapshot: Vec<Hash> = marked.iter().copied().collect();
+            for h in marked_snapshot {
+                let entry = match index_snap.get(&h) {
+                    Some(e) => *e,
+                    None => continue, // named by a tree but absent (copy skips it too)
+                };
+                let (_payload_len, tag) = read_record_header(&read_fd, &entry)?;
+                if tag != b"bman" {
+                    continue;
+                }
+                let body = read_object_from(&read_fd, &entry, b"bman", &h)?;
+                if body.len() < 12 {
+                    return Err(CasError::Corrupt(format!(
+                        "mark: short manifest: {}",
+                        hash_to_hex(&h)
+                    )));
+                }
+                let count = u32::from_le_bytes(body[8..12].try_into().map_err(|_| {
+                    CasError::Corrupt("mark: manifest count field".into())
+                })?) as usize;
+                if body.len() != 12 + count * 32 {
+                    return Err(CasError::Corrupt(format!(
+                        "mark: corrupt manifest: {}",
+                        hash_to_hex(&h)
+                    )));
+                }
+                for c in body[12..].chunks_exact(32) {
+                    let mut ch = [0u8; 32];
+                    ch.copy_from_slice(c);
+                    marked.insert(Hash(ch));
                 }
             }
         }

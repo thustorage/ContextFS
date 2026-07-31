@@ -1729,3 +1729,350 @@ proptest::proptest! {
         model_run(ops);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 8.5: chunked write path
+// ---------------------------------------------------------------------------
+
+use agentvfs::object_store::CHUNK_SIZE;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 131 + 7) % 251) as u8).collect()
+}
+
+/// The tree-visible content name: object_hash(b"blob", le64(len) || content).
+fn whole_blob_hash(content: &[u8]) -> agentvfs::Hash {
+    let mut body = (content.len() as u64).to_le_bytes().to_vec();
+    body.extend_from_slice(content);
+    agentvfs::object_hash(b"blob", &body)
+}
+
+fn zero_chunk_hash(len: usize) -> agentvfs::Hash {
+    let mut body = (len as u64).to_le_bytes().to_vec();
+    body.extend_from_slice(&vec![0u8; len]);
+    agentvfs::object_hash(b"chunk", &body)
+}
+
+/// Census of chunk records and manifests in the store.
+fn chunk_census(fs: &AgentVfs) -> (usize, usize) {
+    let (mut chunks, mut manifests) = (0, 0);
+    fs.object_store()
+        .for_each_object(&mut |h| {
+            match fs.object_store().object_tag(h).unwrap().as_slice() {
+                b"chunk" => chunks += 1,
+                b"bman" => manifests += 1,
+                _ => {}
+            }
+        })
+        .unwrap();
+    (chunks, manifests)
+}
+
+/// Positional write through the trait: open O_WRONLY, write at `offset`,
+/// flush, release.
+fn pwrite(fs: &AgentVfs, path: &str, data: &[u8], offset: u64) -> io::Result<()> {
+    let c = ctx();
+    let e = lp(fs, path)?;
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0)?;
+    let h = h.expect("handle");
+    if !data.is_empty() {
+        let mut r = SliceReader::new(data);
+        fs.write(&c, e.inode, h, &mut r, data.len() as u32, offset, None, false, 0, 0)?;
+    }
+    fs.flush(&c, e.inode, h, 0)?;
+    fs.release(&c, e.inode, 0, h, false, false, None)?;
+    fs.forget(&c, e.inode, 1);
+    Ok(())
+}
+
+fn tree_blob_hash(fs: &AgentVfs, path: &str) -> agentvfs::Hash {
+    fs.working_tree()
+        .lookup(path.as_bytes())
+        .unwrap_or_else(|| panic!("{path} in working tree"))
+        .hash
+}
+
+/// Second fixture: a base image carrying one file larger than CHUNK_SIZE
+/// (copy-up streaming, base-sourced RMW). Built once, shared read-only.
+static FIXTURE_LARGE: OnceLock<Fixture> = OnceLock::new();
+
+const BIG_LEN: usize = 2 * CHUNK_SIZE + 12345;
+
+fn big_content() -> Vec<u8> {
+    pattern(BIG_LEN)
+}
+
+fn fixture_large() -> &'static Fixture {
+    FIXTURE_LARGE.get_or_init(|| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::write(src.join("big.bin"), big_content()).expect("write big.bin");
+
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("mkdir blobs");
+        let bootstrap = root.join("boot.rafs");
+        let out = Command::new(nydus_image())
+            .arg("create")
+            .arg("-t")
+            .arg("dir-rafs")
+            .arg("-B")
+            .arg(&bootstrap)
+            .arg("-D")
+            .arg(&blobs)
+            .arg(&src)
+            .output()
+            .expect("run nydus-image");
+        assert!(
+            out.status.success(),
+            "nydus-image failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Fixture {
+            _tmp: tmp,
+            bootstrap,
+            blobs,
+        }
+    })
+}
+
+fn mount_large(branch: &str) -> (tempfile::TempDir, AgentVfs) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let f = fixture_large();
+    let json = config_json(&f.blobs, &cache, &store, branch);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    let fs = AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new");
+    (tmp, fs)
+}
+
+#[test]
+fn positional_writes_straddling_chunk_boundaries() {
+    let (_t, fs) = mount("main");
+    let content = pattern(2 * CHUNK_SIZE + 12345);
+    write_file(&fs, "/f", b"").unwrap();
+    // sequential writes of odd sizes: every chunk boundary is straddled by
+    // at least one write
+    let mut off = 0usize;
+    for piece in [100003usize, 65537, CHUNK_SIZE, 7] {
+        pwrite(&fs, "/f", &content[off..off + piece], off as u64).unwrap();
+        off += piece;
+    }
+    pwrite(&fs, "/f", &content[off..], off as u64).unwrap();
+    assert_eq!(read_file(&fs, "/f").unwrap(), content);
+    // the tree names the file by its whole-file blob hash (pass 2 correct)
+    assert_eq!(tree_blob_hash(&fs, "/f"), whole_blob_hash(&content));
+    assert_eq!(fs.object_store().object_tag(&tree_blob_hash(&fs, "/f")).unwrap(), b"bman");
+}
+
+#[test]
+fn rmw_edge_correctness_against_overlay_source() {
+    let (_t, fs) = mount("main");
+    let mut content = pattern(3 * CHUNK_SIZE);
+    write_file(&fs, "/f", &content).unwrap();
+    // positional RMW writes straddling chunk boundaries against the
+    // committed (chunked) overlay blob
+    let p1 = vec![0x11; 5000];
+    let p2 = vec![0x22; 7000];
+    let p3 = vec![0x33; 10];
+    pwrite(&fs, "/f", &p1, (CHUNK_SIZE - 2500) as u64).unwrap();
+    pwrite(&fs, "/f", &p2, (2 * CHUNK_SIZE - 1000) as u64).unwrap();
+    pwrite(&fs, "/f", &p3, (3 * CHUNK_SIZE - 10) as u64).unwrap();
+    content[CHUNK_SIZE - 2500..CHUNK_SIZE + 2500].copy_from_slice(&p1);
+    content[2 * CHUNK_SIZE - 1000..2 * CHUNK_SIZE + 6000].copy_from_slice(&p2);
+    content[3 * CHUNK_SIZE - 10..].copy_from_slice(&p3);
+    assert_eq!(read_file(&fs, "/f").unwrap(), content);
+    let blob = tree_blob_hash(&fs, "/f");
+    assert_eq!(blob, whole_blob_hash(&content));
+    // the final manifest lists exactly 3 pack-resident chunks
+    let view = fs.object_store().open_blob(&blob).unwrap();
+    let listed = view.chunks.as_ref().expect("chunked").len();
+    assert_eq!(listed, 3);
+    // C2 at unit scale: rewriting IDENTICAL bytes appends no new chunk and
+    // no new manifest (per-chunk dedup through the index)
+    let before = chunk_census(&fs);
+    pwrite(&fs, "/f", &p2, (2 * CHUNK_SIZE - 1000) as u64).unwrap();
+    assert_eq!(chunk_census(&fs), before, "identical rewrite dedups");
+}
+
+#[test]
+fn small_to_chunked_growth_transition() {
+    let (_t, fs) = mount("main");
+    let head = pattern(100);
+    write_file(&fs, "/f", &head).unwrap();
+    let small_hash = tree_blob_hash(&fs, "/f");
+    assert_eq!(fs.object_store().object_tag(&small_hash).unwrap(), b"blob");
+    // grow past CHUNK_SIZE with one write at the current tail
+    let mut content = head.clone();
+    content.resize(CHUNK_SIZE + 50, 0);
+    let patch = pattern(CHUNK_SIZE - 50);
+    content[100..].copy_from_slice(&patch);
+    pwrite(&fs, "/f", &patch, 100).unwrap();
+    assert_eq!(read_file(&fs, "/f").unwrap(), content);
+    let big_hash = tree_blob_hash(&fs, "/f");
+    assert_ne!(big_hash, small_hash);
+    assert_eq!(big_hash, whole_blob_hash(&content));
+    assert_eq!(fs.object_store().object_tag(&big_hash).unwrap(), b"bman");
+    // shrink back below CHUNK_SIZE: whole-blob path again
+    let c = ctx();
+    let e = lp(&fs, "/f").unwrap();
+    let mut st = zeroed_stat();
+    st.st_size = 10;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::SIZE).unwrap();
+    fs.forget(&c, e.inode, 1);
+    assert_eq!(read_file(&fs, "/f").unwrap(), &content[..10]);
+    assert_eq!(fs.object_store().object_tag(&tree_blob_hash(&fs, "/f")).unwrap(), b"blob");
+}
+
+#[test]
+fn sparse_extend_dedups_to_one_zero_chunk() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/f", b"x").unwrap();
+    assert_eq!(chunk_census(&fs), (0, 0));
+    // extend to exactly 3 chunks: chunk 0 = "x" + zeros, chunks 1..2 holes
+    let c = ctx();
+    let e = lp(&fs, "/f").unwrap();
+    let mut st = zeroed_stat();
+    st.st_size = (3 * CHUNK_SIZE) as i64;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::SIZE).unwrap();
+    let mut expect = vec![0u8; 3 * CHUNK_SIZE];
+    expect[0] = b'x';
+    assert_eq!(read_file(&fs, "/f").unwrap(), expect);
+    let (chunks, manifests) = chunk_census(&fs);
+    assert_eq!((chunks, manifests), (2, 1), "content chunk + ONE zero chunk + manifest");
+    assert!(fs.object_store().object_exists(&zero_chunk_hash(CHUNK_SIZE)));
+    assert_eq!(tree_blob_hash(&fs, "/f"), whole_blob_hash(&expect));
+    // extend again to 5 chunks: only the new manifest is appended (the zero
+    // chunk dedups)
+    st = zeroed_stat();
+    st.st_size = (5 * CHUNK_SIZE) as i64;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::SIZE).unwrap();
+    expect.resize(5 * CHUNK_SIZE, 0);
+    assert_eq!(read_file(&fs, "/f").unwrap(), expect);
+    let (chunks, manifests) = chunk_census(&fs);
+    assert_eq!((chunks, manifests), (2, 2), "no new chunk records, one new manifest");
+    assert_eq!(tree_blob_hash(&fs, "/f"), whole_blob_hash(&expect));
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn efbig_at_1gib_total_length_guard() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/f", b"x").unwrap();
+    let e = lp(&fs, "/f").unwrap();
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    // a write AT the cap is rejected (end > 1 GiB)...
+    let mut r = SliceReader::new(b"xy");
+    let err = fs
+        .write(&c, e.inode, h, &mut r, 2, 1 << 30, None, false, 0, 0)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EFBIG);
+    // ...and one straddling it
+    let mut r = SliceReader::new(b"xy");
+    let err = fs
+        .write(&c, e.inode, h, &mut r, 2, (1 << 30) - 1, None, false, 0, 0)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EFBIG);
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    // truncate past the cap is rejected
+    let mut st = zeroed_stat();
+    st.st_size = (1 << 30) + 1;
+    let err = fs
+        .setattr(&c, e.inode, st, None, SetattrValid::SIZE)
+        .unwrap_err();
+    assert_eq!(errno(&err), libc::EFBIG);
+    // truncate to exactly the cap succeeds (sparse; the zero chunk dedups)
+    st = zeroed_stat();
+    st.st_size = 1 << 30;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::SIZE).unwrap();
+    let (out, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(out.st_size, 1 << 30);
+    let (chunks, _) = chunk_census(&fs);
+    assert_eq!(chunks, 2, "content chunk + one deduplicated zero chunk");
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn chunked_read_path_unaligned_offsets() {
+    let (_t, fs) = mount("main");
+    let content = pattern(2 * CHUNK_SIZE + 12345);
+    write_file(&fs, "/f", &content).unwrap();
+    // fresh read-only handle: reads resolve through the chunked blob
+    let c = ctx();
+    let e = lp(&fs, "/f").unwrap();
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    for (off, len) in [
+        (0u64, 100u32),
+        ((CHUNK_SIZE - 7) as u64, 100),
+        (CHUNK_SIZE as u64, 1),
+        ((2 * CHUNK_SIZE - 50) as u64, 100),
+        ((2 * CHUNK_SIZE + 12340) as u64, 5),
+    ] {
+        let mut w = VecWriter::default();
+        let n = fs.read(&c, e.inode, h, &mut w, len, off, None, 0).unwrap();
+        assert_eq!(n, len as usize, "read at {off}");
+        assert_eq!(&w.0, &content[off as usize..off as usize + len as usize], "at {off}");
+    }
+    // past EOF
+    let mut w = VecWriter::default();
+    let n = fs.read(&c, e.inode, h, &mut w, 10, content.len() as u64 + 5, None, 0).unwrap();
+    assert_eq!(n, 0);
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    fs.forget(&c, e.inode, 1);
+}
+
+#[test]
+fn copy_up_streams_large_base_file_and_rmw_against_base_source() {
+    let (_t, fs) = mount_large("main");
+    // the base read path serves the image content
+    assert_eq!(read_file(&fs, "/big.bin").unwrap(), big_content());
+    // copy-up (open O_WRONLY) streams the 2.5 MiB base file into chunks;
+    // a positional RMW straddling a boundary then patches it
+    let mut content = big_content();
+    let patch = vec![0x5A; 3000];
+    pwrite(&fs, "/big.bin", &patch, (CHUNK_SIZE + 17) as u64).unwrap();
+    content[CHUNK_SIZE + 17..CHUNK_SIZE + 3017].copy_from_slice(&patch);
+    assert_eq!(read_file(&fs, "/big.bin").unwrap(), content);
+    assert_eq!(tree_blob_hash(&fs, "/big.bin"), whole_blob_hash(&content));
+    assert_eq!(
+        fs.object_store().object_tag(&tree_blob_hash(&fs, "/big.bin")).unwrap(),
+        b"bman"
+    );
+}
+
+#[test]
+fn write_through_deleted_open_base_handle_reads_back() {
+    let (_t, fs) = mount_large("main");
+    let c = ctx();
+    let e = lp(&fs, "/big.bin").unwrap();
+    let (parent, name) = split_parent("/big.bin");
+    let pino = lp(&fs, &parent).unwrap().inode;
+    fs.unlink(&c, pino, &cstr(name)).unwrap();
+    fs.forget(&c, pino, 1);
+    // open the deleted (still base-backed) node for writing and patch it
+    // across a chunk boundary; the handle must serve the patched content
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    let patch = vec![0xEE; 500];
+    let mut r = SliceReader::new(&patch);
+    fs.write(&c, e.inode, h, &mut r, 500, (CHUNK_SIZE - 100) as u64, None, false, 0, 0)
+        .unwrap();
+    let mut expect = big_content();
+    expect[CHUNK_SIZE - 100..CHUNK_SIZE + 400].copy_from_slice(&patch);
+    // read back through the same handle (staged view; base-sourced RMW)
+    let mut w = VecWriter::default();
+    let n = fs.read(&c, e.inode, h, &mut w, 200, (CHUNK_SIZE - 150) as u64, None, 0).unwrap();
+    assert_eq!(n, 200);
+    assert_eq!(&w.0, &expect[CHUNK_SIZE - 150..CHUNK_SIZE + 50]);
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    fs.forget(&c, e.inode, 1);
+    // POSIX-unlinked semantics: the content is discarded at release
+    assert!(lp(&fs, "/big.bin").is_err());
+}

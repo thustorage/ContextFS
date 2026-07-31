@@ -2,6 +2,10 @@
 //! Reads a branch ref, rebuilds the committed tree, and prints paths,
 //! sizes, and hashes; stats one path; or lists orphaned objects (durable
 //! blobs no ref's tree references — Tier 2 payloads after a crash, e.g.).
+//! Phase 8.5: sizes/hashes reassemble chunked blobs (manifest + chunks —
+//! the tree-visible hash IS the whole-file blob hash, so --stat needs no
+//! content walk), and the orphan walk follows manifests to their chunks
+//! and counts orphan chunk records separately.
 //!
 //! Host debug/assertion tool for the gate scripts; std-only argument
 //! parsing (no clap). Phase 5 decides whether it grows into the control
@@ -110,7 +114,8 @@ fn print_entry(store: &ObjectStore, path: &[u8], e: &Entry) {
 
 /// Orphaned objects: every object in the store minus the mark-walk closure
 /// of ALL ref heads (same semantics as pack compaction: trees followed via
-/// tree/attrs/blob hashes; a missing or corrupt tree fails closed).
+/// tree/attrs/blob hashes, then blob manifests followed to their chunk
+/// records — Phase 8.5; a missing or corrupt tree fails closed).
 fn orphans(store: &ObjectStore) -> Result<Vec<Hash>, String> {
     let refs = store.list_refs().map_err(|e| format!("list refs: {e}"))?;
     let mut marked: BTreeSet<Hash> = BTreeSet::new();
@@ -139,6 +144,19 @@ fn orphans(store: &ObjectStore) -> Result<Vec<Hash>, String> {
                     if !e.hash.is_zero() {
                         marked.insert(e.hash);
                     }
+                }
+            }
+        }
+    }
+    // Phase 8.5: a marked blob stored as a manifest keeps its chunk records
+    // live. Tolerant like size_field: an unreadable blob contributes no
+    // chunks (its own hash stays marked regardless).
+    let marked_snapshot: Vec<Hash> = marked.iter().copied().collect();
+    for h in marked_snapshot {
+        if let Ok(view) = store.open_blob(&h) {
+            if let Some(chunks) = view.chunks {
+                for ch in chunks {
+                    marked.insert(ch);
                 }
             }
         }
@@ -237,7 +255,19 @@ fn main() -> ExitCode {
                 for h in &found {
                     println!("{}", hash_to_hex(h));
                 }
+                // Phase 8.5: orphan chunk records counted separately (Tier 2
+                // chunk payloads after a crash pre-checkpoint, e.g.).
+                let orphan_chunks = found
+                    .iter()
+                    .filter(|h| {
+                        store
+                            .object_tag(h)
+                            .map(|t| t == b"chunk")
+                            .unwrap_or(false)
+                    })
+                    .count();
                 println!("orphans={}", found.len());
+                println!("orphan_chunks={orphan_chunks}");
             }
             Err(e) => {
                 eprintln!("store_dump: {e}");

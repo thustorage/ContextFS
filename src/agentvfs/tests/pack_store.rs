@@ -706,3 +706,440 @@ fn commit_rollback_fork_are_constant_time() {
         );
     }
 }
+
+// ---------- Phase 8.5: chunk records, manifests, chunked reads ----------
+
+/// data record framing for a chunk: 16-byte framing + 1 tag_len + 5 tag +
+/// 8 le64 + payload.
+fn chunk_record_len(payload: usize) -> u64 {
+    (16 + 1 + 5 + 8 + payload) as u64
+}
+
+/// data record framing for a manifest: 16-byte framing + 1 tag_len + 4 tag
+/// + 8 le64 total + 4 u32 count + count × 32B hashes.
+fn manifest_record_len(count: usize) -> u64 {
+    (16 + 1 + 4 + 8 + 4 + count * 32) as u64
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 131 + 7) % 251) as u8).collect()
+}
+
+/// The whole-file blob hash of `content`, computed the way the tree names
+/// it (object_hash(b"blob", le64(len) || content)).
+fn whole_blob_hash(content: &[u8]) -> Hash {
+    let mut body = (content.len() as u64).to_le_bytes().to_vec();
+    body.extend_from_slice(content);
+    object_hash(b"blob", &body)
+}
+
+#[test]
+fn chunk_and_manifest_framing_matches_spec_byte_for_byte() {
+    let (dir, s) = pack_store();
+    let c1 = vec![0xAA; agentvfs::object_store::CHUNK_SIZE];
+    let c2 = b"abc".to_vec();
+    let h1 = s.write_chunk(&c1).expect("write_chunk 1");
+    let h2 = s.write_chunk(&c2).expect("write_chunk 2");
+    // chunk hash = object_hash(b"chunk", le64(len) || bytes)
+    let mut b1 = (c1.len() as u64).to_le_bytes().to_vec();
+    b1.extend_from_slice(&c1);
+    assert_eq!(h1, object_hash(b"chunk", &b1));
+    let mut b2 = (c2.len() as u64).to_le_bytes().to_vec();
+    b2.extend_from_slice(&c2);
+    assert_eq!(h2, object_hash(b"chunk", &b2));
+
+    let total = (c1.len() + c2.len()) as u64;
+    let mut content = c1.clone();
+    content.extend_from_slice(&c2);
+    let blob_hash = whole_blob_hash(&content);
+    // pass 2 recomputes the same whole-file hash from pack-resident chunks
+    assert_eq!(
+        s.blob_hash_from_chunks(total, &[h1, h2]).expect("pass 2"),
+        blob_hash
+    );
+    s.write_manifest(total, &[h1, h2], &blob_hash)
+        .expect("write_manifest");
+
+    // --- data.pack framing, byte for byte ---
+    let raw = std::fs::read(dir.path().join(DATA_PACK_FILE)).expect("read data.pack");
+    assert_eq!(&raw[..8], DATA_FILE_MAGIC);
+    // record 1: chunk c1
+    let rec = &raw[8..];
+    assert_eq!(&rec[..4], b"AVD1");
+    let payload_len = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+    assert_eq!(payload_len, 1 + 5 + 8 + c1.len(), "tag_len + tag + body");
+    assert_eq!(rec[8], 5, "tag_len");
+    assert_eq!(&rec[9..14], b"chunk");
+    assert_eq!(
+        u64::from_le_bytes(rec[14..22].try_into().unwrap()),
+        c1.len() as u64
+    );
+    assert_eq!(&rec[22..22 + c1.len()], &c1[..]);
+    let rec1_len = 16 + payload_len;
+    let checksum = u64::from_le_bytes(rec[rec1_len - 8..rec1_len].try_into().unwrap());
+    let digest = blake3::hash(&rec[..rec1_len - 8]);
+    let mut expect = [0u8; 8];
+    expect.copy_from_slice(&digest.as_bytes()[..8]);
+    assert_eq!(checksum, u64::from_le_bytes(expect), "blake3[..8] checksum");
+    // record 2: chunk c2, right behind it
+    let off2 = 8 + rec1_len;
+    assert_eq!(&raw[off2..off2 + 4], b"AVD1");
+    assert_eq!(raw[off2 + 8], 5);
+    assert_eq!(&raw[off2 + 9..off2 + 14], b"chunk");
+    assert_eq!(
+        u64::from_le_bytes(raw[off2 + 14..off2 + 22].try_into().unwrap()),
+        3
+    );
+    assert_eq!(&raw[off2 + 22..off2 + 25], b"abc");
+    // record 3: the manifest
+    let off3 = off2 + chunk_record_len(3) as usize;
+    assert_eq!(&raw[off3..off3 + 4], b"AVD1");
+    let mpayload = u32::from_le_bytes(raw[off3 + 4..off3 + 8].try_into().unwrap()) as usize;
+    assert_eq!(mpayload, 1 + 4 + 8 + 4 + 64);
+    assert_eq!(raw[off3 + 8], 4, "tag_len");
+    assert_eq!(&raw[off3 + 9..off3 + 13], b"bman");
+    assert_eq!(
+        u64::from_le_bytes(raw[off3 + 13..off3 + 21].try_into().unwrap()),
+        total
+    );
+    assert_eq!(
+        u32::from_le_bytes(raw[off3 + 21..off3 + 25].try_into().unwrap()),
+        2
+    );
+    assert_eq!(&raw[off3 + 25..off3 + 57], &h1.0);
+    assert_eq!(&raw[off3 + 57..off3 + 89], &h2.0);
+    assert_eq!(
+        raw.len(),
+        off3 + manifest_record_len(2) as usize,
+        "three records exactly"
+    );
+
+    // --- meta.log: three Index envelopes; the manifest's is keyed by the
+    // WHOLE-FILE blob hash, not by object_hash(b"bman", body) ---
+    let meta = std::fs::read(dir.path().join(META_LOG_FILE)).expect("read meta.log");
+    assert_eq!(&meta[..8], META_FILE_MAGIC);
+    assert_eq!(meta.len() as u64, 8 + 3 * INDEX_RECORD_LEN);
+    let env_at = |i: usize| &meta[8 + i * INDEX_RECORD_LEN as usize..8 + (i + 1) * INDEX_RECORD_LEN as usize];
+    for (i, (h, off, rl)) in [
+        (h1, 8u64, chunk_record_len(c1.len())),
+        (h2, 8 + chunk_record_len(c1.len()), chunk_record_len(3)),
+        (
+            blob_hash,
+            8 + chunk_record_len(c1.len()) + chunk_record_len(3),
+            manifest_record_len(2),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let env = env_at(i);
+        assert_eq!(env[0], 1, "kind = Index");
+        assert_eq!(u32::from_le_bytes(env[1..5].try_into().unwrap()), 48);
+        assert_eq!(&env[5..37], &h.0, "index payload: hash (record {i})");
+        assert_eq!(u64::from_le_bytes(env[37..45].try_into().unwrap()), off);
+        assert_eq!(u64::from_le_bytes(env[45..53].try_into().unwrap()), rl);
+    }
+    // the bman-body hash appears NOWHERE in the index
+    let mut mbody = total.to_le_bytes().to_vec();
+    mbody.extend_from_slice(&2u32.to_le_bytes());
+    mbody.extend_from_slice(&h1.0);
+    mbody.extend_from_slice(&h2.0);
+    let bman_hash = object_hash(b"bman", &mbody);
+    assert!(!s.object_exists(&bman_hash));
+    assert!(s.object_exists(&blob_hash));
+    assert_eq!(s.object_tag(&blob_hash).unwrap(), b"bman");
+    assert_eq!(s.object_tag(&h1).unwrap(), b"chunk");
+}
+
+#[test]
+fn chunk_dedup_hit_appends_nothing() {
+    let (dir, s) = pack_store();
+    let data = pattern(4096);
+    let h1 = s.write_chunk(&data).expect("w1");
+    checkpoint(&s);
+    let data_before = file_len(&dir.path().join(DATA_PACK_FILE));
+    let meta_before = file_len(&dir.path().join(META_LOG_FILE));
+    let h2 = s.write_chunk(&data).expect("w2 dedup");
+    assert_eq!(h1, h2);
+    assert_eq!(file_len(&dir.path().join(DATA_PACK_FILE)), data_before);
+    assert_eq!(file_len(&dir.path().join(META_LOG_FILE)), meta_before);
+    assert!(s.pending_snapshot().is_empty(), "dedup hit stays out of pending");
+    let mut n = 0;
+    s.for_each_object(&mut |_| n += 1).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn write_blob_large_auto_chunks_with_dir_pack_parity() {
+    let (_dd, d) = dir_store();
+    let (_pd, p) = pack_store();
+    // > CHUNK_SIZE: chunked on both backends, identical hash VALUES.
+    let big = pattern(2 * agentvfs::object_store::CHUNK_SIZE + 12345);
+    let hd = d.write_blob(&big).expect("dir write_blob");
+    let hp = p.write_blob(&big).expect("pack write_blob");
+    assert_eq!(hd, hp, "hash values are storage-layout-independent");
+    assert_eq!(hd, whole_blob_hash(&big), "logical model stays whole-file");
+    for (label, s) in [("dir", &d), ("pack", &p)] {
+        assert_eq!(s.read_blob(&hd).expect("{label} read_blob"), big);
+        assert_eq!(s.blob_payload_size(&hd).unwrap(), big.len() as u64, "{label}");
+        let view = s.open_blob(&hd).expect("{label} open_blob");
+        let chunks = view.chunks.as_ref().expect("{label} is chunked");
+        assert_eq!(chunks.len(), 3, "{label}: 2 full + 1 short chunk");
+        assert_eq!(view.payload_size, big.len() as u64, "{label}");
+        assert_eq!(s.object_tag(&hd).unwrap(), b"bman", "{label}");
+        for (i, ch) in chunks.iter().enumerate() {
+            let want = std::cmp::min(agentvfs::object_store::CHUNK_SIZE, big.len() - i * agentvfs::object_store::CHUNK_SIZE);
+            assert_eq!(s.chunk_len(ch).unwrap(), want as u64, "{label} chunk {i}");
+            assert_eq!(s.object_tag(ch).unwrap(), b"chunk", "{label} chunk {i}");
+        }
+    }
+    // ≤ CHUNK_SIZE keeps the whole-blob record path on both backends.
+    let small = pattern(agentvfs::object_store::CHUNK_SIZE);
+    let sd = d.write_blob(&small).unwrap();
+    let sp = p.write_blob(&small).unwrap();
+    assert_eq!(sd, sp);
+    for s in [&d, &p] {
+        let view = s.open_blob(&sd).unwrap();
+        assert!(view.chunks.is_none(), "exactly CHUNK_SIZE stays whole");
+        assert_eq!(s.object_tag(&sd).unwrap(), b"blob");
+        assert_eq!(s.read_blob(&sd).unwrap(), small);
+    }
+}
+
+#[test]
+fn chunked_blob_reads_reassemble_at_unaligned_offsets() {
+    let (_dd, d) = dir_store();
+    let (_pd, p) = pack_store();
+    let chunk = agentvfs::object_store::CHUNK_SIZE;
+    let content = pattern(2 * chunk + 12345);
+    for (label, s) in [("dir", &d), ("pack", &p)] {
+        let h = s.write_blob(&content).expect("write_blob");
+        let view = s.open_blob(&h).expect("open_blob");
+        // unaligned reads across chunk boundaries and at the tail
+        for (off, len) in [
+            (0usize, 100usize),
+            (chunk - 7, 100),       // crosses chunk 0/1
+            (chunk + 1, chunk - 2), // whole middle range, unaligned
+            (2 * chunk - 50, 100),  // crosses chunk 1/2
+            (content.len() - 10, 10),
+            (chunk, 1),
+        ] {
+            let mut buf = vec![0u8; len];
+            s.pread_blob(&view, off as u64, &mut buf)
+                .unwrap_or_else(|e| panic!("{label} pread at {off}+{len}: {e}"));
+            assert_eq!(&buf, &content[off..off + len], "{label} at {off}+{len}");
+        }
+        // ranged reads within a single chunk
+        let ch = view.chunks.as_ref().unwrap()[1];
+        let mut buf = vec![0u8; 999];
+        s.pread_chunk(&ch, 555, &mut buf).unwrap();
+        assert_eq!(&buf, &content[chunk + 555..chunk + 555 + 999], "{label}");
+        // past-the-end ranges are errors, not silent short reads
+        assert!(s.pread_chunk(&ch, chunk as u64, &mut [0u8; 1]).is_err(), "{label}");
+        // whole-file reassembly
+        assert_eq!(s.read_blob(&h).unwrap(), content, "{label}");
+    }
+}
+
+#[test]
+fn manifest_validation_rejects_small_files_and_bad_counts() {
+    let (_d, s) = pack_store();
+    let h = s.write_chunk(b"abc").unwrap();
+    // manifests only exist for blobs > CHUNK_SIZE
+    assert!(s.write_manifest(3, &[h], &h).is_err());
+    assert!(s.blob_hash_from_chunks(3, &[h]).is_err());
+    // count must match the total length
+    let big = 2 * agentvfs::object_store::CHUNK_SIZE as u64;
+    assert!(s.write_manifest(big, &[h], &h).is_err());
+    assert!(s.blob_hash_from_chunks(big, &[h, h, h]).is_err());
+    // chunks are 1..=CHUNK_SIZE
+    assert!(s.write_chunk(b"").is_err());
+    assert!(s.write_chunk(&vec![0u8; agentvfs::object_store::CHUNK_SIZE + 1]).is_err());
+}
+
+#[test]
+fn compact_preserves_manifest_and_chunks_reclaims_orphans() {
+    let (dir, s) = pack_store();
+    // a committed tree with one chunked file
+    let content = pattern(2 * agentvfs::object_store::CHUNK_SIZE + 999);
+    let blob = s.write_blob(&content).unwrap();
+    let view = s.open_blob(&blob).unwrap();
+    let chunks = view.chunks.clone().unwrap();
+    let wt = WorkingTree::new();
+    wt.set_base(Default::default());
+    wt.upsert(
+        b"/big",
+        Entry {
+            kind: EntryKind::Blob,
+            hash: blob,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        },
+    );
+    let mut written = Vec::new();
+    let root = serialize_working_tree_v2(&wt, &s, &mut written, None).unwrap();
+    s.write_ref("main", &root).unwrap();
+    // orphans: a chunk, a full manifest set, and a plain blob
+    let orphan_chunk = s.write_chunk(b"orphan chunk").unwrap();
+    let orphan_blob = s.write_blob(b"orphan blob").unwrap();
+    let orphan_content = pattern(agentvfs::object_store::CHUNK_SIZE + 7);
+    let orphan_manifest = s.write_blob(&orphan_content).unwrap();
+    checkpoint(&s);
+    let size_before = file_len(&dir.path().join(DATA_PACK_FILE));
+
+    s.compact().expect("compact");
+
+    assert!(file_len(&dir.path().join(DATA_PACK_FILE)) < size_before);
+    // the committed chunked file survives intact — manifest AND chunks
+    assert_eq!(s.read_blob(&blob).unwrap(), content);
+    let view = s.open_blob(&blob).unwrap();
+    assert_eq!(view.chunks.as_ref().unwrap(), &chunks);
+    for ch in &chunks {
+        assert!(s.object_exists(ch), "manifest chunk kept");
+    }
+    // every orphan reclaimed, chunk records included
+    assert!(!s.object_exists(&orphan_chunk));
+    assert!(!s.object_exists(&orphan_blob));
+    assert!(!s.object_exists(&orphan_manifest));
+    for ch in s.open_blob(&orphan_manifest).map(|v| v.chunks.unwrap()).unwrap_or_default() {
+        assert!(!s.object_exists(&ch), "orphan manifest's chunks reclaimed");
+    }
+    // tree still rebuilds; refs intact
+    let wt2 = WorkingTree::new();
+    rebuild_working_tree(&root, &s, &wt2).unwrap();
+    assert_eq!(s.read_ref("main").unwrap(), Some(root));
+}
+
+// ---------- Phase 8.5 crash matrix (extends crash1-crash7) ----------
+
+/// Commit a one-file tree to "main" and return (root, file blob hash).
+fn commit_one_file(s: &ObjectStore, path: &[u8], content: &[u8]) -> (Hash, Hash) {
+    let blob = s.write_blob(content).unwrap();
+    let wt = WorkingTree::new();
+    wt.set_base(Default::default());
+    wt.upsert(
+        path,
+        Entry {
+            kind: EntryKind::Blob,
+            hash: blob,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        },
+    );
+    let mut written = Vec::new();
+    let root = serialize_working_tree_v2(&wt, s, &mut written, None).unwrap();
+    checkpoint(s);
+    s.write_ref("main", &root).unwrap();
+    (root, blob)
+}
+
+#[test]
+fn crash8_kill_between_chunk_appends_torn_tail_orphans() {
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/committed", b"v1");
+    let data = dir.path().join(DATA_PACK_FILE);
+    let data_before = file_len(&data);
+    // a large write in flight: chunk A lands, chunk B is torn mid-record
+    let ca = s.write_chunk(&pattern(4096)).unwrap();
+    let cb = s.write_chunk(&pattern(8192)).unwrap();
+    truncate(&data, data_before + chunk_record_len(4096) + 10);
+    drop(s);
+
+    let s2 = reopen_pack(dir.path());
+    assert!(s2.object_exists(&ca), "complete chunk survives");
+    assert!(!s2.object_exists(&cb), "torn chunk record dropped");
+    // the file being written was never committed: the tree is untouched
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    let wt = WorkingTree::new();
+    rebuild_working_tree(&root, &s2, &wt).unwrap();
+    assert!(wt.lookup(b"/committed").is_some());
+    assert!(wt.lookup(b"/inflight").is_none());
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+    // restart consistent with the tier contract: orphans reclaimed by
+    // compaction, roots re-verified afterwards
+    s2.compact().expect("compact after torn crash");
+    assert!(!s2.object_exists(&ca), "orphan chunk reclaimed");
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    let wt2 = WorkingTree::new();
+    rebuild_working_tree(&root, &s2, &wt2).unwrap();
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+    let h = s2.write_blob(b"after recovery").unwrap();
+    assert_eq!(s2.read_blob(&h).unwrap(), b"after recovery");
+}
+
+#[test]
+fn crash9_kill_between_manifest_append_and_index_meta() {
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/committed", b"v1");
+    let meta = dir.path().join(META_LOG_FILE);
+    // chunks durable-looking, manifest data record appended, then the crash
+    // tears the manifest's Index envelope mid-record
+    let content = pattern(agentvfs::object_store::CHUNK_SIZE + 5);
+    let c1 = s.write_chunk(&content[..agentvfs::object_store::CHUNK_SIZE]).unwrap();
+    let c2 = s.write_chunk(&content[agentvfs::object_store::CHUNK_SIZE..]).unwrap();
+    let meta_before_manifest = file_len(&meta);
+    let blob_hash = whole_blob_hash(&content);
+    s.write_manifest(content.len() as u64, &[c1, c2], &blob_hash)
+        .unwrap();
+    truncate(&meta, meta_before_manifest + 20); // tear inside the 61-byte envelope
+    drop(s);
+
+    let s2 = reopen_pack(dir.path());
+    assert!(s2.object_exists(&c1));
+    assert!(s2.object_exists(&c2));
+    assert!(
+        !s2.object_exists(&blob_hash),
+        "manifest dropped by recovery: its index record was torn"
+    );
+    assert!(s2.read_blob(&blob_hash).is_err());
+    assert_eq!(
+        file_len(&meta),
+        meta_before_manifest,
+        "meta.log truncated to the valid prefix"
+    );
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+    // chunks (and the unindexed manifest record) are Tier-2 garbage:
+    // reclaimed by compaction, tree re-verified
+    s2.compact().expect("compact after torn crash");
+    assert!(!s2.object_exists(&c1));
+    assert!(!s2.object_exists(&c2));
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    let wt = WorkingTree::new();
+    rebuild_working_tree(&root, &s2, &wt).unwrap();
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+}
+
+#[test]
+fn crash10_kill_mid_pass2_no_manifest_chunks_orphaned() {
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/committed", b"v1");
+    // pass 2 never finished: chunks appended, NO manifest record at all
+    let c1 = s.write_chunk(&pattern(4096)).unwrap();
+    let c2 = s.write_chunk(&pattern(4097)).unwrap();
+    let _data_len = file_len(&dir.path().join(DATA_PACK_FILE));
+    drop(s);
+
+    let s2 = reopen_pack(dir.path());
+    // the chunks are ordinary durable records (Tier 2 ≠ Tier 3): present,
+    // but nothing references them and the tree is untouched
+    assert!(s2.object_exists(&c1));
+    assert!(s2.object_exists(&c2));
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    let wt = WorkingTree::new();
+    rebuild_working_tree(&root, &s2, &wt).unwrap();
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+    s2.compact().expect("compact reclaims pre-checkpoint chunks");
+    assert!(!s2.object_exists(&c1));
+    assert!(!s2.object_exists(&c2));
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    let wt2 = WorkingTree::new();
+    rebuild_working_tree(&root, &s2, &wt2).unwrap();
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+    let h = s2.write_blob(b"after recovery").unwrap();
+    assert_eq!(s2.read_blob(&h).unwrap(), b"after recovery");
+}

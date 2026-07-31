@@ -20,13 +20,54 @@ use std::os::unix::fs::OpenOptionsExt;
 pub const BLOB_PAYLOAD_OFFSET: u64 = 12;
 const SIZE_CACHE_CAP: usize = 65536; // object_store.h:156
 
-/// A blob opened for zero-copy reading. Callers seek to `payload_offset`
-/// and read `payload_size` bytes: BLOB_PAYLOAD_OFFSET (12) for the directory
-/// backend, the record's payload start for the pack backend.
+/// Phase 8.5 chunk size: blobs larger than this are stored as deduplicated
+/// fixed-size chunk records plus a manifest record keyed by the whole-file
+/// blob hash; blobs up to this size keep the whole-blob record path.
+pub const CHUNK_SIZE: usize = 1_048_576; // 1 MiB
+
+/// The number of CHUNK_SIZE chunks a blob of `total_len` bytes occupies
+/// (last chunk short).
+pub(crate) fn chunk_count(total_len: u64) -> u64 {
+    total_len.div_ceil(CHUNK_SIZE as u64)
+}
+
+/// The stored length of chunk `i` of a `total_len` blob (requires
+/// `i < chunk_count(total_len)`).
+pub(crate) fn chunk_len_at(total_len: u64, i: u64) -> u64 {
+    std::cmp::min(CHUNK_SIZE as u64, total_len - i * CHUNK_SIZE as u64)
+}
+
+/// Manifest validity rule: manifests exist only for blobs larger than
+/// CHUNK_SIZE; returns the expected chunk count.
+pub(crate) fn manifest_chunk_count(total_len: u64) -> Result<u64> {
+    if total_len <= CHUNK_SIZE as u64 {
+        return Err(CasError::InvalidInput(format!(
+            "manifest for {total_len} bytes: blobs up to {CHUNK_SIZE} are stored whole"
+        )));
+    }
+    let count = chunk_count(total_len);
+    if count > u32::MAX as u64 {
+        return Err(CasError::InvalidInput(
+            "manifest chunk count exceeds u32".into(),
+        ));
+    }
+    Ok(count)
+}
+
+/// A blob opened for zero-copy reading. Whole blobs: callers seek to
+/// `payload_offset` and read `payload_size` bytes (BLOB_PAYLOAD_OFFSET (12)
+/// for the directory backend, the record's payload start for the pack
+/// backend). Chunked blobs (Phase 8.5: `chunks` is `Some`): `payload_size`
+/// is the manifest's total length and ranged reads go through
+/// `ObjectStore::pread_blob`/`pread_chunk` — `file`/`payload_offset` do not
+/// address the content.
 pub struct BlobHandle {
     pub file: std::fs::File,
     pub payload_size: u64,
     pub payload_offset: u64,
+    /// `Some(chunk_hashes)` when the blob is stored as a `b"bman"` manifest
+    /// record plus `b"chunk"` records; `None` for a whole `b"blob"` record.
+    pub chunks: Option<Vec<Hash>>,
 }
 
 struct TempObjectGuard {
@@ -199,32 +240,212 @@ impl ObjectStore {
     }
 
     pub fn write_blob(&self, data: &[u8]) -> Result<Hash> {
-        // body = size_le64 || content  (object_store.cpp:380-387)
+        if data.len() <= CHUNK_SIZE {
+            // body = size_le64 || content  (object_store.cpp:380-387)
+            let mut body = (data.len() as u64).to_le_bytes().to_vec();
+            body.extend_from_slice(data);
+            self.write_object(b"blob", &body)
+        } else {
+            // Phase 8.5: a blob > CHUNK_SIZE is stored as CHUNK_SIZE chunk
+            // records plus a manifest keyed by the whole-file blob hash. The
+            // hash VALUE is identical to the whole-blob path by construction
+            // (blake3 streaming over "blob" || le64(len) || content), so tree
+            // roots and the conformance oracles are unaffected.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"blob");
+            hasher.update(&(data.len() as u64).to_le_bytes());
+            let mut chunk_hashes = Vec::with_capacity(chunk_count(data.len() as u64) as usize);
+            for slice in data.chunks(CHUNK_SIZE) {
+                hasher.update(slice);
+                chunk_hashes.push(self.write_chunk(slice)?);
+            }
+            let blob_hash = Hash(*hasher.finalize().as_bytes());
+            self.write_manifest(data.len() as u64, &chunk_hashes, &blob_hash)?;
+            Ok(blob_hash)
+        }
+    }
+
+    /// Phase 8.5: append one chunk record (body = le64(len) || bytes, hash
+    /// = object_hash(b"chunk", body)), deduplicated through the existing
+    /// index — a dedup hit appends nothing, exactly as whole-blob dedup.
+    pub fn write_chunk(&self, data: &[u8]) -> Result<Hash> {
+        if data.is_empty() || data.len() > CHUNK_SIZE {
+            return Err(CasError::InvalidInput(format!(
+                "chunk length {} outside 1..={CHUNK_SIZE}",
+                data.len()
+            )));
+        }
         let mut body = (data.len() as u64).to_le_bytes().to_vec();
         body.extend_from_slice(data);
-        self.write_object(b"blob", &body)
+        self.write_object(b"chunk", &body)
+    }
+
+    /// Phase 8.5: append a blob manifest (body = le64(total_len) || count
+    /// u32 || count × 32B chunk hashes). The index entry is keyed by the
+    /// CALLER-SUPPLIED whole-file blob hash
+    /// (`object_hash(b"blob", le64(total_len) || content)`, e.g. from
+    /// `blob_hash_from_chunks`), not by the manifest body's hash — the tree
+    /// names content by its whole-file hash.
+    pub fn write_manifest(
+        &self,
+        total_len: u64,
+        chunk_hashes: &[Hash],
+        blob_hash: &Hash,
+    ) -> Result<()> {
+        let expected = manifest_chunk_count(total_len)?;
+        if chunk_hashes.len() as u64 != expected {
+            return Err(CasError::InvalidInput(format!(
+                "manifest chunk count {} != expected {expected} for {total_len} bytes",
+                chunk_hashes.len()
+            )));
+        }
+        let mut body = total_len.to_le_bytes().to_vec();
+        body.extend_from_slice(&(chunk_hashes.len() as u32).to_le_bytes());
+        for h in chunk_hashes {
+            body.extend_from_slice(&h.0);
+        }
+        self.write_object_keyed(b"bman", &body, blob_hash)
+    }
+
+    /// Ranged read within one chunk record; returns the chunk's stored
+    /// length. Exact-read semantics: a range extending past the stored
+    /// length is `Corrupt`. Layered stores delegate a miss to the parent,
+    /// per chunk.
+    pub fn pread_chunk(&self, hash: &Hash, offset: u64, buf: &mut [u8]) -> Result<u64> {
+        let own = match &self.backend {
+            Backend::Dir => self.pread_chunk_dir(hash, offset, buf),
+            Backend::Pack(p) => p.pread_chunk(hash, offset, buf),
+        };
+        match own {
+            Err(e) if is_miss(&e) => match &self.parent {
+                Some(parent) => parent.pread_chunk(hash, offset, buf),
+                None => Err(e),
+            },
+            other => other,
+        }
+    }
+
+    /// The stored length of a chunk record (parent-delegating on a miss).
+    pub fn chunk_len(&self, hash: &Hash) -> Result<u64> {
+        let own = match &self.backend {
+            Backend::Dir => self.chunk_len_dir(hash),
+            Backend::Pack(p) => p.chunk_len(hash),
+        };
+        match own {
+            Err(e) if is_miss(&e) => match &self.parent {
+                Some(parent) => parent.chunk_len(hash),
+                None => Err(e),
+            },
+            other => other,
+        }
+    }
+
+    /// Ranged read through an open blob handle, self-describing: whole
+    /// blobs pread at `payload_offset`; chunked blobs map the range across
+    /// their chunk records (bounded by `buf.len()`).
+    pub fn pread_blob(&self, view: &BlobHandle, offset: u64, buf: &mut [u8]) -> Result<()> {
+        match &view.chunks {
+            None => {
+                use std::os::unix::fs::FileExt;
+                view.file
+                    .read_exact_at(buf, view.payload_offset + offset)?;
+                Ok(())
+            }
+            Some(chunks) => {
+                let mut done = 0usize;
+                while done < buf.len() {
+                    let pos = offset + done as u64;
+                    let i = pos / CHUNK_SIZE as u64;
+                    let coff = pos % CHUNK_SIZE as u64;
+                    let h = chunks.get(i as usize).ok_or_else(|| {
+                        CasError::Corrupt("pread blob: offset beyond manifest".into())
+                    })?;
+                    let n = std::cmp::min(
+                        (chunk_len_at(view.payload_size, i) - coff) as usize,
+                        buf.len() - done,
+                    );
+                    self.pread_chunk(h, coff, &mut buf[done..done + n])?;
+                    done += n;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Phase 8.5 pass 2: the whole-file blob hash
+    /// (`object_hash(b"blob", le64(total_len) || content)`) computed
+    /// streaming over pack-resident chunk records — hasher over
+    /// le64(total_len), then each chunk's bytes pread from the store in
+    /// ≤ CHUNK_SIZE slices. The length prefix is why this pass exists: the
+    /// hash input starts with the length, unknowable mid-stream.
+    pub fn blob_hash_from_chunks(&self, total_len: u64, chunk_hashes: &[Hash]) -> Result<Hash> {
+        let expected = manifest_chunk_count(total_len)?;
+        if chunk_hashes.len() as u64 != expected {
+            return Err(CasError::InvalidInput(format!(
+                "pass 2: chunk count {} != expected {expected} for {total_len} bytes",
+                chunk_hashes.len()
+            )));
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"blob");
+        hasher.update(&total_len.to_le_bytes());
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        for (i, h) in chunk_hashes.iter().enumerate() {
+            let want = chunk_len_at(total_len, i as u64);
+            let stored = self.pread_chunk(h, 0, &mut buf[..want as usize])?;
+            if stored != want {
+                return Err(CasError::Corrupt(format!(
+                    "pass 2: chunk {} holds {stored} bytes, manifest expects {want}",
+                    hash_to_hex(h)
+                )));
+            }
+            hasher.update(&buf[..want as usize]);
+        }
+        Ok(Hash(*hasher.finalize().as_bytes()))
+    }
+
+    /// The record's type tag (diagnostics: store_dump's orphan-chunk
+    /// count). Parent-delegating on a miss.
+    pub fn object_tag(&self, hash: &Hash) -> Result<Vec<u8>> {
+        let own = match &self.backend {
+            Backend::Dir => self.object_tag_dir(hash),
+            Backend::Pack(p) => p.object_tag(hash),
+        };
+        match own {
+            Err(e) if is_miss(&e) => match &self.parent {
+                Some(parent) => parent.object_tag(hash),
+                None => Err(e),
+            },
+            other => other,
+        }
+    }
+
+    fn object_tag_dir(&self, hash: &Hash) -> Result<Vec<u8>> {
+        // Directory objects store tag || body with no length field; tags
+        // are 4 or 5 bytes and none is a prefix of another, so a 5-byte
+        // probe decides.
+        use std::io::Read;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.object_path(hash))?; // NotFound -> CasError::Io (a miss)
+        let mut probe = [0u8; 5];
+        file.read_exact(&mut probe)
+            .map_err(|e| CasError::Corrupt(format!("object tag: short object: {e}")))?;
+        Ok(if &probe == b"chunk" || &probe == b"attrs" {
+            probe.to_vec()
+        } else {
+            probe[..4].to_vec()
+        })
     }
 
     pub fn read_blob(&self, hash: &Hash) -> Result<Vec<u8>> {
-        let body = self.read_object(b"blob", hash)?;
-        if body.len() < 8 {
-            return Err(CasError::Corrupt(format!(
-                "read blob {}: short body",
-                hash_to_hex(hash)
-            )));
-        }
-        let size = u64::from_le_bytes(
-            body[..8]
-                .try_into()
-                .map_err(|_| CasError::Corrupt("read blob: length field".into()))?,
-        );
-        if body.len() as u64 - 8 != size {
-            return Err(CasError::Corrupt(format!(
-                "read blob {}: size mismatch",
-                hash_to_hex(hash)
-            )));
-        }
-        Ok(body[8..].to_vec())
+        // Whole-Vec compatibility read, off the hot path: reassembles
+        // chunked blobs through the same self-describing open path.
+        let view = self.open_blob(hash)?;
+        let mut out = vec![0u8; view.payload_size as usize];
+        self.pread_blob(&view, 0, &mut out)?;
+        Ok(out)
     }
 
     pub fn open_blob(&self, hash: &Hash) -> Result<BlobHandle> {
@@ -245,7 +466,8 @@ impl ObjectStore {
 
     fn open_blob_dir(&self, hash: &Hash) -> Result<BlobHandle> {
         // Port of object_store.cpp:404-444: tag check, EOVERFLOW check,
-        // physical size == 12 + payload_size, exactly.
+        // physical size == 12 + payload_size, exactly. Phase 8.5: a
+        // `b"bman"` object (manifest) opens as a chunked handle instead.
         let path = self.object_path(hash);
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -256,6 +478,40 @@ impl ObjectStore {
         use std::io::Read;
         file.read_exact(&mut header)
             .map_err(|e| CasError::Corrupt(format!("open blob view: short header: {e}")))?;
+        if &header[0..4] == b"bman" {
+            // manifest object: "bman"(4) || le64(total_len) || count u32 ||
+            // count × 32B chunk hashes.
+            let total_len = u64::from_le_bytes(
+                header[4..12]
+                    .try_into()
+                    .map_err(|_| CasError::Corrupt("open blob view: manifest length".into()))?,
+            );
+            let count = manifest_chunk_count(total_len)
+                .map_err(|_| CasError::Corrupt("open blob view: manifest length".into()))?;
+            if physical_size != 16 + count * 32 {
+                return Err(CasError::Corrupt(
+                    "open blob view: encoded size does not match manifest".into(),
+                ));
+            }
+            let mut body = vec![0u8; (count * 32) as usize];
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(&mut body, 16)
+                .map_err(|e| CasError::Corrupt(format!("open blob view: short manifest: {e}")))?;
+            let chunks = body
+                .chunks_exact(32)
+                .map(|c| {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(c);
+                    Hash(h)
+                })
+                .collect();
+            return Ok(BlobHandle {
+                file,
+                payload_size: total_len,
+                payload_offset: 0,
+                chunks: Some(chunks),
+            });
+        }
         if &header[0..4] != b"blob" {
             return Err(CasError::Corrupt("open blob view: invalid type tag".into()));
         }
@@ -278,7 +534,56 @@ impl ObjectStore {
             file,
             payload_size,
             payload_offset: BLOB_PAYLOAD_OFFSET,
+            chunks: None,
         })
+    }
+
+    /// Directory-backend chunk object: "chunk"(5) || le64(len) || bytes —
+    /// a 13-byte header, the 5-byte-tag analog of BLOB_PAYLOAD_OFFSET.
+    fn open_chunk_dir(&self, hash: &Hash) -> Result<(std::fs::File, u64)> {
+        let path = self.object_path(hash);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?; // NotFound/symlink -> CasError::Io (a miss)
+        let physical_size = file.metadata()?.len();
+        let mut header = [0u8; 13];
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut header, 0)
+            .map_err(|e| CasError::Corrupt(format!("open chunk: short header: {e}")))?;
+        if &header[0..5] != b"chunk" {
+            return Err(CasError::Corrupt("open chunk: invalid type tag".into()));
+        }
+        let len = u64::from_le_bytes(
+            header[5..13]
+                .try_into()
+                .map_err(|_| CasError::Corrupt("open chunk: length field".into()))?,
+        );
+        if physical_size != 13 + len {
+            return Err(CasError::Corrupt(
+                "open chunk: encoded size does not match object".into(),
+            ));
+        }
+        Ok((file, len))
+    }
+
+    fn pread_chunk_dir(&self, hash: &Hash, offset: u64, buf: &mut [u8]) -> Result<u64> {
+        use std::os::unix::fs::FileExt;
+        let (file, len) = self.open_chunk_dir(hash)?;
+        if offset + buf.len() as u64 > len {
+            return Err(CasError::Corrupt(format!(
+                "pread chunk {}: range [{offset}, +{}) past stored length {len}",
+                hash_to_hex(hash),
+                buf.len()
+            )));
+        }
+        file.read_exact_at(buf, 13 + offset)?;
+        Ok(len)
+    }
+
+    fn chunk_len_dir(&self, hash: &Hash) -> Result<u64> {
+        let (_file, len) = self.open_chunk_dir(hash)?;
+        Ok(len)
     }
 
     /// Header-validated payload size for a blob, served from a bounded
@@ -609,31 +914,38 @@ impl ObjectStore {
     }
 
     fn write_object(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
+        let hash = object_hash(tag, body);
+        self.write_object_keyed(tag, body, &hash)?;
+        Ok(hash)
+    }
+
+    /// Append `tag || body` indexed under an explicit `hash` — ordinarily
+    /// `object_hash(tag, body)`; the Phase 8.5 manifest is instead keyed by
+    /// the whole-file blob hash its chunks reassemble to.
+    fn write_object_keyed(&self, tag: &[u8], body: &[u8], hash: &Hash) -> Result<()> {
         match &self.backend {
-            Backend::Dir => self.write_object_dir(tag, body),
+            Backend::Dir => self.write_object_dir_keyed(tag, body, hash),
             Backend::Pack(p) => {
-                let hash = object_hash(tag, body);
                 // Layered dedup: a parent-layer hit means NO child append
                 // (spec: writes consult the merged index; the read-only
                 // parent's open-time snapshot can never go stale).
                 if let Some(parent) = &self.parent {
-                    if parent.object_exists(&hash) {
-                        return Ok(hash);
+                    if parent.object_exists(hash) {
+                        return Ok(());
                     }
                 }
                 let mut lk = self
                     .pending
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.write_object(tag, body, &hash, &mut lk)?;
-                Ok(hash)
+                p.write_object(tag, body, hash, &mut lk)?;
+                Ok(())
             }
         }
     }
 
-    fn write_object_dir(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
-        let hash = object_hash(tag, body);
-        let target = self.object_path(&hash);
+    fn write_object_dir_keyed(&self, tag: &[u8], body: &[u8], hash: &Hash) -> Result<()> {
+        let target = self.object_path(hash);
 
         // A dedup hit is an adoption by this writer. Refresh its mtime while
         // holding the same mutex used by age-fenced removal, so either the
@@ -646,7 +958,7 @@ impl ObjectStore {
                 .lock()
                 .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
             match utime_now(&target) {
-                Ok(()) => return Ok(hash),
+                Ok(()) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(CasError::Io(std::io::Error::new(
@@ -670,7 +982,7 @@ impl ObjectStore {
         drop(f);
         write_result?;
         // shard dir, created lazily outside the lock (object_store.cpp:177-187)
-        let hex = hash_to_hex(&hash);
+        let hex = hash_to_hex(hash);
         std::fs::create_dir_all(self.root.join("objects").join(&hex[..2]))?;
 
         let mut pending = self
@@ -680,7 +992,7 @@ impl ObjectStore {
         // Another writer may have published the same hash while this thread
         // wrote its temporary file. Adopt that object instead of replacing it.
         match utime_now(&target) {
-            Ok(()) => return Ok(hash),
+            Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(CasError::Io(e)),
         }
@@ -694,8 +1006,8 @@ impl ObjectStore {
             ))
         })?;
         tmp_guard.disarm();
-        pending.insert(hash);
-        Ok(hash)
+        pending.insert(*hash);
+        Ok(())
     }
 
     fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {

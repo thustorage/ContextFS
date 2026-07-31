@@ -72,7 +72,7 @@ use crate::attrs::{read_attrs_block, read_link_group, write_attrs_block, AttrsBl
 use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, InodeTable, Node, NodeKey};
-use crate::object_store::ObjectStore;
+use crate::object_store::{ObjectStore, CHUNK_SIZE};
 use crate::tree_serialize::{rebuild_working_tree, rebuild_working_tree_locked, serialize_working_tree_v2};
 use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
 
@@ -397,11 +397,12 @@ fn tombstone_entry() -> WtEntry {
     }
 }
 
-/// v1 sparse-file guard: staged writes materialize the whole file in memory,
-/// so a single write at a huge offset would resize the staging buffer to
-/// gigabytes. Writes and truncates past this size fail with EFBIG instead
-/// (the spec's "large/sparse files are a documented v1 limit").
-const MAX_STAGED_FILE_SIZE: u64 = 1 << 30;
+/// Sparse/large-file guard (Phase 8.5: total-length guard): the chunked
+/// write path bounds memory per handle independently of file size, but the
+/// format keeps a hard 1 GiB file cap — the manifest grows with the chunk
+/// count, and Gate 4's sparse-rejection rung asserts this errno. Writes and
+/// truncates past this size fail with EFBIG.
+const MAX_FILE_SIZE: u64 = 1 << 30;
 
 /// O_SYNC or O_DSYNC in open/create flags (Linux O_SYNC's mask already
 /// includes O_DSYNC's bit; spelled out for readability).
@@ -428,15 +429,98 @@ struct FileHandle {
     /// (slow, correct — the strongest per-file guarantee short of a
     /// checkpoint).
     sync: bool,
-    /// Staged whole-file content; `Some` once the handle has seen a write
+    /// Staged chunked write state; `Some` once the handle has seen a write
     /// (or an O_TRUNC open/create). `dirty` marks unflushed changes.
     #[serde(skip)]
-    staged: Option<Vec<u8>>,
+    staged: Option<ChunkedStage>,
     #[serde(skip)]
     dirty: bool,
     /// Overlay blob hash captured at open: keeps a deleted-but-open overlay
     /// file readable after its WorkingTree entry is tombstoned.
     fallback_blob: Option<Hash>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8.5 sparse chunked write stage
+// ---------------------------------------------------------------------------
+
+/// A handle's staged write state: a sparse map of chunk states plus the
+/// current file length. Chunks absent from the map are holes — they read as
+/// zeros and persist as the (deduplicated) zero chunk. Resident bytes per
+/// handle are bounded independently of file size: only touched chunks are
+/// ever materialized, at most CHUNK_SIZE each, and completed chunks spill
+/// to the store immediately.
+#[derive(Clone)]
+struct ChunkedStage {
+    chunks: BTreeMap<u64, StageChunk>, // chunk_index -> state
+    len: u64,
+    /// Ranged content source for `Inherited` chunks (never a whole-file
+    /// load). `None` once every chunk is Dirty/Clean (e.g. after persist).
+    source: Option<StageSource>,
+    /// Content length available from `source` (the file length at stage
+    /// derivation). An `Inherited` chunk's bytes past this are zeros — the
+    /// file may have grown since derivation, and the source never grows.
+    source_len: u64,
+}
+
+#[derive(Clone)]
+enum StageChunk {
+    /// ≤ CHUNK_SIZE resident bytes holding the chunk's complete current
+    /// content up to `buf.len()`; logically zero-padded to the derived
+    /// chunk length (a short buffer happens only at the file's tail).
+    Dirty(Box<[u8]>),
+    /// A chunk record already pack-resident (spilled, or inherited from a
+    /// chunked source blob).
+    Clean(Hash),
+    /// Not yet touched: read ranged from `source` on first touch.
+    Inherited,
+}
+
+#[derive(Clone)]
+enum StageSource {
+    /// A store blob. Only WHOLE blobs leave `Inherited` chunks behind —
+    /// `stage_from_blob` hands a chunked blob's chunk hashes out directly
+    /// as `Clean` — but the ranged read below still self-describes through
+    /// `pread_blob`, so either record form is served correctly.
+    Blob(Hash),
+    /// A RAFS base inode (deleted-but-open base file; ranged `read_base`).
+    Base(u64),
+}
+
+impl ChunkedStage {
+    fn empty() -> Self {
+        Self {
+            chunks: BTreeMap::new(),
+            len: 0,
+            source: None,
+            source_len: 0,
+        }
+    }
+
+    fn chunk_count(&self) -> u64 {
+        self.len.div_ceil(CHUNK_SIZE as u64)
+    }
+
+    /// The derived current length of chunk `i` (requires `i` in range).
+    fn chunk_len(&self, i: u64) -> u64 {
+        std::cmp::min(CHUNK_SIZE as u64, self.len - i * CHUNK_SIZE as u64)
+    }
+
+    /// Bytes readable from the source for chunk `i` (≤ CHUNK_SIZE); the
+    /// rest of the chunk is logically zeros.
+    fn inherited_avail(&self, i: u64) -> u64 {
+        std::cmp::min(
+            self.source_len.saturating_sub(i * CHUNK_SIZE as u64),
+            CHUNK_SIZE as u64,
+        )
+    }
+
+    fn dirty_count(&self) -> usize {
+        self.chunks
+            .values()
+            .filter(|c| matches!(c, StageChunk::Dirty(_)))
+            .count()
+    }
 }
 
 /// Serde (Phase 6): dir handles serialize verbatim — the kernel holds
@@ -559,6 +643,57 @@ impl ZeroCopyWriter for VecWriter {
         };
         f.read_exact_at_volatile(slice, off)?;
         Ok(count)
+    }
+}
+
+/// Minimal ZeroCopyWriter over a fixed `&mut [u8]` (Phase 8.5: ranged base
+/// reads for chunk materialization — the bounded mirror of VecWriter).
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+}
+
+impl io::Write for SliceWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = std::cmp::min(buf.len(), self.buf.len() - self.pos);
+        self.buf[self.pos..self.pos + n].copy_from_slice(&buf[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ZeroCopyWriter for SliceWriter<'_> {
+    fn available_bytes(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn write_from(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let n = std::cmp::min(count, self.buf.len() - self.pos);
+        // SAFETY: the FileVolatileSlice borrows the tail of `buf` for the
+        // duration of the read only; read_exact_at_volatile fills `n` bytes
+        // (or errors) and does not retain the pointer.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.buf[self.pos..self.pos + n],
+            )
+        };
+        f.read_exact_at_volatile(slice, off)?;
+        self.pos += n;
+        Ok(n)
     }
 }
 
@@ -918,34 +1053,39 @@ impl AgentVfs {
     }
 
     /// Phase 6 quiesce primitive: persist every dirty staged write buffer
-    /// through the same `persist_staged` path `flush()` uses for one handle
-    /// — collect `(node, staged)` under the handles guard, drop the guard,
-    /// persist each, clear the dirty flags. Returns the number of handles
-    /// flushed: at a true cooperative boundary that is zero (a no-op), and
-    /// a persist error here means the boundary was violated.
+    /// through the same `persist_stage` path `flush()` uses for one handle
+    /// — dirty handles persist in place (the chunked stage holds no
+    /// whole-file buffer to clone), then clear their dirty flags. Returns
+    /// the number of handles flushed: at a true cooperative boundary that
+    /// is zero (a no-op), and a persist error here means the boundary was
+    /// violated.
     pub fn flush_all_dirty(&self) -> io::Result<usize> {
-        let dirty: Vec<(u64, u64, Option<Vec<u8>>)> = {
+        let dirty: Vec<u64> = {
             let handles = self.handles_lock();
             handles
                 .files
                 .iter()
                 .filter(|(_, fh)| fh.dirty)
-                .map(|(id, fh)| (*id, fh.node, fh.staged.clone()))
+                .map(|(id, _)| *id)
                 .collect()
         };
         let mut flushed = 0;
-        for (id, node_id, staged) in dirty {
-            let node = self
-                .table
-                .get(node_id)
-                .ok_or_else(|| io_err(libc::ESTALE))?;
-            self.persist_staged(&node, staged)?;
+        for id in dirty {
             let mut handles = self.handles_lock();
             if let Some(fh) = handles.files.get_mut(&id) {
-                fh.dirty = false;
+                if fh.dirty {
+                    let node = self
+                        .table
+                        .get(fh.node)
+                        .ok_or_else(|| io_err(libc::ESTALE))?;
+                    if let Some(stage) = fh.staged.as_mut() {
+                        self.persist_stage(&node, stage)?;
+                    }
+                    fh.dirty = false;
+                }
+                flushed += 1;
             }
             drop(handles);
-            flushed += 1;
         }
         Ok(flushed)
     }
@@ -1114,7 +1254,7 @@ impl AgentVfs {
     ///
     /// Lock nesting: the handles guard is taken BEFORE the rebuild and held
     /// across it, matching `write()`'s own nesting (handles -> tree ->
-    /// store; vfs.rs `fn write` holds the guard across `current_content`).
+    /// store; vfs.rs `fn write` holds the guard across `derive_stage`).
     /// Taking the tree lock first would invert against a writer blocked in
     /// `wt.lookup` with the handles guard held. Held across the rebuild, the
     /// guard also stops a racing write from re-staging old-tree content onto
@@ -1450,7 +1590,17 @@ impl AgentVfs {
                 None => 1,
             }
         } else {
-            link_count(&self.wt, &self.store, &node.path).map_err(map_cas)? as u64
+            match link_count(&self.wt, &self.store, &node.path) {
+                Ok(n) => n as u64,
+                // The path vanished between the caller's resolution and this
+                // stat (a rollback swapped the tree past it): the entry in
+                // hand already landed, so report it with nlink 1 rather than
+                // failing the reply — generation revalidation drops the
+                // dentry afterwards (Gate 5 semantics). Store errors
+                // still propagate.
+                Err(CasError::InvalidInput(_)) => 1,
+                Err(e) => return Err(map_cas(e)),
+            }
         };
         let (sec, nsec) = attrs_mtime(&block).unwrap_or((self.mount_time() as i64, 0));
         let mut st: stat64 = unsafe { std::mem::zeroed() };
@@ -1518,10 +1668,13 @@ impl AgentVfs {
 
     // -- copy-up -----------------------------------------------------------
 
-    /// Whole-file copy-up: read the full base content through `BlobDevice`,
-    /// `write_blob` it into the CAS, and upsert a WorkingTree entry at
-    /// `node.path` (mode/uid/gid/xattrs from the RAFS inode, mtime stamped,
-    /// link group NOT inherited — image hardlink identity ends at copy-up).
+    /// Whole-file copy-up: read the full base content through `BlobDevice`
+    /// (≤ CHUNK_SIZE: one bounded read; larger: streamed in CHUNK_SIZE
+    /// slices straight into chunk records — Phase 8.5, no whole-file Vec at
+    /// any point), persist it into the CAS, and upsert a WorkingTree entry
+    /// at `node.path` (mode/uid/gid/xattrs from the RAFS inode, mtime
+    /// stamped, link group NOT inherited — image hardlink identity ends at
+    /// copy-up).
     /// The node's backing flips in place and it is re-keyed
     /// `Base(ino)` -> `Overlay(path)`; nodeid and lookup state are preserved.
     /// No-op when the node is already overlay, is deleted, or its path is
@@ -1574,8 +1727,40 @@ impl AgentVfs {
             attr.mode = attr.mode & !0o777 | 0o755;
         }
         let (kind, hash) = if inode.is_reg() {
-            let data = self.read_base_content(inode.as_ref())?;
-            (EntryKind::Blob, self.store.write_blob(&data).map_err(map_cas)?)
+            let size = inode.size();
+            if size <= CHUNK_SIZE as u64 {
+                let data = self.read_base_content(inode.as_ref())?;
+                (EntryKind::Blob, self.store.write_blob(&data).map_err(map_cas)?)
+            } else {
+                // Phase 8.5: stream the base file in CHUNK_SIZE slices →
+                // chunk records + manifest. The whole-file blob hash is
+                // computed inline (pass 1 — the content streams by here, so
+                // no pack-side pass 2 is needed); the hash VALUE equals the
+                // whole-blob path's by construction.
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"blob");
+                hasher.update(&size.to_le_bytes());
+                let mut chunk_hashes =
+                    Vec::with_capacity(size.div_ceil(CHUNK_SIZE as u64) as usize);
+                let mut off = 0u64;
+                while off < size {
+                    let n = std::cmp::min(CHUNK_SIZE as u64, size - off) as usize;
+                    let mut buf = vec![0u8; n];
+                    let mut w = SliceWriter::new(&mut buf);
+                    let got = self.read_base(rafs_ino, &mut w, n as u32, off)?;
+                    if got != n {
+                        return Err(io_err(libc::EIO));
+                    }
+                    hasher.update(&buf);
+                    chunk_hashes.push(self.store.write_chunk(&buf).map_err(map_cas)?);
+                    off += n as u64;
+                }
+                let blob_hash = Hash(*hasher.finalize().as_bytes());
+                self.store
+                    .write_manifest(size, &chunk_hashes, &blob_hash)
+                    .map_err(map_cas)?;
+                (EntryKind::Blob, blob_hash)
+            }
         } else if inode.is_symlink() {
             let target = map_rafs!(inode.get_symlink())?;
             (
@@ -1632,7 +1817,9 @@ impl AgentVfs {
     }
 
     /// Full base-file content through the blob device (the `rafs_smoke.rs`
-    /// recipe: `alloc_bio_vecs(.., user_io = true)` + `read_to`).
+    /// recipe: `alloc_bio_vecs(.., user_io = true)` + `read_to`). Bounded
+    /// use only: callers cap the size at CHUNK_SIZE (Phase 8.5); larger
+    /// files stream through `read_base` slices.
     fn read_base_content(&self, inode: &dyn RafsInode) -> io::Result<Vec<u8>> {
         let size = inode.size();
         if size == 0 {
@@ -1646,42 +1833,340 @@ impl AgentVfs {
         Ok(writer.0)
     }
 
-    // -- staged writes -----------------------------------------------------
+    // -- staged writes (Phase 8.5: sparse chunked stage) --------------------
 
-    /// Current whole-file content: live WorkingTree blob, else the RAFS base
-    /// (immutable, so a deleted base node still reads), else the open-time
-    /// fallback blob (deleted-but-open overlay file).
-    fn current_content(&self, node: &Node, fallback: Option<Hash>) -> io::Result<Vec<u8>> {
+    /// Derive a handle's chunked stage from the current content source:
+    /// live WorkingTree blob (a chunked blob hands its chunk hashes out as
+    /// `Clean` — no I/O; a whole blob leaves `Inherited` chunks), else the
+    /// RAFS base (immutable, so a deleted base node still reads), else the
+    /// open-time fallback blob (deleted-but-open overlay file). Never a
+    /// whole-file load: chunk content is materialized chunk-by-chunk on
+    /// first touch.
+    fn derive_stage(&self, node: &Node, fallback: Option<Hash>) -> io::Result<ChunkedStage> {
         if let Some(e) = self.wt.lookup(&node.path) {
             return match e.kind {
-                EntryKind::Blob => self.store.read_blob(&e.hash).map_err(map_cas),
-                _ => Ok(vec![]),
+                EntryKind::Blob => self.stage_from_blob(&e.hash),
+                _ => Ok(ChunkedStage::empty()),
             };
         }
         match node.backing {
             Backing::Base(ino) => {
                 let inode = map_rafs!(self.sb.get_inode(ino, false))?;
-                if inode.is_reg() {
-                    self.read_base_content(inode.as_ref())
-                } else {
-                    Ok(vec![])
+                if !inode.is_reg() {
+                    return Ok(ChunkedStage::empty());
                 }
+                let len = inode.size();
+                let mut stage = ChunkedStage::empty();
+                stage.len = len;
+                if len > 0 {
+                    stage.source = Some(StageSource::Base(ino));
+                    stage.source_len = len;
+                    for i in 0..stage.chunk_count() {
+                        stage.chunks.insert(i, StageChunk::Inherited);
+                    }
+                }
+                Ok(stage)
             }
             Backing::Overlay => match fallback {
-                Some(h) => self.store.read_blob(&h).map_err(map_cas),
-                None => Ok(vec![]),
+                Some(h) => self.stage_from_blob(&h),
+                None => Ok(ChunkedStage::empty()),
             },
         }
+    }
+
+    /// The stage of a store blob: `Clean` chunks for a chunked (manifest)
+    /// blob, `Inherited` chunks + ranged source for a whole blob.
+    fn stage_from_blob(&self, hash: &Hash) -> io::Result<ChunkedStage> {
+        let view = self.store.open_blob(hash).map_err(map_cas)?;
+        let mut stage = ChunkedStage::empty();
+        stage.len = view.payload_size;
+        match view.chunks {
+            Some(hashes) => {
+                for (i, h) in hashes.iter().enumerate() {
+                    stage.chunks.insert(i as u64, StageChunk::Clean(*h));
+                }
+            }
+            None => {
+                if view.payload_size > 0 {
+                    stage.source = Some(StageSource::Blob(*hash));
+                    stage.source_len = view.payload_size;
+                    for i in 0..stage.chunk_count() {
+                        stage.chunks.insert(i, StageChunk::Inherited);
+                    }
+                }
+            }
+        }
+        Ok(stage)
+    }
+
+    /// Ranged read of inherited content at an absolute file offset from the
+    /// stage's source (whole blob via `pread_blob`, RAFS base via
+    /// `read_base`). Bounded by `buf.len()` (≤ one chunk).
+    fn read_source_range(
+        &self,
+        stage: &ChunkedStage,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<()> {
+        match stage.source {
+            Some(StageSource::Blob(h)) => {
+                let view = self.store.open_blob(&h).map_err(map_cas)?;
+                self.store.pread_blob(&view, offset, buf).map_err(map_cas)
+            }
+            Some(StageSource::Base(ino)) => {
+                let len = buf.len();
+                let mut w = SliceWriter::new(buf);
+                let n = self.read_base(ino, &mut w, len as u32, offset)?;
+                if n != len {
+                    return Err(io_err(libc::EIO));
+                }
+                Ok(())
+            }
+            None => Err(io_err(libc::EIO)),
+        }
+    }
+
+    /// Materialize chunk `i`'s complete current content into a Vec of its
+    /// derived length: the prior state's bytes (Dirty zero-padded, Clean
+    /// pread), the source's bytes for `Inherited` (bounded by
+    /// `inherited_avail` — bytes past the source's end are zeros), zeros
+    /// for holes. Bounded: ≤ CHUNK_SIZE.
+    fn load_chunk(
+        &self,
+        stage: &ChunkedStage,
+        i: u64,
+        prior: Option<StageChunk>,
+        derived: usize,
+    ) -> io::Result<Vec<u8>> {
+        match prior {
+            Some(StageChunk::Dirty(b)) => {
+                let mut v = b.into_vec();
+                v.resize(derived, 0);
+                Ok(v)
+            }
+            Some(StageChunk::Clean(h)) => {
+                let mut v = vec![0u8; derived];
+                let stored = self.store.chunk_len(&h).map_err(map_cas)? as usize;
+                let n = std::cmp::min(stored, derived);
+                self.store
+                    .pread_chunk(&h, 0, &mut v[..n])
+                    .map_err(map_cas)?;
+                Ok(v)
+            }
+            Some(StageChunk::Inherited) => {
+                let mut v = vec![0u8; derived];
+                let n = std::cmp::min(stage.inherited_avail(i) as usize, derived);
+                if n > 0 {
+                    self.read_source_range(stage, i * CHUNK_SIZE as u64, &mut v[..n])?;
+                }
+                Ok(v)
+            }
+            None => Ok(vec![0u8; derived]), // hole: zeros
+        }
+    }
+
+    /// Staged-view read (read precedence: the staged view shadows the tree):
+    /// `Dirty` bytes from the resident buffer (logically zero-padded),
+    /// `Clean`/`Inherited` ranged from the store/source, holes as zeros.
+    /// `buf` is pre-zeroed and clamped to the staged length by the caller.
+    fn stage_read(&self, stage: &ChunkedStage, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let i = pos / CHUNK_SIZE as u64;
+            let coff = (pos % CHUNK_SIZE as u64) as usize;
+            let n = std::cmp::min(stage.chunk_len(i) as usize - coff, buf.len() - done);
+            match stage.chunks.get(&i) {
+                Some(StageChunk::Dirty(b)) => {
+                    let avail = b.len().saturating_sub(coff);
+                    let k = std::cmp::min(avail, n);
+                    buf[done..done + k].copy_from_slice(&b[coff..coff + k]);
+                    // beyond b.len(): the logical zero padding (buf pre-zeroed)
+                }
+                Some(StageChunk::Clean(h)) => {
+                    self.store
+                        .pread_chunk(h, coff as u64, &mut buf[done..done + n])
+                        .map_err(map_cas)?;
+                }
+                Some(StageChunk::Inherited) => {
+                    // source bytes only up to the source's end; zeros beyond
+                    let avail = stage.inherited_avail(i).saturating_sub(coff as u64) as usize;
+                    let k = std::cmp::min(avail, n);
+                    if k > 0 {
+                        self.read_source_range(stage, pos, &mut buf[done..done + k])?;
+                    }
+                }
+                None => {} // hole: zeros
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Apply one write to the stage: middle chunks overwritten wholesale
+    /// become `Dirty` and spill as soon as they complete (append the chunk
+    /// record, dedup-checked, → `Clean`); edge chunks are read-modify-written
+    /// from the current content via RANGED reads — never a whole-file load.
+    /// A single-chunk file (new_len ≤ CHUNK_SIZE) never produces chunk
+    /// records: its one chunk stays Dirty and persists as a whole blob, so
+    /// the small-file path is byte-identical to pre-Phase-8.5. Afterwards
+    /// at most two dirty chunks remain (the open edges); any extra
+    /// (random-write pattern) spills lowest-index first, so resident bytes
+    /// per handle stay ≤ 2 × CHUNK_SIZE + the FUSE request.
+    fn stage_write(
+        &self,
+        stage: &mut ChunkedStage,
+        r: &mut dyn ZeroCopyReader,
+        size: u64,
+        start: u64,
+    ) -> io::Result<()> {
+        let end = start + size; // overflow/EFBIG checked by the caller
+        let new_len = std::cmp::max(stage.len, end);
+        let chunked = new_len > CHUNK_SIZE as u64;
+        // A gapped write (start beyond the current length) zero-extends a
+        // short tail chunk first: it becomes old bytes ++ zeros at its new
+        // derived length, so no Clean/Inherited chunk ever outgrows its
+        // stored/source bytes silently.
+        if start > stage.len && !stage.len.is_multiple_of(CHUNK_SIZE as u64) {
+            let i = stage.len / CHUNK_SIZE as u64;
+            let derived =
+                std::cmp::min(CHUNK_SIZE as u64, new_len - i * CHUNK_SIZE as u64) as usize;
+            let prior = stage.chunks.remove(&i);
+            let buf = self.load_chunk(stage, i, prior, derived)?;
+            // No inline spill here or in the edge path below: a patched
+            // chunk's content is not final (more slices of the same write or
+            // later writes may follow), and every premature full-length spill
+            // is a dedup-missing garbage record (measured: a 1 MiB
+            // modification arriving as 3 FUSE slices appended 3 chunk
+            // records). Spilling stays with wholesale full-chunk overwrites
+            // (content final), the >2 dirty displacement below, and persist.
+            stage.chunks.insert(i, StageChunk::Dirty(buf.into_boxed_slice()));
+        }
+        let mut pos = start;
+        while pos < end {
+            let i = pos / CHUNK_SIZE as u64;
+            let coff = (pos % CHUNK_SIZE as u64) as usize;
+            let wend = std::cmp::min(end - i * CHUNK_SIZE as u64, CHUNK_SIZE as u64) as usize;
+            let derived = std::cmp::min(CHUNK_SIZE as u64, new_len - i * CHUNK_SIZE as u64) as usize;
+            if coff == 0 && wend == CHUNK_SIZE {
+                // Whole-chunk overwrite: no read-modify-write. Middle chunks
+                // spill as soon as they complete; a single-chunk file keeps
+                // its one chunk Dirty (whole-blob persist).
+                let mut buf = vec![0u8; CHUNK_SIZE];
+                r.read_exact(&mut buf)?;
+                if chunked {
+                    let h = self.store.write_chunk(&buf).map_err(map_cas)?;
+                    stage.chunks.insert(i, StageChunk::Clean(h));
+                } else {
+                    stage.chunks.insert(i, StageChunk::Dirty(buf.into_boxed_slice()));
+                }
+            } else {
+                // Edge chunk: materialize current content, then patch. Stays
+                // Dirty — no premature spill (see the gap path's comment).
+                let prior = stage.chunks.remove(&i);
+                let mut buf = self.load_chunk(stage, i, prior, derived)?;
+                r.read_exact(&mut buf[coff..wend])?;
+                stage.chunks.insert(i, StageChunk::Dirty(buf.into_boxed_slice()));
+            }
+            pos = i * CHUNK_SIZE as u64 + wend as u64;
+        }
+        stage.len = new_len;
+        // Residency bound: at most two dirty chunks survive a write call.
+        while stage.dirty_count() > 2 {
+            let spill = stage
+                .chunks
+                .iter()
+                .find(|(_, c)| matches!(c, StageChunk::Dirty(_)))
+                .map(|(i, _)| *i)
+                .ok_or_else(|| io_err(libc::EIO))?;
+            self.spill_chunk(stage, spill)?;
+        }
+        Ok(())
+    }
+
+    /// Append a dirty chunk's record (dedup-checked) and mark it `Clean`.
+    /// The resident buffer is zero-padded to the derived chunk length (the
+    /// padding is logical only while staged).
+    fn spill_chunk(&self, stage: &mut ChunkedStage, i: u64) -> io::Result<()> {
+        let derived = stage.chunk_len(i) as usize;
+        let Some(StageChunk::Dirty(b)) = stage.chunks.remove(&i) else {
+            return Ok(());
+        };
+        let mut v = b.into_vec();
+        v.resize(derived, 0);
+        let h = self.store.write_chunk(&v).map_err(map_cas)?;
+        stage.chunks.insert(i, StageChunk::Clean(h));
+        Ok(())
+    }
+
+    /// setattr SIZE on the stage: extend zero-fills the boundary chunk's
+    /// tail (the rest of the extension is holes, persisting as the
+    /// deduplicated zero chunk); truncate drops tail chunks and
+    /// read-modify-writes the new tail chunk short.
+    fn stage_resize(&self, stage: &mut ChunkedStage, new_len: u64) -> io::Result<()> {
+        let old_len = stage.len;
+        if new_len == old_len {
+            return Ok(());
+        }
+        if new_len > old_len {
+            if !old_len.is_multiple_of(CHUNK_SIZE as u64) {
+                let i = old_len / CHUNK_SIZE as u64;
+                let derived =
+                    std::cmp::min(CHUNK_SIZE as u64, new_len - i * CHUNK_SIZE as u64) as usize;
+                let prior = stage.chunks.remove(&i);
+                let buf = self.load_chunk(stage, i, prior, derived)?;
+                stage.chunks.insert(i, StageChunk::Dirty(buf.into_boxed_slice()));
+            }
+            stage.len = new_len;
+            return Ok(());
+        }
+        // Truncate: drop tail chunks and RMW the new tail chunk short.
+        // Derived lengths are computed against the OLD length until the
+        // boundary chunk is materialized.
+        let i = new_len / CHUNK_SIZE as u64;
+        let short = (new_len % CHUNK_SIZE as u64) as usize;
+        let boundary = if new_len > 0 && short != 0 {
+            let old_derived =
+                std::cmp::min(CHUNK_SIZE as u64, old_len - i * CHUNK_SIZE as u64) as usize;
+            let prior = stage.chunks.remove(&i);
+            let mut buf = self.load_chunk(stage, i, prior, old_derived)?;
+            buf.truncate(short);
+            Some(buf)
+        } else {
+            None
+        };
+        stage.len = new_len;
+        let keep = stage.chunk_count();
+        stage.chunks.retain(|ci, _| *ci < keep);
+        if let Some(buf) = boundary {
+            stage.chunks.insert(i, StageChunk::Dirty(buf.into_boxed_slice()));
+        }
+        Ok(())
     }
 
     /// Persist content: killpriv clearing, mtime stamp, `write_blob`,
     /// WorkingTree upsert (or `update_link_group` propagation when the file
     /// is in a hardlink group), generation bump (all group nodes included).
     fn write_content(&self, node: &Node, data: &[u8]) -> io::Result<()> {
-        let mut e = self
-            .wt
-            .lookup(&node.path)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
+        let new_hash = self.store.write_blob(data).map_err(map_cas)?;
+        self.commit_content_hash(node, new_hash)
+    }
+
+    /// The hash half of `write_content` (Phase 8.5): persist already-stored
+    /// content by its blob hash — killpriv clearing, mtime stamp,
+    /// WorkingTree upsert (or `update_link_group` propagation when the file
+    /// is in a hardlink group), generation bump (all group nodes included).
+    fn commit_content_hash(&self, node: &Node, new_hash: Hash) -> io::Result<()> {
+        let Some(mut e) = self.wt.lookup(&node.path) else {
+            // The path vanished between the caller's resolution and this
+            // persist. With node.deleted == false that means a rollback
+            // swapped the tree past it: the write is uncommitted delta and
+            // is discarded silently (Gate 5's contract — the rollback wins;
+            // POSIX-unlinked semantics, same as persist_stage's node.deleted
+            // early-return). Stale-nodeid READS still fail ESTALE at
+            // resolution; only the content persist discards.
+            return Ok(());
+        };
         if e.kind != EntryKind::Blob {
             return Err(io_err(libc::EIO));
         }
@@ -1691,7 +2176,6 @@ impl AgentVfs {
         let (sec, nsec) = now_secs();
         set_attrs_mtime(&mut block, sec, nsec);
         e.attrs = self.write_attrs_opt(&block)?;
-        let new_hash = self.store.write_blob(data).map_err(map_cas)?;
         match block.link_group {
             Some(g) => {
                 // Upsert the path first so the group write preserves the
@@ -1712,15 +2196,100 @@ impl AgentVfs {
         Ok(())
     }
 
-    /// flush/fsync/release persistence of a staged buffer. Idempotent when
-    /// clean; unlinked-while-open content is discarded (POSIX-unlinked
-    /// semantics) while still reporting success.
-    fn persist_staged(&self, node: &Node, staged: Option<Vec<u8>>) -> io::Result<()> {
-        let Some(data) = staged else { return Ok(()) };
+    /// flush/fsync/release persistence of a staged buffer (Phase 8.5):
+    /// append every remaining dirty chunk, make every chunk pack-resident
+    /// (inherited chunks read ranged and appended; holes become the
+    /// deduplicated zero chunk), then pass 2 — the whole-file blob hash
+    /// computed streaming over the pack-resident chunks — then append the
+    /// manifest record. At ≤ CHUNK_SIZE the whole-blob record path is
+    /// unchanged. Drains the stage in place (no whole-stage clone);
+    /// unlinked-while-open content is discarded (POSIX-unlinked semantics)
+    /// while still reporting success.
+    fn persist_stage(&self, node: &Node, stage: &mut ChunkedStage) -> io::Result<()> {
         if node.deleted {
             return Ok(());
         }
-        self.write_content(node, &data)
+        if stage.len <= CHUNK_SIZE as u64 {
+            // ≤ one chunk: today's whole-blob record path, unchanged — the
+            // content is assembled in memory (≤ CHUNK_SIZE) and NO chunk
+            // records are produced (the rootfs-common path is untouched).
+            let derived = stage.len as usize;
+            let prior = stage.chunks.remove(&0);
+            let content = if derived == 0 {
+                Vec::new()
+            } else {
+                self.load_chunk(stage, 0, prior, derived)?
+            };
+            let new_hash = self.store.write_blob(&content).map_err(map_cas)?;
+            // the assembled buffer stays resident as the single chunk
+            stage.chunks.clear();
+            if derived > 0 {
+                stage.chunks.insert(0, StageChunk::Dirty(content.into_boxed_slice()));
+            }
+            stage.source = None;
+            stage.source_len = 0;
+            return self.commit_content_hash(node, new_hash);
+        }
+        let count = stage.chunk_count();
+        // Every chunk pack-resident. Invariant (write/resize maintain it):
+        // a Clean chunk's stored length always equals its derived length,
+        // and an Inherited chunk's derived length never exceeds its
+        // `inherited_avail` — growth paths materialize the old tail first.
+        for i in 0..count {
+            let derived = stage.chunk_len(i) as usize;
+            let prior = stage.chunks.remove(&i);
+            match prior {
+                Some(StageChunk::Dirty(b)) => {
+                    let mut v = b.into_vec();
+                    v.resize(derived, 0);
+                    let h = self.store.write_chunk(&v).map_err(map_cas)?;
+                    stage.chunks.insert(i, StageChunk::Clean(h));
+                }
+                Some(StageChunk::Clean(h)) => {
+                    if self.store.object_exists(&h) {
+                        stage.chunks.insert(i, StageChunk::Clean(h));
+                    } else {
+                        // An inherited chunk whose record this store lacks:
+                        // read ranged from the source and append it.
+                        let mut buf = vec![0u8; derived];
+                        self.read_source_range(stage, i * CHUNK_SIZE as u64, &mut buf)?;
+                        let nh = self.store.write_chunk(&buf).map_err(map_cas)?;
+                        stage.chunks.insert(i, StageChunk::Clean(nh));
+                    }
+                }
+                Some(StageChunk::Inherited) => {
+                    let buf = self.load_chunk(stage, i, Some(StageChunk::Inherited), derived)?;
+                    let h = self.store.write_chunk(&buf).map_err(map_cas)?;
+                    stage.chunks.insert(i, StageChunk::Clean(h));
+                }
+                None => {
+                    // Hole: the zero chunk (dedups to one record per length).
+                    let buf = vec![0u8; derived];
+                    let h = self.store.write_chunk(&buf).map_err(map_cas)?;
+                    stage.chunks.insert(i, StageChunk::Clean(h));
+                }
+            }
+        }
+        stage.source = None;
+        stage.source_len = 0;
+        // Name the content by its whole-file blob hash: pass 2 computes it
+        // streaming over the pack-resident chunks, then the manifest record
+        // is appended keyed by that hash.
+        let mut hashes = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            match stage.chunks.get(&i) {
+                Some(StageChunk::Clean(h)) => hashes.push(*h),
+                _ => return Err(io_err(libc::EIO)),
+            }
+        }
+        let blob_hash = self
+            .store
+            .blob_hash_from_chunks(stage.len, &hashes)
+            .map_err(map_cas)?;
+        self.store
+            .write_manifest(stage.len, &hashes, &blob_hash)
+            .map_err(map_cas)?;
+        self.commit_content_hash(node, blob_hash)
     }
 
     /// Tier 2 — Durable bytes: fsync everything appended to the pack files
@@ -1967,8 +2536,9 @@ impl AgentVfs {
 
     // -- read paths --------------------------------------------------------
 
-    /// Overlay read: `open_blob` + pread at `payload_offset + offset` into
-    /// the guest writer. Whole-file blobs; no chunking this phase.
+    /// Overlay read: `open_blob` (self-describing — whole or chunked) +
+    /// `pread_blob` at `offset` into the guest writer. Bounded by the FUSE
+    /// request size, for chunked blobs exactly as for whole ones.
     fn read_overlay(
         &self,
         hash: &Hash,
@@ -1976,15 +2546,13 @@ impl AgentVfs {
         size: u32,
         offset: u64,
     ) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt;
         let view = self.store.open_blob(hash).map_err(map_cas)?;
         if offset >= view.payload_size {
             return Ok(0);
         }
         let real = std::cmp::min(size as u64, view.payload_size - offset) as usize;
         let mut buf = vec![0u8; real];
-        view.file
-            .read_exact_at(&mut buf, view.payload_offset + offset)?;
+        self.store.pread_blob(&view, offset, &mut buf).map_err(map_cas)?;
         w.write_all(&buf)?;
         Ok(real)
     }
@@ -2295,7 +2863,7 @@ impl FileSystem for AgentVfs {
         valid: SetattrValid,
     ) -> io::Result<(stat64, Duration)> {
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
-        if valid.contains(SetattrValid::SIZE) && attr.st_size > MAX_STAGED_FILE_SIZE as i64 {
+        if valid.contains(SetattrValid::SIZE) && attr.st_size > MAX_FILE_SIZE as i64 {
             return Err(io_err(libc::EFBIG));
         }
         if node.deleted {
@@ -2307,11 +2875,11 @@ impl FileSystem for AgentVfs {
                         let handles = self.handles_lock();
                         handles.files.get(&h).map(|f| f.fallback_blob)
                     };
-                    let mut staged = self.current_content(&node, fallback.flatten())?;
-                    staged.resize(attr.st_size.max(0) as usize, 0);
+                    let mut stage = self.derive_stage(&node, fallback.flatten())?;
+                    self.stage_resize(&mut stage, attr.st_size.max(0) as u64)?;
                     let mut handles = self.handles_lock();
                     if let Some(fh) = handles.files.get_mut(&h) {
-                        fh.staged = Some(staged);
+                        fh.staged = Some(stage);
                         fh.dirty = true;
                     }
                 }
@@ -2326,34 +2894,28 @@ impl FileSystem for AgentVfs {
         self.copy_up(&node)?;
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
 
-        // SIZE re-stages content (truncate = zero-fill extension or blob
-        // rewrite) and persists immediately (killpriv on size change is
-        // applied by write_content, which also bumps the generation).
+        // SIZE resizes the chunked stage (extend = zero chunks, which dedup
+        // to one record; truncate = drop tail chunks + tail RMW) and
+        // persists immediately (killpriv on size change is applied by
+        // commit_content_hash, which also bumps the generation).
         if valid.contains(SetattrValid::SIZE) {
-            let data = {
+            let mut stage = {
                 let handles = self.handles_lock();
                 match handle.and_then(|h| handles.files.get(&h)) {
-                    Some(fh) => {
-                        let mut s = match &fh.staged {
-                            Some(s) => s.clone(),
-                            None => self.current_content(&node, fh.fallback_blob)?,
-                        };
-                        s.resize(attr.st_size.max(0) as usize, 0);
-                        s
-                    }
-                    None => {
-                        let mut c = self.current_content(&node, None)?;
-                        c.resize(attr.st_size.max(0) as usize, 0);
-                        c
-                    }
+                    Some(fh) => match &fh.staged {
+                        Some(s) => s.clone(),
+                        None => self.derive_stage(&node, fh.fallback_blob)?,
+                    },
+                    None => self.derive_stage(&node, None)?,
                 }
             };
-            self.write_content(&node, &data)?;
-            // Mirror the persisted content back into the handle, clean.
+            self.stage_resize(&mut stage, attr.st_size.max(0) as u64)?;
+            self.persist_stage(&node, &mut stage)?;
+            // Mirror the persisted stage back into the handle, clean.
             if let Some(h) = handle {
                 let mut handles = self.handles_lock();
                 if let Some(fh) = handles.files.get_mut(&h) {
-                    fh.staged = Some(data);
+                    fh.staged = Some(stage);
                     fh.dirty = false;
                 }
             }
@@ -2787,7 +3349,7 @@ impl FileSystem for AgentVfs {
                 // ATOMIC_O_TRUNC is advertised: truncate in open (persists,
                 // killpriv-clears, and bumps the generation).
                 self.write_content(&node, b"")?;
-                staged = Some(vec![]);
+                staged = Some(ChunkedStage::empty());
             }
         }
         let fallback_blob = self
@@ -2930,7 +3492,7 @@ impl FileSystem for AgentVfs {
                     writable: true,
                     append: args.flags as i32 & libc::O_APPEND != 0,
                     sync: flags_are_sync(args.flags),
-                    staged: Some(vec![]),
+                    staged: Some(ChunkedStage::empty()),
                     dirty: false,
                     fallback_blob: Some(hash),
                 },
@@ -2938,7 +3500,21 @@ impl FileSystem for AgentVfs {
             hid
         };
         self.table.open_handle(node.id);
-        let entry_reply = self.entry_for(&node)?;
+        // Reply from the entry this create just wrote, NOT from a fresh tree
+        // lookup: a rollback landing between the upsert and the reply removes
+        // the path again (uncommitted delta), and the lookup would ESTALE.
+        // The create itself landed before the rollback boundary, so the reply
+        // reflects it; the kernel's generation revalidation drops the dentry
+        // afterwards (Gate 5 semantics). The store reads in overlay_stat are
+        // content-addressed and rollback-immune.
+        let entry_reply = Entry {
+            inode: node.id,
+            generation: node.generation,
+            attr: self.overlay_stat(&node, &entry)?,
+            attr_flags: 0,
+            attr_timeout: self.attr_timeout,
+            entry_timeout: self.entry_timeout,
+        };
         Ok((entry_reply, Some(hid), OpenOptions::empty(), None))
     }
 
@@ -2960,13 +3536,19 @@ impl FileSystem for AgentVfs {
         let (node_id, fallback) = {
             let handles = self.handles_lock();
             let fh = handles.files.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
-            if let Some(buf) = &fh.staged {
-                if offset >= buf.len() as u64 {
+            if let Some(stage) = &fh.staged {
+                // The staged view shadows the tree: Dirty chunks from their
+                // resident buffer, Clean chunks ranged from the store,
+                // inherited chunks ranged from the source, holes as zeros
+                // (today's resize-to-zero semantics).
+                if offset >= stage.len {
                     return Ok(0);
                 }
-                let end = std::cmp::min(buf.len() as u64, offset + size as u64) as usize;
-                w.write_all(&buf[offset as usize..end])?;
-                return Ok(end - offset as usize);
+                let end = std::cmp::min(stage.len, offset + size as u64);
+                let mut buf = vec![0u8; (end - offset) as usize];
+                self.stage_read(stage, offset, &mut buf)?;
+                w.write_all(&buf)?;
+                return Ok(buf.len());
             }
             (fh.node, fh.fallback_blob)
         };
@@ -3016,49 +3598,38 @@ impl FileSystem for AgentVfs {
             .table
             .get(fh.node)
             .ok_or_else(|| io_err(libc::ESTALE))?;
-        // First write stages the whole current content; later writes patch
-        // the staged buffer (extending as needed). Memory bound: file size
-        // per dirty handle (documented v1 limit).
+        // First write derives the chunked stage from the current content
+        // (Clean chunk hashes when the source blob is chunked, inherited
+        // chunks otherwise — materialized chunk-by-chunk on first touch,
+        // never a whole-file load); later writes patch it. Memory bound:
+        // ≤ 2 × CHUNK_SIZE + the FUSE request per dirty handle.
         if fh.staged.is_none() {
-            fh.staged = Some(self.current_content(&node, fh.fallback_blob)?);
+            fh.staged = Some(self.derive_stage(&node, fh.fallback_blob)?);
         }
-        let staged = fh.staged.as_mut().ok_or_else(|| io_err(libc::EIO))?;
         let start = if fh.append {
-            staged.len() as u64
+            fh.staged.as_ref().ok_or_else(|| io_err(libc::EIO))?.len
         } else {
             offset
         };
         let end = start
             .checked_add(size as u64)
             .ok_or_else(|| io_err(libc::EFBIG))?;
-        if end > MAX_STAGED_FILE_SIZE {
+        if end > MAX_FILE_SIZE {
             return Err(io_err(libc::EFBIG));
         }
-        if end > staged.len() as u64 {
-            staged.resize(end as usize, 0);
-        }
-        r.read_exact(&mut staged[start as usize..end as usize])?;
+        let stage = fh.staged.as_mut().ok_or_else(|| io_err(libc::EIO))?;
+        self.stage_write(stage, r, size as u64, start)?;
         fh.dirty = true;
         if !fh.sync {
             return Ok(size as usize);
         }
-        // O_SYNC/O_DSYNC (Tier 2 on every write): persist the staged buffer
-        // and fsync the pack files before replying. The staged clone and the
-        // dirty-clear mirror flush() exactly (same documented last-flush-wins
-        // narrowing for concurrent writers on one handle).
-        let node_id = fh.node;
-        let snapshot = fh.staged.clone();
-        drop(handles);
-        let node = self
-            .table
-            .get(node_id)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
-        self.persist_staged(&node, snapshot)?;
+        // O_SYNC/O_DSYNC (Tier 2 on every write): persist the stage and
+        // fsync the pack files before replying (same documented
+        // last-flush-wins narrowing for concurrent writers on one handle).
+        let stage = fh.staged.as_mut().ok_or_else(|| io_err(libc::EIO))?;
+        self.persist_stage(&node, stage)?;
         self.tier2_fsync()?;
-        let mut handles = self.handles_lock();
-        if let Some(fh) = handles.files.get_mut(&handle) {
-            fh.dirty = false;
-        }
+        fh.dirty = false;
         Ok(size as usize)
     }
 
@@ -3069,24 +3640,22 @@ impl FileSystem for AgentVfs {
         handle: Self::Handle,
         _lock_owner: u64,
     ) -> io::Result<()> {
-        let (node_id, staged) = {
-            let handles = self.handles_lock();
-            let fh = handles.files.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
-            (
-                fh.node,
-                if fh.dirty { fh.staged.clone() } else { None },
-            )
-        };
-        if let Some(data) = staged {
+        let mut handles = self.handles_lock();
+        let fh = handles
+            .files
+            .get_mut(&handle)
+            .ok_or_else(|| io_err(libc::EBADF))?;
+        if fh.dirty {
             let node = self
                 .table
-                .get(node_id)
+                .get(fh.node)
                 .ok_or_else(|| io_err(libc::ESTALE))?;
-            self.persist_staged(&node, Some(data))?;
-            let mut handles = self.handles_lock();
-            if let Some(fh) = handles.files.get_mut(&handle) {
-                fh.dirty = false;
+            if let Some(stage) = fh.staged.as_mut() {
+                // In place: the chunked stage drains chunk-by-chunk (no
+                // whole-stage clone); a clean handle stays a no-op.
+                self.persist_stage(&node, stage)?;
             }
+            fh.dirty = false;
         }
         Ok(())
     }
@@ -3122,14 +3691,15 @@ impl FileSystem for AgentVfs {
             let mut handles = self.handles_lock();
             handles.files.remove(&handle)
         };
-        if let Some(fh) = taken {
-            let staged = if fh.dirty { fh.staged } else { None };
-            if staged.is_some() {
-                let node = self
-                    .table
-                    .get(fh.node)
-                    .ok_or_else(|| io_err(libc::ESTALE))?;
-                self.persist_staged(&node, staged)?;
+        if let Some(mut fh) = taken {
+            if fh.dirty {
+                if let Some(stage) = fh.staged.as_mut() {
+                    let node = self
+                        .table
+                        .get(fh.node)
+                        .ok_or_else(|| io_err(libc::ESTALE))?;
+                    self.persist_stage(&node, stage)?;
+                }
             }
             self.table.close_handle(fh.node);
         }

@@ -64,7 +64,7 @@ use fuse_backend_rs::api::filesystem::{
     ZeroCopyWriter,
 };
 use nydus_api::ConfigV2;
-use nydus_rafs::metadata::{RafsInode, RafsSuper};
+use nydus_rafs::metadata::{RafsInode, RafsInodeWalkAction, RafsSuper};
 use nydus_storage::device::BlobDevice;
 use serde::{Deserialize, Serialize};
 
@@ -680,7 +680,9 @@ pub struct AgentVfs {
 
 enum ChildKind {
     Overlay(WtEntry),
-    Base(u64),
+    // Phase 7.5: carries the mode from the inode `merged_children` already
+    // loaded, so `dir_snapshot` does not re-load it per base child.
+    Base { ino: u64, mode: u32 },
     Hidden,
 }
 
@@ -1803,7 +1805,10 @@ impl AgentVfs {
     /// hardlinks to one node.
     fn merged_children(&self, node: &Node) -> io::Result<BTreeMap<Vec<u8>, ChildKind>> {
         let mut merged: BTreeMap<Vec<u8>, ChildKind> = BTreeMap::new();
-        self.wt.for_each_including_deleted(&mut |p, e| {
+        // Phase 7.5: subtree-bounded range seek, not a whole-tree scan. The
+        // walker already filters to direct children; `direct_child_name`
+        // re-derives the name and is guaranteed Some.
+        self.wt.for_each_child_including_deleted(&node.path, &mut |p, e| {
             if let Some(name) = direct_child_name(&node.path, p) {
                 match e.kind {
                     EntryKind::Deleted => {
@@ -1832,14 +1837,30 @@ impl AgentVfs {
         if let Some(ino) = rafs_dir_ino {
             let dir = map_rafs!(self.sb.get_extended_inode(ino, false))?;
             if dir.is_dir() {
-                for idx in 0..dir.get_child_count() {
-                    let child = map_rafs!(dir.get_child_by_index(idx))?;
-                    let name = child.name().into_vec();
-                    if name == b"." || name == b".." {
-                        continue;
+                // Phase 7.5: single-pass dirent walk — the previous
+                // `for idx in 0..count { get_child_by_index(idx) }` loop was
+                // O(n^2) per directory (each call rescans the dirent array
+                // from index 0, direct_v6.rs `get_child_by_index`), measured
+                // ~0.7 ms per 100-child dir and the dominant cost of the
+                // sweep. The walk hands the same lightweight inode wrapper;
+                // `get_attr` on it is cheap (~0.1 us/child, measured).
+                let mut handler = |child: Option<Arc<dyn RafsInode>>,
+                                   name: std::ffi::OsString,
+                                   nid: u64,
+                                   _offset: u64|
+                 -> io::Result<RafsInodeWalkAction> {
+                    let name_b = name.as_os_str().as_bytes();
+                    if name_b != b"." && name_b != b".." {
+                        // Phase 7.5: capture the mode from the walk's
+                        // wrapper; `dir_snapshot` consumes it directly.
+                        let mode = child.as_ref().map_or(0, |i| i.get_attr().mode);
+                        merged
+                            .entry(name_b.to_vec())
+                            .or_insert(ChildKind::Base { ino: nid, mode });
                     }
-                    merged.entry(name).or_insert(ChildKind::Base(child.ino()));
-                }
+                    Ok(RafsInodeWalkAction::Continue)
+                };
+                dir.walk_children_inodes(0, &mut handler)?;
             }
         }
         merged.retain(|_, v| !matches!(v, ChildKind::Hidden));
@@ -1880,8 +1901,7 @@ impl AgentVfs {
                     )?;
                     (n.id, e.mode)
                 }
-                ChildKind::Base(ino) => {
-                    let mode = map_rafs!(self.sb.get_inode(*ino, false))?.get_attr().mode;
+                ChildKind::Base { ino, mode } => {
                     let (n, _) = self.table.get_or_alloc(
                         NodeKey::Base(*ino),
                         &child_path,
@@ -1889,7 +1909,7 @@ impl AgentVfs {
                         Backing::Base(*ino),
                         false,
                     )?;
-                    (n.id, mode)
+                    (n.id, *mode)
                 }
                 ChildKind::Hidden => continue, // filtered in merged_children
             };
@@ -3361,29 +3381,43 @@ impl FileSystem for AgentVfs {
     fn readdirplus(
         &self,
         _ctx: &Context,
-        inode: Self::Inode,
+        _inode: Self::Inode,
         handle: Self::Handle,
         _size: u32,
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
     ) -> io::Result<()> {
-        let names: Vec<(u64, Vec<u8>, u32)> = {
+        let entries: Vec<(u64, u64, Vec<u8>, u32)> = {
             let handles = self.handles_lock();
             let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
             dh.entries
                 .iter()
                 .enumerate()
                 .skip(offset as usize)
-                .map(|(i, e)| ((i + 1) as u64, e.name.clone(), e.type_))
+                .map(|(i, e)| ((i + 1) as u64, e.nodeid, e.name.clone(), e.type_))
                 .collect()
         };
-        for (cookie, name, type_) in names {
-            // Full lookup per child: the kernel owes a forget per plus
-            // entry. Children that no longer resolve are skipped (the
-            // snapshot is stale by design).
-            let Ok(node) = self.resolve_node(inode, &name, true) else {
+        for (cookie, nodeid, name, type_) in entries {
+            // By-nodeid fast path (Phase 7.5): the opendir snapshot already
+            // allocated this child's node — take the plus-entry ref on it
+            // directly instead of re-resolving the name (a full
+            // resolve_node per child measured ~7 us native / ~19 us
+            // in-guest and was Gate 7's remaining C1 cost; the guest kernel
+            // serves getdents via READDIRPLUS, never plain READDIR). One
+            // ref per returned plus entry — the kernel owes a forget per
+            // plus entry, unchanged. Staleness contract unchanged: the
+            // snapshot is stale by design (bounded by revalidation on the
+            // next opendir); children deleted since are skipped via the
+            // node flag, and a renamed child reports its attr under the
+            // old name — same class of staleness the design already
+            // sanctions.
+            let Some(node) = self.table.get(nodeid) else {
                 continue;
             };
+            if node.deleted {
+                continue;
+            }
+            self.table.add_lookup(node.id);
             let entry = match self.entry_for(&node) {
                 Ok(e) => e,
                 Err(_) => {

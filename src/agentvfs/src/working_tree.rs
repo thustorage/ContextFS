@@ -285,15 +285,13 @@ impl WorkingTree {
         }
     }
 
-    /// Two-pointer merge over `base` and `delta` (both sorted maps). Delta
-    /// wins on equal keys. Lock held for the whole iteration.
-    fn merged_for_each_locked(inner: &Inner, f: &mut dyn FnMut(&[u8], &Entry)) {
-        // Iterate base entries (empty if there is no base) and delta entries
-        // together. Both maps are sorted by unsigned byte order, so a
-        // two-pointer merge yields ascending byte order with delta winning on
-        // equal keys.
-        let mut bit = inner.base.as_deref().into_iter().flatten();
-        let mut dit = inner.delta.iter();
+    /// Two-pointer merge over the sorted key-ascending iterators `bit`/`dit`.
+    /// Delta wins on equal keys; both iterators are consumed to exhaustion.
+    fn merged_walk<'a>(
+        mut bit: impl Iterator<Item = (&'a Vec<u8>, &'a Entry)>,
+        mut dit: impl Iterator<Item = (&'a Vec<u8>, &'a Entry)>,
+        f: &mut dyn FnMut(&[u8], &Entry),
+    ) {
         let mut bcur = bit.next();
         let mut dcur = dit.next();
         while bcur.is_some() || dcur.is_some() {
@@ -327,11 +325,67 @@ impl WorkingTree {
         }
     }
 
+    /// Two-pointer merge over `base` and `delta` (both sorted maps). Delta
+    /// wins on equal keys. Lock held for the whole iteration.
+    fn merged_for_each_locked(inner: &Inner, f: &mut dyn FnMut(&[u8], &Entry)) {
+        // Iterate base entries (empty if there is no base) and delta entries
+        // together. Both maps are sorted by unsigned byte order, so a
+        // two-pointer merge yields ascending byte order with delta winning on
+        // equal keys.
+        Self::merged_walk(
+            inner.base.as_deref().into_iter().flatten(),
+            inner.delta.iter(),
+            f,
+        );
+    }
+
     /// Merged iteration including Deleted whiteouts, ascending byte order,
     /// delta wins per key.
     pub fn for_each_including_deleted(&self, f: &mut dyn FnMut(&[u8], &Entry)) {
         let inner = self.lock();
         Self::merged_for_each_locked(&inner, f);
+    }
+
+    /// Direct-children variant of `for_each_including_deleted` (Phase 7.5):
+    /// both maps are range-seeked to `dir`'s subtree prefix instead of being
+    /// scanned whole — O(subtree), not O(tree) — and `f` fires only for
+    /// direct children: the remainder after stripping `dir/` must be
+    /// non-empty and slash-free (grandchildren are iterated past, not
+    /// reported). Same lock discipline as `for_each_including_deleted` (one
+    /// tree-lock hold). `dir` is a full path; root `b"/"` ranges over the
+    /// whole tree, as before.
+    pub fn for_each_child_including_deleted(&self, dir: &[u8], f: &mut dyn FnMut(&[u8], &Entry)) {
+        let prefix: Vec<u8> = if dir == b"/" {
+            b"/".to_vec()
+        } else {
+            let mut p = dir.to_vec();
+            p.push(b'/');
+            p
+        };
+        let inner = self.lock();
+        let bstart = prefix.clone();
+        let dstart = prefix.clone();
+        let pb = prefix.clone();
+        let pd = prefix.clone();
+        let mut direct = |path: &[u8], e: &Entry| {
+            let name = &path[prefix.len()..];
+            if !name.is_empty() && !name.contains(&b'/') {
+                f(path, e);
+            }
+        };
+        Self::merged_walk(
+            inner
+                .base
+                .as_deref()
+                .into_iter()
+                .flat_map(move |m| m.range(bstart.clone()..))
+                .take_while(move |(p, _)| p.starts_with(&pb)),
+            inner
+                .delta
+                .range(dstart..)
+                .take_while(move |(p, _)| p.starts_with(&pd)),
+            &mut direct,
+        );
     }
 
     /// Visible iteration: skips Deleted whiteouts.
@@ -573,6 +627,101 @@ mod tests {
             gid: 0,
             attrs: None,
         }
+    }
+
+    fn tree_entry() -> Entry {
+        Entry {
+            kind: EntryKind::Tree,
+            hash: crate::hash::object_hash(b"tree", b"x"),
+            mode: 0o40755,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        }
+    }
+
+    // Phase 7.5: `for_each_child_including_deleted` reports exactly the direct
+    // children (O(subtree) range seek), never grandchildren, lexicographic
+    // neighbors, or the rest of the tree.
+    #[test]
+    fn for_each_child_visits_only_direct_children() {
+        let wt = WorkingTree::new();
+        let mut base = BTreeMap::new();
+        base.insert(b"/a/b/f4".to_vec(), blob_entry());
+        wt.set_base(base); // authoritative
+        for i in 0..10_000 {
+            wt.upsert(format!("/bulk/f{i}").as_bytes(), blob_entry());
+        }
+        wt.upsert(b"/bulk", tree_entry());
+        wt.upsert(b"/a", tree_entry());
+        wt.upsert(b"/a/b", tree_entry());
+        wt.upsert(b"/a/b/f1", blob_entry());
+        wt.upsert(b"/a/b/f2", blob_entry());
+        wt.upsert(b"/a/b/f3", blob_entry());
+        wt.upsert(b"/a/b/sub", tree_entry());
+        wt.upsert(b"/a/b/sub/g1", blob_entry()); // grandchild — not reported
+        wt.upsert(b"/a/b2/x", blob_entry()); // lexicographic neighbor — not reported
+        wt.upsert(b"/a/b-backup/y", blob_entry()); // neighbor — not reported
+        wt.remove(b"/a/b/f4"); // whiteout (present in base)
+
+        let mut saw: Vec<(Vec<u8>, EntryKind)> = Vec::new();
+        wt.for_each_child_including_deleted(b"/a/b", &mut |p, e| {
+            saw.push((p.to_vec(), e.kind));
+        });
+        let paths: Vec<&[u8]> = saw.iter().map(|(p, _)| p.as_slice()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                b"/a/b/f1".as_slice(),
+                b"/a/b/f2",
+                b"/a/b/f3",
+                b"/a/b/f4",
+                b"/a/b/sub"
+            ],
+            "exactly the direct children (subdirs included), ascending, \
+             subtree-bounded — the grandchild /a/b/sub/g1 is not reported"
+        );
+        assert_eq!(
+            saw[3],
+            (b"/a/b/f4".to_vec(), EntryKind::Deleted),
+            "base entry deleted in delta is reported as a tombstone"
+        );
+
+        // Root ranges over the whole tree but still reports only its direct
+        // children.
+        let mut root: Vec<Vec<u8>> = Vec::new();
+        wt.for_each_child_including_deleted(b"/", &mut |p, _| root.push(p.to_vec()));
+        assert_eq!(root, vec![b"/a".to_vec(), b"/bulk".to_vec()]);
+    }
+
+    // Same tree, both walkers: the children walker must agree with the full
+    // scan + direct-child filtering on every entry it reports.
+    #[test]
+    fn for_each_child_matches_full_scan_filtered() {
+        let wt = WorkingTree::new();
+        let mut base = BTreeMap::new();
+        base.insert(b"/d/keep".to_vec(), blob_entry());
+        base.insert(b"/d/gone".to_vec(), blob_entry());
+        wt.set_base(base);
+        wt.upsert(b"/d/new", blob_entry());
+        wt.upsert(b"/d/sub/deep", blob_entry()); // grandchild
+        wt.remove(b"/d/gone");
+
+        let mut full: Vec<(Vec<u8>, EntryKind)> = Vec::new();
+        wt.for_each_including_deleted(&mut |p, e| {
+            let rest = p.strip_prefix(b"/d/".as_slice());
+            if let Some(name) = rest {
+                if !name.is_empty() && !name.contains(&b'/') {
+                    full.push((p.to_vec(), e.kind));
+                }
+            }
+        });
+        let mut ranged: Vec<(Vec<u8>, EntryKind)> = Vec::new();
+        wt.for_each_child_including_deleted(b"/d", &mut |p, e| {
+            ranged.push((p.to_vec(), e.kind));
+        });
+        assert_eq!(full, ranged);
+        assert_eq!(ranged.len(), 3); // gone(Deleted), keep, new
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::io::Write;
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
     decode_manifest, encode_manifest, join_stream, split_stream, zero_chunk_hash, Manifest,
-    BlockManifest, CHUNK_TAG, MMAN_TAG, PAGE_SIZE,
+    BlockManifest, CHUNK_TAG, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use agentvfs::object_store::ObjectStore;
 use agentvfs::pack_store::MemStore;
@@ -596,4 +596,284 @@ fn manifest_v1_bodies_remain_readable() {
     assert_eq!(m.blocks[0].page_hashes[1], zero_chunk_hash());
     assert_eq!(m.branch, "main");
     assert_eq!(m.fs_root, fs_root());
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 9.5: cross-host fetch — export artifacts, cold/warm/corrupt/truncated
+// ---------------------------------------------------------------------------
+
+use agentvfs::memsnap::{
+    export_artifact, fetch_snapshot, CurlSource, RangeSource, CHUNK_RECORD_LEN,
+};
+use std::cell::Cell;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+
+/// Origin store with two snapshots AND their exported artifacts:
+/// snap-<m1> and snap-<m2> as real files in the store dir.
+fn origin_store() -> (tempfile::TempDir, Hash, Hash) {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let s1 = sample_stream(&root);
+    let m1 = split(dir.path(), &s1);
+    let mut s2 = s1.clone();
+    let needle = [0xB2; PAGE_SIZE as usize];
+    let pos = s2
+        .windows(PAGE_SIZE as usize)
+        .position(|w| w == needle)
+        .expect("page present");
+    s2[pos..pos + PAGE_SIZE as usize].copy_from_slice(&[0xB7; PAGE_SIZE as usize]);
+    let m2 = split(dir.path(), &s2);
+    let mem = MemStore::open(dir.path()).expect("origin open");
+    for m in [m1, m2] {
+        let path = dir.path().join(artifact_name(&m));
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create artifact"));
+        export_artifact(&mem, &m, &mut f).expect("export");
+    }
+    (dir, m1, m2)
+}
+
+fn artifact_name(m: &Hash) -> String {
+    format!("snap-{}", hash_to_hex(m))
+}
+
+fn target_store() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    dir
+}
+
+/// FS-backed RangeSource with call accounting (no HTTP — fetch_snapshot's
+/// logic; the HTTP+curl path is covered by the range-server tests below).
+struct FsSource {
+    root: PathBuf,
+    range_calls: Cell<usize>,
+    range_bytes: Cell<u64>,
+}
+
+impl RangeSource for FsSource {
+    fn get_all(&self, path: &str) -> agentvfs::Result<Vec<u8>> {
+        Ok(std::fs::read(self.root.join(path))?)
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        self.range_calls.set(self.range_calls.get() + 1);
+        self.range_bytes.set(self.range_bytes.get() + len);
+        let f = std::fs::File::open(self.root.join(path))?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+}
+
+#[test]
+fn export_artifact_layout_is_self_describing() {
+    let (origin, m1, _m2) = origin_store();
+    let bytes = std::fs::read(origin.path().join(artifact_name(&m1))).expect("artifact");
+    let mut pos = 0usize;
+    let mut records = Vec::new();
+    while pos < bytes.len() {
+        let plen = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let (tag, body) =
+            agentvfs::pack_store::parse_mem_record(&bytes[pos..pos + 16 + plen]).expect("record");
+        records.push((tag, body));
+        pos += 16 + plen;
+    }
+    assert_eq!(records.len(), 5, "mman + mtail + 3 distinct chunks");
+    assert_eq!(records[0].0, MMAN_TAG);
+    let m = decode_manifest(&records[0].1).expect("decode manifest");
+    assert_eq!(m.fs_root, fs_root());
+    assert_eq!(records[1].0, MTAIL_TAG);
+    // chunks in first-appearance order: A9 (slot 0), B2 (slot 2), C4 (slot 4)
+    let zero = zero_chunk_hash();
+    let nonzero: Vec<Hash> = m.blocks[0]
+        .page_hashes
+        .iter()
+        .copied()
+        .filter(|h| *h != zero)
+        .collect();
+    assert_eq!(nonzero.len(), 3);
+    for (i, h) in nonzero.iter().enumerate() {
+        assert_eq!(records[2 + i].0, CHUNK_TAG);
+        assert_eq!(object_hash(CHUNK_TAG, &records[2 + i].1), *h);
+    }
+    // total = mman + mtail + 3 chunk records (record = 16 + 1 + tag_len + body)
+    let expect = (records[0].1.len() + 21) + (records[1].1.len() + 22) + 3 * CHUNK_RECORD_LEN as usize;
+    assert_eq!(bytes.len(), expect);
+}
+
+#[test]
+fn fetch_cold_adopts_snapshot_and_joins() {
+    let (origin, m1, _m2) = origin_store();
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: Cell::new(0),
+        range_bytes: Cell::new(0),
+    };
+    let stats = fetch_snapshot(&m1, &artifact_name(&m1), &src, &mut mem).expect("cold fetch");
+
+    assert_eq!(stats.records_fetched, 5, "mman + mtail + 3 chunks");
+    assert_eq!(stats.already_present, 0);
+    // prefix probes (hdr, mman, hdr, mtail) + one coalesced chunk run
+    assert_eq!(src.range_calls.get(), 5, "cold fetch must coalesce");
+    let art_len = std::fs::metadata(origin.path().join(artifact_name(&m1)))
+        .unwrap()
+        .len();
+    assert_eq!(src.range_bytes.get(), art_len + 16, "whole artifact + 2 header probes");
+
+    let mut regen = Vec::new();
+    join_stream(&mem, &m1, &mut regen).expect("join on fetched store");
+    assert_eq!(split(target.path(), &regen), m1);
+}
+
+#[test]
+fn fetch_warm_only_novel_records() {
+    let (origin, _m1, m2) = origin_store();
+    // Target already holds snapshot 1 (split locally — shared chunks present).
+    let target = target_store();
+    let s1 = sample_stream(&fs_root());
+    split(target.path(), &s1);
+
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: Cell::new(0),
+        range_bytes: Cell::new(0),
+    };
+    let stats = fetch_snapshot(&m2, &artifact_name(&m2), &src, &mut mem).expect("warm fetch");
+    // Adopted: mman2 + B7 chunk. Present: A9, C4, byte-identical tail.
+    assert_eq!(stats.records_fetched, 2, "only novel records adopted");
+    assert_eq!(stats.already_present, 3);
+    assert!(stats.bytes_fetched > 0 && stats.bytes_fetched < 20_000);
+    let mut regen = Vec::new();
+    join_stream(&mem, &m2, &mut regen).expect("join warm");
+    assert_eq!(split(target.path(), &regen), m2);
+}
+
+#[test]
+fn fetch_rejects_corrupted_record() {
+    let (origin, m1, _m2) = origin_store();
+    // Flip one byte inside the first chunk record of the artifact.
+    let path = origin.path().join(artifact_name(&m1));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let hdr_len = {
+        let mlen = 16 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let tlen = 16 + u32::from_le_bytes(bytes[mlen + 4..mlen + 8].try_into().unwrap()) as usize;
+        mlen + tlen
+    };
+    bytes[hdr_len + 20] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: Cell::new(0),
+        range_bytes: Cell::new(0),
+    };
+    assert!(
+        fetch_snapshot(&m1, &artifact_name(&m1), &src, &mut mem).is_err(),
+        "corrupted record must fail loudly"
+    );
+}
+
+#[test]
+fn fetch_rejects_truncated_artifact() {
+    let (origin, m1, _m2) = origin_store();
+    let path = origin.path().join(artifact_name(&m1));
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1000]).unwrap(); // mid-chunk cut
+
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: Cell::new(0),
+        range_bytes: Cell::new(0),
+    };
+    assert!(fetch_snapshot(&m1, &artifact_name(&m1), &src, &mut mem).is_err());
+}
+
+#[test]
+fn fetch_missing_artifact_is_loud() {
+    let (_origin, _m1, _m2) = origin_store();
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: PathBuf::from("/nonexistent"),
+        range_calls: Cell::new(0),
+        range_bytes: Cell::new(0),
+    };
+    let bogus = object_hash(b"mman", b"not a real snapshot");
+    assert!(fetch_snapshot(&bogus, &artifact_name(&bogus), &src, &mut mem).is_err());
+}
+
+// -- the HTTP path: range-server.py origin + CurlSource -----------------------
+
+struct HttpOrigin {
+    _dir: tempfile::TempDir,
+    child: std::process::Child,
+    port: u16,
+}
+
+fn http_origin() -> (HttpOrigin, Hash, Hash) {
+    let (dir, m1, m2) = origin_store();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/range-server.py");
+    let mut child = std::process::Command::new("python3")
+        .arg(script)
+        .arg("0")
+        .arg(dir.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn range-server.py");
+    let port = {
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.as_mut().expect("server stdout")),
+            &mut line,
+        )
+        .expect("read port");
+        line.trim().parse().expect("port number")
+    };
+    (HttpOrigin { _dir: dir, child, port }, m1, m2)
+}
+
+impl Drop for HttpOrigin {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn fetch_over_http_range_server_cold_and_warm() {
+    let (origin, m1, m2) = http_origin();
+    let base = format!("http://127.0.0.1:{}", origin.port);
+
+    // cold: fresh target
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = CurlSource {
+        base: format!("{base}/{}", artifact_name(&m1)),
+        proxy: None,
+    };
+    let stats = fetch_snapshot(&m1, "", &src, &mut mem).expect("http cold fetch");
+    assert_eq!(stats.records_fetched, 5);
+    assert_eq!(stats.already_present, 0);
+    let mut regen = Vec::new();
+    join_stream(&mem, &m1, &mut regen).expect("join http cold");
+    assert_eq!(split(target.path(), &regen), m1);
+
+    // warm: same target, second snapshot — only novel records adopted
+    let src = CurlSource {
+        base: format!("{base}/{}", artifact_name(&m2)),
+        proxy: None,
+    };
+    let stats = fetch_snapshot(&m2, "", &src, &mut mem).expect("http warm fetch");
+    assert_eq!(stats.records_fetched, 2); // mman2 + B7 chunk
+    assert_eq!(stats.already_present, 3); // A9, C4, tail
+    assert!(stats.bytes_fetched < 20_000);
 }

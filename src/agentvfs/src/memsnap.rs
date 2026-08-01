@@ -679,3 +679,249 @@ pub fn split_file<R: Read>(r: &mut R, root: &Path) -> Result<Hash> {
     let mut store = MemStore::open(root)?;
     split_stream(r, &mut store)
 }
+
+// ---------------------------------------------------------------------------
+// Phase 9.5: cross-host memory fetch
+// ---------------------------------------------------------------------------
+
+/// The transport half of the fetch: whole-file and ranged HTTP GETs.
+/// Implementations must return exactly the requested bytes for a ranged
+/// GET (an origin without Range support returns more and is rejected).
+pub trait RangeSource {
+    fn get_all(&self, path: &str) -> Result<Vec<u8>>;
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
+}
+
+/// What a fetch moved (gate accounting): bytes and records pulled from
+/// the origin, and records the target store already held (the dedup win).
+#[derive(Default)]
+pub struct FetchStats {
+    pub bytes_fetched: u64,
+    pub records_fetched: u64,
+    pub already_present: u64,
+}
+
+/// The chunk record's fixed wire length (16 framing + 1 + 5 tag + 8 len
+/// + 4096 payload).
+pub const CHUNK_RECORD_LEN: u64 = 4126;
+
+/// Export a snapshot's record set as the immutable fetch artifact (spec:
+/// `snap-<manifest-hex> = mman ‖ mtail ‖ non-zero chunk records,
+/// distinct in first-appearance order, every record in its self-framing
+/// wire form`). Exported at fork time, served statically, cached
+/// piece-wise by the fabric. Returns bytes written.
+pub fn export_artifact<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Result<u64> {
+    let mbody = store.read_record(MMAN_TAG, manifest)?;
+    let m = decode_manifest(&mbody)?;
+    let mut total = 0u64;
+    let mut put = |tag: &[u8], body: &[u8]| -> Result<()> {
+        let rec = crate::pack_store::encode_mem_record(tag, body)?;
+        total += rec.len() as u64;
+        w.write_all(&rec).map_err(CasError::Io)
+    };
+    put(MMAN_TAG, &mbody)?;
+    let tbody = store.read_record(MTAIL_TAG, &m.tail_hash)?;
+    put(MTAIL_TAG, &tbody)?;
+    for h in distinct_chunk_order(&m) {
+        let cbody = store.read_record(CHUNK_TAG, &h)?;
+        put(CHUNK_TAG, &cbody)?;
+    }
+    w.flush().map_err(CasError::Io)?;
+    Ok(total)
+}
+
+/// Distinct non-zero chunk hashes in first-appearance order — the
+/// artifact's chunk sequence; export and fetch share this construction.
+fn distinct_chunk_order(m: &Manifest) -> Vec<Hash> {
+    let zero = zero_chunk_hash();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut order = Vec::new();
+    for blk in &m.blocks {
+        for h in &blk.page_hashes {
+            if *h != zero && seen.insert(*h) {
+                order.push(*h);
+            }
+        }
+    }
+    order
+}
+
+/// The record's total wire length from its first 8 bytes ("AVD1" ‖
+/// payload_len u32 LE): 16 (framing) + payload_len.
+fn record_len_from_header(hdr: &[u8]) -> Result<u64> {
+    if hdr.len() < 8 || hdr[..4] != *b"AVD1" {
+        return Err(corrupt("artifact: bad record header"));
+    }
+    Ok(16 + u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64)
+}
+
+/// Fetch a snapshot's missing records from an immutable export artifact
+/// (spec: docs/superpowers/specs/
+/// 2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md).
+/// mman/mtail come from the artifact's prefix; missing chunks are
+/// coalesced into contiguous runs (offsets are arithmetic in the
+/// artifact layout) and adopted after frame + checksum + re-hash
+/// verification. Records the target already holds are skipped.
+pub fn fetch_snapshot<S: RangeSource>(
+    manifest: &Hash,
+    artifact_path: &str,
+    source: &S,
+    store: &mut MemStore,
+) -> Result<FetchStats> {
+    let mut stats = FetchStats::default();
+
+    // --- prefix: mman then mtail (two tiny header probes + two reads).
+    let hdr = source.get_range(artifact_path, 0, 8)?;
+    let mman_len = record_len_from_header(&hdr)?;
+    let mrec = source.get_range(artifact_path, 0, mman_len)?;
+    stats.bytes_fetched += 8 + mman_len;
+    let (tag, mbody) = crate::pack_store::parse_mem_record(&mrec)?;
+    adopt_check(&tag, &mbody, manifest, MMAN_TAG)?;
+    let m = decode_manifest(&mbody)?;
+
+    let thdr = source.get_range(artifact_path, mman_len, 8)?;
+    let mtail_len = record_len_from_header(&thdr)?;
+    let trec = source.get_range(artifact_path, mman_len, mtail_len)?;
+    stats.bytes_fetched += 8 + mtail_len;
+    let (ttag, tbody) = crate::pack_store::parse_mem_record(&trec)?;
+    adopt_check(&ttag, &tbody, &m.tail_hash, MTAIL_TAG)?;
+    let header_len = mman_len + mtail_len;
+
+    // --- adopt the prefix records (dedup-safe).
+    if store.contains(manifest) {
+        stats.already_present += 1;
+    } else {
+        store.write_record(MMAN_TAG, &mbody)?;
+        stats.records_fetched += 1;
+    }
+    if store.contains(&m.tail_hash) {
+        stats.already_present += 1;
+    } else {
+        store.write_record(MTAIL_TAG, &tbody)?;
+        stats.records_fetched += 1;
+    }
+
+    // --- missing chunks: artifact offsets are arithmetic in the layout.
+    let order = distinct_chunk_order(&m);
+    let mut missing: Vec<(Hash, u64)> = Vec::new(); // (hash, artifact offset)
+    for (i, h) in order.iter().enumerate() {
+        if store.contains(h) {
+            stats.already_present += 1;
+            continue;
+        }
+        missing.push((*h, header_len + (i as u64) * CHUNK_RECORD_LEN));
+    }
+    missing.sort_by_key(|(_, off)| *off);
+    let mut runs: Vec<(u64, u64, Vec<Hash>)> = Vec::new(); // start, total, hashes
+    for (h, off) in missing {
+        match runs.last_mut() {
+            Some((start, total, hs)) if *start + *total == off => {
+                *total += CHUNK_RECORD_LEN;
+                hs.push(h);
+            }
+            _ => runs.push((off, CHUNK_RECORD_LEN, vec![h])),
+        }
+    }
+    for (start, total, hashes) in runs {
+        let bytes = source.get_range(artifact_path, start, total)?;
+        stats.bytes_fetched += total;
+        let mut pos = 0usize;
+        for h in &hashes {
+            let end = pos + CHUNK_RECORD_LEN as usize;
+            let slice = bytes.get(pos..end).ok_or_else(|| {
+                corrupt("coalesced fetch: short body for declared records")
+            })?;
+            adopt(slice, h, CHUNK_TAG, store)?;
+            stats.records_fetched += 1;
+            pos = end;
+        }
+        if pos != bytes.len() {
+            return Err(corrupt("coalesced fetch: trailing bytes past declared records"));
+        }
+    }
+    store.commit()?;
+    Ok(stats)
+}
+
+/// Verify one fetched record slice and append it to the store.
+fn adopt(slice: &[u8], hash: &Hash, want_tag: &[u8], store: &mut MemStore) -> Result<()> {
+    let (tag, body) = crate::pack_store::parse_mem_record(slice)?;
+    adopt_check(&tag, &body, hash, want_tag)?;
+    store.write_record(&tag, &body)?;
+    Ok(())
+}
+
+fn adopt_check(tag: &[u8], body: &[u8], hash: &Hash, want_tag: &[u8]) -> Result<()> {
+    if tag != want_tag {
+        return Err(corrupt(format!(
+            "record {hash}: tag mismatch (want '{}', got '{}')",
+            String::from_utf8_lossy(want_tag),
+            String::from_utf8_lossy(tag)
+        )));
+    }
+    let actual = object_hash(tag, body);
+    if actual != *hash {
+        return Err(corrupt(format!(
+            "record {hash}: content hash mismatch (fetched {actual})"
+        )));
+    }
+    Ok(())
+}
+
+/// Tool-side HTTP source (curl subprocess; the daemon never touches this).
+/// `base` is the origin URL prefix serving the store directory;
+/// `proxy`, when set, is passed to curl's `--proxy` (the Dragonfly
+/// dfdaemon proxy in the gate/production fabric).
+pub struct CurlSource {
+    pub base: String,
+    pub proxy: Option<String>,
+}
+
+impl CurlSource {
+    fn curl(&self, path: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>> {
+        let url = if path.is_empty() {
+            self.base.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/{}", self.base.trim_end_matches('/'), path)
+        };
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-sfS").arg("--max-time").arg("300");
+        if let Some(p) = &self.proxy {
+            cmd.arg("--proxy").arg(p);
+        }
+        if let Some((off, len)) = range {
+            cmd.arg("-r").arg(format!("{}-{}", off, off + len - 1));
+        }
+        let out = cmd
+            .arg(&url)
+            .output()
+            .map_err(|e| CasError::InvalidInput(format!("curl: {e}")))?;
+        if !out.status.success() {
+            return Err(CasError::Missing(format!(
+                "curl {}: exit {}: {}",
+                url,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        if let Some((_, len)) = range {
+            if out.stdout.len() as u64 != len {
+                return Err(corrupt(format!(
+                    "range fetch {url}: got {} bytes, want {len} (origin lacks Range support?)",
+                    out.stdout.len()
+                )));
+            }
+        }
+        Ok(out.stdout)
+    }
+}
+
+impl RangeSource for CurlSource {
+    fn get_all(&self, path: &str) -> Result<Vec<u8>> {
+        self.curl(path, None)
+    }
+
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.curl(path, Some((offset, len)))
+    }
+}

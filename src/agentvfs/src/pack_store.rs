@@ -1489,3 +1489,44 @@ impl MemStore {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 9.5: byte-image parsers for the cross-host fetch
+// ---------------------------------------------------------------------------
+
+/// Phase 9.5: validate one fetched mem.pack record — exact length, record
+/// magic, and the blake3 checksum — returning (tag, body). Any mismatch is
+/// `Corrupt`: a fetched record is adopted only after this and the
+/// caller's content re-hash both pass.
+pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {    if bytes.len() < DATA_RECORD_OVERHEAD as usize + 1 {
+        return Err(CasError::Corrupt("mem record: short record".into()));
+    }
+    if bytes[..4] != RECORD_MAGIC[..] {
+        return Err(CasError::Corrupt("mem record: invalid record magic".into()));
+    }
+    let payload_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if bytes.len() != DATA_RECORD_OVERHEAD as usize + payload_len {
+        return Err(CasError::Corrupt(format!(
+            "mem record: length mismatch (image {}, framing {payload_len})",
+            bytes.len()
+        )));
+    }
+    let (body_region, cksum) = bytes.split_at(bytes.len() - 8);
+    if checksum8(body_region).to_le_bytes() != cksum[..] {
+        return Err(CasError::Corrupt("mem record: checksum mismatch".into()));
+    }
+    let tag_len = bytes[8] as usize;
+    if payload_len < 1 + tag_len {
+        return Err(CasError::Corrupt("mem record: truncated tag".into()));
+    }
+    let tag = bytes[9..9 + tag_len].to_vec();
+    let body = bytes[9 + tag_len..bytes.len() - 8].to_vec();
+    Ok((tag, body))
+}
+
+/// Phase 9.5: re-encode a record in its self-framing wire form (the
+/// export artifact carries verbatim records; the framing is
+/// deterministic, so this reproduces the stored bytes exactly).
+pub fn encode_mem_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
+    encode_data_record(tag, body)
+}

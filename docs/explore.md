@@ -1101,6 +1101,28 @@ per snapshot) — recorded in the spec. Restore stays the 9a local path
 (join + stock `-incoming`); runtime COW remains 9b. Spec:
 `docs/superpowers/specs/2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md`.
 
+### Phase 9.7 — Optional: Cross-Host Serve (fault-driven memory fetch, 9b × 9.5)
+
+The composition: 9b's uffd-served lazy restore with the CAS image on
+ANOTHER host — the child guest starts running before its RAM has fully
+arrived anywhere on its own host. `memsnap serve --fetch` pre-warms just
+the manifest + tail (two small records through the Dragonfly proxy),
+then resolves every local chunk miss on fault: the maximal run of
+consecutive-in-artifact-order missing records (window 32 = 129 KiB) in
+one ranged GET from the origin's immutable export artifact, every record
+frame + checksum + re-hash verified before adoption into the target
+store, committed, then served. The target store warms exactly with the
+guest's working set; a warm re-serve fetches ≤ 2 % of cold (guest page
+touches are not bit-exact deterministic). Failure semantics over the
+fabric: bounded retry (250 ms/1 s/4 s) then the serve dies loud and the
+guest STALLS — content is never fabricated. Measured fabric finding that
+re-scopes the P2P claim: dfdaemon v1.4.5 skips the scheduler for
+sub-4 MiB ranges (client task.rs), so fault-granular batches go
+back-to-source per piece — the second host does NOT ride the first
+host's cache; scheduler-engaging fetch modes (≥ 4 MiB windows, dfget
+API, daemon prefetch task) are recorded future work. Spec:
+`docs/superpowers/specs/2026-08-01-agentvfs-phase9-7-cross-host-serve-design.md`.
+
 ## Decision Gates
 
 - **Gate 0 — Spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
@@ -1412,6 +1434,32 @@ per snapshot) — recorded in the spec. Restore stays the 9a local path
   stack-protector trip from injection scratch, and an 11-byte GO line
   tail-truncated by QEMU's chardev. Regression: gate9a unmodified 12/12,
   gate6 8/8, `cargo test -p agentvfs` 200/200, clippy clean.
+- **Gate 9.7 — cross-host serve (fault-driven memory fetch, 9b × 9.5).
+  PASSED 2026-08-01, 13/13** (run of record: run 4).
+  `scripts/gate9-7-crosshostserve.sh` (spec:
+  `docs/superpowers/specs/2026-08-01-agentvfs-phase9-7-cross-host-serve-design.md`).
+  A child on a fresh "remote host" (empty store + its own dfdaemon proxy;
+  gate9.5's fabric re-spelled at 172.31.10.x) boots from the page-less
+  stream and faults its RAM in chunk-by-chunk through the Dragonfly
+  fabric: each local miss fetches the coalesced missing run (window 32 =
+  129 KiB) from the origin's immutable export artifact, verifies
+  frame + checksum + re-hash, adopts into the target store, serves.
+  **Cold arm:** spawn→ready 337 ms ≤ 60,000 (light-stream GET + pre-warm
+  + inject + load + clawback through the fabric); cont→G97_LIGHT_OK
+  4,599 ms ≤ 60,000 (vs 113 ms local — the honest lazy-network cost);
+  7,090 records / 29.3 MB adopted against 9,437,184 B served of the ~176
+  MB image; origin saw 22 /snap- requests ≤ 24 (vs 41 pieces for the
+  whole artifact in 9.5). **Warm arm:** same-store re-serve fetched 71
+  records = 1.0 % of cold ≤ the 2 % budget (the trickle is guest
+  nondeterminism, spec finding F3), resume 216 ms. **Cross-peer arm:**
+  fresh store via peer B — 22/22 /snap- requests back-to-source, exactly
+  the recorded MIN_PIECE_LENGTH finding (dfdaemon v1.4.5 task.rs skips
+  the scheduler for range.length ≤ 4 MiB; 9.5's P2P win came from ≫4 MiB
+  coalesced runs). **Failure arms:** peer-proxy kill → bounded retry
+  (250 ms/1 s/4 s) then loud serve death and a stalled vCPU; serve kill
+  -9 → stall; content never fabricated. Parent mem.pack frozen since
+  split. Regression: gate9b unmodified 12/12, gate9a 12/12, gate6 8/8,
+  `cargo test -p agentvfs` 206/206, clippy clean.
 
 ## Failure Conditions
 

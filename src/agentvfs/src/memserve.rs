@@ -25,16 +25,28 @@
 //!   manifest slot → UFFDIO_COPY the chunk page (UFFDIO_ZEROPAGE for the
 //!   zero chunk) through the /proc-opened uffd fd. A missing chunk kills
 //!   the child loudly — page content is never fabricated.
+//!
+//! Phase 9.7 adds the cross-host half: chunk resolution goes through the
+//! `ChunkSource` trait — `LocalChunks` (today's local-store behavior) or
+//! `FetchingChunks` (local-first, fetch-on-miss from a remote 9.5 export
+//! artifact through a `RangeSource`, coalesced + content-verified +
+//! adopted into the local store). Spec:
+//! docs/superpowers/specs/2026-08-01-agentvfs-phase9-7-cross-host-serve-design.md
 
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
-use crate::memsnap::{decode_manifest, zero_chunk_hash, Manifest, CHUNK_TAG, MMAN_TAG, PAGE_SIZE};
+use crate::memsnap::{
+    adopt, decode_manifest, distinct_chunk_order, zero_chunk_hash, Manifest, RangeSource,
+    CHUNK_RECORD_LEN, CHUNK_TAG, MMAN_TAG, PAGE_SIZE,
+};
 use crate::pack_store::MemStore;
 
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
@@ -371,6 +383,181 @@ pub fn inject_register_uffd(pid: i32, vmas: &[Vma]) -> Result<i32> {
     }
 }
 
+// -- chunk resolution (Phase 9.7) --------------------------------------------------
+
+/// How clawback and the serve loop resolve a non-zero chunk hash to its
+/// record body (8-byte length prefix ‖ page). Never fabricates: an
+/// unresolvable chunk is an Err, and a fatal one.
+pub trait ChunkSource {
+    fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>>;
+}
+
+/// The shared resolver: serve thread (per fault) and clawback (per page)
+/// lock per call — one MemStore writer, serialized by construction.
+pub type SharedChunks = Arc<Mutex<Box<dyn ChunkSource + Send>>>;
+
+pub fn shared_chunks<C: ChunkSource + Send + 'static>(c: C) -> SharedChunks {
+    Arc::new(Mutex::new(Box::new(c)))
+}
+
+/// Local store only — the Phase 9b behavior bit-for-bit.
+pub struct LocalChunks {
+    store: MemStore,
+}
+
+impl LocalChunks {
+    pub fn new(store: MemStore) -> Self {
+        Self { store }
+    }
+}
+
+impl ChunkSource for LocalChunks {
+    fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>> {
+        self.store.read_record(CHUNK_TAG, h)
+    }
+}
+
+/// What the fetching resolver moved (gate accounting); atomics so the CLI
+/// can read them after the Arc<Mutex<…>> has been shared with the serve
+/// thread.
+#[derive(Default)]
+pub struct ServeFetchStats {
+    pub batches: AtomicU64,
+    pub records: AtomicU64,
+    pub bytes: AtomicU64,
+    pub retries: AtomicU64,
+}
+
+impl ServeFetchStats {
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.records.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+            self.batches.load(Ordering::Relaxed),
+            self.retries.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Local-first, fetch-on-miss: a miss fetches the maximal run of
+/// consecutive-in-artifact-order missing records starting at the wanted
+/// index (capped at `window`) from the remote 9.5 export artifact — one
+/// ranged GET, every record frame + checksum + re-hash verified before
+/// adoption (`memsnap::adopt`), then committed so a later warm serve is
+/// fully local. A hash the manifest's chunk sequence doesn't name is an
+/// error (the artifact can never hold it). Retries a failed GET at
+/// +250 ms/+1 s/+4 s, then gives up — the serve dies and the guest stalls;
+/// content is never fabricated.
+pub struct FetchingChunks<S: RangeSource> {
+    store: MemStore,
+    source: S,
+    artifact: String,
+    order: Vec<Hash>,
+    index: std::collections::HashMap<Hash, u64>,
+    header_len: u64,
+    window: usize,
+    stats: Arc<ServeFetchStats>,
+    log: Box<dyn FnMut(&str) + Send>,
+}
+
+impl<S: RangeSource> FetchingChunks<S> {
+    /// `store` must already hold the manifest + tail (pre-warm via
+    /// `memsnap::fetch_prefix`); `header_len` is that call's second return
+    /// (the artifact chunk area's base offset). `window` is clamped to ≥ 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        store: MemStore,
+        source: S,
+        artifact: String,
+        m: &Manifest,
+        header_len: u64,
+        window: usize,
+        stats: Arc<ServeFetchStats>,
+        log: Box<dyn FnMut(&str) + Send>,
+    ) -> Self {
+        let order = distinct_chunk_order(m);
+        let index = order
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (*h, header_len + (i as u64) * CHUNK_RECORD_LEN))
+            .collect();
+        Self {
+            store,
+            source,
+            artifact,
+            order,
+            index,
+            header_len,
+            window: window.max(1),
+            stats,
+            log,
+        }
+    }
+
+    fn get_range_retry(&mut self, off: u64, len: u64) -> Result<Vec<u8>> {
+        let mut delays = [250u64, 1000, 4000].into_iter();
+        loop {
+            match self.source.get_range(&self.artifact, off, len) {
+                Ok(b) => return Ok(b),
+                Err(e) => match delays.next() {
+                    Some(d) => {
+                        self.stats.retries.fetch_add(1, Ordering::Relaxed);
+                        (self.log)(&format!(
+                            "fetch retry off={off} len={len} in {d}ms: {e}"
+                        ));
+                        std::thread::sleep(std::time::Duration::from_millis(d));
+                    }
+                    None => return Err(e),
+                },
+            }
+        }
+    }
+}
+
+impl<S: RangeSource + Send> ChunkSource for FetchingChunks<S> {
+    fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>> {
+        if self.store.contains(h) {
+            return self.store.read_record(CHUNK_TAG, h);
+        }
+        let Some(&off) = self.index.get(h) else {
+            return Err(err(format!("chunk {h}: not in the artifact's chunk sequence")));
+        };
+        // Artifact offsets are arithmetic in the layout (spec 9.5):
+        // index i sits at header_len + i × CHUNK_RECORD_LEN.
+        let start = ((off - self.header_len) / CHUNK_RECORD_LEN) as usize;
+        let mut n = 0usize;
+        while n < self.window {
+            match self.order.get(start + n) {
+                Some(h2) if !self.store.contains(h2) => n += 1,
+                _ => break,
+            }
+        }
+        let len = n as u64 * CHUNK_RECORD_LEN;
+        let bytes = self.get_range_retry(off, len)?;
+        if bytes.len() as u64 != len {
+            return Err(err(format!(
+                "fetch batch off={off}: got {} bytes, want {len}",
+                bytes.len()
+            )));
+        }
+        for (i, h2) in self.order[start..start + n].iter().enumerate() {
+            let pos = i * CHUNK_RECORD_LEN as usize;
+            adopt(
+                &bytes[pos..pos + CHUNK_RECORD_LEN as usize],
+                h2,
+                CHUNK_TAG,
+                &mut self.store,
+            )?;
+            self.stats.records.fetch_add(1, Ordering::Relaxed);
+        }
+        self.store.commit()?;
+        self.stats.batches.fetch_add(1, Ordering::Relaxed);
+        self.stats.bytes.fetch_add(len, Ordering::Relaxed);
+        (self.log)(&format!("fetch batch off={off} records={n} bytes={len}"));
+        self.store.read_record(CHUNK_TAG, h)
+    }
+}
+
 // -- clawback ----------------------------------------------------------------------
 
 /// Fix up pages QEMU's machine init populated before registration: any
@@ -378,7 +565,11 @@ pub fn inject_register_uffd(pid: i32, vmas: &[Vma]) -> Result<i32> {
 /// zeros for a zero slot) is overwritten through `map` (our own,
 /// unregistered MAP_SHARED view of the child's memfd). Returns the number
 /// of rewritten pages.
-pub fn clawback(map: &mut [u8], blk: &crate::memsnap::BlockManifest, store: &MemStore) -> Result<u64> {
+pub fn clawback(
+    map: &mut [u8],
+    blk: &crate::memsnap::BlockManifest,
+    chunks: &SharedChunks,
+) -> Result<u64> {
     if map.len() != blk.used_length as usize {
         return Err(err(format!(
             "memfd mapping {} bytes != used_length {}",
@@ -416,7 +607,7 @@ pub fn clawback(map: &mut [u8], blk: &crate::memsnap::BlockManifest, store: &Mem
             }
             continue;
         }
-        let chunk = store.read_record(CHUNK_TAG, h)?;
+        let chunk = chunks.lock().unwrap().chunk(h)?;
         if chunk.len() != 8 + PAGE_SIZE as usize {
             return Err(err(format!("chunk {h}: stored length is not one page")));
         }
@@ -473,7 +664,7 @@ pub fn serve_loop(
     uffd: RawFd,
     vmas: &[Vma],
     blk: &crate::memsnap::BlockManifest,
-    store: &MemStore,
+    chunks: &SharedChunks,
     log: &mut dyn FnMut(&str),
 ) -> Result<ServeStats> {
     let zero = zero_chunk_hash();
@@ -512,7 +703,7 @@ pub fn serve_loop(
                 Err(e) => return Err(err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}"))),
             }
         } else {
-            let chunk = store.read_record(CHUNK_TAG, h)?;
+            let chunk = chunks.lock().unwrap().chunk(h)?;
             if chunk.len() != 8 + PAGE_SIZE as usize {
                 return Err(err(format!("chunk {h}: stored length is not one page")));
             }
@@ -709,17 +900,18 @@ pub fn spawn_qemu(argv: &[String]) -> Result<Child> {
 }
 
 /// The full serve flow: spawn → wait load → discover → inject → clawback →
-/// ready → serve. Any failure kills the child and returns Err.
+/// ready → serve. Any failure kills the child and returns Err. Chunk
+/// resolution rides the shared `chunks` resolver (Phase 9.7): the serve
+/// thread and clawback serialize on its mutex, one MemStore writer.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child(
-    store: &MemStore,
-    store_root: &Path,
     manifest: &Manifest,
     lazy_block: &[u8],
     qmp_sock: &Path,
     stream: &Path,
     ready_file: &Path,
     qemu_argv: &[String],
+    chunks: SharedChunks,
     log: &mut dyn FnMut(&str),
 ) -> Result<ServeStats> {
     let Some(blk) = manifest.blocks.iter().find(|b| b.name == lazy_block) else {
@@ -785,17 +977,18 @@ pub fn serve_child(
     let loop_res_thr = std::sync::Arc::clone(&loop_res);
     let loop_blk = blk.clone();
     let loop_vmas = vmas.clone();
-    let loop_root = store_root.to_path_buf();
+    let loop_chunks = Arc::clone(&chunks);
     let loop_uffd = uffd_file.as_raw_fd();
     std::thread::spawn(move || {
-        let r = MemStore::open(&loop_root).and_then(|loop_store| {
-            serve_loop(loop_uffd, &loop_vmas, &loop_blk, &loop_store, &mut |line| {
-                eprintln!("memsnap serve: {line}");
-            })
+        let r = serve_loop(loop_uffd, &loop_vmas, &loop_blk, &loop_chunks, &mut |line| {
+            eprintln!("memsnap serve: {line}");
         });
         match r {
             Ok(st) => *stats_thr.lock().unwrap() = st,
-            Err(e) => *loop_res_thr.lock().unwrap() = Some(e.to_string()),
+            Err(e) => {
+                eprintln!("memsnap serve: serve loop failed: {e}");
+                *loop_res_thr.lock().unwrap() = Some(e.to_string());
+            }
         }
     });
 
@@ -832,7 +1025,7 @@ pub fn serve_child(
         }
         std::slice::from_raw_parts_mut(p as *mut u8, used_length as usize)
     };
-    let fixed = match clawback(map, &blk, store) {
+    let fixed = match clawback(map, &blk, &chunks) {
         Ok(n) => n,
         Err(e) => {
             unsafe { libc::munmap(map.as_mut_ptr() as *mut libc::c_void, map.len()) };

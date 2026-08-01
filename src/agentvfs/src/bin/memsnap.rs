@@ -14,11 +14,15 @@
 //!        memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]
 //!          -> range-fetches the snapshot's missing records from the
 //!             artifact, prints FETCHED stats
-//!        memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> -- <qemu argv...>
+//!        memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>
 //!          -> Phase 9b: spawn the child QEMU (we are its parent, so
 //!             ptrace is permitted), inject a uffd MISSING registration
 //!             into its pc.ram VMA, then serve faults from the CAS image;
-//!             prints SERVED stats at child exit
+//!             prints SERVED stats at child exit. Phase 9.7: --fetch
+//!             resolves local chunk misses against the remote export
+//!             artifact (fetch-on-fault, coalesced --fetch-window
+//!             records, content-verified, adopted into the store);
+//!             prints FETCHED stats after SERVED
 
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -26,10 +30,12 @@ use std::process::ExitCode;
 
 use agentvfs::hash::hex_to_hash_strict;
 use agentvfs::memsnap::{
-    export_artifact, fetch_snapshot, join_stream, join_stream_light, split_stream, CurlSource,
+    export_artifact, fetch_prefix, fetch_snapshot, join_stream, join_stream_light, split_stream,
+    CurlSource,
 };
 use agentvfs::memserve;
 use agentvfs::pack_store::MemStore;
+use agentvfs::{CasError, Result};
 
 fn usage() -> ! {
     eprintln!(
@@ -37,9 +43,139 @@ fn usage() -> ! {
          \x20      memsnap join [--light] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
-         \x20      memsnap serve <manifest-hex> <store-root> --qmp <sock> --ready <file> -- <qemu argv...>"
+         \x20      memsnap serve <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>"
     );
     std::process::exit(2)
+}
+
+fn bad_usage(what: &str) -> CasError {
+    CasError::InvalidInput(format!("memsnap serve: {what}"))
+}
+
+/// The Phase 9b/9.7 serve arm: split at `--`, walk the flag pairs in any
+/// order (the gate9b invocation parses identically).
+fn serve_cmd(args: &[String]) -> Result<()> {
+    let dash = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| bad_usage("missing `--` before the qemu argv"))?;
+    let head = &args[2..dash];
+    let qemu_argv: Vec<String> = args[dash + 1..].to_vec();
+    if head.len() < 3 || qemu_argv.is_empty() {
+        return Err(bad_usage(
+            "want <lazy-block> <manifest-hex> <store-root> + flags + `--` + qemu argv",
+        ));
+    }
+    let lazy = head[0].as_bytes().to_vec();
+    let Some(mhash) = hex_to_hash_strict(&head[1]) else {
+        return Err(bad_usage("invalid manifest hash hex"));
+    };
+    let root = PathBuf::from(&head[2]);
+    let (mut qmp, mut ready, mut stream) = (None, None, None);
+    let (mut fetch, mut proxy) = (None, None);
+    let mut window = 32usize;
+    let mut i = 3;
+    while i < head.len() {
+        let val = |i: usize| -> Result<&String> {
+            head.get(i + 1)
+                .ok_or_else(|| bad_usage("flag missing its value"))
+        };
+        match head[i].as_str() {
+            "--qmp" => {
+                qmp = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--ready" => {
+                ready = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--stream" => {
+                stream = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--fetch" => {
+                fetch = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--proxy" => {
+                proxy = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--fetch-window" => {
+                window = val(i)?
+                    .parse()
+                    .map_err(|_| bad_usage("--fetch-window: not a number"))?;
+                i += 2;
+            }
+            other => return Err(bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let (qmp, ready, stream) = (
+        qmp.ok_or_else(|| bad_usage("missing --qmp"))?,
+        ready.ok_or_else(|| bad_usage("missing --ready"))?,
+        stream.ok_or_else(|| bad_usage("missing --stream"))?,
+    );
+
+    let mut log = |line: &str| eprintln!("memsnap serve: {line}");
+    let (m, chunks, fetch_stats) = if let Some(url) = fetch {
+        let Some((base, name)) = url.rsplit_once('/') else {
+            return Err(bad_usage("--fetch: artifact URL has no '/'"));
+        };
+        if name.is_empty() {
+            return Err(bad_usage("--fetch: artifact URL ends in '/'"));
+        }
+        // A fresh target needs no preparation: a root that does not exist
+        // at all is created as a pack-layout store (an existing root keeps
+        // MemStore::open's layout guard).
+        let root_path = Path::new(&root);
+        if !root_path.exists() {
+            std::fs::create_dir_all(root_path).map_err(CasError::Io)?;
+            std::fs::write(root_path.join("version"), b"2\n").map_err(CasError::Io)?;
+        }
+        let mut store = MemStore::open(&root)?;
+        let src = CurlSource {
+            base: base.to_string(),
+            proxy,
+        };
+        // Pre-warm: manifest + tail eagerly (the serve cannot map one
+        // fault without the manifest); chunks lazily, on fault.
+        let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
+        log(&format!(
+            "pre-warm: manifest+tail (fetched {} present {} bytes {})",
+            pre.records_fetched, pre.already_present, pre.bytes_fetched
+        ));
+        let stats = std::sync::Arc::new(memserve::ServeFetchStats::default());
+        let chunks = memserve::shared_chunks(memserve::FetchingChunks::new(
+            store,
+            src,
+            name.to_string(),
+            &m,
+            header_len,
+            window,
+            std::sync::Arc::clone(&stats),
+            Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
+        ));
+        (m, chunks, Some(stats))
+    } else {
+        if proxy.is_some() {
+            return Err(bad_usage("--proxy requires --fetch"));
+        }
+        let store = MemStore::open(&root)?;
+        let m = memserve::load_manifest(&store, &mhash)?;
+        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None)
+    };
+    let stats = memserve::serve_child(
+        &m, &lazy, &qmp, &stream, &ready, &qemu_argv, chunks, &mut log,
+    )?;
+    println!(
+        "SERVED faults={} pages={} bytes={}",
+        stats.faults, stats.pages_served, stats.bytes_served
+    );
+    if let Some(fs) = fetch_stats {
+        let (records, bytes, batches, retries) = fs.snapshot();
+        println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -140,39 +276,7 @@ fn main() -> ExitCode {
                     );
                 })
         }
-        "serve"
-            if args.len() >= 14
-                && args[5] == "--qmp"
-                && args[7] == "--ready"
-                && args[9] == "--stream"
-                && args[11] == "--" =>
-        {
-            let lazy = args[2].as_bytes().to_vec();
-            let mhash = match hex_to_hash_strict(&args[3]) {
-                Some(h) => h,
-                None => {
-                    eprintln!("memsnap: invalid manifest hash hex");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let qmp = PathBuf::from(&args[6]);
-            let ready = PathBuf::from(&args[8]);
-            let stream = PathBuf::from(&args[10]);
-            let qemu_argv: Vec<String> = args[12..].to_vec();
-            MemStore::open(Path::new(&args[4])).and_then(|store| {
-                let m = memserve::load_manifest(&store, &mhash)?;
-                let mut log = |line: &str| eprintln!("memsnap serve: {line}");
-                memserve::serve_child(
-                    &store, Path::new(&args[4]), &m, &lazy, &qmp, &stream, &ready, &qemu_argv, &mut log,
-                )
-            })
-            .map(|stats| {
-                println!(
-                    "SERVED faults={} pages={} bytes={}",
-                    stats.faults, stats.pages_served, stats.bytes_served
-                );
-            })
-        }
+        "serve" => serve_cmd(&args),
         _ => usage(),
     };
     match result {

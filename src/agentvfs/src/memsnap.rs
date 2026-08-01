@@ -775,7 +775,9 @@ pub fn export_artifact<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -
 
 /// Distinct non-zero chunk hashes in first-appearance order — the
 /// artifact's chunk sequence; export and fetch share this construction.
-fn distinct_chunk_order(m: &Manifest) -> Vec<Hash> {
+/// pub(crate): Phase 9.7's FetchingChunks (memserve.rs) builds its
+/// hash→artifact-offset index from it.
+pub(crate) fn distinct_chunk_order(m: &Manifest) -> Vec<Hash> {
     let zero = zero_chunk_hash();
     let mut seen = std::collections::BTreeSet::new();
     let mut order = Vec::new();
@@ -798,19 +800,37 @@ fn record_len_from_header(hdr: &[u8]) -> Result<u64> {
     Ok(16 + u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64)
 }
 
-/// Fetch a snapshot's missing records from an immutable export artifact
-/// (spec: docs/superpowers/specs/
-/// 2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md).
-/// mman/mtail come from the artifact's prefix; missing chunks are
-/// coalesced into contiguous runs (offsets are arithmetic in the
-/// artifact layout) and adopted after frame + checksum + re-hash
-/// verification. Records the target already holds are skipped.
-pub fn fetch_snapshot<S: RangeSource>(
+/// Fetch the artifact's prefix records (mman + mtail) into the store,
+/// each verified against its expected hash before adoption. Returns the
+/// decoded manifest, the artifact header length (mman + mtail record
+/// bytes — the chunk area's base offset), and the prefix stats. Shared by
+/// `fetch_snapshot` (eager whole-snapshot fetch, 9.5) and Phase 9.7's
+/// pre-warm (manifest + tail eagerly, chunks lazily). Fast path: both
+/// records already local → zero network.
+pub fn fetch_prefix<S: RangeSource>(
     manifest: &Hash,
     artifact_path: &str,
     source: &S,
     store: &mut MemStore,
-) -> Result<FetchStats> {
+) -> Result<(Manifest, u64, FetchStats)> {
+    if store.contains(manifest) {
+        let mbody = store.read_record(MMAN_TAG, manifest)?;
+        let m = decode_manifest(&mbody)?;
+        if store.contains(&m.tail_hash) {
+            let tbody = store.read_record(MTAIL_TAG, &m.tail_hash)?;
+            let header_len = crate::pack_store::encode_mem_record(MMAN_TAG, &mbody)?.len() as u64
+                + crate::pack_store::encode_mem_record(MTAIL_TAG, &tbody)?.len() as u64;
+            return Ok((
+                m,
+                header_len,
+                FetchStats {
+                    already_present: 2,
+                    ..FetchStats::default()
+                },
+            ));
+        }
+    }
+
     let mut stats = FetchStats::default();
 
     // --- prefix: mman then mtail (two tiny header probes + two reads).
@@ -843,6 +863,23 @@ pub fn fetch_snapshot<S: RangeSource>(
         store.write_record(MTAIL_TAG, &tbody)?;
         stats.records_fetched += 1;
     }
+    Ok((m, header_len, stats))
+}
+
+/// Fetch a snapshot's missing records from an immutable export artifact
+/// (spec: docs/superpowers/specs/
+/// 2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md).
+/// mman/mtail come from the artifact's prefix (`fetch_prefix`); missing
+/// chunks are coalesced into contiguous runs (offsets are arithmetic in
+/// the artifact layout) and adopted after frame + checksum + re-hash
+/// verification. Records the target already holds are skipped.
+pub fn fetch_snapshot<S: RangeSource>(
+    manifest: &Hash,
+    artifact_path: &str,
+    source: &S,
+    store: &mut MemStore,
+) -> Result<FetchStats> {
+    let (m, header_len, mut stats) = fetch_prefix(manifest, artifact_path, source, store)?;
 
     // --- missing chunks: artifact offsets are arithmetic in the layout.
     let order = distinct_chunk_order(&m);
@@ -887,7 +924,8 @@ pub fn fetch_snapshot<S: RangeSource>(
 }
 
 /// Verify one fetched record slice and append it to the store.
-fn adopt(slice: &[u8], hash: &Hash, want_tag: &[u8], store: &mut MemStore) -> Result<()> {
+/// pub(crate): Phase 9.7's FetchingChunks adopts its fetch batches with it.
+pub(crate) fn adopt(slice: &[u8], hash: &Hash, want_tag: &[u8], store: &mut MemStore) -> Result<()> {
     let (tag, body) = crate::pack_store::parse_mem_record(slice)?;
     adopt_check(&tag, &body, hash, want_tag)?;
     store.write_record(&tag, &body)?;

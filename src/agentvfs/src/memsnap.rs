@@ -82,6 +82,7 @@ fn zero_chunk_body() -> Vec<u8> {
 
 /// One ramblock's contribution to a snapshot: geometry plus one chunk hash
 /// per page slot (zero slots name `zero_chunk_hash()`).
+#[derive(Clone)]
 pub struct BlockManifest {
     pub name: Vec<u8>,
     pub used_length: u64,
@@ -92,6 +93,7 @@ pub struct BlockManifest {
 /// prefix and ram-section framing captured verbatim, ramblock geometry,
 /// every page's chunk hash, the device tail's hash, and the Phase 6
 /// structural pairing (fs_root, branch) as first-class fields.
+#[derive(Clone)]
 pub struct Manifest {
     pub prefix: Vec<u8>,
     pub section_id: u32,
@@ -607,9 +609,35 @@ fn extract_fs_pair(tail: &[u8]) -> (String, Hash) {
 /// never CONTINUE — arbitrary order and missing ZERO records are both
 /// legal), then the verbatim tail (which ends with 0x00 EOF).
 pub fn join_stream<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Result<()> {
+    join_impl(store, manifest, w, None)
+}
+
+/// The lazy block's sub-1 MiB pages ride the light stream verbatim: the
+/// device-state load itself reads guest RAM below the 1 MiB line (kvm-
+/// tpr-opt's vapic_post_load reads and patches the option-ROM area —
+/// kvmvapic.c), long before the serve's registration could be live.
+pub const LAZY_LOW_BYTES: u64 = 1 << 20;
+
+/// Phase 9b's page-light stream: identical to `join_stream` but the
+/// page-record END section emits only the LAZY ramblock's sub-1 MiB pages
+/// (see LAZY_LOW_BYTES) — the rest of the lazy block arrives on demand
+/// through the uffd serve. All other (small, ROM-ish/device) blocks' pages
+/// ride the stream exactly as in the full join, so the restore is
+/// byte-equivalent outside the lazy block's demand region. A complete
+/// stock-consumable stream: prefix, ram START, END with those pages, and
+/// the verbatim tail (EOF incl.).
+pub fn join_stream_light<W: Write>(
+    store: &MemStore,
+    manifest: &Hash,
+    lazy_block: &[u8],
+    w: &mut W,
+) -> Result<()> {
+    join_impl(store, manifest, w, Some(lazy_block))
+}
+
+fn join_impl<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W, skip_block: Option<&[u8]>) -> Result<()> {
     let mbody = store.read_record(MMAN_TAG, manifest)?;
     let m = decode_manifest(&mbody)?;
-    let zero = zero_chunk_hash();
 
     w.write_all(&m.prefix).map_err(CasError::Io)?;
 
@@ -632,33 +660,48 @@ pub fn join_stream<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Re
     out.extend_from_slice(&m.section_id.to_be_bytes());
     w.write_all(&out).map_err(CasError::Io)?;
 
-    let mut body = Vec::new();
-    body.push(SECTION_END);
-    body.extend_from_slice(&m.section_id.to_be_bytes());
-    for blk in &m.blocks {
-        for (i, h) in blk.page_hashes.iter().enumerate() {
-            if *h == zero {
-                continue;
-            }
-            let chunk = store.read_record(CHUNK_TAG, h)?;
-            if chunk.len() != 8 + PAGE_SIZE as usize
-                || u64::from_le_bytes(chunk[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
-            {
-                return Err(corrupt(format!(
-                    "chunk {h}: stored length is not one page"
-                )));
-            }
-            let off = (i as u64) * PAGE_SIZE;
-            body.extend_from_slice(&(off | RAM_SAVE_FLAG_PAGE).to_be_bytes());
-            body.push(blk.name.len() as u8);
-            body.extend_from_slice(&blk.name);
-            body.extend_from_slice(&chunk[8..]);
+    if let Some(lazy) = skip_block {
+        if !m.blocks.iter().any(|b| b.name == lazy) {
+            return Err(corrupt(format!(
+                "lazy ramblock '{}' not in the manifest",
+                String::from_utf8_lossy(lazy)
+            )));
         }
     }
-    body.extend_from_slice(&RAM_SAVE_FLAG_EOS.to_be_bytes());
-    body.push(SECTION_FOOTER);
-    body.extend_from_slice(&m.section_id.to_be_bytes());
-    w.write_all(&body).map_err(CasError::Io)?;
+    if skip_block.is_none() || m.blocks.len() > 1 {
+        let zero = zero_chunk_hash();
+        let mut body = Vec::new();
+        body.push(SECTION_END);
+        body.extend_from_slice(&m.section_id.to_be_bytes());
+        for blk in &m.blocks {
+            let lazy_here = skip_block == Some(blk.name.as_slice());
+            for (i, h) in blk.page_hashes.iter().enumerate() {
+                if lazy_here && (i as u64) * PAGE_SIZE >= LAZY_LOW_BYTES {
+                    continue;
+                }
+                if *h == zero {
+                    continue;
+                }
+                let chunk = store.read_record(CHUNK_TAG, h)?;
+                if chunk.len() != 8 + PAGE_SIZE as usize
+                    || u64::from_le_bytes(chunk[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
+                {
+                    return Err(corrupt(format!(
+                        "chunk {h}: stored length is not one page"
+                    )));
+                }
+                let off = (i as u64) * PAGE_SIZE;
+                body.extend_from_slice(&(off | RAM_SAVE_FLAG_PAGE).to_be_bytes());
+                body.push(blk.name.len() as u8);
+                body.extend_from_slice(&blk.name);
+                body.extend_from_slice(&chunk[8..]);
+            }
+        }
+        body.extend_from_slice(&RAM_SAVE_FLAG_EOS.to_be_bytes());
+        body.push(SECTION_FOOTER);
+        body.extend_from_slice(&m.section_id.to_be_bytes());
+        w.write_all(&body).map_err(CasError::Io)?;
+    }
 
     let tail = store.read_record(MTAIL_TAG, &m.tail_hash)?;
     let tlen = u64::from_le_bytes(

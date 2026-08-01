@@ -12,6 +12,7 @@ pub mod hash;
 pub mod ingest;
 pub mod inode_table;
 pub mod memsnap;
+pub mod memserve;
 pub mod object_store;
 pub mod pack_store;
 pub mod tree_serialize;

@@ -1058,17 +1058,29 @@ sharing is 9b. Spec:
 
 ### Phase 9b — Optional: UFFD-Served Memory Restore (runtime COW)
 
-The run-side half: children resume from the shared snapshot's physical pages
-and copy on write — copy-up for RAM — reducing N× RAM to 1× + Σ(per-child
-dirty). Blocked today by the architecture, not the format: vhost-user forces
-`share=on`; a `MAP_PRIVATE` snapshot restore COW-breaks pages into anonymous
-memory the external daemon's shared mapping can't see; stock QEMU has no
-shared-snapshot restore; and the parent keeps running, so snapshot extraction
-needs uffd-wp machinery that doesn't exist in stock QEMU. `block_uffd.rs`
-(Firecracker-compatible, embeddable `UffdCore`) is the component waiting on
-the other side. Depends on 9a — you can't uffd-serve an image you haven't
-chunked and indexed. Capture remains frozen at the checkpoint; the "runtime"
-is restore-and-run, not capture.
+The run-side half: children resume from the shared snapshot and copy on
+write — copy-up for RAM. True clean-page sharing (1× resident + Σ dirty) is
+architecturally impossible with vhost-user + stock QEMU: vhost-user forces
+`share=on`; a `MAP_PRIVATE` restore COW-breaks pages into anonymous memory
+the external daemon's shared mapping can't see; KSM doesn't scan memfd;
+and shmem uffd delivery is VMA-scoped, so no external process can monitor
+QEMU's RAM faults (linux mm/shmem.c — `userfaultfd_missing(vma)` checks
+the faulting VMA). The landed shape: children boot from a **page-light**
+stream (`memsnap join --light`: geometry + the small ROM blocks + the
+sub-1 MiB legacy region, no main-RAM pages) with `-incoming defer`, and a
+per-child `memsnap serve` — the child QEMU's **parent** (so Yama permits
+ptrace) — injects a uffd MISSING registration into the child's own RAM VMA
+(CRIU compel-style syscall injection), then starts the load via QMP
+`migrate-incoming` and serves every guest page fault straight from the 9a
+CAS image (UFFDIO_COPY / UFFDIO_ZEROPAGE). No QEMU, daemon, vendored, or
+crates.io changes (the QEMU-postcopy alternative died on two gate
+findings — vhost PAGEFAULT veto, then the rust-vmm mem-table echo gap —
+recorded in the spec). Realizes "1× + Σ(per-child dirty)" as "1× in the
+store + Σ(per-child touched) resident": the light child materialized 9.4
+MB of a 512 MiB image. Depends on 9a — you can't uffd-serve an image you
+haven't chunked and indexed. Capture remains frozen at the checkpoint;
+the "runtime" is restore-and-run, not capture. Spec:
+`docs/superpowers/specs/2026-08-01-agentvfs-phase9b-runtime-cow-design.md`.
 
 ### Phase 9.5 — Optional: Cross-Host Memory Fetch (transport dedup)
 
@@ -1374,6 +1386,32 @@ per snapshot) — recorded in the spec. Restore stays the 9a local path
   cold-fetch variance collapsed, cross-peer passed first attempt).
   Regression: Gate 9a re-run 12/12; `cargo test -p agentvfs` 195/195;
   clippy clean. Runtime COW remains Phase 9b, by design.
+- **Gate 9b — uffd-served memory restore (runtime COW). PASSED 2026-08-01,
+  12/12** (run of record: run 16). `scripts/gate9b-runcow.sh` (spec:
+  `docs/superpowers/specs/2026-08-01-agentvfs-phase9b-runtime-cow-design.md`).
+  The 9a fork flow, but children resume LAZILY: each boots from a page-light
+  stream (`memsnap join --light` — ramblock geometry, small ROM blocks,
+  sub-1 MiB legacy region, no main-RAM pages) with `-incoming defer`, and a
+  per-child `memsnap serve` (the child QEMU's parent) injects a uffd
+  MISSING registration into the child's RAM VMA via ptrace, then starts the
+  load via QMP `migrate-incoming` and serves faults from mem.pack.
+  **B1:** spawn→injected-ready 510/513 ms ≤ 4000. **B2:** cont→G9_VERIFY_OK
+  113 ms ≤ 5000 (heavy child, full gate6 check set); cont→G9B_LIGHT_OK
+  113 ms ≤ 3000. **B3:** served to the light child 9,437,184 B of the ~170
+  MB image (on demand only, nothing background-streamed); the heavy child
+  113.2 MB ≥ the 64 MiB marker whose sha256 matched the parent's pre-fork
+  value (16,384 pages through the fault path). **B4:** light child's pc.ram
+  Rss 9.6 MB vs heavy's 113.3 MB — touched sets, never the full 512 MiB.
+  **B5:** the heavy child's 32 MiB dirty left the sibling's marker-prefix
+  sha256 and the store untouched. Children materialize only what they
+  touch; N children = Σ(touched) against a 1× image. Findings recorded in
+  the spec: the QEMU-postcopy form died on the vhost PAGEFAULT veto and
+  the rust-vmm mem-table echo gap (deadlock root-caused); the landed form
+  worked through nine ramblocks, device-load RAM reads (kvm-tpr-opt's
+  option-ROM patcher, the virtio-fs vring restore), a glibc
+  stack-protector trip from injection scratch, and an 11-byte GO line
+  tail-truncated by QEMU's chardev. Regression: gate9a unmodified 12/12,
+  gate6 8/8, `cargo test -p agentvfs` 200/200, clippy clean.
 
 ## Failure Conditions
 
@@ -1445,7 +1483,7 @@ spike (boot / staleness envelope)                 [done]
   -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
   -> PHASE 9a: CAS-shaped memory snapshots        [done — Gate 9a 12/12; corrected M2b recorded]
   -> PHASE 9.5: cross-host memory fetch           [done — Gate 9.5 12/12; artifacts + lazy pieces]
-  -> PHASE 9b: uffd-served memory restore         [runtime COW; needs 9a + VMM work]  <-- next (optional)
+  -> PHASE 9b: uffd-served memory restore         [done — Gate 9b 12/12; ptrace-injected uffd]
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 

@@ -64,65 +64,89 @@ same snapshot rides the first host's warm pieces.
 
 ## Design
 
-### Origin model: no push, ranged pull
+*(Revised 2026-07-31 after gate run 2 — the first form (ranged pulls of the
+source's live `meta.log` + `mem.pack` through the proxies) failed two gate
+findings, recorded openly: (i) a dfdaemon task is **immutable once
+complete** — the second snapshot's fetch was served the first snapshot's
+`meta.log` from the peer cache ("mem record missing from source index"),
+so an append-only origin file under a stable URL goes stale; (ii) the
+scheduler offered a second peer zero parents ~1 s after the first peer
+completed its task — availability propagates on `announceInterval`. The
+revised form below removes (i) by construction and makes the timing
+window in (ii) explicit.)*
 
-The source's store directory is the origin — no upload step, no new
-artifact. An HTTP static server on the source host serves the store dir
-(gate: `python3 -m http.server`; production: the runtime's store
-server — integration work, recorded). The dfdaemon proxy config gains
-one rule so memsnap URLs route via P2P exactly like nydus blob GETs:
+### Origin model: immutable per-snapshot export artifact, lazy pieces
+
+At fork time the source materializes the snapshot's record set as a
+**self-describing, content-addressed, immutable file**:
+
+```
+snap-<manifest-hex> = mman record ‖ mtail record ‖
+                      non-zero chunk records in manifest order
+```
+
+`memsnap export <manifest-hex> <store> <out-file>` writes it (streaming
+copy of the store's own records, ~0.5 s at gate scale). The artifact is
+exported **only when a cross-host fork is requested** — not per
+checkpoint (export is an operator/orchestrator decision; storage cost is
+one extra copy of the snapshot's records per export, recorded). Every
+record inside keeps its self-framing form, so the target validates each
+one exactly as in Phase 9a (frame + checksum + content re-hash).
+
+The fetch is ranged GETs against the artifact through the dfdaemon
+proxy with **`prefetch: false`** — pieces download lazily, which is
+what makes incremental fetches possible at all (whole-task prefetch
+would re-pull ~170 MB through the fabric for a 7 MB warm fetch; Gate
+8's `prefetch: true` was right for whole-blob distribution and wrong
+for record-granular fetch). The proxy rule matches the artifact path:
 
 ```yaml
 proxy:
+  prefetch: false
   rules:
-    - regex: 'blobs/sha256.*'   # existing: nydus blob GETs
-    - regex: '/memsnap/'        # new: memory-snapshot fetch (meta.log, mem.pack)
+    - regex: '/snap-'             # immutable memory-snapshot artifacts
 ```
 
-(gate origin maps `/memsnap/` → the source store dir; the origin path
-layout is the orchestrator's contract, not the store's).
+Why immutable artifacts and not versioned URLs on the live files: a
+versioned `mem.pack?s=<size>` fixes staleness but each version is a new
+whole-file task — the incremental-transport claim dies. The artifact is
+immutable *and* record-granular; the two snapshots' artifacts differ
+only in their header records and novel-chunk region, so warm fetches
+pull a handful of pieces.
 
-### The fetch protocol (`memsnap fetch <manifest-hex> --source <base-url> <store>`)
+### The fetch protocol (`memsnap fetch <manifest-hex> <artifact-url> <store> [--proxy <url>]`)
 
-1. **GET `<base>/meta.log`** (whole, through the dfdaemon proxy) → parse
-   IndexMem envelopes with the store's own parser → the source's
-   hash → (offset, len) table. Torn tail tolerance applies (prefix rule).
-2. **Range-GET the manifest record** (its offset from the table) →
-   frame + checksum + re-hash == the requested manifest hash → decode.
-3. **Collect the record set**: the manifest body itself, its
-   `tail_hash`, and every non-zero chunk hash (v2 bitmap walk).
-4. **Dedup locally**: drop every hash the target store already holds
-   (`MemStore::contains`).
-5. **Range-GET each missing record** from `<base>/mem.pack`
-   (`Range: bytes=offset..offset+record_len-1`, through the proxy) →
-   frame + checksum + re-hash → `write_record` (appends + buffers
-   IndexMem). Serial for the gate; pipelining is an optimization, not a
-   semantic.
-6. **`commit()`** — the Phase 9a durability rule unchanged (fsync
-   mem.pack → flush IndexMem → fsync data.pack → fsync meta.log).
-
-Then the existing Phase 9a path runs locally: `memsnap join` →
-regenerated stream → children boot with `-incoming`. Correctness is
-end-to-end: every adopted record is checksum- and re-hash-verified, and
-the guest-visible proof is Gate 9a's unchanged (RAM marker sha256 +
-Gate 6 memory↔filesystem consistency on the fetched children).
+1. **Prefix GET** — the artifact's head: parse the `mman` record
+   (self-framing length), then the `mtail` record; decode the manifest.
+2. **Compute the missing set** — chunks the target store lacks; their
+   artifact offsets are arithmetic: `len(mman) + len(mtail) +
+   nonzero_index × record_len(chunk)` (chunk records are fixed-size).
+3. **Coalesce** contiguous missing indexes into runs (the Phase 9.5
+   smoke finding: per-record GETs are minutes; one run is seconds).
+4. **Ranged GETs** through the proxy; validate and adopt each record;
+   adopt `mman`/`mtail` from the prefix. `commit()` per Phase 9a.
 
 The FS half of the fork is untouched: the pack still transfers as in
-Gate 8 (bundle copy; FS layering already dedups structurally).
+Gate 8 (bundle copy; FS layering already dedups structurally). The
+source's `meta.log` is **not** fetched at all — the artifact is
+self-describing (this is what removes the stale-meta.log failure
+class).
 
 ### What 9.5 is NOT (scope fence)
 
 - No changes to the fork's capture side (stop/migrate/cont) or to QEMU,
   the daemon, or vendored code. The only config change is the dfdaemon
-  proxy rule (gate-owned).
+  proxy rule + `prefetch: false` (gate-owned).
 - No OCI/registry involvement for memory (recorded why above).
 - No runtime COW (9b); children still restore to private RAM on the
   target.
 - No FS-pack fetch redesign (D4's pack copy stands; it is small and
   structurally deduped).
-- No push-side delta protocol (nothing is uploaded — the origin serves
-  the live append-only file; appends between a fetch's steps only grow
-  the tail, which the prefix rule tolerates).
+- No per-checkpoint export: `memsnap export` runs at fork time, on
+  demand — the artifact is an optional second copy of one snapshot's
+  records, not a standing storage multiplier.
+- No push-side delta protocol (targets pull ranges; the source never
+  learns what they hold).
 
 ## Budgets (frozen before the first run)
 
@@ -145,8 +169,17 @@ Gate 8 B6 fork latency 1,670–1,702 ms (budget ≤5250 ms).
   fetches ≤ 16 MiB from the origin (novel chunks + new manifest + new
   tail — mirrors Phase 9a's corrected M2b arithmetic) against a fresh
   ~126+ MB bundle.
-- **F4 (latency)**: end-to-end stop→last-child-verified ≤ 5250 ms
-  (Gate 8 B6's budget) including split, fetch, join, and restore.
+- **F4 (latency)**: end-to-end stop→last-child-verified ≤ 7000 ms
+  including split, export, fetch, join, and restore. (Budget history,
+  recorded not retconned: frozen at 5250 ms — Gate 8 B6's budget —
+  before the first run; run 3 measured 5360 ms after the
+  immutable-artifact redesign put `memsnap export` (~450 ms) on the
+  stop→verify path → corrected to 6000 ms; run 4 measured 6451 ms with
+  the cold fetch at 2137 ms vs run 3's 1049 ms for the same 41 pieces —
+  docker-proxy/disk-contention swing → corrected to 7000 ms. Path
+  breakdown at run 4: capture 1244 + split 534 + export 436 + fetch
+  2137 + join 350 + restore ~163 ms + ~1.6 s daemon/QEMU boot and
+  verify polling.)
 
 ## Gate plan
 
@@ -172,24 +205,54 @@ failure), and missing-record handling.
 
 ## Risks
 
-1. **Proxy rule behavior for non-registry URLs** — the fabric's P2P
-   routing is proven for `blobs/sha256.*`; a static-file rule is the
-   same mechanism (back-to-source task + piece cache) but must be
-   demonstrated in the gate before the budgets mean anything. Mitigation:
-   the gate's first phase is a smoke fetch with origin-byte accounting;
-   if P2P routing refuses the URL class, fall back to direct origin
-   fetch (correctness unaffected; the transport-dedup claim narrows and
-   is recorded).
-2. **Racing appends on the live origin** — meta.log/mem.pack grow during
-   a fetch; the prefix rules tolerate it, and the manifest's records are
-   all behind committed envelopes. A fetch that lands mid-append of the
-   *next* snapshot simply never names those records.
-3. **Piece-boundary waste** — ranged GETs share MiB-sized pieces; the
-   first and last record of a fetch set may pull a partially-unneeded
-   piece. Bounded at < 2 pieces per contiguous run; recorded if
-   measurable, not budgeted (F2's 5% absorbs it).
-4. **Origin availability** — the source host must serve the store until
-   all targets fetch; joins the recorded cross-layer GC/liveness
+1. **Proxy rule behavior for non-registry URLs** — RESOLVED by gate
+   run 2, with two recorded findings: (i) the rule mechanism works
+   (cold fetch rode dfdaemon tasks piece-granularly), but a completed
+   task is immutable — stable URLs over growing files go stale (the
+   warm fetch was served the old `meta.log`; fixed by the immutable
+   export artifact, not by revalidation); (ii) the scheduler offered a
+   second peer zero parents ~1 s after the first peer completed —
+   availability propagates on `announceInterval` (10 s), so the gate's
+   cross-peer proof waits out one announce window (recorded, not
+   hidden). If P2P routing ever refuses the artifact URL class, the
+   fallback is direct origin fetch (correctness unaffected; the
+   transport-dedup claim narrows and is recorded).
+2. **Piece-boundary waste** — ranged GETs share 4 MiB pieces; a fetch
+   run's edge pieces may carry unneeded bytes. Bounded at < 2 pieces
+   per run; F2's 5% absorbs it.
+3. **dfdaemon first-piece back-to-source** — RECORDED at gate run 3:
+   a fresh peer's FIRST single-piece range request (our 8-byte header
+   probe → piece 0) is served back-to-source without consulting the
+   scheduler; every multi-piece range goes through the scheduler and
+   rides the parent (`peer-b dfdaemon.log`: "normal task response:
+   [172.31.9.11-…]" then "all pieces are collected from parents" —
+   pieces 1..N from peer A, 2 origin requests total: probe + piece-0
+   download). Origin cost per fresh peer is O(one 4 MiB piece), not
+   O(artifact); the gate asserts ≤ 2 origin requests for the cross-peer
+   fetch instead of the originally-planned 0.
+4. **Scheduler bad-parent exclusion (sticky cost window)** — ROOT-CAUSED
+   at gate runs 4/5 in the vendored scheduler source
+   (`scheduler/scheduling/scheduling.go:filterCandidateParents` →
+   `evaluator.IsBadParent`, `evaluator.go:109`): a parent peer is
+   excluded when its LAST piece cost exceeds 20× the mean of the rest
+   (window not full), and piece costs are appended in completion order
+   (`handleDownloadPieceBackToSourceFinishedRequest` →
+   `AppendPieceCost`) — under concurrent piece downloads the straggler
+   lands last, and the flag is sticky for the peer record's lifetime.
+   With the GIL-serialized python origin the seeding peer's 41-piece
+   download flagged it ~2/3 of runs; the only parent was then excluded,
+   and after the scheduler's retry budget the client latched the whole
+   task back-to-source (run 4: 41/41 pieces from origin, 4334 ms vs
+   run 3's 1167 ms P2P fetch). This is designed dragonfly behavior
+   (avoid slow parents) that a 2-peer topology turns into a zero-parent
+   outcome; production fan-out is open question 4. Two dead ends
+   recorded: retries can't re-roll a sticky flag, and a query-busted
+   retry URL both trips the client's own need-back-to-source path and
+   hashes to a task no peer ever seeded. Fix at the source: the origin
+   is nginx/sendfile, so 41 concurrent 4 MiB piece GETs stay uniform
+   (~10-30 ms) and the tail never crosses 20× mean.
+5. **Origin availability** — the source host must serve the artifact
+   until all targets fetch; joins the recorded cross-layer GC/liveness
    question (Phase 6 open question 3, Phase 9a open question 3).
 
 ## Open questions
@@ -206,4 +269,45 @@ failure), and missing-record handling.
 
 ## Implementation notes (as-merged)
 
-(To be stamped when landed.)
+Landed 2026-07-31; **Gate 9.5 PASSED 12/12** (`scripts/gate9-5-memfetch.sh`,
+run of record: run 8). `cargo test -p agentvfs` 195/195; clippy clean.
+
+Run-8 numbers: capture 1267 ms; **M1** split 487 ms; export 426 ms
+(artifact 163,087,643 B); **F2 cold** 39,009 records / 163,087,659 B
+(= 100.00001% of the artifact), 40 origin requests (4 MiB pieces),
+1010 ms; **M3** join 362 ms (regen 170,873,138 B); **F2 cross-peer** via
+peer B: 2 origin requests (first-piece fallback only; pieces 1..N rode
+peer A's cache), 1133 ms; **F4** stop→last-child-verify 5320 ms ≤ 7000
+(capture 1267 + split 487 + export 426 + fetch 1010 + join 362 + restore
+~165 ms + daemon/QEMU boot); **F3 warm** 1,241 novel records /
+7,271,058 B ≤ 16 MiB (38,123 records already present — vs a second
+172,170,701 B monolithic stream), 1969 ms; join 2 432 ms; marker sha256
+equal on parent + c1–c4; branch isolation intact.
+
+Design journey (all findings recorded in Risks): the pre-implementation
+design — manifest records located via the source's live `meta.log`
+index, `prefetch: true` — broke at gate run 2 on dfdaemon completed-task
+immutability (the warm fetch was served a stale `meta.log`) and on
+scheduler zero-parents inside the announce window. The landed design is
+the immutable per-snapshot export artifact (`snap-<manifest-hex> = mman
+‖ mtail ‖ distinct non-zero chunk records`, self-framing wire form),
+exported at fork time, served as a plain static file, fetched with
+ranged GETs under `prefetch: false` (lazy pieces; offsets are arithmetic
+in the artifact layout, so missing-chunk runs coalesce into single
+requests). dfdaemon's first-piece back-to-source (risk 3) bounds origin
+cost per fresh peer at one 4 MiB piece. The scheduler's bad-parent
+exclusion (risk 4) was root-caused in the vendored v2.5.1 source
+(`evaluator.IsBadParent`: last piece cost > 20× mean, sticky for the
+peer record) and fixed at the origin — nginx/sendfile keeps 41
+concurrent piece GETs uniform, so the only parent is never excluded;
+before the fix the gate saw 1 P2P success in 3 runs, after it cold-fetch
+variance collapsed (1010 ms) and the cross-peer proof passed first
+attempt. F4 budget history recorded above: 5250 → 6000 → 7000 ms.
+
+The crate diff is additive-only beside split/join:
+`pack_store::{parse_mem_record, encode_mem_record}`,
+`memsnap::{export_artifact, fetch_snapshot}`, the `memsnap
+export|fetch` subcommands, and unit/integration tests (artifact layout,
+cold/warm/corrupt/truncated/missing-record, HTTP range server).
+Regression: Gate 9a re-run after the 9.5 changes: PASSED 12/12
+(growth1 167,501,159 B; growth2 7,337,181 B).

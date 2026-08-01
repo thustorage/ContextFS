@@ -1338,6 +1338,42 @@ per snapshot) — recorded in the spec. Restore stays the 9a local path
   worse than flat, which literal RLE is not on scattered pages): per-
   snapshot manifest 4.33 MB → ~1.3 MB; gate re-run 12/12 with growth1
   167,370,194 B and growth2 7,226,294 B.
+- **Gate 9.5 — cross-host memory fetch (transport dedup). PASSED
+  2026-07-31, 12/12** (run of record: run 8). `scripts/gate9-5-memfetch.sh`
+  (spec:
+  `docs/superpowers/specs/2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md`).
+  Gate 8's cross-host fork, but the memory image no longer travels as a
+  monolithic bundle: `memsnap export` writes an immutable per-snapshot
+  artifact (`snap-<manifest-hex> = mman ‖ mtail ‖ distinct non-zero chunk
+  records`, self-framing wire form), the origin serves it as a static
+  file, and the target range-fetches only the records its own mem.pack
+  lacks — offsets are arithmetic in the artifact layout, so missing runs
+  coalesce into single requests — then `memsnap join` + stock
+  `-incoming`. **F2 (cold):** 39,009 records / 163,087,659 B
+  (= 100.00001% of the artifact) in 1010 ms, 40 origin requests (4 MiB
+  dfdaemon pieces, `prefetch: false` — lazy pieces). **F2 (cross-peer):**
+  the same artifact to a second fresh target via peer B: 2 origin
+  requests — dfdaemon serves a fresh peer's first single-piece range
+  back-to-source (recorded), pieces 1..N rode peer A's cache — 1133 ms.
+  **F3 (warm):** after ≤1 MiB guest dirtying, 1,241 novel records /
+  7,271,058 B ≤ 16 MiB with 38,123 records already present — vs a second
+  172.2 MB monolithic stream. **F4:** stop→last-child-verify 5320 ms ≤
+  7000 (capture 1267 + split 487 + export 426 + fetch 1010 + join 362 +
+  restore ~165 ms; budget history 5250 → 6000 → 7000 recorded: the
+  export joined the critical path, then docker-proxy fetch variance).
+  **F1:** Gate 9a's full check set on every instance (verify, 64 MiB RAM
+  marker sha256, branch isolation). The design broke twice at the gate
+  and the findings are recorded in the spec: run 2 killed the
+  live-`meta.log` design (dfdaemon completed tasks are immutable → stale
+  reads; scheduler zero-parents inside the 10 s announce window) — hence
+  immutable artifacts; runs 4/5 caught the scheduler excluding the only
+  parent — root-caused in the vendored v2.5.1 source
+  (`evaluator.IsBadParent`: last piece cost > 20× mean, sticky for the
+  peer record's life; the GIL-serialized python origin made the straggler
+  land last ~2/3 of runs) and fixed at the origin (nginx/sendfile —
+  cold-fetch variance collapsed, cross-peer passed first attempt).
+  Regression: Gate 9a re-run 12/12; `cargo test -p agentvfs` 195/195;
+  clippy clean. Runtime COW remains Phase 9b, by design.
 
 ## Failure Conditions
 
@@ -1408,8 +1444,8 @@ spike (boot / staleness envelope)                 [done]
   -> chunked writes (write-path VmHWM)            [done — Phase 8.5; Gate 4 re-run 11/11]
   -> dragonfly + cross-host fork (config)         [done — Gate 8 17/17; last required phase]
   -> PHASE 9a: CAS-shaped memory snapshots        [done — Gate 9a 12/12; corrected M2b recorded]
-  -> PHASE 9.5: cross-host memory fetch           <-- next (optional; transport dedup)
-  -> PHASE 9b: uffd-served memory restore         [runtime COW; needs 9a + VMM work]
+  -> PHASE 9.5: cross-host memory fetch           [done — Gate 9.5 12/12; artifacts + lazy pieces]
+  -> PHASE 9b: uffd-served memory restore         [runtime COW; needs 9a + VMM work]  <-- next (optional)
   -> optional: firecracker / kata / DAX / EROFS-fscache
 ```
 

@@ -11,12 +11,12 @@
 use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 
-use agentvfs::hash::{Hash, ZERO_HASH};
+use agentvfs::hash::{hash_to_hex, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    encode_manifest, zero_chunk_hash, BlockManifest, Manifest, MANIFEST_VERSION_BITMAP,
-    MANIFEST_VERSION_FC, PAGE_SIZE,
+    encode_manifest, export_artifact, fetch_prefix, zero_chunk_hash, BlockManifest, Manifest,
+    RangeSource, MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, PAGE_SIZE,
 };
-use agentvfs::memserve::{shared_chunks, LocalChunks};
+use agentvfs::memserve::{shared_chunks, FetchingChunks, LocalChunks, ServeFetchStats};
 use agentvfs::memserve_fc::{
     fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake, resolve_fault, send_handshake,
     serve_fc, FaultFill, RegionMapping, ROLE_BACKEND, ROLE_FIRECRACKER,
@@ -542,6 +542,319 @@ fn max_faults_bounds_the_serve() {
     drop(fc);
     unsafe {
         libc::close(uffd_fc);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9e: fetch-on-miss in the FC serve loop (memsnap serve --firecracker
+// --fetch). The serve resolves every non-zero chunk through the shared
+// resolver, so a local miss on EITHER stream (guest or backend) fetches the
+// coalesced missing run from the export artifact, verifies frame+checksum+
+// re-hash, adopts it, and serves — content is never fabricated. Spec:
+// docs/superpowers/specs/2026-08-02-agentvfs-phase9e-fc-cross-host-design.md
+// ---------------------------------------------------------------------------
+
+/// Origin store + FC manifest + exported artifact. Four slots:
+/// [0xAA, zero, 0xBB, 0xCC]; the mtail record is real (export reads it).
+fn fetch_fixture() -> (tempfile::TempDir, Hash, Manifest, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let ha = store.write_record(b"chunk", &chunk_body(0xAA)).expect("chunk A");
+    let hb = store.write_record(b"chunk", &chunk_body(0xBB)).expect("chunk B");
+    let hc = store.write_record(b"chunk", &chunk_body(0xCC)).expect("chunk C");
+    let vmstate = b"fc vmstate bytes (the mtail payload)";
+    let mut tbody = (vmstate.len() as u64).to_le_bytes().to_vec();
+    tbody.extend_from_slice(vmstate);
+    let tail_hash = store.write_record(b"mtail", &tbody).expect("mtail");
+    let m = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: (4 * PAGE) as u64,
+            page_hashes: vec![ha, zero_chunk_hash(), hb, hc],
+        }],
+        tail_hash,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&m).expect("encode");
+    let mh = store.write_record(b"mman", &mbody).expect("mman");
+    store.commit().expect("commit");
+    let art = format!("snap-{}", hash_to_hex(&mh));
+    let store = MemStore::open(dir.path()).expect("reopen");
+    let mut f = std::io::BufWriter::new(
+        std::fs::File::create(dir.path().join(&art)).expect("create artifact"),
+    );
+    export_artifact(&store, &mh, &mut f).expect("export");
+    (dir, mh, m, art)
+}
+
+fn fetch_target_store() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    dir
+}
+
+/// FS-backed RangeSource with call accounting (the 9.5/9.7 tests' shape).
+struct FsSource {
+    root: std::path::PathBuf,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RangeSource for FsSource {
+    fn get_all(&self, path: &str) -> agentvfs::Result<Vec<u8>> {
+        Ok(std::fs::read(self.root.join(path))?)
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let f = std::fs::File::open(self.root.join(path))?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+}
+
+/// Wait for the serve's listeners to exist (the other tests' pattern).
+fn wait_listeners(front: &std::path::Path, back: &std::path::Path) {
+    for _ in 0..100 {
+        if front.exists() && back.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("serve never bound its sockets");
+}
+
+/// Miss → ranged GET → verify → adopt → serve, through BOTH uffd streams:
+/// the backend-side fault drives the fetch (one fetch path shared by both
+/// streams), the firecracker-side fault then resolves locally, zero slots
+/// never fetch, and a second pre-warm on the adopted store is zero-network.
+#[test]
+fn serve_fc_fetches_on_miss_and_adopts() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let (origin, mh, _m_fixture, art) = fetch_fixture();
+    let target = fetch_target_store();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        calls: std::sync::Arc::clone(&calls),
+    };
+    // Pre-warm (the CLI's --fetch flow): manifest + tail through the source.
+    let mut tstore = MemStore::open(target.path()).expect("target open");
+    let (m, header_len, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
+    assert_eq!(m.version, MANIFEST_VERSION_FC);
+    assert_eq!(pre.records_fetched, 2, "mman + mtail");
+    let calls_prefix = calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(calls_prefix, 4, "prefix: hdr + mman + hdr + mtail");
+
+    let stats = std::sync::Arc::new(ServeFetchStats::default());
+    let fetching = FetchingChunks::new(
+        tstore,
+        src,
+        art.clone(),
+        &m,
+        header_len,
+        32,
+        std::sync::Arc::clone(&stats),
+        Box::new(|_| {}),
+    );
+    let chunks = shared_chunks(fetching);
+
+    let front_path = target.path().join("serve.front");
+    let back_path = target.path().join("serve.back");
+    let (fp, bp) = (front_path.clone(), back_path.clone());
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_fc(&m, &fp, &bp, chunks, None, &mut log).expect("serve")
+    });
+    wait_listeners(&front_path, &back_path);
+
+    let (memfd, map_fc, map_be) = memfd_shared(4);
+    let uffd_fc = register_uffd(map_fc as u64, 4 * PAGE as u64);
+    let uffd_be = register_uffd(map_be as u64, 4 * PAGE as u64);
+    let fc = UnixStream::connect(&front_path).expect("fc connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+    let be = UnixStream::connect(&back_path).expect("backend connect");
+    send_handshake(
+        &be,
+        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_be,
+    )
+    .expect("backend handshake");
+
+    // A BACKEND-side fault on slot 0 (locally missing): fetch the coalesced
+    // run [AA, BB, CC] in one ranged GET, verify, adopt, serve.
+    assert_eq!(rd(map_be, 0), 0xAA, "backend fault fetched and served");
+    let (rec, byt, bat, ret) = stats.snapshot();
+    assert_eq!((rec, bat, ret), (3, 1, 0), "one batch adopted all three chunks");
+    assert_eq!(byt, 3 * agentvfs::memsnap::CHUNK_RECORD_LEN);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed) - calls_prefix,
+        1,
+        "one ranged GET for the run"
+    );
+
+    // Firecracker-side fault: the chunk is local after adoption (no GET).
+    assert_eq!(rd(map_fc, 2 * PAGE), 0xBB, "adopted chunk serves locally");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed) - calls_prefix,
+        1
+    );
+    // Zero slot through the backend uffd: ZEROPAGE, never a fetch.
+    assert_eq!(rd(map_be, PAGE), 0, "zero slot");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed) - calls_prefix,
+        1
+    );
+
+    drop(fc);
+    drop(be);
+    let served = serve.join().expect("join");
+    assert_eq!(served.pages_served, 3);
+    assert_eq!(served.bytes_served, 3 * PAGE_SIZE);
+    assert!(served
+        .streams
+        .iter()
+        .any(|s| s.role == ROLE_BACKEND && s.faults == 2));
+    assert!(served
+        .streams
+        .iter()
+        .any(|s| s.role == ROLE_FIRECRACKER && s.faults == 1));
+
+    // The adoption claim: a second serve over the same store needs no
+    // network at all (pre-warm all-present, chunks local).
+    let mut tstore2 = MemStore::open(target.path()).expect("target reopen");
+    let src2 = FsSource {
+        root: origin.path().to_path_buf(),
+        calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let (_m2, _h2, pre2) = fetch_prefix(&mh, &art, &src2, &mut tstore2).expect("warm pre-warm");
+    assert_eq!(pre2.already_present, 2);
+    assert_eq!(src2.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    unsafe {
+        libc::close(uffd_fc);
+        libc::close(uffd_be);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::munmap(map_be as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+}
+
+/// Torn artifact: the prefix is intact (pre-warm succeeds) but a chunk
+/// record's bytes are flipped — the first fetch's re-hash verification
+/// fails, the serve dies LOUD (the whole serve_fc returns the error, the
+/// exact production death), and nothing is adopted. The blocked fault then
+/// resolves through the kernel's normal shmem path (zero fill) once the
+/// registration is gone — never fabricated snapshot content.
+#[test]
+fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let (origin, mh, m_fixture, art) = fetch_fixture();
+    // Flip one byte inside the first chunk record (past mman + mtail).
+    let art_path = origin.path().join(&art);
+    let mut bytes = std::fs::read(&art_path).expect("artifact");
+    let mlen = 16 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let tlen = 16 + u32::from_le_bytes(bytes[mlen + 4..mlen + 8].try_into().unwrap()) as usize;
+    let hdr_len = mlen + tlen;
+    bytes[hdr_len + 20] ^= 0xFF;
+    std::fs::write(&art_path, &bytes).expect("write torn artifact");
+
+    let target = fetch_target_store();
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let mut tstore = MemStore::open(target.path()).expect("target open");
+    let (m, header_len, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
+    assert_eq!(pre.records_fetched, 2, "the intact prefix still pre-warms");
+
+    let stats = std::sync::Arc::new(ServeFetchStats::default());
+    let fetching = FetchingChunks::new(
+        tstore,
+        src,
+        art.clone(),
+        &m,
+        header_len,
+        32,
+        std::sync::Arc::clone(&stats),
+        Box::new(|_| {}),
+    );
+    let chunks = shared_chunks(fetching);
+
+    let front_path = target.path().join("serve.front");
+    let back_path = target.path().join("serve.back");
+    let (fp, bp) = (front_path.clone(), back_path.clone());
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_fc(&m, &fp, &bp, chunks, None, &mut log)
+    });
+    wait_listeners(&front_path, &back_path);
+
+    let (memfd, map_fc, _map_be) = memfd_shared(4);
+    let uffd_fc = register_uffd(map_fc as u64, 4 * PAGE as u64);
+    let fc = UnixStream::connect(&front_path).expect("fc connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+
+    // Fault slot 0 (locally missing): the fetch's verification must fail.
+    let map_addr = map_fc as usize;
+    let reader = std::thread::spawn(move || rd(map_addr as *const u8, 0));
+    let outcome = serve.join().expect("serve thread");
+    let e = outcome.expect_err("the serve must die on the torn batch");
+    assert!(
+        e.to_string().contains("checksum mismatch"),
+        "loud verification failure (the record checksum catches the torn \
+         byte before the re-hash layer), got: {e}"
+    );
+    assert_eq!(
+        stats.snapshot(),
+        (0, 0, 0, 0),
+        "a rejected batch adopts and counts nothing"
+    );
+    // Nothing was adopted: the batch's commit never ran, so a reopen sees
+    // an empty index (the pre-warm itself commits only per successful
+    // batch — the uncommitted prefix died with the serve thread's store).
+    let check = MemStore::open(target.path()).expect("target reopen");
+    for h in &m_fixture.blocks[0].page_hashes {
+        if *h != zero_chunk_hash() {
+            assert!(!check.contains(h), "chunk {h} was never adopted");
+        }
+    }
+
+    // Release the blocked fault: the serve's stream drop closed its uffd
+    // dup; closing our reference ends the registration, and the pending
+    // shmem fault resolves via the kernel's normal path (zero fill — the
+    // 9d-documented unregistered behavior), NOT fabricated content.
+    unsafe { libc::close(uffd_fc) };
+    let got = reader.join().expect("reader unblocks");
+    assert_eq!(got, 0, "kernel zero fill after the registration ended");
+
+    drop(fc);
+    unsafe {
         libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
         libc::close(memfd);
     }

@@ -31,13 +31,18 @@
 //!             artifact (fetch-on-fault, coalesced --fetch-window
 //!             records, content-verified, adopted into the store);
 //!             prints FETCHED stats after SERVED
-//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once]
+//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N]
 //!          -> Phase 9d: the two-uffd handler — accept Firecracker's uffd
 //!             handshake on --sock and the vendored nydusd's cooperative
 //!             registration on --backend-sock, poll both, serve guest-RAM
 //!             faults from the CAS image (UFFDIO_COPY / UFFDIO_ZEROPAGE);
 //!             prints SERVED_PEER per-stream stats and SERVED totals when
-//!             every peer is gone (or after --count faults)
+//!             every peer is gone (or after --count faults). Phase 9e:
+//!             --fetch resolves local chunk misses against the remote
+//!             export artifact (pre-warm manifest+tail, then fetch-on-fault,
+//!             coalesced --fetch-window records, content-verified, adopted
+//!             into the store — one fetch path shared by both streams);
+//!             prints FETCHED stats after SERVED
 
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -63,7 +68,7 @@ fn usage() -> ! {
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
          \x20      memsnap serve <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>\n\
-         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once]"
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N]"
     );
     std::process::exit(2)
 }
@@ -172,9 +177,15 @@ fn fc_join_cmd(args: &[String]) -> Result<()> {
 
 /// Phase 9d serve: `memsnap serve --firecracker` — the two-uffd handler.
 /// Flag pairs in any order; --count/--once bound the serve for tests
-/// (default: until every established stream's peer is gone).
+/// (default: until every established stream's peer is gone). Phase 9e:
+/// --fetch pre-warms manifest+tail from the remote export artifact, then
+/// resolves every local chunk miss on fault through 9.7's fetching
+/// resolver (one fetch path shared by the firecracker and backend
+/// streams).
 fn fc_serve_cmd(args: &[String]) -> Result<()> {
     let (mut manifest, mut store, mut sock, mut backend_sock) = (None, None, None, None);
+    let (mut fetch, mut proxy) = (None, None);
+    let mut window = 32usize;
     let mut count: Option<u64> = None;
     let mut i = 3; // args[1] = "serve", args[2] = "--firecracker"
     while i < args.len() {
@@ -197,6 +208,20 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             }
             "--backend-sock" => {
                 backend_sock = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--fetch" => {
+                fetch = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--proxy" => {
+                proxy = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--fetch-window" => {
+                window = val(i)?
+                    .parse()
+                    .map_err(|_| fc_bad_usage("--fetch-window: not a number"))?;
                 i += 2;
             }
             "--count" => {
@@ -222,16 +247,65 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
     );
     let mhash = hex_to_hash_strict(&manifest)
         .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
-    let store = MemStore::open(&store)?;
-    let m = memserve_fc::load_fc_manifest(&store, &mhash)?;
-    let chunks = memserve::shared_chunks(memserve::LocalChunks::new(store));
+    let mut log = |line: &str| eprintln!("memsnap serve: {line}");
+    let (m, chunks, fetch_stats) = if let Some(url) = fetch {
+        let Some((base, name)) = url.rsplit_once('/') else {
+            return Err(fc_bad_usage("--fetch: artifact URL has no '/'"));
+        };
+        if name.is_empty() {
+            return Err(fc_bad_usage("--fetch: artifact URL ends in '/'"));
+        }
+        // A fresh target needs no preparation: a root that does not exist
+        // at all is created as a pack-layout store (an existing root keeps
+        // MemStore::open's layout guard).
+        if !store.exists() {
+            std::fs::create_dir_all(&store).map_err(CasError::Io)?;
+            std::fs::write(store.join("version"), b"2\n").map_err(CasError::Io)?;
+        }
+        let mut store = MemStore::open(&store)?;
+        let src = CurlSource {
+            base: base.to_string(),
+            proxy,
+        };
+        // Pre-warm: manifest + tail eagerly (the serve cannot map one
+        // fault without the manifest); chunks lazily, on fault.
+        let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
+        if m.version != agentvfs::memsnap::MANIFEST_VERSION_FC {
+            return Err(fc_bad_usage(
+                "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
+            ));
+        }
+        log(&format!(
+            "pre-warm: manifest+tail (fetched {} present {} bytes {})",
+            pre.records_fetched, pre.already_present, pre.bytes_fetched
+        ));
+        let stats = std::sync::Arc::new(memserve::ServeFetchStats::default());
+        let chunks = memserve::shared_chunks(memserve::FetchingChunks::new(
+            store,
+            src,
+            name.to_string(),
+            &m,
+            header_len,
+            window,
+            std::sync::Arc::clone(&stats),
+            Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
+        ));
+        (m, chunks, Some(stats))
+    } else {
+        if proxy.is_some() {
+            return Err(fc_bad_usage("--proxy requires --fetch"));
+        }
+        let store = MemStore::open(&store)?;
+        let m = memserve_fc::load_fc_manifest(&store, &mhash)?;
+        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None)
+    };
     let stats = memserve_fc::serve_fc(
         &m,
         &sock,
         &backend_sock,
         chunks,
         count,
-        &mut |line: &str| eprintln!("memsnap serve: {line}"),
+        &mut log,
     )?;
     for s in &stats.streams {
         println!(
@@ -243,6 +317,10 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
         "SERVED faults={} pages={} bytes={}",
         stats.faults, stats.pages_served, stats.bytes_served
     );
+    if let Some(fs) = fetch_stats {
+        let (records, bytes, batches, retries) = fs.snapshot();
+        println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
+    }
     Ok(())
 }
 

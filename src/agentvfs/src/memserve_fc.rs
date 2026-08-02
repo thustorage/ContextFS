@@ -37,6 +37,17 @@
 //! page and is skipped; a dead peer (handshake socket HUP, uffd HUP/EOF)
 //! ends only its stream. The loop exits when every established stream is
 //! dead, or after `--count` served faults.
+//!
+//! Phase 9e adds the cross-host half: chunk resolution rides the same
+//! `SharedChunks` indirection as 9.7's QEMU serve, so `memsnap serve
+//! --firecracker --fetch` swaps the `LocalChunks` resolver for
+//! `FetchingChunks` (local-first, fetch-on-miss from the remote export
+//! artifact, coalesced + verified + adopted, bounded retry then fatal) —
+//! ONE fetch path shared by the firecracker and backend streams (a
+//! backend DMA fault fetches exactly like a guest fault). No serve-loop
+//! change: `fill_fault` already resolves through the resolver; a fetch
+//! error is fatal to the serve, which stalls the guest. Spec:
+//! docs/superpowers/specs/2026-08-02-agentvfs-phase9e-fc-cross-host-design.md
 
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -416,16 +427,23 @@ struct Stream {
     /// Accepted handshake socket: kept only as the peer's liveness signal
     /// (the protocol is one-way; HUP == the peer process is gone).
     conn: UnixStream,
-    /// The peer's uffd (owned — closed when the stream ends).
+    /// The peer's uffd (owned — closed when the stream ends, on EVERY
+    /// path: a fatal serve error must not leak the registration, or a
+    /// fault already queued against it would wedge forever).
     uffd: RawFd,
     regions: Vec<RegionMapping>,
     stats: StreamStats,
 }
 
-impl Stream {
-    fn end(self) -> StreamStats {
+impl Drop for Stream {
+    fn drop(&mut self) {
         unsafe { libc::close(self.uffd) };
-        self.stats
+    }
+}
+
+impl Stream {
+    fn end(mut self) -> StreamStats {
+        std::mem::take(&mut self.stats)
     }
 }
 

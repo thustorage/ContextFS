@@ -8,8 +8,9 @@ use std::os::unix::fs::FileExt;
 
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    decode_manifest, encode_manifest, join_stream, split_stream, zero_chunk_hash, BlockManifest,
-    Manifest, MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    decode_manifest, encode_manifest, export_artifact, fetch_snapshot, join_stream, split_stream,
+    zero_chunk_hash, BlockManifest, Manifest, RangeSource, CHUNK_RECORD_LEN,
+    MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, FC_BLOCK_NAME};
 use agentvfs::object_store::ObjectStore;
@@ -305,6 +306,98 @@ fn qemu_and_firecracker_snapshots_coexist_in_one_store() {
         std::fs::read(&out).expect("regen bytes"),
         std::fs::read(&path).expect("original bytes")
     );
+}
+
+// -- Phase 9e: export → fetch → join round-trip on an FC manifest ----------------
+
+fn artifact_name(m: &Hash) -> String {
+    format!("snap-{}", hash_to_hex(m))
+}
+
+fn target_store() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    dir
+}
+
+/// FS-backed RangeSource with call accounting (the 9.5 tests' shape).
+struct FsSource {
+    root: std::path::PathBuf,
+    range_calls: std::cell::Cell<usize>,
+}
+
+impl RangeSource for FsSource {
+    fn get_all(&self, path: &str) -> agentvfs::Result<Vec<u8>> {
+        Ok(std::fs::read(self.root.join(path))?)
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        self.range_calls.set(self.range_calls.get() + 1);
+        let f = std::fs::File::open(self.root.join(path))?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+}
+
+/// The deferred split/join-author's test: the 9.5 artifact machinery
+/// (records, not stream formats) applies to a v3 FC manifest unchanged —
+/// export the FC snapshot, fetch it into an empty store through a
+/// RangeSource, and join_firecracker regenerates the original mem file.
+#[test]
+fn export_fetch_join_round_trip_on_an_fc_manifest() {
+    let (origin, _fs) = store();
+    let root = fs_root();
+    // 32 pages: 4 distinct non-zero chunks + one written-zero page
+    // (collapses) + holes.
+    let path = mem_file(
+        origin.path(),
+        "mem-x",
+        32,
+        &[(0, 0x11), (3, 0x33), (5, 0x00), (17, 0x77), (31, 0xEE)],
+    );
+    let m1 = fc_split(origin.path(), &path, root);
+
+    let mem = MemStore::open(origin.path()).expect("origin reopen");
+    let mut f = std::io::BufWriter::new(
+        std::fs::File::create(origin.path().join(artifact_name(&m1))).expect("create artifact"),
+    );
+    let exported = export_artifact(&mem, &m1, &mut f).expect("export");
+    drop(f);
+    // mman + mtail + 4 distinct chunk records (the artifact's arithmetic).
+    let mbody = mem.read_record(MMAN_TAG, &m1).expect("mman");
+    let m = decode_manifest(&mbody).expect("decode");
+    let tbody = mem.read_record(MTAIL_TAG, &m.tail_hash).expect("mtail");
+    let expect_len = (16 + 1 + 4 + mbody.len()) + (16 + 1 + 5 + tbody.len())
+        + 4 * CHUNK_RECORD_LEN as usize;
+    assert_eq!(exported as usize, expect_len);
+
+    // Cold fetch into an empty target store.
+    let target = target_store();
+    let mut tmem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: std::cell::Cell::new(0),
+    };
+    let stats = fetch_snapshot(&m1, &artifact_name(&m1), &src, &mut tmem).expect("cold fetch");
+    assert_eq!(stats.records_fetched, 6, "mman + mtail + 4 chunks");
+    assert_eq!(stats.already_present, 0);
+    // prefix probes (hdr, mman, hdr, mtail) + ONE coalesced chunk run.
+    assert_eq!(src.range_calls.get(), 5, "cold fetch must coalesce");
+
+    // join_firecracker from the fetched store reproduces the original mem
+    // file byte-for-byte (the deferred round-trip claim).
+    let out = target.path().join("mem-x.regen");
+    fc_join(target.path(), &m1, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("regen bytes"),
+        std::fs::read(&path).expect("original bytes"),
+        "fetched FC snapshot joins byte-equivalently"
+    );
+
+    // Warm fetch: every record already present, zero network moves.
+    let stats2 = fetch_snapshot(&m1, &artifact_name(&m1), &src, &mut tmem).expect("warm fetch");
+    assert_eq!(stats2.records_fetched, 0);
+    assert_eq!(stats2.already_present, 6);
 }
 
 // -- the QEMU side's minimal stream builders (8.2.2 framing) -------------------

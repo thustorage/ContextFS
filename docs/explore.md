@@ -1624,6 +1624,8 @@ spike (boot / staleness envelope)                 [done]
   -> PHASE 9b: uffd-served memory restore         [done — Gate 9b 12/12; ptrace-injected uffd]
   -> PHASE 9c: firecracker — Track A, new virtio-fs frontend device [done — Gate 9c 44/44;
      C1 budget corrected pre-run, stamped]
+  -> PHASE 9d: firecracker memory CAS + native uffd runtime COW [spec'd 2026-08-02;
+     unregistered-mapper hazard found in recon — spec'd fix covers 9b erratum]
   -> optional: kata / DAX / EROFS-fscache
 ```
 

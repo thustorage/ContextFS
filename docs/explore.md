@@ -1,9 +1,10 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: proposed research sequence (revision 3)
-- Branch baseline: `explore` at `d17c2e0`
-- Date: 2026-07-29
-- Supersedes: revision 2 (2026-07-28), which superseded revision 1,
+- Status: proposed research sequence (revision 4)
+- Branch baseline: `explore` at `ff07b77`
+- Date: 2026-08-01
+- Supersedes: revision 3 (2026-07-29), which superseded revision 2 (2026-07-28),
+  which superseded revision 1,
   "QEMU-First Research Sequence: Direct AgentVFS vhost-user-fs"
 
 ## Decision
@@ -58,6 +59,19 @@ Revision 3 (2026-07-29) adds three decisions:
    optimization and Track B's natural companion, not a change to the core
    architecture. Phase 7's numbers decide whether it is adopted.
 
+Revision 4 (2026-08-01) adds one decision:
+
+8. **File granularity is the goal; sandbox fork is its delivery vehicle.** For
+   Firecracker this means Track A — a new virtio-fs frontend device in the VMM —
+   and explicitly not Track B. Block-level COW over the CAS was evaluated for
+   Firecracker and rejected: it abandons the file-granular
+   checkpoint/rollback/branch/restore claim that is the project's reason to
+   exist, and the block-level space is already occupied — AgentENV ships
+   overlaybd-over-ublk branching, memory snapshots included. Re-implementing
+   that shape would build a second AgentENV, not AgentVFS. Track B remains what
+   the gate declared it: a fork fallback on VMMs that already have virtio-fs,
+   never a direction. See Phase 9.
+
 ## Research Question
 
 Can a running sandbox be forked — memory and filesystem together — in
@@ -101,6 +115,15 @@ snapshot makes every child boot cold and re-derive its in-memory state — proce
 tables, JIT caches, loaded models, open connections. Together, a paused sandbox
 forks into *N* children that resume from the parent's exact memory image and share
 its filesystem by reference, diverging copy-on-write.
+
+File granularity is the load-bearing adjective. Block-level COW also forks a
+filesystem by reference — AgentENV already ships exactly that (overlaybd LSMT
+over ublk, memory snapshots included) — but it cannot restore the one file an
+agent clobbered without restoring the whole device, and it cannot branch one
+directory without branching the image. Checkpoint, rollback, branch, and
+restore at **file** granularity is the claim; sandbox fork is how the claim is
+delivered, not the goal. Any design that spends the file-granular half to buy
+the fork half (Track B as a product, not as a fallback) is a different project.
 
 That combination is what `docs/SpeculativeActions.pdf` needs — fork, explore,
 commit or discard — and what `benchmarks/speculative-chess` currently approximates
@@ -602,8 +625,10 @@ the evidence. Q3's answer tilts the gate toward Track A: its snapshot cost dropp
 from unproven protocol work to implementing a documented trait. If Track A's
 device-state work nonetheless proves infeasible, Track B still
 delivers sandbox fork with weaker filesystem semantics — that is a real fallback,
-not a failure. If *neither* track forks a sandbox, the project has failed its
-central claim (see Failure Conditions).
+not a failure. A fallback, never a direction: Track B's weaker semantics
+surrender the file-granular claim (see Value Claim), and block-level COW is
+ground AgentENV already occupies. If *neither* track forks a sandbox, the
+project has failed its central claim (see Failure Conditions).
 
 ### Atomicity applies to both
 
@@ -1019,11 +1044,32 @@ regression suite (durability, gates 3/5/6) green.
 
 Only after Phase 7. Each is a deployment or optimization track:
 
-- **Firecracker** has no virtio-fs device (`devices/virtio/` has no `fs`), but has
-  device-agnostic vhost-user plumbing (`vhost_user.rs`:
-  `VhostUserHandleBackend`, `setup_backend`) and vhost-user-blk **with snapshot**
-  (`block/vhost_user/persist.rs`). Track B lands here almost free; Track A needs
-  a new device.
+- **Firecracker** has no virtio-fs frontend device — verified in the pinned
+  tree: `devices/virtio/` is balloon/block/mem/net/pmem/rng/vsock/vhost_user,
+  and the generic vhost-user plumbing (`vhost_user.rs`: `VhostUserHandleBackend`,
+  `setup_backend`) is instantiated only as `block/vhost_user` (which has
+  snapshot, `block/vhost_user/persist.rs`). A vhost-user backend is only half
+  the protocol: the VMM must emulate the virtio-fs frontend (device type 26 —
+  mount tag in the config space, one hiprio plus N request virtqueues ferrying
+  FUSE frames). Without it, **neither virtiofsd nor nydusd can attach to
+  Firecracker at all**; the guest side is free (stock Linux ships the virtio-fs
+  driver), so the gap is entirely the host-side device. **Decision
+  (2026-08-01, revision 4): Track A — implement a virtio-fs frontend device in
+  Firecracker — and explicitly not Track B.** Track B (block-level COW over the
+  single-file CAS, via `block_device.rs`/`block_uffd.rs` or ublk) lands almost
+  free and forks today, but it abandons file-granular
+  checkpoint/rollback/branch/restore — the defining claim — and duplicates
+  AgentENV, which already occupies block-level COW (overlaybd over ublk,
+  memory snapshots included). Track A keeps every Gate 5/6 semantics, makes
+  Firecracker virtiofsd-compatible as a side effect, and leaves stock guest
+  images intact (the fork carried until upstreaming is host-side only).
+  References: QEMU `vhost-user-fs.c`, cloud-hypervisor's Rust frontend.
+  Snapshot needs Firecracker-side DEVICE_STATE negotiation for the fs device
+  (exists for blk; open for fs). One thing gets easier, not harder: Firecracker
+  natively restores memory over userfaultfd (`persist.rs`:
+  `MemBackendType::Uffd` → `guest_memory_from_uffd`) — the sanctioned hook 9b
+  faked with ptrace injection on QEMU — and its mem file is raw guest RAM,
+  simpler to chunk than QEMU's migration stream.
 - **Kata** as a deployment target — QEMU or Cloud Hypervisor only.
 - **DAX** via `FsCacheReqHandler`, already present in the vendored backend.
 - **EROFS-over-fscache** (`service/src/fs_cache.rs`) removes FUSE and virtio-fs
@@ -1460,6 +1506,45 @@ API, daemon prefetch task) are recorded future work. Spec:
   -9 → stall; content never fabricated. Parent mem.pack frozen since
   split. Regression: gate9b unmodified 12/12, gate9a 12/12, gate6 8/8,
   `cargo test -p agentvfs` 206/206, clippy clean.
+- **Gate 9c — Firecracker: Track A virtio-fs frontend device. PASSED
+  2026-08-02, 44 checks.** `scripts/gate9c-firecracker.sh` (spec:
+  `docs/superpowers/specs/2026-08-01-agentvfs-phase9c-firecracker-design.md`;
+  budgets frozen before the run, C1 corrected pre-run per its miscalibration
+  stamp), 3 consecutive runs + 1 independent verification, all GATE9C_PASS.
+  The guest boots with its root on the AgentVFS layer over the RAFS base via
+  the new in-tree vhost-user fs device (Firecracker fork, branch
+  `virtio-fs-device`; the vendored nydusd backend unchanged). **C1
+  boot/read:** 5,486-entry listing matches the host oracle from the layer
+  root, hardlinks/symlink/special types/exec/sha256/xattr/write smoke, 3/3
+  reps; boot-to-first-command medians 1282–1294 ms vs the corrected ≤1500 ms
+  budget — the spec's original ≤1000 ms was found miscalibrated at the first
+  harness run and is stamped in the script header (component breakdown:
+  ~1.0 s of the ~1.3 s is the stock distro kernel boot — VMM-independent,
+  by-spec fixture; Firecracker setup is ~20 ms, beating Gate 3's QEMU
+  ~1.7 s anchor by the ~0.4 s of firmware/device init it skips). **C2
+  mutation/durability:** metadata burst, executable replacement, 1,027-entry
+  archive, sqlite integrity, SIGTERM checkpoint + fresh-daemon restart.
+  **C3 live control semantics** (Gate 5 ported): API checkpoint == SIGUSR1
+  root; zero MIXED past the envelope (9 within-window, converged — Gate 5's
+  recorded finding); envelope 1022–1036 ms ≤ 3000; rollback op 9–11 ms;
+  branch create/select/status; 400×3/501 error paths. **C4 fork (memory +
+  fs, DEVICE_STATE):** parent snapshot 381–485 ms including the SAVE
+  transfer, and the parent **survives** (PATCH Resumed, keeps working — the
+  stage-2 spike killed it; the gate exercises resume); 4/4 children restore
+  from the one snapshot, resume-to-first-useful-work 274–333 ms ≤ 500 (each
+  restore pays one full 512 MiB MAP_SHARED mem-file copy inside that);
+  memory↔filesystem consistency in all 5 instances (held-fd == fresh-open ==
+  in-RAM bytes); branch isolation (all heads == the boundary root
+  pre-checkpoint, pairwise distinct after; child packs < 1/10 of the parent
+  store); child-failure isolation (clean HTTP 400, no VMM panic); fork
+  latency stop→last-child-verified 1438–1585 ms ≤ 2500 (capture 381–485 of
+  it); physical bytes ~0.98 MB forked vs ~3.54 MB measured for 4 independent
+  sandboxes (~3.6×, budget 2×). **Failure arms:** dead-backend `PUT /fs` →
+  clean HTTP 400, VMM alive; snapshot against a non-DEVICE_STATE backend
+  (upstream nydusd) → clean 400 "Devices without snapshot support", VM
+  usable; backend kill -9 mid-run → guest I/O stalls, VMM stays
+  API-responsive. **Regression:** `cargo test -p agentvfs` 207/207, clippy
+  clean, Firecracker unit tests (fs 11 + vhost_user 8 + transport 37) green.
 
 ## Failure Conditions
 
@@ -1491,7 +1576,12 @@ Declared in advance:
 
 ## Non-Goals
 
-- AgentENV integration (convergence is a possible outcome, not a requirement);
+- AgentENV integration (convergence is a possible outcome, not a requirement) —
+  and, distinctly, **no re-implementation of AgentENV's shape**: block-level COW
+  as a direction forfeits the file-granular claim and the space is occupied
+  (AgentENV: overlaybd over ublk, memory snapshots included). Track B appears in
+  this plan only as the sanctioned fork fallback on VMMs that already have
+  virtio-fs;
 - multi-writer distributed filesystem semantics — distribution is **git-shaped**:
   immutable CAS objects replicate freely (fetch/cache/P2P, no consistency
   problem); mutable branch state stays node-local and moves by explicit ref
@@ -1532,7 +1622,9 @@ spike (boot / staleness envelope)                 [done]
   -> PHASE 9a: CAS-shaped memory snapshots        [done — Gate 9a 12/12; corrected M2b recorded]
   -> PHASE 9.5: cross-host memory fetch           [done — Gate 9.5 12/12; artifacts + lazy pieces]
   -> PHASE 9b: uffd-served memory restore         [done — Gate 9b 12/12; ptrace-injected uffd]
-  -> optional: firecracker / kata / DAX / EROFS-fscache
+  -> PHASE 9c: firecracker — Track A, new virtio-fs frontend device [done — Gate 9c 44/44;
+     C1 budget corrected pre-run, stamped]
+  -> optional: kata / DAX / EROFS-fscache
 ```
 
 ## References

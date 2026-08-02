@@ -529,6 +529,10 @@ impl ChunkedStage {
 struct DirHandle {
     node: u64,
     /// Merged child list built once at opendir; cookies are indices + 1.
+    /// Every entry's nodeid carries one open-handle ref for the handle's
+    /// lifetime (taken at opendir, dropped at releasedir), so paginated
+    /// readdir/readdirplus can never resume into an evicted nodeid; the refs
+    /// ride this serde state inside each node's `open_handles`.
     entries: Vec<DirSnapEntry>,
 }
 
@@ -3925,6 +3929,19 @@ impl FileSystem for AgentVfs {
         // mutation serves stale directory contents — standard FUSE directory
         // semantics, bounded by revalidation on the next opendir.
         let entries = self.dir_snapshot(&node)?;
+        // Pin every snapshot nodeid for the handle's lifetime. The snapshot
+        // is consulted across arbitrarily many paginated readdir/readdirplus
+        // calls, and readdirplus's buffer-full path forgets the transient
+        // lookup ref it took on the unconsumed entry — for a snapshot-only
+        // node (no kernel refs) that forget drains nlookup to 0 and evicts
+        // it, and the resumed call silently skips the dead nodeid: one entry
+        // lost per page boundary. The pins are open-handle refs, not lookup
+        // refs, so the kernel's forget accounting is untouched; releasedir
+        // drops them. Duplicate nodeids (hardlinks in one dir) pin once per
+        // entry and unpin once per entry — balanced.
+        for e in &entries {
+            self.table.open_handle(e.nodeid);
+        }
         let id = {
             let mut handles = self.handles_lock();
             let id = handles.alloc();
@@ -4050,6 +4067,11 @@ impl FileSystem for AgentVfs {
             handles.dirs.remove(&handle)
         };
         if let Some(dh) = taken {
+            // Drop the snapshot pins taken at opendir (one per entry), then
+            // the handle's own ref on the dir node.
+            for e in &dh.entries {
+                self.table.close_handle(e.nodeid);
+            }
             self.table.close_handle(dh.node);
         }
         Ok(())

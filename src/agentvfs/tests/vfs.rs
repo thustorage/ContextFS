@@ -574,6 +574,57 @@ fn readdir_merged_and_cookies() {
 }
 
 #[test]
+fn readdirplus_pagination_never_drops_boundary_entries() {
+    // The guest kernel serves getdents via READDIRPLUS with a bounded buffer
+    // and resumes from the last consumed cookie. The first entry that does
+    // not fit takes the buffer-full path: readdirplus holds only a transient
+    // ref on it, which it forgets again. Without the opendir snapshot pin
+    // that forget evicted the (ref-less) snapshot node, and the resumed call
+    // silently skipped the dead nodeid — one entry lost per page boundary
+    // (the gate9c 4-entry drop over the workbench rootfs). Drain the root
+    // one entry per page: every boundary must still deliver its entry.
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let (h, _) = fs.opendir(&c, ROOT_ID, 0).unwrap();
+    let h = h.unwrap();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut plus_refs: Vec<(u64, u64)> = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut batch: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+        fs.readdirplus(&c, ROOT_ID, h, 0, offset, &mut |de: DirEntry, e: Entry| {
+            if batch.len() == 1 {
+                return Ok(0); // buffer full: not consumed
+            }
+            batch.push((de.name.to_vec(), de.offset, e.inode));
+            Ok(1)
+        })
+        .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        offset = batch.last().unwrap().1;
+        for (name, _, ino) in batch {
+            seen.push(name);
+            plus_refs.push((ino, 1));
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        entry_names(&dir_entries(&fs, "/").unwrap()),
+        "paged readdirplus must not drop boundary entries"
+    );
+    // Kernel protocol: one forget per consumed plus entry; releasedir drops
+    // the snapshot pins. Everything but the root must drain out of the table.
+    fs.batch_forget(&c, plus_refs);
+    fs.releasedir(&c, ROOT_ID, 0, h).unwrap();
+    for n in fs.inode_table().snapshot_all() {
+        assert_eq!(n.id, ROOT_ID, "snapshot pins leak past releasedir: {n:?}");
+    }
+}
+
+#[test]
 fn readdirplus_takes_refs_plain_readdir_does_not() {
     let (_t, fs) = mount("main");
     let c = ctx();

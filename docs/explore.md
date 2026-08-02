@@ -1071,19 +1071,35 @@ Only after Phase 7. Each is a deployment or optimization track:
   faked with ptrace injection on QEMU — and its mem file is raw guest RAM,
   simpler to chunk than QEMU's migration stream.
 - **Kata** as a deployment target — QEMU or Cloud Hypervisor only.
-- **DAX** via `FsCacheReqHandler`, already present in the vendored backend.
-- **EROFS-over-fscache** (`service/src/fs_cache.rs`) removes FUSE and virtio-fs
-  from the *base* read path entirely: the guest mounts the image with the
-  in-kernel EROFS driver and a userspace daemon services cache misses over
-  `/dev/cachefiles` (fscache on-demand mode; guest kernel ≥ 5.19). The guest
-  stack is kernel overlayfs — lower = EROFS (lazy), upper = AgentVFS over
-  virtio-fs — so the writable branchable layer is unchanged; only the immutable
-  base bypasses the backend. Adopt if Phase 7 shows the base read path blows
-  the budget; the costs are a second mount stack in the guest, the kernel
-  floor, and loss of backend visibility into base reads. It is also Track B's
-  natural companion: RAFSv6-as-block plus uffd (`block_device.rs` /
-  `block_uffd.rs`) *is* EROFS on-demand loading with the fetch served
-  host-side, and it pairs with the single-file CAS for the writable half.
+- **DAX** — correction (2026-08-02): `FsCacheReqHandler` is fuse-backend-rs's
+  DAX-window map/unmap hook only, and the vendored nydusd passes `None` for
+  it (`nydusd/src/virtiofs.rs:339`). DAX is unwired on **both** VMMs; both
+  already run the same no-DAX path, measured at page-cache speed warm
+  (Gate 7 C2).
+- **EROFS-over-fscache** — analyzed 2026-08-02
+  (`docs/erofs-fscache-analysis.md`); **the parked decision stands**, for
+  sharper reasons than it was parked with. The projected win is cold-path,
+  metadata-dominated (readdir/lookup/stat approaching native after one
+  bootstrap fetch; maybe 100–300 ms of boot; nothing warm — Gate 7 already
+  measured page-cache speed). The cost is three pieces of new machinery,
+  each verified: (1) a **custom guest kernel** — Ubuntu 6.17 ships neither
+  `CONFIG_CACHEFILES_ONDEMAND` nor `CONFIG_EROFS_FS_ONDEMAND`, so `bind
+  ondemand` is rejected outright, breaking the stock-kernel fixture every
+  gate relies on; (2) a **guest-resident cachefiles daemon + a data
+  channel no VMM provides** — the on-demand protocol is a same-kernel ABI,
+  the guest's `/dev/cachefiles` fd is guest-kernel-only, neither QEMU's
+  virtio-fs nor the Firecracker device carries cachefiles messages, and
+  the vendored `FsCacheHandler` hardcodes `/dev/cachefiles`
+  (`singleton.rs:144`), so it is host-side-only as written; (3) a
+  **delta-only rewrite** of the layer's overlay semantics — AgentVFS
+  always exports the full merged tree (WorkingTree → `RafsSuper`), which
+  as an overlayfs upper would shadow the EROFS lower entirely. If a future
+  gate puts the base read path over budget, evaluate first: EROFS-
+  backed-by-file over a raw virtio-fs export (stock kernel —
+  `CONFIG_EROFS_FS_BACKED_BY_FILE=y`; no guest daemon), then vendored
+  `nydusd nbd` + guest `nbd.ko` (host-side daemon, stock kernel); full
+  fscache only if both fail. The Track B companion note (RAFSv6-as-block
+  plus uffd) stands as written.
 
 ### Phase 9a — Optional: CAS-Shaped Memory Snapshots (recording)
 
@@ -1586,6 +1602,41 @@ API, daemon prefetch task) are recorded future work. Spec:
   `cargo test -p agentvfs` 222/222, clippy clean, Firecracker unit
   scopes green (the 5 tap-EPERM persist failures are the named
   environmental set).
+- **Gate 9e — Firecracker cross-host serve (9.7 × 9c/9d). PASSED
+  2026-08-02, 20/20.** `scripts/gate9e-fc-crosshost.sh` (spec:
+  `docs/superpowers/specs/2026-08-02-agentvfs-phase9e-fc-cross-host-design.md`;
+  budgets frozen in the header from warmup evidence before the counted
+  runs — one environmental flake inside gate9c's own pin stamped, not
+  retconned), 3 consecutive runs + 1 independent verification, all
+  GATE9E_PASS. `memsnap serve --firecracker --fetch` puts 9.7's
+  fault-driven fetch on the second VMM with **no serve-loop change**:
+  the FC serve already resolved chunks through 9.7's `ChunkSource`
+  indirection, so `--fetch` pre-warms manifest+tail through the dfdaemon
+  proxy, then every local chunk miss — guest fault or backend DMA fault,
+  one fetch path — pulls the coalesced run (window 32) from the origin's
+  immutable export artifact, verifies frame+checksum+re-hash, adopts,
+  serves. **Cold arm:** a child on a fresh "remote host" (empty memory
+  store, own dfdaemon) resumes through the fabric in 6,905–7,157 ms ≤
+  15,000 (loopback-stamped; ~310 ms warm), fetching 27.5–28.4 MB of the
+  ~127 MB artifact (~22 %) across ~700 coalesced batch GETs; origin saw
+  24–26 /snap- requests ≤ 48 (piece-granular); memory↔filesystem
+  consistency and branch isolation on the remote child (9c C4's shape).
+  **Warm arm:** same-store re-serve fetched 41/0/0/0 records ≤ 2 % of
+  cold, pre-warm all-present. **Cross-peer:** 24–26 origin requests >
+  2 — measurably back-to-source, the recorded MIN_PIECE_LENGTH finding
+  holding on the FC form. **Failure arms:** proxy kill → 3 bounded
+  retries then loud serve death (exit 1) + stalled guest; serve kill -9
+  → stall, VMM alive; torn artifact (prefix intact, every chunk record
+  flipped) → first fetch dies on checksum verification, zero adopted,
+  guest never verifies — content never fabricated. **Regression:** gate9d
+  43/43, gate9c 44/44, `cargo test -p agentvfs` 225/225 (3 new tests:
+  the deferred export→fetch→join round-trip on an FC manifest, and
+  fetch-on-miss + torn-artifact in the FC serve loop), clippy clean, FC
+  unit scopes green. Landing detail: the run-3 serve-death flake is
+  stamped in the spec with its evidence limits (cause not pinned;
+  abort paths now dump the serve log); the verification run caught and
+  fixed a pipefail/set -e landmine in the harness's zero-batch
+  accounting path.
 
 ## Failure Conditions
 
@@ -1667,6 +1718,8 @@ spike (boot / staleness envelope)                 [done]
      C1 budget corrected pre-run, stamped]
   -> PHASE 9d: firecracker memory CAS + native uffd runtime COW [done — Gate 9d 43/43;
      hazard arm: FC device-death + QEMU content-corruption, both fixed on both VMMs]
+  -> PHASE 9e: firecracker cross-host serve (9.7 x 9c/9d) [done — Gate 9e 20/20;
+     fault-driven memory fetch on the second VMM, no serve-loop change]
   -> optional: kata / DAX / EROFS-fscache
 ```
 

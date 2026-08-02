@@ -1076,9 +1076,9 @@ Only after Phase 7. Each is a deployment or optimization track:
   it (`nydusd/src/virtiofs.rs:339`). DAX is unwired on **both** VMMs; both
   already run the same no-DAX path, measured at page-cache speed warm
   (Gate 7 C2).
-- **EROFS-over-fscache** — analyzed 2026-08-02
-  (`docs/erofs-fscache-analysis.md`); **the parked decision stands**, for
-  sharper reasons than it was parked with. The projected win is cold-path,
+- **EROFS (fscache and plain)** — analyzed 2026-08-02
+  (`docs/erofs-analysis.md`); **not adopted in any form — the current
+  design is kept**. The projected win was cold-path,
   metadata-dominated (readdir/lookup/stat approaching native after one
   bootstrap fetch; maybe 100–300 ms of boot; nothing warm — Gate 7 already
   measured page-cache speed). The cost is three pieces of new machinery,
@@ -1093,13 +1093,17 @@ Only after Phase 7. Each is a deployment or optimization track:
   (`singleton.rs:144`), so it is host-side-only as written; (3) a
   **delta-only rewrite** of the layer's overlay semantics — AgentVFS
   always exports the full merged tree (WorkingTree → `RafsSuper`), which
-  as an overlayfs upper would shadow the EROFS lower entirely. If a future
-  gate puts the base read path over budget, evaluate first: EROFS-
-  backed-by-file over a raw virtio-fs export (stock kernel —
-  `CONFIG_EROFS_FS_BACKED_BY_FILE=y`; no guest daemon), then vendored
-  `nydusd nbd` + guest `nbd.ko` (host-side daemon, stock kernel); full
-  fscache only if both fail. The Track B companion note (RAFSv6-as-block
-  plus uffd) stands as written.
+  as an overlayfs upper would shadow the EROFS lower entirely.
+  **Decision (2026-08-02): EROFS is not adopted in any form** — the
+  current design is kept. The EROFS-only analysis
+  (`docs/erofs-analysis.md`) showed every guest-visible placement
+  still pays the delta-only layer rewrite, and the host-side placement
+  buys nothing measured, for a cold-path-only win no gate calls for
+  (Gate 7 7/7; Gate 9c boot dominated by kernel init). Environment
+  correction preserved: stock Ubuntu 6.17 generic has no `CONFIG_NBD`
+  and no `CONFIG_BLK_DEV_UBLK`. The Track B companion note
+  (RAFSv6-as-block plus uffd) stands as written, and decision 8's line
+  is untouched.
 
 ### Phase 9a — Optional: CAS-Shaped Memory Snapshots (recording)
 

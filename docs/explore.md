@@ -1545,6 +1545,47 @@ API, daemon prefetch task) are recorded future work. Spec:
   usable; backend kill -9 mid-run → guest I/O stalls, VMM stays
   API-responsive. **Regression:** `cargo test -p agentvfs` 207/207, clippy
   clean, Firecracker unit tests (fs 11 + vhost_user 8 + transport 37) green.
+- **Gate 9d — Firecracker memory CAS + runtime COW. PASSED 2026-08-02,
+  43/43.** `scripts/gate9d-fc-memcow.sh` (spec:
+  `docs/superpowers/specs/2026-08-02-agentvfs-phase9d-fc-memory-cas-design.md`;
+  budgets frozen in the header from warmup evidence before the counted
+  runs — no miscalibrations), 3 consecutive runs + 1 independent
+  verification, all GATE9D_PASS. **D1:** a 512 MiB Full snapshot splits in
+  832–886 ms; mem.pack growth ~95.9 MB vs 536.9 MB raw (zero-collapse +
+  dedup). **D2:** the join-regenerated mem file restores eagerly and
+  passes Gate 9c's C1 set. **D3 lazy restore:** resume-to-first-useful-
+  work medians 157–176 ms, **beating Gate 9c's eager 274–333 ms** (no
+  512 MiB copy per child); ~16.8 MB served per child on demand. **D4,
+  the hazard arm — the phase's load-bearing finding:** with the backend's
+  cooperative registration unset, the unregistered-mapper hazard is real
+  on both VMMs but manifests differently. On **Firecracker** the fs
+  device DIES: the backend's restore-time ring access zero-instantiates
+  the avail-ring page (an unregistered shmem read fault *allocates* a
+  zero folio on this path), destroying the snapshot's `used_event` so
+  the guest never kicks again — total device death, diagnosed live
+  (vCPU in `handle_userfault`, guest in `request_wait_answer`). On
+  **QEMU** (stock 9b — the erratum) the guest's ring touch IS served by
+  the injected registration, so the device survives and the predicted
+  content corruption appears: the pre-snapshot write buffer reads back
+  as zeros, the live-heap canary is zeroed, the writeback page is
+  zeroed. With the VMM-agnostic marked block set, both VMMs are exact.
+  (Exposing the hazard deterministically needed O_DIRECT: the AgentVfs
+  layer offers no DIRECT_IO, so buffered I/O never pins user pages for
+  backend DMA.) **D5 fork parity, lazy:** N=4 children, memory↔filesystem
+  consistency on all 5 instances, branch isolation, child-failure
+  isolation; fork 3183–3224 ms stop→last-child-verified (budget 4000 —
+  the window now carries the ~840 ms split and the 4 serve+daemon
+  starts ~1.25 s, where Gate 9c's eager 1438–1585 ms paid a 512 MiB
+  copy per child instead); per-child resume ≤254 ms (budget 400);
+  physical bytes: fs side 952–962 KB vs 3.52–3.55 MB independent (3.6×),
+  plus ~94.4 MB one-time mem.pack growth vs 4×536.9 MB of raw dumps.
+  **Failure arms:** serve socket missing with the env key set → daemon
+  fails loud at activation, no panic; serve killed mid-run → guest
+  stalls, no fabricated content; corrupt manifests rejected loudly.
+  **Regression:** gate9c 44/44, gate9b 12/12, gate9a 12/12,
+  `cargo test -p agentvfs` 222/222, clippy clean, Firecracker unit
+  scopes green (the 5 tap-EPERM persist failures are the named
+  environmental set).
 
 ## Failure Conditions
 
@@ -1624,8 +1665,8 @@ spike (boot / staleness envelope)                 [done]
   -> PHASE 9b: uffd-served memory restore         [done — Gate 9b 12/12; ptrace-injected uffd]
   -> PHASE 9c: firecracker — Track A, new virtio-fs frontend device [done — Gate 9c 44/44;
      C1 budget corrected pre-run, stamped]
-  -> PHASE 9d: firecracker memory CAS + native uffd runtime COW [spec'd 2026-08-02;
-     unregistered-mapper hazard found in recon — spec'd fix covers 9b erratum]
+  -> PHASE 9d: firecracker memory CAS + native uffd runtime COW [done — Gate 9d 43/43;
+     hazard arm: FC device-death + QEMU content-corruption, both fixed on both VMMs]
   -> optional: kata / DAX / EROFS-fscache
 ```
 

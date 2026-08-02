@@ -1,6 +1,10 @@
 # AgentVFS Phase 9d: Firecracker Memory CAS — Raw-RAM Chunking + Native uffd Runtime COW
 
-- Status: **proposed** (budgets to be frozen before the first gate run)
+- Status: **landed 2026-08-02 — GATE9D_PASS 43/43** (3 consecutive runs + 1
+  independent verification, all green; regression: gate9c 44/44, gate9b
+  12/12, gate9a 12/12, `cargo test -p agentvfs` 222/222, clippy clean,
+  Firecracker unit scopes green). Budgets frozen from warmup evidence
+  before the counted runs; no miscalibrations.
 - Date: 2026-08-02
 - Parent: `docs/explore.md` Phase 9 (revision 4) and the Phase 9c spec
 - Builds on: Phase 9a (mem.pack, manifests, split/join), Phase 9b (uffd-served
@@ -210,4 +214,86 @@ verification, budgets frozen before the first counted run.
 
 ## Implementation notes
 
-(to be filled during landing, per house convention)
+**Split/join (sections 1–2)** landed first (uncommitted working tree):
+`src/agentvfs/src/memsnap_fc.rs` + `src/agentvfs/tests/memsnap_fc.rs` and
+the `memsnap split/join --firecracker` CLI arms.
+
+**Serve + cooperative registration (sections 3–4), landed 2026-08-02,
+uncommitted working trees.**
+
+- `memsnap serve --firecracker` lives in `src/agentvfs/src/memserve_fc.rs`
+  (new module; CLI arm in `src/agentvfs/src/bin/memsnap.rs`):
+  `--manifest <hex> --store <dir> --sock <uds> --backend-sock <uds>
+  [--count N|--once]`. One poll loop over both uffds; the handshake is
+  the Firecracker bare JSON array + SCM_RIGHTS for BOTH peers (recv/send
+  lifted from the vendored `block_uffd.rs` without the sendfd dependency;
+  the Zerocopy policy was NOT lifted — Firecracker never reads the
+  socket). The nydusd handoff deliberately reuses the Firecracker
+  descriptor shape, so there is one parse path (`parse_regions`).
+  Design deviation from section 3/4's "handler hands its uffd fd to
+  nydusd": registration is caller-local, so the final shape is inverted —
+  nydusd creates its OWN uffd via /dev/userfaultfd, registers its
+  mem-table VMAs, and hands THAT fd + descriptors to the serve (the brief
+  for the landing corrected the spec text; functionally identical: both
+  mappers' faults funnel to the same CAS-serving handler).
+- The vendored nydusd marked block is in `nydusd/src/virtiofs.rs`
+  (`update_memory`, i.e. inside SET_MEM_TABLE — before
+  SET_VRING_ENABLE(1)): env key `AGENTVFS_MEMSERVE_SOCK`; absent → fully
+  inert (Gate 9c re-run 13/13); set → connect, create uffd, UFFDIO_API,
+  register every mem-table VMA (missing mode; COPY+ZEROPAGE verified per
+  range), send fd + descriptors in one sendmsg; any failure → daemon
+  exits(1) loudly. Sync checker green; README inventory updated.
+- Unit tests: `src/agentvfs/tests/memserve_fc.rs` (10: handshake parse
+  both shapes + rejections, socket round-trip, pre-handshake EOF,
+  slot/zero-vs-copy resolution, wrong-version rejection, fd-loss stream
+  semantics, a hermetic two-uffd/one-memfd end-to-end incl. a
+  backend-first write, `--count` bound) and the nydusd inert-by-default
+  test in the marked block. `cargo test -p agentvfs` 222/222,
+  clippy `--workspace --locked -- -D warnings` green (2 known vendored
+  warnings).
+- Spike: `scripts/spike/gate9d-serve-smoke.sh` (OUT=/tmp/p9d-serve) —
+  12/12 PASS first run: 512 MiB mem file split to a 94.5 MB mem.pack;
+  lazy child served **4,162 pages / 17,047,552 B** total (firecracker
+  stream 4,160 + backend stream 2 — the backend faults are FUSE-response
+  DMA into not-yet-populated guest pages, i.e. the hazard path engaged
+  and served correctly); child's RAM-pattern sha256 == parent's;
+  post-restore write reached the store; clean reboot.
+- D4 note for the gate harness: the unset-`AGENTVFS_MEMSERVE_SOCK` arm
+  needs the spec's deterministic guest workload (pre-snapshot dirty FUSE
+  write flushed post-restore; FUSE read into a buffer page-sharing live
+  heap) — the smoke's workload proves engagement, not detection.
+
+**Gate 9d (PASSED 2026-08-02, 43/43 — 3 consecutive runs + 1 independent
+verification):** `scripts/gate9d-fc-memcow.sh` (the `hazard_probe` static
+helper is embedded as a heredoc; ~4–6 min per run; transcripts
+`/tmp/p9d-gate-run{1,2,3,verify}.log`). Budgets frozen in the header from
+warmup evidence before the counted runs; no miscalibrations. D1 split
+832–886 ms, growth ~95.9 MB vs 536.9 MB raw; D3 resume medians 157–176 ms
+(beats Gate 9c's eager 274–333 — no 512 MiB copy per child), ~16.8 MB
+served per child; D5 fork 3183–3224 ms (the window now carries the
+~840 ms split + 4 serve/daemon starts ~1.25 s — honestly slower than
+Gate 9c's eager 1438–1585 ms, which paid the per-child copy instead),
+per-child resume ≤254 ms, fs bytes 952–962 KB vs 3.52–3.55 MB
+independent plus ~94.4 MB one-time mem.pack growth. **The D4 verdict
+refines the spec's hazard framing with evidence:** the deterministic
+probe (O_DIRECT — required, since the AgentVfs layer offers no
+DIRECT_IO and buffered I/O never pins user pages for backend DMA)
+showed the hazard's PRIMARY Firecracker manifestation is not content
+corruption but **total fs-device death**: the backend's restore-time
+ring access zero-instantiates the avail-ring page (an unregistered
+shmem read fault *allocates* a zero folio on this path — linux
+`mm/shmem.c`), destroying the snapshot's `used_event` so the guest
+never kicks again (vCPU in `handle_userfault`, guest in
+`request_wait_answer`). On QEMU (stock 9b) the guest's ring touch IS
+served by the injected registration, so the device survives and the
+predicted content corruption appears — **the 9b erratum is confirmed,
+not hypothetical**: pre-snapshot write buffer read back as zeros
+(`D4A_FILE_CORRUPT`), live-heap canary zeroed, writeback page zeroed.
+With the marked block set, both VMMs are exact on every run. Failure-arm
+nuance recorded: `PUT /snapshot/load` returns HTTP 204 with a dead
+backend socket (vhost-user `SET_MEM_TABLE` carries no reply-ack) — the
+load "succeeds" and the fs device is functionally dead; the F1 check
+asserts the daemon's loud activation failure + stalled guest I/O + no
+VMM panic. Regression: gate9c 44/44, gate9b 12/12, gate9a 12/12,
+`cargo test -p agentvfs` 222/222, clippy clean, FC unit scopes green
+(the 5 tap-EPERM persist failures are the named environmental set).

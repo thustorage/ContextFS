@@ -6,9 +6,17 @@
 //!
 //! usage: memsnap split <vmstate> <store-root>
 //!          -> prints the snapshot's manifest hash (hex) on stdout
+//!        memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none>
+//!          -> Phase 9d: split a raw Firecracker mem file (headerless guest
+//!             RAM) into the store; prints the manifest hash. --fs-root
+//!             names the paired FS tree; 'none' records an explicit
+//!             unpaired snapshot
 //!        memsnap join [--light <lazy-block>] <manifest-hex> <store-root> <out-stream>
 //!          -> writes the regenerated migration stream (--light: page-less,
 //!             for the Phase 9b uffd-served restore)
+//!        memsnap join --firecracker --manifest <hex> --store <dir> --out <path>
+//!          -> Phase 9d: regenerate a byte-equivalent mem file (zero slots
+//!             stay holes) for the stock File-backend restore
 //!        memsnap export <manifest-hex> <store-root> <out-file>
 //!          -> writes the immutable fetch artifact (Phase 9.5)
 //!        memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]
@@ -23,33 +31,219 @@
 //!             artifact (fetch-on-fault, coalesced --fetch-window
 //!             records, content-verified, adopted into the store);
 //!             prints FETCHED stats after SERVED
+//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once]
+//!          -> Phase 9d: the two-uffd handler — accept Firecracker's uffd
+//!             handshake on --sock and the vendored nydusd's cooperative
+//!             registration on --backend-sock, poll both, serve guest-RAM
+//!             faults from the CAS image (UFFDIO_COPY / UFFDIO_ZEROPAGE);
+//!             prints SERVED_PEER per-stream stats and SERVED totals when
+//!             every peer is gone (or after --count faults)
 
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use agentvfs::hash::hex_to_hash_strict;
+use agentvfs::hash::{hex_to_hash_strict, ZERO_HASH};
 use agentvfs::memsnap::{
     export_artifact, fetch_prefix, fetch_snapshot, join_stream, join_stream_light, split_stream,
     CurlSource,
 };
+use agentvfs::memsnap_fc::{join_firecracker, split_firecracker};
 use agentvfs::memserve;
+use agentvfs::memserve_fc;
 use agentvfs::pack_store::MemStore;
 use agentvfs::{CasError, Result};
 
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split <vmstate> <store-root>\n\
+         \x20      memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none>\n\
          \x20      memsnap join [--light] <manifest-hex> <store-root> <out-stream>\n\
+         \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
-         \x20      memsnap serve <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>"
+         \x20      memsnap serve <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>\n\
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once]"
     );
     std::process::exit(2)
 }
 
 fn bad_usage(what: &str) -> CasError {
     CasError::InvalidInput(format!("memsnap serve: {what}"))
+}
+
+fn fc_bad_usage(what: &str) -> CasError {
+    CasError::InvalidInput(format!("memsnap --firecracker: {what}"))
+}
+
+/// Phase 9d split: flag pairs in any order; --fs-root is required so an
+/// unpaired snapshot is an explicit decision ('none'), never a default.
+fn fc_split_cmd(args: &[String]) -> Result<()> {
+    let (mut mem_file, mut vmstate, mut store, mut fs_root) = (None, None, None, None);
+    let mut i = 3; // args[1] = "split", args[2] = "--firecracker"
+    while i < args.len() {
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1)
+                .ok_or_else(|| fc_bad_usage("flag missing its value"))
+        };
+        match args[i].as_str() {
+            "--mem-file" => {
+                mem_file = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--vmstate" => {
+                vmstate = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--store" => {
+                store = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--fs-root" => {
+                fs_root = Some(val(i)?.clone());
+                i += 2;
+            }
+            other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let (mem_file, vmstate, store) = (
+        mem_file.ok_or_else(|| fc_bad_usage("missing --mem-file"))?,
+        vmstate.ok_or_else(|| fc_bad_usage("missing --vmstate"))?,
+        store.ok_or_else(|| fc_bad_usage("missing --store"))?,
+    );
+    let fs_root = match fs_root.as_deref() {
+        None => {
+            return Err(fc_bad_usage(
+                "missing --fs-root (<hex>, or 'none' for an explicitly unpaired snapshot)",
+            ))
+        }
+        Some("none") => ZERO_HASH,
+        Some(hex) => hex_to_hash_strict(hex)
+            .ok_or_else(|| fc_bad_usage("--fs-root: invalid hash hex"))?,
+    };
+    let f = std::fs::File::open(&mem_file)
+        .map_err(|e| CasError::InvalidInput(format!("open {}: {e}", mem_file.display())))?;
+    let mem_size = f.metadata().map_err(CasError::Io)?.len();
+    let vmstate_bytes = std::fs::read(&vmstate)
+        .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", vmstate.display())))?;
+    let mut r = BufReader::new(f);
+    let mut store = MemStore::open(&store)?;
+    let h = split_firecracker(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store)?;
+    println!("{h}");
+    Ok(())
+}
+
+fn fc_join_cmd(args: &[String]) -> Result<()> {
+    let (mut manifest, mut store, mut out) = (None, None, None);
+    let mut i = 3; // args[1] = "join", args[2] = "--firecracker"
+    while i < args.len() {
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1)
+                .ok_or_else(|| fc_bad_usage("flag missing its value"))
+        };
+        match args[i].as_str() {
+            "--manifest" => {
+                manifest = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--store" => {
+                store = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let (manifest, store, out) = (
+        manifest.ok_or_else(|| fc_bad_usage("missing --manifest"))?,
+        store.ok_or_else(|| fc_bad_usage("missing --store"))?,
+        out.ok_or_else(|| fc_bad_usage("missing --out"))?,
+    );
+    let mhash = hex_to_hash_strict(&manifest)
+        .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
+    let out = std::fs::File::create(&out)
+        .map_err(|e| CasError::InvalidInput(format!("create {}: {e}", out.display())))?;
+    let store = MemStore::open(&store)?;
+    join_firecracker(&store, &mhash, &out)
+}
+
+/// Phase 9d serve: `memsnap serve --firecracker` — the two-uffd handler.
+/// Flag pairs in any order; --count/--once bound the serve for tests
+/// (default: until every established stream's peer is gone).
+fn fc_serve_cmd(args: &[String]) -> Result<()> {
+    let (mut manifest, mut store, mut sock, mut backend_sock) = (None, None, None, None);
+    let mut count: Option<u64> = None;
+    let mut i = 3; // args[1] = "serve", args[2] = "--firecracker"
+    while i < args.len() {
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1)
+                .ok_or_else(|| fc_bad_usage("flag missing its value"))
+        };
+        match args[i].as_str() {
+            "--manifest" => {
+                manifest = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--store" => {
+                store = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--sock" => {
+                sock = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--backend-sock" => {
+                backend_sock = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--count" => {
+                count = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--count: not a number"))?,
+                );
+                i += 2;
+            }
+            "--once" => {
+                count = Some(1);
+                i += 1;
+            }
+            other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let (manifest, store, sock, backend_sock) = (
+        manifest.ok_or_else(|| fc_bad_usage("missing --manifest"))?,
+        store.ok_or_else(|| fc_bad_usage("missing --store"))?,
+        sock.ok_or_else(|| fc_bad_usage("missing --sock"))?,
+        backend_sock.ok_or_else(|| fc_bad_usage("missing --backend-sock"))?,
+    );
+    let mhash = hex_to_hash_strict(&manifest)
+        .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
+    let store = MemStore::open(&store)?;
+    let m = memserve_fc::load_fc_manifest(&store, &mhash)?;
+    let chunks = memserve::shared_chunks(memserve::LocalChunks::new(store));
+    let stats = memserve_fc::serve_fc(
+        &m,
+        &sock,
+        &backend_sock,
+        chunks,
+        count,
+        &mut |line: &str| eprintln!("memsnap serve: {line}"),
+    )?;
+    for s in &stats.streams {
+        println!(
+            "SERVED_PEER role={} faults={} pages={} bytes={}",
+            s.role, s.faults, s.pages_served, s.bytes_served
+        );
+    }
+    println!(
+        "SERVED faults={} pages={} bytes={}",
+        stats.faults, stats.pages_served, stats.bytes_served
+    );
+    Ok(())
 }
 
 /// The Phase 9b/9.7 serve arm: split at `--`, walk the flag pairs in any
@@ -184,6 +378,8 @@ fn main() -> ExitCode {
         usage();
     }
     let result = match args[1].as_str() {
+        "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
+        "join" if args.len() > 2 && args[2] == "--firecracker" => fc_join_cmd(&args),
         "split" if args.len() == 4 => {
             let f = match std::fs::File::open(&args[2]) {
                 Ok(f) => f,
@@ -276,6 +472,7 @@ fn main() -> ExitCode {
                     );
                 })
         }
+        "serve" if args.len() > 2 && args[2] == "--firecracker" => fc_serve_cmd(&args),
         "serve" => serve_cmd(&args),
         _ => usage(),
     };

@@ -9,6 +9,7 @@ use std::os::unix::io::RawFd;
 use agentvfs::hash::{Hash, ZERO_HASH};
 use agentvfs::memsnap::{
     encode_manifest, split_stream, zero_chunk_hash, BlockManifest, Manifest,
+    MANIFEST_VERSION_BITMAP,
 };
 use agentvfs::memserve::{
     clawback, inject_register_uffd, load_manifest, parse_memfd_vmas, serve_loop, ChunkSource,
@@ -35,6 +36,7 @@ fn fixture() -> (tempfile::TempDir, MemStore, Hash, Manifest) {
     let ha = store.write_record(b"chunk", &chunk_body(0xAA)).expect("chunk A");
     let hb = store.write_record(b"chunk", &chunk_body(0xBB)).expect("chunk B");
     let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
         prefix: Vec::new(),
         section_id: 3,
         instance_id: 0,

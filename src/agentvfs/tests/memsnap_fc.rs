@@ -1,0 +1,371 @@
+//! Phase 9d: memsnap split/join --firecracker — round-trip on synthetic raw
+//! mem files (patterns + written zeros + sparse holes), zero-collapse,
+//! incremental dedup with exact byte accounting, fail-loud rejection of
+//! wrong-size/corrupt inputs, and QEMU/Firecracker snapshots coexisting in
+//! one store. Spec: docs/superpowers/specs/
+//! 2026-08-02-agentvfs-phase9d-fc-memory-cas-design.md
+use std::os::unix::fs::FileExt;
+
+use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
+use agentvfs::memsnap::{
+    decode_manifest, encode_manifest, join_stream, split_stream, zero_chunk_hash, BlockManifest,
+    Manifest, MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+};
+use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, FC_BLOCK_NAME};
+use agentvfs::object_store::ObjectStore;
+use agentvfs::pack_store::MemStore;
+
+// -- synthetic mem-file builders ----------------------------------------------
+
+const VMSTATE: &[u8] = b"firecracker vmstate bytes with an embedded DEVICE_STATE blob";
+
+fn fs_root() -> Hash {
+    object_hash(b"blob", b"phase9d-test-root")
+}
+
+fn store() -> (tempfile::TempDir, ObjectStore) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ObjectStore::new_pack(dir.path());
+    store.init_layout().expect("init_layout");
+    (dir, store)
+}
+
+/// A sparse mem file of `pages` 4 KiB slots: holes everywhere except the
+/// (slot, fill) writes. Mirrors a Firecracker mem file (set_len-sized;
+/// holes and written zeros both read as zero).
+fn mem_file(dir: &std::path::Path, name: &str, pages: u64, writes: &[(u64, u8)]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let f = std::fs::File::create(&path).expect("create mem file");
+    f.set_len(pages * PAGE_SIZE).expect("set_len");
+    for (slot, fill) in writes {
+        f.write_all_at(&[*fill; PAGE_SIZE as usize], slot * PAGE_SIZE)
+            .expect("write page");
+    }
+    path
+}
+
+fn fc_split(dir: &std::path::Path, mem_path: &std::path::Path, root: Hash) -> Hash {
+    let f = std::fs::File::open(mem_path).expect("open mem file");
+    let size = f.metadata().expect("metadata").len();
+    let mut r = std::io::BufReader::new(f);
+    let mut mem = MemStore::open(dir).expect("MemStore::open");
+    split_firecracker(&mut r, size, VMSTATE, root, &mut mem).expect("split")
+}
+
+fn fc_join(dir: &std::path::Path, m: &Hash, out_path: &std::path::Path) {
+    let mem = MemStore::open(dir).expect("MemStore::open");
+    let out = std::fs::File::create(out_path).expect("create out");
+    join_firecracker(&mem, m, &out).expect("join");
+}
+
+// -- tests --------------------------------------------------------------------
+
+#[test]
+fn round_trip_patterns_zeros_and_holes() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    // 32 pages: patterns at 0/3/17/31, a physically-written zero page at 5
+    // (Full snapshots contain those), holes elsewhere (Diff/unplugged).
+    let path = mem_file(
+        dir.path(),
+        "mem1",
+        32,
+        &[(0, 0x11), (3, 0x33), (5, 0x00), (17, 0x77), (31, 0xEE)],
+    );
+    let m1 = fc_split(dir.path(), &path, root);
+
+    // Manifest contents: FC form, geometry, pairing, vmstate verbatim.
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let m = decode_manifest(&mem.read_record(MMAN_TAG, &m1).expect("mman")).expect("decode");
+    assert_eq!(m.version, MANIFEST_VERSION_FC);
+    assert!(m.prefix.is_empty(), "firecracker manifests have no stream prefix");
+    assert_eq!(m.blocks.len(), 1);
+    assert_eq!(m.blocks[0].name, FC_BLOCK_NAME);
+    assert_eq!(m.blocks[0].used_length, 32 * PAGE_SIZE);
+    let slots = &m.blocks[0].page_hashes;
+    assert_eq!(slots.len(), 32);
+    assert_eq!(slots[1], zero_chunk_hash(), "hole slot");
+    assert_eq!(slots[5], zero_chunk_hash(), "written zeros collapse identically");
+    assert_ne!(slots[0], slots[3], "distinct patterns get distinct chunks");
+    assert_eq!(m.fs_root, root);
+    assert!(m.branch.is_empty());
+    let tbody = mem.read_record(MTAIL_TAG, &m.tail_hash).expect("vmstate record");
+    assert_eq!(&tbody[..8], &(VMSTATE.len() as u64).to_le_bytes());
+    assert_eq!(&tbody[8..], VMSTATE, "vmstate carried verbatim");
+
+    // join regenerates a byte-equivalent mem file (holes read as zero).
+    let out = dir.path().join("mem1.regen");
+    fc_join(dir.path(), &m1, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("regen bytes"),
+        std::fs::read(&path).expect("original bytes"),
+        "regenerated mem file reads back the original's bytes"
+    );
+
+    // The regenerated file re-splits to the identical manifest.
+    assert_eq!(fc_split(dir.path(), &out, root), m1, "split(join(x)) == split(x)");
+}
+
+#[test]
+fn zero_collapse_growth_is_much_smaller_than_the_file() {
+    let (dir, _fs) = store();
+    // 8 MiB (2048 pages), all holes but 4 pattern pages.
+    let path = mem_file(
+        dir.path(),
+        "mem-big",
+        2048,
+        &[(7, 0xA7), (1000, 0xB0), (2047, 0xC7), (512, 0xD5)],
+    );
+    fc_split(dir.path(), &path, fs_root());
+    let grown = MemStore::open(dir.path()).expect("reopen").mem_len();
+    // 4 chunks + the zero chunk + manifest (256 B bitmap + 4 hashes) +
+    // vmstate record — kilobytes, not megabytes.
+    assert!(
+        grown < 100_000,
+        "8 MiB of mostly-zero RAM split into {grown} bytes of mem.pack"
+    );
+}
+
+#[test]
+fn incremental_split_stores_only_novel_pages() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let writes: Vec<(u64, u8)> = (0..8u64).map(|i| (i, 0x10 + i as u8)).collect();
+    let path = mem_file(dir.path(), "mem-inc", 64, &writes);
+    fc_split(dir.path(), &path, root);
+    let len1 = MemStore::open(dir.path()).expect("reopen").mem_len();
+    let meta1 = std::fs::metadata(dir.path().join("meta.log"))
+        .expect("meta.log")
+        .len();
+
+    // Second snapshot: two pages changed (8 KiB of dirt — well under the
+    // gate's 1 MiB dirtying). Same vmstate, so the mtail record dedups.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open for dirty");
+    f.write_all_at(&[0xE2; PAGE_SIZE as usize], 2 * PAGE_SIZE)
+        .expect("dirty page 2");
+    f.write_all_at(&[0xE5; PAGE_SIZE as usize], 5 * PAGE_SIZE)
+        .expect("dirty page 5");
+    drop(f);
+    let m2 = fc_split(dir.path(), &path, root);
+
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let len2 = mem.mem_len();
+    let meta2 = std::fs::metadata(dir.path().join("meta.log"))
+        .expect("meta.log")
+        .len();
+    // mem.pack grows by the two novel chunks + the new manifest; meta.log by
+    // the three IndexMem envelopes. Nothing else — not a second snapshot.
+    let chunk_rec = 16 + (1 + 5 + 8 + PAGE_SIZE); // record: overhead + tag+body
+    let mman_body = mem.read_record(MMAN_TAG, &m2).expect("mman 2");
+    let mman_rec = 16 + (1 + 4 + mman_body.len() as u64);
+    assert_eq!(len2 - len1, 2 * chunk_rec + mman_rec);
+    assert_eq!(meta2 - meta1, 3 * (13 + 48));
+}
+
+#[test]
+fn reject_bad_inputs_loudly() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let page = [0x42u8; PAGE_SIZE as usize];
+
+    // Wrong sizes.
+    let mut mem = MemStore::open(dir.path()).expect("open");
+    let mut c = std::io::Cursor::new(&page);
+    assert!(
+        split_firecracker(&mut c, PAGE_SIZE + 1, VMSTATE, root, &mut mem).is_err(),
+        "size not a page multiple"
+    );
+    let mut c = std::io::Cursor::new(&page);
+    assert!(
+        split_firecracker(&mut c, 0, VMSTATE, root, &mut mem).is_err(),
+        "zero-size mem file"
+    );
+    let mut c = std::io::Cursor::new(&page);
+    assert!(
+        split_firecracker(&mut c, PAGE_SIZE, &[], root, &mut mem).is_err(),
+        "empty vmstate"
+    );
+    let mut c = std::io::Cursor::new(&page);
+    assert!(
+        split_firecracker(&mut c, 2 * PAGE_SIZE, VMSTATE, root, &mut mem).is_err(),
+        "mem data shorter than the declared size"
+    );
+
+    // A real split for the join-side rejections.
+    let path = mem_file(dir.path(), "mem-rej", 4, &[(1, 0x5A)]);
+    let mfc = fc_split(dir.path(), &path, root);
+
+    // A QEMU manifest is not a Firecracker join input (and vice versa).
+    let qemu_manifest = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
+        prefix: qemu_prefix(),
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![BlockManifest {
+            name: b"pc.ram".to_vec(),
+            used_length: PAGE_SIZE,
+            page_hashes: vec![zero_chunk_hash()],
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&qemu_manifest).expect("encode qemu manifest");
+    let mut memw = MemStore::open(dir.path()).expect("open");
+    let mq = memw.write_record(MMAN_TAG, &mbody).expect("write mman");
+    memw.commit().expect("commit");
+    let mem = MemStore::open(dir.path()).expect("reopen");
+
+    let out = dir.path().join("rej.out");
+    let f = std::fs::File::create(&out).expect("create");
+    assert!(
+        join_firecracker(&mem, &mq, &f).is_err(),
+        "firecracker join must refuse a QEMU manifest"
+    );
+    let mut sink = Vec::new();
+    assert!(
+        join_stream(&mem, &mfc, &mut sink).is_err(),
+        "QEMU join must refuse a firecracker manifest"
+    );
+    // Missing manifest.
+    let bogus = object_hash(b"mman", b"not a snapshot");
+    assert!(join_firecracker(&mem, &bogus, &f).is_err(), "absent manifest");
+
+    // Corrupt manifests: an FC manifest with a stream prefix is refused on
+    // encode AND on decode (hand-patched body); truncated/trailing bodies
+    // fail strict decode.
+    let fc_manifest = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        ..qemu_manifest
+    };
+    assert!(
+        encode_manifest(&Manifest {
+            prefix: qemu_prefix(),
+            ..fc_manifest.clone()
+        })
+        .is_err(),
+        "encode refuses an FC manifest with a prefix"
+    );
+    let body = encode_manifest(&fc_manifest).expect("encode FC");
+    assert_eq!(decode_manifest(&body).expect("decode FC").version, MANIFEST_VERSION_FC);
+    let mut with_prefix = body.clone();
+    with_prefix[8..12].copy_from_slice(&8u32.to_le_bytes()); // prefix_len := 8
+    let mut tail = with_prefix.split_off(12);
+    with_prefix.extend_from_slice(&[0u8; 8]);
+    with_prefix.append(&mut tail);
+    assert!(
+        decode_manifest(&with_prefix).is_err(),
+        "decode refuses an FC manifest with a prefix"
+    );
+    assert!(decode_manifest(&body[..body.len() - 1]).is_err(), "truncated");
+    let mut trailing = body.clone();
+    trailing.push(0);
+    assert!(decode_manifest(&trailing).is_err(), "trailing bytes");
+}
+
+#[test]
+fn qemu_and_firecracker_snapshots_coexist_in_one_store() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+
+    // A minimal QEMU 8.2.2 stream whose one page has the same content as a
+    // Firecracker page below: the shared chunk record must dedup across
+    // formats (identical pages are identical chunks store-wide).
+    let stream = qemu_stream(&root);
+    let mut mem = MemStore::open(dir.path()).expect("open");
+    let mq = split_stream(&mut std::io::Cursor::new(&stream), &mut mem).expect("qemu split");
+
+    let path = mem_file(dir.path(), "mem-co", 8, &[(0, 0xC0), (4, 0x5A)]);
+    let mfc = fc_split(dir.path(), &path, root);
+    assert_ne!(mq, mfc);
+
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    // Both manifests resolve and decode to their own forms.
+    let dq = decode_manifest(&mem.read_record(MMAN_TAG, &mq).expect("qemu mman")).expect("decode qemu");
+    let dfc = decode_manifest(&mem.read_record(MMAN_TAG, &mfc).expect("fc mman")).expect("decode fc");
+    assert_eq!(dq.version, MANIFEST_VERSION_BITMAP);
+    assert_eq!(dfc.version, MANIFEST_VERSION_FC);
+    // The 0x5A page appears in both snapshots as the same chunk hash.
+    assert_eq!(dq.blocks[0].page_hashes[0], dfc.blocks[0].page_hashes[4]);
+    // The zero chunk is one shared record named by both formats' zero slots.
+    assert_eq!(dq.blocks[0].page_hashes[1], zero_chunk_hash());
+    assert_eq!(dfc.blocks[0].page_hashes[1], zero_chunk_hash());
+
+    // Both joins work out of the same store.
+    let mut regen_stream = Vec::new();
+    join_stream(&mem, &mq, &mut regen_stream).expect("qemu join");
+    let out = dir.path().join("mem-co.regen");
+    fc_join(dir.path(), &mfc, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("regen bytes"),
+        std::fs::read(&path).expect("original bytes")
+    );
+}
+
+// -- the QEMU side's minimal stream builders (8.2.2 framing) -------------------
+
+/// The real 8.2.2 stream prefix: magic ‖ version ‖ config section (the
+/// config section carries NO section header/footer — QEMU special-cases it).
+fn qemu_prefix() -> Vec<u8> {
+    let machine = b"pc-i440fx-noble-v2";
+    let mut s = 0x5145_564du32.to_be_bytes().to_vec();
+    s.extend_from_slice(&3u32.to_be_bytes());
+    s.push(0x07);
+    s.extend_from_slice(&(machine.len() as u32).to_be_bytes());
+    s.extend_from_slice(machine);
+    s
+}
+
+fn qemu_stream(root: &Hash) -> Vec<u8> {
+    let mut s = qemu_prefix();
+    // ram START: one 2-page block.
+    s.push(0x01);
+    s.extend_from_slice(&3u32.to_be_bytes());
+    s.push(3);
+    s.extend_from_slice(b"ram");
+    s.extend_from_slice(&0u32.to_be_bytes());
+    s.extend_from_slice(&4u32.to_be_bytes());
+    s.extend_from_slice(&(2 * PAGE_SIZE | 0x04).to_be_bytes()); // MEM_SIZE
+    s.push(6);
+    s.extend_from_slice(b"pc.ram");
+    s.extend_from_slice(&(2 * PAGE_SIZE).to_be_bytes());
+    s.extend_from_slice(&0x10u64.to_be_bytes()); // EOS
+    s.push(0x7e);
+    s.extend_from_slice(&3u32.to_be_bytes());
+    // ram END: page 0 = 0x5A (matches the Firecracker file's page 4), page 1 zero.
+    s.push(0x03);
+    s.extend_from_slice(&3u32.to_be_bytes());
+    s.extend_from_slice(&0x08u64.to_be_bytes()); // PAGE @ off 0
+    s.push(6);
+    s.extend_from_slice(b"pc.ram");
+    s.extend_from_slice(&[0x5A; PAGE_SIZE as usize]);
+    s.extend_from_slice(&(PAGE_SIZE | 0x02).to_be_bytes()); // ZERO @ page 1
+    s.push(6);
+    s.extend_from_slice(b"pc.ram");
+    s.push(0x00);
+    s.extend_from_slice(&0x10u64.to_be_bytes()); // EOS
+    s.push(0x7e);
+    s.extend_from_slice(&3u32.to_be_bytes());
+    // device tail with the AVFSST01 pairing blob, then EOF.
+    let json = format!(
+        r#"{{"version":1,"branch":"main","root":"{}","mount_time":1,"table":{{}},"handles":{{}}}}"#,
+        hash_to_hex(root)
+    );
+    s.push(0x04);
+    s.extend_from_slice(&7u32.to_be_bytes());
+    s.push(14);
+    s.extend_from_slice(b"vhost-user-fs0");
+    s.extend_from_slice(&0u32.to_be_bytes());
+    s.extend_from_slice(&1u32.to_be_bytes());
+    s.extend_from_slice(b"AVFSST01");
+    s.extend_from_slice(json.as_bytes());
+    s.push(0x7e);
+    s.extend_from_slice(&7u32.to_be_bytes());
+    s.push(0x00); // EOF
+    s
+}

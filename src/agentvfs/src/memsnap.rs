@@ -57,10 +57,16 @@ const MANIFEST_VERSION: u32 = 1;
 /// worse than flat 32 B/slot — while alternating slots make RLE *larger*
 /// (40 B/slot). For a boot snapshot (mostly zero slots with scattered
 /// dirty pages) this is ~1.3 MB vs ~4.3 MB flat.
-const MANIFEST_VERSION_BITMAP: u32 = 2;
+pub const MANIFEST_VERSION_BITMAP: u32 = 2;
+/// v3: the Firecracker form (Phase 9d). Body layout identical to v2, with
+/// an empty prefix, zeroed section framing, one block spanning the mem
+/// file's linear page space (slot p = file page p at offset p*4096 — the
+/// same cumulative-offset arithmetic Firecracker's uffd handshake region
+/// descriptors use), and the tail slot carrying the vmstate bytes verbatim.
+pub const MANIFEST_VERSION_FC: u32 = 3;
 const STATE_BLOB_MAGIC: &[u8] = b"AVFSST01";
 
-fn corrupt(what: impl Into<String>) -> CasError {
+pub(crate) fn corrupt(what: impl Into<String>) -> CasError {
     CasError::Corrupt(format!("memsnap: {}", what.into()))
 }
 
@@ -74,7 +80,7 @@ pub fn zero_chunk_hash() -> Hash {
     object_hash(CHUNK_TAG, &body)
 }
 
-fn zero_chunk_body() -> Vec<u8> {
+pub(crate) fn zero_chunk_body() -> Vec<u8> {
     let mut body = PAGE_SIZE.to_le_bytes().to_vec();
     body.extend_from_slice(&[0u8; PAGE_SIZE as usize]);
     body
@@ -92,9 +98,13 @@ pub struct BlockManifest {
 /// The self-describing snapshot artifact (spec: the `mman` record): stream
 /// prefix and ram-section framing captured verbatim, ramblock geometry,
 /// every page's chunk hash, the device tail's hash, and the Phase 6
-/// structural pairing (fs_root, branch) as first-class fields.
+/// structural pairing (fs_root, branch) as first-class fields. `version` is
+/// the manifest format: 1/2 name QEMU migration-stream snapshots (v1 flat
+/// is read-only; encode always writes v2), 3 the Phase 9d Firecracker
+/// raw-mem-file form (memsnap_fc.rs).
 #[derive(Clone)]
 pub struct Manifest {
+    pub version: u32,
     pub prefix: Vec<u8>,
     pub section_id: u32,
     pub instance_id: u32,
@@ -137,7 +147,8 @@ fn rd_be64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
 
 // -- manifest codec ----------------------------------------------------------
 
-/// Encode as v2 (bitmap form; v1 flat bodies remain readable on decode):
+/// Encode as v2 (bitmap form; v1 flat bodies remain readable on decode) or
+/// v3 (the Firecracker form: same layout, empty prefix):
 /// `le32 version ‖ le32 page_bits ‖ le32 prefix_len ‖ prefix ‖
 ///  be32 section_id ‖ be32 instance_id ‖ be32 version_id ‖
 ///  le32 block_count ‖ per block { u8 name_len ‖ name ‖ le64 used_length ‖
@@ -145,12 +156,23 @@ fn rd_be64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
 ///  LSB first) ‖ nonzero_count × 32B hashes in slot order } ‖
 ///  32B tail_hash ‖ u8 branch_len ‖ branch ‖ 32B fs_root`
 pub fn encode_manifest(m: &Manifest) -> Result<Vec<u8>> {
+    if m.version != MANIFEST_VERSION_BITMAP && m.version != MANIFEST_VERSION_FC {
+        return Err(CasError::InvalidInput(format!(
+            "manifest version {} (encode writes {MANIFEST_VERSION_BITMAP} or {MANIFEST_VERSION_FC})",
+            m.version
+        )));
+    }
+    if m.version == MANIFEST_VERSION_FC && !m.prefix.is_empty() {
+        return Err(CasError::InvalidInput(
+            "firecracker manifest must have an empty stream prefix".into(),
+        ));
+    }
     if m.prefix.len() > u32::MAX as usize || m.blocks.len() > u32::MAX as usize {
         return Err(CasError::InvalidInput("manifest field too large".into()));
     }
     let zero = zero_chunk_hash();
     let mut b = Vec::new();
-    b.extend_from_slice(&MANIFEST_VERSION_BITMAP.to_le_bytes());
+    b.extend_from_slice(&m.version.to_le_bytes());
     b.extend_from_slice(&12u32.to_le_bytes()); // page_bits
     b.extend_from_slice(&(m.prefix.len() as u32).to_le_bytes());
     b.extend_from_slice(&m.prefix);
@@ -219,7 +241,7 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
         ]))
     };
     let version = le32(&mut pos, "version")?;
-    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_BITMAP {
+    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_BITMAP && version != MANIFEST_VERSION_FC {
         return Err(corrupt(format!("manifest: version {version}")));
     }
     let page_bits = le32(&mut pos, "page_bits")?;
@@ -228,7 +250,12 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
     }
     let prefix_len = le32(&mut pos, "prefix_len")? as usize;
     let prefix = take(&mut pos, prefix_len, "prefix")?.to_vec();
-    if prefix.len() < 8 || be32_at(&prefix, 0)? != VM_FILE_MAGIC || be32_at(&prefix, 4)? != VM_FILE_VERSION
+    if version == MANIFEST_VERSION_FC {
+        // Firecracker mem files are headerless: no stream prefix exists.
+        if !prefix.is_empty() {
+            return Err(corrupt("manifest: firecracker form with a stream prefix"));
+        }
+    } else if prefix.len() < 8 || be32_at(&prefix, 0)? != VM_FILE_MAGIC || be32_at(&prefix, 4)? != VM_FILE_VERSION
     {
         return Err(corrupt("manifest: prefix is not a v3 stream header"));
     }
@@ -293,6 +320,7 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
         return Err(corrupt("manifest: trailing bytes"));
     }
     Ok(Manifest {
+        version,
         prefix,
         section_id,
         instance_id,
@@ -457,6 +485,7 @@ pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
     let tail_hash = store.write_record(MTAIL_TAG, &tbody)?;
 
     let manifest = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
         prefix,
         section_id: section_id.unwrap_or(0),
         instance_id,
@@ -638,6 +667,11 @@ pub fn join_stream_light<W: Write>(
 fn join_impl<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W, skip_block: Option<&[u8]>) -> Result<()> {
     let mbody = store.read_record(MMAN_TAG, manifest)?;
     let m = decode_manifest(&mbody)?;
+    if m.version == MANIFEST_VERSION_FC {
+        return Err(corrupt(
+            "firecracker manifest; use memsnap join --firecracker",
+        ));
+    }
 
     w.write_all(&m.prefix).map_err(CasError::Io)?;
 

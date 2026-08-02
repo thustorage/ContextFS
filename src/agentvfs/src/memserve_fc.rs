@@ -1,0 +1,695 @@
+//! Phase 9d serve half: `memsnap serve --firecracker` — an external
+//! userfaultfd handler that serves Firecracker guest RAM lazily from the
+//! CAS image, plus the cooperative-registration half of the
+//! unregistered-mapper hazard fix. Spec: docs/superpowers/specs/
+//! 2026-08-02-agentvfs-phase9d-fc-memory-cas-design.md
+//!
+//! Two uffds, one handler. Shmem uffd delivery is VMA-scoped, so each
+//! mapper of the guest-RAM memfd registers its OWN VMAs with its OWN uffd
+//! and hands the fd + region descriptors to this process over a unix
+//! socket:
+//!
+//! - the Firecracker handshake (`--sock`): `PUT /snapshot/load` with
+//!   `MemBackendType::Uffd` registers the VMM's VMAs and sends a **bare
+//!   JSON array** of `GuestRegionUffdMapping{base_host_virt_addr, size,
+//!   offset, page_size, page_size_kib}` plus the uffd fd via SCM_RIGHTS
+//!   (`persist.rs:648-699`). The protocol is one-way — Firecracker never
+//!   reads the socket, so the nydus block_uffd Zerocopy policy (replies
+//!   over the socket) would hang the guest; only UFFDIO_COPY/ZEROPAGE are
+//!   used here.
+//! - the nydusd handoff (`--backend-sock`): the vendored nydusd's marked
+//!   block creates its own uffd, registers its mem-table VMAs (the same
+//!   memfd through its own mappings — the hazard fix), and sends the same
+//!   descriptor shape + fd from `update_memory` (SET_MEM_TABLE), before
+//!   any SET_VRING_ENABLE(1).
+//!
+//! Each fault resolves (fd, addr) -> region -> memfd offset -> manifest
+//! slot (`slot p` == file offset `p*4096`, the cumulative arithmetic both
+//! senders use) -> chunk: zero slots get UFFDIO_ZEROPAGE, others
+//! UFFDIO_COPY of the `b"chunk"` record payload (8-byte le64 framing +
+//! one page). A page populated through either uffd lands in the shared
+//! memfd page cache, so it materializes exactly once.
+//!
+//! Robustness contract: unknown event types are logged and ignored; a
+//! fault outside the registered regions or past the manifest is fatal
+//! (content would have to be fabricated otherwise — never do that); an
+//! EEXIST from COPY/ZEROPAGE means the other path already populated the
+//! page and is skipped; a dead peer (handshake socket HUP, uffd HUP/EOF)
+//! ends only its stream. The loop exits when every established stream is
+//! dead, or after `--count` served faults.
+
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+
+use crate::error::{CasError, Result};
+use crate::hash::Hash;
+use crate::memsnap::{
+    decode_manifest, zero_chunk_hash, Manifest, MANIFEST_VERSION_FC, MMAN_TAG, PAGE_SIZE,
+};
+use crate::memserve::SharedChunks;
+use crate::pack_store::MemStore;
+
+const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
+const UFFDIO_COPY: u64 = 0xC028_AA03;
+const UFFDIO_ZEROPAGE: u64 = 0xC020_AA04;
+/// sizeof(struct uffd_msg) on x86_64: event byte + padding + the
+/// pagefault union arm {flags, address, feat}.
+const UFFD_MSG_LEN: usize = 32;
+/// One handshake message carries the JSON array + exactly one fd.
+const RECV_BUF_SIZE: usize = 4096;
+
+fn err(what: impl Into<String>) -> CasError {
+    CasError::Corrupt(format!("memserve_fc: {}", what.into()))
+}
+
+// -- region descriptors (the wire shape) --------------------------------------
+
+/// One guest-RAM region descriptor: the Firecracker handshake's
+/// `GuestRegionUffdMapping` shape, reused verbatim for the nydusd
+/// mem-table handoff. `offset` is the region's base offset inside the
+/// guest-RAM memfd — the same cumulative arithmetic the 9d manifest's
+/// page space uses (slot p == memfd offset p*4096).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionMapping {
+    pub base: u64,
+    pub size: u64,
+    pub offset: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct WireRegion {
+    base_host_virt_addr: u64,
+    size: u64,
+    offset: u64,
+    // Firecracker sends page_size/page_size_kib; the serve always works in
+    // 4 KiB pages (the manifest's chunk size), so both are parsed-then-
+    // ignored like the vendored block_uffd's VmaRegion does.
+    #[serde(default)]
+    #[allow(dead_code)]
+    page_size: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    page_size_kib: u64,
+}
+
+/// Parse a handshake message body: a bare JSON array of region
+/// descriptors (Firecracker wire-compatible; the nydusd handoff sends the
+/// same shape). Rejects anything else loudly — a mis-parsed region table
+/// would mis-serve every fault.
+pub fn parse_regions(json: &[u8]) -> Result<Vec<RegionMapping>> {
+    let v: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| err(format!("handshake is not JSON: {e}")))?;
+    if !v.is_array() {
+        return Err(err("handshake is not a bare region array"));
+    }
+    let wire: Vec<WireRegion> =
+        serde_json::from_value(v).map_err(|e| err(format!("bad region descriptor: {e}")))?;
+    if wire.is_empty() {
+        return Err(err("handshake carries no regions"));
+    }
+    let mut out = Vec::with_capacity(wire.len());
+    for r in wire {
+        if r.size == 0 || r.size % PAGE_SIZE != 0 || r.offset % PAGE_SIZE != 0 {
+            return Err(err(format!(
+                "region {:#x}+({:#x} off {:#x}): size/offset not page-aligned non-zero",
+                r.base_host_virt_addr, r.size, r.offset
+            )));
+        }
+        if r.base_host_virt_addr.checked_add(r.size).is_none() {
+            return Err(err("region base+size overflows"));
+        }
+        out.push(RegionMapping {
+            base: r.base_host_virt_addr,
+            size: r.size,
+            offset: r.offset,
+        });
+    }
+    Ok(out)
+}
+
+/// Serialize the region array (the exact Firecracker field names — the
+/// vendored nydusd's marked block sends this shape; pub so the crate's
+/// tests round-trip the production parser against the production
+/// serializer).
+pub fn regions_to_json(regions: &[RegionMapping]) -> Vec<u8> {
+    let wire: Vec<serde_json::Value> = regions
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "base_host_virt_addr": r.base,
+                "size": r.size,
+                "offset": r.offset,
+                "page_size": PAGE_SIZE,
+                "page_size_kib": PAGE_SIZE / 1024,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&wire).expect("region array serializes")
+}
+
+// -- SCM_RIGHTS (lifted from the vendored block_uffd.rs, minus sendfd) --------
+
+/// Receive one handshake message: a single recvmsg carrying the JSON
+/// region array and the peer's uffd fd via SCM_RIGHTS. The fd is set
+/// O_NONBLOCK (the poll loop drains it). Extra fds are closed.
+/// `UnexpectedEof` means the peer went away before handshaking.
+pub fn recv_handshake(sock: &UnixStream) -> Result<(Vec<RegionMapping>, RawFd)> {
+    let mut data = [0u8; RECV_BUF_SIZE];
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let mut cbuf = [0u8; 128];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cbuf.len();
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(CasError::Io(std::io::Error::last_os_error()));
+    }
+    if n == 0 {
+        return Err(CasError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed before the handshake",
+        )));
+    }
+
+    let mut fds: Vec<RawFd> = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let nfd = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<RawFd>();
+                for i in 0..nfd {
+                    fds.push((libc::CMSG_DATA(cmsg) as *const RawFd).add(i).read());
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    let Some(&uffd) = fds.first() else {
+        return Err(err("handshake carried no uffd fd"));
+    };
+    for &extra in &fds[1..] {
+        unsafe { libc::close(extra) };
+    }
+    let regions = match parse_regions(&data[..n as usize]) {
+        Ok(r) => r,
+        Err(e) => {
+            unsafe { libc::close(uffd) };
+            return Err(e);
+        }
+    };
+    // The poll loop drains non-blocking; Firecracker already sets it, the
+    // nydusd path does not — pin it here either way.
+    unsafe {
+        let flags = libc::fcntl(uffd, libc::F_GETFL, 0);
+        if flags < 0 || libc::fcntl(uffd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(uffd);
+            return Err(CasError::Io(e));
+        }
+    }
+    Ok((regions, uffd))
+}
+
+/// Send one handshake message (the peer side: the vendored nydusd's
+/// marked block does exactly this). One sendmsg: region array +
+/// SCM_RIGHTS(fd). Pub for the crate's tests.
+pub fn send_handshake(sock: &UnixStream, regions: &[RegionMapping], fd: RawFd) -> Result<()> {
+    let data = regions_to_json(regions);
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let mut cbuf = [0u8; 128];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as _) } as usize;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as _) as usize;
+        (libc::CMSG_DATA(cmsg) as *mut RawFd).write(fd);
+    }
+    let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+    if n < 0 {
+        return Err(CasError::Io(std::io::Error::last_os_error()));
+    }
+    if n as usize != data.len() {
+        return Err(err(format!(
+            "handshake short send: {n} of {} bytes",
+            data.len()
+        )));
+    }
+    Ok(())
+}
+
+// -- manifest ------------------------------------------------------------------
+
+/// Load the manifest and pin the Firecracker form: a QEMU manifest here
+/// would mis-serve every fault (different page space), so reject it at
+/// startup rather than at the first fault.
+pub fn load_fc_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
+    let mbody = store.read_record(MMAN_TAG, manifest)?;
+    let m = decode_manifest(&mbody)?;
+    if m.version != MANIFEST_VERSION_FC {
+        return Err(err(
+            "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
+        ));
+    }
+    Ok(m)
+}
+
+/// Resolve a linear page slot to its chunk hash, walking the manifest's
+/// blocks at cumulative offsets (the FC form has a single block spanning
+/// the whole page space; the walk keeps the arithmetic identical to
+/// `join_firecracker`).
+pub fn fc_slot_hash(m: &Manifest, slot: u64) -> Option<&Hash> {
+    let mut base = 0u64;
+    for blk in &m.blocks {
+        let count = blk.page_hashes.len() as u64;
+        if slot < base + count {
+            return blk.page_hashes.get((slot - base) as usize);
+        }
+        base += count;
+    }
+    None
+}
+
+// -- fault resolution -----------------------------------------------------------
+
+/// What one page fault needs, before any ioctl: the fault address plus
+/// the fill decision. Pure — the unit tests pin the mapping arithmetic
+/// here without a kernel uffd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaultFill {
+    Zero { addr: u64 },
+    Copy { addr: u64, chunk: Hash },
+}
+
+/// Resolve (regions, fault addr) -> memfd offset -> manifest slot ->
+/// fill. Errors are fatal to the serve: a fault we cannot map would
+/// otherwise hang (or worse, be fabricate-filled by) the guest.
+pub fn resolve_fault(regions: &[RegionMapping], m: &Manifest, addr: u64) -> Result<FaultFill> {
+    let addr = addr & !(PAGE_SIZE - 1);
+    let Some(region) = regions
+        .iter()
+        .find(|r| addr >= r.base && addr < r.base + r.size)
+    else {
+        return Err(err(format!(
+            "fault at {addr:#x} outside every registered region"
+        )));
+    };
+    let memfd_off = region.offset + (addr - region.base);
+    let slot = memfd_off / PAGE_SIZE;
+    let Some(h) = fc_slot_hash(m, slot) else {
+        return Err(err(format!("fault slot {slot} past the manifest")));
+    };
+    if *h == zero_chunk_hash() {
+        Ok(FaultFill::Zero { addr })
+    } else {
+        Ok(FaultFill::Copy { addr, chunk: *h })
+    }
+}
+
+#[repr(C)]
+struct UffdioCopy {
+    dst: u64,
+    src: u64,
+    len: u64,
+    mode: u64,
+    copy: i64,
+}
+
+#[repr(C)]
+struct UffdioZeropage {
+    range_start: u64,
+    range_len: u64,
+    mode: u64,
+    zeropage: i64,
+}
+
+/// Fill one resolved fault through the reporting uffd. Returns false when
+/// the page was already populated (EEXIST — the other mapper's path beat
+/// us; nothing served, nothing counted).
+fn fill_fault(uffd: RawFd, fill: &FaultFill, chunks: &SharedChunks) -> Result<bool> {
+    match fill {
+        FaultFill::Zero { addr } => {
+            let mut req = UffdioZeropage {
+                range_start: *addr,
+                range_len: PAGE_SIZE,
+                mode: 0,
+                zeropage: 0,
+            };
+            let r = unsafe { libc::ioctl(uffd, UFFDIO_ZEROPAGE, &mut req) };
+            if r == 0 {
+                return Ok(true);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EEXIST) {
+                return Ok(false);
+            }
+            Err(err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))
+        }
+        FaultFill::Copy { addr, chunk } => {
+            let body = chunks.lock().unwrap().chunk(chunk)?;
+            if body.len() != 8 + PAGE_SIZE as usize
+                || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
+            {
+                return Err(err(format!(
+                    "chunk {chunk}: stored length is not one page"
+                )));
+            }
+            let mut req = UffdioCopy {
+                dst: *addr,
+                src: body[8..].as_ptr() as u64,
+                len: PAGE_SIZE,
+                mode: 0,
+                copy: 0,
+            };
+            let r = unsafe { libc::ioctl(uffd, UFFDIO_COPY, &mut req) };
+            if r == 0 {
+                return Ok(true);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EEXIST) {
+                return Ok(false);
+            }
+            Err(err(format!("UFFDIO_COPY {addr:#x}: {e}")))
+        }
+    }
+}
+
+// -- the serve loop -------------------------------------------------------------
+
+/// Per-stream accounting (gate accounting wants per-fd numbers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    pub role: &'static str,
+    pub faults: u64,
+    pub pages_served: u64,
+    pub bytes_served: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FcServeStats {
+    pub streams: Vec<StreamStats>,
+    pub faults: u64,
+    pub pages_served: u64,
+    pub bytes_served: u64,
+}
+
+/// The Firecracker-side stream (the VMM's own VMAs).
+pub const ROLE_FIRECRACKER: &str = "firecracker";
+/// The backend-side stream (nydusd's mem-table VMAs — the hazard fix).
+pub const ROLE_BACKEND: &str = "backend";
+
+struct Stream {
+    /// Accepted handshake socket: kept only as the peer's liveness signal
+    /// (the protocol is one-way; HUP == the peer process is gone).
+    conn: UnixStream,
+    /// The peer's uffd (owned — closed when the stream ends).
+    uffd: RawFd,
+    regions: Vec<RegionMapping>,
+    stats: StreamStats,
+}
+
+impl Stream {
+    fn end(self) -> StreamStats {
+        unsafe { libc::close(self.uffd) };
+        self.stats
+    }
+}
+
+/// One accepted connection that has not handshaked yet.
+struct Pending {
+    role: &'static str,
+    conn: UnixStream,
+}
+
+enum PollTarget {
+    Listener(&'static str),
+    Pending(usize),
+    StreamUffd(usize),
+    StreamConn(usize),
+}
+
+fn set_nonblocking(stream: &UnixStream) -> Result<()> {
+    stream.set_nonblocking(true).map_err(CasError::Io)
+}
+
+/// Serve both uffds in one poll loop until every established stream is
+/// dead or `max_faults` faults were served (the test bound; None = run
+/// until teardown). `manifest` must be the FC form (load_fc_manifest).
+pub fn serve_fc(
+    manifest: &Manifest,
+    sock: &Path,
+    backend_sock: &Path,
+    chunks: SharedChunks,
+    max_faults: Option<u64>,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcServeStats> {
+    // Bind before anything else: the child Firecracker's snapshot/load
+    // connects at PUT time, and nydusd's SET_MEM_TABLE can land any time
+    // after the daemon starts.
+    for path in [sock, backend_sock] {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(CasError::Io)?;
+        }
+    }
+    let front_listener = UnixListener::bind(sock).map_err(CasError::Io)?;
+    let back_listener = UnixListener::bind(backend_sock).map_err(CasError::Io)?;
+    front_listener.set_nonblocking(true).map_err(CasError::Io)?;
+    back_listener.set_nonblocking(true).map_err(CasError::Io)?;
+
+    let mut pendings: Vec<Pending> = Vec::new();
+    let mut streams: Vec<Stream> = Vec::new();
+    let mut done: Vec<StreamStats> = Vec::new();
+    let mut total_faults = 0u64;
+
+    loop {
+        // (rebuild the poll set every pass: it is ≤ a handful of fds)
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        let mut targets: Vec<PollTarget> = Vec::new();
+        for (listener, role) in [(&front_listener, ROLE_FIRECRACKER), (&back_listener, ROLE_BACKEND)]
+        {
+            fds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            targets.push(PollTarget::Listener(role));
+        }
+        for (i, p) in pendings.iter().enumerate() {
+            fds.push(libc::pollfd {
+                fd: p.conn.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            targets.push(PollTarget::Pending(i));
+        }
+        for (i, s) in streams.iter().enumerate() {
+            fds.push(libc::pollfd {
+                fd: s.uffd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            targets.push(PollTarget::StreamUffd(i));
+            fds.push(libc::pollfd {
+                fd: s.conn.as_raw_fd(),
+                events: 0, // HUP/ERR only: the protocol has no inbound bytes
+                revents: 0,
+            });
+            targets.push(PollTarget::StreamConn(i));
+        }
+
+        // Exit only when at least one stream was established and every
+        // stream has ended (a peer that never connected must not end the
+        // serve; a dead peer must not end the OTHER stream).
+        if !done.is_empty() && streams.is_empty() && pendings.is_empty() {
+            break;
+        }
+        if max_faults.is_some_and(|max| total_faults >= max) {
+            break;
+        }
+
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(CasError::Io(e));
+        }
+
+        // Collect first, mutate after (indices into pendings/streams).
+        let mut accepts = Vec::new();
+        let mut pending_ready = Vec::new();
+        let mut uffd_ready = Vec::new();
+        let mut conn_dead = Vec::new();
+        for (pfd, target) in fds.iter().zip(targets.iter()) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            match target {
+                PollTarget::Listener(role) => accepts.push(*role),
+                PollTarget::Pending(i) => {
+                    if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                        pending_ready.push(*i);
+                    }
+                }
+                PollTarget::StreamUffd(i) => {
+                    if pfd.revents & libc::POLLIN != 0 {
+                        uffd_ready.push(*i);
+                    }
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        conn_dead.push(*i);
+                    }
+                }
+                PollTarget::StreamConn(i) => {
+                    if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0
+                    {
+                        conn_dead.push(*i);
+                    }
+                }
+            }
+        }
+
+        for role in accepts {
+            let listener = if role == ROLE_FIRECRACKER {
+                &front_listener
+            } else {
+                &back_listener
+            };
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    set_nonblocking(&conn)?;
+                    pendings.push(Pending { role, conn });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(CasError::Io(e)),
+            }
+        }
+
+        // Handshakes, highest index first so removals stay valid.
+        pending_ready.sort_unstable();
+        pending_ready.dedup();
+        for i in pending_ready.into_iter().rev() {
+            let pending = pendings.remove(i);
+            match recv_handshake(&pending.conn) {
+                Ok((regions, uffd)) => {
+                    log(&format!(
+                        "{} handshake: {} region(s), uffd fd {}",
+                        pending.role,
+                        regions.len(),
+                        uffd
+                    ));
+                    streams.push(Stream {
+                        conn: pending.conn,
+                        uffd,
+                        regions,
+                        stats: StreamStats {
+                            role: pending.role,
+                            ..Default::default()
+                        },
+                    });
+                }
+                Err(CasError::Io(e)) => {
+                    // Any transport failure here is a dead peer (EOF,
+                    // reset): its stream ends, the serve carries on. A
+                    // malformed handshake (bad JSON, no fd) is a protocol
+                    // violation between our own components and stays fatal.
+                    log(&format!(
+                        "{} peer went away before its handshake ({e}; ignored)",
+                        pending.role
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        for i in uffd_ready {
+            if i >= streams.len() {
+                continue;
+            }
+            // Drain this uffd: one 32-byte uffd_msg per read until
+            // WouldBlock. A short/zero read means the fd is done
+            // (spurious on a uffd; treated as end-of-stream, not fatal).
+            loop {
+                let mut msg = [0u8; UFFD_MSG_LEN];
+                let n = unsafe {
+                    libc::read(
+                        streams[i].uffd,
+                        msg.as_mut_ptr() as *mut libc::c_void,
+                        msg.len(),
+                    )
+                };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                    return Err(CasError::Io(e));
+                }
+                if n == 0 {
+                    log("uffd read returned EOF; ending the stream");
+                    conn_dead.push(i);
+                    break;
+                }
+                if n as usize != UFFD_MSG_LEN {
+                    return Err(err(format!("uffd short read: {n} bytes")));
+                }
+                if msg[0] != UFFD_EVENT_PAGEFAULT {
+                    log(&format!("uffd event {:#x} (ignored)", msg[0]));
+                    continue;
+                }
+                let addr = u64::from_ne_bytes(msg[16..24].try_into().expect("8 bytes"));
+                let fill = resolve_fault(&streams[i].regions, manifest, addr)?;
+                total_faults += 1;
+                streams[i].stats.faults += 1;
+                if fill_fault(streams[i].uffd, &fill, &chunks)? {
+                    streams[i].stats.pages_served += 1;
+                    streams[i].stats.bytes_served += PAGE_SIZE;
+                }
+            }
+        }
+
+        // End dead streams, highest index first.
+        conn_dead.sort_unstable();
+        conn_dead.dedup();
+        for i in conn_dead.into_iter().rev() {
+            if i < streams.len() {
+                let s = streams.remove(i);
+                log(&format!(
+                    "{} stream ended (faults={} pages={} bytes={})",
+                    s.stats.role, s.stats.faults, s.stats.pages_served, s.stats.bytes_served
+                ));
+                done.push(s.end());
+            }
+        }
+    }
+
+    let mut stats = FcServeStats::default();
+    for s in done.into_iter().chain(streams.into_iter().map(Stream::end)) {
+        stats.faults += s.faults;
+        stats.pages_served += s.pages_served;
+        stats.bytes_served += s.bytes_served;
+        stats.streams.push(s);
+    }
+    log(&format!(
+        "done faults={} pages={} bytes={}",
+        stats.faults, stats.pages_served, stats.bytes_served
+    ));
+    Ok(stats)
+}

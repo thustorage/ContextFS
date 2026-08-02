@@ -184,3 +184,21 @@ see nydus-files.txt in this directory.
   feature gate compiles in the vendored `storage/src/backend/registry.rs`
   and the factory match arm in `storage/src/factory.rs`.
 
+### Cooperative uffd registration (Phase 9d, 2026-08-02)
+
+- `nydusd/src/virtiofs.rs`: the unregistered-mapper hazard fix for
+  uffd-served restores (the fs backend maps guest RAM through its own
+  mem-table VMAs, which the VMM's uffd registration does not cover).
+  When the `AGENTVFS_MEMSERVE_SOCK` env key names a `memsnap serve
+  --firecracker --backend-sock` socket, `update_memory` (SET_MEM_TABLE —
+  before any SET_VRING_ENABLE(1)) creates the daemon's OWN uffd via
+  /dev/userfaultfd, registers every mem-table VMA with it in missing
+  mode, and sends the fd plus Firecracker-shaped region descriptors
+  (`base_host_virt_addr`, `size`, memfd `offset`) to the handler in one
+  SCM_RIGHTS sendmsg. Key absent: completely inert. Key set but any step
+  failing: the daemon exits with a clear error — a silently unregistered
+  backend is the hazard. Marked blocks: the registration helper +
+  keep-alive struct + sendmsg helper + unit test, the
+  `VhostUserFsBackendHandler.memserve_reg` field and its initializer, and
+  the `update_memory` hook.
+

@@ -68,6 +68,220 @@ type VhostUserBackendResult<T> = std::io::Result<T>;
 type AgentVfsMmap = GuestMemoryMmap<BitmapMmapRegion>;
 type AgentVfsGuestMem = GuestMemoryAtomic<AgentVfsMmap>;
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: cooperative uffd registration (Phase 9d) ===
+// The unregistered-mapper hazard fix (spec: docs/superpowers/specs/
+// 2026-08-02-agentvfs-phase9d-fc-memory-cas-design.md). Shmem uffd
+// delivery is VMA-scoped: on a uffd-served restore the VMM registers ITS
+// VMAs, but this backend maps the same guest-RAM memfd through its OWN,
+// otherwise-unregistered mem-table VMAs. A backend-first touch of a
+// missing page would then zero-instantiate it (backend write) or read
+// zeros (backend read), silently corrupting the restored guest. The fix:
+// when AGENTVFS_MEMSERVE_SOCK names a `memsnap serve --firecracker`
+// --backend-sock, create our OWN uffd, register every mem-table VMA with
+// it (missing mode), and hand the fd + region descriptors to the handler
+// — inside update_memory (SET_MEM_TABLE), i.e. before any
+// SET_VRING_ENABLE(1) and before the DEVICE_STATE LOAD (which touches no
+// guest RAM), so the registration is in place before the backend can
+// touch a page. The env key absent: completely inert (Gate 9c and all
+// QEMU gates run without it). The key set but any step failing: the
+// caller exits the daemon loudly — a silently unregistered backend IS
+// the hazard.
+const AGENTVFS_MEMSERVE_SOCK_ENV: &str = "AGENTVFS_MEMSERVE_SOCK";
+
+/// Keep-alive bundle for one cooperative registration: the handler serves
+/// these VMAs through our copy of the uffd and watches the socket for our
+/// death; both ends must live until the daemon exits.
+struct AgentVfsMemserveReg {
+    _uffd: std::os::fd::OwnedFd,
+    _stream: std::os::unix::net::UnixStream,
+}
+
+// uffd ioctl numbers from linux/userfaultfd.h (the set 9b pins in
+// src/agentvfs/src/memserve.rs).
+const AGENTVFS_USERFAULTFD_IOC_NEW: libc::Ioctl = 0xAA00;
+const AGENTVFS_UFFDIO_API: libc::Ioctl = 0xC018_AA3F;
+const AGENTVFS_UFFDIO_REGISTER: libc::Ioctl = 0xC020_AA00;
+const AGENTVFS_UFFDIO_MODE_MISSING: u64 = 1;
+const AGENTVFS_UFFD_FEATURE_MISSING_SHMEM: u64 = 1 << 5;
+
+/// Register the mem-table VMAs cooperatively; None when the env key is
+/// unset. Errors are the caller's fail-loud decision.
+fn agentvfs_memserve_register(
+    mem: &AgentVfsGuestMem,
+) -> std::io::Result<Option<AgentVfsMemserveReg>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use vm_memory::{GuestMemory, GuestMemoryRegion};
+
+    let Some(sock_path) = std::env::var_os(AGENTVFS_MEMSERVE_SOCK_ENV) else {
+        return Ok(None);
+    };
+
+    // (1) Connect first: a set-but-unreachable socket is the expected
+    // misconfiguration; fail before touching anything else.
+    let stream = std::os::unix::net::UnixStream::connect(std::path::Path::new(&sock_path))?;
+
+    // (2) Our own uffd via /dev/userfaultfd (the gate hosts run
+    // vm.unprivileged_userfaultfd=0 with the node chmod 0666 — the path
+    // 9b's injection used). Registration is caller-local, so the fd must
+    // be created and registered HERE, in the backend process.
+    let devfd = unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if devfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let raw_uffd = unsafe { libc::ioctl(devfd, AGENTVFS_USERFAULTFD_IOC_NEW, libc::O_CLOEXEC) };
+    unsafe { libc::close(devfd) };
+    if raw_uffd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // OwnedFd closes the uffd on every error path below.
+    let uffd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_uffd) };
+
+    // (3) API handshake, missing mode only; require shmem support.
+    #[repr(C)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+    let mut api = UffdioApi { api: 0xAA, features: 0, ioctls: 0 };
+    if unsafe { libc::ioctl(uffd.as_raw_fd(), AGENTVFS_UFFDIO_API, &mut api) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if api.features & AGENTVFS_UFFD_FEATURE_MISSING_SHMEM == 0 {
+        return Err(std::io::Error::other(format!(
+            "kernel uffd lacks MISSING_SHMEM (features {:#x})",
+            api.features
+        )));
+    }
+
+    // (4) Register every mem-table VMA and build the region descriptors:
+    // OUR VMA base + size + the region's offset inside the guest-RAM
+    // memfd (Firecracker's cumulative arithmetic — the memsnap manifest's
+    // page space, slot p == memfd offset p*4096).
+    #[repr(C)]
+    struct UffdioRegister {
+        range_start: u64,
+        range_len: u64,
+        mode: u64,
+        ioctls: u64,
+    }
+    let guard = mem.memory();
+    let mut json = String::from("[");
+    let mut nregions = 0usize;
+    for region in guard.iter() {
+        let base = region.as_ptr() as u64;
+        let size = region.len();
+        let offset = region
+            .file_offset()
+            .ok_or_else(|| std::io::Error::other("mem-table region without a file offset"))?
+            .start();
+        let mut reg = UffdioRegister {
+            range_start: base,
+            range_len: size,
+            mode: AGENTVFS_UFFDIO_MODE_MISSING,
+            ioctls: 0,
+        };
+        if unsafe { libc::ioctl(uffd.as_raw_fd(), AGENTVFS_UFFDIO_REGISTER, &mut reg) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Bit positions of _UFFDIO_COPY(3) and _UFFDIO_ZEROPAGE(4).
+        if reg.ioctls & 0b11000 != 0b11000 {
+            return Err(std::io::Error::other(format!(
+                "uffd range {base:#x}+{size:#x} lacks COPY+ZEROPAGE (ioctls {:#x})",
+                reg.ioctls
+            )));
+        }
+        if nregions > 0 {
+            json.push(',');
+        }
+        // The Firecracker GuestRegionUffdMapping field names — the shape
+        // the handler parses for both peers.
+        json.push_str(&format!(
+            "{{\"base_host_virt_addr\":{base},\"size\":{size},\"offset\":{offset},\"page_size\":4096,\"page_size_kib\":4}}"
+        ));
+        nregions += 1;
+    }
+    json.push(']');
+    if nregions == 0 {
+        return Err(std::io::Error::other("mem table has no regions"));
+    }
+
+    // (5) One sendmsg: the JSON array + SCM_RIGHTS(uffd).
+    agentvfs_memserve_send_with_fd(&stream, json.as_bytes(), uffd.as_raw_fd())?;
+    Ok(Some(AgentVfsMemserveReg {
+        _uffd: uffd,
+        _stream: stream,
+    }))
+}
+
+/// One sendmsg carrying `data` and `fd` via SCM_RIGHTS (the sendfd
+/// crate's shape, kept dependency-free for this small block).
+fn agentvfs_memserve_send_with_fd(
+    stream: &std::os::unix::net::UnixStream,
+    data: &[u8],
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let mut cbuf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as _) } as usize;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len =
+            libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
+        (libc::CMSG_DATA(cmsg) as *mut std::os::fd::RawFd).write(fd);
+    }
+    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n as usize != data.len() {
+        return Err(std::io::Error::other(format!(
+            "handshake short send: {n} of {} bytes",
+            data.len()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod agentvfs_memserve_tests {
+    use super::*;
+
+    // The hazard fix must be inert by default (Gate 9c and the QEMU gates
+    // run without the key) and fail loudly when the key names nothing
+    // (a silently unregistered backend is the corruption case). One test,
+    // sequential: the env var is process-global.
+    #[test]
+    fn inert_by_default_and_loud_when_set_but_unreachable() {
+        std::env::remove_var(AGENTVFS_MEMSERVE_SOCK_ENV);
+        let mem: AgentVfsGuestMem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
+        let reg = agentvfs_memserve_register(&mem).expect("unset key must not fail");
+        assert!(reg.is_none(), "unset key must be completely inert");
+
+        std::env::set_var(
+            AGENTVFS_MEMSERVE_SOCK_ENV,
+            "/nonexistent/agentvfs-memserve.sock",
+        );
+        let e = agentvfs_memserve_register(&mem)
+            .err()
+            .expect("unreachable socket must fail loudly");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        std::env::remove_var(AGENTVFS_MEMSERVE_SOCK_ENV);
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===
 struct VhostUserFsBackend {
     event_idx: bool,
     kill_evt: (EventConsumer, EventNotifier),
@@ -176,6 +390,12 @@ struct VhostUserFsBackendHandler {
     // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
     device_state: DeviceStateTransfer,
     // === AGENTVFS LOCAL CHANGE END ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: cooperative uffd registration (Phase 9d) ===
+    // Set when AGENTVFS_MEMSERVE_SOCK named a handler at SET_MEM_TABLE
+    // time; keeps the uffd and the handshake socket alive until the
+    // daemon exits.
+    memserve_reg: Option<AgentVfsMemserveReg>,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 impl VhostUserFsBackendHandler {
@@ -205,6 +425,9 @@ impl VhostUserFsBackendHandler {
                 vfs: device_state_vfs,
                 outcome: Mutex::new(None),
             },
+            // === AGENTVFS LOCAL CHANGE END ===
+            // === AGENTVFS LOCAL CHANGE BEGIN: cooperative uffd registration (Phase 9d) ===
+            memserve_reg: None,
             // === AGENTVFS LOCAL CHANGE END ===
         })
     }
@@ -266,6 +489,31 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         mem: AgentVfsGuestMem,
         // === AGENTVFS LOCAL CHANGE END ===
     ) -> VhostUserBackendResult<()> {
+        // === AGENTVFS LOCAL CHANGE BEGIN: cooperative uffd registration (Phase 9d) ===
+        // Register the new mem-table VMAs with the memsnap serve handler
+        // BEFORE they can be touched: this runs inside SET_MEM_TABLE, which
+        // precedes SET_VRING_ENABLE(1), and the DEVICE_STATE LOAD touches no
+        // guest RAM. Key absent: inert. Key set: any failure is fatal to the
+        // daemon, loudly — a silently unregistered backend is the Phase 9d
+        // unregistered-mapper hazard (zero-instantiated pages / zero reads
+        // over real snapshot content).
+        if std::env::var_os(AGENTVFS_MEMSERVE_SOCK_ENV).is_some() {
+            if self.memserve_reg.is_some() {
+                warn!("agentvfs: second SET_MEM_TABLE with {AGENTVFS_MEMSERVE_SOCK_ENV} set; keeping the first uffd registration");
+            } else {
+                match agentvfs_memserve_register(&mem) {
+                    Ok(reg) => {
+                        self.memserve_reg = reg;
+                        info!("agentvfs: mem-table VMAs registered with memsnap serve ({AGENTVFS_MEMSERVE_SOCK_ENV})");
+                    }
+                    Err(e) => {
+                        eprintln!("agentvfs: {AGENTVFS_MEMSERVE_SOCK_ENV} is set but cooperative uffd registration failed: {e} — exiting: an unregistered backend would silently corrupt the restored guest");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
         self.backend.lock().unwrap().mem = Some(mem);
         Ok(())
     }

@@ -8,7 +8,7 @@ use std::io::Write;
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
     decode_manifest, encode_manifest, join_stream, split_stream, zero_chunk_hash, Manifest,
-    BlockManifest, CHUNK_TAG, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    BlockManifest, CHUNK_TAG, MMAN_TAG, MTAIL_TAG, PAGE_SIZE, MANIFEST_VERSION_BITMAP,
 };
 use agentvfs::object_store::ObjectStore;
 use agentvfs::pack_store::MemStore;
@@ -501,6 +501,7 @@ fn manifest_codec_roundtrip_and_strictness() {
     hashes[1] = object_hash(b"chunk", b"page-1");
     hashes[4] = object_hash(b"chunk", b"page-4");
     let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
         prefix: stream_header(),
         section_id: 3,
         instance_id: 0,
@@ -537,6 +538,7 @@ fn manifest_v2_is_small_for_zero_heavy_snapshots() {
     hashes[5_000] = object_hash(b"chunk", b"b");
     hashes[9_999] = object_hash(b"chunk", b"c");
     let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
         prefix: stream_header(),
         section_id: 3,
         instance_id: 0,

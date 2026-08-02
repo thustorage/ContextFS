@@ -9,7 +9,7 @@
 	url = https://github.com/qemu/QEMU
 [submodule "thirdparty/firecracker"]
 	path = thirdparty/firecracker
-	url = https://github.com/firecracker-microvm/firecracker
+	url = https://github.com/Zhihaoi/firecracker
 [submodule "thirdparty/nydus"]
 	path = thirdparty/nydus
 	url = https://github.com/dragonflyoss/nydus

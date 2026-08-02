@@ -71,7 +71,10 @@
 #       checks; crate tests cover the deep cases).
 #   Regression block: scripts/gate9c-firecracker.sh unmodified (44 checks),
 #     scripts/gate9b-runcow.sh (12/12), scripts/gate9-memsnap.sh (12/12),
-#     cargo test -p agentvfs (222), clippy --workspace --locked --
+#     cargo test -p agentvfs (225 — pinned at 222 in Phase 9d; Phase 9e
+#     bumped the pin for its 3 new tests: export→fetch→join round-trip on
+#     an FC manifest, fetch-on-miss + torn-artifact in the FC serve loop),
+#     clippy --workspace --locked --
 #     -D warnings, Firecracker vmm unit tests (devices::virtio::fs,
 #     vhost_user, transport, persist scopes).
 #
@@ -2122,16 +2125,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (222)"
+log "regression r4: cargo test -p agentvfs (225 — the 9e tests raised the pin from 222)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 222 ]]; then
+if [[ ${r4_total:-0} = 225 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 222 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 225 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

@@ -1641,6 +1641,34 @@ API, daemon prefetch task) are recorded future work. Spec:
   abort paths now dump the serve log); the verification run caught and
   fixed a pipefail/set -e landmine in the harness's zero-batch
   accounting path.
+- **Gate 10 — speculative-chess on real VM fork (Phase 10, the
+  application layer). PASSED 2026-08-02, 67/67.**
+  `scripts/gate10-spec-fork.sh` (spec:
+  `docs/superpowers/specs/2026-08-02-agentvfs-phase10-speculative-fork-design.md`;
+  budgets frozen in the header from warmup evidence before the counted
+  runs — no miscalibrations), 3 consecutive counted runs × 3 modes + 1
+  independent verification (fresh process re-derives everything from
+  artifacts, including 6/6 winner-cache-inheritance per run), both
+  GATE10_PASS. The benchmark's speculative candidates move from cgroup
+  subprocesses to forked Firecracker microVMs over the landed 9d
+  machinery, with a deterministic engine shared host↔guest so the only
+  variable is the fork mechanism: `regular-det` 9.0 s wall; `spec-det`
+  (cgroup) 9.7 s, candidate spinup 16.4 ms; `spec-vmfork` 40.6 s,
+  per-window snapshot ~855 ms (256 MiB — 128 MiB rejected on evidence:
+  the initramfs does not unpack beside the kernel) plus ~3×(133 ms fork
+  + daemon bring-up). Identical trajectories and hit rates (18/30)
+  across mechanisms — the cross-mode oracle held byte-for-byte — and
+  the honest win is isolated: the winner child's reply costs ~0.05 s
+  with the inherited ponder cache (18/18 cache hits) vs 0.5 s cold
+  repay in a subprocess; vmfork cannot overlap speculation with the
+  actor's think (the snapshot needs a quiescent guest). Merge is M3
+  file-apply over vsock: the spike (`scripts/spike/
+  spike-vmchild-merge.sh`, 30/30 × 2) proved nydusd's pack store has no
+  cross-store merge at all, and the dual-frontend daemon is provably
+  unsupported. **Kill arms:** kill -9 mid-run on both spec modes →
+  orphans detected, zero leftovers after sweep. **Regression:**
+  spike-vmchild-merge rc 0, benchmark pytest 190/190, e2e-vmfork
+  re-run green.
 
 ## Failure Conditions
 
@@ -1724,7 +1752,10 @@ spike (boot / staleness envelope)                 [done]
      hazard arm: FC device-death + QEMU content-corruption, both fixed on both VMMs]
   -> PHASE 9e: firecracker cross-host serve (9.7 x 9c/9d) [done — Gate 9e 20/20;
      fault-driven memory fetch on the second VMM, no serve-loop change]
-  -> optional: kata / DAX / EROFS-fscache
+  -> PHASE 10: speculative-chess on real VM fork   [done — Gate 10 67/67;
+     cgroup vs microVM fork isolated on one deterministic workload;
+     ponder inheritance 0.05s vs 0.5s cold repay, snapshot cost measured]
+  -> optional: kata / DAX
 ```
 
 ## References

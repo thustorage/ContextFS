@@ -40,7 +40,16 @@ from src.runner_regular import run_regular
 from src.runner_spec import run_spec
 from src.verifier import Verifier
 
-VALID_MODES = ("regular-native", "regular", "spec")
+VALID_MODES = ("regular-native", "regular", "spec",
+               "regular-det", "spec-det", "spec-vmfork")
+
+# The deterministic comparison modes (Phase 10, step 4): no model calls, no
+# credentials; Actor/Speculator/candidate replies all come from the shared
+# deterministic engine (src/det_engine.py). They differ ONLY in candidate
+# isolation: spec-det = cgroup subprocess on an fs-branch, spec-vmfork =
+# forked child microVMs. regular-det is the no-speculation baseline on the
+# same daemon+checkpoint machinery as spec-det.
+DET_MODES = ("regular-det", "spec-det", "spec-vmfork")
 
 
 class ConfigError(ValueError):
@@ -76,6 +85,21 @@ class PathsConfig:
 
 
 @dataclass(frozen=True)
+class DetConfig:
+    """Deterministic-mode knobs (the ``det:`` config section).
+
+    ``cache_cost_s`` is the artificial per-position search cost (the
+    SPECCHESS_CACHE_COST equivalent); ``spec_shift`` is the shallow
+    predictor's quantization shift (src/det_engine.py); ``guest_mem_mib`` is
+    the spec-vmfork guest memory size (a snapshot-cost calibration knob,
+    recorded in the gate header).
+    """
+    cache_cost_s: float
+    spec_shift: int
+    guest_mem_mib: int
+
+
+@dataclass(frozen=True)
 class Config:
     mode: str
     max_plies: int
@@ -85,6 +109,7 @@ class Config:
     actor: ModelConfig
     speculator: ModelConfig
     paths: PathsConfig
+    det: DetConfig | None = None
 
 
 def _env_or_none(name: str) -> str | None:
@@ -115,7 +140,9 @@ def load_config(path, mode: str) -> Config:
     Structural validation precedes secret resolution: ``k_launch > k`` is
     rejected before any environment lookup. ``regular-native`` / ``regular``
     resolve and require only Actor credentials; ``spec`` additionally requires
-    Speculator credentials. Bin paths resolve relative to the config file's
+    Speculator credentials. The deterministic modes (``DET_MODES``) resolve NO
+    credentials (they make no model calls) and instead require the ``det:``
+    engine-knob section. Bin paths resolve relative to the config file's
     directory (the YAML uses repo-relative paths like ``../../build/agentvfs``).
     """
     if mode not in VALID_MODES:
@@ -136,6 +163,28 @@ def load_config(path, mode: str) -> Config:
     if k_launch > k:
         raise ConfigError(
             f"k_launch must be <= k (k_launch={k_launch}, k={k})")
+
+    if mode in DET_MODES:
+        # Deterministic modes: no model sections, no secrets — every move
+        # comes from the deterministic engine. The ``det:`` section carries
+        # the engine knobs; actor/speculator configs are empty placeholders.
+        det_raw = raw.get("det")
+        if not isinstance(det_raw, dict):
+            raise ConfigError(f"mode {mode!r} requires a 'det' config section")
+        det = DetConfig(cache_cost_s=float(det_raw["cache_cost_s"]),
+                        spec_shift=int(det_raw["spec_shift"]),
+                        guest_mem_mib=int(det_raw.get("guest_mem_mib", 256)))
+        if det.cache_cost_s < 0 or det.spec_shift < 0 or det.guest_mem_mib < 64:
+            raise ConfigError(f"invalid det knobs: {det}")
+        empty = ModelConfig("", "", "", 0.0, 0, None, None)
+        config_dir = config_path.parent
+        paths = PathsConfig(
+            agentvfs_bin=(config_dir / str(raw["paths"]["agentvfs_bin"])).resolve(),
+            ctl_bin=(config_dir / str(raw["paths"]["ctl_bin"])).resolve())
+        return Config(mode=mode, max_plies=int(raw["max_plies"]), k=k,
+                      k_launch=k_launch,
+                      candidate_timeout_s=float(raw["candidate_timeout_s"]),
+                      actor=empty, speculator=empty, paths=paths, det=det)
 
     a_model, a_base_env, a_key_env, a_to, a_ret = _model_section(raw["actor"])
     s_model, s_base_env, s_key_env, s_to, s_ret = _model_section(
@@ -385,6 +434,148 @@ def _seed_game(source_dir: Path) -> None:
         GameState.initial().save(game_path)
 
 
+# --- deterministic modes (Phase 10, step 4) ---------------------------------
+
+
+def _det_candidate_factory(cfg: Config, avfs, mount, results_dir):
+    """The spec-det CandidateFactory: same lifecycle as the LLM spec mode's,
+    with the deterministic worker (``-m src.det_worker``) instead of the
+    OpenAI worker. No secrets ride in ``worker_env`` — det modes have none."""
+    project_root = Path(__file__).resolve().parent
+    assert cfg.det is not None
+    worker_argv = [
+        sys.executable, "-m", "src.det_worker",
+        "--cache-cost-s", str(cfg.det.cache_cost_s),
+    ]
+    worker_env = {"PYTHONPATH": str(project_root)}
+    return CandidateFactory(
+        avfs=avfs, mount=mount, results_dir=results_dir,
+        cgroup_factory=lambda name: CgroupSession(name),
+        worker_argv=worker_argv, worker_env=worker_env)
+
+
+def _det_meta(cfg: Config, mechanism: str) -> dict:
+    assert cfg.det is not None
+    return {"mode": cfg.mode, "engine": "det",
+            "cache_cost_s": cfg.det.cache_cost_s,
+            "spec_shift": cfg.det.spec_shift,
+            "candidate_backend": mechanism}
+
+
+def _combine_cleanup(*parts: str | None) -> str | None:
+    msgs = [p for p in parts if p]
+    return "; ".join(msgs) if msgs else None
+
+
+def _main_det(cfg: Config, run_dir: Path, results_dir: Path,
+              run_cfg: RunConfig) -> int:
+    """Entrypoint for the deterministic comparison modes.
+
+    ``regular-det`` / ``spec-det`` run on the AgentVFS daemon exactly like
+    their LLM counterparts (same launch/preflight/teardown discipline);
+    ``spec-vmfork`` owns a :class:`FCForkBackend` instead (no FUSE daemon —
+    the guest virtio-fs store and its apisock are the commit channel).
+    """
+    from src.det_models import DetActor, DetSpeculator
+    from src.runner_det import (CgroupDetBackend, VmforkDetBackend, run_det)
+
+    assert cfg.det is not None
+    cost = cfg.det.cache_cost_s
+
+    if cfg.mode == "spec-vmfork":
+        from src.vmfork.fc_backend import FCForkBackend
+
+        # main.py is benchmarks/speculative-chess/main.py -> parents[2] is the
+        # repository root (FCForkBackend resolves target/ and thirdparty/
+        # against it).
+        repo_root = Path(__file__).resolve().parents[2]
+        work_dir = run_dir / "vmfork"
+        fc = FCForkBackend(
+            work_dir, repo_root=repo_root,
+            p0=os.environ.get("P0", "/tmp/p0"),
+            p10=os.environ.get("P10", "/tmp/p10"),
+            mem_mib=cfg.det.guest_mem_mib,
+            echo=lambda msg: print(msg, flush=True))
+        backend = VmforkDetBackend(fc_backend=fc, results_dir=results_dir,
+                                   echo=lambda msg: print(msg, flush=True))
+        body_error = None
+        cleanup_error = None
+        try:
+            run_det(backend.actor, DetSpeculator(cfg.det.spec_shift),
+                    run_cfg, backend,
+                    mode=cfg.mode,
+                    meta={**_det_meta(cfg, backend.MECHANISM),
+                          "guest_mem_mib": cfg.det.guest_mem_mib})
+        except BaseException as exc:
+            body_error = exc
+        finally:
+            try:
+                backend.close()
+            except Exception as exc:
+                cleanup_error = str(exc)
+        if body_error is not None:
+            if cleanup_error:
+                raise body_error from CleanupError(cleanup_error)
+            raise body_error
+        if cleanup_error:
+            raise CleanupError(cleanup_error)
+        return 0
+
+    # regular-det / spec-det: daemon path (mirrors the LLM regular/spec flow).
+    source = run_dir / "source"
+    mount = run_dir / "mount"
+    store = run_dir / "store"
+    sock = str(run_dir / "control.sock")
+    mount.mkdir(parents=True, exist_ok=True)
+    _seed_game(source)
+
+    proc = None
+    backend = None
+    body_error = None
+    cleanup_error = None
+    try:
+        proc, avfs = start_daemon(
+            cfg.paths.agentvfs_bin, cfg.paths.ctl_bin,
+            source, mount, store, sock, run_dir / "daemon.log")
+        verifier = Verifier(avfs, mount, results_dir)
+
+        if cfg.mode == "regular-det":
+            run_regular(mount, DetActor(cost), run_cfg, avfs=avfs,
+                        verifier=verifier, mode=cfg.mode)
+        else:
+            # spec-det: isolation preflight before any candidate work, then
+            # the deterministic speculative runner (fail closed throughout).
+            preflight(avfs, mount, lambda name: CgroupSession(name))
+            factory = _det_candidate_factory(cfg, avfs, mount, results_dir)
+            backend = CgroupDetBackend(
+                avfs=avfs, mount=mount, verifier=verifier, factory=factory,
+                results_dir=results_dir)
+            run_det(DetActor(cost), DetSpeculator(cfg.det.spec_shift),
+                    run_cfg, backend, mode=cfg.mode,
+                    meta=_det_meta(cfg, backend.MECHANISM))
+    except BaseException as exc:
+        body_error = exc
+    finally:
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception as exc:
+                cleanup_error = str(exc)
+        if proc is not None:
+            cleanup_error = _combine_cleanup(
+                cleanup_error, stop_daemon(proc, mount))
+            if os.path.ismount(str(mount)) and not cleanup_error:
+                cleanup_error = "mount remains after stop_daemon"
+
+    if body_error is not None:
+        if cleanup_error:
+            raise body_error from CleanupError(cleanup_error)
+        raise body_error
+    if cleanup_error:
+        raise CleanupError(cleanup_error)
+    return 0
+
+
 # --- entrypoint ------------------------------------------------------------
 
 
@@ -426,6 +617,10 @@ def main(argv: list[str] | None = None) -> int:
     run_cfg = RunConfig(max_plies=cfg.max_plies, results_dir=results_dir,
                         k=cfg.k, k_launch=cfg.k_launch,
                         candidate_timeout_s=cfg.candidate_timeout_s)
+
+    # Deterministic comparison modes: no model clients are ever built.
+    if cfg.mode in DET_MODES:
+        return _main_det(cfg, run_dir, results_dir, run_cfg)
 
     actor = _build_actor(cfg.actor)
 

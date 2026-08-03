@@ -159,7 +159,8 @@ def compute_totals(steps, verbs, wall_s: float,
     totals["spec_steps"] = sum(1 for s in step_list if s.source != "actor")
     totals["predicted_hits"] = sum(1 for s in step_list if s.predicted_hit)
     totals["prelaunched_hits"] = sum(1 for s in step_list if s.prelaunched_hit)
-    is_spec = totals.get("mode") in {"spec", "speculative"}
+    is_spec = totals.get("mode") in {"spec", "speculative"} or str(
+        totals.get("mode", "")).startswith("spec-")
     prediction_windows = (sum(1 for s in step_list if s.source != "prepared")
                           if is_spec else 0)
     totals["prediction_windows"] = prediction_windows

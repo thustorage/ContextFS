@@ -1,0 +1,31 @@
+# Deterministic comparison config (Phase 10, step 4): no models, no secrets.
+# The engine knobs below are frozen workload calibration — they are recorded
+# in every run's totals.csv and in the Gate 10 header.
+max_plies: 16
+k: 3
+k_launch: 3
+candidate_timeout_s: 30
+det:
+  # Artificial per-position search cost (seconds), the SPECCHESS_CACHE_COST
+  # equivalent: stands in for compute cost so the fork-inheritance mechanism
+  # is visible. Host and guest agree on the value (the guest rootfs is built
+  # with SPECCHESS_CACHE_COST equal to this).
+  cache_cost_s: 0.5
+  # Shallow-predictor quantization shift (src/det_engine.py): keeps only the
+  # top 2 bits of the 256-bit move scores. Frozen from the offline trajectory
+  # simulation (2026-08-03): over the scripted 16-ply game this yields 10
+  # prediction windows with 6 prelaunched hits (60%; hit_idx spread 0..2) —
+  # comfortably inside the gate's neither-0%-nor-100% sanity band.
+  spec_shift: 254
+  # spec-vmfork guest memory. Calibrated DOWN from the 512 MiB exploration
+  # default to shrink the per-ply Full snapshot (split is proportional to
+  # RAM); a snapshot per ply would otherwise dominate wall time and swamp
+  # the mechanism comparison. 128 MiB was tried first and REJECTED on
+  # evidence: the 69 MiB initramfs does not unpack beside the kernel there
+  # ("Initramfs unpacking failed: write error", /usr tail dropped, python
+  # gone — guest-parent.log, 2026-08-03). 256 MiB is the smallest size that
+  # boots this image with headroom for the agent (~30 MiB RSS).
+  guest_mem_mib: 256
+paths:
+  agentvfs_bin: "../../build/agentvfs"
+  ctl_bin: "../../build/agentvfs-ctl"

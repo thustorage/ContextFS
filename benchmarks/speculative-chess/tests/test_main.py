@@ -143,6 +143,71 @@ def test_unknown_mode_rejected(tmp_path):
         load_config(path, "bogus")
 
 
+# --- deterministic modes (Phase 10, step 4) ----------------------------------
+
+
+def write_det_config(tmp_path, *, with_det_section=True):
+    path = tmp_path / "config.det.yml"
+    det = """
+det:
+  cache_cost_s: 0.5
+  spec_shift: 254
+  guest_mem_mib: 256
+""" if with_det_section else ""
+    path.write_text(
+        f"""
+max_plies: 16
+k: 3
+k_launch: 3
+candidate_timeout_s: 30
+{det}paths:
+  agentvfs_bin: "../../build/agentvfs"
+  ctl_bin: "../../build/agentvfs-ctl"
+""".lstrip())
+    return path
+
+
+def test_det_modes_need_no_credentials(tmp_path, monkeypatch):
+    """The deterministic modes make no model calls: load_config must succeed
+    with every credential variable deleted."""
+    for var in ("CHESS_ACTOR_API_KEY", "CHESS_ACTOR_BASE_URL",
+                    "CHESS_SPEC_API_KEY", "CHESS_SPEC_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    path = write_det_config(tmp_path)
+    for mode in ("regular-det", "spec-det", "spec-vmfork"):
+        cfg = load_config(path, mode)
+        assert cfg.mode == mode
+        assert cfg.det is not None
+        assert cfg.det.cache_cost_s == 0.5
+        assert cfg.det.spec_shift == 254
+        assert cfg.det.guest_mem_mib == 256
+
+
+def test_det_modes_require_det_section(tmp_path):
+    path = write_det_config(tmp_path, with_det_section=False)
+    with pytest.raises(ConfigError, match="det"):
+        load_config(path, "spec-det")
+
+
+def test_det_k_launch_rule_still_applies(tmp_path):
+    path = tmp_path / "config.det.yml"
+    path.write_text(
+        """
+max_plies: 16
+k: 2
+k_launch: 3
+candidate_timeout_s: 30
+det:
+  cache_cost_s: 0.5
+  spec_shift: 254
+paths:
+  agentvfs_bin: "../../build/agentvfs"
+  ctl_bin: "../../build/agentvfs-ctl"
+""".lstrip())
+    with pytest.raises(ConfigError, match="k_launch must be <= k"):
+        load_config(path, "spec-vmfork")
+
+
 def _runtime_config(mode):
     model = SimpleNamespace(model="m", base_url_env="BASE",
                             api_key_env="KEY", timeout_s=1, retries=0,

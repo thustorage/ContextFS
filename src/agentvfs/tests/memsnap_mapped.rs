@@ -824,6 +824,70 @@ fn corrupt_mapped_streams_die_loud() {
     );
 }
 
+/// QEMU 11 emits a QEMU_VM_COMMAND (0x08) migration-command section between
+/// the ram sections at the end of every default precopy
+/// (MIG_CMD_SWITCHOVER_START — the Gate 12 T1 finding on the vendored
+/// 11.0.91: `migrate file:` with mapped-ram on produced one between the
+/// EOS-only PART sections and the ram END). A directive, not state: the
+/// parse skips it; any other command dies loud.
+fn command_section(cmd: u16, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x08u8];
+    v.extend_from_slice(&cmd.to_be_bytes());
+    v.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+/// The END frame of a golden mapped stream (0x03 ‖ SID_RAM ‖ EOS ‖ 0x7e ‖
+/// SID_RAM) — the splice point for command-section tests.
+fn end_frame() -> Vec<u8> {
+    let mut v = vec![0x03u8];
+    v.extend_from_slice(&SID_RAM.to_be_bytes());
+    v.extend_from_slice(&0x10u64.to_be_bytes());
+    v.push(0x7e);
+    v.extend_from_slice(&SID_RAM.to_be_bytes());
+    v
+}
+
+#[test]
+fn mapped_command_sections_are_skipped_switchover_start() {
+    let (g, _root) = sample_stream();
+    let frame = end_frame();
+    let at = g
+        .bytes
+        .windows(frame.len())
+        .position(|w| w == frame.as_slice())
+        .expect("the golden stream has an END frame");
+
+    let mut spliced = g.bytes[..at].to_vec();
+    spliced.extend_from_slice(&command_section(11, &[])); // MIG_CMD_SWITCHOVER_START
+    spliced.extend_from_slice(&g.bytes[at..]);
+
+    let refdir = target_store();
+    let cmddir = target_store();
+    assert_eq!(
+        split_mapped_file(refdir.path(), &g.bytes, 2),
+        split_mapped_file(cmddir.path(), &spliced, 2),
+        "a switchover-start command section changes nothing stateful"
+    );
+
+    // any other command is off the supported path, loud
+    let mut bad = g.bytes[..at].to_vec();
+    bad.extend_from_slice(&command_section(7, &[0, 0, 0, 1])); // MIG_CMD_PACKAGED
+    bad.extend_from_slice(&g.bytes[at..]);
+    let dir = target_store();
+    let work = tempfile::tempdir().expect("stream tempdir");
+    let path = work.path().join("vmstate");
+    std::fs::write(&path, &bad).expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    let mut mem = MemStore::open(dir.path()).expect("MemStore::open");
+    let err = split_mapped(&f, &mut mem, 1).expect_err("non-switchover command must fail");
+    assert!(
+        format!("{err}").contains("unsupported migration command 7"),
+        "unexpected error: {err}"
+    );
+}
+
 #[test]
 fn config_detection_is_structural() {
     let prefix = |machine: &str, caps: &[&str], extras: &[(&'static [u8], Vec<u8>)]| {

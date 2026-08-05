@@ -1146,7 +1146,7 @@ fn prefetch_hints_warms_the_fc_store_under_fetch() {
     let chunks = shared_chunks(fetching);
     // The recording serve's touched-set: slots 0 and 2 of the single block.
     let bitmap = vec![0b0000_0101u8];
-    let warmed = prefetch_hints(&chunks, &m.blocks[0], &bitmap, &mut |_| {}).expect("prefetch");
+    let warmed = prefetch_hints(&chunks, &m.blocks[0], &bitmap, 1, &mut |_| {}).expect("prefetch");
     assert_eq!(warmed, 2);
     // One coalesced GET adopted the whole artifact-order run [AA, BB, CC].
     assert_eq!(
@@ -1161,4 +1161,454 @@ fn prefetch_hints_warms_the_fc_store_under_fetch() {
             assert!(check.contains(h), "the hinted fetch adopted {h}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 12 Track C (Design 9): the deferred-manifest FC pool slot —
+// --assign-sock in place of --manifest. The FcAssign codec, the slot-shape
+// rejections, the loud failure path (bad assign → {"ok":false} + nonzero
+// exit), the handshake-before-assign ordering, and an end-to-end deferred
+// slot serve whose stdout is identical to the eager arm's on an identical
+// store. Spec:
+// docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
+// ---------------------------------------------------------------------------
+
+use agentvfs::memserve::read_ctl_line;
+use agentvfs::memserve_fc::{accept_pending, FcAssign};
+use std::io::Write;
+use std::os::unix::net::UnixListener;
+use std::process::{Command, Stdio};
+
+#[test]
+fn fc_assign_codec_round_trips_the_full_and_minimal_shapes() {
+    let full = FcAssign::parse(
+        r#"{"manifest":"deadbeef","hints":"cafe","hints_file":"/t.wire","prefault":true}"#,
+    )
+    .expect("full assign");
+    assert_eq!(full.manifest, "deadbeef");
+    assert_eq!(full.hints.as_deref(), Some("cafe"));
+    assert_eq!(full.hints_file.as_deref(), Some(std::path::Path::new("/t.wire")));
+    assert!(full.prefault);
+
+    // The optionals default out when absent or explicit null (the gate's
+    // minimal assign); unknown fields are ignored (the QEMU pool assign's
+    // leniency — a newer manager's fields must not break an older slot).
+    let min = FcAssign::parse(
+        r#"{"manifest":"deadbeef","hints":null,"hints_file":null,"prefault":false,"future":1}"#,
+    )
+    .expect("minimal assign");
+    assert!(min.hints.is_none() && min.hints_file.is_none());
+    assert!(!min.prefault);
+}
+
+#[test]
+fn fc_assign_rejects_malformed_lines() {
+    assert!(FcAssign::parse("not json").is_err());
+    // The required field missing.
+    assert!(FcAssign::parse(r#"{"hints":"cafe"}"#).is_err());
+    // Wrong field types.
+    assert!(FcAssign::parse(r#"{"manifest":42}"#).is_err());
+    assert!(FcAssign::parse(r#"{"manifest":"deadbeef","prefault":"yes"}"#).is_err());
+}
+
+#[test]
+fn accept_pending_sees_a_queued_connection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("l.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    assert!(!accept_pending(&listener), "nothing connected yet");
+    let _conn = UnixStream::connect(&sock).expect("connect");
+    // connect(2) completing means the connection sits in the backlog.
+    for _ in 0..100 {
+        if accept_pending(&listener) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the queued connection never became visible");
+}
+
+/// Spawn-wait for a slot's socket path, with a crash check on the process
+/// that should create it (tests/memserve.rs's wait_for_path pattern).
+fn wait_slot_path(p: &std::path::Path, child: &mut std::process::Child) {
+    for _ in 0..200 {
+        if p.exists() {
+            return;
+        }
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            panic!("slot exited ({st}) before {} appeared", p.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{} never appeared (10 s)", p.display());
+}
+
+/// Connect to the assign socket. The completed connect is the slot-ready
+/// signal AND the one-shot assign channel — retry until the listener is up.
+fn connect_assign(sock: &std::path::Path) -> UnixStream {
+    for _ in 0..200 {
+        match UnixStream::connect(sock) {
+            Ok(c) => {
+                c.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                    .expect("read timeout");
+                return c;
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    panic!("never connected to {}", sock.display());
+}
+
+/// One assign line out, one reply line back.
+fn assign_round_trip(conn: &mut UnixStream, assign: &serde_json::Value) -> serde_json::Value {
+    conn.write_all(assign.to_string().as_bytes()).expect("send assign");
+    conn.write_all(b"\n").expect("newline");
+    conn.flush().expect("flush");
+    let reply = read_ctl_line(conn).expect("reply line");
+    serde_json::from_str(&reply).expect("reply json")
+}
+
+/// Drive the 9d two-uffd shape against a running serve subprocess: one
+/// memfd, two VMAs with their own uffds, handshakes on both sockets, then
+/// the fault pattern (CLI-default readahead 32): slot 0 copy extent [0]
+/// via the firecracker uffd, slot 1 zero extent [1] via the same, slot 2
+/// copy extent [2,3] via the backend uffd — so slot 3 never faults.
+/// `wait` (the caller's wait_with_output) runs after the peers drop and
+/// BEFORE the uffds/mappings are released — the in-process tests' cleanup
+/// discipline (the serve's stream drop closed its uffd dup by then).
+fn drive_two_uffd(
+    front: &std::path::Path,
+    back: &std::path::Path,
+    wait: impl FnOnce() -> std::process::Output,
+) -> std::process::Output {
+    let (memfd, map_fc, map_be) = memfd_shared(4);
+    let uffd_fc = register_uffd(map_fc as u64, 4 * PAGE as u64);
+    let uffd_be = register_uffd(map_be as u64, 4 * PAGE as u64);
+    let fc = UnixStream::connect(front).expect("fc connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+    let be = UnixStream::connect(back).expect("backend connect");
+    send_handshake(
+        &be,
+        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_be,
+    )
+    .expect("backend handshake");
+
+    assert_eq!(rd(map_fc, 0), 0xAA, "slot 0 served from its chunk");
+    assert_eq!(rd(map_fc, PAGE), 0, "slot 1 is the zero chunk");
+    assert_eq!(rd(map_be, 2 * PAGE), 0xBB, "slot 2 served via the backend uffd");
+    assert_eq!(rd(map_be, 0), 0xAA, "shared page cache, one materialization");
+    assert_eq!(rd(map_fc, 3 * PAGE), 0xCC, "slot 3 rode slot 2's extent — no fault");
+
+    drop(fc);
+    drop(be);
+    let out = wait();
+    unsafe {
+        libc::close(uffd_fc);
+        libc::close(uffd_be);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::munmap(map_be as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+    out
+}
+
+/// Slot-shape misuse is loud at spawn, before any socket exists:
+/// --manifest and --assign-sock are mutually exclusive,
+/// --hints/--hints-file/--prefault are assign fields in the deferred mode,
+/// and one of the two modes is required.
+#[test]
+fn deferred_slot_rejects_mixed_cli_shapes() {
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    let (dir, mh, _m) = fixture();
+    let mhex = hash_to_hex(&mh);
+    let sk = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let (a, st, s, b) = (
+        sk(&dir.path().join("a.sock")),
+        sk(dir.path()),
+        sk(&dir.path().join("s.sock")),
+        sk(&dir.path().join("b.sock")),
+    );
+    let run = |extra: &[&str]| {
+        let mut args: Vec<String> = vec!["serve".into(), "--firecracker".into()];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run")
+    };
+    // Both modes at once.
+    let out = run(&[
+        "--assign-sock", &a, "--manifest", &mhex, "--store", &st, "--sock", &s, "--backend-sock", &b,
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("mutually exclusive"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // An assign field smuggled in as a CLI flag.
+    let out = run(&[
+        "--assign-sock", &a, "--store", &st, "--sock", &s, "--backend-sock", &b, "--prefault",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("assign-message field"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Neither mode.
+    let out = run(&["--store", &st, "--sock", &s, "--backend-sock", &b]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing --manifest"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A loud assign failure: {"ok":false,"error":...} on the assign channel
+/// and a nonzero slot exit — the QEMU pool's bad-assign shape, minus the
+/// child (the FC slot spawns nothing).
+#[test]
+fn deferred_slot_bad_assign_replies_error_and_exits_nonzero() {
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    let (dir, mh, _m) = fixture();
+    let mhex = hash_to_hex(&mh);
+    let absent = "ab".repeat(32); // well-formed hex, not in the store
+    let cases: Vec<serde_json::Value> = vec![
+        // Not an assign object at all.
+        serde_json::json!("garbage"),
+        // Bad manifest hex.
+        serde_json::json!({"manifest":"zz"}),
+        // Valid hex, manifest not in the store.
+        serde_json::json!({"manifest":absent}),
+        // prefault without hints.
+        serde_json::json!({"manifest":mhex,"prefault":true}),
+        // A hints record the store doesn't hold (its read fails).
+        serde_json::json!({"manifest":mhex,"hints":absent}),
+    ];
+    for (i, assign) in cases.iter().enumerate() {
+        let cdir = dir.path().join(format!("case{i}"));
+        std::fs::create_dir(&cdir).expect("case dir");
+        let mut slot = Command::new(bin)
+            .args(["serve", "--firecracker"])
+            .arg("--assign-sock")
+            .arg(cdir.join("assign.sock"))
+            .arg("--store")
+            .arg(dir.path())
+            .arg("--sock")
+            .arg(cdir.join("serve.sock"))
+            .arg("--backend-sock")
+            .arg(cdir.join("backend.sock"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn slot");
+        wait_slot_path(&cdir.join("assign.sock"), &mut slot);
+        let mut conn = connect_assign(&cdir.join("assign.sock"));
+        let reply = assign_round_trip(&mut conn, assign);
+        assert_eq!(reply["ok"], serde_json::json!(false), "case {i}: {reply}");
+        assert!(
+            reply["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "case {i}: a loud error string: {reply}"
+        );
+        let out = slot.wait_with_output().expect("slot wait");
+        assert!(
+            !out.status.success(),
+            "case {i}: the slot must exit nonzero: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// End-to-end deferred slot: bind → one assign line → {"ok":true} → the 9d
+/// two-uffd flow → SERVED/TOUCHED at exit, identical to the eager
+/// --manifest arm's output on an identical store.
+#[test]
+fn deferred_slot_serves_like_the_eager_arm() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    // Two identical fixture stores: content addressing makes every record
+    // hash (manifest, chunks, the exit thint) equal across the two runs.
+    let (dir_def, mh, _m) = fixture();
+    let (dir_eager, mh_eager, _m2) = fixture();
+    assert_eq!(mh, mh_eager, "identical fixtures → identical manifest hashes");
+    let mhex = hash_to_hex(&mh);
+
+    // The deferred slot: no --manifest; the assign carries it.
+    let def = dir_def.path();
+    let mut slot = Command::new(bin)
+        .args(["serve", "--firecracker"])
+        .arg("--assign-sock")
+        .arg(def.join("assign.sock"))
+        .arg("--store")
+        .arg(def)
+        .arg("--sock")
+        .arg(def.join("serve.sock"))
+        .arg("--backend-sock")
+        .arg(def.join("backend.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deferred slot");
+    wait_slot_path(&def.join("assign.sock"), &mut slot);
+    let mut conn = connect_assign(&def.join("assign.sock"));
+    let reply = assign_round_trip(&mut conn, &serde_json::json!({"manifest": mhex}));
+    assert_eq!(reply["ok"], serde_json::json!(true), "assign rejected: {reply}");
+    let def_out = drive_two_uffd(&def.join("serve.sock"), &def.join("backend.sock"), || {
+        slot.wait_with_output().expect("slot wait")
+    });
+    assert!(
+        def_out.status.success(),
+        "deferred slot: {}",
+        String::from_utf8_lossy(&def_out.stderr)
+    );
+
+    // The eager arm on its own identical store.
+    let eag = dir_eager.path();
+    let mut eager = Command::new(bin)
+        .args(["serve", "--firecracker"])
+        .arg("--manifest")
+        .arg(&mhex)
+        .arg("--store")
+        .arg(eag)
+        .arg("--sock")
+        .arg(eag.join("serve.sock"))
+        .arg("--backend-sock")
+        .arg(eag.join("backend.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn eager serve");
+    wait_slot_path(&eag.join("serve.sock"), &mut eager);
+    let eager_out = drive_two_uffd(&eag.join("serve.sock"), &eag.join("backend.sock"), || {
+        eager.wait_with_output().expect("eager wait")
+    });
+    assert!(
+        eager_out.status.success(),
+        "eager serve: {}",
+        String::from_utf8_lossy(&eager_out.stderr)
+    );
+
+    // Identical output, including the thint hash (the SERVED_PEER line
+    // order can ride drop timing — compare sorted).
+    let sorted = |o: &std::process::Output| {
+        let mut lines: Vec<String> = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.to_string())
+            .collect();
+        lines.sort();
+        lines
+    };
+    let (d, e) = (sorted(&def_out), sorted(&eager_out));
+    assert_eq!(d, e, "deferred vs eager stdout");
+    for want in [
+        "SERVED faults=3 pages=4 bytes=16384 extents=3",
+        "SERVED_PEER role=firecracker faults=2 pages=2 bytes=8192 extents=2",
+        "SERVED_PEER role=backend faults=1 pages=2 bytes=8192 extents=1",
+    ] {
+        assert!(d.iter().any(|l| l == want), "missing '{want}': {d:?}");
+    }
+    assert!(d.iter().any(|l| l.starts_with("TOUCHED ")), "{d:?}");
+}
+
+/// The 9d ordering constraint (the manifest must precede the consumer's
+/// PUT /snapshot/load) is enforced by construction: a handshake that beats
+/// the assign parks in the kernel backlog, is logged, and is processed
+/// after the manifest resolves — its faults then resolve normally.
+#[test]
+fn deferred_slot_serves_a_handshake_that_beat_the_assign() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    let (dir, mh, _m) = fixture();
+    let mhex = hash_to_hex(&mh);
+    let d = dir.path();
+    let mut slot = Command::new(bin)
+        .args(["serve", "--firecracker"])
+        .arg("--assign-sock")
+        .arg(d.join("assign.sock"))
+        .arg("--store")
+        .arg(d)
+        .arg("--sock")
+        .arg(d.join("serve.sock"))
+        .arg("--backend-sock")
+        .arg(d.join("backend.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deferred slot");
+    wait_slot_path(&d.join("assign.sock"), &mut slot);
+
+    // The consumer's load lands BEFORE the checkout's assign: connect and
+    // handshake the firecracker stream now — it must NOT be processed (or
+    // killed) before the manifest exists.
+    let (memfd, map_fc, map_be) = memfd_shared(4);
+    let uffd_fc = register_uffd(map_fc as u64, 4 * PAGE as u64);
+    let fc = UnixStream::connect(d.join("serve.sock")).expect("fc connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+
+    // Checkout: one assign line; the ok implies the serve is armed.
+    let mut conn = connect_assign(&d.join("assign.sock"));
+    let reply = assign_round_trip(&mut conn, &serde_json::json!({"manifest": mhex}));
+    assert_eq!(reply["ok"], serde_json::json!(true), "assign rejected: {reply}");
+
+    // The queued handshake was processed after resolution: faults through
+    // it resolve (the read would block forever otherwise).
+    assert_eq!(rd(map_fc, 0), 0xAA, "the pre-assign handshake now serves faults");
+    // The backend handshake lands after the assign (production ordering).
+    let uffd_be = register_uffd(map_be as u64, 4 * PAGE as u64);
+    let be = UnixStream::connect(d.join("backend.sock")).expect("backend connect");
+    send_handshake(
+        &be,
+        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0 }],
+        uffd_be,
+    )
+    .expect("backend handshake");
+    assert_eq!(rd(map_be, 2 * PAGE), 0xBB);
+
+    drop(fc);
+    drop(be);
+    let out = slot.wait_with_output().expect("slot wait");
+    unsafe {
+        libc::close(uffd_fc);
+        libc::close(uffd_be);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::munmap(map_be as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("SERVED faults=2 pages=3 bytes=12288 extents=2"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("firecracker handshake arrived before the assign"),
+        "the misordering must be logged: {stderr}"
+    );
 }

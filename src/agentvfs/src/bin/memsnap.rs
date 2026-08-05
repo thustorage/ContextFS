@@ -38,7 +38,7 @@
 //!        memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]
 //!          -> range-fetches the snapshot's missing records from the
 //!             artifact, prints FETCHED stats
-//!        memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] -- <qemu argv...>
+//!        memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>
 //!          -> Phase 9b: spawn the child QEMU (we are its parent, so
 //!             ptrace is permitted), inject a uffd MISSING registration
 //!             into its pc.ram VMA, then serve faults from the CAS image;
@@ -56,8 +56,43 @@
 //!             --hints-file <path> adopts the thint record from its
 //!             exported wire form first (memsnap export-thint) — the
 //!             cross-host path, where the fresh target store has never
-//!             seen the record
-//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault]
+//!             seen the record. Phase 12: --prefetch-min-run N floors the
+//!             prefetch GET span in records (default 1019 × 4126 B > 4 MiB
+//!             — the dfdaemon scheduler engages only past 4 MiB). Spans
+//!             extend over every consecutive missing record to the artifact
+//!             end even at N=1 (Gate 12 finding: on a fresh store the warm
+//!             volume is a superset of Phase 11's per-slot walk, not its
+//!             equal); the hinted prefetch is default-on and logs PREFETCH
+//!             spans=... adopted=... bytes=... fetched=... when done;
+//!             WITHOUT hints the unconditional artifact-order warm is
+//!             opt-in via --prefetch-all (default off: no prefetch work
+//!             at all, the exact Phase-11 behavior)
+//!        memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>
+//!          -> Phase 12 (Track C): a one-shot warm-pool slot. Runs the
+//!             snapshot-free prefix (spawn QEMU → VMA wait → inject uffd →
+//!             dup), then binds <ctl-sock> — a completed connect(2) on it
+//!             is the pool manager's slot-ready signal — and blocks for
+//!             ONE newline-terminated JSON assign line carrying the
+//!             snapshot-pinned inputs the direct arm takes on its command
+//!             line: {"manifest":"<hex>","store":"<path>",
+//!             "light_stream":"<path>","lazy_block":"<name>",
+//!             "fetch":null|"<url>","proxy":null|"<url>",
+//!             "hints":null|"<hex>","hints_file":null|"<path>",
+//!             "prefault":false} (assign fetch/proxy override the slot's
+//!             CLI --fetch/--proxy defaults; --stream/--hints/--hints-file/
+//!             --prefault are assign fields, not CLI flags, here;
+//!             --prefetch-min-run/--prefetch-all stay slot-wide CLI knobs —
+//!             the no-hints warm is opt-in, default off, as in the direct
+//!             arm). The manifest's lazy block must have used_length ==
+//!             --ram-size-mib (the slot/snapshot shape pin). Replies one
+//!             JSON line: {"ok":true,"ready":"<ready-file>"} right after
+//!             the ready file, or {"ok":false,"error":"..."} on a loud
+//!             failure (the child is killed, the process exits nonzero).
+//!             One-shot: at child exit the slot writes the thint and
+//!             prints SERVED/TOUCHED(/FETCHED) as the direct arm — a pool
+//!             that wants no thint write drains slots with SIGTERM (spec
+//!             Design 11/12)
+//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all]
 //!          -> Phase 9d: the two-uffd handler — accept Firecracker's uffd
 //!             handshake on --sock and the vendored nydusd's cooperative
 //!             registration on --backend-sock, poll both, serve guest-RAM
@@ -72,9 +107,34 @@
 //!             --hints / --prefault as above (prefault starts when the
 //!             firecracker handshake lands — registration just went live);
 //!             the thint record (TOUCHED <hex>) is written when the serve
-//!             returns
+//!             returns. Phase 12: --prefetch-min-run / --prefetch-all as
+//!             above (hinted prefetch default-on; the no-hints
+//!             unconditional warm opt-in)
+//!        memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]
+//!          -> Phase 12 (Track C, Design 9): a one-shot FC warm-pool slot —
+//!             the Phase 9d serve with the manifest deferred. Binds --sock,
+//!             --backend-sock, then --assign-sock (a completed connect(2) on
+//!             it is the pool manager's slot-ready signal; the FIRST
+//!             connection is the assign channel) and blocks for ONE
+//!             newline-terminated JSON assign line {"manifest":"<hex>",
+//!             "hints":null|"<hex>","hints_file":null|"<path>",
+//!             "prefault":false} — the snapshot-pinned inputs the eager arm
+//!             takes as --manifest/--hints/--hints-file/--prefault (those
+//!             four are assign fields here, not CLI flags). Validation is
+//!             loud — manifest hex, manifest loads from --store (the
+//!             fetch_prefix pre-warm under --fetch), hints load against the
+//!             manifest, prefault needs hints: {"ok":false,"error":...} +
+//!             nonzero exit on failure, {"ok":true} once resolved and armed.
+//!             The accept loop starts only then, so a handshake that beats
+//!             the assign parks in the kernel backlog and is processed after
+//!             resolution (logged) — the 9d manifest-precedes-load
+//!             constraint, enforced by construction. SERVED/SERVED_PEER/
+//!             FETCHED/TOUCHED at exit exactly as the eager arm (one-shot; a
+//!             pool that wants no thint write drains slots with SIGTERM,
+//!             spec Design 11/12)
 
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -102,8 +162,10 @@ fn usage() -> ! {
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap export-thint <thint-hex> <store-root> <out-file>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
-         \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] -- <qemu argv...>\n\
-         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault]"
+         \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
+         \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all]\n\
+         \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]"
     );
     std::process::exit(2)
 }
@@ -268,15 +330,197 @@ fn fc_join_cmd(args: &[String]) -> Result<()> {
     join_firecracker(&store, &mhash, &out)
 }
 
+/// What fc_resolve produced: the validated manifest, the shared chunk
+/// resolver (local or fetching), the fetch accounting (Some under --fetch),
+/// and the validated hints.
+struct FcResolved {
+    m: Manifest,
+    chunks: memserve::SharedChunks,
+    fetch_stats: Option<std::sync::Arc<memserve::ServeFetchStats>>,
+    hints: Option<Thint>,
+}
+
+/// The store/manifest/hints half of an FC serve, shared by both manifest
+/// modes (the eager arm resolves it at startup, the deferred arm at
+/// assign). Exactly the Phase 9d/9e flow: under --fetch the manifest + tail
+/// pre-warm rides the remote export artifact (the serve cannot map one
+/// fault without the manifest) and chunks resolve lazily on fault through
+/// the shared fetching resolver; without it the manifest loads from the
+/// local store. The hints, when given, validate against the manifest
+/// (load_thint hard-errors on a mismatch — a wrong hint set would prefetch
+/// the wrong pages).
+#[allow(clippy::too_many_arguments)]
+fn fc_resolve(
+    store: &Path,
+    fetch: Option<String>,
+    proxy: Option<String>,
+    window: usize,
+    mhash: &Hash,
+    hints_hex: Option<&str>,
+    hints_file: Option<&Path>,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcResolved> {
+    if let Some(url) = fetch {
+        let Some((base, name)) = url.rsplit_once('/') else {
+            return Err(fc_bad_usage("--fetch: artifact URL has no '/'"));
+        };
+        if name.is_empty() {
+            return Err(fc_bad_usage("--fetch: artifact URL ends in '/'"));
+        }
+        // A fresh target needs no preparation: a root that does not exist
+        // at all is created as a pack-layout store (an existing root keeps
+        // MemStore::open's layout guard).
+        if !store.exists() {
+            std::fs::create_dir_all(store).map_err(CasError::Io)?;
+            std::fs::write(store.join("version"), b"2\n").map_err(CasError::Io)?;
+        }
+        let mut store = MemStore::open(store)?;
+        let src = CurlSource {
+            base: base.to_string(),
+            proxy,
+        };
+        // Pre-warm: manifest + tail eagerly (the serve cannot map one
+        // fault without the manifest); chunks lazily, on fault.
+        let (m, header_len, pre) = fetch_prefix(mhash, name, &src, &mut store)?;
+        if m.version != agentvfs::memsnap::MANIFEST_VERSION_FC {
+            return Err(fc_bad_usage(
+                "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
+            ));
+        }
+        let hints = load_serve_hints(&mut store, hints_hex, hints_file, mhash, &m)?;
+        log(&format!(
+            "pre-warm: manifest+tail (fetched {} present {} bytes {})",
+            pre.records_fetched, pre.already_present, pre.bytes_fetched
+        ));
+        let stats = std::sync::Arc::new(memserve::ServeFetchStats::default());
+        let chunks = memserve::shared_chunks(memserve::FetchingChunks::new(
+            store,
+            src,
+            name.to_string(),
+            &m,
+            header_len,
+            window,
+            std::sync::Arc::clone(&stats),
+            Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
+        ));
+        Ok(FcResolved {
+            m,
+            chunks,
+            fetch_stats: Some(stats),
+            hints,
+        })
+    } else {
+        if proxy.is_some() {
+            return Err(fc_bad_usage("--proxy requires --fetch"));
+        }
+        let mut store = MemStore::open(store)?;
+        let m = memserve_fc::load_fc_manifest(&store, mhash)?;
+        let hints = load_serve_hints(&mut store, hints_hex, hints_file, mhash, &m)?;
+        Ok(FcResolved {
+            m,
+            chunks: memserve::shared_chunks(memserve::LocalChunks::new(store)),
+            fetch_stats: None,
+            hints,
+        })
+    }
+}
+
+/// The FC prefetch thread (Phase 11 Design 4; Phase 12 Track B): with hints
+/// it warms the hinted set (big spans under a fetching resolver, the
+/// Phase-11 per-slot walk on a local one) — default-on; WITHOUT hints it
+/// drives unconditional artifact-order runs only when `prefetch_all`
+/// (--prefetch-all, default off: the frozen --fetch-without-hints gate
+/// arms must see zero prefetch work); either drive no-ops on a local-only
+/// resolver. The eager arm spawns it before the serve, so the warm rides
+/// the wait for the restore-driven handshakes; the deferred arm spawns it
+/// at assign resolution — the manifest it warms against did not exist
+/// before (spawn_prefetch_thread's doc).
+fn spawn_fc_prefetch(
+    chunks: &memserve::SharedChunks,
+    m: &Manifest,
+    hints: Option<&Thint>,
+    prefetch_min_run: usize,
+    prefetch_all: bool,
+) {
+    // No hints and no --prefetch-all: the exact Phase-11 behavior — no
+    // prefetch thread at all.
+    if hints.is_none() && !prefetch_all {
+        return;
+    }
+    let pf_chunks = std::sync::Arc::clone(chunks);
+    let pf_m = m.clone();
+    let pf_pairs = hints.map(|t| thint_pairs(m, t));
+    std::thread::spawn(move || {
+        let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
+        match pf_pairs {
+            Some(pairs) => {
+                for (bi, bitmap) in &pairs {
+                    if let Err(e) =
+                        memserve::prefetch_hints(&pf_chunks, &pf_m.blocks[*bi], bitmap, prefetch_min_run, &mut plog)
+                    {
+                        // A hint is an optimization: the fault path re-hits any
+                        // real failure loudly, so a stopped prefetch just logs.
+                        plog(&format!("hint prefetch stopped: {e}"));
+                        return;
+                    }
+                }
+                plog("hint prefetch done");
+            }
+            None => {
+                if let Err(e) = memserve::prefetch_drive(&pf_chunks, prefetch_min_run, None, &mut plog) {
+                    plog(&format!("prefetch stopped: {e}"));
+                }
+            }
+        }
+    });
+}
+
+/// Both FC manifest modes' exit half, byte-for-byte the Phase 9d/9e/11
+/// output: the per-stream SERVED_PEER lines, the SERVED totals, the thint
+/// record (TOUCHED), FETCHED under --fetch.
+fn fc_serve_tail(
+    stats: memserve_fc::FcServeStats,
+    touched: &std::sync::Arc<std::sync::Mutex<memserve::TouchedSet>>,
+    chunks: &memserve::SharedChunks,
+    m: &Manifest,
+    mhash: &Hash,
+    fetch_stats: Option<&std::sync::Arc<memserve::ServeFetchStats>>,
+) -> Result<()> {
+    for s in &stats.streams {
+        println!(
+            "SERVED_PEER role={} faults={} pages={} bytes={} extents={}",
+            s.role, s.faults, s.pages_served, s.bytes_served, s.extents_served
+        );
+    }
+    println!(
+        "SERVED faults={} pages={} bytes={} extents={}",
+        stats.faults, stats.pages_served, stats.bytes_served, stats.extents_served
+    );
+    let th = {
+        let t = touched.lock().unwrap();
+        memserve::write_thint(chunks, m, mhash, &t)?
+    };
+    println!("TOUCHED {th}");
+    if let Some(fs) = fetch_stats {
+        let (records, bytes, batches, retries) = fs.snapshot();
+        println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
+    }
+    Ok(())
+}
+
 /// Phase 9d serve: `memsnap serve --firecracker` — the two-uffd handler.
 /// Flag pairs in any order; --count/--once bound the serve for tests
 /// (default: until every established stream's peer is gone). Phase 9e:
 /// --fetch pre-warms manifest+tail from the remote export artifact, then
 /// resolves every local chunk miss on fault through 9.7's fetching
 /// resolver (one fetch path shared by the firecracker and backend
-/// streams).
+/// streams). Phase 12 (Track C, Design 9): --assign-sock in place of
+/// --manifest defers the manifest into the pool slot's assign message;
+/// --hints/--hints-file/--prefault move with it (assign fields, not CLI
+/// flags, in that mode).
 fn fc_serve_cmd(args: &[String]) -> Result<()> {
-    let (mut manifest, mut store, mut sock, mut backend_sock) = (None, None, None, None);
+    let (mut manifest, mut assign_sock, mut store, mut sock, mut backend_sock) =
+        (None, None, None, None, None);
     let (mut fetch, mut proxy) = (None, None);
     let mut window = 32usize;
     let mut count: Option<u64> = None;
@@ -284,6 +528,8 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
     let mut hints_hex: Option<String> = None;
     let mut hints_file: Option<PathBuf> = None;
     let mut prefault = false;
+    let mut prefetch_min_run = memserve::PREFETCH_MIN_RUN_DEFAULT;
+    let mut prefetch_all = false;
     let mut i = 3; // args[1] = "serve", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -293,6 +539,10 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--manifest" => {
                 manifest = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--assign-sock" => {
+                assign_sock = Some(PathBuf::from(val(i)?));
                 i += 2;
             }
             "--store" => {
@@ -339,6 +589,16 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 prefault = true;
                 i += 1;
             }
+            "--prefetch-min-run" => {
+                prefetch_min_run = val(i)?
+                    .parse()
+                    .map_err(|_| fc_bad_usage("--prefetch-min-run: not a number"))?;
+                i += 2;
+            }
+            "--prefetch-all" => {
+                prefetch_all = true;
+                i += 1;
+            }
             "--count" => {
                 count = Some(
                     val(i)?
@@ -354,132 +614,231 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
         }
     }
-    let (manifest, store, sock, backend_sock) = (
-        manifest.ok_or_else(|| fc_bad_usage("missing --manifest"))?,
+    let (store, sock, backend_sock) = (
         store.ok_or_else(|| fc_bad_usage("missing --store"))?,
         sock.ok_or_else(|| fc_bad_usage("missing --sock"))?,
         backend_sock.ok_or_else(|| fc_bad_usage("missing --backend-sock"))?,
     );
-    if prefault && hints_hex.is_none() && hints_file.is_none() {
-        return Err(fc_bad_usage("--prefault requires --hints or --hints-file"));
-    }
-    let mhash = hex_to_hash_strict(&manifest)
-        .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
     let mut log = |line: &str| eprintln!("memsnap serve: {line}");
-    let (m, chunks, fetch_stats, hints) = if let Some(url) = fetch {
-        let Some((base, name)) = url.rsplit_once('/') else {
-            return Err(fc_bad_usage("--fetch: artifact URL has no '/'"));
-        };
-        if name.is_empty() {
-            return Err(fc_bad_usage("--fetch: artifact URL ends in '/'"));
+    // The two manifest modes: --manifest up front (the Phase 9d behavior —
+    // no assign listener) or --assign-sock (Phase 12's deferred pool slot).
+    match (manifest, assign_sock) {
+        (Some(_), Some(_)) => Err(fc_bad_usage(
+            "--manifest and --assign-sock are mutually exclusive (eager vs deferred manifest)",
+        )),
+        (None, None) => Err(fc_bad_usage(
+            "missing --manifest (or --assign-sock for the deferred pool slot)",
+        )),
+        (Some(manifest), None) => {
+            if prefault && hints_hex.is_none() && hints_file.is_none() {
+                return Err(fc_bad_usage("--prefault requires --hints or --hints-file"));
+            }
+            let mhash = hex_to_hash_strict(&manifest)
+                .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
+            let FcResolved {
+                m,
+                chunks,
+                fetch_stats,
+                hints,
+            } = fc_resolve(
+                &store,
+                fetch,
+                proxy,
+                window,
+                &mhash,
+                hints_hex.as_deref(),
+                hints_file.as_deref(),
+                &mut log,
+            )?;
+            // Phase 11: the touched-set recorder (written as the thint
+            // record when the serve returns). The prefetch thread spawns
+            // before the serve — its warm rides the wait for the
+            // restore-driven handshakes; the prefault half starts inside
+            // serve_fc_full when the firecracker handshake lands.
+            let touched = std::sync::Arc::new(std::sync::Mutex::new(memserve::TouchedSet::new(&m)));
+            spawn_fc_prefetch(&chunks, &m, hints.as_ref(), prefetch_min_run, prefetch_all);
+            let opts = memserve_fc::FcServeOpts {
+                readahead,
+                touched: Some(std::sync::Arc::clone(&touched)),
+                prefault: if prefault {
+                    hints.as_ref().map(|t| thint_pairs(&m, t))
+                } else {
+                    None
+                },
+            };
+            let stats = memserve_fc::serve_fc_full(
+                &m,
+                &sock,
+                &backend_sock,
+                std::sync::Arc::clone(&chunks),
+                count,
+                &opts,
+                &mut log,
+            )?;
+            fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref())
         }
-        // A fresh target needs no preparation: a root that does not exist
-        // at all is created as a pack-layout store (an existing root keeps
-        // MemStore::open's layout guard).
-        if !store.exists() {
-            std::fs::create_dir_all(&store).map_err(CasError::Io)?;
-            std::fs::write(store.join("version"), b"2\n").map_err(CasError::Io)?;
-        }
-        let mut store = MemStore::open(&store)?;
-        let src = CurlSource {
-            base: base.to_string(),
-            proxy,
-        };
-        // Pre-warm: manifest + tail eagerly (the serve cannot map one
-        // fault without the manifest); chunks lazily, on fault.
-        let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
-        if m.version != agentvfs::memsnap::MANIFEST_VERSION_FC {
-            return Err(fc_bad_usage(
-                "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
-            ));
-        }
-        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
-        log(&format!(
-            "pre-warm: manifest+tail (fetched {} present {} bytes {})",
-            pre.records_fetched, pre.already_present, pre.bytes_fetched
-        ));
-        let stats = std::sync::Arc::new(memserve::ServeFetchStats::default());
-        let chunks = memserve::shared_chunks(memserve::FetchingChunks::new(
-            store,
-            src,
-            name.to_string(),
-            &m,
-            header_len,
-            window,
-            std::sync::Arc::clone(&stats),
-            Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
-        ));
-        (m, chunks, Some(stats), hints)
-    } else {
-        if proxy.is_some() {
-            return Err(fc_bad_usage("--proxy requires --fetch"));
-        }
-        let mut store = MemStore::open(&store)?;
-        let m = memserve_fc::load_fc_manifest(&store, &mhash)?;
-        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
-        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None, hints)
-    };
-    // Phase 11: the touched-set recorder (written as the thint record when
-    // the serve returns) and, with --hints, the prefetch thread — store
-    // warming rides the two-uffd serve; the prefault half starts inside
-    // serve_fc_full when the firecracker handshake lands.
-    let touched = std::sync::Arc::new(std::sync::Mutex::new(memserve::TouchedSet::new(&m)));
-    if let Some(t) = &hints {
-        let pf_chunks = std::sync::Arc::clone(&chunks);
-        let pf_m = m.clone();
-        let pf_pairs = thint_pairs(&m, t);
-        std::thread::spawn(move || {
-            let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
-            for (bi, bitmap) in &pf_pairs {
-                if let Err(e) = memserve::prefetch_hints(&pf_chunks, &pf_m.blocks[*bi], bitmap, &mut plog)
-                {
-                    // A hint is an optimization: the fault path re-hits any
-                    // real failure loudly, so a stopped prefetch just logs.
-                    plog(&format!("hint prefetch stopped: {e}"));
-                    return;
+        (None, Some(assign_sock)) => {
+            // Slot-shape misuse is loud at spawn, before any socket exists:
+            // the snapshot-pinned inputs are assign fields in this mode.
+            for (present, flag) in [
+                (hints_hex.is_some(), "--hints"),
+                (hints_file.is_some(), "--hints-file"),
+                (prefault, "--prefault"),
+            ] {
+                if present {
+                    return Err(fc_bad_usage(&format!(
+                        "{flag} is an assign-message field in assign mode, not a CLI flag"
+                    )));
                 }
             }
-            plog("hint prefetch done");
-        });
+            if proxy.is_some() && fetch.is_none() {
+                return Err(fc_bad_usage("--proxy requires --fetch"));
+            }
+            if let Some(url) = &fetch {
+                match url.rsplit_once('/') {
+                    Some((_, name)) if !name.is_empty() => {}
+                    Some(_) => return Err(fc_bad_usage("--fetch: artifact URL ends in '/'")),
+                    None => return Err(fc_bad_usage("--fetch: artifact URL has no '/'")),
+                }
+            }
+            fc_serve_deferred(
+                assign_sock,
+                store,
+                sock,
+                backend_sock,
+                fetch,
+                proxy,
+                window,
+                count,
+                readahead,
+                prefetch_min_run,
+                prefetch_all,
+                &mut log,
+            )
+        }
     }
+}
+
+/// Phase 12 (Track C, Design 9): the deferred-manifest FC pool slot. Bind
+/// order is the readiness contract: the handshake listeners first (they are
+/// restore-driven — both land inside the consumer's PUT /snapshot/load — so
+/// a bound listener with no accept loop behind it yet is safe: the kernel
+/// backlog queues the connection), the assign listener LAST, so a completed
+/// connect(2) on it proves all three exist. The FIRST connection is the
+/// assign channel (one-shot; a probe that closes before sending a line
+/// fails the slot loudly). The assign resolves with every check loud —
+/// {"ok":false,"error":...} + nonzero exit on any failure — and the accept
+/// loop on the handshake listeners starts only after {"ok":true}: a
+/// handshake that beats the assign parks in the kernel backlog and is
+/// processed after resolution (the 9d manifest-precedes-load constraint,
+/// enforced by construction and logged).
+#[allow(clippy::too_many_arguments)]
+fn fc_serve_deferred(
+    assign_sock: PathBuf,
+    store: PathBuf,
+    sock: PathBuf,
+    backend_sock: PathBuf,
+    fetch: Option<String>,
+    proxy: Option<String>,
+    window: usize,
+    count: Option<u64>,
+    readahead: usize,
+    prefetch_min_run: usize,
+    prefetch_all: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let (front_listener, back_listener) = memserve_fc::bind_fc_listeners(&sock, &backend_sock)?;
+    if assign_sock.exists() {
+        std::fs::remove_file(&assign_sock).map_err(CasError::Io)?;
+    }
+    let assign_listener = UnixListener::bind(&assign_sock).map_err(CasError::Io)?;
+    log(&format!(
+        "manifest deferred: waiting for one assign line on {} (handshakes queue until it resolves)",
+        assign_sock.display()
+    ));
+    let (conn, _) = assign_listener.accept().map_err(CasError::Io)?;
+    drop(assign_listener);
+    let mut cr = conn.try_clone().map_err(CasError::Io)?;
+    let mut cw = conn;
+
+    // Everything up to the serve loop validates loud — the error reply is
+    // best-effort (the pool manager may be gone), then the process exits
+    // nonzero.
+    let reply_err = |w: &mut UnixStream, e: CasError| -> CasError {
+        let line = memserve::pool_reply_err(&e.to_string());
+        let _ = w.write_all(line.as_bytes());
+        let _ = w.write_all(b"\n");
+        let _ = w.flush();
+        e
+    };
+    let assign = match memserve::read_ctl_line(&mut cr).and_then(|l| memserve_fc::FcAssign::parse(&l)) {
+        Ok(a) => a,
+        Err(e) => return Err(reply_err(&mut cw, e)),
+    };
+    if assign.prefault && assign.hints.is_none() && assign.hints_file.is_none() {
+        return Err(reply_err(&mut cw, fc_bad_usage("assign.prefault requires hints or hints_file")));
+    }
+    let Some(mhash) = hex_to_hash_strict(&assign.manifest) else {
+        return Err(reply_err(&mut cw, fc_bad_usage("assign.manifest: invalid hash hex")));
+    };
+    let built = fc_resolve(
+        &store,
+        fetch,
+        proxy,
+        window,
+        &mhash,
+        assign.hints.as_deref(),
+        assign.hints_file.as_deref(),
+        log,
+    );
+    let FcResolved {
+        m,
+        chunks,
+        fetch_stats,
+        hints,
+    } = match built {
+        Ok(t) => t,
+        Err(e) => return Err(reply_err(&mut cw, e)),
+    };
+
+    // Armed: the manifest is resolved and the accept loop starts next — the
+    // pool manager may now issue the consumer's PUT /snapshot/load. The
+    // reply side stays open until the slot exits (the QEMU pool's
+    // reply-conn shape).
+    let ok_line = serde_json::json!({"ok": true}).to_string();
+    let _ = cw.write_all(ok_line.as_bytes());
+    let _ = cw.write_all(b"\n");
+    let _ = cw.flush();
+    // A handshake that beat the assign has been parked in the kernel
+    // backlog since its connect; say so, then serve it like any other.
+    for (listener, role) in [(&front_listener, "firecracker"), (&back_listener, "backend")] {
+        if memserve_fc::accept_pending(listener) {
+            log(&format!(
+                "{role} handshake arrived before the assign; processing now that the manifest is resolved"
+            ));
+        }
+    }
+    let touched = std::sync::Arc::new(std::sync::Mutex::new(memserve::TouchedSet::new(&m)));
+    spawn_fc_prefetch(&chunks, &m, hints.as_ref(), prefetch_min_run, prefetch_all);
     let opts = memserve_fc::FcServeOpts {
         readahead,
         touched: Some(std::sync::Arc::clone(&touched)),
-        prefault: if prefault {
+        prefault: if assign.prefault {
             hints.as_ref().map(|t| thint_pairs(&m, t))
         } else {
             None
         },
     };
-    let stats = memserve_fc::serve_fc_full(
+    let stats = memserve_fc::serve_fc_listeners(
         &m,
-        &sock,
-        &backend_sock,
+        front_listener,
+        back_listener,
         std::sync::Arc::clone(&chunks),
         count,
         &opts,
-        &mut log,
+        log,
     )?;
-    for s in &stats.streams {
-        println!(
-            "SERVED_PEER role={} faults={} pages={} bytes={} extents={}",
-            s.role, s.faults, s.pages_served, s.bytes_served, s.extents_served
-        );
-    }
-    println!(
-        "SERVED faults={} pages={} bytes={} extents={}",
-        stats.faults, stats.pages_served, stats.bytes_served, stats.extents_served
-    );
-    let th = {
-        let t = touched.lock().unwrap();
-        memserve::write_thint(&chunks, &m, &mhash, &t)?
-    };
-    println!("TOUCHED {th}");
-    if let Some(fs) = fetch_stats {
-        let (records, bytes, batches, retries) = fs.snapshot();
-        println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
-    }
-    Ok(())
+    fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref())
 }
 
 /// The Phase 9b/9.7 serve arm: split at `--`, walk the flag pairs in any
@@ -508,6 +867,8 @@ fn serve_cmd(args: &[String]) -> Result<()> {
     let mut hints_hex: Option<String> = None;
     let mut hints_file: Option<PathBuf> = None;
     let mut prefault = false;
+    let mut prefetch_min_run = memserve::PREFETCH_MIN_RUN_DEFAULT;
+    let mut prefetch_all = false;
     let mut i = 3;
     while i < head.len() {
         let val = |i: usize| -> Result<&String> {
@@ -557,6 +918,16 @@ fn serve_cmd(args: &[String]) -> Result<()> {
             }
             "--prefault" => {
                 prefault = true;
+                i += 1;
+            }
+            "--prefetch-min-run" => {
+                prefetch_min_run = val(i)?
+                    .parse()
+                    .map_err(|_| bad_usage("--prefetch-min-run: not a number"))?;
+                i += 2;
+            }
+            "--prefetch-all" => {
+                prefetch_all = true;
                 i += 1;
             }
             other => return Err(bad_usage(&format!("unknown flag '{other}'"))),
@@ -625,6 +996,8 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         readahead,
         hints,
         prefault,
+        prefetch_min_run,
+        prefetch_all,
     };
     let outcome = memserve::serve_child(
         &m,
@@ -637,6 +1010,349 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         &opts,
         &mut log,
     )?;
+    println!(
+        "SERVED faults={} pages={} bytes={} extents={}",
+        outcome.stats.faults, outcome.stats.pages_served, outcome.stats.bytes_served,
+        outcome.stats.extents_served
+    );
+    let th = memserve::write_thint(&chunks, &m, &mhash, &outcome.touched)?;
+    println!("TOUCHED {th}");
+    if let Some(fs) = fetch_stats {
+        let (records, bytes, batches, retries) = fs.snapshot();
+        println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
+    }
+    Ok(())
+}
+
+/// The pool slot's loud-failure path after the prefix: reply {"ok":false}
+/// on the ctl connection (best effort — the pool manager may be gone),
+/// kill the registered-but-unserved child, and propagate the error (the
+/// process then exits nonzero).
+fn pool_die(w: Option<&mut UnixStream>, prefix: &mut memserve::ServePrefix, e: CasError) -> CasError {
+    if let Some(w) = w {
+        let line = memserve::pool_reply_err(&e.to_string());
+        let _ = w.write_all(line.as_bytes());
+        let _ = w.write_all(b"\n");
+        let _ = w.flush();
+    }
+    prefix.kill();
+    e
+}
+
+/// Phase 12 Track C (Design 8): `memsnap serve --pool` — a one-shot warm
+/// pool slot for the QEMU arm. Flag pairs in any order up to `--`; the
+/// qemu argv after `--` is the slot shape, as the direct arm's. The
+/// snapshot-pinned inputs arrive in ONE newline-terminated JSON assign
+/// line on --pool's ctl socket (the shapes are in the usage text);
+/// --stream/--hints/--hints-file/--prefault are assign fields here, not
+/// CLI flags.
+fn serve_pool_cmd(args: &[String]) -> Result<()> {
+    let dash = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| bad_usage("missing `--` before the qemu argv"))?;
+    let head = &args[2..dash];
+    let qemu_argv: Vec<String> = args[dash + 1..].to_vec();
+    if qemu_argv.is_empty() {
+        return Err(bad_usage(
+            "want --pool <ctl-sock> --ram-size-mib <N> + flags + `--` + qemu argv",
+        ));
+    }
+    let (mut ctl, mut ram_mib, mut qmp, mut ready) = (None, None, None, None);
+    let (mut fetch, mut proxy) = (None, None);
+    let mut window = 32usize;
+    let mut readahead = 32usize;
+    let mut prefetch_min_run = memserve::PREFETCH_MIN_RUN_DEFAULT;
+    let mut prefetch_all = false;
+    let mut i = 0;
+    while i < head.len() {
+        let val = |i: usize| -> Result<&String> {
+            head.get(i + 1)
+                .ok_or_else(|| bad_usage("flag missing its value"))
+        };
+        match head[i].as_str() {
+            "--pool" => {
+                ctl = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--ram-size-mib" => {
+                ram_mib = Some(
+                    val(i)?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n >= 1)
+                        .ok_or_else(|| bad_usage("--ram-size-mib: not a number >= 1"))?,
+                );
+                i += 2;
+            }
+            "--qmp" => {
+                qmp = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--ready" => {
+                ready = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--fetch" => {
+                fetch = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--proxy" => {
+                proxy = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--fetch-window" => {
+                window = val(i)?
+                    .parse()
+                    .map_err(|_| bad_usage("--fetch-window: not a number"))?;
+                i += 2;
+            }
+            "--readahead" => {
+                readahead = val(i)?
+                    .parse()
+                    .map_err(|_| bad_usage("--readahead: not a number"))?;
+                i += 2;
+            }
+            "--prefetch-min-run" => {
+                prefetch_min_run = val(i)?
+                    .parse()
+                    .map_err(|_| bad_usage("--prefetch-min-run: not a number"))?;
+                i += 2;
+            }
+            "--prefetch-all" => {
+                prefetch_all = true;
+                i += 1;
+            }
+            "--stream" | "--hints" | "--hints-file" | "--prefault" => {
+                return Err(bad_usage(&format!(
+                    "'{}' is an assign-message field in pool mode, not a CLI flag",
+                    head[i]
+                )));
+            }
+            other => return Err(bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let (ctl, ram_mib, qmp, ready) = (
+        ctl.ok_or_else(|| bad_usage("missing --pool"))?,
+        ram_mib.ok_or_else(|| bad_usage("missing --ram-size-mib"))?,
+        qmp.ok_or_else(|| bad_usage("missing --qmp"))?,
+        ready.ok_or_else(|| bad_usage("missing --ready"))?,
+    );
+    let ram_bytes = ram_mib
+        .checked_mul(1 << 20)
+        .ok_or_else(|| bad_usage("--ram-size-mib: too large"))?;
+
+    let mut log = |line: &str| eprintln!("memsnap serve: {line}");
+    // Pool phase a: the snapshot-free prefix. The slot's RAM size stands in
+    // for the manifest block's used_length — the manifest doesn't exist
+    // until the assign.
+    let mut prefix = memserve::serve_spawn_prefix(ram_bytes, &qemu_argv, &mut log)?;
+
+    // Pool phase b: publish + wait. The ctl listener is bound ONLY now, so
+    // a completed connect(2) on it is the pool manager's slot-ready signal
+    // (its existence proves the registration is live). One-shot: a single
+    // connection is accepted, then the listener is dropped.
+    if ctl.exists() {
+        if let Err(e) = std::fs::remove_file(&ctl) {
+            return Err(pool_die(None, &mut prefix, CasError::Io(e)));
+        }
+    }
+    let listener = match UnixListener::bind(&ctl) {
+        Ok(l) => l,
+        Err(e) => return Err(pool_die(None, &mut prefix, CasError::Io(e))),
+    };
+    let (conn, _) = match listener.accept() {
+        Ok(c) => c,
+        Err(e) => return Err(pool_die(None, &mut prefix, CasError::Io(e))),
+    };
+    let mut cr = match conn.try_clone() {
+        Ok(r) => r,
+        Err(e) => return Err(pool_die(None, &mut prefix, CasError::Io(e))),
+    };
+    let mut cw = conn;
+    drop(listener);
+
+    // Pool phase c: the assign. Everything up to the serve loop validates
+    // loud — the child has been registered-but-unserved since the prefix,
+    // so an assign that can't serve must kill it, never stall it.
+    let assign = match memserve::read_ctl_line(&mut cr).and_then(|l| memserve::PoolAssign::parse(&l)) {
+        Ok(a) => a,
+        Err(e) => return Err(pool_die(Some(&mut cw), &mut prefix, e)),
+    };
+    if assign.prefault && assign.hints.is_none() && assign.hints_file.is_none() {
+        return Err(pool_die(
+            Some(&mut cw),
+            &mut prefix,
+            bad_usage("assign.prefault requires hints or hints_file"),
+        ));
+    }
+    // fetch/proxy: the assign's fields override the slot's CLI defaults.
+    let fetch = assign.fetch.clone().or(fetch);
+    let proxy = assign.proxy.clone().or(proxy);
+    if proxy.is_some() && fetch.is_none() {
+        return Err(pool_die(
+            Some(&mut cw),
+            &mut prefix,
+            bad_usage("assign.proxy (or --proxy) without a fetch target"),
+        ));
+    }
+    let Some(mhash) = hex_to_hash_strict(&assign.manifest) else {
+        return Err(pool_die(
+            Some(&mut cw),
+            &mut prefix,
+            bad_usage("assign.manifest: invalid hash hex"),
+        ));
+    };
+
+    // The store/manifest/hints half — serve_cmd's two arms, with the
+    // assign's fields in place of the positionals/flags.
+    let built = (|| {
+        if let Some(url) = fetch {
+            let Some((base, name)) = url.rsplit_once('/') else {
+                return Err(bad_usage("--fetch: artifact URL has no '/'"));
+            };
+            if name.is_empty() {
+                return Err(bad_usage("--fetch: artifact URL ends in '/'"));
+            }
+            // A fresh target needs no preparation: a root that does not
+            // exist at all is created as a pack-layout store (an existing
+            // root keeps MemStore::open's layout guard).
+            if !assign.store.exists() {
+                std::fs::create_dir_all(&assign.store).map_err(CasError::Io)?;
+                std::fs::write(assign.store.join("version"), b"2\n").map_err(CasError::Io)?;
+            }
+            let mut store = MemStore::open(&assign.store)?;
+            let src = CurlSource {
+                base: base.to_string(),
+                proxy,
+            };
+            // Pre-warm: manifest + tail eagerly (the serve cannot map one
+            // fault without the manifest); chunks lazily, on fault.
+            let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
+            let hints =
+                load_serve_hints(&mut store, assign.hints.as_deref(), assign.hints_file.as_deref(), &mhash, &m)?;
+            log(&format!(
+                "pre-warm: manifest+tail (fetched {} present {} bytes {})",
+                pre.records_fetched, pre.already_present, pre.bytes_fetched
+            ));
+            let stats = std::sync::Arc::new(memserve::ServeFetchStats::default());
+            let chunks = memserve::shared_chunks(memserve::FetchingChunks::new(
+                store,
+                src,
+                name.to_string(),
+                &m,
+                header_len,
+                window,
+                std::sync::Arc::clone(&stats),
+                Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
+            ));
+            Ok((m, chunks, Some(stats), hints))
+        } else {
+            let mut store = MemStore::open(&assign.store)?;
+            let m = memserve::load_manifest(&store, &mhash)?;
+            let hints =
+                load_serve_hints(&mut store, assign.hints.as_deref(), assign.hints_file.as_deref(), &mhash, &m)?;
+            Ok((m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None, hints))
+        }
+    })();
+    let (m, chunks, fetch_stats, hints) = match built {
+        Ok(t) => t,
+        Err(e) => return Err(pool_die(Some(&mut cw), &mut prefix, e)),
+    };
+
+    let Some(blk) = m.blocks.iter().find(|b| b.name == assign.lazy_block.as_bytes()) else {
+        return Err(pool_die(
+            Some(&mut cw),
+            &mut prefix,
+            bad_usage(&format!(
+                "assign.lazy_block '{}' not in the manifest",
+                assign.lazy_block
+            )),
+        ));
+    };
+    let blk_index = m
+        .blocks
+        .iter()
+        .position(|b| b.name == assign.lazy_block.as_bytes())
+        .expect("found above");
+    // The slot/snapshot shape pin: the served block must span exactly the
+    // RAM the prefix registered — a wrong-snapshot assign would otherwise
+    // surface as missing-page kills mid-serve.
+    if blk.used_length != ram_bytes {
+        return Err(pool_die(
+            Some(&mut cw),
+            &mut prefix,
+            bad_usage(&format!(
+                "assign.lazy_block '{}': used_length {} != the slot's --ram-size-mib ({} bytes)",
+                assign.lazy_block, blk.used_length, ram_bytes
+            )),
+        ));
+    }
+    let blk = blk.clone();
+    if let Err(e) = std::fs::File::open(&assign.light_stream) {
+        return Err(pool_die(
+            Some(&mut cw),
+            &mut prefix,
+            CasError::InvalidInput(format!(
+                "assign.light_stream {}: {e}",
+                assign.light_stream.display()
+            )),
+        ));
+    }
+
+    let opts = memserve::ServeChildOpts {
+        readahead,
+        hints,
+        prefault: assign.prefault,
+        prefetch_min_run,
+        prefetch_all,
+    };
+    // The slot's warm starts at assign — the manifest/block it warms
+    // against didn't exist before (spawn_prefetch_thread's doc).
+    let prefault_tx = memserve::spawn_prefetch_thread(&chunks, &blk, &opts);
+    // The ok reply rides the ready file: it goes out from inside the tail,
+    // right after the ready write, so a received ok implies a live serve.
+    let mut ok_sent = false;
+    let tail = {
+        let ok_line = memserve::pool_reply_ok(&ready);
+        let w = &mut cw;
+        let ok_sent_ref = &mut ok_sent;
+        let on_ready: Box<dyn FnOnce() + '_> = Box::new(move || {
+            let _ = w.write_all(ok_line.as_bytes());
+            let _ = w.write_all(b"\n");
+            let _ = w.flush();
+            *ok_sent_ref = true;
+        });
+        memserve::serve_assign_tail(
+            prefix,
+            &m,
+            &blk,
+            blk_index,
+            &qmp,
+            &assign.light_stream,
+            &ready,
+            std::sync::Arc::clone(&chunks),
+            &opts,
+            prefault_tx,
+            Some(on_ready),
+            &mut log,
+        )
+    };
+    let outcome = match tail {
+        Ok(o) => o,
+        Err(e) => {
+            // A failure before the ready write still owes the manager the
+            // loud reply; after it, ok already went out and the nonzero
+            // exit is the signal (the direct arm's semantics).
+            if !ok_sent {
+                let line = memserve::pool_reply_err(&e.to_string());
+                let _ = cw.write_all(line.as_bytes());
+                let _ = cw.write_all(b"\n");
+                let _ = cw.flush();
+            }
+            return Err(e);
+        }
+    };
     println!(
         "SERVED faults={} pages={} bytes={} extents={}",
         outcome.stats.faults, outcome.stats.pages_served, outcome.stats.bytes_served,
@@ -906,6 +1622,7 @@ fn main() -> ExitCode {
                 })
         }
         "serve" if args.len() > 2 && args[2] == "--firecracker" => fc_serve_cmd(&args),
+        "serve" if args.len() > 2 && args[2] == "--pool" => serve_pool_cmd(&args),
         "serve" => serve_cmd(&args),
         _ => usage(),
     };

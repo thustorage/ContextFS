@@ -58,9 +58,10 @@ use std::os::unix::fs::FileExt;
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
 use crate::memsnap::{
-    be32_at, corrupt, finish_split, hash_pool, rd_be32, rd_be64, rd_exact, rd_u8, read_page_chunk,
-    read_tail, zero_chunk_body, zero_chunk_hash, BlockManifest, InlineSink, PageSink, ParsedStream,
-    CHUNK_TAG, CONFIGURATION, FLAG_MASK, LAZY_LOW_BYTES, MANIFEST_VERSION_FC, MMAN_TAG, PAGE_SIZE,
+    be32_at, corrupt, finish_split, hash_pool, rd_be16, rd_be32, rd_be64, rd_exact, rd_u8,
+    read_page_chunk, read_tail, zero_chunk_body, zero_chunk_hash, BlockManifest, InlineSink,
+    PageSink, ParsedStream, CHUNK_TAG, CONFIGURATION, FLAG_MASK, LAZY_LOW_BYTES,
+    MANIFEST_VERSION_FC, MMAN_TAG, MIG_CMD_SWITCHOVER_START, PAGE_SIZE, QEMU_VM_COMMAND,
     RAM_SAVE_FLAG_EOS, RAM_SAVE_FLAG_MEM_SIZE, SECTION_END, SECTION_FOOTER, SECTION_FULL,
     SECTION_PART, SECTION_START, SUBSECTION, VM_FILE_MAGIC, VM_FILE_VERSION,
 };
@@ -413,6 +414,21 @@ fn parse_mapped(file: &File, sink: &mut dyn PageSink) -> Result<ParsedStream> {
                             "ram part/end section with unexpected id {sid}"
                         )))
                     }
+                }
+            }
+            QEMU_VM_COMMAND => {
+                // QEMU 11 emits this between ram sections at the end of a
+                // default precopy (send-switchover-start defaults on): a
+                // destination directive, not state — skip it; the join's
+                // regenerated stream is loadable without it. Any other
+                // command is off the supported path, loud.
+                let cmd = rd_be16(&mut r, "migration command id")?;
+                let len = rd_be16(&mut r, "migration command len")?;
+                let _data = rd_exact(&mut r, len as usize, "migration command data")?;
+                if cmd != MIG_CMD_SWITCHOVER_START {
+                    return Err(corrupt(format!(
+                        "unsupported migration command {cmd} (len {len})"
+                    )));
                 }
             }
             0x00 => {

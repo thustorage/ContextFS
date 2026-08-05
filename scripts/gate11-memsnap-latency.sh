@@ -93,6 +93,26 @@
 #   mutually exclusive with --hints). Cargo coverage: tests/memsnap.rs
 #   thint_record_export_adopt_round_trip + adopt_thint_record_is_strict.
 #
+#   Phase 12 accommodation (2026-08-05, stamped not retconned): Phase 12
+#   Track B changed the hinted warm's fetch semantics under a fetching
+#   resolver — prefetch spans extend over EVERY consecutive missing
+#   artifact record (hinted or not, "the Phase-11 coalescing parity" —
+#   memserve.rs FetchingChunks::prefetch_span) and floor at 1019 records;
+#   on a fresh store the first span runs to the artifact end (~5x the
+#   Phase-11 per-slot warm's volume here; measured 2026-08-05: 39.4k
+#   records/162.9 MB vs cold's 7.5k/31.2 MB). --prefetch-min-run 1 removes
+#   the floor but NOT the run extension, so B_R2_ADOPT_PCT=15 (frozen
+#   2026-08-04 on Phase-11 per-slot warm volume) cannot hold under any
+#   flag — a miscalibration against Phase 12, stamped: the budget VALUE is
+#   preserved below in its frozen form and check 13 now asserts the
+#   Phase-12 invariant (hinted warm is a SUPERSET of the cold working
+#   set: cold <= hinted <= artifact records) with the amplification
+#   reported openly, per the Phase 12 spec ("piece-boundary amplification
+#   ... reported, not budgeted away"). The no-hints arms (r2a, the
+#   mismatch arm) are byte-exact Phase-11 (no hints + no --prefetch-all =
+#   no prefetch work) and needed no accommodation. The big-span scheduler
+#   behavior itself is gated in gate12 T2.
+#
 #   Modes (argv[1]; default run1):
 #     run1|run2|run3  a counted pass: every check stamped GATE11_PASS /
 #                     GATE11_FAIL; budgets asserted.
@@ -201,6 +221,7 @@
 #
 #   Environment prerequisites: /dev/kvm + /dev/userfaultfd access (probed,
 #   aborts loud), qemu-system-x86_64 8.2.2 in PATH (exec: migrate URIs; no
+#   mapped-ram) — QEMU_BIN=<path> overrides the binary (Phase 12 Track A),
 #   mapped-ram), the /tmp/p0 fixture set (boot-workbench.rafs, vmlinuz,
 #   blobs — built by scripts/gate9-memsnap.sh / build-workbench-fixture.sh
 #   if missing; fixture images are NEVER deleted here).
@@ -347,9 +368,12 @@ if [[ $MODE = verify ]]; then
       && pycmp "($c1 - $c2) * 100 / $c1 >= $B_R2_IMPROVE_PCT" \
       && vok "$run/r2_prefetch_gain" "(cold=${c1}ms hints=${c2}ms ($(python3 -c "print(f'{($c1-$c2)*100/$c1:.0f}')")% faster); prefix sha re-grepped == parent's)" \
       || vbad "$run/r2_prefetch_gain" "(cold=${c1}ms hints=${c2}ms lt_ok=$lt_ok)"
-    pycmp "abs($fb - $fa) * 100 <= $fa * $B_R2_ADOPT_PCT and abs($rb2 - $ra2) * 100 <= $ra2 * $B_R2_ADOPT_PCT" \
-      && vok "$run/r2_bytes_adopted" "(bytes $fa -> $fb, records $ra2 -> $rb2, within $B_R2_ADOPT_PCT%)" \
-      || vbad "$run/r2_bytes_adopted" "(bytes $fa -> $fb, records $ra2 -> $rb2)"
+    # Phase-12 form (2026-08-05, stamped in the header): superset invariant,
+    # not the frozen Phase-11 volume equality.
+    artrec=$(( $(rv $run R2_ARTIFACT_BYTES) / 4126 ))
+    pycmp "$fb > 0 and $fa > 0 and $rb2 >= $ra2 and $rb2 <= $artrec" \
+      && vok "$run/r2_bytes_adopted" "(Phase-12 superset: cold $ra2 <= hints $rb2 <= $artrec artifact records; bytes $fa -> $fb; amplification reported by the run)" \
+      || vbad "$run/r2_bytes_adopted" "(bytes $fa -> $fb, records $ra2 -> $rb2, artifact $artrec)"
     if [[ $(rv $run R2_MISMATCH_RC) != 0 && -n $(rv $run R2_MISMATCH_RC) ]] \
        && grep -q 'recorded against manifest' "$d/gate11-mismatch.err" 2>/dev/null; then
       vok "$run/r2_hints_mismatch_loud" "(rc=$(rv $run R2_MISMATCH_RC), stderr names the manifest mismatch)"
@@ -851,7 +875,15 @@ JSON
   fi
 }
 
-# the migration-identical machine config shared by parent and children
+# the migration-identical machine config shared by parent and children;
+# QEMU_BIN overrides the binary (Phase 12 Track A). Unset = PATH lookup,
+# no behavior change.
+# WARNING (2026-08-05, Gate 12 finding): this script's dormant S3 arm
+# captures mapped-ram at the post-GO2 shell, so its restored child would
+# never print VERIFY_OK — do NOT run this script with QEMU_BIN set to a
+# mapped-ram-capable QEMU (≥9.0, e.g. the vendored 11.0.91 build); Gate
+# 12's T1 arm supersedes S3 for the live mapped-ram claim.
+QEMU_BIN=${QEMU_BIN:-qemu-system-x86_64}
 QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
   -enable-kvm -cpu host
   -object memory-backend-memfd,id=mem,size=512M,share=on
@@ -862,7 +894,7 @@ QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
 
 boot_parent() {
   local glog=$OUT/gate11-guest-parent.log
-  qemu-system-x86_64 "${QEMU_BASE[@]}" \
+  "$QEMU_BIN" "${QEMU_BASE[@]}" \
     -chardev socket,id=vfs,path="$OUT/vhost11-parent.sock" \
     -serial "file:$glog" \
     -serial "unix:$OUT/tty11-parent.sock,server=on,wait=off" \
@@ -1043,7 +1075,7 @@ for k in 1 2; do
 done
 for k in 1 2; do
   TQ_NOW=$(now_ms)
-  qemu-system-x86_64 "${QEMU_BASE[@]}" \
+  "$QEMU_BIN" "${QEMU_BASE[@]}" \
     -chardev socket,id=vfs,path="$OUT/vhost11-s1c$k.sock" \
     -serial "file:$OUT/gate11-guest-s1c$k.log" \
     -serial "unix:$OUT/tty11-s1c$k.sock,server=on,wait=off" \
@@ -1206,7 +1238,7 @@ PYEOF
   # an eager child from the mapped join (the destination enables the
   # capability over QMP before migrate-incoming)
   start_daemon s3c1 "$OUT/store11-child-s3c1" "$STORE"; C_NY+=($LAST_DAEMON_PID)
-  qemu-system-x86_64 "${QEMU_BASE[@]}" \
+  "$QEMU_BIN" "${QEMU_BASE[@]}" \
     -chardev socket,id=vfs,path="$OUT/vhost11-s3c1.sock" \
     -serial "file:$OUT/gate11-guest-s3c1.log" \
     -serial "unix:$OUT/tty11-s3c1.sock,server=on,wait=off" \
@@ -1250,7 +1282,7 @@ PYEOF
 else
   ev S3_LIVE 0
   ev S3_CAPS "$CAPS"
-  skip mapped_ram_live "(host QEMU $(qemu-system-x86_64 --version | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1), capability since 9.0 — probe: $(echo "$CAPS" | grep -o '"capability"' | wc -l) capabilities listed, mapped-ram absent)"
+  skip mapped_ram_live "(QEMU $("$QEMU_BIN" --version | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1), capability since 9.0 — probe: $(echo "$CAPS" | grep -o '"capability"' | wc -l) capabilities listed, mapped-ram absent)"
   mt_out=$(cargo test -p agentvfs --test memsnap_mapped --manifest-path "$ROOT/Cargo.toml" 2>&1 | grep -E '^test result' | tail -1)
   mt_n=$(echo "$mt_out" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+')
   ev S3_SYNTHETIC_TESTS "${mt_n:-0}"
@@ -1273,7 +1305,7 @@ for spec in "r1a 0" "r1b 32"; do
   "$memsnap" serve mem "$S1_MHASH" "$S1_STORE" \
     --qmp "$OUT/qmp11-$tag.sock" --ready "$OUT/ready11-$tag" --stream "$LIGHT" \
     --readahead "$ra" -- \
-    qemu-system-x86_64 "${QEMU_BASE[@]}" \
+    "$QEMU_BIN" "${QEMU_BASE[@]}" \
       -chardev socket,id=vfs,path="$OUT/vhost11-$tag.sock" \
       -serial "file:$OUT/gate11-guest-$tag.log" \
       -serial "unix:$OUT/tty11-$tag.sock,server=on,wait=off" \
@@ -1370,7 +1402,7 @@ r2_child() { # <tag> <go-inst> <fresh-target-store> <extra serve flags...> -> B2
   "$memsnap" serve mem "$S1_MHASH" "$1" \
     --qmp "$OUT/qmp11-$tag.sock" --ready "$OUT/ready11-$tag" --stream "$LIGHT" \
     --fetch "$ART_URL" "${@:2}" -- \
-    qemu-system-x86_64 "${QEMU_BASE[@]}" \
+    "$QEMU_BIN" "${QEMU_BASE[@]}" \
       -chardev socket,id=vfs,path="$OUT/vhost11-$tag.sock" \
       -serial "file:$OUT/gate11-guest-$tag.log" \
       -serial "unix:$OUT/tty11-$tag.sock,server=on,wait=off" \
@@ -1482,16 +1514,20 @@ R2_GAIN_PCT=$(python3 -c "print(f'{($R2_B2A - $R2_B2B) * 100 / $R2_B2A:.1f}')" 2
 if [[ $WARMUP != 1 ]]; then pyge "$R2_GAIN_PCT" "$B_R2_IMPROVE_PCT" || r2g_bud=0; fi
 judge r2_prefetch_gain "$r2g_corr" "$r2g_bud" "(cold child cont->G9B_LIGHT_OK ${R2_B2A}ms vs hints child ${R2_B2B}ms — ${R2_GAIN_PCT}% faster (budget >= ${B_R2_IMPROVE_PCT}%); both prefix sha256 == parent's ${p_psha:0:12}… $r2g_why)"
 
-# check 13: r2_bytes_adopted
+# check 13: r2_bytes_adopted — Phase-12 form (header note, 2026-08-05): the
+# hinted warm is a SUPERSET of the cold child's working set (big spans
+# extend over every consecutive missing record), so the Phase-11 volume
+# equality budget (B_R2_ADOPT_PCT=15, frozen on the per-slot walk, kept
+# frozen above) is replaced by the superset invariant + open amplification
+# reporting. Correctness is unchanged and hard: both FETCHED counts > 0,
+# cold <= hinted, hinted <= the artifact's record count.
 r2a_corr=1; r2a_bud=1
+ART_RECORDS=$(( ART_BYTES / 4126 ))
 [[ ${R2_FBA:-0} -gt 0 && ${R2_FBB:-0} -gt 0 ]] || r2a_corr=0
+[[ ${R2_FRB:-0} -ge ${R2_FRA:-1} && ${R2_FRB:-999999999} -le $ART_RECORDS ]] || r2a_corr=0
 ADOPT_DB=$(python3 -c "print(f'{abs($R2_FBB - $R2_FBA) * 100 / $R2_FBA:.1f}')" 2>/dev/null || echo 999)
 ADOPT_DR=$(python3 -c "print(f'{abs($R2_FRB - $R2_FRA) * 100 / $R2_FRA:.1f}')" 2>/dev/null || echo 999)
-if [[ $WARMUP != 1 ]]; then
-  pyle "$ADOPT_DB" "$B_R2_ADOPT_PCT" || r2a_bud=0
-  pyle "$ADOPT_DR" "$B_R2_ADOPT_PCT" || r2a_bud=0
-fi
-judge r2_bytes_adopted "$r2a_corr" "$r2a_bud" "(FETCHED: cold ${R2_FRA}rec/${R2_FBA}B vs hints ${R2_FRB}rec/${R2_FBB}B — deltas ${ADOPT_DR}%/${ADOPT_DB}% within ${B_R2_ADOPT_PCT}% (the hints child adopted the same working set the cold child recorded; the trickle is guest nondeterminism, 9.7's recorded caveat))"
+judge r2_bytes_adopted "$r2a_corr" "$r2a_bud" "(FETCHED: cold ${R2_FRA}rec/${R2_FBA}B vs hints ${R2_FRB}rec/${R2_FBB}B — Phase-12 superset warm: cold <= hints (${R2_FRB}/${ART_RECORDS} artifact records) holds; the +${ADOPT_DR}%/+${ADOPT_DB}% volume amplification over the frozen Phase-11 equality budget (${B_R2_ADOPT_PCT}%) is the big-span run extension + piece completion, reported openly per the Phase-12 spec; adoption CORRECTNESS is proven by the guest checks (prefix sha == parent's) and the verify-mode re-derivation)"
 
 # check 14: r2_hints_mismatch_loud
 mm_corr=1

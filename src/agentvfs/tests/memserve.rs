@@ -1,7 +1,9 @@
 //! Phase 9b tests (design A): the uffd-served restore path — spec
 //! docs/superpowers/specs/2026-08-01-agentvfs-phase9b-runtime-cow-design.md.
 //! The uffd-backed tests are hermetic (no QEMU) but need /dev/userfaultfd
-//! access; they print a skip line and pass when it's unavailable.
+//! access; they print a skip line and pass when it's unavailable. Phase 12
+//! Track C adds the warm-pool slot tests at the bottom; its one live-QEMU
+//! test is opt-in via QEMU_BIN.
 
 use std::io::{Read, Write};
 use std::os::unix::io::RawFd;
@@ -1348,7 +1350,7 @@ fn prefetch_hints_warms_the_store_in_bulk() {
     let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
     bitmap[0] |= 1;
     bitmap[300 / 8] |= 1 << (300 % 8);
-    let warmed = prefetch_hints(&chunks, &m.blocks[0], &bitmap, &mut |_| {}).expect("prefetch");
+    let warmed = prefetch_hints(&chunks, &m.blocks[0], &bitmap, 1, &mut |_| {}).expect("prefetch");
     assert_eq!(warmed, 2);
     // The first miss's coalesced fetch adopted the whole artifact-order run
     // [AA, BB, CC] in one GET; the second hinted slot resolved locally.
@@ -1392,4 +1394,1062 @@ fn hints_recorded_against_another_manifest_are_rejected() {
     // Against its own manifest the record loads.
     let t = load_thint(&store, &th, &mh, &m).expect("loads");
     assert_eq!(t.blocks[0].bitmap[0] & 0b101, 0b101);
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 12 Track B: scheduler-engaging big-run prefetch — spec
+// docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
+// (Design items 5-6). The span merge/pad arithmetic (incl. the 1018 vs 1019
+// floor boundary), adoption equality with the Phase-11 per-slot walk,
+// hint-order mapping, the sub-threshold tail, and the
+// bounded-retry/loud-death failure semantics — FS-backed fake RangeSources
+// like the 9.7 tests above; no HTTP, no docker.
+// ---------------------------------------------------------------------------
+
+use agentvfs::memserve::{prefetch_drive, PrefetchStats, PREFETCH_MIN_RUN_DEFAULT};
+
+/// A chunk body unique per index (slot i's page holds i+1 in its first 4
+/// bytes — i+1 so slot 0's page is not all-zero: that would collide with
+/// the zero chunk and drop out of the artifact's chunk sequence), so the
+/// big fixtures get n distinct chunk hashes.
+fn chunk_body_id(i: usize) -> Vec<u8> {
+    let mut b = (PAGE as u64).to_le_bytes().to_vec();
+    let mut p = vec![0u8; PAGE];
+    p[..4].copy_from_slice(&((i as u32) + 1).to_le_bytes());
+    b.extend_from_slice(&p);
+    b
+}
+
+/// An origin with one pc.ram block of `n` distinct chunks (artifact index i
+/// = page slot i) plus its exported artifact — the big-fixture counterpart
+/// of origin_snapshot().
+fn big_origin(n: usize) -> (tempfile::TempDir, Hash, Manifest, Vec<Hash>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let mut hashes = Vec::with_capacity(n);
+    for i in 0..n {
+        hashes.push(store.write_record(b"chunk", &chunk_body_id(i)).expect("chunk"));
+    }
+    let tail = store.write_record(b"mtail", b"tail").expect("mtail");
+    // The manifest prefix must parse as a v3 stream header (decode_manifest
+    // validates it at export): the sample stream's configuration record.
+    let mut prefix = Vec::new();
+    prefix.extend_from_slice(&0x5145_564du32.to_be_bytes());
+    prefix.extend_from_slice(&3u32.to_be_bytes());
+    prefix.push(0x07);
+    prefix.extend_from_slice(&4u32.to_be_bytes());
+    prefix.extend_from_slice(b"pc-m");
+    let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
+        prefix,
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![BlockManifest {
+            name: b"pc.ram".to_vec(),
+            used_length: (n * PAGE) as u64,
+            page_hashes: hashes.clone(),
+        }],
+        tail_hash: tail,
+        branch: "main".to_string(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&m).expect("encode");
+    let mh = store.write_record(b"mman", &mbody).expect("mman");
+    store.commit().expect("commit");
+    let mut f = std::io::BufWriter::new(
+        std::fs::File::create(dir.path().join(artifact_name(&mh))).expect("create artifact"),
+    );
+    export_artifact(&store, &mh, &mut f).expect("export");
+    drop(f);
+    (dir, mh, m, hashes)
+}
+
+/// FsSource wrapper recording every ranged GET's (offset, len) — the span
+/// arithmetic's witness. (The pre-warm rides a separate plain FsSource, so
+/// only the drive's GETs land here.)
+struct RecSource {
+    inner: FsSource,
+    ranges: Arc<Mutex<Vec<(u64, u64)>>>,
+}
+
+impl RecSource {
+    fn new(root: &std::path::Path) -> (Self, Arc<Mutex<Vec<(u64, u64)>>>) {
+        let (inner, _calls) = FsSource::new(root);
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                inner,
+                ranges: Arc::clone(&ranges),
+            },
+            ranges,
+        )
+    }
+}
+
+impl RangeSource for RecSource {
+    fn get_all(&self, path: &str) -> agentvfs::Result<Vec<u8>> {
+        self.inner.get_all(path)
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        self.ranges.lock().unwrap().push((offset, len));
+        self.inner.get_range(path, offset, len)
+    }
+}
+
+/// Drive prefetch_runs to completion (the production driver is
+/// prefetch_drive over SharedChunks; these tests want the FetchingChunks
+/// handle itself for its stats).
+fn drive_runs<S: RangeSource + Send>(
+    fc: &mut FetchingChunks<S>,
+    min_span: usize,
+    hints: Option<&[Hash]>,
+) -> PrefetchStats {
+    let mut acc = PrefetchStats::default();
+    loop {
+        let step = fc
+            .prefetch_runs(min_span, hints)
+            .expect("prefetch")
+            .expect("a fetching resolver always drives");
+        acc.add(&step);
+        if step.spans == 0 {
+            return acc;
+        }
+    }
+}
+
+/// Pre-place artifact records in the target store (a prior serve's
+/// adoption), as in fetching_chunks_breaks_the_run_at_a_present_record.
+fn preplace(origin: &tempfile::TempDir, tstore: &mut MemStore, hs: &[Hash]) {
+    let ostore = MemStore::open(origin.path()).expect("origin open");
+    for h in hs {
+        let body = ostore.read_record(CHUNK_TAG, h).expect("origin record");
+        tstore.write_record(CHUNK_TAG, &body).expect("pre-place");
+    }
+    tstore.commit().expect("commit");
+}
+
+/// (a) run building with gaps: a sub-floor run pads forward over present
+/// records, a pad landing inside a later missing run merges (completes)
+/// it, and a floor-reaching run is one GET.
+#[test]
+fn prefetch_runs_pads_and_merges_sub_floor_runs() {
+    let (origin, mh, _m, hs) = big_origin(12);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    // Present records 3 and 6 break the missing runs: [0,3) | [4,6) | [7,12).
+    preplace(&origin, &mut tstore, &[hs[3], hs[6]]);
+    let (src, ranges) = RecSource::new(origin.path());
+    let (mut fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let pf = drive_runs(&mut fc, 4, None);
+    // Span 1: run [0,3) is short of the floor; the pad to 4 lands inside
+    // the [4,6) run and completes it → [0,6). Span 2: [7,12) stands alone.
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        vec![
+            (header_len, 6 * CHUNK_RECORD_LEN),
+            (header_len + 7 * CHUNK_RECORD_LEN, 5 * CHUNK_RECORD_LEN)
+        ],
+        "spans [0,6) and [7,12) — record 6 is present, the walk skips it"
+    );
+    assert_eq!(pf.spans, 2);
+    assert_eq!(pf.records_adopted, 10, "the two present records dedup-hit");
+    assert_eq!(pf.bytes_adopted, 10 * CHUNK_RECORD_LEN);
+    assert_eq!(pf.bytes_fetched, 11 * CHUNK_RECORD_LEN, "adopted + padding");
+    let (rec, byt, bat, ret) = stats.snapshot();
+    assert_eq!(
+        (rec, bat, ret),
+        (10, 2, 0),
+        "prefetch moves count into FETCHED like the miss path's batches"
+    );
+    assert_eq!(byt, 11 * CHUNK_RECORD_LEN);
+    drop(fc);
+    let check = MemStore::open(target.path()).unwrap();
+    for (i, h) in hs.iter().enumerate() {
+        assert!(check.contains(h), "record {i} adopted");
+        let body = check.read_record(CHUNK_TAG, h).expect("readback");
+        assert_eq!(body, chunk_body_id(i), "record {i} content");
+    }
+}
+
+/// (a), the floor arithmetic at the spec's >4 MiB line, and (d): a
+/// 1018-record missing run pads to exactly 1019 records, and the 50-record
+/// trailing run past every pad is fetched as-is — sub-threshold, so
+/// dfdaemon's back-to-source path (the 9.7 finding the gate asserts, not
+/// hides).
+#[test]
+fn prefetch_runs_floors_at_1019_and_fetches_the_tail_as_is() {
+    // The frozen default really is past dfdaemon's MIN_PIECE_LENGTH line.
+    assert!(PREFETCH_MIN_RUN_DEFAULT as u64 * CHUNK_RECORD_LEN > 4 * 1024 * 1024);
+    let (origin, mh, _m, hs) = big_origin(1070);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    // 1018 and 1019 present: the [0,1018) run pads to exactly 1019 records
+    // and must NOT merge into the [1020,1070) tail.
+    preplace(&origin, &mut tstore, &[hs[1018], hs[1019]]);
+    let (src, ranges) = RecSource::new(origin.path());
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let pf = drive_runs(&mut fc, PREFETCH_MIN_RUN_DEFAULT, None);
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        vec![
+            (header_len, 1019 * CHUNK_RECORD_LEN),
+            (header_len + 1020 * CHUNK_RECORD_LEN, 50 * CHUNK_RECORD_LEN)
+        ],
+        "1018 missing + 1 padding = 1019; the 50-record tail rides as-is"
+    );
+    assert_eq!(pf.spans, 2);
+    assert_eq!(pf.records_adopted, 1018 + 50);
+    assert_eq!(pf.bytes_fetched, (1019 + 50) * CHUNK_RECORD_LEN);
+    drop(fc);
+    let check = MemStore::open(target.path()).unwrap();
+    assert!(hs.iter().all(|h| check.contains(h)));
+}
+
+/// (a) the other side of the boundary: a missing run of exactly the floor
+/// length is fetched unpadded (1019 stands, where 1018 pads — above).
+#[test]
+fn prefetch_runs_run_at_the_floor_is_not_padded() {
+    let (origin, mh, _m, hs) = big_origin(1021);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    preplace(&origin, &mut tstore, &[hs[1019]]);
+    let (src, ranges) = RecSource::new(origin.path());
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let pf = drive_runs(&mut fc, PREFETCH_MIN_RUN_DEFAULT, None);
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        vec![
+            (header_len, 1019 * CHUNK_RECORD_LEN),
+            (header_len + 1020 * CHUNK_RECORD_LEN, CHUNK_RECORD_LEN)
+        ],
+        "the [0,1019) run is exactly the floor; the 1-record tail follows as-is"
+    );
+    assert_eq!(pf.records_adopted, 1020);
+    assert_eq!(pf.bytes_fetched, pf.bytes_adopted, "no padding anywhere");
+}
+
+/// (d) a whole worklist under the floor is still fetched — one
+/// sub-threshold span, never skipped.
+#[test]
+fn prefetch_runs_sub_floor_tail_is_fetched_as_is() {
+    let (origin, mh, _m, hs) = big_origin(5);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (src, ranges) = RecSource::new(origin.path());
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let pf = drive_runs(&mut fc, PREFETCH_MIN_RUN_DEFAULT, None);
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        vec![(header_len, 5 * CHUNK_RECORD_LEN)],
+        "5 < 1019 even at the artifact end: fetched as-is"
+    );
+    assert_eq!((pf.spans, pf.records_adopted), (1, 5));
+    drop(fc);
+    let check = MemStore::open(target.path()).unwrap();
+    assert!(hs.iter().all(|h| check.contains(h)));
+}
+
+/// (b) adoption equality: an unconditional big-run warm leaves the same
+/// committed store content as walking every slot through chunk() (the
+/// Phase-11 shape).
+#[test]
+fn prefetch_runs_matches_the_per_slot_walk_content() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, hb, hc) = chunk_hashes(&m0);
+
+    // A: prefetch_drive over SharedChunks, unconditional, the default floor
+    // (the 3-record artifact is itself a sub-threshold tail).
+    let (src_a, _c) = FsSource::new(origin.path());
+    let target_a = target_store();
+    let (m_a, hlen_a, tstore_a) = prewarm(&mh, &art, &src_a, &target_a);
+    let (fc_a, _stats_a) = fetching(tstore_a, src_a, &art, &m_a, hlen_a, 8);
+    let chunks_a = shared_chunks(fc_a);
+    let pf = prefetch_drive(&chunks_a, PREFETCH_MIN_RUN_DEFAULT, None, &mut |_| {})
+        .expect("drive")
+        .expect("a fetching resolver drives");
+    assert_eq!((pf.spans, pf.records_adopted), (1, 3));
+
+    // B: the Phase-11 per-slot walk over the same three chunks.
+    let (src_b, _c) = FsSource::new(origin.path());
+    let target_b = target_store();
+    let (m_b, hlen_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
+    let (mut fc_b, _stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
+    for h in [ha, hb, hc] {
+        fc_b.chunk(&h).expect("walk");
+    }
+    drop(fc_b);
+
+    let check_a = MemStore::open(target_a.path()).unwrap();
+    let check_b = MemStore::open(target_b.path()).unwrap();
+    assert_eq!(check_a.mem_len(), check_b.mem_len(), "same committed content");
+    for h in [ha, hb, hc] {
+        assert_eq!(
+            check_a.read_record(CHUNK_TAG, &h).unwrap(),
+            check_b.read_record(CHUNK_TAG, &h).unwrap()
+        );
+    }
+}
+
+/// (b), the dedup half: a present record inside a span completes the GET
+/// (the piece-cache warming) but dedup-hits on adopt — the store grows
+/// only by the missing records.
+#[test]
+fn prefetch_runs_present_records_inside_a_span_dedup_hit() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, hb, hc) = chunk_hashes(&m0);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    preplace(&origin, &mut tstore, &[hb]);
+    let warm_len = tstore.mem_len();
+    let (src, ranges) = RecSource::new(origin.path());
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    // hints {AA} with floor 3: the [AA] run pads over BB (present) and the
+    // pad completes into CC → one span covering all three.
+    let pf = drive_runs(&mut fc, 3, Some(&[ha]));
+    assert_eq!(*ranges.lock().unwrap(), vec![(header_len, 3 * CHUNK_RECORD_LEN)]);
+    assert_eq!(pf.records_adopted, 2, "BB dedup-hit; AA + CC adopted");
+    assert_eq!(pf.bytes_fetched, 3 * CHUNK_RECORD_LEN);
+    drop(fc);
+    let check = MemStore::open(target.path()).unwrap();
+    assert_eq!(
+        check.mem_len(),
+        warm_len + 2 * CHUNK_RECORD_LEN,
+        "a present record is never double-stored"
+    );
+    for h in [ha, hb, hc] {
+        assert!(check.contains(&h));
+    }
+}
+
+/// (c) hint-order mapping: hinted hashes map to sorted artifact indices —
+/// a scrambled hint set covering everything drives the identical spans as
+/// the unconditional walk.
+#[test]
+fn prefetch_runs_hints_map_to_sorted_artifact_indices() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, hb, hc) = chunk_hashes(&m0);
+    let mut drives = Vec::new();
+    for hints in [None, Some(vec![hc, ha, hb])] {
+        let (src, _c) = FsSource::new(origin.path());
+        let target = target_store();
+        let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+        let (src, ranges) = RecSource::new(origin.path());
+        let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+        let pf = drive_runs(&mut fc, 2, hints.as_deref());
+        drives.push((ranges.lock().unwrap().clone(), pf));
+    }
+    assert_eq!(drives[0], drives[1], "scrambled full hints == unconditional");
+    assert_eq!(drives[0].0.len(), 1, "one span covers the whole run");
+}
+
+/// (e) a corrupt record mid-span: the span's adoption dies with it
+/// (nothing commits), the error propagates, and transport retries are not
+/// burned on content failures — the miss path's shape mirrored.
+#[test]
+fn prefetch_runs_corrupt_record_dies_loud_and_adopts_nothing_of_the_span() {
+    let (origin, mh, _m, hs) = big_origin(6);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (csrc, _) = FsSource::new(origin.path());
+    let csrc = CorruptSource {
+        inner: csrc,
+        from: header_len,
+    };
+    let (mut fc, stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
+    // The floor-2 walk's first span is the whole [0,6) run; the corrupt
+    // byte lands in its last record.
+    assert!(fc.prefetch_runs(2, None).is_err(), "corrupt content is fatal");
+    let (_, _, _, ret) = stats.snapshot();
+    assert_eq!(ret, 0, "corruption fails the adopt, not the transport");
+    drop(fc);
+    let check = MemStore::open(target.path()).unwrap();
+    assert!(
+        hs.iter().all(|h| !check.contains(h)),
+        "an uncommitted span adopts nothing a reopened store can see"
+    );
+}
+
+/// (e), the transport half: a permanently failing source exhausts the
+/// bounded retries, then dies loud — nothing adopted, never fabricated.
+#[test]
+fn prefetch_runs_permanent_failure_dies_after_bounded_retries() {
+    let (origin, mh, _m, hs) = big_origin(6);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (fsrc, _) = FsSource::new(origin.path());
+    let fsrc = FlakySource {
+        inner: fsrc,
+        fail_left: Cell::new(u32::MAX),
+    };
+    let (mut fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    assert!(
+        fc.prefetch_runs(2, None).is_err(),
+        "permanent failure is fatal, not fabricated"
+    );
+    let (_, _, _, ret) = stats.snapshot();
+    assert_eq!(ret, 3, "initial attempt + 3 bounded retries");
+    drop(fc);
+    let check = MemStore::open(target.path()).unwrap();
+    assert!(hs.iter().all(|h| !check.contains(h)));
+}
+
+/// (f) --prefetch-min-run 1 IS the Phase-11 behavior: the hint drive and a
+/// verbatim per-slot chunk() walk issue the same GETs, land the same
+/// records, and commit the same store.
+#[test]
+fn prefetch_min_run_one_equals_phase11_per_slot_behavior() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, hb, hc) = chunk_hashes(&m0);
+
+    // A: prefetch_hints at min-run 1 (the --prefetch-min-run 1 path).
+    let (src_a, _c) = FsSource::new(origin.path());
+    let target_a = target_store();
+    let (m_a, hlen_a, tstore_a) = prewarm(&mh, &art, &src_a, &target_a);
+    let (src_a, ranges_a) = RecSource::new(origin.path());
+    let (fc_a, stats_a) = fetching(tstore_a, src_a, &art, &m_a, hlen_a, 8);
+    let chunks_a = shared_chunks(fc_a);
+    let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
+    bitmap[0] |= 1;
+    bitmap[300 / 8] |= 1 << (300 % 8);
+    let warmed = prefetch_hints(&chunks_a, &m_a.blocks[0], &bitmap, 1, &mut |_| {}).expect("prefetch");
+    assert_eq!(warmed, 2);
+
+    // B: the Phase-11 per-slot walk, verbatim.
+    let (src_b, _c) = FsSource::new(origin.path());
+    let target_b = target_store();
+    let (m_b, hlen_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
+    let (src_b, ranges_b) = RecSource::new(origin.path());
+    let (mut fc_b, stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
+    fc_b.chunk(&ha).expect("walk AA");
+    fc_b.chunk(&hb).expect("walk BB");
+
+    assert_eq!(
+        *ranges_a.lock().unwrap(),
+        vec![(hlen_a, 3 * CHUNK_RECORD_LEN)],
+        "the floor-1 drive coalesces the run exactly like the walk"
+    );
+    assert_eq!(*ranges_a.lock().unwrap(), *ranges_b.lock().unwrap(), "same GETs");
+    assert_eq!(stats_a.snapshot(), stats_b.snapshot(), "same FETCHED accounting");
+    drop(fc_b);
+    let check_a = MemStore::open(target_a.path()).unwrap();
+    let check_b = MemStore::open(target_b.path()).unwrap();
+    assert_eq!(check_a.mem_len(), check_b.mem_len());
+    for h in [ha, hb, hc] {
+        assert!(check_a.contains(&h) && check_b.contains(&h));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 12 Track C (Design 8): warm-pool slots for the QEMU arm — the
+// assign codec, the loud failure path (bad assign → {"ok":false} + nonzero
+// exit + the spawned child reaped), and an opt-in end-to-end pool serve
+// against a real QEMU (QEMU_BIN, 64 MiB, TCG). Spec:
+// docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
+// ---------------------------------------------------------------------------
+
+use agentvfs::hash::hex_to_hash_strict;
+use agentvfs::memserve::{pool_reply_err, pool_reply_ok, read_ctl_line, PoolAssign};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+
+#[test]
+fn pool_assign_codec_round_trips_the_full_and_minimal_shapes() {
+    let full = PoolAssign::parse(
+        r#"{"manifest":"deadbeef","store":"/s","light_stream":"/l.stream","lazy_block":"mem","fetch":"http://h/snap-x","proxy":"http://p:3128","hints":"cafe","hints_file":"/t.wire","prefault":true}"#,
+    )
+    .expect("full assign");
+    assert_eq!(full.manifest, "deadbeef");
+    assert_eq!(full.store, PathBuf::from("/s"));
+    assert_eq!(full.light_stream, PathBuf::from("/l.stream"));
+    assert_eq!(full.lazy_block, "mem");
+    assert_eq!(full.fetch.as_deref(), Some("http://h/snap-x"));
+    assert_eq!(full.proxy.as_deref(), Some("http://p:3128"));
+    assert_eq!(full.hints.as_deref(), Some("cafe"));
+    assert_eq!(full.hints_file.as_deref(), Some(std::path::Path::new("/t.wire")));
+    assert!(full.prefault);
+
+    // The optionals default out when absent (the gate's minimal assign).
+    let min = PoolAssign::parse(
+        r#"{"manifest":"deadbeef","store":"/s","light_stream":"/l","lazy_block":"pc.ram"}"#,
+    )
+    .expect("minimal assign");
+    assert!(min.fetch.is_none() && min.proxy.is_none());
+    assert!(min.hints.is_none() && min.hints_file.is_none());
+    assert!(!min.prefault);
+}
+
+#[test]
+fn pool_assign_rejects_malformed_lines() {
+    assert!(PoolAssign::parse("not json").is_err());
+    // A required field missing (store/light_stream/lazy_block absent).
+    assert!(PoolAssign::parse(r#"{"manifest":"deadbeef"}"#).is_err());
+    // A wrong field type.
+    assert!(PoolAssign::parse(
+        r#"{"manifest":"deadbeef","store":"/s","light_stream":"/l","lazy_block":"mem","prefault":"yes"}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn pool_reply_lines_and_the_ctl_line_reader() {
+    let ok: serde_json::Value =
+        serde_json::from_str(&pool_reply_ok(std::path::Path::new("/run/ready"))).expect("ok json");
+    assert_eq!(ok["ok"], serde_json::json!(true));
+    assert_eq!(ok["ready"], serde_json::json!("/run/ready"));
+    let er: serde_json::Value = serde_json::from_str(&pool_reply_err("boom: bad manifest")).expect("err json");
+    assert_eq!(er["ok"], serde_json::json!(false));
+    assert_eq!(er["error"].as_str().unwrap(), "boom: bad manifest");
+
+    // The ctl line unit: newline-terminated; EOF mid-line is loud.
+    let mut cur = std::io::Cursor::new(b"{\"ok\":true}\nrest".to_vec());
+    assert_eq!(read_ctl_line(&mut cur).expect("line"), "{\"ok\":true}");
+    let mut cur = std::io::Cursor::new(b"no newline".to_vec());
+    assert!(read_ctl_line(&mut cur).is_err());
+}
+
+/// The pool tests' slot RAM size (1 MiB — small enough for a hermetic
+/// memfd helper, expressible in whole MiB for --ram-size-mib).
+const POOL_RAM_MIB: u64 = 1;
+
+/// A 1 MiB one-block fixture for the pool tests: slot 0 is a 0xAA chunk,
+/// the rest are the zero chunk; used_length == POOL_RAM_MIB so the
+/// slot/snapshot shape pin passes.
+fn pool_fixture() -> (tempfile::TempDir, MemStore, Hash, Manifest) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let ha = store.write_record(b"chunk", &chunk_body(0xAA)).expect("chunk A");
+    let mut page_hashes = vec![ha];
+    page_hashes.resize((POOL_RAM_MIB * 256) as usize, zero_chunk_hash());
+    let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
+        prefix: Vec::new(),
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![BlockManifest {
+            name: b"pc.ram".to_vec(),
+            used_length: POOL_RAM_MIB * 1024 * 1024,
+            page_hashes,
+        }],
+        tail_hash: ZERO_HASH,
+        branch: "main".to_string(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&m).expect("encode");
+    let mh = store.write_record(b"mman", &mbody).expect("mman");
+    store.commit().expect("commit");
+    (dir, store, mh, m)
+}
+
+/// The slot's stand-in "qemu": this test binary re-exec'd in helper mode
+/// (the inject_register_uffd_into_spawned_child pattern). It maps a
+/// pc.ram-sized memfd so the pool prefix (VMA wait → inject → dup)
+/// completes without a real QEMU, then waits to be killed.
+fn pool_helper_main() {
+    let bytes = POOL_RAM_MIB * 1024 * 1024;
+    let fd = unsafe { libc::memfd_create(c"pc.ram".as_ptr(), 0) };
+    assert!(fd >= 0);
+    assert_eq!(unsafe { libc::ftruncate(fd, bytes as i64) }, 0);
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            bytes as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    assert_ne!(p, libc::MAP_FAILED);
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    // Block until the slot kills us (a bad assign reaps the child) or our
+    // stdin closes (the slot is gone).
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+    std::process::exit(0);
+}
+
+/// Direct children of `ppid`, from /proc (the cleanup check needs the
+/// helper's pid, which only the slot knows).
+fn children_of(ppid: u32) -> Vec<i32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").expect("read /proc") {
+        let e = e.expect("proc entry");
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // stat: pid (comm) state ppid ... — comm may hold spaces/parens.
+        let Some(close) = stat.rfind(')') else { continue };
+        let mut it = stat[close + 2..].split_whitespace();
+        let _state = it.next();
+        let Some(p) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if p == ppid {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Poll for a path (a socket's existence = its server is up), with a crash
+/// check on the process that should create it.
+fn wait_for_path(p: &std::path::Path, child: &mut std::process::Child) {
+    for _ in 0..200 {
+        if p.exists() {
+            return;
+        }
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            panic!("process exited ({st}) before {} appeared", p.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{} never appeared (10 s)", p.display());
+}
+
+/// A loud assign failure must come back as {"ok":false,...} on the ctl
+/// connection, exit the slot nonzero, and reap the spawned child (it was
+/// registered-but-unserved — die, never stall). The slot's "qemu" is the
+/// helper above, so no real QEMU is needed.
+#[test]
+fn pool_slot_bad_assign_replies_error_and_reaps_the_child() {
+    if std::env::var("MEMSERVE_POOL_HELPER").is_ok() {
+        pool_helper_main();
+        return;
+    }
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    let exe = std::env::current_exe().unwrap();
+    let (dir, _store, mh, _m) = pool_fixture();
+    let mhex = hash_to_hex(&mh);
+
+    let cases: Vec<serde_json::Value> = vec![
+        // Bad manifest hex.
+        serde_json::json!({"manifest":"zz","store":dir.path(),"light_stream":"/none","lazy_block":"pc.ram"}),
+        // Valid hex, missing store.
+        serde_json::json!({"manifest":mhex,"store":dir.path().join("no-such-store"),"light_stream":"/none","lazy_block":"pc.ram"}),
+        // Store ok, manifest ok, lazy block absent from the manifest.
+        serde_json::json!({"manifest":mhex,"store":dir.path(),"light_stream":"/none","lazy_block":"nope"}),
+        // Block present and shape-pinned, but the light stream is unreadable.
+        serde_json::json!({"manifest":mhex,"store":dir.path(),"light_stream":dir.path().join("no-such-stream"),"lazy_block":"pc.ram"}),
+        // Not JSON at all.
+        serde_json::json!("garbage"),
+    ];
+    for (i, assign) in cases.iter().enumerate() {
+        let cdir = dir.path().join(format!("case{i}"));
+        std::fs::create_dir(&cdir).expect("case dir");
+        let ctl = cdir.join("ctl.sock");
+        let mut slot = Command::new(bin)
+            .args(["serve", "--pool"])
+            .arg(&ctl)
+            .args(["--ram-size-mib", &POOL_RAM_MIB.to_string()])
+            .arg("--qmp")
+            .arg(cdir.join("qmp.sock"))
+            .arg("--ready")
+            .arg(cdir.join("ready"))
+            .arg("--")
+            .arg(&exe)
+            .args(["pool_slot_bad_assign_replies_error_and_reaps_the_child", "--exact", "--nocapture"])
+            .env("MEMSERVE_POOL_HELPER", "1")
+            .stdin(Stdio::piped()) // held open so the helper blocks in its read
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn pool slot");
+        wait_for_path(&ctl, &mut slot);
+        let helpers = children_of(slot.id());
+        assert_eq!(helpers.len(), 1, "the slot has exactly one child (the helper)");
+        let helper_pid = helpers[0];
+
+        let mut conn = UnixStream::connect(&ctl).expect("connect ctl");
+        conn.write_all(assign.to_string().as_bytes()).expect("send assign");
+        conn.write_all(b"\n").expect("newline");
+        let reply = read_ctl_line(&mut conn).expect("reply line");
+        let reply: serde_json::Value = serde_json::from_str(&reply).expect("reply json");
+        assert_eq!(reply["ok"], serde_json::json!(false), "case {i}: {reply}");
+        assert!(
+            reply["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "case {i}: a loud error string: {reply}"
+        );
+
+        let out = slot.wait_with_output().expect("slot wait");
+        assert!(
+            !out.status.success(),
+            "case {i}: the slot must exit nonzero: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            unsafe { libc::kill(helper_pid, 0) } != 0,
+            "case {i}: the spawned child was reaped"
+        );
+    }
+}
+
+/// A minimal QMP round trip for the live test: connect, read the greeting,
+/// qmp_capabilities, then one command; the reply's "return" comes back
+/// (async events are skipped). Test-local so the library's client stays
+/// untouched; the line unit is the ctl protocol's.
+fn qmp_exec(sock: &std::path::Path, cmd: &serde_json::Value) -> serde_json::Value {
+    fn exec(
+        w: &mut UnixStream,
+        r: &mut UnixStream,
+        c: &serde_json::Value,
+    ) -> serde_json::Value {
+        w.write_all(c.to_string().as_bytes()).expect("qmp send");
+        w.write_all(b"\n").expect("qmp newline");
+        w.flush().expect("qmp flush");
+        loop {
+            let line = read_ctl_line(r).expect("qmp reply");
+            let v: serde_json::Value = serde_json::from_str(&line).expect("qmp json");
+            if let Some(ret) = v.get("return") {
+                return ret.clone();
+            }
+            if let Some(e) = v.get("error") {
+                panic!("qmp error: {e}");
+            }
+            // async event: skip
+        }
+    }
+    let stream = UnixStream::connect(sock).expect("qmp connect");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
+        .expect("read timeout");
+    let (mut r, mut w) = (stream.try_clone().expect("clone"), stream);
+    let _greeting = read_ctl_line(&mut r).expect("greeting");
+    exec(&mut w, &mut r, &serde_json::json!({"execute": "qmp_capabilities"}));
+    exec(&mut w, &mut r, cmd)
+}
+
+/// End-to-end pool serve against a real QEMU. OPT-IN: runs only when
+/// QEMU_BIN names a qemu-system binary (e.g. `QEMU_BIN=qemu-system-x86_64
+/// cargo test -p agentvfs pool_slot_serves_real_qemu -- --nocapture`);
+/// unset → skip, the same discipline as the uffd gate. A 64 MiB TCG parent
+/// (no kernel, paused) is captured via QMP migrate, the stream is split
+/// and joined light through the CLI, and a pool slot serves a child from
+/// one assign line; the child's whole guest RAM is then read back through
+/// the serve (QMP pmemsave) and compared byte-for-byte with the parent's.
+#[test]
+fn pool_slot_serves_real_qemu_from_one_assign() {
+    let Ok(qemu) = std::env::var("QEMU_BIN") else {
+        eprintln!("skip: QEMU_BIN unset (opt-in live-QEMU test)");
+        return;
+    };
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    const RAM: u64 = 64 * 1024 * 1024;
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let d = dir.path();
+    let ram_args = [
+        "-m", "64", "-smp", "1", "-display", "none", "-monitor", "none", "-no-reboot",
+        "-accel", "tcg",
+        "-object", "memory-backend-memfd,id=mem,size=64M,share=on",
+        "-numa", "node,memdev=mem",
+    ];
+
+    // Capture a real parent's migration stream (paused: machine state only).
+    let parent_qmp = d.join("parent.qmp");
+    let full_stream = d.join("full.stream");
+    let parent_ram = d.join("parent.ram");
+    let mut parent = Command::new(&qemu)
+        .args(ram_args)
+        .arg("-qmp")
+        .arg(format!("unix:{},server=on,wait=off", parent_qmp.display()))
+        .arg("-S")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn parent qemu");
+    wait_for_path(&parent_qmp, &mut parent);
+    qmp_exec(
+        &parent_qmp,
+        &serde_json::json!({"execute": "migrate", "arguments": {"uri": format!("file:{}", full_stream.display())}}),
+    );
+    agentvfs::memserve::wait_qmp_completed(&parent_qmp, std::time::Duration::from_secs(60))
+        .expect("parent migrate completed");
+    qmp_exec(
+        &parent_qmp,
+        &serde_json::json!({"execute": "pmemsave", "arguments": {"val": 0, "size": RAM, "filename": parent_ram.display().to_string()}}),
+    );
+    qmp_exec(&parent_qmp, &serde_json::json!({"execute": "quit"}));
+    let st = parent.wait().expect("parent wait");
+    assert!(st.success(), "parent qemu exit: {st}");
+
+    // Split + join light through the CLI (the gate's own path).
+    let store = d.join("store");
+    std::fs::create_dir(&store).expect("store dir");
+    std::fs::write(store.join("version"), b"2\n").expect("store version");
+    let out = Command::new(bin)
+        .arg("split")
+        .arg(&full_stream)
+        .arg(&store)
+        .output()
+        .expect("run memsnap split");
+    assert!(out.status.success(), "split: {}", String::from_utf8_lossy(&out.stderr));
+    let mhex = String::from_utf8(out.stdout).expect("split hex utf8").trim().to_string();
+
+    let mstore = MemStore::open(&store).expect("reopen store");
+    let mh = hex_to_hash_strict(&mhex).expect("mhash");
+    let m = load_manifest(&mstore, &mh).expect("load manifest");
+    let blk = m
+        .blocks
+        .iter()
+        .find(|b| b.used_length == RAM)
+        .expect("a 64 MiB ramblock in the manifest");
+    let lazy = String::from_utf8(blk.name.clone()).expect("block name utf8");
+
+    let light = d.join("light.stream");
+    let out = Command::new(bin)
+        .args(["join", "--light", &lazy, &mhex])
+        .arg(&store)
+        .arg(&light)
+        .output()
+        .expect("run memsnap join");
+    assert!(out.status.success(), "join: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Spawn the pool slot; the ctl socket's appearance is the slot-ready
+    // signal (the listener is bound only after the registration is live).
+    let ctl = d.join("ctl.sock");
+    let child_qmp = d.join("child.qmp");
+    let ready = d.join("ready");
+    let mut slot = Command::new(bin)
+        .args(["serve", "--pool"])
+        .arg(&ctl)
+        .args(["--ram-size-mib", "64"])
+        .arg("--qmp")
+        .arg(&child_qmp)
+        .arg("--ready")
+        .arg(&ready)
+        .arg("--")
+        .arg(&qemu)
+        .args(ram_args)
+        .arg("-qmp")
+        .arg(format!("unix:{},server=on,wait=off", child_qmp.display()))
+        .args(["-incoming", "defer", "-S"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pool slot");
+    wait_for_path(&ctl, &mut slot);
+
+    // Checkout: one assign line; the ok reply implies the ready file.
+    let mut conn = UnixStream::connect(&ctl).expect("connect ctl");
+    let assign = serde_json::json!({
+        "manifest": mhex,
+        "store": store,
+        "light_stream": light,
+        "lazy_block": lazy,
+    });
+    conn.write_all(assign.to_string().as_bytes()).expect("send assign");
+    conn.write_all(b"\n").expect("newline");
+    let reply = read_ctl_line(&mut conn).expect("reply line");
+    let reply: serde_json::Value = serde_json::from_str(&reply).expect("reply json");
+    if reply["ok"] != serde_json::json!(true) {
+        let out = slot.wait_with_output().expect("slot wait");
+        panic!(
+            "assign rejected: {reply}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(ready.exists(), "ok reply implies the ready file");
+    drop(conn);
+
+    // The whole of guest RAM, read back through the serve, must equal the
+    // parent's (pmemsave faults every unserved page through the slot).
+    let child_ram = d.join("child.ram");
+    qmp_exec(
+        &child_qmp,
+        &serde_json::json!({"execute": "pmemsave", "arguments": {"val": 0, "size": RAM, "filename": child_ram.display().to_string()}}),
+    );
+    let parent_bytes = std::fs::read(&parent_ram).expect("read parent.ram");
+    let child_bytes = std::fs::read(&child_ram).expect("read child.ram");
+    assert_eq!(parent_bytes.len(), RAM as usize, "parent pmemsave size");
+    assert_eq!(child_bytes.len(), RAM as usize, "child pmemsave size");
+    assert_eq!(child_bytes, parent_bytes, "served guest RAM must equal the parent's");
+
+    // Release: quit the child; the slot's exit path prints SERVED/TOUCHED
+    // and exits zero, as the direct arm does.
+    qmp_exec(&child_qmp, &serde_json::json!({"execute": "quit"}));
+    let out = slot.wait_with_output().expect("slot wait");
+    assert!(
+        out.status.success(),
+        "slot exit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let served = stdout
+        .lines()
+        .find(|l| l.starts_with("SERVED faults="))
+        .expect("SERVED line");
+    let pages: u64 = served
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("pages="))
+        .and_then(|t| t.parse().ok())
+        .expect("pages= in SERVED");
+    // Machine init populates a few pages before the registration exists
+    // (observed: 96 with this argv); present pages never fault — clawback
+    // owns them — so the served count is the block minus that set. The
+    // byte-for-byte pmemsave equality above is the content check; this
+    // just proves the bulk of RAM genuinely rode the uffd path.
+    assert!(
+        pages + 4096 >= RAM / PAGE as u64,
+        "the bulk of guest RAM came through the serve: {served}"
+    );
+    assert!(stdout.contains("TOUCHED "), "TOUCHED line: {stdout}");
+    eprintln!("pool e2e ok: {served}");
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 12 Track B, the spawn gate: WITHOUT hints the unconditional drive
+// is opt-in (--prefetch-all, default off — the frozen --fetch-no-hints gate
+// arms, gate 9.7 cold / gate11 r2a, must see the exact Phase-11 behavior:
+// zero prefetch work). With hints the hinted warm is default-on.
+// ---------------------------------------------------------------------------
+
+use agentvfs::memserve::{spawn_prefetch_thread, ServeChildOpts};
+use agentvfs::memsnap::{Thint, ThintBlock};
+
+fn gate_opts(hints: Option<Thint>, prefetch_all: bool) -> ServeChildOpts {
+    ServeChildOpts {
+        readahead: 0,
+        hints,
+        prefault: false,
+        prefetch_min_run: PREFETCH_MIN_RUN_DEFAULT,
+        prefetch_all,
+    }
+}
+
+/// Poll a reopened store until every hash is present (the detached prefetch
+/// thread commits asynchronously) or the deadline passes.
+fn wait_warm(target: &tempfile::TempDir, hs: &[Hash]) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        {
+            let check = MemStore::open(target.path()).unwrap();
+            if hs.iter().all(|h| check.contains(h)) {
+                return true;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// (a) no hints and no --prefetch-all: no prefetch thread, zero GETs — the
+/// frozen-baseline behavior bit-for-bit.
+#[test]
+fn prefetch_spawn_is_off_without_hints_or_prefetch_all() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (src, calls) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let calls_prefix = calls.load(Ordering::Relaxed);
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+    let opts = gate_opts(None, false);
+    // No channel and no thread (prefault is unarmed either way).
+    assert!(spawn_prefetch_thread(&chunks, &m.blocks[0], &opts).is_none());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        calls.load(Ordering::Relaxed) - calls_prefix,
+        0,
+        "zero prefetch GETs without hints or --prefetch-all"
+    );
+    assert_eq!(stats.snapshot().2, 0, "zero batches");
+    let _ = m0;
+}
+
+/// (b) no hints + --prefetch-all: the unconditional artifact-order drive
+/// warms the store (the mechanism the run-building tests above pin).
+#[test]
+fn prefetch_spawn_all_drives_the_unconditional_warm() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, hb, hc) = chunk_hashes(&m0);
+    let (src, calls) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let calls_prefix = calls.load(Ordering::Relaxed);
+    let (fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+    let opts = gate_opts(None, true);
+    // Prefault unarmed → no channel; the thread is running the drive.
+    assert!(spawn_prefetch_thread(&chunks, &m.blocks[0], &opts).is_none());
+    assert!(
+        wait_warm(&target, &[ha, hb, hc]),
+        "the unconditional drive never warmed the store"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed) - calls_prefix,
+        1,
+        "the 3-record artifact is one sub-threshold span"
+    );
+}
+
+/// (c) with hints the warm is default-on — --prefetch-all is irrelevant.
+#[test]
+fn prefetch_spawn_with_hints_is_default_on() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, hb, hc) = chunk_hashes(&m0);
+    let (src, calls) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let calls_prefix = calls.load(Ordering::Relaxed);
+    let (fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+    // The recording serve's touched-set: pc.ram slots 0 and 300.
+    let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
+    bitmap[0] |= 1;
+    bitmap[300 / 8] |= 1 << (300 % 8);
+    let hints = Thint {
+        manifest: mh,
+        blocks: vec![ThintBlock {
+            name: b"pc.ram".to_vec(),
+            bitmap,
+        }],
+    };
+    let opts = gate_opts(Some(hints), false);
+    assert!(spawn_prefetch_thread(&chunks, &m.blocks[0], &opts).is_none());
+    assert!(
+        wait_warm(&target, &[ha, hb, hc]),
+        "the hinted warm is default-on: the span adopted the hinted run"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed) - calls_prefix, 1, "one span");
 }

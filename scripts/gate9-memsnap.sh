@@ -454,7 +454,10 @@ JSON
   fi
 }
 
-# the migration-identical machine config shared by parent and children
+# the migration-identical machine config shared by parent and children;
+# QEMU_BIN overrides the binary (Phase 12 Track A). Unset = PATH lookup,
+# no behavior change.
+QEMU_BIN=${QEMU_BIN:-qemu-system-x86_64}
 QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
   -enable-kvm -cpu host
   -object memory-backend-memfd,id=mem,size=512M,share=on
@@ -465,7 +468,7 @@ QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
 
 boot_parent() {
   local glog=$OUT/gate9-guest-parent.log
-  qemu-system-x86_64 "${QEMU_BASE[@]}" \
+  "$QEMU_BIN" "${QEMU_BASE[@]}" \
     -chardev socket,id=vfs,path="$OUT/vhost9-parent.sock" \
     -serial "file:$glog" \
     -serial "unix:$OUT/tty9-parent.sock,server=on,wait=off" \
@@ -480,7 +483,7 @@ boot_parent() {
 
 boot_child() { # <k>: fresh QEMU, identical config + -incoming + -S (no marker wait)
   local k=$1 glog=$OUT/gate9-guest-c$k.log
-  qemu-system-x86_64 "${QEMU_BASE[@]}" \
+  "$QEMU_BIN" "${QEMU_BASE[@]}" \
     -chardev socket,id=vfs,path="$OUT/vhost9-c$k.sock" \
     -serial "file:$glog" \
     -serial "unix:$OUT/tty9-c$k.sock,server=on,wait=off" \

@@ -395,6 +395,63 @@ fn reject_malformed_streams_loudly() {
     }
 }
 
+/// QEMU 11 emits a QEMU_VM_COMMAND (0x08) migration-command section between
+/// ram sections at the end of every default precopy (MIG_CMD_SWITCHOVER_START,
+/// migration/options.c: send-switchover-start defaults true — the Gate 12 T1
+/// finding on the vendored 11.0.91). It is a destination directive, not
+/// state: the split skips it; any other command dies loud.
+fn command_section(cmd: u16, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x08u8];
+    v.extend_from_slice(&cmd.to_be_bytes());
+    v.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+#[test]
+fn migration_command_sections_are_skipped_switchover_start() {
+    let root = fs_root();
+    let build = |with_cmd: bool| {
+        let mut s = stream_header();
+        s.extend_from_slice(&ram_start(&[(BLOCK, RAM)]));
+        s.extend_from_slice(&ram_section(
+            0x02,
+            &[Rec::Page { block: BLOCK, off: 0, fill: 0xA1 }],
+        ));
+        if with_cmd {
+            s.extend_from_slice(&command_section(11, &[])); // MIG_CMD_SWITCHOVER_START
+        }
+        s.extend_from_slice(&ram_section(
+            0x03,
+            &[Rec::Page { block: BLOCK, off: 4 * PAGE_SIZE, fill: 0xC4 }],
+        ));
+        s.extend_from_slice(&device_tail("main", &root));
+        s
+    };
+    let (dir1, _f1) = store();
+    let (dir2, _f2) = store();
+    assert_eq!(
+        split(dir1.path(), &build(true)),
+        split(dir2.path(), &build(false)),
+        "a switchover-start command section changes nothing stateful"
+    );
+
+    // any other command is off the supported path, loud
+    let mut s = stream_header();
+    s.extend_from_slice(&ram_start(&[(BLOCK, RAM)]));
+    s.extend_from_slice(&command_section(7, &[0, 0, 0, 1])); // MIG_CMD_PACKAGED
+    s.extend_from_slice(&ram_section(0x03, &[]));
+    s.extend_from_slice(&device_tail("main", &root));
+    let (dir3, _f3) = store();
+    let mut mem = MemStore::open(dir3.path()).expect("open");
+    let mut cursor = std::io::Cursor::new(&s);
+    let e = split_stream(&mut cursor, &mut mem).expect_err("non-switchover command");
+    assert!(
+        format!("{e}").contains("unsupported migration command 7"),
+        "unexpected error: {e}"
+    );
+}
+
 #[test]
 fn continue_flag_and_multi_block_layouts() {
     let (dir, _fs) = store();

@@ -48,10 +48,28 @@
 //! change: `fill_fault` already resolves through the resolver; a fetch
 //! error is fatal to the serve, which stalls the guest. Spec:
 //! docs/superpowers/specs/2026-08-02-agentvfs-phase9e-fc-cross-host-design.md
+//!
+//! Phase 12 (Track C, Design 9) defers the manifest for warm pools:
+//! `--assign-sock` in place of `--manifest` makes the CLI bind both
+//! handshake listeners plus an assign listener up front (a completed
+//! connect(2) on `--assign-sock` is the pool manager's slot-ready signal;
+//! the first connection IS the assign channel) and block for ONE
+//! newline-JSON assign line `{manifest, hints?, hints_file?, prefault?}` —
+//! the FcAssign codec below, riding memserve's read_ctl_line/pool_reply_*
+//! wire shape for consistency with the QEMU pool. The manifest resolves
+//! (store/fetch pre-warm/hints validated loud: `{"ok":false,"error":...}` +
+//! nonzero exit on failure, `{"ok":true}` once armed) BEFORE the accept
+//! loop starts — the 9d constraint that the manifest precede the consumer's
+//! PUT /snapshot/load is enforced by construction: both handshakes are
+//! restore-driven, so a handshake that beats the assign parks in the kernel
+//! backlog and is processed after resolution (logged), never served without
+//! a manifest. `--manifest` up front keeps the Phase 9d behavior bit-for-bit
+//! (no assign listener). Spec:
+//! docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
 
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
@@ -653,6 +671,56 @@ pub fn serve_fc_full(
     opts: &FcServeOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<FcServeStats> {
+    let (front_listener, back_listener) = bind_fc_listeners(sock, backend_sock)?;
+    serve_fc_listeners(
+        manifest,
+        front_listener,
+        back_listener,
+        chunks,
+        max_faults,
+        opts,
+        log,
+    )
+}
+
+// -- deferred manifest (Phase 12 Track C, Design 9) -----------------------------
+
+/// The deferred slot's assign message: ONE newline-terminated JSON line on
+/// `--assign-sock`, carrying exactly the snapshot-pinned inputs the eager
+/// arm takes on its command line (`--manifest`, `--hints`/`--hints-file`,
+/// `--prefault`). The slot shape — `--store`, both handshake sockets,
+/// `--fetch`/`--proxy`, the serve knobs — is fixed when the slot is spawned
+/// (under `--fetch` the artifact URL itself pins the manifest: a mismatched
+/// assign fails the pre-warm loudly). Wire conventions mirror the QEMU
+/// pool's assign (memserve::PoolAssign): unknown fields ignored, the
+/// optionals default out; the semantic checks — the manifest loads from the
+/// slot's store, the hints load against it, prefault implies hints — are
+/// the serve's: it owns the side effects and the `{"ok":false}` reply.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct FcAssign {
+    pub manifest: String,
+    #[serde(default)]
+    pub hints: Option<String>,
+    #[serde(default)]
+    pub hints_file: Option<PathBuf>,
+    #[serde(default)]
+    pub prefault: bool,
+}
+
+impl FcAssign {
+    /// Parse one assign line (shape only — see the struct doc).
+    pub fn parse(line: &str) -> Result<Self> {
+        serde_json::from_str(line).map_err(|e| err(format!("fc assign: {e}")))
+    }
+}
+
+/// Bind the two handshake listeners with serve_fc_full's exact startup
+/// semantics (stale-path removal, then nonblocking), factored out so the
+/// deferred arm can bind them BEFORE its manifest exists: both handshakes
+/// are restore-driven (they land inside the consumer's PUT /snapshot/load),
+/// so a bound listener with no accept loop behind it yet is safe — the
+/// kernel backlog queues the connection until the assign resolves.
+pub fn bind_fc_listeners(sock: &Path, backend_sock: &Path) -> Result<(UnixListener, UnixListener)> {
     // Bind before anything else: the child Firecracker's snapshot/load
     // connects at PUT time, and nydusd's SET_MEM_TABLE can land any time
     // after the daemon starts.
@@ -665,7 +733,37 @@ pub fn serve_fc_full(
     let back_listener = UnixListener::bind(backend_sock).map_err(CasError::Io)?;
     front_listener.set_nonblocking(true).map_err(CasError::Io)?;
     back_listener.set_nonblocking(true).map_err(CasError::Io)?;
+    Ok((front_listener, back_listener))
+}
 
+/// True when a connection is already queued on the listener (zero-timeout
+/// poll). The deferred arm logs a handshake that beat its assign — it has
+/// been parked in the kernel backlog since its connect and is served like
+/// any other once the manifest resolves.
+pub fn accept_pending(listener: &UnixListener) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && pfd.revents & libc::POLLIN != 0 }
+}
+
+/// The serve loop on already-bound listeners (bind_fc_listeners — they must
+/// be nonblocking; the accept arm tolerates WouldBlock either way). Split
+/// from serve_fc_full for the Phase 12 deferred arm, which binds long
+/// before its manifest exists and reaches this point only after the assign
+/// resolves.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_fc_listeners(
+    manifest: &Manifest,
+    front_listener: UnixListener,
+    back_listener: UnixListener,
+    chunks: SharedChunks,
+    max_faults: Option<u64>,
+    opts: &FcServeOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcServeStats> {
     let mut pendings: Vec<Pending> = Vec::new();
     let mut streams: Vec<Stream> = Vec::new();
     let mut done: Vec<StreamStats> = Vec::new();

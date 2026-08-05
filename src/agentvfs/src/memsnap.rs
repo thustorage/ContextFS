@@ -47,6 +47,15 @@ pub(crate) const SECTION_END: u8 = 0x03;
 pub(crate) const SECTION_FULL: u8 = 0x04;
 pub(crate) const SUBSECTION: u8 = 0x05;
 pub(crate) const CONFIGURATION: u8 = 0x07;
+/// QEMU_VM_COMMAND (savevm.h:31): a destination DIRECTIVE, not state. QEMU
+/// 11 emits MIG_CMD_SWITCHOVER_START between ram sections at the end of
+/// every precopy by default (migration/options.c: send-switchover-start
+/// defaults true) — both capture paths must skip it.
+pub(crate) const QEMU_VM_COMMAND: u8 = 0x08;
+/// MIG_CMD_SWITCHOVER_START (savevm.c:96, qemu_vm_cmd): the only command a
+/// plain precopy `migrate file:` emits; wire form be16 cmd ‖ be16 len ‖
+/// data (len 0).
+pub(crate) const MIG_CMD_SWITCHOVER_START: u16 = 11;
 pub(crate) const SECTION_FOOTER: u8 = 0x7e;
 
 const RAM_SAVE_FLAG_ZERO: u64 = 0x02;
@@ -145,6 +154,11 @@ pub(crate) fn rd_u8<R: Read>(r: &mut R, what: &str) -> Result<u8> {
 pub(crate) fn rd_be32<R: Read>(r: &mut R, what: &str) -> Result<u32> {
     let b = rd_exact(r, 4, what)?;
     Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+pub(crate) fn rd_be16<R: Read>(r: &mut R, what: &str) -> Result<u16> {
+    let b = rd_exact(r, 2, what)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
 }
 
 pub(crate) fn rd_be64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
@@ -682,6 +696,21 @@ fn parse_stream<R: Read>(r: &mut R, sink: &mut dyn PageSink) -> Result<ParsedStr
                     }
                 }
             }
+            QEMU_VM_COMMAND => {
+                // QEMU 11 emits this between ram sections at the end of a
+                // default precopy: a destination directive, not state —
+                // skip it (the join's regenerated stream is loadable
+                // without it). Any other command is off the supported
+                // path, loud.
+                let cmd = rd_be16(r, "migration command id")?;
+                let len = rd_be16(r, "migration command len")?;
+                let _data = rd_exact(r, len as usize, "migration command data")?;
+                if cmd != MIG_CMD_SWITCHOVER_START {
+                    return Err(corrupt(format!(
+                        "unsupported migration command {cmd} (len {len})"
+                    )));
+                }
+            }
             0x00 => {
                 // EOF where a section header was expected: legal only with
                 // no device sections at all (not the gate's shape, but the
@@ -693,8 +722,9 @@ fn parse_stream<R: Read>(r: &mut R, sink: &mut dyn PageSink) -> Result<ParsedStr
             }
             other => {
                 return Err(corrupt(format!(
-                    "unexpected section type 0x{other:02x} (capabilities like \
-                     switchover-start/mapped-ram are unsupported)"
+                    "unexpected section type 0x{other:02x} (mapped-ram streams \
+                     belong to the mapped parser; newer section types are off \
+                     the supported path)"
                 )))
             }
         }

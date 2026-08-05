@@ -32,6 +32,16 @@
 //! artifact through a `RangeSource`, coalesced + content-verified +
 //! adopted into the local store). Spec:
 //! docs/superpowers/specs/2026-08-01-agentvfs-phase9-7-cross-host-serve-design.md
+//!
+//! Phase 12 Track C (Design 8) adds the warm-pool slot: `memsnap serve
+//! --pool <ctl-sock>` runs the snapshot-free prefix of the flow (spawn →
+//! VMA wait → inject → dup), publishes the slot on the ctl socket, blocks
+//! for one newline-JSON assign carrying the snapshot-pinned inputs, then
+//! runs the rest of the flow unchanged. `serve_child` is therefore phased
+//! as `serve_spawn_prefix` → `spawn_prefetch_thread` → `serve_assign_tail`
+//! (the direct arm composes the same three; the slot's prefetch thread can
+//! only spawn at assign — its manifest doesn't exist before). Spec:
+//! docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
 
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -394,6 +404,21 @@ pub trait ChunkSource {
     /// committed through the same handle that served — a second MemStore on
     /// the same root would append at a stale cursor and corrupt the pack.
     fn store_mut(&mut self) -> &mut MemStore;
+    /// Phase 12 Track B: the scheduler-engaging bulk warm, ONE span per
+    /// call — the driver (prefetch_drive) loops, so the SharedChunks mutex
+    /// is held per span: fewer, bigger holds than the Phase-11 per-slot
+    /// walk's 32-record batches, with the fault path let in between spans.
+    /// `hints` restricts run starts to the hinted hashes' artifact indices
+    /// (None = every missing record in artifact order);
+    /// `min_span_records` floors one span's length in records (see
+    /// FetchingChunks::prefetch_span for the merge/pad rules). Ok(None) =
+    /// no fetch capability (LocalChunks — the caller's Phase-11 per-slot
+    /// fallback owns that case); Ok(Some(_)) with spans = 0 = the worklist
+    /// is fully warm, the drive is done.
+    fn prefetch_runs(&mut self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
+        let _ = (min_span_records, hints);
+        Ok(None)
+    }
 }
 
 /// The shared resolver: serve thread (per fault) and clawback (per page)
@@ -447,6 +472,38 @@ impl ServeFetchStats {
     }
 }
 
+/// The default for `--prefetch-min-run` (Phase 12 Track B): 1019 records ×
+/// 4126 B = 4,204,394 B, strictly past 4 MiB — dfdaemon's Task::download
+/// skips its scheduler for range.length ≤ MIN_PIECE_LENGTH (4 MiB,
+/// upstream v1.4.5 piece.rs:46, the 9.7 finding), so only spans past that
+/// line engage P2P. (The strict arithmetic minimum is 1017 × 4126 B =
+/// 4,196,142 B; 1019 carries two records of margin and is what the
+/// Phase-12 spec freezes.)
+pub const PREFETCH_MIN_RUN_DEFAULT: usize = 1019;
+
+/// What the Track-B bulk warm moved (the serve's PREFETCH log line and the
+/// gate's piece-amplification accounting): spans fetched, records adopted
+/// (already-present padding records dedup-hit and do not count), the wire
+/// bytes those records adopted, and the total wire bytes pulled.
+/// bytes_fetched past bytes_adopted is exactly the padding — present
+/// records fetched to complete a >4 MiB span; reported openly, per spec.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchStats {
+    pub spans: u64,
+    pub records_adopted: u64,
+    pub bytes_adopted: u64,
+    pub bytes_fetched: u64,
+}
+
+impl PrefetchStats {
+    pub fn add(&mut self, o: &Self) {
+        self.spans += o.spans;
+        self.records_adopted += o.records_adopted;
+        self.bytes_adopted += o.bytes_adopted;
+        self.bytes_fetched += o.bytes_fetched;
+    }
+}
+
 /// Local-first, fetch-on-miss: a miss fetches the maximal run of
 /// consecutive-in-artifact-order missing records starting at the wanted
 /// index (capped at `window`) from the remote 9.5 export artifact — one
@@ -455,7 +512,9 @@ impl ServeFetchStats {
 /// fully local. A hash the manifest's chunk sequence doesn't name is an
 /// error (the artifact can never hold it). Retries a failed GET at
 /// +250 ms/+1 s/+4 s, then gives up — the serve dies and the guest stalls;
-/// content is never fabricated.
+/// content is never fabricated. Phase 12 Track B adds the prefetch half:
+/// `prefetch_runs` warms the store AHEAD of faults in ≥ 4 MiB spans (the
+/// dfdaemon scheduler threshold) — see `prefetch_span`.
 pub struct FetchingChunks<S: RangeSource> {
     store: MemStore,
     source: S,
@@ -466,6 +525,20 @@ pub struct FetchingChunks<S: RangeSource> {
     window: usize,
     stats: Arc<ServeFetchStats>,
     log: Box<dyn FnMut(&str) + Send>,
+    /// The current prefetch drive's walk, built by the first prefetch_runs
+    /// call of a drive and rebuilt whenever the hint set changes (one
+    /// drive at a time; a new worklist restarts the walk).
+    prefetch_walk: Option<PrefetchWalk>,
+}
+
+/// One prefetch drive's walk state (FetchingChunks::prefetch_span).
+struct PrefetchWalk {
+    /// The hint set the candidates were built from (None = unconditional).
+    key: Option<Vec<Hash>>,
+    /// Sorted artifact indices the drive may START runs at.
+    candidates: Vec<usize>,
+    /// Cursor into candidates — everything before it is warm or adopted.
+    pos: usize,
 }
 
 impl<S: RangeSource> FetchingChunks<S> {
@@ -499,6 +572,7 @@ impl<S: RangeSource> FetchingChunks<S> {
             window: window.max(1),
             stats,
             log,
+            prefetch_walk: None,
         }
     }
 
@@ -519,6 +593,96 @@ impl<S: RangeSource> FetchingChunks<S> {
                 },
             }
         }
+    }
+
+    /// Phase 12 Track B (spec Design items 5-6): build and fetch ONE span
+    /// of the prefetch worklist. Span building over the walk's candidates
+    /// (hinted artifact indices sorted ascending, or the whole artifact
+    /// order without hints):
+    /// - a run starts at the first still-missing candidate from the cursor
+    ///   and extends over every consecutive still-missing artifact record,
+    ///   hinted or not (the Phase-11 coalescing parity), stopping at a
+    ///   present record or the artifact end;
+    /// - a run shorter than `min_span` is padded forward to exactly
+    ///   `min_span` records, riding already-present records — they complete
+    ///   the GET span (the piece-cache warming the whole mechanism exists
+    ///   for) and dedup-hit on adopt; a pad landing inside a later missing
+    ///   run completes that run (merge: one GET, never a split run);
+    /// - a trailing run that cannot reach `min_span` even at the artifact
+    ///   end is fetched as-is (sub-threshold: dfdaemon stays back-to-source
+    ///   for it — the 9.7 finding the gate asserts rather than hides).
+    ///
+    /// The span rides one ranged GET through get_range_retry (the miss
+    /// path's bounded-retry-then-loud-death semantics, P5); every record —
+    /// padding included — is frame + checksum + re-hash verified by `adopt`
+    /// before the per-span commit. Moves count into ServeFetchStats like
+    /// the miss path's batches, so FETCHED stays "everything the resolver
+    /// moved". spans = 0 in the return means the worklist is fully warm.
+    fn prefetch_span(&mut self, min_span: usize) -> Result<PrefetchStats> {
+        let mut stats = PrefetchStats::default();
+        let total = self.order.len();
+        let (start, end, next_pos) = {
+            let walk = self
+                .prefetch_walk
+                .as_mut()
+                .expect("prefetch_runs builds the walk first");
+            while walk.pos < walk.candidates.len()
+                && self.store.contains(&self.order[walk.candidates[walk.pos]])
+            {
+                walk.pos += 1;
+            }
+            let Some(&start) = walk.candidates.get(walk.pos) else {
+                return Ok(stats); // fully warm: the driver's done signal
+            };
+            let mut end = start + 1;
+            while end < total && !self.store.contains(&self.order[end]) {
+                end += 1;
+            }
+            if end - start < min_span && start + min_span <= total {
+                end = start + min_span;
+                // The pad may land inside a later missing run: complete it.
+                while end < total && !self.store.contains(&self.order[end]) {
+                    end += 1;
+                }
+            }
+            let mut next_pos = walk.pos;
+            while next_pos < walk.candidates.len() && walk.candidates[next_pos] < end {
+                next_pos += 1;
+            }
+            (start, end, next_pos)
+        };
+        // Artifact offsets are arithmetic in the layout (spec 9.5), as in
+        // the miss path: record i sits at header_len + i × CHUNK_RECORD_LEN.
+        let off = self.header_len + start as u64 * CHUNK_RECORD_LEN;
+        let len = (end - start) as u64 * CHUNK_RECORD_LEN;
+        let bytes = self.get_range_retry(off, len)?;
+        if bytes.len() as u64 != len {
+            return Err(err(format!(
+                "prefetch span off={off}: got {} bytes, want {len}",
+                bytes.len()
+            )));
+        }
+        for (rec, h) in self.order[start..end].iter().enumerate() {
+            let present = self.store.contains(h);
+            let pos = rec * CHUNK_RECORD_LEN as usize;
+            adopt(&bytes[pos..pos + CHUNK_RECORD_LEN as usize], h, CHUNK_TAG, &mut self.store)?;
+            if !present {
+                stats.records_adopted += 1;
+                stats.bytes_adopted += CHUNK_RECORD_LEN;
+            }
+        }
+        self.store.commit()?;
+        self.prefetch_walk.as_mut().expect("built above").pos = next_pos;
+        stats.spans = 1;
+        stats.bytes_fetched = len;
+        self.stats.records.fetch_add(stats.records_adopted, Ordering::Relaxed);
+        self.stats.bytes.fetch_add(len, Ordering::Relaxed);
+        self.stats.batches.fetch_add(1, Ordering::Relaxed);
+        (self.log)(&format!(
+            "prefetch span off={off} records={} bytes={len}",
+            end - start
+        ));
+        Ok(stats)
     }
 }
 
@@ -563,6 +727,39 @@ impl<S: RangeSource + Send> ChunkSource for FetchingChunks<S> {
         self.stats.bytes.fetch_add(len, Ordering::Relaxed);
         (self.log)(&format!("fetch batch off={off} records={n} bytes={len}"));
         self.store.read_record(CHUNK_TAG, h)
+    }
+
+    fn prefetch_runs(&mut self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
+        // Clamped to the artifact length so `start + min_span` below can
+        // neither overflow nor overshoot in the floor comparison.
+        let min_span = min_span_records.max(1).min(self.order.len().max(1));
+        // (Re)build the walk when the hint set changes: hinted hashes map
+        // to artifact indices through the miss path's index (a hash the
+        // chunk sequence doesn't name is dropped — prefetch_hints filters
+        // the zero chunk, and load_thint pins every hinted hash to this
+        // manifest, so a foreign hash cannot arrive).
+        let stale = match &self.prefetch_walk {
+            Some(w) => w.key.as_deref() != hints,
+            None => true,
+        };
+        if stale {
+            let mut candidates: Vec<usize> = match hints {
+                Some(hs) => hs
+                    .iter()
+                    .filter_map(|h| self.index.get(h))
+                    .map(|&off| ((off - self.header_len) / CHUNK_RECORD_LEN) as usize)
+                    .collect(),
+                None => (0..self.order.len()).collect(),
+            };
+            candidates.sort_unstable();
+            candidates.dedup();
+            self.prefetch_walk = Some(PrefetchWalk {
+                key: hints.map(|hs| hs.to_vec()),
+                candidates,
+                pos: 0,
+            });
+        }
+        Ok(Some(self.prefetch_span(min_span)?))
     }
 
     fn store_mut(&mut self) -> &mut MemStore {
@@ -961,25 +1158,61 @@ pub fn serve_loop(
     serve_loop_ext(uffd, vmas, blk, chunks, &ServeLoopOpts::default(), log)
 }
 
-// -- hint prefetch / prefault (Phase 11 Design item 4) ---------------------------
+// -- hint prefetch / prefault (Phase 11 Design item 4; Phase 12 Track B) --------
+
+/// Phase 12 Track B: drive one prefetch worklist to completion, one span
+/// per SharedChunks hold — the accepted shape (spec): fewer, bigger holds
+/// than the Phase-11 per-slot walk's 32-record batch holds, with the fault
+/// path let in between spans. `hints` restricts the warm to the hinted
+/// hashes' artifact indices; None warms every missing record in artifact
+/// order. Ok(None) = the resolver has no fetch capability (LocalChunks —
+/// the caller's Phase-11 per-slot fallback owns that case; nothing was
+/// fetched and no PREFETCH line was logged).
+pub fn prefetch_drive(
+    chunks: &SharedChunks,
+    min_span_records: usize,
+    hints: Option<&[Hash]>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Option<PrefetchStats>> {
+    let mut total: Option<PrefetchStats> = None;
+    loop {
+        let step = chunks.lock().unwrap().prefetch_runs(min_span_records, hints)?;
+        let Some(step) = step else {
+            return Ok(None);
+        };
+        let acc = total.get_or_insert_with(PrefetchStats::default);
+        acc.add(&step);
+        if step.spans == 0 {
+            break;
+        }
+    }
+    let total = total.unwrap_or_default();
+    log(&format!(
+        "PREFETCH spans={} adopted={} bytes={} fetched={}",
+        total.spans, total.records_adopted, total.bytes_adopted, total.bytes_fetched
+    ));
+    Ok(Some(total))
+}
 
 /// Resolve every hinted slot of `bitmap` (bit i = block slot i was
-/// COPY-served by the recording serve) through the shared resolver in
-/// ascending slot order. Under FetchingChunks each miss rides the existing
-/// coalesced window fetch, so the walk warms the local store in bulk ahead
-/// of the guest's faults; on a fully local store it is a near-no-op. Zero
-/// slots are skipped even if a corrupt hint sets their bit (the zero chunk
-/// is not in the export artifact's chunk sequence). Caveat (spec): this
-/// serializes with fault serving on the SharedChunks mutex across a network
-/// batch — correct, potentially head-of-line; measured, not hidden.
+/// COPY-served by the recording serve). Under a fetching resolver the warm
+/// rides Phase 12's scheduler-engaging big spans (prefetch_drive — the
+/// hinted slots map to sorted artifact indices; the spans' merged/padded
+/// records come along); a local-only resolver keeps the Phase-11 per-slot
+/// walk below (near-no-op warm reads on a fully local store). Zero slots
+/// are skipped even if a corrupt hint sets their bit (the zero chunk is
+/// not in the export artifact's chunk sequence). Caveat (spec): the warm
+/// serializes with fault serving on the SharedChunks mutex — one hold per
+/// span now, fewer and bigger than before; measured, not hidden.
 pub fn prefetch_hints(
     chunks: &SharedChunks,
     blk: &BlockManifest,
     bitmap: &[u8],
+    min_span_records: usize,
     log: &mut dyn FnMut(&str),
 ) -> Result<u64> {
     let zero = zero_chunk_hash();
-    let mut warmed = 0u64;
+    let mut hashes = Vec::new();
     for (slot, h) in blk.page_hashes.iter().enumerate() {
         let hinted = match bitmap.get(slot / 8) {
             Some(b) => b >> (slot % 8) & 1 == 1,
@@ -988,10 +1221,19 @@ pub fn prefetch_hints(
         if *h == zero || !hinted {
             continue;
         }
+        hashes.push(*h);
+    }
+    let warmed = hashes.len() as u64;
+    if prefetch_drive(chunks, min_span_records, Some(&hashes), log)?.is_some() {
+        return Ok(warmed);
+    }
+    // Phase-11 fallback (LocalChunks): per-slot warm reads.
+    let mut n = 0u64;
+    for h in &hashes {
         chunks.lock().unwrap().chunk(h)?; // warm; the body is the fault path's business
-        warmed += 1;
-        if warmed.is_multiple_of(512) {
-            log(&format!("hint prefetch warmed={warmed}"));
+        n += 1;
+        if n.is_multiple_of(512) {
+            log(&format!("hint prefetch warmed={n}"));
         }
     }
     Ok(warmed)
@@ -1144,6 +1386,24 @@ fn wait_qmp_completed_once(
     }
     qmp_execute(&mut w, &mut r, &serde_json::json!({"execute": "qmp_capabilities"}))?;
     if let Some(uri) = incoming {
+        // QEMU ≥ 9 mapped-ram (Gate 12 T1 warmup finding): a mapped-ram
+        // stream's configuration record lists the capability and the
+        // destination REFUSES the load without it ("Capability mapped-ram
+        // is off, but received capability is on") — set it before
+        // migrate-incoming. Legacy streams list no capabilities and skip
+        // this entirely: byte-exact pre-QEMU-9 behavior.
+        let mut sniff = vec![0u8; 64 * 1024];
+        let mapped = std::fs::File::open(uri)
+            .and_then(|mut f| f.read(&mut sniff))
+            .map(|n| crate::memsnap_mapped::prefix_has_mapped_ram(&sniff[..n]))
+            .unwrap_or(false);
+        if mapped {
+            qmp_execute(
+                &mut w,
+                &mut r,
+                &serde_json::json!({"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "mapped-ram", "state": true}]}}),
+            )?;
+        }
         qmp_execute(
             &mut w,
             &mut r,
@@ -1229,6 +1489,78 @@ pub fn spawn_qemu(argv: &[String]) -> Result<Child> {
         .map_err(|e| err(format!("spawn {}: {e}", argv[0])))
 }
 
+// -- pool ctl protocol (Phase 12 Track C, Design 8) -----------------------------
+
+/// One pool slot's assign message: a single newline-terminated JSON line on
+/// the ctl socket (`memsnap serve --pool`). It carries exactly the
+/// snapshot-pinned inputs the direct arm takes on its command line
+/// (<lazy-block> <manifest-hex> <store-root>, --stream, the hint/prefault
+/// flags, the fetch target) — the slot shape (RAM size, qemu argv, QMP and
+/// ready paths, the prefetch knobs) is fixed when the slot is spawned.
+/// fetch/proxy override the slot's CLI --fetch/--proxy defaults when
+/// present; the optionals default out when absent. Unknown fields are
+/// ignored (the QMP client's leniency); the semantic checks — store opens,
+/// manifest loads, block present, stream readable — are the serve's: they
+/// own the side effects and the error reply.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PoolAssign {
+    pub manifest: String,
+    pub store: PathBuf,
+    pub light_stream: PathBuf,
+    pub lazy_block: String,
+    #[serde(default)]
+    pub fetch: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub hints: Option<String>,
+    #[serde(default)]
+    pub hints_file: Option<PathBuf>,
+    #[serde(default)]
+    pub prefault: bool,
+}
+
+impl PoolAssign {
+    /// Parse one assign line (shape only — see the struct doc).
+    pub fn parse(line: &str) -> Result<Self> {
+        serde_json::from_str(line).map_err(|e| err(format!("pool assign: {e}")))
+    }
+}
+
+/// One ctl-protocol line (newline-terminated, the QMP client's byte-loop
+/// shape). EOF before the newline is loud — a half-closed connection is
+/// never a valid assign.
+pub fn read_ctl_line(r: &mut impl Read) -> Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match r.read(&mut byte) {
+            Ok(0) => return Err(err("ctl connection closed before a full line")),
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CasError::Io(e)),
+        }
+    }
+    String::from_utf8(line).map_err(|e| err(format!("ctl line not utf-8: {e}")))
+}
+
+/// The slot's ok reply — one line, sent right after the ready file lands
+/// (the checkout's serve is then live for the pool manager).
+pub fn pool_reply_ok(ready: &Path) -> String {
+    serde_json::json!({"ok": true, "ready": ready.to_string_lossy().into_owned()}).to_string()
+}
+
+/// The loud-failure reply (assign validation or a pre-ready serve failure);
+/// the process exits nonzero after sending it.
+pub fn pool_reply_err(what: &str) -> String {
+    serde_json::json!({"ok": false, "error": what}).to_string()
+}
+
 /// Phase 11 serve options (Design items 4+5) for `serve_child`.
 pub struct ServeChildOpts {
     /// Fill-extent cap in pages; 0 = per-page fills (the 9b behavior
@@ -1243,6 +1575,17 @@ pub struct ServeChildOpts {
     /// the light-child memory model is a feature; the gate reports the RSS
     /// delta openly).
     pub prefault: bool,
+    /// Phase 12 Track B: the prefetch span floor in records
+    /// (--prefetch-min-run; PREFETCH_MIN_RUN_DEFAULT = >4 MiB, engaging
+    /// the dfdaemon scheduler; 1 = the Phase-11 per-slot shape).
+    pub prefetch_min_run: usize,
+    /// Phase 12 Track B: with NO hints, drive the unconditional
+    /// artifact-order warm (--prefetch-all). Opt-in, default off: the
+    /// frozen gate arms (gate 9.7 cold, gate11 r2a) run --fetch without
+    /// hints and must see the exact Phase-11 behavior — no prefetch work
+    /// at all. With hints the hinted warm is default-on and this field is
+    /// irrelevant.
+    pub prefetch_all: bool,
 }
 
 /// What a completed serve produced: the fault stats plus the touched-set
@@ -1253,39 +1596,42 @@ pub struct ServeOutcome {
     pub touched: TouchedSet,
 }
 
-/// The full serve flow: spawn → wait load → discover → inject → clawback →
-/// ready → serve. Any failure kills the child and returns Err. Chunk
-/// resolution rides the shared `chunks` resolver (Phase 9.7): the serve
-/// thread and clawback serialize on its mutex, one MemStore writer.
-/// Phase 11: faults fill same-class extents (`opts.readahead`), every
-/// COPY-served slot is recorded in the touched-set returned at exit, and a
-/// `--hints` record spawns a prefetch thread (store warming from the start;
-/// the prefault half waits for the ready signal below).
-#[allow(clippy::too_many_arguments)]
-pub fn serve_child(
-    manifest: &Manifest,
-    lazy_block: &[u8],
-    qmp_sock: &Path,
-    stream: &Path,
-    ready_file: &Path,
+/// What the snapshot-free prefix produced: the running child, its pc.ram
+/// VMA table, the memfd path, the dup'd uffd (the serve thread's fd), and
+/// the `used_length` the VMA discovery pinned (the memdev `size=` of the
+/// child argv).
+pub struct ServePrefix {
+    pub child: Child,
+    pub pid: i32,
+    pub vmas: Vec<Vma>,
+    pub memfd_path: PathBuf,
+    pub uffd_file: std::fs::File,
+    pub used_length: u64,
+}
+
+impl ServePrefix {
+    /// Kill + reap the child. serve_assign_tail's fail path does the same
+    /// mid-serve; a pool slot calls this when the assign fails after the
+    /// prefix — the child is registered-but-unserved, so it must die, not
+    /// stall.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The snapshot-free half of the serve (Phase 12 Track C pool phase a):
+/// spawn the child QEMU (serve is its parent — the ptrace permission
+/// structure), wait for its pc.ram memfd VMAs of `used_length`, open the
+/// memfd, inject the uffd MISSING registration, and dup the fd back.
+/// `used_length` is the memdev `size=` of the child argv: the direct arm
+/// reads it from the manifest block, a pool slot from --ram-size-mib (the
+/// manifest doesn't exist until the assign). Any failure kills the child.
+pub fn serve_spawn_prefix(
+    used_length: u64,
     qemu_argv: &[String],
-    chunks: SharedChunks,
-    opts: &ServeChildOpts,
     log: &mut dyn FnMut(&str),
-) -> Result<ServeOutcome> {
-    let Some(blk) = manifest.blocks.iter().find(|b| b.name == lazy_block) else {
-        return Err(err(format!(
-            "lazy ramblock '{}' not in the manifest",
-            String::from_utf8_lossy(lazy_block)
-        )));
-    };
-    let blk_index = manifest
-        .blocks
-        .iter()
-        .position(|b| b.name == lazy_block)
-        .expect("found above");
-    let blk = blk.clone();
-    let used_length = blk.used_length;
+) -> Result<ServePrefix> {
     let mut child = spawn_qemu(qemu_argv)?;
     let pid = child.id() as i32;
     let fail = |e: CasError, child: &mut Child| -> CasError {
@@ -1293,49 +1639,6 @@ pub fn serve_child(
         let _ = child.wait();
         e
     };
-
-    // Phase 11: the touched-set recorder (marked by the serve thread, read
-    // here after the child's exit — no new faults can exist once the mm is
-    // gone; an in-flight fault's bit is a one-page race on a hint, benign).
-    let touched = Arc::new(Mutex::new(TouchedSet::new(manifest)));
-
-    // The hint prefetch needs no uffd — start it now so a bulk warm rides
-    // the child's boot and the incoming load. The prefault half blocks on
-    // the channel until registration is live AND the ready file is written.
-    let mut prefault_tx: Option<mpsc::Sender<(RawFd, Vec<Vma>)>> = None;
-    if let Some(hints) = &opts.hints {
-        if let Some(tb) = hints.blocks.iter().find(|b| b.name == lazy_block) {
-            let pf_chunks = Arc::clone(&chunks);
-            let pf_blk = blk.clone();
-            let pf_bitmap = tb.bitmap.clone();
-            let do_prefault = opts.prefault;
-            let (tx, rx) = mpsc::channel::<(RawFd, Vec<Vma>)>();
-            if do_prefault {
-                prefault_tx = Some(tx);
-            }
-            std::thread::spawn(move || {
-                let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
-                match prefetch_hints(&pf_chunks, &pf_blk, &pf_bitmap, &mut plog) {
-                    Ok(n) => plog(&format!("hint prefetch resolved {n} slots")),
-                    // A hint is an optimization: the fault path re-hits any
-                    // real failure loudly, so a stopped prefetch just logs.
-                    Err(e) => {
-                        plog(&format!("hint prefetch stopped: {e}"));
-                        return;
-                    }
-                }
-                if !do_prefault {
-                    return;
-                }
-                let Ok((uffd, vmas)) = rx.recv() else {
-                    return; // the serve failed before ready; nothing to prefault
-                };
-                let slots = prefault_slots(&vmas, &pf_blk, &pf_bitmap);
-                prefault_copy_slots(uffd, &slots, &pf_chunks, &mut plog);
-                unsafe { libc::close(uffd) };
-            });
-        }
-    }
 
     // The child boots with `-incoming defer`: machine init runs but the
     // migration load waits for our QMP migrate-incoming. Registration is
@@ -1375,6 +1678,135 @@ pub fn serve_child(
         Err(e) => return Err(fail(e, &mut child)),
     };
     let uffd_file = unsafe { std::fs::File::from_raw_fd(uffd_raw) };
+    Ok(ServePrefix {
+        child,
+        pid,
+        vmas,
+        memfd_path,
+        uffd_file,
+        used_length,
+    })
+}
+
+/// The prefetch/prefault thread (Phase 11 Design 4; Phase 12 Track B),
+/// factored out of serve_child so a pool slot can spawn it at assign time —
+/// its inputs (the shared resolver, the lazy block, the hint bitmap) don't
+/// exist before the assign, so the slot's warm simply starts at assign.
+/// The direct arm spawns it first in serve_child: the thread needs no
+/// uffd, so the bulk warm rides the child's boot and the incoming load.
+/// With hints it warms the hinted set (Phase 12's big spans under a
+/// fetching resolver, the Phase-11 per-slot walk on a local one) —
+/// default-on. WITHOUT hints it drives unconditional artifact-order runs
+/// only when `opts.prefetch_all` (--prefetch-all, default off: the frozen
+/// --fetch-without-hints gate arms must see zero prefetch work); either
+/// drive no-ops on a local-only resolver. The prefault half blocks on the
+/// channel until serve_assign_tail sends a dup'd uffd + the VMA table
+/// (registration live AND the ready file written); None is returned when
+/// prefault is unarmed — including the no-thread case, where no channel
+/// can outlive the unspawned thread.
+pub fn spawn_prefetch_thread(
+    chunks: &SharedChunks,
+    blk: &BlockManifest,
+    opts: &ServeChildOpts,
+) -> Option<mpsc::Sender<(RawFd, Vec<Vma>)>> {
+    let hint_bitmap = opts
+        .hints
+        .as_ref()
+        .and_then(|h| h.blocks.iter().find(|b| b.name == blk.name))
+        .map(|tb| tb.bitmap.clone());
+    // No hints and no --prefetch-all: the exact Phase-11 behavior — no
+    // prefetch thread at all (prefault can't be armed either: it requires
+    // hints by CLI/assign validation).
+    if hint_bitmap.is_none() && !opts.prefetch_all {
+        return None;
+    }
+    let pf_chunks = Arc::clone(chunks);
+    let pf_blk = blk.clone();
+    let do_prefault = opts.prefault && hint_bitmap.is_some();
+    let min_run = opts.prefetch_min_run;
+    let (tx, rx) = mpsc::channel::<(RawFd, Vec<Vma>)>();
+    let prefault_tx = if do_prefault { Some(tx) } else { None };
+    std::thread::spawn(move || {
+        let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
+        match &hint_bitmap {
+            Some(bitmap) => {
+                match prefetch_hints(&pf_chunks, &pf_blk, bitmap, min_run, &mut plog) {
+                    Ok(n) => plog(&format!("hint prefetch resolved {n} slots")),
+                    // A hint is an optimization: the fault path re-hits any
+                    // real failure loudly, so a stopped prefetch just logs.
+                    Err(e) => {
+                        plog(&format!("hint prefetch stopped: {e}"));
+                        return;
+                    }
+                }
+            }
+            None => {
+                // Track B, --prefetch-all: no hints — warm every missing
+                // record in artifact order (the >4 MiB spans engage the
+                // dfdaemon scheduler). A local-only resolver no-ops out of
+                // the drive; a stopped prefetch stays an optimization, as
+                // above.
+                if let Err(e) = prefetch_drive(&pf_chunks, min_run, None, &mut plog) {
+                    plog(&format!("prefetch stopped: {e}"));
+                    return;
+                }
+            }
+        }
+        if !do_prefault {
+            return;
+        }
+        let Ok((uffd, vmas)) = rx.recv() else {
+            return; // the serve failed before ready; nothing to prefault
+        };
+        let bitmap = hint_bitmap.as_ref().expect("prefault implies hints");
+        let slots = prefault_slots(&vmas, &pf_blk, bitmap);
+        prefault_copy_slots(uffd, &slots, &pf_chunks, &mut plog);
+        unsafe { libc::close(uffd) };
+    });
+    prefault_tx
+}
+
+/// The snapshot-bound half of the serve (pool phase c; also serve_child's
+/// back half): serve loop → migrate-incoming → clawback → ready file →
+/// prefault handoff → child.wait. The serve loop MUST start before QMP: a
+/// registered-but-unserved child parks its main thread in a MISSING fault
+/// mid-machine-init, so QMP is unresponsive until the loop runs (the
+/// direct arm's ordering, preserved). `on_ready` fires once, right after
+/// the ready file lands (a pool slot's ok reply rides it). Any failure
+/// kills the child and returns Err.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_assign_tail(
+    prefix: ServePrefix,
+    manifest: &Manifest,
+    blk: &BlockManifest,
+    blk_index: usize,
+    qmp_sock: &Path,
+    stream: &Path,
+    ready_file: &Path,
+    chunks: SharedChunks,
+    opts: &ServeChildOpts,
+    prefault_tx: Option<mpsc::Sender<(RawFd, Vec<Vma>)>>,
+    on_ready: Option<Box<dyn FnOnce() + '_>>,
+    log: &mut dyn FnMut(&str),
+) -> Result<ServeOutcome> {
+    let ServePrefix {
+        mut child,
+        pid,
+        vmas,
+        memfd_path,
+        uffd_file,
+        used_length,
+    } = prefix;
+    let fail = |e: CasError, child: &mut Child| -> CasError {
+        let _ = child.kill();
+        let _ = child.wait();
+        e
+    };
+
+    // Phase 11: the touched-set recorder (marked by the serve thread, read
+    // here after the child's exit — no new faults can exist once the mm is
+    // gone; an in-flight fault's bit is a one-page race on a hint, benign).
+    let touched = Arc::new(Mutex::new(TouchedSet::new(manifest)));
 
     // Start serving now: the incoming load itself faults on pc.ram (device
     // post_loads reading guest RAM) and those pages must come from us. The
@@ -1435,7 +1867,7 @@ pub fn serve_child(
         }
         std::slice::from_raw_parts_mut(p as *mut u8, used_length as usize)
     };
-    let fixed = match clawback(map, &blk, &chunks) {
+    let fixed = match clawback(map, blk, &chunks) {
         Ok(n) => n,
         Err(e) => {
             unsafe { libc::munmap(map.as_mut_ptr() as *mut libc::c_void, map.len()) };
@@ -1448,11 +1880,14 @@ pub fn serve_child(
     if let Err(e) = std::fs::write(ready_file, b"ready\n") {
         return Err(fail(err(format!("write ready file: {e}")), &mut child));
     }
+    if let Some(on_ready) = on_ready {
+        on_ready();
+    }
 
     // Registration is live and the ready file is written: hand the prefault
     // thread a dup of the uffd (the serve thread owns the original) and the
     // VMA table. A dead receiver just closes the dup.
-    if let Some(tx) = prefault_tx.take() {
+    if let Some(tx) = prefault_tx {
         let dup = unsafe { libc::dup(loop_uffd) };
         if dup < 0 {
             log(&format!(
@@ -1478,5 +1913,66 @@ pub fn serve_child(
     let stats = stats_arc.lock().unwrap().clone();
     let touched = touched.lock().unwrap().clone();
     Ok(ServeOutcome { stats, touched })
+}
+
+/// The full serve flow: spawn → wait load → discover → inject → clawback →
+/// ready → serve. Any failure kills the child and returns Err. Chunk
+/// resolution rides the shared `chunks` resolver (Phase 9.7): the serve
+/// thread and clawback serialize on its mutex, one MemStore writer.
+/// Phase 11: faults fill same-class extents (`opts.readahead`), every
+/// COPY-served slot is recorded in the touched-set returned at exit, and a
+/// `--hints` record spawns a prefetch thread (store warming from the start;
+/// the prefault half waits for the ready signal below). Phase 12 Track B:
+/// the hinted warm rides scheduler-engaging spans by default; without
+/// hints the unconditional artifact-order drive is opt-in
+/// (`opts.prefetch_all`, --prefetch-all — default off, the exact Phase-11
+/// behavior). Phase 12 Track C: the flow is phased for the pool slot as
+/// serve_spawn_prefix + spawn_prefetch_thread + serve_assign_tail; the
+/// direct arm composes the same three, with the prefetch thread first (it
+/// needs no uffd — the warm rides the child's boot).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_child(
+    manifest: &Manifest,
+    lazy_block: &[u8],
+    qmp_sock: &Path,
+    stream: &Path,
+    ready_file: &Path,
+    qemu_argv: &[String],
+    chunks: SharedChunks,
+    opts: &ServeChildOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<ServeOutcome> {
+    let Some(blk) = manifest.blocks.iter().find(|b| b.name == lazy_block) else {
+        return Err(err(format!(
+            "lazy ramblock '{}' not in the manifest",
+            String::from_utf8_lossy(lazy_block)
+        )));
+    };
+    let blk_index = manifest
+        .blocks
+        .iter()
+        .position(|b| b.name == lazy_block)
+        .expect("found above");
+    let blk = blk.clone();
+    // The prefetch thread rides the child's boot, so it spawns before the
+    // prefix. (It spawned one statement later — right after spawn_qemu —
+    // before Track C phased the flow; it has no child dependency, and the
+    // boot window it warms against starts at the VMA wait either way.)
+    let prefault_tx = spawn_prefetch_thread(&chunks, &blk, opts);
+    let prefix = serve_spawn_prefix(blk.used_length, qemu_argv, log)?;
+    serve_assign_tail(
+        prefix,
+        manifest,
+        &blk,
+        blk_index,
+        qmp_sock,
+        stream,
+        ready_file,
+        chunks,
+        opts,
+        prefault_tx,
+        None,
+        log,
+    )
 }
 

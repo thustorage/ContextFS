@@ -440,6 +440,9 @@ JSON
   fi
 }
 
+# QEMU_BIN overrides the binary (Phase 12 Track A). Unset = PATH lookup,
+# no behavior change.
+QEMU_BIN=${QEMU_BIN:-qemu-system-x86_64}
 QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
   -enable-kvm -cpu host
   -object memory-backend-memfd,id=mem,size=512M,share=on
@@ -450,7 +453,7 @@ QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
 
 boot_parent() {
   local glog=$OUT/gate9b-guest-parent.log
-  qemu-system-x86_64 "${QEMU_BASE[@]}" \
+  "$QEMU_BIN" "${QEMU_BASE[@]}" \
     -chardev socket,id=vfs,path="$OUT/vhost9b-parent.sock" \
     -serial "file:$glog" \
     -serial "unix:$OUT/tty9b-parent.sock,server=on,wait=off" \
@@ -474,7 +477,7 @@ start_lazy_child() { # <k>
   TQ[$k]=$(now_ms)
   "$memsnap" serve mem "$MHASH" "$STORE" \
     --qmp "$OUT/qmp9b-c$k.sock" --ready "$OUT/ready9b-c$k" --stream "$LIGHT" -- \
-    qemu-system-x86_64 "${QEMU_BASE[@]}" \
+    "$QEMU_BIN" "${QEMU_BASE[@]}" \
       -chardev socket,id=vfs,path="$OUT/vhost9b-c$k.sock" \
       -serial "file:$OUT/gate9b-guest-c$k.log" \
       -serial "unix:$OUT/tty9b-c$k.sock,server=on,wait=off" \

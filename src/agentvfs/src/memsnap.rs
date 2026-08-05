@@ -20,8 +20,10 @@
 //!   verbatim from the first non-ram section header to end of stream and
 //!   never parsed.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
@@ -31,24 +33,29 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_TAG: &[u8] = b"chunk";
 pub const MTAIL_TAG: &[u8] = b"mtail";
 pub const MMAN_TAG: &[u8] = b"mman";
+/// Phase 11's touched-set record (Design item 4): which slots a serve
+/// filled via UFFDIO_COPY, pinned to the manifest they were served from.
+pub const THINT_TAG: &[u8] = b"thint";
 
-const VM_FILE_MAGIC: u32 = 0x5145_564d; // "QEVM"
-const VM_FILE_VERSION: u32 = 3;
-const SECTION_START: u8 = 0x01;
-const SECTION_PART: u8 = 0x02;
-const SECTION_END: u8 = 0x03;
-const SECTION_FULL: u8 = 0x04;
-const SUBSECTION: u8 = 0x05;
-const CONFIGURATION: u8 = 0x07;
-const SECTION_FOOTER: u8 = 0x7e;
+// pub(crate): Phase 11's mapped-ram codec (memsnap_mapped.rs) frames and
+// parses the same savevm section level.
+pub(crate) const VM_FILE_MAGIC: u32 = 0x5145_564d; // "QEVM"
+pub(crate) const VM_FILE_VERSION: u32 = 3;
+pub(crate) const SECTION_START: u8 = 0x01;
+pub(crate) const SECTION_PART: u8 = 0x02;
+pub(crate) const SECTION_END: u8 = 0x03;
+pub(crate) const SECTION_FULL: u8 = 0x04;
+pub(crate) const SUBSECTION: u8 = 0x05;
+pub(crate) const CONFIGURATION: u8 = 0x07;
+pub(crate) const SECTION_FOOTER: u8 = 0x7e;
 
 const RAM_SAVE_FLAG_ZERO: u64 = 0x02;
-const RAM_SAVE_FLAG_MEM_SIZE: u64 = 0x04;
+pub(crate) const RAM_SAVE_FLAG_MEM_SIZE: u64 = 0x04;
 const RAM_SAVE_FLAG_PAGE: u64 = 0x08;
-const RAM_SAVE_FLAG_EOS: u64 = 0x10;
+pub(crate) const RAM_SAVE_FLAG_EOS: u64 = 0x10;
 const RAM_SAVE_FLAG_CONTINUE: u64 = 0x20;
 /// Flags live in the low page-offset bits of the be64 record header.
-const FLAG_MASK: u64 = PAGE_SIZE - 1;
+pub(crate) const FLAG_MASK: u64 = PAGE_SIZE - 1;
 
 const MANIFEST_VERSION: u32 = 1;
 /// v2: per-block slot bitmap + non-zero hashes in slot order (replaces the
@@ -117,7 +124,9 @@ pub struct Manifest {
 
 // -- little readers ----------------------------------------------------------
 
-fn rd_exact<R: Read>(r: &mut R, n: usize, what: &str) -> Result<Vec<u8>> {
+// pub(crate): the mapped-ram parser (memsnap_mapped.rs) reads the same
+// cursor-level fields.
+pub(crate) fn rd_exact<R: Read>(r: &mut R, n: usize, what: &str) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -129,16 +138,16 @@ fn rd_exact<R: Read>(r: &mut R, n: usize, what: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn rd_u8<R: Read>(r: &mut R, what: &str) -> Result<u8> {
+pub(crate) fn rd_u8<R: Read>(r: &mut R, what: &str) -> Result<u8> {
     Ok(rd_exact(r, 1, what)?[0])
 }
 
-fn rd_be32<R: Read>(r: &mut R, what: &str) -> Result<u32> {
+pub(crate) fn rd_be32<R: Read>(r: &mut R, what: &str) -> Result<u32> {
     let b = rd_exact(r, 4, what)?;
     Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn rd_be64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
+pub(crate) fn rd_be64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
     let b = rd_exact(r, 8, what)?;
     Ok(u64::from_be_bytes([
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
@@ -332,7 +341,7 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
     })
 }
 
-fn be32_at(b: &[u8], off: usize) -> Result<u32> {
+pub(crate) fn be32_at(b: &[u8], off: usize) -> Result<u32> {
     if b.len() < off + 4 {
         return Err(corrupt("be32: short buffer"));
     }
@@ -344,17 +353,237 @@ fn be32_at(b: &[u8], off: usize) -> Result<u32> {
     ]))
 }
 
+// -- thint codec (Phase 11 Design item 4) --------------------------------------
+//
+// The serve's touched-set, recorded so a later restore of the SAME snapshot
+// can prefetch the pages a previous run actually used. Zero-served slots are
+// never recorded: there is nothing to prefetch for them, and the zero chunk
+// is not in the export artifact's chunk sequence, so a hinted fetch of it
+// would fail loudly. Discovery is explicit (the orchestrator threads the
+// hash) — the manifest is not trailing-extensible, so the hints ride their
+// own record named by content like every other record.
+
+/// One block's slice of a `thint` record: the ramblock name and its
+/// COPY-served slot bitmap (bit i = slot i was filled via UFFDIO_COPY).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThintBlock {
+    pub name: Vec<u8>,
+    pub bitmap: Vec<u8>,
+}
+
+/// A decoded `thint` record: the touched-set plus the manifest hash it was
+/// recorded against (the serve-side loader refuses a record naming any
+/// other manifest — a mismatched hint set would prefetch the wrong pages).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thint {
+    pub manifest: Hash,
+    pub blocks: Vec<ThintBlock>,
+}
+
+/// Encode: `manifest_hash(32) ‖ le32 block_count ‖ per block { u8 name_len
+/// ‖ name ‖ le32 bitmap_len ‖ bitmap }`. `bitmaps` lines up with
+/// `m.blocks` by index, one ceil(page_count/8) bitmap per block.
+pub fn encode_thint(manifest: &Hash, m: &Manifest, bitmaps: &[Vec<u8>]) -> Result<Vec<u8>> {
+    if bitmaps.len() != m.blocks.len() {
+        return Err(CasError::InvalidInput(format!(
+            "thint: {} bitmaps for {} manifest blocks",
+            bitmaps.len(),
+            m.blocks.len()
+        )));
+    }
+    if m.blocks.len() > u32::MAX as usize {
+        return Err(CasError::InvalidInput("thint: too many ramblocks".into()));
+    }
+    let mut b = Vec::new();
+    b.extend_from_slice(&manifest.0);
+    b.extend_from_slice(&(m.blocks.len() as u32).to_le_bytes());
+    for (blk, bitmap) in m.blocks.iter().zip(bitmaps) {
+        if blk.name.is_empty() || blk.name.len() > u8::MAX as usize {
+            return Err(CasError::InvalidInput("thint: ramblock name length".into()));
+        }
+        let want = blk.page_hashes.len().div_ceil(8);
+        if bitmap.len() != want {
+            return Err(CasError::InvalidInput(format!(
+                "thint: ramblock '{}' bitmap {} bytes, want {want}",
+                String::from_utf8_lossy(&blk.name),
+                bitmap.len()
+            )));
+        }
+        b.push(blk.name.len() as u8);
+        b.extend_from_slice(&blk.name);
+        b.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
+        b.extend_from_slice(bitmap);
+    }
+    Ok(b)
+}
+
+/// Strict decode, the manifest codec's discipline: every length is checked
+/// before it is trusted and trailing bytes are rejected (no in-place
+/// extension — a format change is a new record, not a parser guess).
+pub fn decode_thint(body: &[u8]) -> Result<Thint> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize, what: &str| -> Result<&[u8]> {
+        if body.len() - *pos < n {
+            return Err(corrupt(format!("thint: short {what}")));
+        }
+        let s = &body[*pos..*pos + n];
+        *pos += n;
+        Ok(s)
+    };
+    let mut manifest = [0u8; 32];
+    manifest.copy_from_slice(take(&mut pos, 32, "manifest hash")?);
+    let block_count = {
+        let s = take(&mut pos, 4, "block_count")?;
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize
+    };
+    let mut blocks = Vec::with_capacity(block_count.min(64));
+    for _ in 0..block_count {
+        let name_len = take(&mut pos, 1, "name_len")?[0] as usize;
+        let name = take(&mut pos, name_len, "name")?.to_vec();
+        let bitmap_len = {
+            let s = take(&mut pos, 4, "bitmap_len")?;
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize
+        };
+        let bitmap = take(&mut pos, bitmap_len, "bitmap")?.to_vec();
+        blocks.push(ThintBlock { name, bitmap });
+    }
+    if pos != body.len() {
+        return Err(corrupt("thint: trailing bytes"));
+    }
+    Ok(Thint {
+        manifest: Hash(manifest),
+        blocks,
+    })
+}
+
+/// The serve-side hints loader: read the record, strict-decode it, then pin
+/// it to the manifest being served. The embedded manifest hash must match
+/// (loud, per P5's spirit — better no prefetch than a silently wrong one)
+/// and every named block must line up with the manifest's geometry.
+pub fn load_thint(store: &MemStore, hints: &Hash, manifest: &Hash, m: &Manifest) -> Result<Thint> {
+    let body = store.read_record(THINT_TAG, hints)?;
+    let t = decode_thint(&body)?;
+    if t.manifest != *manifest {
+        return Err(corrupt(format!(
+            "thint {hints}: recorded against manifest {}, serving {manifest}",
+            t.manifest
+        )));
+    }
+    for tb in &t.blocks {
+        let Some(blk) = m.blocks.iter().find(|b| b.name == tb.name) else {
+            return Err(corrupt(format!(
+                "thint: ramblock '{}' not in the served manifest",
+                String::from_utf8_lossy(&tb.name)
+            )));
+        };
+        let want = blk.page_hashes.len().div_ceil(8);
+        if tb.bitmap.len() != want {
+            return Err(corrupt(format!(
+                "thint: ramblock '{}' bitmap {} bytes, the manifest wants {want}",
+                String::from_utf8_lossy(&tb.name),
+                tb.bitmap.len()
+            )));
+        }
+    }
+    Ok(t)
+}
+
+/// Export a thint record in its self-framing wire form (Phase 11 R2:
+/// discovery is explicit — the orchestrator moves the touched-set record
+/// to the origin as a plain file, and a fetching serve on a fresh store
+/// adopts it back with `adopt_thint_record` (the serve's `--hints-file`).
+/// The export artifact itself stays manifest-keyed (mman ‖ mtail ‖
+/// chunks); post-restore records never ride it.
+pub fn export_thint_record<W: Write>(store: &MemStore, thint: &Hash, w: &mut W) -> Result<u64> {
+    let body = store.read_record(THINT_TAG, thint)?;
+    let rec = crate::pack_store::encode_mem_record(THINT_TAG, &body)?;
+    w.write_all(&rec).map_err(CasError::Io)?;
+    w.flush().map_err(CasError::Io)?;
+    Ok(rec.len() as u64)
+}
+
+/// Verify and adopt a thint record's wire form (a serve `--hints-file`):
+/// exact framing + blake3 checksum (`parse_mem_record`), the tag pinned,
+/// then a dedup-safe store append. Returns the record's identity hash for
+/// `load_thint` — the manifest pinning happens there, against the
+/// manifest being served (a hints file recorded against another manifest
+/// is that loader's loud error).
+pub fn adopt_thint_record(store: &mut MemStore, bytes: &[u8]) -> Result<Hash> {
+    let (tag, body) = crate::pack_store::parse_mem_record(bytes)?;
+    if tag != THINT_TAG {
+        return Err(CasError::InvalidInput(format!(
+            "thint record file: tag mismatch (want '{}', got '{}')",
+            String::from_utf8_lossy(THINT_TAG),
+            String::from_utf8_lossy(&tag)
+        )));
+    }
+    store.write_record(THINT_TAG, &body)
+}
+
 // -- split -------------------------------------------------------------------
 
 /// Parse a stopped-VM `migrate file:` stream, append its pages/tail/manifest
 /// to the store (deduplicated), commit, and return the manifest hash.
 /// Strict: anything outside the documented 8.2.2 shape (unknown flags,
 /// config subsections, compression/multifd capabilities, truncation) is a
-/// loud error, never a guess.
+/// loud error, never a guess. The single-threaded form of
+/// `split_stream_with` (`--hash-threads 1`).
 pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
+    split_stream_with(r, store, 1)
+}
+
+/// The default hash-pool width (Phase 11): one hasher per core, capped at 8.
+/// Past that the single writer thread (append + index, no hashing) is the
+/// bottleneck and extra hashers only grow the bounded queues.
+pub fn default_hash_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+}
+
+/// `split_stream` with a selectable hashing path (Phase 11 Design item 2).
+/// `hash_threads <= 1` is the original sequential parse — hashing fused
+/// into the store append, no channels; `>= 2` runs the parse → hasher pool
+/// → writer pipeline (`hash_pool`). Same input stream → byte-identical
+/// manifest for any width: chunk identity is content, and slot assignments
+/// are applied in parse order even though pages complete out of order. Only
+/// mem.pack's append order (semantically void — all reads are by-hash
+/// positional) may differ across widths.
+pub fn split_stream_with<R: Read>(r: &mut R, store: &mut MemStore, hash_threads: usize) -> Result<Hash> {
     let zero = zero_chunk_hash();
     store.write_record(CHUNK_TAG, &zero_chunk_body())?;
+    if hash_threads <= 1 {
+        let mut sink = InlineSink { store, zero };
+        let parsed = parse_stream(r, &mut sink)?;
+        return finish_split(store, parsed);
+    }
+    let (mut parsed, page_hashes) = hash_pool(hash_threads, store, |sink| parse_stream(r, sink))?;
+    // The writer thread filled the slot vectors (sized by Declare messages
+    // at MEM_SIZE); the parse thread owns the rest of the block geometry.
+    if page_hashes.len() != parsed.blocks.len() {
+        return Err(corrupt("hash pool: block count changed mid-parse"));
+    }
+    for (blk, hashes) in parsed.blocks.iter_mut().zip(page_hashes) {
+        blk.page_hashes = hashes;
+    }
+    finish_split(store, parsed)
+}
 
+/// What the parse phase extracts from a migration stream: everything the
+/// manifest needs, minus what went straight to the store (page chunks flow
+/// through the PageSink; tail/manifest records through finish_split).
+/// pub(crate): memsnap_mapped's parse produces the same epilogue input.
+pub(crate) struct ParsedStream {
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) section_id: u32,
+    pub(crate) instance_id: u32,
+    pub(crate) version_id: u32,
+    pub(crate) blocks: Vec<BlockManifest>,
+    pub(crate) tail: Vec<u8>,
+}
+
+fn parse_stream<R: Read>(r: &mut R, sink: &mut dyn PageSink) -> Result<ParsedStream> {
     // Prefix: magic ‖ version ‖ config section, captured verbatim.
     let mut prefix = rd_exact(r, 8, "stream header")?;
     if be32_at(&prefix, 0)? != VM_FILE_MAGIC {
@@ -422,7 +651,7 @@ pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
                     section_id = Some(sid);
                     instance_id = inst;
                     version_id = ver;
-                    parse_ram_body(r, sid, true, &mut mem_size_seen, &mut blocks, &mut cur_block, store, zero)?;
+                    parse_ram_body(r, sid, true, &mut mem_size_seen, &mut blocks, &mut cur_block, sink)?;
                 } else {
                     // First non-ram section header: the device tail starts
                     // here and runs to end of stream, never parsed.
@@ -441,7 +670,7 @@ pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
                 let sid = rd_be32(r, "section id")?;
                 match section_id {
                     Some(ram_sid) if sid == ram_sid && !ram_done => {
-                        parse_ram_body(r, sid, false, &mut mem_size_seen, &mut blocks, &mut cur_block, store, zero)?;
+                        parse_ram_body(r, sid, false, &mut mem_size_seen, &mut blocks, &mut cur_block, sink)?;
                         if t == SECTION_END {
                             ram_done = true;
                         }
@@ -476,7 +705,29 @@ pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
     if blocks.is_empty() {
         return Err(corrupt("ram section declares no ramblocks"));
     }
+    Ok(ParsedStream {
+        prefix,
+        section_id: section_id.unwrap_or(0),
+        instance_id,
+        version_id,
+        blocks,
+        tail,
+    })
+}
 
+/// Shared split epilogue: the device tail as one `mtail` record, the
+/// manifest, and the single commit (P3's durability shape: a crash mid-split
+/// leaves unindexed bytes recovery ignores). pub(crate): the mapped-ram
+/// split (memsnap_mapped.rs) lands the identical record set.
+pub(crate) fn finish_split(store: &mut MemStore, parsed: ParsedStream) -> Result<Hash> {
+    let ParsedStream {
+        prefix,
+        section_id,
+        instance_id,
+        version_id,
+        blocks,
+        tail,
+    } = parsed;
     // The tail object and the paired FS root (Phase 6's structural claim,
     // lifted out of the tail's AVFSST01 blob into first-class fields).
     let (branch, fs_root) = extract_fs_pair(&tail);
@@ -487,7 +738,7 @@ pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
     let manifest = Manifest {
         version: MANIFEST_VERSION_BITMAP,
         prefix,
-        section_id: section_id.unwrap_or(0),
+        section_id,
         instance_id,
         version_id,
         blocks,
@@ -502,9 +753,8 @@ pub fn split_stream<R: Read>(r: &mut R, store: &mut MemStore) -> Result<Hash> {
 }
 
 /// One ram section body: MEM_SIZE (first section only) then page records to
-/// EOS, then the section footer. Page content goes straight to the store;
-/// the manifest slots are filled in place.
-#[allow(clippy::too_many_arguments)]
+/// EOS, then the section footer. Page content and slot assignments go
+/// through the sink: the inline store append, or Phase 11's hash pool.
 fn parse_ram_body<R: Read>(
     r: &mut R,
     sid: u32,
@@ -512,8 +762,7 @@ fn parse_ram_body<R: Read>(
     mem_size_seen: &mut bool,
     blocks: &mut Vec<BlockManifest>,
     cur: &mut Option<usize>,
-    store: &mut MemStore,
-    zero: Hash,
+    sink: &mut dyn PageSink,
 ) -> Result<()> {
     loop {
         let v = rd_be64(r, "ram record")?;
@@ -536,8 +785,9 @@ fn parse_ram_body<R: Read>(
                     blocks.push(BlockManifest {
                         name,
                         used_length: used,
-                        page_hashes: vec![zero; (used / PAGE_SIZE) as usize],
+                        page_hashes: Vec::new(), // the sink sizes and fills it
                     });
+                    sink.declare(blocks.last_mut().expect("just pushed"))?;
                     remaining -= used;
                 }
             }
@@ -568,11 +818,10 @@ fn parse_ram_body<R: Read>(
                     }
                 }
                 let bi = (*cur).ok_or_else(|| corrupt("page record before any block"))?;
-                let blk = &mut blocks[bi];
-                if off >= blk.used_length {
+                if off >= blocks[bi].used_length {
                     return Err(corrupt(format!(
                         "page offset {off} past ramblock '{}'",
-                        String::from_utf8_lossy(&blk.name)
+                        String::from_utf8_lossy(&blocks[bi].name)
                     )));
                 }
                 let slot = (off / PAGE_SIZE) as usize;
@@ -580,14 +829,13 @@ fn parse_ram_body<R: Read>(
                     let page = rd_exact(r, PAGE_SIZE as usize, "page payload")?;
                     let mut body = PAGE_SIZE.to_le_bytes().to_vec();
                     body.extend_from_slice(&page);
-                    let h = store.write_record(CHUNK_TAG, &body)?;
-                    blk.page_hashes[slot] = h; // duplicates: last writer wins
+                    sink.page(blocks, bi, slot, body)?;
                 } else {
                     let zb = rd_u8(r, "zero record")?;
                     if zb != 0 {
                         return Err(corrupt("ZERO record with nonzero byte"));
                     }
-                    blk.page_hashes[slot] = zero;
+                    sink.zero(blocks, bi, slot)?;
                 }
             }
             other => {
@@ -598,6 +846,242 @@ fn parse_ram_body<R: Read>(
             }
         }
     }
+}
+
+/// Where a parsed page goes. The sequential split (`InlineSink`) appends to
+/// the store and fills the manifest slot in place; the Phase 11 parallel
+/// split (`PoolSink`) ships the body to the hash pool and lets the writer
+/// thread apply the slot in parse order. `blocks` is the parse thread's
+/// BlockManifest vec — only the inline sink writes into it (the pool's
+/// writer owns the real slot vectors; the parse-side page_hashes stay empty
+/// until final assembly in split_stream_with).
+pub(crate) trait PageSink {
+    /// A ramblock declaration from MEM_SIZE: the sink sizes the slot storage.
+    fn declare(&mut self, block: &mut BlockManifest) -> Result<()>;
+    /// A non-zero page record; body = le64(4096) ‖ page bytes.
+    fn page(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize, body: Vec<u8>) -> Result<()>;
+    /// A zero slot assignment (ZERO record); never hashed, never stored.
+    fn zero(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()>;
+}
+
+/// The original split path (`--hash-threads 1`): hashing fused into the
+/// store append, slots filled in place, no channels. pub(crate): the
+/// mapped-ram split uses it for its own single-threaded form.
+pub(crate) struct InlineSink<'a> {
+    pub(crate) store: &'a mut MemStore,
+    pub(crate) zero: Hash,
+}
+
+impl PageSink for InlineSink<'_> {
+    fn declare(&mut self, block: &mut BlockManifest) -> Result<()> {
+        block.page_hashes = vec![self.zero; (block.used_length / PAGE_SIZE) as usize];
+        Ok(())
+    }
+
+    fn page(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize, body: Vec<u8>) -> Result<()> {
+        let h = self.store.write_record(CHUNK_TAG, &body)?;
+        blocks[block].page_hashes[slot] = h; // duplicates: last writer wins
+        Ok(())
+    }
+
+    fn zero(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()> {
+        blocks[block].page_hashes[slot] = self.zero;
+        Ok(())
+    }
+}
+
+// -- Phase 11: the parallel hash pool -----------------------------------------
+//
+// Three-stage pipeline over std::thread + mpsc (no new crates; spec Design
+// item 2). The parse thread (unchanged cursor logic) hands each non-zero
+// page's chunk body to N hasher threads through a bounded sync_channel; the
+// hashers compute blake3(tag ‖ body) — the only pure work — and forward
+// (seq, hash, body) to a single writer thread; the writer alone touches the
+// store (append order is unconstrained: every read is by-hash positional)
+// and applies slot assignments through a seq-keyed BTreeMap, draining the
+// contiguous in-order prefix so duplicate slots stay last-writer-wins in
+// PARSE order regardless of completion order. Zero records bypass the pool
+// (never hashed) but still carry a seq straight to the writer, keeping the
+// seq space total over every slot assignment — a page→zero duplicate pair
+// resolves the same as under the inline path. mem.pack's byte order may
+// differ across pool widths; the record content set and the manifest bytes
+// cannot.
+
+/// One non-zero page's chunk body (le64(4096) ‖ page bytes) in parse order.
+struct WorkMsg {
+    seq: u64,
+    block: usize,
+    slot: usize,
+    body: Vec<u8>,
+}
+
+/// Everything the writer thread learns, over one bounded channel. Block
+/// geometry rides Declare messages from the parse thread: MEM_SIZE
+/// structurally precedes every page record, and a Declare's send precedes
+/// every work send in the parse thread's program order, so it dequeues
+/// before any completion can name the block (the application drain still
+/// guards, keeping the invariant explicit rather than a channel accident).
+/// A completion with body None is a zero slot assignment.
+enum DoneMsg {
+    Declare { pages: usize },
+    Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>> },
+}
+
+/// The parse thread's handle to the pool: one seq per slot-assigning record
+/// (pages and zeros share the space, preserving their interleave).
+pub(crate) struct PoolSink {
+    seq: u64,
+    zero: Hash,
+    work: mpsc::SyncSender<WorkMsg>,
+    done: mpsc::SyncSender<DoneMsg>,
+}
+
+impl PageSink for PoolSink {
+    fn declare(&mut self, block: &mut BlockManifest) -> Result<()> {
+        let pages = (block.used_length / PAGE_SIZE) as usize;
+        self.done
+            .send(DoneMsg::Declare { pages })
+            .map_err(|_| corrupt("hash pool: writer thread gone"))
+    }
+
+    fn page(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize, body: Vec<u8>) -> Result<()> {
+        let seq = self.seq;
+        self.seq += 1;
+        self.work
+            .send(WorkMsg { seq, block, slot, body })
+            .map_err(|_| corrupt("hash pool: hasher threads gone"))
+    }
+
+    fn zero(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()> {
+        let seq = self.seq;
+        self.seq += 1;
+        self.done
+            .send(DoneMsg::Completion { seq, block, slot, hash: self.zero, body: None })
+            .map_err(|_| corrupt("hash pool: writer thread gone"))
+    }
+}
+
+/// A hasher: pull bodies, compute their chunk hash, forward to the writer.
+/// The single work queue is shared under a mutex (std mpsc receivers are
+/// single-consumer); the lock is held only for the dequeue, never across
+/// the hash. Shutdown is channel close; a peer's panic poisons the lock and
+/// breaks the loop, and the lost completion turns the writer's final drain
+/// into a loud error.
+fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender<DoneMsg>) {
+    loop {
+        let msg = {
+            let guard = match work.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            guard.recv()
+        };
+        let Ok(WorkMsg { seq, block, slot, body }) = msg else {
+            break;
+        };
+        let hash = object_hash(CHUNK_TAG, &body);
+        if done
+            .send(DoneMsg::Completion { seq, block, slot, hash, body: Some(body) })
+            .is_err()
+        {
+            break; // the writer is gone; its join surfaces the failure
+        }
+    }
+}
+
+/// The writer: the only thread touching the store. Appends each completed
+/// body (dedup keyed by the hasher's precomputed hash — re-hashing here
+/// would put the whole blake3 cost back on one thread), buffers slot
+/// assignments by seq, and applies the contiguous in-order prefix so the
+/// manifest sees parse order. A store error is latched, not fatal to the
+/// drain: stopping the reads would deadlock the parse thread against the
+/// bounded channels. Returns the filled per-block slot vectors.
+fn writer_loop(store: &mut MemStore, done: mpsc::Receiver<DoneMsg>, zero: Hash) -> Result<Vec<Vec<Hash>>> {
+    let mut page_hashes: Vec<Vec<Hash>> = Vec::new();
+    let mut pending: BTreeMap<u64, (usize, usize, Hash)> = BTreeMap::new();
+    let mut next_seq = 0u64;
+    let mut first_err: Option<CasError> = None;
+    while let Ok(msg) = done.recv() {
+        match msg {
+            DoneMsg::Declare { pages } => page_hashes.push(vec![zero; pages]),
+            DoneMsg::Completion { seq, block, slot, hash, body } => {
+                if let Some(body) = body {
+                    if first_err.is_none() {
+                        if let Err(e) = store.write_record_hashed(CHUNK_TAG, &body, hash) {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                pending.insert(seq, (block, slot, hash));
+            }
+        }
+        loop {
+            match pending.first_key_value() {
+                Some((&seq, &(block, slot, hash))) if seq == next_seq && block < page_hashes.len() => {
+                    page_hashes[block][slot] = hash;
+                    next_seq += 1;
+                    pending.pop_first();
+                }
+                _ => break,
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if !pending.is_empty() {
+        // A completion vanished (a hasher died between recv and send): the
+        // manifest would be missing slots. Loud, never a guess.
+        return Err(corrupt("hash pool: lost page completions"));
+    }
+    Ok(page_hashes)
+}
+
+/// Run `feed` (the parse phase) against a PoolSink wired to `workers`
+/// hasher threads and one writer thread; return the feed's output plus the
+/// writer's per-block slot vectors. Scoped threads: the writer borrows the
+/// store for exactly the pipeline's lifetime, and every shutdown order is
+/// deadlock-free — dropping the sink closes both send halves so hashers
+/// drain then the writer; the last hasher's exit drops the shared work
+/// receiver, so a parse thread blocked on a full queue fails its send
+/// instead of hanging (writer-death path).
+pub(crate) fn hash_pool<T>(
+    workers: usize,
+    store: &mut MemStore,
+    feed: impl FnOnce(&mut PoolSink) -> Result<T>,
+) -> Result<(T, Vec<Vec<Hash>>)> {
+    let zero = zero_chunk_hash();
+    // Bounded queues: back-pressure caps in-flight page bodies at 4×N per
+    // direction (~128 KiB each at the default width).
+    let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
+    let (done_tx, done_rx) = mpsc::sync_channel::<DoneMsg>(workers * 4);
+    let shared_work = Arc::new(Mutex::new(work_rx));
+    std::thread::scope(|s| {
+        let store_ref = &mut *store;
+        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero));
+        let mut hashers = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let rx = Arc::clone(&shared_work);
+            let tx = done_tx.clone();
+            hashers.push(s.spawn(move || hasher_loop(rx, tx)));
+        }
+        // The frame's queue handle is no longer needed: once every hasher
+        // is gone the receiver drops and blocked sends start failing.
+        drop(shared_work);
+        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx };
+        let parsed = feed(&mut sink);
+        drop(sink); // close both send halves: hashers drain, then the writer
+        let hashes = writer
+            .join()
+            .unwrap_or_else(|_| Err(corrupt("hash pool: writer thread panicked")));
+        let hasher_panicked = hashers.into_iter().any(|h| h.join().is_err());
+        match (parsed, hashes, hasher_panicked) {
+            (Err(e), _, _) => Err(e), // the parse error is the primary cause
+            (Ok(_), Err(e), _) => Err(e),
+            (Ok(_), Ok(_), true) => Err(corrupt("hash pool: hasher thread panicked")),
+            (Ok(parsed), Ok(hashes), false) => Ok((parsed, hashes)),
+        }
+    })
 }
 
 /// Lift (branch, root) out of the tail's AVFSST01 blob. The blob is
@@ -664,6 +1148,36 @@ pub fn join_stream_light<W: Write>(
     join_impl(store, manifest, w, Some(lazy_block))
 }
 
+/// Read one page-chunk record and validate its fixed shape (le64(4096) ‖
+/// 4096 bytes); returns the full record body (callers emit `[8..]`).
+/// pub(crate): the mapped-ram join (memsnap_mapped.rs) reads the same
+/// records.
+pub(crate) fn read_page_chunk(store: &MemStore, h: &Hash) -> Result<Vec<u8>> {
+    let chunk = store.read_record(CHUNK_TAG, h)?;
+    if chunk.len() != 8 + PAGE_SIZE as usize
+        || u64::from_le_bytes(chunk[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
+    {
+        return Err(corrupt(format!(
+            "chunk {h}: stored length is not one page"
+        )));
+    }
+    Ok(chunk)
+}
+
+/// Read the `mtail` record and return the tail bytes (length-checked).
+/// pub(crate): shared by the legacy and mapped-ram joins.
+pub(crate) fn read_tail(store: &MemStore, hash: &Hash) -> Result<Vec<u8>> {
+    let tail = store.read_record(MTAIL_TAG, hash)?;
+    let Some(hdr) = tail.get(..8) else {
+        return Err(corrupt("tail record: short length"));
+    };
+    let tlen = u64::from_le_bytes(hdr.try_into().expect("8 bytes")) as usize;
+    if tail.len() != 8 + tlen {
+        return Err(corrupt("tail record: length mismatch"));
+    }
+    Ok(tail[8..].to_vec())
+}
+
 fn join_impl<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W, skip_block: Option<&[u8]>) -> Result<()> {
     let mbody = store.read_record(MMAN_TAG, manifest)?;
     let m = decode_manifest(&mbody)?;
@@ -716,14 +1230,7 @@ fn join_impl<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W, skip_block:
                 if *h == zero {
                     continue;
                 }
-                let chunk = store.read_record(CHUNK_TAG, h)?;
-                if chunk.len() != 8 + PAGE_SIZE as usize
-                    || u64::from_le_bytes(chunk[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
-                {
-                    return Err(corrupt(format!(
-                        "chunk {h}: stored length is not one page"
-                    )));
-                }
+                let chunk = read_page_chunk(store, h)?;
                 let off = (i as u64) * PAGE_SIZE;
                 body.extend_from_slice(&(off | RAM_SAVE_FLAG_PAGE).to_be_bytes());
                 body.push(blk.name.len() as u8);
@@ -737,16 +1244,8 @@ fn join_impl<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W, skip_block:
         w.write_all(&body).map_err(CasError::Io)?;
     }
 
-    let tail = store.read_record(MTAIL_TAG, &m.tail_hash)?;
-    let tlen = u64::from_le_bytes(
-        tail[..8]
-            .try_into()
-            .map_err(|_| corrupt("tail record: short length"))?,
-    ) as usize;
-    if tail.len() != 8 + tlen {
-        return Err(corrupt("tail record: length mismatch"));
-    }
-    w.write_all(&tail[8..]).map_err(CasError::Io)?;
+    let tail = read_tail(store, &m.tail_hash)?;
+    w.write_all(&tail).map_err(CasError::Io)?;
     w.flush().map_err(CasError::Io)?;
     Ok(())
 }

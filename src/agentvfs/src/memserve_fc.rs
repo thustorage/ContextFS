@@ -52,13 +52,14 @@
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
 use crate::memsnap::{
     decode_manifest, zero_chunk_hash, Manifest, MANIFEST_VERSION_FC, MMAN_TAG, PAGE_SIZE,
 };
-use crate::memserve::SharedChunks;
+use crate::memserve::{fill_extent_ioctl, prefault_copy_slots, SharedChunks, TouchedSet};
 use crate::pack_store::MemStore;
 
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
@@ -348,53 +349,143 @@ struct UffdioZeropage {
     zeropage: i64,
 }
 
-/// Fill one resolved fault through the reporting uffd. Returns false when
-/// the page was already populated (EEXIST — the other mapper's path beat
-/// us; nothing served, nothing counted).
-fn fill_fault(uffd: RawFd, fill: &FaultFill, chunks: &SharedChunks) -> Result<bool> {
+/// Phase 11 (Design item 5): a fault's fill as an extent — a contiguous
+/// same-class run of slots starting at the fault's slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FillExtent {
+    Zero { addr: u64, pages: u64 },
+    /// `slot` is the run's first slot in the manifest's linear page space.
+    Copy { addr: u64, slot: u64, pages: u64 },
+}
+
+/// The FC readahead run from a faulting linear slot: contiguous same-class
+/// slots, capped at `readahead` pages (0 = exactly the faulting page, the
+/// 9d per-page behavior), never crossing the containing block's end (the
+/// manifest walk's cumulative arithmetic) or the region's end. Pure — the
+/// unit tests pin the run arithmetic here.
+pub fn fc_slot_run(m: &Manifest, region: &RegionMapping, slot: u64, readahead: usize) -> u64 {
+    let zero = zero_chunk_hash();
+    let class = fc_slot_hash(m, slot) != Some(&zero); // true = copy-class
+    let cap = readahead.max(1) as u64;
+    let mut base = 0u64;
+    let mut block_end = slot + 1; // a slot past every block: the slot itself
+    for blk in &m.blocks {
+        let count = blk.page_hashes.len() as u64;
+        if slot < base + count {
+            block_end = base + count;
+            break;
+        }
+        base += count;
+    }
+    let region_end = (region.offset + region.size) / PAGE_SIZE;
+    let limit = block_end.min(region_end);
+    let mut n = 1u64;
+    while n < cap && slot + n < limit && (fc_slot_hash(m, slot + n) != Some(&zero)) == class {
+        n += 1;
+    }
+    n
+}
+
+/// The readahead analog of `resolve_fault` (which stays the per-page
+/// oracle for the unit tests): the fault's fill plus the same-class run
+/// starting at its slot.
+pub fn resolve_fault_extent(
+    regions: &[RegionMapping],
+    m: &Manifest,
+    addr: u64,
+    readahead: usize,
+) -> Result<FillExtent> {
+    let addr = addr & !(PAGE_SIZE - 1);
+    let Some(region) = regions
+        .iter()
+        .find(|r| addr >= r.base && addr < r.base + r.size)
+    else {
+        return Err(err(format!(
+            "fault at {addr:#x} outside every registered region"
+        )));
+    };
+    let memfd_off = region.offset + (addr - region.base);
+    let slot = memfd_off / PAGE_SIZE;
+    let Some(h) = fc_slot_hash(m, slot) else {
+        return Err(err(format!("fault slot {slot} past the manifest")));
+    };
+    let pages = fc_slot_run(m, region, slot, readahead);
+    if *h == zero_chunk_hash() {
+        Ok(FillExtent::Zero { addr, pages })
+    } else {
+        Ok(FillExtent::Copy { addr, slot, pages })
+    }
+}
+
+/// Fill one resolved extent through the reporting uffd: ONE UFFDIO_COPY /
+/// UFFDIO_ZEROPAGE for the whole run, each slot's hash resolved through the
+/// ChunkSource (the first miss's coalesced fetch already covers much of the
+/// run — artifact order ≈ slot order). Returns the (pages, bytes) filled,
+/// or None on EEXIST (the whole extent is already populated — the other
+/// mapper's path beat us; nothing served, nothing counted). Partial fills
+/// ride fill_extent_ioctl's protocol (the run stopped at an already-present
+/// page: that page stays, its fault never fires; anything still missing
+/// re-faults and is re-served — correctness is kernel-guaranteed).
+fn fill_extent(
+    uffd: RawFd,
+    fill: &FillExtent,
+    m: &Manifest,
+    chunks: &SharedChunks,
+) -> Result<Option<(u64, u64)>> {
     match fill {
-        FaultFill::Zero { addr } => {
+        FillExtent::Zero { addr, pages } => {
             let mut req = UffdioZeropage {
                 range_start: *addr,
-                range_len: PAGE_SIZE,
+                range_len: pages * PAGE_SIZE,
                 mode: 0,
                 zeropage: 0,
             };
-            let r = unsafe { libc::ioctl(uffd, UFFDIO_ZEROPAGE, &mut req) };
-            if r == 0 {
-                return Ok(true);
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EEXIST) {
-                return Ok(false);
-            }
-            Err(err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))
+            let done = fill_extent_ioctl(*pages as usize, || {
+                let r = unsafe { libc::ioctl(uffd, UFFDIO_ZEROPAGE, &mut req) };
+                let r = if r == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(r as i64)
+                };
+                (r, req.zeropage)
+            })
+            .map_err(|e| err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))?;
+            Ok(done.map(|p| (p, p * PAGE_SIZE)))
         }
-        FaultFill::Copy { addr, chunk } => {
-            let body = chunks.lock().unwrap().chunk(chunk)?;
-            if body.len() != 8 + PAGE_SIZE as usize
-                || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
-            {
-                return Err(err(format!(
-                    "chunk {chunk}: stored length is not one page"
-                )));
+        FillExtent::Copy { addr, slot, pages } => {
+            let mut payload = Vec::with_capacity(*pages as usize * PAGE_SIZE as usize);
+            for s in *slot..*slot + *pages {
+                let Some(h) = fc_slot_hash(m, s) else {
+                    return Err(err(format!("extent slot {s} past the manifest")));
+                };
+                let body = chunks.lock().unwrap().chunk(h)?;
+                if body.len() != 8 + PAGE_SIZE as usize
+                    || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
+                {
+                    return Err(err(format!(
+                        "chunk {h}: stored length is not one page"
+                    )));
+                }
+                payload.extend_from_slice(&body[8..]);
             }
             let mut req = UffdioCopy {
                 dst: *addr,
-                src: body[8..].as_ptr() as u64,
-                len: PAGE_SIZE,
+                src: payload.as_ptr() as u64,
+                len: pages * PAGE_SIZE,
                 mode: 0,
                 copy: 0,
             };
-            let r = unsafe { libc::ioctl(uffd, UFFDIO_COPY, &mut req) };
-            if r == 0 {
-                return Ok(true);
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EEXIST) {
-                return Ok(false);
-            }
-            Err(err(format!("UFFDIO_COPY {addr:#x}: {e}")))
+            let done = fill_extent_ioctl(*pages as usize, || {
+                let r = unsafe { libc::ioctl(uffd, UFFDIO_COPY, &mut req) };
+                let r = if r == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(r as i64)
+                };
+                (r, req.copy)
+            })
+            .map_err(|e| err(format!("UFFDIO_COPY {addr:#x}: {e}")))?;
+            Ok(done.map(|p| (p, p * PAGE_SIZE)))
         }
     }
 }
@@ -408,6 +499,9 @@ pub struct StreamStats {
     pub faults: u64,
     pub pages_served: u64,
     pub bytes_served: u64,
+    /// UFFDIO fills issued (Phase 11 readahead): a per-page fill counts as
+    /// an extent of 1, so faults == extents under `--readahead 0`.
+    pub extents_served: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -416,6 +510,7 @@ pub struct FcServeStats {
     pub faults: u64,
     pub pages_served: u64,
     pub bytes_served: u64,
+    pub extents_served: u64,
 }
 
 /// The Firecracker-side stream (the VMM's own VMAs).
@@ -464,15 +559,98 @@ fn set_nonblocking(stream: &UnixStream) -> Result<()> {
     stream.set_nonblocking(true).map_err(CasError::Io)
 }
 
+/// Phase 11 serve options (Design items 4+5) for the FC loop.
+#[derive(Default)]
+pub struct FcServeOpts {
+    /// Fill-extent cap in pages; 0 = per-page fills (the 9d behavior
+    /// bit-for-bit).
+    pub readahead: usize,
+    /// The touched-set recorder (COPY-filled slots, linear page space); the
+    /// CLI writes it as the thint record (write_thint) when the serve
+    /// returns.
+    pub touched: Option<Arc<Mutex<TouchedSet>>>,
+    /// Prefault these (manifest block index, bitmap) pairs into guest RAM
+    /// once the firecracker stream's handshake lands — the handshake is the
+    /// FC serve's ready signal: the registration just went live.
+    pub prefault: Option<Vec<(usize, Vec<u8>)>>,
+}
+
+/// The FC prefault worker: build the (guest address, chunk hash) worklist
+/// from the hinted (block, bitmap) pairs — slots map through the firecracker
+/// stream's regions (the same cumulative arithmetic resolve_fault uses) —
+/// then push it through a dup of that stream's uffd. Runs its course and
+/// exits; the fault path stays the correctness owner throughout.
+fn fc_prefault(
+    uffd: RawFd,
+    regions: &[RegionMapping],
+    m: &Manifest,
+    hinted: &[(usize, Vec<u8>)],
+    chunks: &SharedChunks,
+    log: &mut dyn FnMut(&str),
+) {
+    let zero = zero_chunk_hash();
+    let mut base = 0u64;
+    let mut slots: Vec<(u64, Hash)> = Vec::new();
+    for (bi, blk) in m.blocks.iter().enumerate() {
+        if let Some((_, bitmap)) = hinted.iter().find(|(i, _)| *i == bi) {
+            for (slot, h) in blk.page_hashes.iter().enumerate() {
+                let hinted = match bitmap.get(slot / 8) {
+                    Some(b) => b >> (slot % 8) & 1 == 1,
+                    None => false,
+                };
+                if *h == zero || !hinted {
+                    continue;
+                }
+                let memfd_off = (base + slot as u64) * PAGE_SIZE;
+                let Some(r) = regions
+                    .iter()
+                    .find(|r| memfd_off >= r.offset && memfd_off < r.offset + r.size)
+                else {
+                    continue;
+                };
+                slots.push((r.base + (memfd_off - r.offset), *h));
+            }
+        }
+        base += blk.page_hashes.len() as u64;
+    }
+    prefault_copy_slots(uffd, &slots, chunks, log);
+    unsafe { libc::close(uffd) };
+}
+
 /// Serve both uffds in one poll loop until every established stream is
 /// dead or `max_faults` faults were served (the test bound; None = run
 /// until teardown). `manifest` must be the FC form (load_fc_manifest).
+/// The original one-page-per-fault form; `serve_fc_full` adds the Phase 11
+/// knobs.
 pub fn serve_fc(
     manifest: &Manifest,
     sock: &Path,
     backend_sock: &Path,
     chunks: SharedChunks,
     max_faults: Option<u64>,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcServeStats> {
+    serve_fc_full(
+        manifest,
+        sock,
+        backend_sock,
+        chunks,
+        max_faults,
+        &FcServeOpts::default(),
+        log,
+    )
+}
+
+/// `serve_fc` with the Phase 11 knobs: readahead extents (Design item 5)
+/// and the touched-set recorder / prefault (Design item 4).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_fc_full(
+    manifest: &Manifest,
+    sock: &Path,
+    backend_sock: &Path,
+    chunks: SharedChunks,
+    max_faults: Option<u64>,
+    opts: &FcServeOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<FcServeStats> {
     // Bind before anything else: the child Firecracker's snapshot/load
@@ -492,6 +670,7 @@ pub fn serve_fc(
     let mut streams: Vec<Stream> = Vec::new();
     let mut done: Vec<StreamStats> = Vec::new();
     let mut total_faults = 0u64;
+    let mut prefault_spawned = false;
 
     loop {
         // (rebuild the poll set every pass: it is ≤ a handful of fds)
@@ -611,6 +790,39 @@ pub fn serve_fc(
                         regions.len(),
                         uffd
                     ));
+                    // Phase 11 prefault: the handshake is the FC serve's
+                    // ready signal — registration just went live, so the
+                    // hinted slots can be pushed into guest RAM through a
+                    // dup of this uffd. Firecracker-side only (its VMAs are
+                    // the guest vCPUs' view).
+                    if pending.role == ROLE_FIRECRACKER && !prefault_spawned {
+                        if let Some(hinted) = &opts.prefault {
+                            let dup = unsafe { libc::dup(uffd) };
+                            if dup < 0 {
+                                log(&format!(
+                                    "prefault: dup uffd: {}",
+                                    std::io::Error::last_os_error()
+                                ));
+                            } else {
+                                let pf_regions = regions.clone();
+                                let pf_manifest = manifest.clone();
+                                let pf_hinted = hinted.clone();
+                                let pf_chunks = Arc::clone(&chunks);
+                                std::thread::spawn(move || {
+                                    let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
+                                    fc_prefault(
+                                        dup,
+                                        &pf_regions,
+                                        &pf_manifest,
+                                        &pf_hinted,
+                                        &pf_chunks,
+                                        &mut plog,
+                                    );
+                                });
+                                prefault_spawned = true;
+                            }
+                        }
+                    }
                     streams.push(Stream {
                         conn: pending.conn,
                         uffd,
@@ -673,12 +885,23 @@ pub fn serve_fc(
                     continue;
                 }
                 let addr = u64::from_ne_bytes(msg[16..24].try_into().expect("8 bytes"));
-                let fill = resolve_fault(&streams[i].regions, manifest, addr)?;
+                let fill = resolve_fault_extent(&streams[i].regions, manifest, addr, opts.readahead)?;
                 total_faults += 1;
                 streams[i].stats.faults += 1;
-                if fill_fault(streams[i].uffd, &fill, &chunks)? {
-                    streams[i].stats.pages_served += 1;
-                    streams[i].stats.bytes_served += PAGE_SIZE;
+                // Touched bits land at resolution, before the copy attempt
+                // (an EEXIST skip still counts), for every slot of the
+                // extent — a partial copy's tail pages are populated too,
+                // their faults never fire, so this is their only record.
+                if let (Some(t), FillExtent::Copy { slot, pages, .. }) = (&opts.touched, &fill) {
+                    let mut t = t.lock().unwrap();
+                    for s in *slot..*slot + *pages {
+                        t.mark_linear(s);
+                    }
+                }
+                if let Some((pages, bytes)) = fill_extent(streams[i].uffd, &fill, manifest, &chunks)? {
+                    streams[i].stats.pages_served += pages;
+                    streams[i].stats.bytes_served += bytes;
+                    streams[i].stats.extents_served += 1;
                 }
             }
         }
@@ -703,6 +926,7 @@ pub fn serve_fc(
         stats.faults += s.faults;
         stats.pages_served += s.pages_served;
         stats.bytes_served += s.bytes_served;
+        stats.extents_served += s.extents_served;
         stats.streams.push(s);
     }
     log(&format!(

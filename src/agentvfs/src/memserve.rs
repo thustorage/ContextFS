@@ -39,13 +39,13 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
 use crate::memsnap::{
-    adopt, decode_manifest, distinct_chunk_order, zero_chunk_hash, Manifest, RangeSource,
-    CHUNK_RECORD_LEN, CHUNK_TAG, MMAN_TAG, PAGE_SIZE,
+    adopt, decode_manifest, distinct_chunk_order, encode_thint, zero_chunk_hash, BlockManifest,
+    Manifest, RangeSource, Thint, CHUNK_RECORD_LEN, CHUNK_TAG, MMAN_TAG, PAGE_SIZE, THINT_TAG,
 };
 use crate::pack_store::MemStore;
 
@@ -390,6 +390,10 @@ pub fn inject_register_uffd(pid: i32, vmas: &[Vma]) -> Result<i32> {
 /// unresolvable chunk is an Err, and a fatal one.
 pub trait ChunkSource {
     fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>>;
+    /// The backing store. Phase 11's exit-time thint record is written and
+    /// committed through the same handle that served — a second MemStore on
+    /// the same root would append at a stale cursor and corrupt the pack.
+    fn store_mut(&mut self) -> &mut MemStore;
 }
 
 /// The shared resolver: serve thread (per fault) and clawback (per page)
@@ -414,6 +418,10 @@ impl LocalChunks {
 impl ChunkSource for LocalChunks {
     fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>> {
         self.store.read_record(CHUNK_TAG, h)
+    }
+
+    fn store_mut(&mut self) -> &mut MemStore {
+        &mut self.store
     }
 }
 
@@ -556,6 +564,84 @@ impl<S: RangeSource + Send> ChunkSource for FetchingChunks<S> {
         (self.log)(&format!("fetch batch off={off} records={n} bytes={len}"));
         self.store.read_record(CHUNK_TAG, h)
     }
+
+    fn store_mut(&mut self) -> &mut MemStore {
+        &mut self.store
+    }
+}
+
+// -- touched-set (Phase 11 Design item 4) --------------------------------------
+
+/// The serve's touched-set: one slot bitmap per manifest block, bit i set
+/// when slot i is served via UFFDIO_COPY. Bits land at fault-resolution
+/// time, before the copy attempt, so EEXIST skips still count (the page is
+/// populated either way), and every slot of a readahead extent is marked,
+/// copied or not (a partial copy stops at an already-present page — that
+/// slot's fault never fires, so the resolution was its only record).
+/// Zero-served slots are never marked: there is nothing to prefetch for
+/// them, and the zero chunk is not in the export artifact's chunk
+/// sequence (a hinted fetch of it would fail loudly).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TouchedSet {
+    pages: Vec<usize>,
+    bits: Vec<Vec<u8>>,
+}
+
+impl TouchedSet {
+    /// Sized to the manifest: one ceil(page_count/8) bitmap per block.
+    pub fn new(m: &Manifest) -> Self {
+        let pages: Vec<usize> = m.blocks.iter().map(|b| b.page_hashes.len()).collect();
+        let bits = pages.iter().map(|p| vec![0u8; p.div_ceil(8)]).collect();
+        Self { pages, bits }
+    }
+
+    pub fn mark(&mut self, block: usize, slot: usize) {
+        if slot < self.pages[block] {
+            self.bits[block][slot / 8] |= 1 << (slot % 8);
+        }
+    }
+
+    /// Mark a slot in the Firecracker manifest's cumulative page space
+    /// (fc_slot_hash's arithmetic: block bases are the running page counts).
+    pub fn mark_linear(&mut self, slot: u64) {
+        let mut base = 0u64;
+        for (b, pages) in self.pages.iter().enumerate() {
+            if slot < base + *pages as u64 {
+                self.mark(b, (slot - base) as usize);
+                return;
+            }
+            base += *pages as u64;
+        }
+    }
+
+    pub fn is_set(&self, block: usize, slot: usize) -> bool {
+        slot < self.pages[block] && self.bits[block][slot / 8] >> (slot % 8) & 1 == 1
+    }
+
+    /// Set bits across all blocks (the gate's hint-size accounting).
+    pub fn count(&self) -> u64 {
+        self.bits
+            .iter()
+            .flatten()
+            .map(|b| b.count_ones() as u64)
+            .sum()
+    }
+
+    /// The per-block bitmaps, in manifest block order (encode_thint's input).
+    pub fn bitmaps(&self) -> &[Vec<u8>] {
+        &self.bits
+    }
+}
+
+/// Encode the touched-set as a `thint` record and append + commit it through
+/// the serve's own store handle (ChunkSource::store_mut — the only writer),
+/// returning the record hash the CLI prints as `TOUCHED <hex>`.
+pub fn write_thint(chunks: &SharedChunks, m: &Manifest, manifest: &Hash, touched: &TouchedSet) -> Result<Hash> {
+    let body = encode_thint(manifest, m, touched.bitmaps())?;
+    let mut g = chunks.lock().unwrap();
+    let h = g.store_mut().write_record(THINT_TAG, &body)?;
+    g.store_mut().commit()?;
+    Ok(h)
 }
 
 // -- clawback ----------------------------------------------------------------------
@@ -627,6 +713,9 @@ pub struct ServeStats {
     pub faults: u64,
     pub pages_served: u64,
     pub bytes_served: u64,
+    /// UFFDIO fills issued (Phase 11 readahead): a per-page fill counts as
+    /// an extent of 1, so faults == extents under `--readahead 0`.
+    pub extents_served: u64,
 }
 
 /// Duplicate a fd out of a (traced) child: userfaultfd fds do not support
@@ -658,18 +747,111 @@ fn ioctl_full(fd: RawFd, req: u64, arg: usize) -> std::io::Result<i64> {
     Ok(r as i64)
 }
 
-/// Serve uffd events until EOF (child exit). One page per event; a missing
-/// or malformed chunk is fatal (never fabricate page content).
-pub fn serve_loop(
+/// One extent-fill ioctl under the kernel's partial-fill convention
+/// (fs/userfaultfd.c userfaultfd_copy/zeropage): the ioctl returns 0 only
+/// when the WHOLE requested range was filled; a short fill — the run
+/// stopped at an already-populated page — comes back as EAGAIN with the
+/// out-field holding the bytes filled. EEXIST means the first page was
+/// already present (nothing filled — skip, as today per page). An EAGAIN
+/// with a non-positive out-field is the mmap_changing race (a concurrent
+/// munmap/mremap of a registered VMA): nothing was filled and the fault
+/// still pends, so retry a few times before failing loud. `attempt`
+/// issues the ioctl once and reports (result, out-field). Returns
+/// Some(pages filled) or None on EEXIST. pub(crate): the FC serve's
+/// fill_extent runs the same protocol over its typed request structs.
+pub(crate) fn fill_extent_ioctl(
+    run: usize,
+    mut attempt: impl FnMut() -> (std::io::Result<i64>, i64),
+) -> std::io::Result<Option<u64>> {
+    let mut retries = 0u32;
+    loop {
+        let (r, done) = attempt();
+        match r {
+            Ok(_) => return Ok(Some(run as u64)),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && done > 0 => {
+                // Partial fill: the tail past the stop is populated (its
+                // faults never fire); anything still missing re-faults and
+                // is re-served — correctness is kernel-guaranteed.
+                return Ok(Some(done as u64 / PAGE_SIZE));
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && retries < 3 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Phase 11 Design item 5: the readahead run from a faulting slot —
+/// contiguous same-class (non-zero / zero) slots starting at `slot`,
+/// capped at `readahead` pages (0 = exactly the faulting page, the 9b
+/// per-page behavior), and never crossing the block's slot count or the
+/// VMA's end. Pure: the unit tests pin the run arithmetic here.
+pub fn slot_run(blk: &BlockManifest, vma: &Vma, slot: usize, readahead: usize) -> usize {
+    let zero = zero_chunk_hash();
+    let class = blk.page_hashes[slot] != zero; // true = copy-class
+    let cap = readahead.max(1);
+    // Exclusive slot bound: one past the last slot the VMA maps.
+    let vma_end_slot = (vma.file_off + (vma.end - vma.start)) / PAGE_SIZE;
+    let limit = (vma_end_slot as usize).min(blk.page_hashes.len());
+    let mut n = 1;
+    while n < cap && slot + n < limit && (blk.page_hashes[slot + n] != zero) == class {
+        n += 1;
+    }
+    n
+}
+
+/// Phase 11 serve-loop knobs (Design items 4+5).
+#[derive(Default)]
+pub struct ServeLoopOpts {
+    /// Fill-extent cap in pages; 0 = per-page fills (the 9b behavior
+    /// bit-for-bit).
+    pub readahead: usize,
+    /// The touched-set recorder plus the served block's index in the
+    /// manifest (its bitmaps are per manifest block); None disables
+    /// recording. Shared: the serve loop can outlive its owner (the uffd
+    /// read need not observe the child's exit), so the set rides an Arc.
+    pub touched: Option<(Arc<Mutex<TouchedSet>>, usize)>,
+    /// Live stats snapshot (Gate 11 finding): the uffd read does NOT
+    /// observe the child's exit, so the loop can never be joined for its
+    /// return value — without a live snapshot the CLI's exit SERVED line
+    /// printed zeros while the real counters died with the abandoned
+    /// thread (the 9b/9.7 gates only ever grepped the periodic progress
+    /// lines). With Some, the loop publishes its current ServeStats after
+    /// every fault (one lock per fault — the loop already locks the
+    /// touched set per fault and the chunk source per page); the owner
+    /// reads the snapshot once the child is gone. The blocking read is
+    /// unchanged — a stop-flag/poll design was tried and rejected: poll()
+    /// on a uffd reports POLLERR promptly (never waits), and a
+    /// nonblocking sleep tick taxes every trickle fault (Gate 11 warmup:
+    /// cont->verify 111 ms -> 9,695 ms).
+    pub live_stats: Option<Arc<Mutex<ServeStats>>>,
+}
+
+/// Serve uffd events until EOF (child exit). A missing or malformed chunk
+/// is fatal (never fabricate page content). Each fault fills an extent:
+/// contiguous same-class slots from the faulting slot (one page under
+/// `readahead 0`), resolved through the ChunkSource per slot — the first
+/// miss's coalesced fetch already covers much of the run (artifact order ≈
+/// slot order) — then ONE UFFDIO_COPY / UFFDIO_ZEROPAGE for the whole run.
+/// Kernel extent semantics: a short out-field is a partial fill (the run
+/// stopped at an already-populated page — that page stays, its fault never
+/// fires; anything still missing re-faults and is re-served), EEXIST = the
+/// whole extent is present → skip, as today per page.
+pub fn serve_loop_ext(
     uffd: RawFd,
     vmas: &[Vma],
     blk: &crate::memsnap::BlockManifest,
     chunks: &SharedChunks,
+    opts: &ServeLoopOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<ServeStats> {
     let zero = zero_chunk_hash();
     let mut stats = ServeStats::default();
     let mut msg = [0u8; 32];
+    let mut next_log = 64u64;
     let mut f = unsafe { std::fs::File::from_raw_fd(uffd) };
     loop {
         match f.read_exact(&mut msg) {
@@ -691,40 +873,71 @@ pub fn serve_loop(
         let Some(h) = blk.page_hashes.get(slot) else {
             return Err(err(format!("fault slot {slot} past manifest block")));
         };
+        let run = slot_run(blk, vma, slot, opts.readahead);
 
         if *h == zero {
-            // uffdio_zeropage { range: {addr, 4096}, mode: 0, zeropage: 0 }
+            // uffdio_zeropage { range: {addr, len}, mode: 0, zeropage: 0 }
             let mut req = [0u8; 32];
             req[0..8].copy_from_slice(&addr.to_ne_bytes());
-            req[8..16].copy_from_slice(&PAGE_SIZE.to_ne_bytes());
-            match ioctl_full(uffd, UFFDIO_ZEROPAGE, req.as_mut_ptr() as usize) {
-                Ok(_) => {}
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
-                Err(e) => return Err(err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}"))),
+            req[8..16].copy_from_slice(&(run as u64 * PAGE_SIZE).to_ne_bytes());
+            match fill_extent_ioctl(run, || {
+                let r = ioctl_full(uffd, UFFDIO_ZEROPAGE, req.as_mut_ptr() as usize);
+                (r, i64::from_ne_bytes(req[24..32].try_into().unwrap()))
+            })
+            .map_err(|e| err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))?
+            {
+                Some(pages) => {
+                    stats.pages_served += pages;
+                    stats.bytes_served += pages * PAGE_SIZE;
+                    stats.extents_served += 1;
+                }
+                None => continue, // EEXIST: the whole extent is already present
             }
         } else {
-            let chunk = chunks.lock().unwrap().chunk(h)?;
-            if chunk.len() != 8 + PAGE_SIZE as usize {
-                return Err(err(format!("chunk {h}: stored length is not one page")));
+            // Touched bits land at resolution, before the copy attempt, so
+            // an EEXIST skip still counts — for every slot of the extent.
+            if let Some((t, bi)) = &opts.touched {
+                let mut t = t.lock().unwrap();
+                for s in slot..slot + run {
+                    t.mark(*bi, s);
+                }
             }
-            // uffdio_copy { dst, src, len: 4096, mode: 0, copy: 0 }
+            let mut payload = Vec::with_capacity(run * PAGE_SIZE as usize);
+            for h in &blk.page_hashes[slot..slot + run] {
+                let chunk = chunks.lock().unwrap().chunk(h)?;
+                if chunk.len() != 8 + PAGE_SIZE as usize {
+                    return Err(err(format!("chunk {h}: stored length is not one page")));
+                }
+                payload.extend_from_slice(&chunk[8..]);
+            }
+            // uffdio_copy { dst, src, len, mode: 0, copy: 0 }
             let mut req = [0u8; 40];
             req[0..8].copy_from_slice(&addr.to_ne_bytes());
-            req[8..16].copy_from_slice(&(chunk[8..].as_ptr() as u64).to_ne_bytes());
-            req[16..24].copy_from_slice(&PAGE_SIZE.to_ne_bytes());
-            match ioctl_full(uffd, UFFDIO_COPY, req.as_mut_ptr() as usize) {
-                Ok(_) => {}
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
-                Err(e) => return Err(err(format!("UFFDIO_COPY {addr:#x}: {e}"))),
+            req[8..16].copy_from_slice(&(payload.as_ptr() as u64).to_ne_bytes());
+            req[16..24].copy_from_slice(&(run as u64 * PAGE_SIZE).to_ne_bytes());
+            match fill_extent_ioctl(run, || {
+                let r = ioctl_full(uffd, UFFDIO_COPY, req.as_mut_ptr() as usize);
+                (r, i64::from_ne_bytes(req[32..40].try_into().unwrap()))
+            })
+            .map_err(|e| err(format!("UFFDIO_COPY {addr:#x}: {e}")))?
+            {
+                Some(pages) => {
+                    stats.pages_served += pages;
+                    stats.bytes_served += pages * PAGE_SIZE;
+                    stats.extents_served += 1;
+                }
+                None => continue, // EEXIST: the whole extent is already present
             }
         }
-        stats.pages_served += 1;
-        stats.bytes_served += PAGE_SIZE;
-        if stats.pages_served % 64 == 0 {
+        if let Some(live) = &opts.live_stats {
+            *live.lock().unwrap() = stats.clone();
+        }
+        if stats.pages_served >= next_log {
             log(&format!(
                 "served pages={} bytes={}",
                 stats.pages_served, stats.bytes_served
             ));
+            next_log = stats.pages_served + 64;
         }
     }
     // Do not close the fd on exit path semantics: the child is gone.
@@ -734,6 +947,123 @@ pub fn serve_loop(
         stats.pages_served, stats.bytes_served
     ));
     Ok(stats)
+}
+
+/// The original one-page-per-fault form (the 9b behavior bit-for-bit);
+/// `serve_child` rides `serve_loop_ext` with the CLI's `--readahead`.
+pub fn serve_loop(
+    uffd: RawFd,
+    vmas: &[Vma],
+    blk: &crate::memsnap::BlockManifest,
+    chunks: &SharedChunks,
+    log: &mut dyn FnMut(&str),
+) -> Result<ServeStats> {
+    serve_loop_ext(uffd, vmas, blk, chunks, &ServeLoopOpts::default(), log)
+}
+
+// -- hint prefetch / prefault (Phase 11 Design item 4) ---------------------------
+
+/// Resolve every hinted slot of `bitmap` (bit i = block slot i was
+/// COPY-served by the recording serve) through the shared resolver in
+/// ascending slot order. Under FetchingChunks each miss rides the existing
+/// coalesced window fetch, so the walk warms the local store in bulk ahead
+/// of the guest's faults; on a fully local store it is a near-no-op. Zero
+/// slots are skipped even if a corrupt hint sets their bit (the zero chunk
+/// is not in the export artifact's chunk sequence). Caveat (spec): this
+/// serializes with fault serving on the SharedChunks mutex across a network
+/// batch — correct, potentially head-of-line; measured, not hidden.
+pub fn prefetch_hints(
+    chunks: &SharedChunks,
+    blk: &BlockManifest,
+    bitmap: &[u8],
+    log: &mut dyn FnMut(&str),
+) -> Result<u64> {
+    let zero = zero_chunk_hash();
+    let mut warmed = 0u64;
+    for (slot, h) in blk.page_hashes.iter().enumerate() {
+        let hinted = match bitmap.get(slot / 8) {
+            Some(b) => b >> (slot % 8) & 1 == 1,
+            None => false,
+        };
+        if *h == zero || !hinted {
+            continue;
+        }
+        chunks.lock().unwrap().chunk(h)?; // warm; the body is the fault path's business
+        warmed += 1;
+        if warmed.is_multiple_of(512) {
+            log(&format!("hint prefetch warmed={warmed}"));
+        }
+    }
+    Ok(warmed)
+}
+
+/// The prefault worklist: every hinted slot as (guest address, chunk hash),
+/// mapping slots to addresses through the VMAs (the serve loop's slot
+/// arithmetic in reverse). Slots no VMA maps are skipped — with the whole
+/// block registered that is none of them.
+fn prefault_slots(vmas: &[Vma], blk: &BlockManifest, bitmap: &[u8]) -> Vec<(u64, Hash)> {
+    let zero = zero_chunk_hash();
+    let mut out = Vec::new();
+    for (slot, h) in blk.page_hashes.iter().enumerate() {
+        let hinted = match bitmap.get(slot / 8) {
+            Some(b) => b >> (slot % 8) & 1 == 1,
+            None => false,
+        };
+        if *h == zero || !hinted {
+            continue;
+        }
+        let file_off = slot as u64 * PAGE_SIZE;
+        let Some(vma) = vmas
+            .iter()
+            .find(|v| file_off >= v.file_off && file_off < v.file_off + (v.end - v.start))
+        else {
+            continue;
+        };
+        out.push((vma.start + (file_off - vma.file_off), *h));
+    }
+    out
+}
+
+/// Push a prefault worklist into guest RAM: per-page UFFDIO_COPYs through a
+/// dup of the registered uffd. EEXIST = a fault already materialized the
+/// page — skip. Any other failure stops the walk: the fault path stays the
+/// correctness owner, a prefault gap just faults later (a hint is an
+/// optimization, never a correctness oracle). pub(crate): the FC serve's
+/// prefault thread runs the same loop over its region-mapped worklist.
+pub(crate) fn prefault_copy_slots(
+    uffd: RawFd,
+    slots: &[(u64, Hash)],
+    chunks: &SharedChunks,
+    log: &mut dyn FnMut(&str),
+) {
+    let mut copied = 0u64;
+    for (addr, h) in slots {
+        let chunk = match chunks.lock().unwrap().chunk(h) {
+            Ok(c) => c,
+            Err(e) => {
+                log(&format!("prefault: chunk {h}: {e}"));
+                return;
+            }
+        };
+        if chunk.len() != 8 + PAGE_SIZE as usize {
+            log(&format!("prefault: chunk {h}: stored length is not one page"));
+            return;
+        }
+        // uffdio_copy { dst, src, len: 4096, mode: 0, copy: 0 }
+        let mut req = [0u8; 40];
+        req[0..8].copy_from_slice(&addr.to_ne_bytes());
+        req[8..16].copy_from_slice(&(chunk[8..].as_ptr() as u64).to_ne_bytes());
+        req[16..24].copy_from_slice(&PAGE_SIZE.to_ne_bytes());
+        match ioctl_full(uffd, UFFDIO_COPY, req.as_mut_ptr() as usize) {
+            Ok(_) => copied += 1,
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(e) => {
+                log(&format!("prefault: UFFDIO_COPY {addr:#x}: {e}"));
+                return;
+            }
+        }
+    }
+    log(&format!("prefault: copied {copied} of {} hinted slots", slots.len()));
 }
 
 // -- QMP + orchestration ---------------------------------------------------------------
@@ -899,10 +1229,38 @@ pub fn spawn_qemu(argv: &[String]) -> Result<Child> {
         .map_err(|e| err(format!("spawn {}: {e}", argv[0])))
 }
 
+/// Phase 11 serve options (Design items 4+5) for `serve_child`.
+pub struct ServeChildOpts {
+    /// Fill-extent cap in pages; 0 = per-page fills (the 9b behavior
+    /// bit-for-bit).
+    pub readahead: usize,
+    /// A validated thint record (memsnap::load_thint's output) to prefetch:
+    /// the lazy block's hinted slots resolve through the shared ChunkSource
+    /// in ascending slot order, warming the store in bulk under --fetch.
+    pub hints: Option<Thint>,
+    /// Additionally UFFDIO_COPY the hinted slots into guest RAM once the
+    /// registration is live and the ready file is written (default off:
+    /// the light-child memory model is a feature; the gate reports the RSS
+    /// delta openly).
+    pub prefault: bool,
+}
+
+/// What a completed serve produced: the fault stats plus the touched-set
+/// (Phase 11) — the CLI writes it as the thint record (write_thint) and
+/// prints TOUCHED.
+pub struct ServeOutcome {
+    pub stats: ServeStats,
+    pub touched: TouchedSet,
+}
+
 /// The full serve flow: spawn → wait load → discover → inject → clawback →
 /// ready → serve. Any failure kills the child and returns Err. Chunk
 /// resolution rides the shared `chunks` resolver (Phase 9.7): the serve
 /// thread and clawback serialize on its mutex, one MemStore writer.
+/// Phase 11: faults fill same-class extents (`opts.readahead`), every
+/// COPY-served slot is recorded in the touched-set returned at exit, and a
+/// `--hints` record spawns a prefetch thread (store warming from the start;
+/// the prefault half waits for the ready signal below).
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child(
     manifest: &Manifest,
@@ -912,14 +1270,20 @@ pub fn serve_child(
     ready_file: &Path,
     qemu_argv: &[String],
     chunks: SharedChunks,
+    opts: &ServeChildOpts,
     log: &mut dyn FnMut(&str),
-) -> Result<ServeStats> {
+) -> Result<ServeOutcome> {
     let Some(blk) = manifest.blocks.iter().find(|b| b.name == lazy_block) else {
         return Err(err(format!(
             "lazy ramblock '{}' not in the manifest",
             String::from_utf8_lossy(lazy_block)
         )));
     };
+    let blk_index = manifest
+        .blocks
+        .iter()
+        .position(|b| b.name == lazy_block)
+        .expect("found above");
     let blk = blk.clone();
     let used_length = blk.used_length;
     let mut child = spawn_qemu(qemu_argv)?;
@@ -929,6 +1293,49 @@ pub fn serve_child(
         let _ = child.wait();
         e
     };
+
+    // Phase 11: the touched-set recorder (marked by the serve thread, read
+    // here after the child's exit — no new faults can exist once the mm is
+    // gone; an in-flight fault's bit is a one-page race on a hint, benign).
+    let touched = Arc::new(Mutex::new(TouchedSet::new(manifest)));
+
+    // The hint prefetch needs no uffd — start it now so a bulk warm rides
+    // the child's boot and the incoming load. The prefault half blocks on
+    // the channel until registration is live AND the ready file is written.
+    let mut prefault_tx: Option<mpsc::Sender<(RawFd, Vec<Vma>)>> = None;
+    if let Some(hints) = &opts.hints {
+        if let Some(tb) = hints.blocks.iter().find(|b| b.name == lazy_block) {
+            let pf_chunks = Arc::clone(&chunks);
+            let pf_blk = blk.clone();
+            let pf_bitmap = tb.bitmap.clone();
+            let do_prefault = opts.prefault;
+            let (tx, rx) = mpsc::channel::<(RawFd, Vec<Vma>)>();
+            if do_prefault {
+                prefault_tx = Some(tx);
+            }
+            std::thread::spawn(move || {
+                let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
+                match prefetch_hints(&pf_chunks, &pf_blk, &pf_bitmap, &mut plog) {
+                    Ok(n) => plog(&format!("hint prefetch resolved {n} slots")),
+                    // A hint is an optimization: the fault path re-hits any
+                    // real failure loudly, so a stopped prefetch just logs.
+                    Err(e) => {
+                        plog(&format!("hint prefetch stopped: {e}"));
+                        return;
+                    }
+                }
+                if !do_prefault {
+                    return;
+                }
+                let Ok((uffd, vmas)) = rx.recv() else {
+                    return; // the serve failed before ready; nothing to prefault
+                };
+                let slots = prefault_slots(&vmas, &pf_blk, &pf_bitmap);
+                prefault_copy_slots(uffd, &slots, &pf_chunks, &mut plog);
+                unsafe { libc::close(uffd) };
+            });
+        }
+    }
 
     // The child boots with `-incoming defer`: machine init runs but the
     // migration load waits for our QMP migrate-incoming. Registration is
@@ -970,25 +1377,28 @@ pub fn serve_child(
     let uffd_file = unsafe { std::fs::File::from_raw_fd(uffd_raw) };
 
     // Start serving now: the incoming load itself faults on pc.ram (device
-    // post_loads reading guest RAM) and those pages must come from us.
+    // post_loads reading guest RAM) and those pages must come from us. The
+    // loop publishes its stats live (it never returns — the uffd read does
+    // not observe the child's exit), so stats_arc is always current.
     let stats_arc = std::sync::Arc::new(std::sync::Mutex::new(ServeStats::default()));
-    let stats_thr = std::sync::Arc::clone(&stats_arc);
     let loop_res = std::sync::Arc::new(std::sync::Mutex::new(None));
     let loop_res_thr = std::sync::Arc::clone(&loop_res);
     let loop_blk = blk.clone();
     let loop_vmas = vmas.clone();
     let loop_chunks = Arc::clone(&chunks);
     let loop_uffd = uffd_file.as_raw_fd();
+    let loop_opts = ServeLoopOpts {
+        readahead: opts.readahead,
+        touched: Some((Arc::clone(&touched), blk_index)),
+        live_stats: Some(std::sync::Arc::clone(&stats_arc)),
+    };
     std::thread::spawn(move || {
-        let r = serve_loop(loop_uffd, &loop_vmas, &loop_blk, &loop_chunks, &mut |line| {
+        let r = serve_loop_ext(loop_uffd, &loop_vmas, &loop_blk, &loop_chunks, &loop_opts, &mut |line| {
             eprintln!("memsnap serve: {line}");
         });
-        match r {
-            Ok(st) => *stats_thr.lock().unwrap() = st,
-            Err(e) => {
-                eprintln!("memsnap serve: serve loop failed: {e}");
-                *loop_res_thr.lock().unwrap() = Some(e.to_string());
-            }
+        if let Err(e) = r {
+            eprintln!("memsnap serve: serve loop failed: {e}");
+            *loop_res_thr.lock().unwrap() = Some(e.to_string());
         }
     });
 
@@ -1039,16 +1449,34 @@ pub fn serve_child(
         return Err(fail(err(format!("write ready file: {e}")), &mut child));
     }
 
+    // Registration is live and the ready file is written: hand the prefault
+    // thread a dup of the uffd (the serve thread owns the original) and the
+    // VMA table. A dead receiver just closes the dup.
+    if let Some(tx) = prefault_tx.take() {
+        let dup = unsafe { libc::dup(loop_uffd) };
+        if dup < 0 {
+            log(&format!(
+                "prefault: dup uffd: {}",
+                std::io::Error::last_os_error()
+            ));
+        } else if tx.send((dup, vmas.clone())).is_err() {
+            unsafe { libc::close(dup) };
+        }
+    }
+
     // The uffd read does NOT observe the child's exit (verified in the
-    // hermetic test: read stays blocked with no mm left to fault). The loop
-    // rides process teardown; stats are the gate's laziness measurement and
-    // ride the periodic log lines plus this snapshot.
+    // hermetic test: read stays blocked with no mm left to fault), so the
+    // loop thread is abandoned as in 9b — but its ServeStats ride the live
+    // snapshot, so the exit SERVED line is exact to the last served fault
+    // (Gate 11 finding: without it the line printed zeros — the 9b/9.7
+    // gates only ever grepped the periodic progress lines).
     let _ = child.wait();
     log(&format!("child {pid} exited"));
     if let Some(e) = loop_res.lock().unwrap().take() {
         return Err(err(format!("serve loop failed: {e}")));
     }
     let stats = stats_arc.lock().unwrap().clone();
-    Ok(stats)
+    let touched = touched.lock().unwrap().clone();
+    Ok(ServeOutcome { stats, touched })
 }
 

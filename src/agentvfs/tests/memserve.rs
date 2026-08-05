@@ -824,3 +824,572 @@ fn serve_loop_fetches_on_fault() {
     }
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Phase 11: fault readahead (Design item 5) and the touched-set / thint
+// prefetch (Design item 4) — spec docs/superpowers/specs/
+// 2026-08-04-agentvfs-phase11-memsnap-latency-design.md
+// ---------------------------------------------------------------------------
+
+use std::sync::Mutex;
+
+use agentvfs::memsnap::load_thint;
+use agentvfs::memserve::{
+    prefetch_hints, serve_loop_ext, slot_run, write_thint, ServeLoopOpts, ServeStats, TouchedSet,
+};
+
+/// Register uffd MISSING on [base, base+len): the hermetic half of the 9b
+/// design (same machinery as the injected registration, minus ptrace).
+fn register_uffd_missing(base: u64, len: u64) -> RawFd {
+    let devfd = unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    assert!(devfd >= 0);
+    let uffd = unsafe { libc::ioctl(devfd, 0xAA00, 0) };
+    assert!(uffd >= 0, "USERFAULTFD_IOC_NEW: {}", std::io::Error::last_os_error());
+    unsafe { libc::close(devfd) };
+    let mut api = [0u8; 24];
+    api[..8].copy_from_slice(&0xAAu64.to_ne_bytes());
+    let r = unsafe { libc::ioctl(uffd, 0xC018_AA3F, api.as_mut_ptr()) };
+    assert_eq!(r, 0, "UFFDIO_API: {}", std::io::Error::last_os_error());
+    let mut reg = [0u8; 32];
+    reg[0..8].copy_from_slice(&base.to_ne_bytes());
+    reg[8..16].copy_from_slice(&len.to_ne_bytes());
+    reg[16..24].copy_from_slice(&1u64.to_ne_bytes());
+    let r = unsafe { libc::ioctl(uffd, 0xC020_AA00, reg.as_mut_ptr()) };
+    assert_eq!(r, 0, "UFFDIO_REGISTER: {}", std::io::Error::last_os_error());
+    uffd
+}
+
+/// A one-block pc.ram manifest from fill bytes: 0 = a zero slot, anything
+/// else a chunk of that fill — contiguous non-zero runs for the readahead
+/// tests.
+fn extent_fixture(fills: &[u8]) -> (tempfile::TempDir, Hash, Manifest) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let mut page_hashes = Vec::new();
+    for &f in fills {
+        if f == 0 {
+            page_hashes.push(zero_chunk_hash());
+        } else {
+            page_hashes.push(store.write_record(b"chunk", &chunk_body(f)).expect("chunk"));
+        }
+    }
+    let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
+        prefix: Vec::new(),
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![BlockManifest {
+            name: b"pc.ram".to_vec(),
+            used_length: (fills.len() * PAGE) as u64,
+            page_hashes,
+        }],
+        tail_hash: ZERO_HASH,
+        branch: "main".to_string(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&m).expect("encode");
+    let mh = store.write_record(b"mman", &mbody).expect("mman");
+    store.commit().expect("commit");
+    (dir, mh, m)
+}
+
+/// mincore presence bits (1 = the page is materialized).
+fn presence(p: *mut u8, npages: usize) -> Vec<u8> {
+    let mut present = vec![0u8; npages];
+    let r = unsafe { libc::mincore(p as *mut libc::c_void, npages * PAGE, present.as_mut_ptr()) };
+    assert_eq!(r, 0, "mincore: {}", std::io::Error::last_os_error());
+    present.into_iter().map(|b| b & 1).collect()
+}
+
+#[test]
+fn slot_run_bounds_and_breaks() {
+    let (h1, h2, h3) = (Hash([1u8; 32]), Hash([2u8; 32]), Hash([3u8; 32]));
+    let zero = zero_chunk_hash();
+    // slots: [A, B, zero, C, C, C]
+    let blk = BlockManifest {
+        name: b"pc.ram".to_vec(),
+        used_length: (6 * PAGE) as u64,
+        page_hashes: vec![h1, h2, zero, h3, h3, h3],
+    };
+    let vma = agentvfs::memserve::Vma {
+        start: 0x1000_0000,
+        end: 0x1000_0000 + 6 * PAGE as u64,
+        file_off: 0,
+    };
+    // contiguous non-zero, broken by the zero slot at 2
+    assert_eq!(slot_run(&blk, &vma, 0, 32), 2);
+    // from 3: runs to the block end
+    assert_eq!(slot_run(&blk, &vma, 3, 32), 3);
+    // the cap truncates
+    assert_eq!(slot_run(&blk, &vma, 3, 2), 2);
+    // 0 = exactly the faulting page (the 9b behavior)
+    assert_eq!(slot_run(&blk, &vma, 0, 0), 1);
+    assert_eq!(slot_run(&blk, &vma, 3, 0), 1);
+    // the zero class coalesces too, broken by the non-zero slot at 3
+    assert_eq!(slot_run(&blk, &vma, 2, 32), 1);
+    // the VMA end bounds the run (a 5-page VMA over the 6-page block)
+    let short = agentvfs::memserve::Vma {
+        end: 0x1000_0000 + 5 * PAGE as u64,
+        ..vma
+    };
+    assert_eq!(slot_run(&blk, &short, 3, 32), 2);
+    // a nonzero file_off shifts the slots; the bounds follow the mapping
+    let off = agentvfs::memserve::Vma {
+        start: 0x1000_0000,
+        end: 0x1000_0000 + 4 * PAGE as u64,
+        file_off: 2 * PAGE as u64,
+    };
+    assert_eq!(slot_run(&blk, &off, 3, 32), 3); // slots 3,4,5, then the VMA end
+    assert_eq!(slot_run(&blk, &off, 5, 32), 1);
+}
+
+/// (b) + (e): a fault fills its whole contiguous non-zero extent in ONE
+/// UFFDIO_COPY; contiguous zero slots coalesce into ONE UFFDIO_ZEROPAGE.
+/// (f) rides along: every extent slot is marked touched, zero slots never.
+#[test]
+fn serve_loop_readahead_fills_the_whole_extent() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // slots [0xAA, 0xBB, zero, zero]
+    let (dir, _mh, m) = extent_fixture(&[0xAA, 0xBB, 0, 0]);
+    let (fd, p) = memfd_page_array(4);
+    let uffd = register_uffd_missing(p as u64, 4 * PAGE as u64);
+    let vmas = vec![agentvfs::memserve::Vma {
+        start: p as u64,
+        end: p as u64 + 4 * PAGE as u64,
+        file_off: 0,
+    }];
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).unwrap()));
+    let touched = Arc::new(Mutex::new(TouchedSet::new(&m)));
+    let t_thr = Arc::clone(&touched);
+    let blk = m.blocks[0].clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_loop_ext(
+            uffd,
+            &vmas,
+            &blk,
+            &chunks,
+            &ServeLoopOpts {
+                readahead: 32,
+                touched: Some((t_thr, 0)),
+                live_stats: None,
+            },
+            &mut log,
+        )
+    });
+
+    let got = unsafe { std::slice::from_raw_parts(p, 4 * PAGE) };
+    assert_eq!(got[0], 0xAA, "the fault at page 0");
+    // The same ioctl filled page 1: present without ever faulting (a fault
+    // returns only after its fill landed, so this is not a race).
+    assert_eq!(presence(p, 4), vec![1, 1, 0, 0], "the extent populated 0-1");
+    assert_eq!(&got[PAGE..2 * PAGE], &page(0xBB)[..]);
+    // Both extent slots were marked at resolution, before the copy attempt.
+    {
+        let t = touched.lock().unwrap();
+        assert!(t.is_set(0, 0) && t.is_set(0, 1));
+        assert!(!t.is_set(0, 2) && !t.is_set(0, 3));
+    }
+    // The zero run coalesces: faulting page 2 zero-fills pages 2 and 3.
+    assert_eq!(got[2 * PAGE], 0);
+    assert_eq!(presence(p, 4), vec![1, 1, 1, 1], "one ZEROPAGE covered the run");
+    assert_eq!(got[3 * PAGE], 0);
+    // Zero-served slots are never recorded — nothing to prefetch for them.
+    {
+        let t = touched.lock().unwrap();
+        assert!(!t.is_set(0, 2) && !t.is_set(0, 3));
+        assert_eq!(t.count(), 2);
+    }
+
+    drop(serve); // blocked in read() by design; dies with the test process
+    unsafe {
+        libc::munmap(p as *mut libc::c_void, 4 * PAGE);
+        libc::close(fd);
+    }
+}
+
+/// Gate 11 finding: without a live snapshot the serve loop's final
+/// ServeStats never landed anywhere (the uffd read does not observe the
+/// child's exit, so the loop can never be joined for its return value) —
+/// the exit SERVED line printed zeros. With `live_stats` the snapshot is
+/// exact to the last served fault, with the blocking read unchanged.
+#[test]
+fn serve_loop_live_stats_are_exact_per_fault() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // slots [0xAA, 0xBB, zero, zero]
+    let (dir, _mh, m) = extent_fixture(&[0xAA, 0xBB, 0, 0]);
+    let (fd, p) = memfd_page_array(4);
+    let uffd = register_uffd_missing(p as u64, 4 * PAGE as u64);
+    let vmas = vec![agentvfs::memserve::Vma {
+        start: p as u64,
+        end: p as u64 + 4 * PAGE as u64,
+        file_off: 0,
+    }];
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).unwrap()));
+    let live = Arc::new(Mutex::new(ServeStats::default()));
+    let l_thr = Arc::clone(&live);
+    let blk = m.blocks[0].clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_loop_ext(
+            uffd,
+            &vmas,
+            &blk,
+            &chunks,
+            &ServeLoopOpts {
+                readahead: 32,
+                touched: None,
+                live_stats: Some(l_thr),
+            },
+            &mut log,
+        )
+    });
+
+    // one copy-class fault (fills pages 0-1) and one zero-class fault (2-3);
+    // the snapshot must reflect each fill as it lands
+    let got = unsafe { std::slice::from_raw_parts(p, 4 * PAGE) };
+    assert_eq!(got[0], 0xAA);
+    {
+        let s = live.lock().unwrap();
+        assert_eq!(s.faults, 1);
+        assert_eq!(s.pages_served, 2);
+        assert_eq!(s.bytes_served, 2 * PAGE as u64);
+        assert_eq!(s.extents_served, 1);
+    }
+    assert_eq!(got[2 * PAGE], 0);
+    {
+        let s = live.lock().unwrap();
+        assert_eq!(s.faults, 2);
+        assert_eq!(s.pages_served, 4);
+        assert_eq!(s.bytes_served, 4 * PAGE as u64);
+        assert_eq!(s.extents_served, 2); // one COPY extent + one ZEROPAGE extent
+    }
+
+    drop(serve); // blocked in read() by design; dies with the test process
+    unsafe {
+        libc::munmap(p as *mut libc::c_void, 4 * PAGE);
+        libc::close(fd);
+    }
+}
+
+/// (c), partial: an already-present page inside the run stops the copy —
+/// the pages before it land, the present page is never overwritten, and
+/// the slots past it fault again on demand (kernel-guaranteed).
+#[test]
+fn serve_loop_readahead_partial_copy_stops_at_a_present_page() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // slots [0xAA, 0xBB, 0xCC, zero]: the extent from slot 0 wants 3 pages
+    let (dir, _mh, m) = extent_fixture(&[0xAA, 0xBB, 0xCC, 0]);
+    let (fd, p) = memfd_page_array(4);
+    // Page 1 is populated BEFORE registration (the machine-init shape the
+    // clawback owns): the extent's copy must stop there, not overwrite it.
+    unsafe { std::ptr::write_bytes(p.add(PAGE), 0x77, PAGE) };
+    let uffd = register_uffd_missing(p as u64, 4 * PAGE as u64);
+    let vmas = vec![agentvfs::memserve::Vma {
+        start: p as u64,
+        end: p as u64 + 4 * PAGE as u64,
+        file_off: 0,
+    }];
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).unwrap()));
+    let touched = Arc::new(Mutex::new(TouchedSet::new(&m)));
+    let t_thr = Arc::clone(&touched);
+    let blk = m.blocks[0].clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_loop_ext(
+            uffd,
+            &vmas,
+            &blk,
+            &chunks,
+            &ServeLoopOpts {
+                readahead: 32,
+                touched: Some((t_thr, 0)),
+                live_stats: None,
+            },
+            &mut log,
+        )
+    });
+
+    let got = unsafe { std::slice::from_raw_parts(p, 4 * PAGE) };
+    assert_eq!(got[0], 0xAA, "page 0 copied before the stop");
+    assert_eq!(got[PAGE], 0x77, "a present page is never overwritten");
+    assert_eq!(
+        presence(p, 4),
+        vec![1, 1, 0, 0],
+        "the partial copy stopped at the present page"
+    );
+    // Every slot of the extent was still marked at resolution — the
+    // partial copy's tail is populated, its faults never fire, so the
+    // resolution was its only record.
+    {
+        let t = touched.lock().unwrap();
+        assert!(t.is_set(0, 0) && t.is_set(0, 1) && t.is_set(0, 2));
+        assert!(!t.is_set(0, 3));
+    }
+    // The slot past the stop faults on demand and gets its own fill.
+    assert_eq!(got[2 * PAGE], 0xCC);
+    assert_eq!(presence(p, 4), vec![1, 1, 1, 0]);
+
+    drop(serve);
+    unsafe {
+        libc::munmap(p as *mut libc::c_void, 4 * PAGE);
+        libc::close(fd);
+    }
+}
+
+/// (c), EEXIST: the queued fault's extent starts at a page that was
+/// populated out-of-band between the fault and the fill — the whole extent
+/// is skipped, nothing copies, and (f) the touched bits still landed.
+#[test]
+fn serve_loop_readahead_eexist_skips_the_extent() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // slots [0xAA, 0xBB, zero, zero]
+    let (dir, _mh, m) = extent_fixture(&[0xAA, 0xBB, 0, 0]);
+    let (fd, p) = memfd_page_array(4);
+    // An unregistered second mapping of the same memfd: out-of-band writes
+    // populate the shared page cache without faulting.
+    let p2 = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    assert_ne!(p2, libc::MAP_FAILED);
+    let uffd = register_uffd_missing(p as u64, 4 * PAGE as u64);
+    // Queue a fault on page 0 with no serve running yet.
+    let pa = p as usize;
+    let reader = std::thread::spawn(move || unsafe { std::ptr::read_volatile(pa as *const u8) });
+    std::thread::sleep(std::time::Duration::from_millis(200)); // let the fault queue
+    // Populate page 0 out-of-band.
+    unsafe { std::ptr::write_bytes(p2, 0x55, PAGE) };
+    // NOW the serve starts: the queued fault's extent [0,1] starts at a
+    // present page → EEXIST → the whole extent is skipped.
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).unwrap()));
+    let touched = Arc::new(Mutex::new(TouchedSet::new(&m)));
+    let t_thr = Arc::clone(&touched);
+    let vmas = vec![agentvfs::memserve::Vma {
+        start: p as u64,
+        end: p as u64 + 4 * PAGE as u64,
+        file_off: 0,
+    }];
+    let blk = m.blocks[0].clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_loop_ext(
+            uffd,
+            &vmas,
+            &blk,
+            &chunks,
+            &ServeLoopOpts {
+                readahead: 32,
+                touched: Some((t_thr, 0)),
+                live_stats: None,
+            },
+            &mut log,
+        )
+    });
+    // The resolution marked every extent slot even though nothing copied.
+    let mut marked = false;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let t = touched.lock().unwrap();
+        if t.is_set(0, 0) && t.is_set(0, 1) {
+            marked = true;
+            break;
+        }
+    }
+    assert!(marked, "the queued fault was resolved (EEXIST still counts)");
+    // Page 0 kept the out-of-band content; page 1 was never filled.
+    assert_eq!(unsafe { std::ptr::read_volatile(p2 as *const u8) }, 0x55);
+    assert_eq!(presence(p, 4), vec![1, 0, 0, 0], "EEXIST skipped the whole extent");
+
+    // The reader stays blocked on its never-resolved fault; like the serve
+    // thread it holds no locks and dies with the test process.
+    drop(reader);
+    drop(serve);
+    unsafe {
+        libc::munmap(p as *mut libc::c_void, 4 * PAGE);
+        libc::munmap(p2, 4 * PAGE);
+        libc::close(fd);
+    }
+}
+
+/// (d): `--readahead 0` is today's exact per-page behavior.
+#[test]
+fn serve_loop_readahead_zero_is_one_page_per_fault() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // slots [0xAA, 0xBB, zero, zero]
+    let (dir, _mh, m) = extent_fixture(&[0xAA, 0xBB, 0, 0]);
+    let (fd, p) = memfd_page_array(4);
+    let uffd = register_uffd_missing(p as u64, 4 * PAGE as u64);
+    let vmas = vec![agentvfs::memserve::Vma {
+        start: p as u64,
+        end: p as u64 + 4 * PAGE as u64,
+        file_off: 0,
+    }];
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).unwrap()));
+    let blk = m.blocks[0].clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_loop_ext(uffd, &vmas, &blk, &chunks, &ServeLoopOpts::default(), &mut log)
+    });
+
+    let got = unsafe { std::slice::from_raw_parts(p, 4 * PAGE) };
+    assert_eq!(got[0], 0xAA);
+    assert_eq!(presence(p, 4), vec![1, 0, 0, 0], "no readahead past the fault");
+    assert_eq!(got[PAGE], 0xBB, "page 1 faults in on its own");
+    assert_eq!(presence(p, 4), vec![1, 1, 0, 0]);
+    // zero slots are one ZEROPAGE per fault too
+    assert_eq!(got[2 * PAGE], 0);
+    assert_eq!(presence(p, 4), vec![1, 1, 1, 0]);
+
+    drop(serve);
+    unsafe {
+        libc::munmap(p as *mut libc::c_void, 4 * PAGE);
+        libc::close(fd);
+    }
+}
+
+/// (f): the exit-path record — encode + write + commit through the serve's
+/// own store handle (write_thint), loadable and bit-exact for a reader.
+#[test]
+fn serve_loop_touched_record_is_written_and_loadable() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // slots [0xAA, 0xBB, zero, zero]
+    let (dir, mh, m) = extent_fixture(&[0xAA, 0xBB, 0, 0]);
+    let (fd, p) = memfd_page_array(4);
+    let uffd = register_uffd_missing(p as u64, 4 * PAGE as u64);
+    let vmas = vec![agentvfs::memserve::Vma {
+        start: p as u64,
+        end: p as u64 + 4 * PAGE as u64,
+        file_off: 0,
+    }];
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).unwrap()));
+    let chunks_cli = Arc::clone(&chunks);
+    let touched = Arc::new(Mutex::new(TouchedSet::new(&m)));
+    let t_thr = Arc::clone(&touched);
+    let blk = m.blocks[0].clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_loop_ext(
+            uffd,
+            &vmas,
+            &blk,
+            &chunks,
+            &ServeLoopOpts {
+                readahead: 32,
+                touched: Some((t_thr, 0)),
+                live_stats: None,
+            },
+            &mut log,
+        )
+    });
+
+    let got = unsafe { std::slice::from_raw_parts(p, 4 * PAGE) };
+    assert_eq!(got[0], 0xAA);
+    assert_eq!(got[2 * PAGE], 0, "a zero slot is served but never recorded");
+    let th = {
+        let t = touched.lock().unwrap();
+        write_thint(&chunks_cli, &m, &mh, &t).expect("write thint")
+    };
+    let check = MemStore::open(dir.path()).unwrap();
+    let loaded = load_thint(&check, &th, &mh, &m).expect("load");
+    assert_eq!(loaded.manifest, mh);
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].name, b"pc.ram");
+    assert_eq!(loaded.blocks[0].bitmap, vec![0b0000_0011u8]); // slots 0,1
+
+    drop(serve);
+    unsafe {
+        libc::munmap(p as *mut libc::c_void, 4 * PAGE);
+        libc::close(fd);
+    }
+}
+
+/// (g): a hints walk over a FetchingChunks-backed store warms it in bulk —
+/// the first miss rides the existing coalesced window fetch.
+#[test]
+fn prefetch_hints_warms_the_store_in_bulk() {
+    let (origin, mh, _m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (src, calls) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let calls_prefix = calls.load(Ordering::Relaxed);
+    let (ha, hb, hc) = chunk_hashes(&m);
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+    // The recording serve's touched-set: pc.ram slots 0 and 300.
+    let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
+    bitmap[0] |= 1;
+    bitmap[300 / 8] |= 1 << (300 % 8);
+    let warmed = prefetch_hints(&chunks, &m.blocks[0], &bitmap, &mut |_| {}).expect("prefetch");
+    assert_eq!(warmed, 2);
+    // The first miss's coalesced fetch adopted the whole artifact-order run
+    // [AA, BB, CC] in one GET; the second hinted slot resolved locally.
+    assert_eq!(calls.load(Ordering::Relaxed) - calls_prefix, 1);
+    let (rec, _, bat, _) = stats.snapshot();
+    assert_eq!((rec, bat), (3, 1));
+    let check = MemStore::open(target.path()).unwrap();
+    for h in [ha, hb, hc] {
+        assert!(check.contains(&h), "the hinted fetch adopted {h}");
+    }
+}
+
+/// (h): hints recorded against another manifest are a loud error.
+#[test]
+fn hints_recorded_against_another_manifest_are_rejected() {
+    let (_dir, _store, mh, m) = fixture();
+    // A second, different manifest in the same store.
+    let mut m2 = m.clone();
+    m2.section_id += 1;
+    let mh2 = {
+        let mut s = MemStore::open(_dir.path()).unwrap();
+        let h = s
+            .write_record(b"mman", &encode_manifest(&m2).unwrap())
+            .unwrap();
+        s.commit().unwrap();
+        h
+    };
+    // The first serve's touched-set, written as its exit record.
+    let mut touched = TouchedSet::new(&m);
+    touched.mark(0, 0);
+    touched.mark(0, 2);
+    let th = {
+        let chunks = shared_chunks(LocalChunks::new(MemStore::open(_dir.path()).unwrap()));
+        write_thint(&chunks, &m, &mh, &touched).expect("write thint")
+    };
+    let store = MemStore::open(_dir.path()).unwrap();
+    // Serving the second manifest with the first's hints: loud, never a
+    // silently wrong prefetch.
+    let e = load_thint(&store, &th, &mh2, &m2).expect_err("mismatch must fail");
+    assert!(e.to_string().contains("thint"), "{e}");
+    // Against its own manifest the record loads.
+    let t = load_thint(&store, &th, &mh, &m).expect("loads");
+    assert_eq!(t.blocks[0].bitmap[0] & 0b101, 0b101);
+}

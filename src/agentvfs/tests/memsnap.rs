@@ -879,3 +879,411 @@ fn fetch_over_http_range_server_cold_and_warm() {
     assert_eq!(stats.already_present, 3); // A9, C4, tail
     assert!(stats.bytes_fetched < 20_000);
 }
+
+// ---------------------------------------------------------------------------
+// Phase 11: streaming split (stdin) + parallel hashing (Design items 1 & 2)
+// ---------------------------------------------------------------------------
+
+use agentvfs::memsnap::split_stream_with;
+
+fn split_n(dir: &std::path::Path, stream: &[u8], threads: usize) -> Hash {
+    let mut mem = MemStore::open(dir).expect("MemStore::open");
+    let mut cursor = std::io::Cursor::new(stream);
+    split_stream_with(&mut cursor, &mut mem, threads).expect("split")
+}
+
+/// A richer stream for the pool: two blocks, 19 non-zero pages, ZERO
+/// records, omitted slots, a duplicate slot across sections, and CONTINUE
+/// records persisting across the section boundary (cur_block survives).
+fn pool_test_stream(root: &Hash) -> Vec<u8> {
+    let mut s = stream_header();
+    s.extend_from_slice(&ram_start(&[(BLOCK, 32 * PAGE_SIZE), (b"pc.ram2", 8 * PAGE_SIZE)]));
+    let mut part = Vec::new();
+    for i in 0..12u64 {
+        part.push(Rec::Page { block: BLOCK, off: i * PAGE_SIZE, fill: (i as u8) + 1 });
+    }
+    part.push(Rec::Zero { block: BLOCK, off: 20 * PAGE_SIZE });
+    part.push(Rec::Page { block: b"pc.ram2", off: 0, fill: 0x51 });
+    part.push(page_record_continue(PAGE_SIZE, 0x52)); // pc.ram2 slot 1
+    s.extend_from_slice(&ram_section(0x02, &part));
+    s.extend_from_slice(&ram_section(
+        0x03,
+        &[
+            page_record_continue(2 * PAGE_SIZE, 0x53), // cross-section: still pc.ram2
+            Rec::Page { block: BLOCK, off: 16 * PAGE_SIZE, fill: 0xA0 },
+            page_record_continue(17 * PAGE_SIZE, 0xA1), // pc.ram slot 17
+            Rec::Page { block: BLOCK, off: 0, fill: 0xEE }, // duplicate slot 0: last wins
+            Rec::Zero { block: BLOCK, off: 21 * PAGE_SIZE },
+            Rec::Page { block: b"pc.ram2", off: 7 * PAGE_SIZE, fill: 0x57 },
+        ],
+    ));
+    s.extend_from_slice(&device_tail("main", root));
+    s
+}
+
+#[test]
+fn parallel_split_is_byte_identical_to_sequential() {
+    let root = fs_root();
+    let stream = pool_test_stream(&root);
+
+    // N=1 (the original code path) is the reference; N in {2,4,8} must
+    // produce the identical manifest hash — the manifest is a function of
+    // the stream, not of the pool width or completion order.
+    let (dir1, _f1) = store();
+    let m1 = split_n(dir1.path(), &stream, 1);
+    let mem1 = MemStore::open(dir1.path()).expect("reopen");
+    let mut join1 = Vec::new();
+    join_stream(&mem1, &m1, &mut join1).expect("join reference");
+
+    for n in [2usize, 4, 8] {
+        let (dir, _f) = store();
+        let mn = split_n(dir.path(), &stream, n);
+        assert_eq!(m1, mn, "manifest differs at --hash-threads {n}");
+        // Restored page content is identical too: full join bytes match.
+        let mem = MemStore::open(dir.path()).expect("reopen");
+        let mut joinn = Vec::new();
+        join_stream(&mem, &mn, &mut joinn).expect("join");
+        assert_eq!(join1, joinn, "restored stream differs at --hash-threads {n}");
+    }
+
+    // Content spot-check on the pool's trickiest slot: the cross-section
+    // duplicate keeps its last write.
+    let m = decode_manifest(&mem1.read_record(MMAN_TAG, &m1).expect("mman")).expect("decode");
+    let c0 = mem1
+        .read_record(CHUNK_TAG, &m.blocks[0].page_hashes[0])
+        .expect("slot 0 chunk");
+    assert!(c0[8..].iter().all(|b| *b == 0xEE), "duplicate slot: last write wins");
+}
+
+#[test]
+fn parallel_split_duplicate_slots_stay_last_writer_wins() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let mut s = stream_header();
+    s.extend_from_slice(&ram_start(&[(BLOCK, 4 * PAGE_SIZE)]));
+    // Slot 0 written three times across a section boundary; slot 1 page then
+    // ZERO (zero wins); slot 2 ZERO then page (page wins). The pool must
+    // apply every assignment in parse order, not completion order — zeros
+    // carry a seq precisely for this.
+    s.extend_from_slice(&ram_section(
+        0x02,
+        &[
+            Rec::Page { block: BLOCK, off: 0, fill: 0x01 },
+            Rec::Page { block: BLOCK, off: PAGE_SIZE, fill: 0x11 },
+            Rec::Zero { block: BLOCK, off: 2 * PAGE_SIZE },
+        ],
+    ));
+    s.extend_from_slice(&ram_section(
+        0x03,
+        &[
+            page_record_continue(0, 0x02), // slot 0 again, cross-section CONTINUE
+            Rec::Zero { block: BLOCK, off: PAGE_SIZE }, // slot 1: trailing ZERO wins
+            Rec::Page { block: BLOCK, off: 2 * PAGE_SIZE, fill: 0x22 }, // slot 2: page wins
+            Rec::Page { block: BLOCK, off: 0, fill: 0x03 }, // slot 0 final
+        ],
+    ));
+    s.extend_from_slice(&device_tail("main", &root));
+
+    let m4 = split_n(dir.path(), &s, 4);
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let m = decode_manifest(&mem.read_record(MMAN_TAG, &m4).expect("mman")).expect("decode");
+    let slots = &m.blocks[0].page_hashes;
+    let chunk = |h: &Hash| mem.read_record(CHUNK_TAG, h).expect("chunk");
+    assert!(
+        chunk(&slots[0])[8..].iter().all(|b| *b == 0x03),
+        "slot 0: last of three writes"
+    );
+    assert_eq!(slots[1], zero_chunk_hash(), "slot 1: trailing ZERO record wins");
+    assert!(
+        chunk(&slots[2])[8..].iter().all(|b| *b == 0x22),
+        "slot 2: page after ZERO wins"
+    );
+
+    // Identical to the sequential split's manifest.
+    let (dir1, _f1) = store();
+    assert_eq!(split_n(dir1.path(), &s, 1), m4);
+}
+
+#[test]
+fn split_from_stdin_matches_split_from_file() {
+    let root = fs_root();
+    let stream = pool_test_stream(&root);
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+
+    // Reference: the library split.
+    let (refdir, _f) = store();
+    let mref = split(refdir.path(), &stream);
+
+    let work = tempfile::tempdir().expect("tempdir");
+    let stream_path = work.path().join("vmstate");
+    std::fs::write(&stream_path, &stream).expect("write stream");
+
+    // File input (also exercises the CLI's --hash-threads parsing).
+    let store_a = target_store();
+    let out = std::process::Command::new(bin)
+        .args(["split", "--hash-threads", "4"])
+        .arg(&stream_path)
+        .arg(store_a.path())
+        .output()
+        .expect("run memsnap split (file)");
+    assert!(
+        out.status.success(),
+        "file split: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let from_file = String::from_utf8(out.stdout).expect("utf8").trim().to_string();
+
+    // Stdin through a real pipe — a blocking source, not a redirected file:
+    // read_exact loops over short reads, and the tail drain sees EOF only
+    // when the write end closes. The stream (~80 KiB) exceeds the pipe
+    // buffer, so the child genuinely parses while we write.
+    let store_b = target_store();
+    let mut child = std::process::Command::new(bin)
+        .args(["split", "--hash-threads", "4", "-"])
+        .arg(store_b.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn memsnap split (stdin)");
+    {
+        let mut w = child.stdin.take().expect("stdin pipe");
+        w.write_all(&stream).expect("feed stdin");
+    } // close stdin so the tail drain sees EOF
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "stdin split: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let from_stdin = String::from_utf8(out.stdout).expect("utf8").trim().to_string();
+
+    assert_eq!(from_file, from_stdin, "stdin split must equal file split");
+    assert_eq!(from_stdin, hash_to_hex(&mref), "and both equal the library split");
+}
+
+#[test]
+fn parallel_split_zero_heavy_stays_zero_growth() {
+    // 64 slots, 3 non-zero pages: every zero slot (ZERO records, omitted
+    // slots, and a zero-content PAGE record alike) names the one shared
+    // zero chunk — the pool must not grow the store per slot.
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let mut s = stream_header();
+    s.extend_from_slice(&ram_start(&[(BLOCK, 64 * PAGE_SIZE)]));
+    s.extend_from_slice(&ram_section(
+        0x03,
+        &[
+            Rec::Zero { block: BLOCK, off: 0 },
+            Rec::Page { block: BLOCK, off: 7 * PAGE_SIZE, fill: 0xA7 },
+            Rec::Zero { block: BLOCK, off: 8 * PAGE_SIZE },
+            Rec::Page { block: BLOCK, off: 9 * PAGE_SIZE, fill: 0x00 }, // zero content, PAGE framing
+            Rec::Page { block: BLOCK, off: 40 * PAGE_SIZE, fill: 0xB0 },
+            Rec::Page { block: BLOCK, off: 63 * PAGE_SIZE, fill: 0xC7 },
+        ],
+    ));
+    s.extend_from_slice(&device_tail("main", &root));
+
+    let m = split_n(dir.path(), &s, 4);
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let len1 = mem.mem_len();
+    // zero chunk + 3 page chunks + mtail + mman: far below one chunk record
+    // per slot (64 × CHUNK_RECORD_LEN ≈ 258 KiB).
+    assert!(
+        len1 < 16 * CHUNK_RECORD_LEN,
+        "zero-heavy split grew the store to {len1} bytes"
+    );
+    let dec = decode_manifest(&mem.read_record(MMAN_TAG, &m).expect("mman")).expect("decode");
+    assert_eq!(dec.blocks[0].page_hashes.len(), 64);
+    let zero = zero_chunk_hash();
+    assert_eq!(
+        dec.blocks[0].page_hashes.iter().filter(|h| **h != zero).count(),
+        3,
+        "the zero-content PAGE record collapses to the shared chunk too"
+    );
+    drop(mem);
+
+    // An identical re-split appends nothing (dedup is pool-width
+    // independent), and the manifest matches the sequential split.
+    let m2 = split_n(dir.path(), &s, 4);
+    let len2 = MemStore::open(dir.path()).expect("reopen").mem_len();
+    assert_eq!(m, m2);
+    assert_eq!(len1, len2, "identical re-split appends nothing");
+    let (dir1, _f1) = store();
+    assert_eq!(split_n(dir1.path(), &s, 1), m);
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 11: the thint (touched-set) codec + the serve-side hints loader
+// (Design item 4 — spec docs/superpowers/specs/
+// 2026-08-04-agentvfs-phase11-memsnap-latency-design.md)
+// ---------------------------------------------------------------------------
+
+use agentvfs::memsnap::{decode_thint, encode_thint, load_thint, THINT_TAG};
+use agentvfs::memsnap::{adopt_thint_record, export_thint_record};
+
+/// A two-block manifest (7 slots + 1 slot) and a stand-in manifest hash;
+/// the thint codec names blocks and bitmaps, so only the geometry matters.
+fn thint_fixture() -> (Hash, Manifest) {
+    let h = Hash([7u8; 32]);
+    let m = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
+        prefix: Vec::new(),
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![
+            BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: 7 * PAGE_SIZE,
+                page_hashes: vec![h; 7],
+            },
+            BlockManifest {
+                name: b"dev.rom".to_vec(),
+                used_length: PAGE_SIZE,
+                page_hashes: vec![h],
+            },
+        ],
+        tail_hash: ZERO_HASH,
+        branch: "main".to_string(),
+        fs_root: ZERO_HASH,
+    };
+    (object_hash(MMAN_TAG, b"thint fixture manifest"), m)
+}
+
+#[test]
+fn thint_codec_round_trip() {
+    let (mh, m) = thint_fixture();
+    let bitmaps = vec![vec![0b0101_1011u8], vec![0x01]];
+    let body = encode_thint(&mh, &m, &bitmaps).expect("encode");
+    let t = decode_thint(&body).expect("decode");
+    assert_eq!(t.manifest, mh);
+    assert_eq!(t.blocks.len(), 2);
+    assert_eq!(t.blocks[0].name, b"pc.ram");
+    assert_eq!(t.blocks[0].bitmap, bitmaps[0]);
+    assert_eq!(t.blocks[1].name, b"dev.rom");
+    assert_eq!(t.blocks[1].bitmap, bitmaps[1]);
+}
+
+#[test]
+fn thint_encode_validates_geometry() {
+    let (mh, m) = thint_fixture();
+    // bitmap count must equal the manifest's block count
+    assert!(encode_thint(&mh, &m, &[vec![0u8]]).is_err());
+    // each bitmap is ceil(page_count/8) bytes (block 0: 7 slots -> 1 byte)
+    assert!(encode_thint(&mh, &m, &[vec![0u8; 2], vec![0u8]]).is_err());
+}
+
+#[test]
+fn thint_decode_is_strict() {
+    let (mh, m) = thint_fixture();
+    let body = encode_thint(&mh, &m, &[vec![0xA5], vec![0x01]]).expect("encode");
+    // Trailing bytes rejected — the manifest codec's discipline: no
+    // in-place extension, a format change is a new record.
+    let mut trailing = body.clone();
+    trailing.push(0);
+    assert!(decode_thint(&trailing).is_err());
+    // A declared block_count running past the body.
+    let mut bad = body.clone();
+    bad[32..36].copy_from_slice(&99u32.to_le_bytes());
+    assert!(decode_thint(&bad).is_err());
+    // A truncated tail (the last block's bitmap cut short).
+    assert!(decode_thint(&body[..body.len() - 1]).is_err());
+    // A bitmap_len lying past the body. Layout: 32 hash ‖ 4 count ‖
+    // 1 name_len ‖ 6 "pc.ram" ‖ 4 bitmap_len at offset 43.
+    let mut bad = body.clone();
+    bad[43..47].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_thint(&bad).is_err());
+}
+
+#[test]
+fn load_thint_pins_the_record_to_the_served_manifest() {
+    let (mh, m) = thint_fixture();
+    let dir = target_store();
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let body = encode_thint(&mh, &m, &[vec![0x03], vec![0x01]]).expect("encode");
+    let th = store.write_record(THINT_TAG, &body).expect("write");
+    store.commit().expect("commit");
+
+    // Loads against the manifest it was recorded against.
+    let t = load_thint(&store, &th, &mh, &m).expect("loads");
+    assert_eq!(t.blocks[0].bitmap, vec![0x03]);
+
+    // Recorded against any other manifest: a loud error, never a silent
+    // wrong prefetch (P5's spirit).
+    let other = object_hash(MMAN_TAG, b"a different manifest");
+    let e = load_thint(&store, &th, &other, &m).expect_err("mismatch must fail");
+    assert!(e.to_string().contains("thint"), "{e}");
+
+    // A block the served manifest does not name.
+    let mut rogue = m.clone();
+    rogue.blocks[0].name = b"not.ram".to_vec();
+    let body = encode_thint(&mh, &rogue, &[vec![0x03], vec![0x01]]).expect("encode rogue");
+    let rh = store.write_record(THINT_TAG, &body).expect("write rogue");
+    assert!(load_thint(&store, &rh, &mh, &m).is_err());
+
+    // A bitmap whose length disagrees with the manifest's geometry.
+    let mut bigger = m.clone();
+    bigger.blocks[0].used_length = 9 * PAGE_SIZE;
+    bigger.blocks[0].page_hashes = vec![Hash([7u8; 32]); 9];
+    assert!(load_thint(&store, &th, &mh, &bigger).is_err());
+}
+
+/// Phase 11 R2 transport: the thint record's wire form crosses hosts as a
+/// plain file — `export_thint_record` out of the recording store,
+/// `adopt_thint_record` (the serve's --hints-file) into the fresh target
+/// store, then the usual load_thint pinning against the served manifest.
+#[test]
+fn thint_record_export_adopt_round_trip() {
+    let (mh, m) = thint_fixture();
+    let dir = target_store();
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let body = encode_thint(&mh, &m, &[vec![0x05], vec![0x01]]).expect("encode");
+    let th = store.write_record(THINT_TAG, &body).expect("write");
+    store.commit().expect("commit");
+
+    let mut wire = Vec::new();
+    let n = export_thint_record(&store, &th, &mut wire).expect("export");
+    assert_eq!(n as usize, wire.len());
+
+    // The fresh target store: adopt, and the content-derived identity hash
+    // is unchanged; the adopted record loads and pins like the original.
+    let dir2 = target_store();
+    let mut fresh = MemStore::open(dir2.path()).expect("open fresh");
+    let th2 = adopt_thint_record(&mut fresh, &wire).expect("adopt");
+    assert_eq!(th2, th);
+    let t = load_thint(&fresh, &th2, &mh, &m).expect("load");
+    assert_eq!(t.blocks[0].bitmap, vec![0x05]);
+    // A manifest mismatch is still the loader's loud error after adoption.
+    let other = object_hash(MMAN_TAG, b"a different manifest");
+    assert!(load_thint(&fresh, &th2, &other, &m).is_err());
+    // Re-adopting the same wire record is a dedup no-op, same identity.
+    let th3 = adopt_thint_record(&mut fresh, &wire).expect("re-adopt");
+    assert_eq!(th3, th);
+}
+
+#[test]
+fn adopt_thint_record_is_strict() {
+    let (mh, m) = thint_fixture();
+    let body = encode_thint(&mh, &m, &[vec![0x05], vec![0x01]]).expect("encode");
+    let wire = agentvfs::pack_store::encode_mem_record(THINT_TAG, &body).expect("wire");
+    let dir = target_store();
+    let mut store = MemStore::open(dir.path()).expect("open");
+
+    // Another tag's record (same body): a loud tag mismatch, never adopted.
+    let chunk_wire = agentvfs::pack_store::encode_mem_record(CHUNK_TAG, &body).expect("chunk");
+    let e = adopt_thint_record(&mut store, &chunk_wire).expect_err("tag must fail");
+    assert!(e.to_string().contains("tag mismatch"), "{e}");
+    // Trailing garbage (the wire form is exact-length) ...
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    assert!(adopt_thint_record(&mut store, &trailing).is_err());
+    // ... truncation ...
+    assert!(adopt_thint_record(&mut store, &wire[..wire.len() - 1]).is_err());
+    // ... garbage ...
+    assert!(adopt_thint_record(&mut store, b"junk").is_err());
+    // ... and a flipped body byte trips the record checksum.
+    let mut flipped = wire.clone();
+    flipped[20] ^= 0xFF;
+    assert!(adopt_thint_record(&mut store, &flipped).is_err());
+}

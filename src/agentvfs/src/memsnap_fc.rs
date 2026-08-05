@@ -30,8 +30,9 @@ use std::os::unix::fs::FileExt;
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
 use crate::memsnap::{
-    corrupt, decode_manifest, encode_manifest, zero_chunk_body, zero_chunk_hash, BlockManifest,
-    Manifest, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    corrupt, decode_manifest, encode_manifest, hash_pool, zero_chunk_body, zero_chunk_hash,
+    BlockManifest, Manifest, PageSink, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG,
+    PAGE_SIZE,
 };
 use crate::pack_store::MemStore;
 
@@ -54,6 +55,22 @@ pub fn split_firecracker<R: Read>(
     fs_root: Hash,
     store: &mut MemStore,
 ) -> Result<Hash> {
+    split_firecracker_with(r, mem_size, vmstate, fs_root, store, 1)
+}
+
+/// `split_firecracker` with a selectable hashing path (Phase 11 rider):
+/// `hash_threads <= 1` is the original sequential loop; `>= 2` reuses the
+/// QEMU split's hash pool (memsnap::hash_pool). Slots are visited exactly
+/// once each, so parse-order application is trivially preserved and the
+/// manifest is byte-identical for any width.
+pub fn split_firecracker_with<R: Read>(
+    r: &mut R,
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+) -> Result<Hash> {
     if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
         return Err(CasError::InvalidInput(format!(
             "mem file size {mem_size} is not a non-zero multiple of {PAGE_SIZE}"
@@ -67,24 +84,61 @@ pub fn split_firecracker<R: Read>(
     store.write_record(CHUNK_TAG, &zero_chunk_body())?;
 
     let page_count = (mem_size / PAGE_SIZE) as usize;
-    let mut page_hashes = Vec::with_capacity(page_count);
-    let mut page = [0u8; PAGE_SIZE as usize];
-    for _ in 0..page_count {
-        r.read_exact(&mut page).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                corrupt("mem file shorter than its declared size")
+    let page_hashes: Vec<Hash> = if hash_threads <= 1 {
+        let mut page_hashes = Vec::with_capacity(page_count);
+        let mut page = [0u8; PAGE_SIZE as usize];
+        for _ in 0..page_count {
+            r.read_exact(&mut page).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    corrupt("mem file shorter than its declared size")
+                } else {
+                    CasError::Io(e)
+                }
+            })?;
+            if page.iter().all(|b| *b == 0) {
+                page_hashes.push(zero);
             } else {
-                CasError::Io(e)
+                let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                body.extend_from_slice(&page);
+                page_hashes.push(store.write_record(CHUNK_TAG, &body)?);
             }
-        })?;
-        if page.iter().all(|b| *b == 0) {
-            page_hashes.push(zero);
-        } else {
-            let mut body = PAGE_SIZE.to_le_bytes().to_vec();
-            body.extend_from_slice(&page);
-            page_hashes.push(store.write_record(CHUNK_TAG, &body)?);
         }
-    }
+        page_hashes
+    } else {
+        let ((), block_hashes) = hash_pool(hash_threads, store, |sink| {
+            let mut blk = BlockManifest {
+                name: FC_BLOCK_NAME.to_vec(),
+                used_length: mem_size,
+                page_hashes: Vec::new(),
+            };
+            sink.declare(&mut blk)?;
+            // The blocks slice exists for the inline sink's in-place slot
+            // writes; the pool applies slots on the writer thread instead.
+            let scratch: &mut [BlockManifest] = &mut [];
+            let mut page = [0u8; PAGE_SIZE as usize];
+            for slot in 0..page_count {
+                r.read_exact(&mut page).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        corrupt("mem file shorter than its declared size")
+                    } else {
+                        CasError::Io(e)
+                    }
+                })?;
+                if page.iter().all(|b| *b == 0) {
+                    sink.zero(scratch, 0, slot)?;
+                } else {
+                    let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                    body.extend_from_slice(&page);
+                    sink.page(scratch, 0, slot, body)?;
+                }
+            }
+            Ok(())
+        })?;
+        if block_hashes.len() != 1 {
+            return Err(corrupt("hash pool: expected exactly one firecracker block"));
+        }
+        block_hashes.into_iter().next().expect("len checked")
+    };
 
     // The vmstate rides the mtail slot verbatim (le64(len) ‖ bytes, the 9a
     // framing): it embeds the DEVICE_STATE blob, the memory↔filesystem

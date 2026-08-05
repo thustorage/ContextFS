@@ -1426,6 +1426,20 @@ impl MemStore {
     /// `object_hash(tag, body)` — the record's identity.
     pub fn write_record(&mut self, tag: &[u8], body: &[u8]) -> Result<Hash> {
         let hash = object_hash(tag, body);
+        self.write_record_hashed(tag, body, hash)
+    }
+
+    /// `write_record` with the identity hash already computed by the caller
+    /// (`hash == object_hash(tag, body)`; debug-asserted). Phase 11's
+    /// parallel split moves blake3 to the hasher threads — re-hashing here
+    /// would put the whole CPU cost back on the single writer thread.
+    /// Identical on-disk effect to `write_record`.
+    pub fn write_record_hashed(&mut self, tag: &[u8], body: &[u8], hash: Hash) -> Result<Hash> {
+        debug_assert_eq!(
+            object_hash(tag, body),
+            hash,
+            "write_record_hashed: caller-supplied hash does not match the body"
+        );
         if self.index.contains_key(&hash) {
             return Ok(hash);
         }

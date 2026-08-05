@@ -4,25 +4,41 @@
 //! Host-side orchestrator tool for the gate scripts; std-only argument
 //! parsing (no clap), same discipline as store_dump.
 //!
-//! usage: memsnap split <vmstate> <store-root>
-//!          -> prints the snapshot's manifest hash (hex) on stdout
-//!        memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none>
+//! usage: memsnap split [--hash-threads N] <vmstate> <store-root>
+//!          -> prints the snapshot's manifest hash (hex) on stdout;
+//!             <vmstate> of '-' reads the stream from stdin (Phase 11: the
+//!             split overlaps capture when QEMU migrates straight into an
+//!             exec: pipe); --hash-threads N sets the page-hash pool width
+//!             (default: available_parallelism, capped at 8; 1 = the
+//!             original sequential path). A file input advertising the
+//!             mapped-ram capability is split by the fixed-offset codec
+//!             (Phase 11 Design item 3); stdin is legacy streams only
+//!        memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N]
 //!          -> Phase 9d: split a raw Firecracker mem file (headerless guest
 //!             RAM) into the store; prints the manifest hash. --fs-root
 //!             names the paired FS tree; 'none' records an explicit
 //!             unpaired snapshot
-//!        memsnap join [--light <lazy-block>] <manifest-hex> <store-root> <out-stream>
+//!        memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>
 //!          -> writes the regenerated migration stream (--light: page-less,
-//!             for the Phase 9b uffd-served restore)
+//!             for the Phase 9b uffd-served restore). Output format defaults
+//!             to the manifest prefix's detected format (Phase 11: mapped-ram
+//!             snapshots regenerate fixed-offset streams); --format forces
+//!             the framing, but the prefix is emitted verbatim, so a
+//!             contradicting format defers to the destination's capability
+//!             settings
 //!        memsnap join --firecracker --manifest <hex> --store <dir> --out <path>
 //!          -> Phase 9d: regenerate a byte-equivalent mem file (zero slots
 //!             stay holes) for the stock File-backend restore
 //!        memsnap export <manifest-hex> <store-root> <out-file>
 //!          -> writes the immutable fetch artifact (Phase 9.5)
+//!        memsnap export-thint <thint-hex> <store-root> <out-file>
+//!          -> writes a touched-set (thint) record in its wire form (Phase
+//!             11: the orchestrator moves it to the fetch origin as a plain
+//!             file; a serve on a fresh store adopts it via --hints-file)
 //!        memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]
 //!          -> range-fetches the snapshot's missing records from the
 //!             artifact, prints FETCHED stats
-//!        memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>
+//!        memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] -- <qemu argv...>
 //!          -> Phase 9b: spawn the child QEMU (we are its parent, so
 //!             ptrace is permitted), inject a uffd MISSING registration
 //!             into its pc.ram VMA, then serve faults from the CAS image;
@@ -30,8 +46,18 @@
 //!             resolves local chunk misses against the remote export
 //!             artifact (fetch-on-fault, coalesced --fetch-window
 //!             records, content-verified, adopted into the store);
-//!             prints FETCHED stats after SERVED
-//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N]
+//!             prints FETCHED stats after SERVED. Phase 11: --readahead N
+//!             caps the fill extent in pages (default 32; 0 = one page per
+//!             fault); every COPY-served slot is recorded and written as a
+//!             thint record at exit (TOUCHED <hex>); --hints <hex>
+//!             prefetches a prior serve's thint record (hard error if it
+//!             names another manifest) and --prefault also copies the
+//!             hinted slots into guest RAM once serving is ready.
+//!             --hints-file <path> adopts the thint record from its
+//!             exported wire form first (memsnap export-thint) — the
+//!             cross-host path, where the fresh target store has never
+//!             seen the record
+//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault]
 //!          -> Phase 9d: the two-uffd handler — accept Firecracker's uffd
 //!             handshake on --sock and the vendored nydusd's cooperative
 //!             registration on --backend-sock, poll both, serve guest-RAM
@@ -42,18 +68,26 @@
 //!             export artifact (pre-warm manifest+tail, then fetch-on-fault,
 //!             coalesced --fetch-window records, content-verified, adopted
 //!             into the store — one fetch path shared by both streams);
-//!             prints FETCHED stats after SERVED
+//!             prints FETCHED stats after SERVED. Phase 11: --readahead /
+//!             --hints / --prefault as above (prefault starts when the
+//!             firecracker handshake lands — registration just went live);
+//!             the thint record (TOUCHED <hex>) is written when the serve
+//!             returns
 
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use agentvfs::hash::{hex_to_hash_strict, ZERO_HASH};
+use agentvfs::hash::{hex_to_hash_strict, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    export_artifact, fetch_prefix, fetch_snapshot, join_stream, join_stream_light, split_stream,
-    CurlSource,
+    adopt_thint_record, decode_manifest, default_hash_threads, export_artifact, export_thint_record,
+    fetch_prefix, fetch_snapshot, join_stream, join_stream_light, load_thint, split_stream_with,
+    CurlSource, Manifest, Thint, MMAN_TAG,
 };
-use agentvfs::memsnap_fc::{join_firecracker, split_firecracker};
+use agentvfs::memsnap_fc::{join_firecracker, split_firecracker_with};
+use agentvfs::memsnap_mapped::{
+    join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
+};
 use agentvfs::memserve;
 use agentvfs::memserve_fc;
 use agentvfs::pack_store::MemStore;
@@ -61,14 +95,15 @@ use agentvfs::{CasError, Result};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: memsnap split <vmstate> <store-root>\n\
-         \x20      memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none>\n\
-         \x20      memsnap join [--light] <manifest-hex> <store-root> <out-stream>\n\
+        "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
+         \x20      memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N]\n\
+         \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
+         \x20      memsnap export-thint <thint-hex> <store-root> <out-file>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
-         \x20      memsnap serve <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] -- <qemu argv...>\n\
-         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N]"
+         \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] -- <qemu argv...>\n\
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault]"
     );
     std::process::exit(2)
 }
@@ -81,10 +116,60 @@ fn fc_bad_usage(what: &str) -> CasError {
     CasError::InvalidInput(format!("memsnap --firecracker: {what}"))
 }
 
+/// Load + validate the serve's hints against the manifest being served.
+/// `--hints <hex>` names a record already in the store; `--hints-file
+/// <path>` adopts the record's exported wire form first (`memsnap
+/// export-thint`) — the cross-host path, where a fresh target store has
+/// never seen the record. `load_thint` hard-errors on a manifest mismatch
+/// either way (a wrong hint set would prefetch the wrong pages).
+fn load_serve_hints(
+    store: &mut MemStore,
+    hints: Option<&str>,
+    hints_file: Option<&std::path::Path>,
+    mhash: &Hash,
+    m: &Manifest,
+) -> Result<Option<Thint>> {
+    let h = match (hints, hints_file) {
+        (None, None) => return Ok(None),
+        (Some(hex), None) => hex_to_hash_strict(hex).ok_or_else(|| {
+            CasError::InvalidInput("memsnap serve: --hints: invalid hash hex".into())
+        })?,
+        (None, Some(path)) => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                CasError::InvalidInput(format!("memsnap serve: --hints-file {}: {e}", path.display()))
+            })?;
+            adopt_thint_record(store, &bytes)?
+        }
+        (Some(_), Some(_)) => {
+            return Err(CasError::InvalidInput(
+                "memsnap serve: --hints and --hints-file are mutually exclusive".into(),
+            ));
+        }
+    };
+    Ok(Some(load_thint(store, &h, mhash, m)?))
+}
+
+/// Map a validated thint record to (manifest block index, bitmap) pairs —
+/// load_thint already pinned every block name to this manifest.
+fn thint_pairs(m: &Manifest, t: &Thint) -> Vec<(usize, Vec<u8>)> {
+    t.blocks
+        .iter()
+        .map(|tb| {
+            let idx = m
+                .blocks
+                .iter()
+                .position(|b| b.name == tb.name)
+                .expect("load_thint validated the block names");
+            (idx, tb.bitmap.clone())
+        })
+        .collect()
+}
+
 /// Phase 9d split: flag pairs in any order; --fs-root is required so an
 /// unpaired snapshot is an explicit decision ('none'), never a default.
 fn fc_split_cmd(args: &[String]) -> Result<()> {
     let (mut mem_file, mut vmstate, mut store, mut fs_root) = (None, None, None, None);
+    let mut threads = default_hash_threads();
     let mut i = 3; // args[1] = "split", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -106,6 +191,14 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             }
             "--fs-root" => {
                 fs_root = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--hash-threads" => {
+                threads = val(i)?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| fc_bad_usage("--hash-threads: not a number >= 1"))?;
                 i += 2;
             }
             other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
@@ -133,7 +226,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", vmstate.display())))?;
     let mut r = BufReader::new(f);
     let mut store = MemStore::open(&store)?;
-    let h = split_firecracker(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store)?;
+    let h = split_firecracker_with(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store, threads)?;
     println!("{h}");
     Ok(())
 }
@@ -187,6 +280,10 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
     let (mut fetch, mut proxy) = (None, None);
     let mut window = 32usize;
     let mut count: Option<u64> = None;
+    let mut readahead = 32usize;
+    let mut hints_hex: Option<String> = None;
+    let mut hints_file: Option<PathBuf> = None;
+    let mut prefault = false;
     let mut i = 3; // args[1] = "serve", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -224,6 +321,24 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                     .map_err(|_| fc_bad_usage("--fetch-window: not a number"))?;
                 i += 2;
             }
+            "--readahead" => {
+                readahead = val(i)?
+                    .parse()
+                    .map_err(|_| fc_bad_usage("--readahead: not a number"))?;
+                i += 2;
+            }
+            "--hints" => {
+                hints_hex = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--hints-file" => {
+                hints_file = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--prefault" => {
+                prefault = true;
+                i += 1;
+            }
             "--count" => {
                 count = Some(
                     val(i)?
@@ -245,10 +360,13 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
         sock.ok_or_else(|| fc_bad_usage("missing --sock"))?,
         backend_sock.ok_or_else(|| fc_bad_usage("missing --backend-sock"))?,
     );
+    if prefault && hints_hex.is_none() && hints_file.is_none() {
+        return Err(fc_bad_usage("--prefault requires --hints or --hints-file"));
+    }
     let mhash = hex_to_hash_strict(&manifest)
         .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
     let mut log = |line: &str| eprintln!("memsnap serve: {line}");
-    let (m, chunks, fetch_stats) = if let Some(url) = fetch {
+    let (m, chunks, fetch_stats, hints) = if let Some(url) = fetch {
         let Some((base, name)) = url.rsplit_once('/') else {
             return Err(fc_bad_usage("--fetch: artifact URL has no '/'"));
         };
@@ -275,6 +393,7 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
             ));
         }
+        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
         log(&format!(
             "pre-warm: manifest+tail (fetched {} present {} bytes {})",
             pre.records_fetched, pre.already_present, pre.bytes_fetched
@@ -290,33 +409,72 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             std::sync::Arc::clone(&stats),
             Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
         ));
-        (m, chunks, Some(stats))
+        (m, chunks, Some(stats), hints)
     } else {
         if proxy.is_some() {
             return Err(fc_bad_usage("--proxy requires --fetch"));
         }
-        let store = MemStore::open(&store)?;
+        let mut store = MemStore::open(&store)?;
         let m = memserve_fc::load_fc_manifest(&store, &mhash)?;
-        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None)
+        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
+        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None, hints)
     };
-    let stats = memserve_fc::serve_fc(
+    // Phase 11: the touched-set recorder (written as the thint record when
+    // the serve returns) and, with --hints, the prefetch thread — store
+    // warming rides the two-uffd serve; the prefault half starts inside
+    // serve_fc_full when the firecracker handshake lands.
+    let touched = std::sync::Arc::new(std::sync::Mutex::new(memserve::TouchedSet::new(&m)));
+    if let Some(t) = &hints {
+        let pf_chunks = std::sync::Arc::clone(&chunks);
+        let pf_m = m.clone();
+        let pf_pairs = thint_pairs(&m, t);
+        std::thread::spawn(move || {
+            let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
+            for (bi, bitmap) in &pf_pairs {
+                if let Err(e) = memserve::prefetch_hints(&pf_chunks, &pf_m.blocks[*bi], bitmap, &mut plog)
+                {
+                    // A hint is an optimization: the fault path re-hits any
+                    // real failure loudly, so a stopped prefetch just logs.
+                    plog(&format!("hint prefetch stopped: {e}"));
+                    return;
+                }
+            }
+            plog("hint prefetch done");
+        });
+    }
+    let opts = memserve_fc::FcServeOpts {
+        readahead,
+        touched: Some(std::sync::Arc::clone(&touched)),
+        prefault: if prefault {
+            hints.as_ref().map(|t| thint_pairs(&m, t))
+        } else {
+            None
+        },
+    };
+    let stats = memserve_fc::serve_fc_full(
         &m,
         &sock,
         &backend_sock,
-        chunks,
+        std::sync::Arc::clone(&chunks),
         count,
+        &opts,
         &mut log,
     )?;
     for s in &stats.streams {
         println!(
-            "SERVED_PEER role={} faults={} pages={} bytes={}",
-            s.role, s.faults, s.pages_served, s.bytes_served
+            "SERVED_PEER role={} faults={} pages={} bytes={} extents={}",
+            s.role, s.faults, s.pages_served, s.bytes_served, s.extents_served
         );
     }
     println!(
-        "SERVED faults={} pages={} bytes={}",
-        stats.faults, stats.pages_served, stats.bytes_served
+        "SERVED faults={} pages={} bytes={} extents={}",
+        stats.faults, stats.pages_served, stats.bytes_served, stats.extents_served
     );
+    let th = {
+        let t = touched.lock().unwrap();
+        memserve::write_thint(&chunks, &m, &mhash, &t)?
+    };
+    println!("TOUCHED {th}");
     if let Some(fs) = fetch_stats {
         let (records, bytes, batches, retries) = fs.snapshot();
         println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
@@ -346,6 +504,10 @@ fn serve_cmd(args: &[String]) -> Result<()> {
     let (mut qmp, mut ready, mut stream) = (None, None, None);
     let (mut fetch, mut proxy) = (None, None);
     let mut window = 32usize;
+    let mut readahead = 32usize;
+    let mut hints_hex: Option<String> = None;
+    let mut hints_file: Option<PathBuf> = None;
+    let mut prefault = false;
     let mut i = 3;
     while i < head.len() {
         let val = |i: usize| -> Result<&String> {
@@ -379,6 +541,24 @@ fn serve_cmd(args: &[String]) -> Result<()> {
                     .map_err(|_| bad_usage("--fetch-window: not a number"))?;
                 i += 2;
             }
+            "--readahead" => {
+                readahead = val(i)?
+                    .parse()
+                    .map_err(|_| bad_usage("--readahead: not a number"))?;
+                i += 2;
+            }
+            "--hints" => {
+                hints_hex = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--hints-file" => {
+                hints_file = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--prefault" => {
+                prefault = true;
+                i += 1;
+            }
             other => return Err(bad_usage(&format!("unknown flag '{other}'"))),
         }
     }
@@ -387,9 +567,12 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         ready.ok_or_else(|| bad_usage("missing --ready"))?,
         stream.ok_or_else(|| bad_usage("missing --stream"))?,
     );
+    if prefault && hints_hex.is_none() && hints_file.is_none() {
+        return Err(bad_usage("--prefault requires --hints or --hints-file"));
+    }
 
     let mut log = |line: &str| eprintln!("memsnap serve: {line}");
-    let (m, chunks, fetch_stats) = if let Some(url) = fetch {
+    let (m, chunks, fetch_stats, hints) = if let Some(url) = fetch {
         let Some((base, name)) = url.rsplit_once('/') else {
             return Err(bad_usage("--fetch: artifact URL has no '/'"));
         };
@@ -412,6 +595,7 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         // Pre-warm: manifest + tail eagerly (the serve cannot map one
         // fault without the manifest); chunks lazily, on fault.
         let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
+        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
         log(&format!(
             "pre-warm: manifest+tail (fetched {} present {} bytes {})",
             pre.records_fetched, pre.already_present, pre.bytes_fetched
@@ -427,27 +611,218 @@ fn serve_cmd(args: &[String]) -> Result<()> {
             std::sync::Arc::clone(&stats),
             Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
         ));
-        (m, chunks, Some(stats))
+        (m, chunks, Some(stats), hints)
     } else {
         if proxy.is_some() {
             return Err(bad_usage("--proxy requires --fetch"));
         }
-        let store = MemStore::open(&root)?;
+        let mut store = MemStore::open(&root)?;
         let m = memserve::load_manifest(&store, &mhash)?;
-        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None)
+        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
+        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None, hints)
     };
-    let stats = memserve::serve_child(
-        &m, &lazy, &qmp, &stream, &ready, &qemu_argv, chunks, &mut log,
+    let opts = memserve::ServeChildOpts {
+        readahead,
+        hints,
+        prefault,
+    };
+    let outcome = memserve::serve_child(
+        &m,
+        &lazy,
+        &qmp,
+        &stream,
+        &ready,
+        &qemu_argv,
+        std::sync::Arc::clone(&chunks),
+        &opts,
+        &mut log,
     )?;
     println!(
-        "SERVED faults={} pages={} bytes={}",
-        stats.faults, stats.pages_served, stats.bytes_served
+        "SERVED faults={} pages={} bytes={} extents={}",
+        outcome.stats.faults, outcome.stats.pages_served, outcome.stats.bytes_served,
+        outcome.stats.extents_served
     );
+    let th = memserve::write_thint(&chunks, &m, &mhash, &outcome.touched)?;
+    println!("TOUCHED {th}");
     if let Some(fs) = fetch_stats {
         let (records, bytes, batches, retries) = fs.snapshot();
         println!("FETCHED records={records} bytes={bytes} batches={batches} retries={retries}");
     }
     Ok(())
+}
+
+/// The QEMU split: `memsnap split [--hash-threads N] <vmstate> <store-root>`.
+/// `<vmstate>` of `-` reads the stream from stdin — a blocking source whose
+/// short reads the parser's read_exact loops over (Phase 11: the split
+/// overlaps capture when QEMU migrates straight into an exec: pipe).
+/// Phase 11 Design item 3: a file input is sniffed for the mapped-ram
+/// capability (the configuration record's capability list) and dispatched
+/// to the fixed-offset codec; stdin stays legacy-only — mapped-ram pages
+/// sit at fixed file offsets, so its split needs pread on a seekable file
+/// (QEMU itself restricts the capability to file: URIs).
+fn split_cmd(args: &[String]) -> Result<()> {
+    let mut threads = default_hash_threads();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 2; // args[1] = "split"
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hash-threads" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CasError::InvalidInput("memsnap split: flag missing its value".into()))?;
+                threads = v
+                    .parse()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| CasError::InvalidInput("memsnap split: --hash-threads wants a number >= 1".into()))?;
+                i += 2;
+            }
+            other => {
+                positional.push(other);
+                i += 1;
+            }
+        }
+    }
+    let [vmstate, root] = positional.as_slice() else {
+        usage();
+    };
+    let mut store = MemStore::open(Path::new(root))?;
+    let h = if *vmstate == "-" {
+        let stdin = std::io::stdin();
+        let mut r = BufReader::new(stdin.lock());
+        let probe = sniff_config(&mut r)?;
+        if probe.mapped_ram {
+            // Loud, not a misparse: the legacy parser would otherwise trip
+            // over MappedRamHeader bytes with a confusing record error.
+            return Err(CasError::InvalidInput(
+                "memsnap split: the stream lists the mapped-ram capability — its pages \
+                 sit at fixed file offsets, so split needs a seekable file: \
+                 'memsnap split <vmstate> <store-root>' (stdin is legacy streams only)"
+                    .into(),
+            ));
+        }
+        // Re-chain the probed bytes so the legacy parser re-reads them from
+        // byte 0 (raw holds everything the sniff consumed, including a
+        // partial field at a truncation point).
+        let mut head = probe.raw;
+        if let Some(t) = probe.next {
+            head.push(t);
+        }
+        let mut chained = std::io::Cursor::new(head).chain(r);
+        split_stream_with(&mut chained, &mut store, threads)?
+    } else {
+        let f = std::fs::File::open(vmstate)
+            .map_err(|e| CasError::InvalidInput(format!("open {vmstate}: {e}")))?;
+        let mapped = {
+            let mut fr = &f;
+            let probe = sniff_config(&mut fr)?;
+            fr.seek(SeekFrom::Start(0)).map_err(CasError::Io)?;
+            probe.mapped_ram
+        };
+        if mapped {
+            split_mapped(&f, &mut store, threads)?
+        } else {
+            // Malformed config sniff or a plain legacy stream: the strict
+            // legacy parser owns the canonical error either way.
+            let mut r = BufReader::new(f);
+            split_stream_with(&mut r, &mut store, threads)?
+        }
+    };
+    println!("{h}");
+    Ok(())
+}
+
+/// The `--format` override's parsed value (join output framing).
+enum OutFormat {
+    Legacy,
+    Mapped,
+}
+
+fn parse_join_format(v: &str) -> Result<OutFormat> {
+    match v {
+        "legacy" => Ok(OutFormat::Legacy),
+        "mapped-ram" => Ok(OutFormat::Mapped),
+        other => Err(CasError::InvalidInput(format!(
+            "memsnap join: --format wants legacy|mapped-ram, got '{other}'"
+        ))),
+    }
+}
+
+/// The QEMU join: `memsnap join [--light <lazy-block>] [--format legacy|mapped-ram]
+/// <manifest-hex> <store-root> <out-stream>`. The default output format
+/// follows the manifest prefix's capability list (Phase 11: a mapped-ram
+/// snapshot regenerates a mapped-ram stream). --format forces the framing,
+/// but the prefix — the configuration record, capability list included — is
+/// always emitted verbatim, so a format that contradicts the prefix shifts
+/// capability validation to the destination's migration settings (QEMU
+/// checks the received list against its own, savevm.c:346-405); auto is the
+/// sane path.
+fn join_cmd(args: &[String]) -> Result<()> {
+    let mut lazy: Option<Vec<u8>> = None;
+    let mut format: Option<OutFormat> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 2; // args[1] = "join"
+    while i < args.len() {
+        let a = args[i].as_str();
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1)
+                .ok_or_else(|| CasError::InvalidInput("memsnap join: flag missing its value".into()))
+        };
+        match a {
+            "--light" => {
+                lazy = Some(val(i)?.as_bytes().to_vec());
+                i += 2;
+            }
+            "--format" => {
+                format = Some(parse_join_format(val(i)?)?);
+                i += 2;
+            }
+            _ if a.starts_with("--format=") => {
+                format = Some(parse_join_format(&a["--format=".len()..])?);
+                i += 1;
+            }
+            _ if a.starts_with("--") => {
+                return Err(CasError::InvalidInput(format!(
+                    "memsnap join: unknown flag '{a}'"
+                )));
+            }
+            _ => {
+                positional.push(a);
+                i += 1;
+            }
+        }
+    }
+    let [mhash, root, out_path] = positional.as_slice() else {
+        usage();
+    };
+    let mhash = hex_to_hash_strict(mhash)
+        .ok_or_else(|| CasError::InvalidInput("memsnap join: invalid manifest hash hex".into()))?;
+    let out = std::fs::File::create(out_path)
+        .map_err(|e| CasError::InvalidInput(format!("create {out_path}: {e}")))?;
+    let store = MemStore::open(Path::new(root))?;
+    let format = match format {
+        Some(f) => f,
+        None => {
+            let mbody = store.read_record(MMAN_TAG, &mhash)?;
+            let m = decode_manifest(&mbody)?;
+            if prefix_has_mapped_ram(&m.prefix) {
+                OutFormat::Mapped
+            } else {
+                OutFormat::Legacy
+            }
+        }
+    };
+    match (format, lazy) {
+        (OutFormat::Mapped, None) => join_mapped(&store, &mhash, &out),
+        (OutFormat::Mapped, Some(l)) => join_mapped_light(&store, &mhash, &l, &out),
+        (OutFormat::Legacy, lazy) => {
+            let mut w = BufWriter::new(out);
+            match lazy {
+                None => join_stream(&store, &mhash, &mut w),
+                Some(l) => join_stream_light(&store, &mhash, &l, &mut w),
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -458,50 +833,8 @@ fn main() -> ExitCode {
     let result = match args[1].as_str() {
         "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
         "join" if args.len() > 2 && args[2] == "--firecracker" => fc_join_cmd(&args),
-        "split" if args.len() == 4 => {
-            let f = match std::fs::File::open(&args[2]) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("memsnap: open {}: {e}", args[2]);
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut r = BufReader::new(f);
-            let root = Path::new(&args[3]);
-            MemStore::open(root).and_then(|mut store| split_stream(&mut r, &mut store))
-                .map(|h| {
-                    println!("{h}");
-                })
-        }
-        "join" if args.len() == 5 || (args.len() == 7 && args[2] == "--light") => {
-            let (lazy, mhash, root, out_path) = if args.len() == 7 {
-                (Some(args[3].as_bytes()), &args[4], &args[5], &args[6])
-            } else {
-                (None, &args[2], &args[3], &args[4])
-            };
-            let mhash = match hex_to_hash_strict(mhash) {
-                Some(h) => h,
-                None => {
-                    eprintln!("memsnap: invalid manifest hash hex");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let out = match std::fs::File::create(out_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("memsnap: create {out_path}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut w = BufWriter::new(out);
-            MemStore::open(Path::new(root)).and_then(|store| {
-                if let Some(lazy) = lazy {
-                    join_stream_light(&store, &mhash, lazy, &mut w)
-                } else {
-                    join_stream(&store, &mhash, &mut w)
-                }
-            })
-        }
+        "split" => split_cmd(&args),
+        "join" => join_cmd(&args),
         "export" if args.len() == 5 => {
             let mhash = match hex_to_hash_strict(&args[2]) {
                 Some(h) => h,
@@ -520,6 +853,28 @@ fn main() -> ExitCode {
             let mut w = BufWriter::new(out);
             MemStore::open(Path::new(&args[3]))
                 .and_then(|store| export_artifact(&store, &mhash, &mut w))
+                .map(|total| {
+                    println!("EXPORTED bytes={total}");
+                })
+        }
+        "export-thint" if args.len() == 5 => {
+            let thint = match hex_to_hash_strict(&args[2]) {
+                Some(h) => h,
+                None => {
+                    eprintln!("memsnap: invalid thint hash hex");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let out = match std::fs::File::create(&args[4]) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("memsnap: create {}: {e}", args[4]);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut w = BufWriter::new(out);
+            MemStore::open(Path::new(&args[3]))
+                .and_then(|store| export_thint_record(&store, &thint, &mut w))
                 .map(|total| {
                     println!("EXPORTED bytes={total}");
                 })

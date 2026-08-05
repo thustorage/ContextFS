@@ -859,3 +859,306 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
         libc::close(memfd);
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Phase 11: FC fault readahead (Design item 5) and the touched-set / thint
+// prefetch (Design item 4) — spec docs/superpowers/specs/
+// 2026-08-04-agentvfs-phase11-memsnap-latency-design.md
+// ---------------------------------------------------------------------------
+
+use agentvfs::memsnap::load_thint;
+use agentvfs::memserve::{prefetch_hints, write_thint, TouchedSet};
+use agentvfs::memserve_fc::{fc_slot_run, serve_fc_full, FcServeOpts};
+
+/// A 6-page FC fixture: slots [0xAA, 0xBB, zero, zero, 0xCC, 0xDD] —
+/// contiguous non-zero runs for the readahead extents.
+fn extent_fixture() -> (tempfile::TempDir, Hash, Manifest) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let ha = store.write_record(b"chunk", &chunk_body(0xAA)).expect("chunk A");
+    let hb = store.write_record(b"chunk", &chunk_body(0xBB)).expect("chunk B");
+    let hc = store.write_record(b"chunk", &chunk_body(0xCC)).expect("chunk C");
+    let hd = store.write_record(b"chunk", &chunk_body(0xDD)).expect("chunk D");
+    let m = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: (6 * PAGE) as u64,
+            page_hashes: vec![ha, hb, zero_chunk_hash(), zero_chunk_hash(), hc, hd],
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&m).expect("encode");
+    let mh = store.write_record(b"mman", &mbody).expect("mman");
+    store.commit().expect("commit");
+    (dir, mh, m)
+}
+
+#[test]
+fn fc_slot_run_bounds_and_breaks() {
+    let (_dir, _mh, m) = extent_fixture();
+    let region = RegionMapping {
+        base: 0x1000_0000,
+        size: 6 * PAGE as u64,
+        offset: 0,
+    };
+    // contiguous non-zero, broken by the zero slot at 2
+    assert_eq!(fc_slot_run(&m, &region, 0, 32), 2);
+    // the zero class coalesces, broken by the non-zero slot at 4
+    assert_eq!(fc_slot_run(&m, &region, 2, 32), 2);
+    // from 4: runs to the block end
+    assert_eq!(fc_slot_run(&m, &region, 4, 32), 2);
+    // the cap truncates; 0 = exactly the faulting page
+    assert_eq!(fc_slot_run(&m, &region, 0, 1), 1);
+    assert_eq!(fc_slot_run(&m, &region, 0, 0), 1);
+    // the region end bounds the run
+    let short = RegionMapping {
+        base: 0x1000_0000,
+        size: 5 * PAGE as u64,
+        offset: 0,
+    };
+    assert_eq!(fc_slot_run(&m, &short, 4, 32), 1);
+    // Never cross a block boundary: [AA, BB, zero, zero, CC] + [DD] — the
+    // run from linear slot 4 stops at block b0's end even though the linear
+    // page space continues into b1.
+    let mut contig = m.clone();
+    contig.blocks = vec![
+        BlockManifest {
+            name: b"b0".to_vec(),
+            used_length: 5 * PAGE as u64,
+            page_hashes: m.blocks[0].page_hashes[..5].to_vec(),
+        },
+        BlockManifest {
+            name: b"b1".to_vec(),
+            used_length: PAGE as u64,
+            page_hashes: m.blocks[0].page_hashes[5..].to_vec(),
+        },
+    ];
+    assert_eq!(fc_slot_run(&contig, &region, 4, 32), 1, "the block end stops the run");
+    // ...and within b1 the arithmetic still holds
+    assert_eq!(fc_slot_run(&contig, &region, 5, 32), 1);
+}
+
+/// FC readahead: a fault fills its whole contiguous non-zero extent in ONE
+/// UFFDIO_COPY, zero runs coalesce into ONE UFFDIO_ZEROPAGE, and every
+/// COPY-served slot lands in the touched-set.
+#[test]
+fn serve_fc_readahead_coalesces_extents_and_zero_runs() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let (dir, _mh, m) = extent_fixture();
+    let (memfd, map_fc, _map_be) = memfd_shared(6);
+    let uffd_fc = register_uffd(map_fc as u64, 6 * PAGE as u64);
+
+    let front_path = dir.path().join("serve.front");
+    let back_path = dir.path().join("serve.back");
+    let (fp, bp) = (front_path.clone(), back_path.clone());
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
+    let touched = std::sync::Arc::new(std::sync::Mutex::new(TouchedSet::new(&m)));
+    let t_srv = std::sync::Arc::clone(&touched);
+    let m_srv = m.clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_fc_full(
+            &m_srv,
+            &fp,
+            &bp,
+            chunks,
+            None,
+            &FcServeOpts {
+                readahead: 32,
+                touched: Some(t_srv),
+                prefault: None,
+            },
+            &mut log,
+        )
+        .expect("serve")
+    });
+    wait_listeners(&front_path, &back_path);
+    let fc = UnixStream::connect(&front_path).expect("fc connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping {
+            base: map_fc as u64,
+            size: 6 * PAGE as u64,
+            offset: 0,
+        }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+
+    assert_eq!(rd(map_fc, 0), 0xAA, "fault at slot 0");
+    assert_eq!(rd(map_fc, PAGE), 0xBB, "slot 1 filled by the same extent — no fault");
+    assert_eq!(rd(map_fc, 2 * PAGE), 0, "the zero run from slot 2");
+    assert_eq!(rd(map_fc, 3 * PAGE), 0, "slot 3 zero-filled by the same ZEROPAGE");
+    assert_eq!(rd(map_fc, 4 * PAGE), 0xCC, "the extent [4,5]");
+    assert_eq!(rd(map_fc, 5 * PAGE), 0xDD, "slot 5 via the same extent");
+
+    drop(fc);
+    let stats = serve.join().expect("join");
+    let fc_stats = stats
+        .streams
+        .iter()
+        .find(|s| s.role == ROLE_FIRECRACKER)
+        .expect("fc stats");
+    assert_eq!(fc_stats.faults, 3, "slots 1, 3, 5 never faulted");
+    assert_eq!(fc_stats.pages_served, 6);
+    assert_eq!(fc_stats.extents_served, 3, "two copy extents + one zero run");
+    assert_eq!(stats.bytes_served, 6 * PAGE_SIZE);
+    {
+        let t = touched.lock().unwrap();
+        for s in [0usize, 1, 4, 5] {
+            assert!(t.is_set(0, s), "slot {s} was COPY-served");
+        }
+        for s in [2usize, 3] {
+            assert!(!t.is_set(0, s), "zero slots are never recorded");
+        }
+        assert_eq!(t.count(), 4);
+    }
+
+    unsafe {
+        libc::close(uffd_fc);
+        libc::munmap(map_fc as *mut libc::c_void, 6 * PAGE);
+        libc::munmap(_map_be as *mut libc::c_void, 6 * PAGE);
+        libc::close(memfd);
+    }
+}
+
+/// The thint record on `--count` termination: the serve returns after the
+/// bounded faults with both peers alive, and the CLI-equivalent write
+/// (write_thint) produces a loadable record with the exact served bits.
+#[test]
+fn serve_fc_thint_record_on_count_termination() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    // fixture: slots [0xAA, zero, 0xBB, 0xCC]
+    let (dir, mh, m) = fixture();
+    let (memfd, map_fc, _map_be) = memfd_shared(4);
+    let uffd_fc = register_uffd(map_fc as u64, 4 * PAGE as u64);
+
+    let front_path = dir.path().join("serve.front");
+    let back_path = dir.path().join("serve.back");
+    let (fp, bp) = (front_path.clone(), back_path.clone());
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
+    let chunks_cli = std::sync::Arc::clone(&chunks);
+    let touched = std::sync::Arc::new(std::sync::Mutex::new(TouchedSet::new(&m)));
+    let t_srv = std::sync::Arc::clone(&touched);
+    let m_srv = m.clone();
+    let serve = std::thread::spawn(move || {
+        let mut log = |_: &str| {};
+        serve_fc_full(
+            &m_srv,
+            &fp,
+            &bp,
+            chunks,
+            Some(2),
+            &FcServeOpts {
+                readahead: 32,
+                touched: Some(t_srv),
+                prefault: None,
+            },
+            &mut log,
+        )
+        .expect("serve")
+    });
+    wait_listeners(&front_path, &back_path);
+    let fc = UnixStream::connect(&front_path).expect("fc connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping {
+            base: map_fc as u64,
+            size: 4 * PAGE as u64,
+            offset: 0,
+        }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+
+    assert_eq!(rd(map_fc, 0), 0xAA); // extent [0] — slot 1 is zero
+    assert_eq!(rd(map_fc, 2 * PAGE), 0xBB); // extent [2,3]
+    // The serve exits after the bounded two faults, peer still alive.
+    let stats = serve.join().expect("serve exits after two faults");
+    assert_eq!(stats.faults, 2);
+    assert_eq!(stats.pages_served, 3, "slot 3 rode the extent");
+    assert_eq!(stats.extents_served, 2);
+
+    // The exit-path record, exactly what the CLI writes as TOUCHED.
+    let th = {
+        let t = touched.lock().unwrap();
+        write_thint(&chunks_cli, &m, &mh, &t).expect("write thint")
+    };
+    let check = MemStore::open(dir.path()).expect("reopen");
+    let loaded = load_thint(&check, &th, &mh, &m).expect("load");
+    assert_eq!(loaded.manifest, mh);
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].name, b"fc-mem");
+    assert_eq!(loaded.blocks[0].bitmap, vec![0b0000_1101u8]); // slots 0, 2, 3
+
+    drop(fc);
+    unsafe {
+        libc::close(uffd_fc);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::munmap(_map_be as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+}
+
+/// FC prefetch under fetch: a hints walk over a FetchingChunks-backed store
+/// warms it in bulk — the first miss rides the existing coalesced window
+/// fetch, the second hinted slot resolves locally.
+#[test]
+fn prefetch_hints_warms_the_fc_store_under_fetch() {
+    let (origin, mh, _m, art) = fetch_fixture();
+    let target = fetch_target_store();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        calls: std::sync::Arc::clone(&calls),
+    };
+    let mut tstore = MemStore::open(target.path()).expect("target open");
+    let (m, header_len, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
+    assert_eq!(pre.records_fetched, 2, "mman + mtail");
+    let calls_prefix = calls.load(std::sync::atomic::Ordering::Relaxed);
+
+    let stats = std::sync::Arc::new(ServeFetchStats::default());
+    let fetching = FetchingChunks::new(
+        tstore,
+        src,
+        art.clone(),
+        &m,
+        header_len,
+        32,
+        std::sync::Arc::clone(&stats),
+        Box::new(|_| {}),
+    );
+    let chunks = shared_chunks(fetching);
+    // The recording serve's touched-set: slots 0 and 2 of the single block.
+    let bitmap = vec![0b0000_0101u8];
+    let warmed = prefetch_hints(&chunks, &m.blocks[0], &bitmap, &mut |_| {}).expect("prefetch");
+    assert_eq!(warmed, 2);
+    // One coalesced GET adopted the whole artifact-order run [AA, BB, CC].
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed) - calls_prefix,
+        1
+    );
+    let (rec, _, bat, _) = stats.snapshot();
+    assert_eq!((rec, bat), (3, 1));
+    let check = MemStore::open(target.path()).expect("reopen");
+    for h in &m.blocks[0].page_hashes {
+        if *h != zero_chunk_hash() {
+            assert!(check.contains(h), "the hinted fetch adopted {h}");
+        }
+    }
+}

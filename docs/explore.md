@@ -1189,6 +1189,73 @@ host's cache; scheduler-engaging fetch modes (≥ 4 MiB windows, dfget
 API, daemon prefetch task) are recorded future work. Spec:
 `docs/superpowers/specs/2026-08-01-agentvfs-phase9-7-cross-host-serve-design.md`.
 
+### Phase 11 — Optional: memsnap latency (capture pipeline + restore policy)
+
+The snapshot+restore latency budget, measured across Gates 6/9a/9b/9c/9d/
+9.5/9.7: capture (guest stopped) 381–485 ms Firecracker / 927–1270 ms QEMU
+for 512 MiB; split 487–886 ms and join 351–362 ms serialized after capture;
+export 426 ms; eager restore 274–333 ms per child (one full RAM copy), lazy
+113–176 ms; cross-host cold resume 4.6–7.2 s vs ~310 ms warm. Phase 10 makes
+capture the multiplier: the ~855 ms snapshot sits in every speculation window
+and cannot overlap the actor's think. Phase 11 attacks the two ends of that
+budget **without relaxing the frozen-capture model**: capture stays
+stop-the-world at the checkpoint boundary — P4's structural pairing is
+defined at that instant, and pre-copy/live-migration capture is rejected as
+a direction (it would move the fs-commit pairing onto a sliding dirty-round
+window).
+
+Capture side, three mechanisms:
+
+1. **Stream the split.** The legacy-stream parser is already a pure
+   sequential `Read` cursor (no seeks, no up-front length), so split can
+   consume the migration stream as QEMU writes it — `exec:` URI or FIFO —
+   removing split from the post-capture critical path. (Caveat: a growing
+   *regular file* false-positives "truncated" at the current EOF; blocking
+   sources only.)
+2. **Parallelize hashing.** Per-page blake3 fans out to a worker pool (std
+   threads — no new dependency); the dedup check, the mem.pack append
+   cursor, and the IndexMem buffer stay single-owner; slot assignment
+   preserves parse order (duplicates are last-writer-wins in parse order);
+   mem.pack append order is unconstrained (all reads are by-hash).
+3. **QEMU mapped-ram format.** QEMU ≥ 9.0 writes RAM pages at fixed,
+   computable file offsets (per-ramblock 28-byte header: bitmap_offset,
+   pages_offset 1 MiB-aligned; zero pages absent; device state stays
+   sequential), which makes split random-access and parallel by
+   construction and join writable by pwrite. Constraint, verified in the
+   vendored 11.0.91 tree: mapped-ram requires a seekable `file:` URI, so it
+   does not compose with mechanism 1's `exec:` streaming — the two are
+   alternative capture paths. The host gate QEMU is 8.2.2 (no mapped-ram
+   capability — verified over QMP 2026-08-04), so the live arm is
+   conditional on the host; format conformance is proven against synthetic
+   streams derived from the vendored reader/writer.
+
+Restore side, two mechanisms:
+
+4. **Touched-set prefetch.** Serve records the faulted-slot bitmap per
+   block and emits it at exit as a content-addressed `thint` record (the
+   manifest is not trailing-extensible, and post-restore data cannot be
+   named by a split-time manifest — the hint hash is threaded by the
+   orchestrator, like every other ref). A later serve with `--hints`
+   spawns a prefetch thread resolving hinted slots through the ChunkSource:
+   under `--fetch` this warms the target store in bulk, attacking the
+   4.6–7.2 s cold cross-host resume; `--prefault` additionally populates
+   guest RAM, trading RSS for faults (default off — the light-child memory
+   model is a feature). Recorded caveat: the SharedChunks mutex is held
+   across a network batch, so prefetch and fault serving serialize —
+   correct, but head-of-line.
+5. **Fault readahead.** The serve loop batches contiguous non-zero slots
+   into one UFFDIO_COPY extent (and contiguous zero slots into one
+   UFFDIO_ZEROPAGE) instead of one ioctl per page, cutting uffd round
+   trips; the cross-host fetch window already coalesces in artifact order
+   (≈ slot order), so readahead rides existing fetches.
+
+Deferred: guest page-cache elision from the RAM image (changes what "RAM
+image" means; those pages are reconstructible from the paired fs
+checkpoint), warm-pool pre-spawned children (infrastructure, not format;
+Gate 9d's ~1.25 s serve+daemon bring-up is the recorded anchor),
+scheduler-engaging fetch modes (recorded in 9.7). Spec:
+`docs/superpowers/specs/2026-08-04-agentvfs-phase11-memsnap-latency-design.md`.
+
 ## Decision Gates
 
 - **Gate 0 — Spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
@@ -1669,6 +1736,48 @@ API, daemon prefetch task) are recorded future work. Spec:
   orphans detected, zero leftovers after sweep. **Regression:**
   spike-vmchild-merge rc 0, benchmark pytest 190/190, e2e-vmfork
   re-run green.
+- **Gate 11 — memsnap latency (Phase 11). PASSED 2026-08-04, 16/16 × 3
+  counted runs + independent verification + 1 confirming run.**
+  `scripts/gate11-memsnap-latency.sh` (spec:
+  `docs/superpowers/specs/2026-08-04-agentvfs-phase11-memsnap-latency-design.md`;
+  budgets frozen in the header from warmup evidence before the counted
+  runs — no miscalibrations), all GATE11_PASS. **S1 streaming split:** an
+  `exec:`-piped split during capture leaves 14–15 ms of work after
+  migrate-completed (budget 200 ms) versus A0's serialized 841–902 ms
+  split; stop→split-done 1337–1444 ms versus A0's ~2400 ms; the streamed
+  store passes the 9a check set (join, children restore, marker sha256).
+  **S2 parallel hashing:** byte-identical manifests across
+  `--hash-threads` 1/2/4/8 in every run; speedup 1.11–1.32× (budget
+  1.10× — frozen low with the finding stamped: in the debug build split
+  is parse/append-bound and hashing is a small share). **S3 mapped-ram:**
+  the live arm is stamped `GATE11_SKIP` in every run (host QEMU 8.2.2, the
+  capability is since 9.0 — 23-capability probe evidence in the results);
+  synthetic conformance green (9 `memsnap_mapped` tests); the live arm is
+  written and dormant, self-activating on QEMU ≥ 9.0. **R1 fault
+  readahead:** identical guest-visible results (64 MiB marker sha256 both
+  arms), 7.8–18× fewer fill ioctls (budget 4×), cont→verify 99–103% of
+  the per-page path (budget 150%), readahead pages overshoot +16–19%
+  (a-priori bound 150%). **R2 touched-set prefetch:** the hinted child's
+  cold cross-host resume is 37–59% faster than no-hints (budget 25%),
+  adopted bytes within 8.2% (budget 15%), a hint recorded against another
+  manifest exits 1 loud with no QEMU spawned; the `--prefault` arm is
+  evidence-only (resume ≈ hints-only, RSS delta +0.9–1.4 MB — the light
+  child's working set is tiny). **Two gate-found product bugs, both fixed
+  before the counted runs:** (1) the thint transport gap — a fresh-store
+  `serve --fetch --hints` could never obtain the hint record (the export
+  artifact is manifest-keyed), fixed with `memsnap export-thint` +
+  `serve --hints-file`; (2) the SERVED exit line printed zeros — latent
+  since 9b, the uffd loop never observes child exit so the exit snapshot
+  read a zeroed stats Arc; fixed by publishing exact live stats per fault
+  (a stop-flag/poll design was rejected on evidence: uffd poll returns
+  POLLERR promptly, and a nonblocking tick taxed trickle faults
+  111 ms → 9,695 ms). **Regression:** `cargo test -p agentvfs` 257/257,
+  clippy clean, gate9-memsnap and gate9b-runcow unmodified and green;
+  recorded margin note — the new default `--readahead 32` raises 9b's
+  light-child served bytes to 27.4 MB of its 32 MiB transfer-economy
+  budget (pre-Phase-11 ~10 MB): passing, narrower, the mem.pack isolation
+  check still holds (thint is written at serve exit, after the
+  measurement point).
 
 ## Failure Conditions
 
@@ -1755,6 +1864,12 @@ spike (boot / staleness envelope)                 [done]
   -> PHASE 10: speculative-chess on real VM fork   [done — Gate 10 67/67;
      cgroup vs microVM fork isolated on one deterministic workload;
      ponder inheritance 0.05s vs 0.5s cold repay, snapshot cost measured]
+  -> PHASE 11: memsnap latency (capture pipeline + restore policy)
+     [done — Gate 11 16/16 ×3 +verify; exec:-streamed split (14–15 ms
+     post-capture), parallel hashing 1.11–1.32×, mapped-ram synthetic
+     (live arm dormant on QEMU 8.2.2), thint prefetch −37–59% cold
+     resume, readahead 7.8–18× fewer fill ioctls; frozen capture
+     retained]
   -> optional: kata / DAX
 ```
 

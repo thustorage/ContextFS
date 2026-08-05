@@ -1894,10 +1894,42 @@ thint, or slots serve read-only on the parent). Spec:
   unconditional prefetch is opt-in (`--prefetch-all`, default off) so
   gate 9.7/gate11 r2a's frozen arms keep exact Phase-11 behavior.
   **Regression:** `cargo test -p agentvfs` 284/284, clippy clean,
-  gate9b + gate11 (host QEMU) unmodified and green. One flake candidate
-  recorded with evidence limits (warmup 9: one FC child restored but
-  stalled pre-fs — lost-kick suspicion in the FC/vhost-user restore
-  path, not Phase 12 code; 5 consecutive green FC arms since).
+  gate9b + gate11 (host QEMU) unmodified and green. The warmup-9 flake
+  is RESOLVED (2026-08-05, spike-driven post-mortem,
+  scripts/spike/spike-fc-pool-stall.sh): TWO distinct defects in the
+  FC/vhost-user restore path, both producing the same "restored but
+  stalled pre-fs" signature. (1) In the FC serve (memserve_fc.rs): when
+  the guest and the backend faulted the same shmem page in the same
+  sub-ms window, the serve filled the guest's fault first (UFFDIO_COPY
+  via the Firecracker uffd into the shared memfd page cache), then
+  read the backend's queued event, got EEXIST, and skipped it WITHOUT
+  a UFFDIO_WAKE — but the kernel wakes only the uffd ctx whose copy
+  landed, so nydusd's message thread parked in handle_userfault
+  forever mid-SET_VRING_ADDR, the rings never re-enabled, and the
+  guest waited on its first FUSE request (the proven warmup-9
+  mechanism: 10/50 RED in the spike loop, syscall-trace evidence;
+  fix: wake_range on the EEXIST skip + two pinned unit tests; 60/60
+  green post-fix). (2) In the vendored FC fork (found under
+  backend-freeze jitter): SET_VRING_ENABLE is fire-and-forget
+  (REPLY_ACK not negotiated), and the backend's worker
+  consumes-and-drops any kick landing before the enable is processed —
+  a restore's artificial kick / first guest doorbell could be eaten
+  (injection-proven: the request sat in the avail ring with kick count
+  0; a manual pause/resume re-kick unblocked the guest). Fix:
+  activate() fences the enables with a reply-bearing
+  GET_PROTOCOL_FEATURES round trip (GET_VRING_BASE would stop the ring
+  per spec); pinned by test_activate_fences_vring_enable_before_resume
+  in the fork. With both fixes the spike loop is green 30/30 baseline
+  + 50/50 under the same jitter that produced the variant-2 stalls.
+  **Follow-up (2026-08-05):** the split-mutex follow-up from the two
+  specs' Risks sections is LANDED — `ChunkSource` is `&self` with
+  internal synchronization (no outer SharedChunks mutex): plan under the
+  state lock → network GET unlocked → adopt+commit under the lock, with
+  a condvar in-flight registry so a second misser of an in-flight record
+  waits rather than duplicate-fetches. The Gate-12-measured head-of-line
+  (a fault's fill queueing behind a prefetch span's >4 MiB GET) is gone;
+  `cargo test -p agentvfs` 291/291 with barrier-pinned concurrency
+  tests, clippy clean.
 
 ## Failure Conditions
 

@@ -250,7 +250,7 @@ Script `scripts/gate11-memsnap-latency.sh`, self-contained per convention
   kernel-guaranteed (a missed page still faults).
 - Prefetch head-of-line on the SharedChunks mutex — measured openly in R2;
   if it dominates, a split mutex (index vs fetch) is the follow-up, not this
-  phase.
+  phase. **(Landed 2026-08-05 — see the Phase-12 spec's Follow-up notes.)**
 
 ## Implementation notes
 

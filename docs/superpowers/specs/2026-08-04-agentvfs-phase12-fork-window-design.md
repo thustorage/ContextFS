@@ -355,3 +355,26 @@ deliberate:
 11. **gate11/gate9/gate9b gained `QEMU_BIN`** (unset = PATH lookup, no
     behavior change); stray gate95/gate8 docker containers were stopped
     (not removed) before the fabric arms.
+
+## Follow-up notes (2026-08-05)
+
+- **Item 10's flake is RESOLVED** — two distinct defects, both in the
+  FC/vhost-user restore path, root-caused with the spike loop
+  `scripts/spike/spike-fc-pool-stall.sh` (full post-mortem in
+  `docs/explore.md` Gate 12's entry): (1) the FC serve skipped an
+  EEXIST fill without `UFFDIO_WAKE` — across two uffd contexts the
+  kernel wakes only the ctx whose copy landed, so the backend's message
+  thread slept forever mid-SET_VRING_ADDR (the proven warmup-9
+  mechanism; fixed by `wake_range` on the EEXIST skip, COPY and
+  ZEROPAGE arms, with two red-capable tests); (2) FC's
+  SET_VRING_ENABLE is fire-and-forget and the backend's worker
+  consumes-and-drops a kick landing before the enable is processed
+  (jitter-exposed; fixed in the FC fork by fencing `activate()`'s
+  enables with a reply-bearing GET_PROTOCOL_FEATURES round trip, pinned
+  by a fork-side test). Post-fix: 60/60 baseline and 50/50 jitter green
+  on the arms that reproduced the stalls at 20%/iteration.
+- **The split-mutex risk (this spec and the Phase-11 spec's Risks) is
+  LANDED**: `ChunkSource` is `&self` with internal synchronization;
+  network GETs run outside the state lock (plan → GET unlocked →
+  adopt+commit under the lock); a condvar in-flight registry suppresses
+  duplicate fetches. `cargo test -p agentvfs` 291/291, clippy clean.

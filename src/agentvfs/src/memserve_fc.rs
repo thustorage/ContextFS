@@ -34,7 +34,11 @@
 //! fault outside the registered regions or past the manifest is fatal
 //! (content would have to be fabricated otherwise — never do that); an
 //! EEXIST from COPY/ZEROPAGE means the other path already populated the
-//! page and is skipped; a dead peer (handshake socket HUP, uffd HUP/EOF)
+//! page and is skipped — but only after a UFFDIO_WAKE of the range: the
+//! kernel wakes only the uffd ctx whose copy landed, so a skip without
+//! the wake would park THIS ctx's faulting thread forever (the Gate 12
+//! warmup-9 flake, pinned by fill_extent's wake_range + its unit test); a
+//! dead peer (handshake socket HUP, uffd HUP/EOF)
 //! ends only its stream. The loop exits when every established stream is
 //! dead, or after `--count` served faults.
 //!
@@ -83,6 +87,9 @@ use crate::pack_store::MemStore;
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
 const UFFDIO_COPY: u64 = 0xC028_AA03;
 const UFFDIO_ZEROPAGE: u64 = 0xC020_AA04;
+/// _IOR(0xAA, 0x02, struct uffdio_range) — linux/userfaultfd.h, same pin as
+/// above (the header's _IOR-where-_IOW-was-meant quirk included).
+const UFFDIO_WAKE: u64 = 0x8010_AA02;
 /// sizeof(struct uffd_msg) on x86_64: event byte + padding + the
 /// pagefault union arm {flags, address, feat}.
 const UFFD_MSG_LEN: usize = 32;
@@ -367,6 +374,13 @@ struct UffdioZeropage {
     zeropage: i64,
 }
 
+/// struct uffdio_range, the UFFDIO_WAKE argument shape.
+#[repr(C)]
+struct UffdioWake {
+    start: u64,
+    len: u64,
+}
+
 /// Phase 11 (Design item 5): a fault's fill as an extent — a contiguous
 /// same-class run of slots starting at the fault's slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,7 +454,9 @@ pub fn resolve_fault_extent(
 /// ChunkSource (the first miss's coalesced fetch already covers much of the
 /// run — artifact order ≈ slot order). Returns the (pages, bytes) filled,
 /// or None on EEXIST (the whole extent is already populated — the other
-/// mapper's path beat us; nothing served, nothing counted). Partial fills
+/// mapper's path beat us; nothing served, nothing counted) — but not before
+/// waking the range: in this two-uffd shmem topology EEXIST does NOT imply
+/// the faulting thread was already woken (see wake_range). Partial fills
 /// ride fill_extent_ioctl's protocol (the run stopped at an already-present
 /// page: that page stays, its fault never fires; anything still missing
 /// re-faults and is re-served — correctness is kernel-guaranteed).
@@ -450,15 +466,18 @@ fn fill_extent(
     m: &Manifest,
     chunks: &SharedChunks,
 ) -> Result<Option<(u64, u64)>> {
-    match fill {
-        FillExtent::Zero { addr, pages } => {
+    let (addr, pages) = match fill {
+        FillExtent::Zero { addr, pages } | FillExtent::Copy { addr, pages, .. } => (*addr, *pages),
+    };
+    let done = match fill {
+        FillExtent::Zero { .. } => {
             let mut req = UffdioZeropage {
-                range_start: *addr,
+                range_start: addr,
                 range_len: pages * PAGE_SIZE,
                 mode: 0,
                 zeropage: 0,
             };
-            let done = fill_extent_ioctl(*pages as usize, || {
+            fill_extent_ioctl(pages as usize, || {
                 let r = unsafe { libc::ioctl(uffd, UFFDIO_ZEROPAGE, &mut req) };
                 let r = if r == -1 {
                     Err(std::io::Error::last_os_error())
@@ -467,16 +486,15 @@ fn fill_extent(
                 };
                 (r, req.zeropage)
             })
-            .map_err(|e| err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))?;
-            Ok(done.map(|p| (p, p * PAGE_SIZE)))
+            .map_err(|e| err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))?
         }
-        FillExtent::Copy { addr, slot, pages } => {
-            let mut payload = Vec::with_capacity(*pages as usize * PAGE_SIZE as usize);
-            for s in *slot..*slot + *pages {
+        FillExtent::Copy { slot, .. } => {
+            let mut payload = Vec::with_capacity(pages as usize * PAGE_SIZE as usize);
+            for s in *slot..*slot + pages {
                 let Some(h) = fc_slot_hash(m, s) else {
                     return Err(err(format!("extent slot {s} past the manifest")));
                 };
-                let body = chunks.lock().unwrap().chunk(h)?;
+                let body = chunks.chunk(h)?;
                 if body.len() != 8 + PAGE_SIZE as usize
                     || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
                 {
@@ -487,13 +505,13 @@ fn fill_extent(
                 payload.extend_from_slice(&body[8..]);
             }
             let mut req = UffdioCopy {
-                dst: *addr,
+                dst: addr,
                 src: payload.as_ptr() as u64,
                 len: pages * PAGE_SIZE,
                 mode: 0,
                 copy: 0,
             };
-            let done = fill_extent_ioctl(*pages as usize, || {
+            fill_extent_ioctl(pages as usize, || {
                 let r = unsafe { libc::ioctl(uffd, UFFDIO_COPY, &mut req) };
                 let r = if r == -1 {
                     Err(std::io::Error::last_os_error())
@@ -502,10 +520,38 @@ fn fill_extent(
                 };
                 (r, req.copy)
             })
-            .map_err(|e| err(format!("UFFDIO_COPY {addr:#x}: {e}")))?;
-            Ok(done.map(|p| (p, p * PAGE_SIZE)))
+            .map_err(|e| err(format!("UFFDIO_COPY {addr:#x}: {e}")))?
         }
+    };
+    if done.is_none() {
+        wake_range(uffd, addr, pages * PAGE_SIZE)?;
     }
+    Ok(done.map(|p| (p, p * PAGE_SIZE)))
+}
+
+/// Wake every faulting thread parked on [start, start+len) of the reporting
+/// uffd's registered ranges. Mandatory after an EEXIST skip in THIS serve's
+/// two-uffds-over-one-shmem topology (the Gate 12 warmup-9 flake): the page
+/// the consumed event reported was populated through the OTHER uffd — the
+/// guest's own touch filled the shared memfd page cache while this event
+/// sat queued — so no UFFDIO_COPY ever ran on THIS uffd ctx, and the kernel
+/// only wakes the ctx whose copy landed. The anon single-uffd invariant
+/// ("EEXIST ⇒ the earlier copy already woke every waiter") does not
+/// transfer: without the explicit wake the backend's faulting thread parks
+/// in handle_userfault forever mid-handshake (observed in the syscall
+/// trace: nydusd's vhost-user message thread inside SET_VRING_ADDR → the fs
+/// device's rings never re-enabled → the restored guest stalls pre-fs). The
+/// re-woken thread re-faults and maps the now-present page in-kernel;
+/// waking a range with no waiters is a harmless no-op.
+fn wake_range(uffd: RawFd, start: u64, len: u64) -> Result<()> {
+    let mut req = UffdioWake { start, len };
+    if unsafe { libc::ioctl(uffd, UFFDIO_WAKE, &mut req) } == -1 {
+        return Err(err(format!(
+            "UFFDIO_WAKE {start:#x}+{len:#x}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 // -- the serve loop -------------------------------------------------------------
@@ -1032,4 +1078,230 @@ pub fn serve_fc_listeners(
         stats.faults, stats.pages_served, stats.bytes_served
     ));
     Ok(stats)
+}
+
+
+// -- Gate 12 warmup-9 flake regression ------------------------------------------
+//
+// The flake: one pooled Firecracker checkout restored but stalled pre-fs
+// (guest echoed GO, never VERIFY_OK; serve idle in poll; nydusd registered
+// its mem-table then no FUSE traffic). The syscall-trace post-mortem
+// (scripts/spike/spike-fc-pool-stall.sh, STRACE=1) showed the mechanism:
+//
+//   1. nydusd's vhost-user message thread faulted a vring page inside
+//      SET_VRING_ADDR — the event queued on the backend uffd and the thread
+//      parked in handle_userfault;
+//   2. the guest touched the SAME page; its fault on the Firecracker uffd
+//      was filled with UFFDIO_COPY, landing the page in the SHARED memfd
+//      page cache (and waking only that ctx's waiters);
+//   3. the serve then processed the backend's queued event, got EEXIST from
+//      UFFDIO_COPY (page already in the shared cache), and skipped it —
+//      WITHOUT a UFFDIO_WAKE, so the backend thread stayed parked forever,
+//      the fs device's rings were never re-enabled, and the guest waited
+//      on its first FUSE request indefinitely.
+//
+// The anon single-uffd intuition "EEXIST ⇒ an earlier copy already woke
+// every waiter" does NOT transfer to two uffd ctxs over one shmem backing:
+// the copy that populated the page ran on the OTHER ctx. fill_extent's
+// EEXIST path now wakes the range (wake_range); these tests pin it against
+// real kernel uffds in the production topology (one memfd, two MAP_SHARED
+// mappers, one uffd per mapper).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memserve::{shared_chunks, StoreMut};
+    use crate::memsnap::BlockManifest;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // uffd ioctl pins (linux/userfaultfd.h), as in memserve.rs.
+    const USERFAULTFD_IOC_NEW: libc::Ioctl = 0xAA00;
+    const UFFDIO_API: u64 = 0xC018_AA3F;
+    const UFFDIO_REGISTER: u64 = 0xC020_AA00;
+    const UFFDIO_MODE_MISSING: u64 = 1;
+    const NP: usize = PAGE_SIZE as usize;
+
+    #[repr(C)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+    #[repr(C)]
+    struct UffdioRegister {
+        range_start: u64,
+        range_len: u64,
+        mode: u64,
+        ioctls: u64,
+    }
+
+    /// The production topology in one process: one memfd (guest RAM), two
+    /// MAP_SHARED mappers ("vmm" A and "backend" B), each registered
+    /// MISSING with its own uffd. uffd delivery is VMA-scoped, so A's
+    /// faults queue on uffd_a and B's on uffd_b — exactly the two
+    /// production processes' arrangement.
+    struct TwoUffd {
+        memfd: RawFd,
+        vma_a: u64,
+        vma_b: u64,
+        uffd_a: RawFd,
+        uffd_b: RawFd,
+        len: u64,
+    }
+
+    impl TwoUffd {
+        fn new(pages: u64) -> Self {
+            let len = pages * PAGE_SIZE;
+            let memfd = unsafe {
+                libc::syscall(libc::SYS_memfd_create, c"flk9".as_ptr(), 0u32) as i32
+            };
+            assert!(memfd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+            let r = unsafe { libc::ftruncate(memfd, len as i64) };
+            assert_eq!(r, 0, "ftruncate: {}", std::io::Error::last_os_error());
+            let map = || unsafe {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    memfd,
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+                p as u64
+            };
+            let (vma_a, vma_b) = (map(), map());
+            let register = |vma: u64| {
+                let devfd = unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+                assert!(devfd >= 0, "open(/dev/userfaultfd): {}", std::io::Error::last_os_error());
+                let uffd = unsafe { libc::ioctl(devfd, USERFAULTFD_IOC_NEW, libc::O_CLOEXEC) };
+                unsafe { libc::close(devfd) };
+                assert!(uffd >= 0, "USERFAULTFD_IOC_NEW: {}", std::io::Error::last_os_error());
+                let mut api = UffdioApi { api: 0xAA, features: 0, ioctls: 0 };
+                let r = unsafe { libc::ioctl(uffd, UFFDIO_API, &mut api) };
+                assert_eq!(r, 0, "UFFDIO_API: {}", std::io::Error::last_os_error());
+                assert_ne!(api.features & (1 << 5), 0, "kernel lacks MISSING_SHMEM");
+                let mut reg = UffdioRegister {
+                    range_start: vma,
+                    range_len: len,
+                    mode: UFFDIO_MODE_MISSING,
+                    ioctls: 0,
+                };
+                let r = unsafe { libc::ioctl(uffd, UFFDIO_REGISTER, &mut reg) };
+                assert_eq!(r, 0, "UFFDIO_REGISTER: {}", std::io::Error::last_os_error());
+                assert_eq!(reg.ioctls & 0b11000, 0b11000, "COPY+ZEROPAGE unavailable");
+                uffd
+            };
+            let (uffd_a, uffd_b) = (register(vma_a), register(vma_b));
+            TwoUffd { memfd, vma_a, vma_b, uffd_a, uffd_b, len }
+        }
+    }
+
+    impl Drop for TwoUffd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.vma_a as *mut libc::c_void, self.len as usize);
+                libc::munmap(self.vma_b as *mut libc::c_void, self.len as usize);
+                libc::close(self.uffd_a);
+                libc::close(self.uffd_b);
+                libc::close(self.memfd);
+            }
+        }
+    }
+
+    /// Read the faulting byte at vma+off on a thread; the byte arrives on
+    /// the channel once the fault resolves (never, if nobody answers/wakes).
+    fn fault_reader(vma: u64, off: u64) -> mpsc::Receiver<u8> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let b = unsafe { ((vma + off) as *const u8).read_volatile() };
+            let _ = tx.send(b);
+        });
+        rx
+    }
+
+    /// Consume one event (blocking); returns the fault address.
+    fn read_event_addr(uffd: RawFd) -> u64 {
+        let mut msg = [0u8; UFFD_MSG_LEN];
+        let n = unsafe { libc::read(uffd, msg.as_mut_ptr() as *mut libc::c_void, msg.len()) };
+        assert_eq!(n as usize, UFFD_MSG_LEN, "uffd read: {}", std::io::Error::last_os_error());
+        assert_eq!(msg[0], UFFD_EVENT_PAGEFAULT, "expected a pagefault event");
+        u64::from_ne_bytes(msg[16..24].try_into().unwrap())
+    }
+
+    /// Populate one page through a uffd WITHOUT a pending fault — the
+    /// production "other path" (the serve filling the guest's own fault on
+    /// the other uffd, which lands the page in the shared page cache and
+    /// wakes only this ctx).
+    fn copy_page(uffd: RawFd, dst: u64, byte: u8) {
+        let page = [byte; NP];
+        let mut req = UffdioCopy { dst, src: page.as_ptr() as u64, len: PAGE_SIZE, mode: 0, copy: 0 };
+        let r = unsafe { libc::ioctl(uffd, UFFDIO_COPY, &mut req) };
+        assert_eq!(r, 0, "UFFDIO_COPY: {}", std::io::Error::last_os_error());
+    }
+
+    struct OnePageChunks;
+    impl crate::memserve::ChunkSource for OnePageChunks {
+        fn chunk(&self, _h: &Hash) -> Result<Vec<u8>> {
+            // Distinct from copy_page's 0xA5 so a wrong fill is detectable.
+            let mut body = Vec::with_capacity(8 + NP);
+            body.extend_from_slice(&PAGE_SIZE.to_le_bytes());
+            body.extend_from_slice(&[0x5Au8; NP]);
+            Ok(body)
+        }
+        fn store_mut(&self) -> StoreMut<'_> {
+            unimplemented!("fill_extent never asks for the store")
+        }
+    }
+
+    fn one_slot_manifest(h: Hash) -> Manifest {
+        Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"ram0".to_vec(),
+                used_length: PAGE_SIZE,
+                page_hashes: vec![h],
+            }],
+            tail_hash: zero_chunk_hash(),
+            branch: "main".into(),
+            fs_root: zero_chunk_hash(),
+        }
+    }
+
+    /// The warmup-9 interleaving, driven deterministically: the backend
+    /// mapper faults a page (event queued on uffd_b, thread parked), the
+    /// vmm mapper's uffd populates the same shared-cache page, then
+    /// fill_extent processes the backend event. EEXIST is asserted (the
+    /// page IS already present), and the parked thread must return — with
+    /// the other path's content. Pre-fix: recv_timeout expires (the thread
+    /// parked in handle_userfault forever — the observed flake).
+    fn eexist_skip_wakes_the_cross_uffd_waiter(fill_for: fn(u64) -> FillExtent) {
+        let t = TwoUffd::new(1);
+        let rx = fault_reader(t.vma_b, 0);
+        let addr = read_event_addr(t.uffd_b);
+        assert_eq!(addr, t.vma_b);
+        copy_page(t.uffd_a, t.vma_a, 0xA5);
+        let m = one_slot_manifest(Hash([7u8; 32]));
+        let chunks = shared_chunks(OnePageChunks);
+        let done = fill_extent(t.uffd_b, &fill_for(t.vma_b), &m, &chunks).expect("fill_extent");
+        assert_eq!(done, None, "EEXIST: the page reached the shared cache via the other uffd");
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("EEXIST skip left the backend waiter parked (Gate 12 warmup-9)");
+        assert_eq!(got, 0xA5, "the re-woken thread maps the shared-cache page");
+    }
+
+    #[test]
+    fn eexist_skip_wakes_the_cross_uffd_waiter_copy() {
+        eexist_skip_wakes_the_cross_uffd_waiter(|addr| FillExtent::Copy { addr, slot: 0, pages: 1 });
+    }
+
+    #[test]
+    fn eexist_skip_wakes_the_cross_uffd_waiter_zero() {
+        eexist_skip_wakes_the_cross_uffd_waiter(|addr| FillExtent::Zero { addr, pages: 1 });
+    }
 }

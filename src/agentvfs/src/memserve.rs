@@ -43,13 +43,14 @@
 //! only spawn at assign — its manifest doesn't exist before). Spec:
 //! docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
@@ -397,17 +398,33 @@ pub fn inject_register_uffd(pid: i32, vmas: &[Vma]) -> Result<i32> {
 
 /// How clawback and the serve loop resolve a non-zero chunk hash to its
 /// record body (8-byte length prefix ‖ page). Never fabricates: an
-/// unresolvable chunk is an Err, and a fatal one.
+/// unresolvable chunk is an Err, and a fatal one. Implementations are
+/// internally synchronized (`&self` throughout): the SharedChunks handle
+/// is shared across the serve/prefetch/prefault threads with NO outer
+/// mutex, so a fetching resolver's network time never serializes against
+/// the fault path (the split-mutex follow-up — see FetchingChunks).
 pub trait ChunkSource {
-    fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>>;
+    fn chunk(&self, h: &Hash) -> Result<Vec<u8>>;
+    /// A local-only warm read: the record body when the store already
+    /// holds it, Ok(None) when it doesn't — never fetches. prefetch_hints'
+    /// Phase-11 per-slot fallback rides this so the walk stays near-no-op
+    /// and can never duplicate a concurrent fetch drive's GET.
+    fn resolve_local(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
+        let _ = h;
+        Ok(None)
+    }
     /// The backing store. Phase 11's exit-time thint record is written and
     /// committed through the same handle that served — a second MemStore on
     /// the same root would append at a stale cursor and corrupt the pack.
-    fn store_mut(&mut self) -> &mut MemStore;
+    /// The returned guard derefs to the one writer; a fetching resolver's
+    /// guard holds its state lock (the thint write serializes with
+    /// concurrent adoptions).
+    fn store_mut(&self) -> StoreMut<'_>;
     /// Phase 12 Track B: the scheduler-engaging bulk warm, ONE span per
-    /// call — the driver (prefetch_drive) loops, so the SharedChunks mutex
-    /// is held per span: fewer, bigger holds than the Phase-11 per-slot
-    /// walk's 32-record batches, with the fault path let in between spans.
+    /// call — the driver (prefetch_drive) loops. Since the split-mutex
+    /// follow-up a span's network GET runs OUTSIDE the resolver's state
+    /// lock (see FetchingChunks): the fault path is only ever held up by a
+    /// short plan/adopt/commit section, never by a span's wire time.
     /// `hints` restricts run starts to the hinted hashes' artifact indices
     /// (None = every missing record in artifact order);
     /// `min_span_records` floors one span's length in records (see
@@ -415,43 +432,58 @@ pub trait ChunkSource {
     /// no fetch capability (LocalChunks — the caller's Phase-11 per-slot
     /// fallback owns that case); Ok(Some(_)) with spans = 0 = the worklist
     /// is fully warm, the drive is done.
-    fn prefetch_runs(&mut self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
+    fn prefetch_runs(&self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
         let _ = (min_span_records, hints);
         Ok(None)
     }
 }
 
-/// The shared resolver: serve thread (per fault) and clawback (per page)
-/// lock per call — one MemStore writer, serialized by construction.
-pub type SharedChunks = Arc<Mutex<Box<dyn ChunkSource + Send>>>;
+/// The shared resolver: one Arc shared by the serve thread (per fault),
+/// clawback (per page), the prefetch drive, the prefault thread, and the
+/// exit-time thint write. There is NO outer mutex — implementations are
+/// internally synchronized (see ChunkSource), so a fetching resolver's
+/// network time never serializes against the fault path; the one
+/// MemStore-writer rule is enforced inside each implementation.
+pub type SharedChunks = Arc<dyn ChunkSource + Send + Sync>;
 
-pub fn shared_chunks<C: ChunkSource + Send + 'static>(c: C) -> SharedChunks {
-    Arc::new(Mutex::new(Box::new(c)))
+pub fn shared_chunks<C: ChunkSource + Send + Sync + 'static>(c: C) -> SharedChunks {
+    Arc::new(c)
 }
 
-/// Local store only — the Phase 9b behavior bit-for-bit.
+/// Local store only — the Phase 9b behavior bit-for-bit. The store rides
+/// a mutex so the handle is Sync (ChunkSource is `&self`-only).
 pub struct LocalChunks {
-    store: MemStore,
+    store: Mutex<MemStore>,
 }
 
 impl LocalChunks {
     pub fn new(store: MemStore) -> Self {
-        Self { store }
+        Self {
+            store: Mutex::new(store),
+        }
     }
 }
 
 impl ChunkSource for LocalChunks {
-    fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>> {
-        self.store.read_record(CHUNK_TAG, h)
+    fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
+        self.store.lock().unwrap().read_record(CHUNK_TAG, h)
     }
 
-    fn store_mut(&mut self) -> &mut MemStore {
-        &mut self.store
+    fn resolve_local(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
+        let g = self.store.lock().unwrap();
+        if g.contains(h) {
+            return g.read_record(CHUNK_TAG, h).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn store_mut(&self) -> StoreMut<'_> {
+        StoreMut::Local(self.store.lock().unwrap())
     }
 }
 
 /// What the fetching resolver moved (gate accounting); atomics so the CLI
-/// can read them after the Arc<Mutex<…>> has been shared with the serve
+/// can read them after the SharedChunks Arc has been shared with the serve
 /// thread.
 #[derive(Default)]
 pub struct ServeFetchStats {
@@ -504,6 +536,10 @@ impl PrefetchStats {
     }
 }
 
+/// The resolver's log sink behind its mutex (the sink is FnMut; held for
+/// one line at a time).
+type SharedLog = Mutex<Box<dyn FnMut(&str) + Send>>;
+
 /// Local-first, fetch-on-miss: a miss fetches the maximal run of
 /// consecutive-in-artifact-order missing records starting at the wanted
 /// index (capped at `window`) from the remote 9.5 export artifact — one
@@ -515,20 +551,83 @@ impl PrefetchStats {
 /// content is never fabricated. Phase 12 Track B adds the prefetch half:
 /// `prefetch_runs` warms the store AHEAD of faults in ≥ 4 MiB spans (the
 /// dfdaemon scheduler threshold) — see `prefetch_span`.
+///
+/// Locking (the split-mutex follow-up to the Phase-11/12 specs' recorded
+/// risk): `inner` is the ONLY state lock and is held for short sections
+/// only — presence checks, run/span planning, verified adoption, commit,
+/// stats, the PrefetchWalk cursor. The network GET runs with NO lock held,
+/// so a fault's fill never queues behind a prefetch span's >4 MiB GET
+/// (the head-of-line Gate 12 measured). Duplicate suppression: a planned
+/// span's artifact range is registered in `inflight` under the lock; a
+/// later planner whose span overlaps an in-flight range (or that wants an
+/// in-flight record) waits on the condvar instead of issuing a duplicate
+/// GET. Non-overlapping spans fetch concurrently — unbounded by design:
+/// every GET is an independent curl subprocess, dfdaemon coalesces piece
+/// fetches server-side, and in practice there are exactly two fetchers
+/// (the fault path and one prefetch drive). A finisher (success or
+/// failure) removes its range and notify_all()s; woken threads re-plan —
+/// the first misser's fetch lands its records local for the waiter, a
+/// failed fetcher leaves its waiters to their own bounded-retry fetch
+/// (no deadlock, no infinite wait). The store keeps exactly one writer:
+/// all adoption/commits serialize on `inner`.
 pub struct FetchingChunks<S: RangeSource> {
-    store: MemStore,
+    inner: Arc<(Mutex<FetchState>, Condvar)>,
     source: S,
     artifact: String,
+    /// Artifact layout (immutable after construction): record i sits at
+    /// header_len + i × CHUNK_RECORD_LEN; index maps hash → artifact offset.
     order: Vec<Hash>,
-    index: std::collections::HashMap<Hash, u64>,
+    index: HashMap<Hash, u64>,
     header_len: u64,
     window: usize,
     stats: Arc<ServeFetchStats>,
-    log: Box<dyn FnMut(&str) + Send>,
+    /// Mutex only because the sink is FnMut; held for one line at a time.
+    log: SharedLog,
+}
+
+/// The lock-protected half of FetchingChunks (see the struct doc): the one
+/// MemStore writer, the prefetch walk, and the in-flight fetch registry.
+/// `inflight` holds the half-open artifact record ranges `[start, end)`
+/// currently being fetched (ranges are registered at plan time, so no two
+/// in-flight spans ever overlap). pub only because `StoreMut`'s fetching
+/// arm carries its guard — the fields never are.
+#[doc(hidden)]
+pub struct FetchState {
+    store: MemStore,
+    inflight: HashSet<(usize, usize)>,
     /// The current prefetch drive's walk, built by the first prefetch_runs
     /// call of a drive and rebuilt whenever the hint set changes (one
     /// drive at a time; a new worklist restarts the walk).
     prefetch_walk: Option<PrefetchWalk>,
+}
+
+/// One fetch attempt's in-flight registration. `finish` removes the range
+/// and wakes every waiter — on success AND on failure (a waiter re-plans:
+/// the landed records are local now, or the failed range is free for its
+/// own bounded-retry fetch). Dropping without `finish` still removes the
+/// range (a panic must never wedge the waiters).
+struct Inflight {
+    inner: Arc<(Mutex<FetchState>, Condvar)>,
+    range: Option<(usize, usize)>,
+}
+
+impl Inflight {
+    fn finish(mut self) {
+        self.take();
+    }
+
+    fn take(&mut self) {
+        if let Some(r) = self.range.take() {
+            self.inner.0.lock().unwrap().inflight.remove(&r);
+            self.inner.1.notify_all();
+        }
+    }
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.take();
+    }
 }
 
 /// One prefetch drive's walk state (FetchingChunks::prefetch_span).
@@ -563,7 +662,14 @@ impl<S: RangeSource> FetchingChunks<S> {
             .map(|(i, h)| (*h, header_len + (i as u64) * CHUNK_RECORD_LEN))
             .collect();
         Self {
-            store,
+            inner: Arc::new((
+                Mutex::new(FetchState {
+                    store,
+                    inflight: HashSet::new(),
+                    prefetch_walk: None,
+                }),
+                Condvar::new(),
+            )),
             source,
             artifact,
             order,
@@ -571,12 +677,19 @@ impl<S: RangeSource> FetchingChunks<S> {
             header_len,
             window: window.max(1),
             stats,
-            log,
-            prefetch_walk: None,
+            log: Mutex::new(log),
         }
     }
 
-    fn get_range_retry(&mut self, off: u64, len: u64) -> Result<Vec<u8>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FetchState> {
+        self.inner.0.lock().unwrap()
+    }
+
+    fn condvar(&self) -> &Condvar {
+        &self.inner.1
+    }
+
+    fn get_range_retry(&self, off: u64, len: u64) -> Result<Vec<u8>> {
         let mut delays = [250u64, 1000, 4000].into_iter();
         loop {
             match self.source.get_range(&self.artifact, off, len) {
@@ -584,7 +697,7 @@ impl<S: RangeSource> FetchingChunks<S> {
                 Err(e) => match delays.next() {
                     Some(d) => {
                         self.stats.retries.fetch_add(1, Ordering::Relaxed);
-                        (self.log)(&format!(
+                        (self.log.lock().unwrap())(&format!(
                             "fetch retry off={off} len={len} in {d}ms: {e}"
                         ));
                         std::thread::sleep(std::time::Duration::from_millis(d));
@@ -613,48 +726,91 @@ impl<S: RangeSource> FetchingChunks<S> {
     ///   for it — the 9.7 finding the gate asserts rather than hides).
     ///
     /// The span rides one ranged GET through get_range_retry (the miss
-    /// path's bounded-retry-then-loud-death semantics, P5); every record —
-    /// padding included — is frame + checksum + re-hash verified by `adopt`
-    /// before the per-span commit. Moves count into ServeFetchStats like
-    /// the miss path's batches, so FETCHED stays "everything the resolver
-    /// moved". spans = 0 in the return means the worklist is fully warm.
-    fn prefetch_span(&mut self, min_span: usize) -> Result<PrefetchStats> {
-        let mut stats = PrefetchStats::default();
+    /// path's bounded-retry-then-loud-death semantics, P5) with NO lock
+    /// held — the plan and the adopt+commit are the only locked sections
+    /// (the split-mutex follow-up: a prefetch span's wire time never blocks
+    /// the fault path). Every record — padding included — is frame +
+    /// checksum + re-hash verified by `adopt` before the per-span commit.
+    /// A span whose planned range overlaps an in-flight fetch waits on the
+    /// condvar and re-plans (duplicate suppression); a span that turns out
+    /// fully warm after a wait still advances the cursor and reports
+    /// spans = 0. Moves count into ServeFetchStats like the miss path's
+    /// batches, so FETCHED stays "everything the resolver moved". spans = 0
+    /// in the return means the worklist is fully warm.
+    fn prefetch_span(&self, min_span: usize) -> Result<PrefetchStats> {
         let total = self.order.len();
+        // Plan (locked): pick the span [start, end), register it in-flight,
+        // learn the cursor position it will advance to. Re-plans after a
+        // condvar wait until the worklist is warm or a free span exists.
         let (start, end, next_pos) = {
-            let walk = self
-                .prefetch_walk
-                .as_mut()
-                .expect("prefetch_runs builds the walk first");
-            while walk.pos < walk.candidates.len()
-                && self.store.contains(&self.order[walk.candidates[walk.pos]])
-            {
-                walk.pos += 1;
-            }
-            let Some(&start) = walk.candidates.get(walk.pos) else {
-                return Ok(stats); // fully warm: the driver's done signal
-            };
-            let mut end = start + 1;
-            while end < total && !self.store.contains(&self.order[end]) {
-                end += 1;
-            }
-            if end - start < min_span && start + min_span <= total {
-                end = start + min_span;
-                // The pad may land inside a later missing run: complete it.
-                while end < total && !self.store.contains(&self.order[end]) {
-                    end += 1;
+            let mut g = self.lock();
+            loop {
+                // Disjoint field borrows of the state (walk cursor vs store
+                // vs registry) need one reborrow past the guard's Deref.
+                enum Plan {
+                    Warm,
+                    Wait,
+                    Span(usize, usize, usize),
+                }
+                let plan = 'plan: {
+                    let st = &mut *g;
+                    let walk = st
+                        .prefetch_walk
+                        .as_mut()
+                        .expect("prefetch_runs builds the walk first");
+                    while walk.pos < walk.candidates.len()
+                        && st.store.contains(&self.order[walk.candidates[walk.pos]])
+                    {
+                        walk.pos += 1;
+                    }
+                    let Some(&start) = walk.candidates.get(walk.pos) else {
+                        break 'plan Plan::Warm;
+                    };
+                    let mut end = start + 1;
+                    while end < total && !st.store.contains(&self.order[end]) {
+                        end += 1;
+                    }
+                    if end - start < min_span && start + min_span <= total {
+                        end = start + min_span;
+                        // The pad may land inside a later missing run: complete it.
+                        while end < total && !st.store.contains(&self.order[end]) {
+                            end += 1;
+                        }
+                    }
+                    if st.inflight.iter().any(|&(s, e)| s < end && start < e) {
+                        break 'plan Plan::Wait;
+                    }
+                    let mut next_pos = walk.pos;
+                    while next_pos < walk.candidates.len() && walk.candidates[next_pos] < end {
+                        next_pos += 1;
+                    }
+                    Plan::Span(start, end, next_pos)
+                };
+                match plan {
+                    Plan::Warm => return Ok(PrefetchStats::default()), // the driver's done signal
+                    Plan::Wait => {
+                        // A concurrent fetch owns part of this span: wait
+                        // for it to land (or fail), then re-plan.
+                        g = self.condvar().wait(g).unwrap();
+                        continue;
+                    }
+                    Plan::Span(start, end, next_pos) => {
+                        g.inflight.insert((start, end));
+                        break (start, end, next_pos);
+                    }
                 }
             }
-            let mut next_pos = walk.pos;
-            while next_pos < walk.candidates.len() && walk.candidates[next_pos] < end {
-                next_pos += 1;
-            }
-            (start, end, next_pos)
+        };
+        let guard = Inflight {
+            inner: Arc::clone(&self.inner),
+            range: Some((start, end)),
         };
         // Artifact offsets are arithmetic in the layout (spec 9.5), as in
         // the miss path: record i sits at header_len + i × CHUNK_RECORD_LEN.
         let off = self.header_len + start as u64 * CHUNK_RECORD_LEN;
         let len = (end - start) as u64 * CHUNK_RECORD_LEN;
+        // The network half runs unlocked — concurrent fault fills and
+        // non-overlapping fetches proceed against the state lock meanwhile.
         let bytes = self.get_range_retry(off, len)?;
         if bytes.len() as u64 != len {
             return Err(err(format!(
@@ -662,49 +818,89 @@ impl<S: RangeSource> FetchingChunks<S> {
                 bytes.len()
             )));
         }
-        for (rec, h) in self.order[start..end].iter().enumerate() {
-            let present = self.store.contains(h);
-            let pos = rec * CHUNK_RECORD_LEN as usize;
-            adopt(&bytes[pos..pos + CHUNK_RECORD_LEN as usize], h, CHUNK_TAG, &mut self.store)?;
-            if !present {
-                stats.records_adopted += 1;
-                stats.bytes_adopted += CHUNK_RECORD_LEN;
+        // Adopt + commit (locked): everything fetched is verified by adopt
+        // before it lands; records a concurrent fetcher adopted while this
+        // GET was on the wire dedup-hit like any present padding.
+        let mut stats = PrefetchStats::default();
+        {
+            let mut g = self.lock();
+            let mut newly = 0u64;
+            for (rec, h) in self.order[start..end].iter().enumerate() {
+                let present = g.store.contains(h);
+                let pos = rec * CHUNK_RECORD_LEN as usize;
+                adopt(&bytes[pos..pos + CHUNK_RECORD_LEN as usize], h, CHUNK_TAG, &mut g.store)?;
+                if !present {
+                    newly += 1;
+                    stats.bytes_adopted += CHUNK_RECORD_LEN;
+                }
             }
+            g.store.commit()?;
+            g.prefetch_walk.as_mut().expect("built above").pos = next_pos;
+            stats.records_adopted = newly;
         }
-        self.store.commit()?;
-        self.prefetch_walk.as_mut().expect("built above").pos = next_pos;
+        guard.finish();
         stats.spans = 1;
         stats.bytes_fetched = len;
         self.stats.records.fetch_add(stats.records_adopted, Ordering::Relaxed);
         self.stats.bytes.fetch_add(len, Ordering::Relaxed);
         self.stats.batches.fetch_add(1, Ordering::Relaxed);
-        (self.log)(&format!(
+        (self.log.lock().unwrap())(&format!(
             "prefetch span off={off} records={} bytes={len}",
             end - start
         ));
         Ok(stats)
     }
-}
 
-impl<S: RangeSource + Send> ChunkSource for FetchingChunks<S> {
-    fn chunk(&mut self, h: &Hash) -> Result<Vec<u8>> {
-        if self.store.contains(h) {
-            return self.store.read_record(CHUNK_TAG, h);
-        }
-        let Some(&off) = self.index.get(h) else {
-            return Err(err(format!("chunk {h}: not in the artifact's chunk sequence")));
-        };
-        // Artifact offsets are arithmetic in the layout (spec 9.5):
-        // index i sits at header_len + i × CHUNK_RECORD_LEN.
-        let start = ((off - self.header_len) / CHUNK_RECORD_LEN) as usize;
-        let mut n = 0usize;
-        while n < self.window {
-            match self.order.get(start + n) {
-                Some(h2) if !self.store.contains(h2) => n += 1,
-                _ => break,
+    /// The miss path: resolve one chunk hash to its record body, fetching
+    /// the maximal missing run it heads when absent. The network GET runs
+    /// unlocked between the plan and the verified adopt+commit (the
+    /// split-mutex shape — see the struct doc); a second misser of an
+    /// in-flight record waits on the condvar and re-plans rather than
+    /// issuing a duplicate GET, and a failed fetcher wakes its waiters to
+    /// their own bounded-retry fetch.
+    fn resolve_one(&self, h: &Hash) -> Result<Vec<u8>> {
+        // Plan (locked): the local fast path, else the missing run
+        // [start, start+n) this miss heads, registered in-flight. A record
+        // another thread is already fetching (or a run that would overlap
+        // an in-flight span) waits on the condvar and re-plans.
+        let (start, n) = {
+            let mut g = self.lock();
+            loop {
+                if g.store.contains(h) {
+                    return g.store.read_record(CHUNK_TAG, h);
+                }
+                let Some(&off) = self.index.get(h) else {
+                    return Err(err(format!(
+                        "chunk {h}: not in the artifact's chunk sequence"
+                    )));
+                };
+                // Artifact offsets are arithmetic in the layout (spec 9.5):
+                // index i sits at header_len + i × CHUNK_RECORD_LEN.
+                let start = ((off - self.header_len) / CHUNK_RECORD_LEN) as usize;
+                let mut n = 0usize;
+                while n < self.window {
+                    match self.order.get(start + n) {
+                        Some(h2) if !g.store.contains(h2) => n += 1,
+                        _ => break,
+                    }
+                }
+                if g.inflight.iter().any(|&(s, e)| s < start + n && start < e) {
+                    // A concurrent fetch owns this record (or part of the
+                    // planned run): wait for it to land or fail, re-plan.
+                    g = self.condvar().wait(g).unwrap();
+                    continue;
+                }
+                g.inflight.insert((start, start + n));
+                break (start, n);
             }
-        }
+        };
+        let guard = Inflight {
+            inner: Arc::clone(&self.inner),
+            range: Some((start, start + n)),
+        };
+        let off = self.header_len + start as u64 * CHUNK_RECORD_LEN;
         let len = n as u64 * CHUNK_RECORD_LEN;
+        // The network half runs unlocked.
         let bytes = self.get_range_retry(off, len)?;
         if bytes.len() as u64 != len {
             return Err(err(format!(
@@ -712,24 +908,50 @@ impl<S: RangeSource + Send> ChunkSource for FetchingChunks<S> {
                 bytes.len()
             )));
         }
-        for (i, h2) in self.order[start..start + n].iter().enumerate() {
-            let pos = i * CHUNK_RECORD_LEN as usize;
-            adopt(
-                &bytes[pos..pos + CHUNK_RECORD_LEN as usize],
-                h2,
-                CHUNK_TAG,
-                &mut self.store,
-            )?;
-            self.stats.records.fetch_add(1, Ordering::Relaxed);
+        // Adopt + commit (locked): verify frame + checksum + re-hash before
+        // anything lands (P5); commit ordering stays fsync mem.pack →
+        // IndexMem flush → fsync meta.log (P3) under the one writer.
+        {
+            let mut g = self.lock();
+            for (i, h2) in self.order[start..start + n].iter().enumerate() {
+                let pos = i * CHUNK_RECORD_LEN as usize;
+                if g.store.contains(h2) {
+                    // A concurrent fetch adopted it while this GET was on
+                    // the wire — the dedup win, not a double store.
+                    continue;
+                }
+                adopt(
+                    &bytes[pos..pos + CHUNK_RECORD_LEN as usize],
+                    h2,
+                    CHUNK_TAG,
+                    &mut g.store,
+                )?;
+                self.stats.records.fetch_add(1, Ordering::Relaxed);
+            }
+            g.store.commit()?;
         }
-        self.store.commit()?;
+        guard.finish();
         self.stats.batches.fetch_add(1, Ordering::Relaxed);
         self.stats.bytes.fetch_add(len, Ordering::Relaxed);
-        (self.log)(&format!("fetch batch off={off} records={n} bytes={len}"));
-        self.store.read_record(CHUNK_TAG, h)
+        (self.log.lock().unwrap())(&format!("fetch batch off={off} records={n} bytes={len}"));
+        self.lock().store.read_record(CHUNK_TAG, h)
+    }
+}
+
+impl<S: RangeSource> ChunkSource for FetchingChunks<S> {
+    fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
+        self.resolve_one(h)
     }
 
-    fn prefetch_runs(&mut self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
+    fn resolve_local(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
+        let g = self.lock();
+        if g.store.contains(h) {
+            return g.store.read_record(CHUNK_TAG, h).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn prefetch_runs(&self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
         // Clamped to the artifact length so `start + min_span` below can
         // neither overflow nor overshoot in the floor comparison.
         let min_span = min_span_records.max(1).min(self.order.len().max(1));
@@ -738,32 +960,66 @@ impl<S: RangeSource + Send> ChunkSource for FetchingChunks<S> {
         // chunk sequence doesn't name is dropped — prefetch_hints filters
         // the zero chunk, and load_thint pins every hinted hash to this
         // manifest, so a foreign hash cannot arrive).
-        let stale = match &self.prefetch_walk {
-            Some(w) => w.key.as_deref() != hints,
-            None => true,
-        };
-        if stale {
-            let mut candidates: Vec<usize> = match hints {
-                Some(hs) => hs
-                    .iter()
-                    .filter_map(|h| self.index.get(h))
-                    .map(|&off| ((off - self.header_len) / CHUNK_RECORD_LEN) as usize)
-                    .collect(),
-                None => (0..self.order.len()).collect(),
+        {
+            let mut g = self.lock();
+            let stale = match &g.prefetch_walk {
+                Some(w) => w.key.as_deref() != hints,
+                None => true,
             };
-            candidates.sort_unstable();
-            candidates.dedup();
-            self.prefetch_walk = Some(PrefetchWalk {
-                key: hints.map(|hs| hs.to_vec()),
-                candidates,
-                pos: 0,
-            });
+            if stale {
+                let mut candidates: Vec<usize> = match hints {
+                    Some(hs) => hs
+                        .iter()
+                        .filter_map(|h| self.index.get(h))
+                        .map(|&off| ((off - self.header_len) / CHUNK_RECORD_LEN) as usize)
+                        .collect(),
+                    None => (0..self.order.len()).collect(),
+                };
+                candidates.sort_unstable();
+                candidates.dedup();
+                g.prefetch_walk = Some(PrefetchWalk {
+                    key: hints.map(|hs| hs.to_vec()),
+                    candidates,
+                    pos: 0,
+                });
+            }
         }
         Ok(Some(self.prefetch_span(min_span)?))
     }
 
-    fn store_mut(&mut self) -> &mut MemStore {
-        &mut self.store
+    fn store_mut(&self) -> StoreMut<'_> {
+        StoreMut::Fetching(self.lock())
+    }
+}
+
+/// The store handle `ChunkSource::store_mut` hands out: it dereferences to
+/// the one MemStore writer, so the exit-time thint write + commit
+/// serializes with concurrent adoptions (split-mutex follow-up — the
+/// one-writer rule is unchanged; the fetching arm holds the resolver's
+/// state lock for the guard's lifetime).
+pub enum StoreMut<'a> {
+    /// LocalChunks: a guard on the store's own mutex.
+    Local(std::sync::MutexGuard<'a, MemStore>),
+    /// FetchingChunks: a guard on the resolver's state lock.
+    Fetching(std::sync::MutexGuard<'a, FetchState>),
+}
+
+impl std::ops::Deref for StoreMut<'_> {
+    type Target = MemStore;
+    fn deref(&self) -> &MemStore {
+        match self {
+            StoreMut::Local(g) => g,
+            StoreMut::Fetching(g) => &g.store,
+        }
+    }
+}
+
+impl std::ops::DerefMut for StoreMut<'_> {
+    fn deref_mut(&mut self) -> &mut MemStore {
+        match self {
+            StoreMut::Local(g) => g,
+            StoreMut::Fetching(g) => &mut g.store,
+        }
     }
 }
 
@@ -835,9 +1091,9 @@ impl TouchedSet {
 /// returning the record hash the CLI prints as `TOUCHED <hex>`.
 pub fn write_thint(chunks: &SharedChunks, m: &Manifest, manifest: &Hash, touched: &TouchedSet) -> Result<Hash> {
     let body = encode_thint(manifest, m, touched.bitmaps())?;
-    let mut g = chunks.lock().unwrap();
-    let h = g.store_mut().write_record(THINT_TAG, &body)?;
-    g.store_mut().commit()?;
+    let mut g = chunks.store_mut();
+    let h = g.write_record(THINT_TAG, &body)?;
+    g.commit()?;
     Ok(h)
 }
 
@@ -890,7 +1146,7 @@ pub fn clawback(
             }
             continue;
         }
-        let chunk = chunks.lock().unwrap().chunk(h)?;
+        let chunk = chunks.chunk(h)?;
         if chunk.len() != 8 + PAGE_SIZE as usize {
             return Err(err(format!("chunk {h}: stored length is not one page")));
         }
@@ -1101,7 +1357,7 @@ pub fn serve_loop_ext(
             }
             let mut payload = Vec::with_capacity(run * PAGE_SIZE as usize);
             for h in &blk.page_hashes[slot..slot + run] {
-                let chunk = chunks.lock().unwrap().chunk(h)?;
+                let chunk = chunks.chunk(h)?;
                 if chunk.len() != 8 + PAGE_SIZE as usize {
                     return Err(err(format!("chunk {h}: stored length is not one page")));
                 }
@@ -1161,9 +1417,10 @@ pub fn serve_loop(
 // -- hint prefetch / prefault (Phase 11 Design item 4; Phase 12 Track B) --------
 
 /// Phase 12 Track B: drive one prefetch worklist to completion, one span
-/// per SharedChunks hold — the accepted shape (spec): fewer, bigger holds
-/// than the Phase-11 per-slot walk's 32-record batch holds, with the fault
-/// path let in between spans. `hints` restricts the warm to the hinted
+/// per prefetch_runs call. Since the split-mutex follow-up a span's GET
+/// runs outside the resolver's state lock, so the drive no longer holds
+/// the fault path behind network time at all — only short plan/adopt/
+/// commit sections serialize. `hints` restricts the warm to the hinted
 /// hashes' artifact indices; None warms every missing record in artifact
 /// order. Ok(None) = the resolver has no fetch capability (LocalChunks —
 /// the caller's Phase-11 per-slot fallback owns that case; nothing was
@@ -1176,7 +1433,7 @@ pub fn prefetch_drive(
 ) -> Result<Option<PrefetchStats>> {
     let mut total: Option<PrefetchStats> = None;
     loop {
-        let step = chunks.lock().unwrap().prefetch_runs(min_span_records, hints)?;
+        let step = chunks.prefetch_runs(min_span_records, hints)?;
         let Some(step) = step else {
             return Ok(None);
         };
@@ -1201,9 +1458,10 @@ pub fn prefetch_drive(
 /// records come along); a local-only resolver keeps the Phase-11 per-slot
 /// walk below (near-no-op warm reads on a fully local store). Zero slots
 /// are skipped even if a corrupt hint sets their bit (the zero chunk is
-/// not in the export artifact's chunk sequence). Caveat (spec): the warm
-/// serializes with fault serving on the SharedChunks mutex — one hold per
-/// span now, fewer and bigger than before; measured, not hidden.
+/// not in the export artifact's chunk sequence). The warm no longer
+/// serializes on network time (split-mutex follow-up): a span's GET runs
+/// outside the resolver's state lock, so the fault path only ever waits
+/// behind a short plan/adopt/commit section.
 pub fn prefetch_hints(
     chunks: &SharedChunks,
     blk: &BlockManifest,
@@ -1227,10 +1485,17 @@ pub fn prefetch_hints(
     if prefetch_drive(chunks, min_span_records, Some(&hashes), log)?.is_some() {
         return Ok(warmed);
     }
-    // Phase-11 fallback (LocalChunks): per-slot warm reads.
+    // Phase-11 fallback (LocalChunks): per-slot warm reads. A local-miss
+    // read only — the fetching resolver above already owns every fetch, so
+    // this walk never issues GETs of its own (a transient miss races with
+    // the drive and resolves to an absent body; a genuine store error
+    // stays loud).
     let mut n = 0u64;
     for h in &hashes {
-        chunks.lock().unwrap().chunk(h)?; // warm; the body is the fault path's business
+        match chunks.resolve_local(h)? {
+            Some(_) => {} // warm; the body is the fault path's business
+            None => continue,
+        }
         n += 1;
         if n.is_multiple_of(512) {
             log(&format!("hint prefetch warmed={n}"));
@@ -1280,7 +1545,7 @@ pub(crate) fn prefault_copy_slots(
 ) {
     let mut copied = 0u64;
     for (addr, h) in slots {
-        let chunk = match chunks.lock().unwrap().chunk(h) {
+        let chunk = match chunks.chunk(h) {
             Ok(c) => c,
             Err(e) => {
                 log(&format!("prefault: chunk {h}: {e}"));
@@ -1918,7 +2183,8 @@ pub fn serve_assign_tail(
 /// The full serve flow: spawn → wait load → discover → inject → clawback →
 /// ready → serve. Any failure kills the child and returns Err. Chunk
 /// resolution rides the shared `chunks` resolver (Phase 9.7): the serve
-/// thread and clawback serialize on its mutex, one MemStore writer.
+/// thread and clawback share it lock-free (ChunkSource is internally
+/// synchronized), one MemStore writer.
 /// Phase 11: faults fill same-class extents (`opts.readahead`), every
 /// COPY-served slot is recorded in the touched-set returned at exit, and a
 /// `--hints` record spawns a prefetch thread (store warming from the start;

@@ -625,7 +625,7 @@ fn fetching_chunks_miss_fetches_coalesced_batch_and_adopts() {
     assert_eq!(calls.load(Ordering::Relaxed), calls_prefix);
 
     let (ha, hb, hc) = chunk_hashes(&m);
-    let (mut fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
     // miss at index 1 (BB): coalesces the missing run [BB, CC] in one GET
     let body = fc.chunk(&hb).expect("chunk BB");
     assert_eq!(&body[..8], &(PAGE as u64).to_le_bytes());
@@ -651,7 +651,7 @@ fn fetching_chunks_miss_fetches_coalesced_batch_and_adopts() {
     // warm resolver over the same store: zero fetches (the adoption claim)
     let (src2, calls2) = FsSource::new(origin.path());
     let tstore2 = MemStore::open(target.path()).unwrap();
-    let (mut fc2, stats2) = fetching(tstore2, src2, &art, &m, header_len, 8);
+    let (fc2, stats2) = fetching(tstore2, src2, &art, &m, header_len, 8);
     for h in [ha, hb, hc] {
         fc2.chunk(&h).expect("warm chunk");
     }
@@ -675,7 +675,7 @@ fn fetching_chunks_breaks_the_run_at_a_present_record() {
     tstore.commit().expect("commit");
     let calls0 = calls.load(Ordering::Relaxed);
 
-    let (mut fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
     fc.chunk(&ha).expect("chunk AA");
     let (rec, byt, bat, _) = stats.snapshot();
     assert_eq!((rec, bat), (1, 1), "run [AA | BB present] = one record");
@@ -700,7 +700,7 @@ fn fetching_chunks_rejects_corrupt_content_and_adopts_nothing() {
         inner: csrc,
         from: header_len,
     };
-    let (mut fc, _stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
+    let (fc, _stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
     assert!(fc.chunk(&ha).is_err(), "corrupt batch must fail");
     drop(fc);
     let check = MemStore::open(target.path()).unwrap();
@@ -721,7 +721,7 @@ fn fetching_chunks_retries_then_succeeds() {
         inner: fsrc,
         fail_left: Cell::new(2),
     };
-    let (mut fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
     let body = fc.chunk(&ha).expect("chunk AA after retries");
     assert_eq!(&body[8..], &page(0xAA)[..]);
     let (_, _, bat, ret) = stats.snapshot();
@@ -742,7 +742,7 @@ fn fetching_chunks_gives_up_after_bounded_retries() {
         inner: fsrc,
         fail_left: Cell::new(u32::MAX),
     };
-    let (mut fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
     let t0 = std::time::Instant::now();
     assert!(fc.chunk(&ha).is_err(), "permanent failure is fatal, not fabricated");
     let (rec, _, bat, ret) = stats.snapshot();
@@ -1685,7 +1685,7 @@ fn prefetch_runs_matches_the_per_slot_walk_content() {
     let (src_b, _c) = FsSource::new(origin.path());
     let target_b = target_store();
     let (m_b, hlen_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
-    let (mut fc_b, _stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
+    let (fc_b, _stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
     for h in [ha, hb, hc] {
         fc_b.chunk(&h).expect("walk");
     }
@@ -1772,7 +1772,7 @@ fn prefetch_runs_corrupt_record_dies_loud_and_adopts_nothing_of_the_span() {
         inner: csrc,
         from: header_len,
     };
-    let (mut fc, stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
     // The floor-2 walk's first span is the whole [0,6) run; the corrupt
     // byte lands in its last record.
     assert!(fc.prefetch_runs(2, None).is_err(), "corrupt content is fatal");
@@ -1800,7 +1800,7 @@ fn prefetch_runs_permanent_failure_dies_after_bounded_retries() {
         inner: fsrc,
         fail_left: Cell::new(u32::MAX),
     };
-    let (mut fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
     assert!(
         fc.prefetch_runs(2, None).is_err(),
         "permanent failure is fatal, not fabricated"
@@ -1839,7 +1839,7 @@ fn prefetch_min_run_one_equals_phase11_per_slot_behavior() {
     let target_b = target_store();
     let (m_b, hlen_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
     let (src_b, ranges_b) = RecSource::new(origin.path());
-    let (mut fc_b, stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
+    let (fc_b, stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
     fc_b.chunk(&ha).expect("walk AA");
     fc_b.chunk(&hb).expect("walk BB");
 
@@ -2452,4 +2452,515 @@ fn prefetch_spawn_with_hints_is_default_on() {
         "the hinted warm is default-on: the span adopted the hinted run"
     );
     assert_eq!(calls.load(Ordering::Relaxed) - calls_prefix, 1, "one span");
+}
+
+
+// ---------------------------------------------------------------------------
+// Split-mutex follow-up (the Phase-11/12 specs' recorded risk): the fetching
+// resolver's network time rides no lock the fault path needs — plan/adopt/
+// commit under the short state lock, the GET outside it, duplicate GETs
+// suppressed by the in-flight registry + condvar. Pinned with barrier-gated
+// FS fakes (interleavings are barrier-ordered, never wall-clock), watchdog
+// timeouts on every rendezvous so a regression deadlocks loudly, not flaky.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Barrier;
+
+/// The shared GET log (offset, len per attempt) the gated sources hand back.
+type RangeLog = Arc<Mutex<Vec<(u64, u64)>>>;
+
+/// Every ranged GET is counted, recorded, and passed to the test's hook
+/// INSIDE the GET (before the bytes are served), so one exact GET can be
+/// barrier-pinned in flight while every other GET serves straight through.
+/// (The pre-warm rides a separate plain FsSource, as with RecSource — only
+/// the exercised GETs land here.)
+struct GateSource {
+    inner: FsSource,
+    attempts: Arc<AtomicUsize>,
+    ranges: RangeLog,
+    hook: Arc<dyn Fn(usize, u64, u64) + Send + Sync>,
+}
+
+impl GateSource {
+    fn new(
+        root: &std::path::Path,
+        hook: impl Fn(usize, u64, u64) + Send + Sync + 'static,
+    ) -> (Self, Arc<AtomicUsize>, RangeLog) {
+        let (inner, _calls) = FsSource::new(root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                inner,
+                attempts: Arc::clone(&attempts),
+                ranges: Arc::clone(&ranges),
+                hook: Arc::new(hook),
+            },
+            attempts,
+            ranges,
+        )
+    }
+}
+
+impl RangeSource for GateSource {
+    fn get_all(&self, path: &str) -> agentvfs::Result<Vec<u8>> {
+        self.inner.get_all(path)
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        self.ranges.lock().unwrap().push((offset, len));
+        (self.hook)(n, offset, len);
+        self.inner.get_range(path, offset, len)
+    }
+}
+
+/// Fails every ranged GET while `fail` is set (the failure tests'
+/// transport). Attempts are counted and hooked BEFORE the failure check,
+/// so even a failing attempt is barrier-pinnable, and the attempt count
+/// doubles as the bounded-retry schedule's witness.
+struct SwitchSource {
+    inner: FsSource,
+    fail: Arc<AtomicBool>,
+    attempts: Arc<AtomicUsize>,
+    hook: Arc<dyn Fn(usize, u64, u64) + Send + Sync>,
+}
+
+impl SwitchSource {
+    fn new(
+        root: &std::path::Path,
+        fail: Arc<AtomicBool>,
+        hook: impl Fn(usize, u64, u64) + Send + Sync + 'static,
+    ) -> (Self, Arc<AtomicUsize>) {
+        let (inner, _calls) = FsSource::new(root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                inner,
+                fail,
+                attempts: Arc::clone(&attempts),
+                hook: Arc::new(hook),
+            },
+            attempts,
+        )
+    }
+}
+
+impl RangeSource for SwitchSource {
+    fn get_all(&self, path: &str) -> agentvfs::Result<Vec<u8>> {
+        self.inner.get_all(path)
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        (self.hook)(n, offset, len);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(agentvfs::CasError::Missing(
+                "switch source failing".to_string(),
+            ));
+        }
+        self.inner.get_range(path, offset, len)
+    }
+}
+
+/// (a) head-of-line: a prefetch span's GET in flight must NOT delay an
+/// independent fault's fill. The span [0,2) is barrier-pinned inside its
+/// GET; the fault's record 3 fetch ([3,4), disjoint) must complete anyway —
+/// proven by the body arriving while the span is still blocked. Under the
+/// pre-split single mutex the fill queued behind the span's GET and the
+/// watchdog below fired.
+#[test]
+fn split_mutex_prefetch_get_never_blocks_an_independent_fault() {
+    let (origin, mh, _m, hs) = big_origin(6);
+    let art = artifact_name(&mh);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    // Records 2 and 4 present: the drive's first span is [0,2); record 3's
+    // miss run is [3,4) — disjoint from the span.
+    preplace(&origin, &mut tstore, &[hs[2], hs[4]]);
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (started2, release2) = (Arc::clone(&started), Arc::clone(&release));
+    let (src, attempts, ranges) = GateSource::new(origin.path(), move |_n, off, len| {
+        if off == header_len && len == 2 * CHUNK_RECORD_LEN {
+            started2.wait(); // the span's GET is now in flight
+            release2.wait(); // hold it until the fault's fill has landed
+        }
+    });
+    let (fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+
+    let drive_chunks = Arc::clone(&chunks);
+    let drive = std::thread::spawn(move || {
+        prefetch_drive(&drive_chunks, 1, None, &mut |_| {}).expect("drive")
+    });
+
+    let fault_chunks = Arc::clone(&chunks);
+    let h3 = hs[3];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fault = std::thread::spawn(move || {
+        started.wait(); // the prefetch span's GET is in flight now
+        let body = fault_chunks.chunk(&h3);
+        tx.send(body).expect("send");
+    });
+
+    // The fill lands while the span's GET is still pinned — its only cost
+    // is its own one-record fetch.
+    let body = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("watchdog: the fault fill queued behind the prefetch span's GET (head-of-line)")
+        .expect("fault chunk");
+    assert_eq!(body, chunk_body_id(3), "the independent fill's content");
+    release.wait(); // let the span's GET finish; the drive completes
+    let total = drive
+        .join()
+        .expect("drive join")
+        .expect("a fetching resolver drives");
+    fault.join().expect("fault join");
+    assert_eq!(
+        (total.spans, total.records_adopted),
+        (2, 3),
+        "[0,2) then [5,6)"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        3,
+        "span [0,2), fault [3,4), span [5,6)"
+    );
+    let mut got = ranges.lock().unwrap().clone();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        vec![
+            (header_len, 2 * CHUNK_RECORD_LEN),
+            (header_len + 3 * CHUNK_RECORD_LEN, CHUNK_RECORD_LEN),
+            (header_len + 5 * CHUNK_RECORD_LEN, CHUNK_RECORD_LEN)
+        ],
+        "the fault's GET is exactly its own run — never the span's"
+    );
+    let check = MemStore::open(target.path()).unwrap();
+    for (i, h) in hs.iter().enumerate() {
+        assert_eq!(
+            check.read_record(CHUNK_TAG, h).unwrap(),
+            chunk_body_id(i),
+            "record {i}"
+        );
+    }
+}
+
+/// (b) duplicate suppression: two concurrent missers of the same record
+/// share ONE GET — the second waits on the condvar and finds the record
+/// local. A duplicate GET would be attempt 2, which the hook parks forever;
+/// the watchdog turns that into a loud failure instead of a flake.
+#[test]
+fn split_mutex_duplicate_missers_share_one_get() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, _hb, _hc) = chunk_hashes(&m0);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let in_get = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let duplicate = Arc::new(Barrier::new(2)); // never fully arrived
+    let (in_get2, release2, duplicate2) = (
+        Arc::clone(&in_get),
+        Arc::clone(&release),
+        Arc::clone(&duplicate),
+    );
+    let (src, attempts, _ranges) = GateSource::new(origin.path(), move |n, _off, _len| {
+        match n {
+            1 => {
+                in_get2.wait(); // the fetcher's GET is now in flight
+                release2.wait(); // hold it until the second misser is in
+            }
+            _ => {
+                duplicate2.wait(); // a duplicate GET parks here; the watchdog fires
+            }
+        }
+    });
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+    for role in ["first", "second"] {
+        let chunks = Arc::clone(&chunks);
+        let tx = tx.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            started_tx.send(()).expect("starting");
+            tx.send(chunks.chunk(&ha)).expect("send");
+        });
+        started_rx.recv().expect("misser starting");
+        if role == "first" {
+            in_get.wait(); // the first misser's GET is pinned in flight
+        }
+        handles.push((role, h));
+    }
+    // The second misser called chunk() while the first GET was in flight.
+    release.wait();
+    for (role, h) in handles {
+        let body = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!("watchdog: the {role} misser never returned (duplicate GET or deadlock)")
+            })
+            .expect("chunk body");
+        assert_eq!(&body[8..], &page(0xAA)[..], "{role} misser's content");
+        h.join().expect("misser join");
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "exactly one GET for two missers"
+    );
+    let (rec, byt, bat, ret) = stats.snapshot();
+    assert_eq!(
+        (rec, bat, ret),
+        (3, 1, 0),
+        "one batch adopts the coalesced run"
+    );
+    assert_eq!(byt, 3 * CHUNK_RECORD_LEN);
+}
+
+/// (c) failure propagation: an in-flight fetcher failing after bounded
+/// retries wakes its waiter, which re-plans onto its OWN fetch path (the
+/// switch is flipped before the waiter's first GET — pinned by the
+/// attempt-5 gate, so the wake/re-plan is what's exercised, not luck).
+#[test]
+fn split_mutex_failed_fetch_wakes_the_waiter_to_its_own_fetch() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, _hb, _hc) = chunk_hashes(&m0);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let fail = Arc::new(AtomicBool::new(true));
+    let first_attempt = Arc::new(Barrier::new(2));
+    let waiter_get = Arc::new(Barrier::new(2));
+    let (first_attempt2, waiter_get2) = (Arc::clone(&first_attempt), Arc::clone(&waiter_get));
+    let (src, attempts) =
+        SwitchSource::new(origin.path(), Arc::clone(&fail), move |n, _off, _len| {
+            if n == 1 {
+                first_attempt2.wait(); // the fetcher is inside its first GET
+            }
+            if n == 5 {
+                waiter_get2.wait(); // the woken waiter's first GET: held for the flip
+            }
+        });
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+
+    let fetcher_chunks = Arc::clone(&chunks);
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let fetcher = std::thread::spawn(move || tx1.send(fetcher_chunks.chunk(&ha)).expect("send"));
+
+    first_attempt.wait(); // the fetcher is in flight on the run [0,3)
+    let waiter_chunks = Arc::clone(&chunks);
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || tx2.send(waiter_chunks.chunk(&ha)).expect("send"));
+
+    // The fetcher exhausts its bounded retries (250ms + 1s + 4s) and dies
+    // loud; its cleanup must wake the waiter, not leave it parked.
+    let err = rx1
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("watchdog: the fetcher never returned")
+        .expect_err("the fetcher dies loud on a permanent failure");
+    assert!(err.to_string().contains("switch source failing"), "{err}");
+    fetcher.join().expect("fetcher join");
+
+    fail.store(false, Ordering::SeqCst);
+    waiter_get.wait(); // release the woken waiter's own GET
+    let body = rx2
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("watchdog: the waiter never woke (deadlock after the fetcher's failure)")
+        .expect("the waiter's own fetch succeeds");
+    assert_eq!(&body[8..], &page(0xAA)[..], "the waiter's content");
+    waiter.join().expect("waiter join");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        5,
+        "fetcher: initial + 3 retries; waiter: one clean GET"
+    );
+    let (_rec, _byt, bat, ret) = stats.snapshot();
+    assert_eq!(
+        (bat, ret),
+        (1, 3),
+        "the waiter's one batch; the fetcher's three retries"
+    );
+}
+
+/// (c), the all-the-way-down half: the waiter woken by the fetcher's
+/// failure takes its own bounded-retry path and ALSO dies loud — never an
+/// infinite wait, never a fabricated page.
+#[test]
+fn split_mutex_permanent_failure_dies_loud_for_fetcher_and_waiter() {
+    let (origin, mh, m0) = origin_snapshot();
+    let art = artifact_name(&mh);
+    let (ha, _hb, _hc) = chunk_hashes(&m0);
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let fail = Arc::new(AtomicBool::new(true)); // never flips
+    let first_attempt = Arc::new(Barrier::new(2));
+    let first_attempt2 = Arc::clone(&first_attempt);
+    let (src, attempts) = SwitchSource::new(origin.path(), fail, move |n, _off, _len| {
+        if n == 1 {
+            first_attempt2.wait();
+        }
+    });
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+
+    let fetcher_chunks = Arc::clone(&chunks);
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let fetcher = std::thread::spawn(move || tx1.send(fetcher_chunks.chunk(&ha)).expect("send"));
+
+    first_attempt.wait();
+    let waiter_chunks = Arc::clone(&chunks);
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || tx2.send(waiter_chunks.chunk(&ha)).expect("send"));
+
+    for (role, rx) in [("fetcher", &rx1), ("waiter", &rx2)] {
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("watchdog: the {role} hung instead of dying loud"))
+            .expect_err("dies loud, never fabricates");
+        assert!(
+            err.to_string().contains("switch source failing"),
+            "{role}: {err}"
+        );
+    }
+    fetcher.join().expect("fetcher join");
+    waiter.join().expect("waiter join");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        8,
+        "each takes its own initial + 3 bounded retries"
+    );
+    let (_rec, _byt, bat, ret) = stats.snapshot();
+    assert_eq!(
+        (bat, ret),
+        (0, 6),
+        "nothing adopted; both retry schedules spent"
+    );
+    let check = MemStore::open(target.path()).unwrap();
+    assert!(!check.contains(&ha), "a failed fetch adopts nothing");
+}
+
+/// (d) adopt/commit integrity under concurrent fills: three fault fetches
+/// land their runs while a prefetch span's GET is in flight (barrier-pinned
+/// — the faults join BEFORE the span is released, so the concurrency is
+/// proven, not scheduled). The resulting store equals the sequential
+/// drive's record-for-record.
+#[test]
+fn split_mutex_concurrent_fills_match_the_sequential_store() {
+    let (origin, mh, _m, hs) = big_origin(12);
+    let art = artifact_name(&mh);
+
+    // Sequential equivalent: one unconditional drive, the default floor
+    // (the 12-record artifact is a single sub-threshold span).
+    let (src, _c) = FsSource::new(origin.path());
+    let seq_target = target_store();
+    let (m_seq, hlen_seq, tstore_seq) = prewarm(&mh, &art, &src, &seq_target);
+    let (fc_seq, _s) = fetching(tstore_seq, src, &art, &m_seq, hlen_seq, 8);
+    let chunks_seq = shared_chunks(fc_seq);
+    prefetch_drive(&chunks_seq, PREFETCH_MIN_RUN_DEFAULT, None, &mut |_| {})
+        .expect("sequential drive");
+    let seq_store = MemStore::open(seq_target.path()).unwrap();
+
+    // Concurrent arm: records 3, 6, 9 pre-placed; the drive's first span is
+    // [0,3); fault fetches take [4,6), [7,9), [10,12).
+    let (src, _c) = FsSource::new(origin.path());
+    let target = target_store();
+    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    preplace(&origin, &mut tstore, &[hs[3], hs[6], hs[9]]);
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (started2, release2) = (Arc::clone(&started), Arc::clone(&release));
+    let (src, attempts, ranges) = GateSource::new(origin.path(), move |_n, off, len| {
+        if off == header_len && len == 3 * CHUNK_RECORD_LEN {
+            started2.wait(); // the span's GET is now in flight
+            release2.wait(); // hold it until every concurrent fill has landed
+        }
+    });
+    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let chunks = shared_chunks(fc);
+
+    let drive_chunks = Arc::clone(&chunks);
+    let drive = std::thread::spawn(move || {
+        prefetch_drive(&drive_chunks, 1, None, &mut |_| {}).expect("drive")
+    });
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut faults = Vec::new();
+    for i in [4usize, 7, 10] {
+        let chunks = Arc::clone(&chunks);
+        let tx = tx.clone();
+        let h = hs[i];
+        faults.push(std::thread::spawn(move || {
+            tx.send((i, chunks.chunk(&h))).expect("send")
+        }));
+    }
+    started.wait(); // the prefetch span is in flight before the faults fetch
+    let mut filled = Vec::new();
+    for _ in 0..3 {
+        let (i, body) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("watchdog: a concurrent fill queued behind the prefetch GET");
+        let body = body.expect("fault chunk");
+        assert_eq!(body, chunk_body_id(i), "record {i} content");
+        filled.push(i);
+    }
+    for f in faults {
+        f.join().expect("fault join");
+    }
+    filled.sort_unstable();
+    assert_eq!(filled, vec![4, 7, 10], "all three fills landed mid-span");
+    release.wait(); // the span's GET finishes; the drive finds the rest warm
+    let total = drive
+        .join()
+        .expect("drive join")
+        .expect("a fetching resolver drives");
+    assert_eq!(
+        (total.spans, total.records_adopted),
+        (1, 3),
+        "the faults won every later span"
+    );
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        4,
+        "one span GET + three fault GETs"
+    );
+    let mut got = ranges.lock().unwrap().clone();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        vec![
+            (header_len, 3 * CHUNK_RECORD_LEN),
+            (header_len + 4 * CHUNK_RECORD_LEN, 2 * CHUNK_RECORD_LEN),
+            (header_len + 7 * CHUNK_RECORD_LEN, 2 * CHUNK_RECORD_LEN),
+            (header_len + 10 * CHUNK_RECORD_LEN, 2 * CHUNK_RECORD_LEN)
+        ],
+        "disjoint ranges fetched concurrently, no duplicates"
+    );
+    let (rec, byt, bat, ret) = stats.snapshot();
+    assert_eq!((rec, bat, ret), (9, 4, 0));
+    assert_eq!(byt, 9 * CHUNK_RECORD_LEN);
+
+    let check = MemStore::open(target.path()).unwrap();
+    assert_eq!(
+        check.mem_len(),
+        seq_store.mem_len(),
+        "same committed content"
+    );
+    for (i, h) in hs.iter().enumerate() {
+        assert_eq!(
+            check.read_record(CHUNK_TAG, h).unwrap(),
+            seq_store.read_record(CHUNK_TAG, h).unwrap(),
+            "record {i} equals the sequential drive's"
+        );
+    }
 }

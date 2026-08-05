@@ -1256,6 +1256,76 @@ Gate 9d's ~1.25 s serve+daemon bring-up is the recorded anchor),
 scheduler-engaging fetch modes (recorded in 9.7). Spec:
 `docs/superpowers/specs/2026-08-04-agentvfs-phase11-memsnap-latency-design.md`.
 
+### Phase 12 — Optional: fork-window latency (mapped-ram live, P2P-engaging prefetch, warm pools)
+
+Three tracks against the remaining fork/restore latency, all verified by
+recon 2026-08-04. Guest page-cache elision (Phase 11 deferred list) is
+explicitly out of scope.
+
+**Track A — mapped-ram on the vendored QEMU.** The Gate 11 S3 arm is
+dormant only because the host QEMU is 8.2.2; the vendored tree
+(`thirdparty/qemu`, 11.0.91) has the capability. Recon verdict: build is
+feasible (minimal `x86_64-softmmu`, meson from the vendored wheel, two
+wrap-git subprojects fetched at setup; three host packages needed:
+ninja-build, libglib2.0-dev, libpixman-1-dev) and every gate assumption
+holds on 11.0.91 — stream version 3 (`migration/savevm.h:20-21`),
+vhost-user DEVICE_STATE (`hw/virtio/vhost-user.c:101-102,3240`),
+`-incoming defer` + QMP migrate-incoming, legacy RAM flags unchanged
+(the one removed flag, COMPRESS_PAGE, is a capability the gates never
+enable). Gate scripts select the binary by bare PATH name — a `QEMU_BIN`
+override is added next to each `QEMU_BASE`; the S3 arm's QMP probe then
+self-activates on the new binary. The whole 9a/9b flow is also re-run on
+11.0.91 as a regression (the new binary's legacy streams must still
+parse).
+
+**Track B — scheduler-engaging fetch (the 9.7 MIN_PIECE_LENGTH finding,
+closed).** The mechanism, verified against the pinned upstream source
+(dfdaemon v1.4.5 `dragonfly-client/src/resource/task.rs`): a ranged GET
+with `range.length > 4 MiB` falls through to
+`download_partial_with_scheduler` (announce_peer → P2P), while ≤ 4 MiB
+goes back-to-source — and `piece.rs:46` pins MIN_PIECE_LENGTH at 4 MiB.
+So no config change, no dfget (it does whole-file only): the fetch path
+itself chooses engagement per request. Design: `FetchingChunks` gains a
+big-run prefetch method — artifact-order *missing* runs, floored/padded
+to > 4 MiB spans (≥ 1019 × 4126 B records) — exposed through the
+ChunkSource trait (no-op on LocalChunks) and driven by the Phase-11
+prefetch thread; the on-fault window stays 32 records (latency path,
+unchanged). Recorded caveats carried forward: prefetch and fault serving
+serialize on the SharedChunks mutex (fewer, bigger holds now); dfdaemon
+caches whole 4 MiB pieces, so origin egress exceeds adopted bytes at run
+edges (F2 amplification — reported openly); sub-threshold tail runs
+still go back-to-source (the 9.7 finding's behavior, kept and asserted).
+
+**Track C — warm pools (pre-spawned child skeletons).** Recon pinned the
+snapshot boundary in child bring-up. On QEMU, everything through uffd
+injection and the fd dup is snapshot-free (`memserve.rs` serve_child
+steps: spawn → VMA wait → inject → dup); the manifest is first needed to
+start the serve loop, the light stream first needed for
+migrate-incoming. So a pool slot = QEMU spawned + registered + dupped,
+parked (mid-machine-init — the registered-but-unserved stall is real:
+QMP is unresponsive until the serve loop starts, so assign must start
+the loop before QMP, the ordering today's code already uses). Assign =
+manifest + light stream + store → serve loop → migrate-incoming →
+clawback → ready; the in-window residual is that tail only. On
+Firecracker, pre-spawnable: serve process (with manifest load deferred —
+today the CLI loads it before binding, `bin/memsnap.rs:369-421`), the
+nydusd daemon, and the FC process with full device config; not
+pre-spawnable: the uffd registrations (they are restore-driven — Gate
+9d's cooperative registration lands inside SET_MEM_TABLE during
+`snapshot/load`, `virtiofs.rs:486-519`) and the vmstate. In-window
+residual: `PUT /snapshot/load` + resume + agent ping (9d measured
+load→work at 49–50 ms). Slots are **one-shot** (drain and respawn):
+uffd registrations are per-mm, MISSING-mode serving silently keeps stale
+pages on a second restore (no fault fires for present pages), serve
+processes are terminal, FC can't re-load, and per-child store dirs
+diverge — the pool's win is paying respawn outside the window,
+concurrently with the parent's compute. Constraints carried: Yama (the
+pool manager must be the QEMU's direct parent), one registration per
+daemon (the backend env var is read once at SET_MEM_TABLE), and pool
+slots must not race thint writes into a shared store (drain suppresses
+thint, or slots serve read-only on the parent). Spec:
+`docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md`.
+
 ## Decision Gates
 
 - **Gate 0 — Spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
@@ -1778,6 +1848,56 @@ scheduler-engaging fetch modes (recorded in 9.7). Spec:
   budget (pre-Phase-11 ~10 MB): passing, narrower, the mem.pack isolation
   check still holds (thint is written at serve exit, after the
   measurement point).
+- **Gate 12 — fork-window latency (Phase 12). PASSED 2026-08-05, 16/16 ×
+  3 counted runs + independent verification + regression.**
+  `scripts/gate12-fork-window.sh` (spec:
+  `docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md`;
+  budgets frozen in the header from warmup evidence — no miscalibrations),
+  all GATE12_PASS. **T1 mapped-ram live:** the vendored QEMU 11.0.91
+  (built in-tree deps, `/tmp/qemu11-build`) runs the full mapped-ram flow
+  — capture 1291–1394 ms vs legacy same-state 1283–1406 ms (parity;
+  capture is guest-bound, not format-bound), split(t8) 637–732 ms,
+  eager mapped child 279–300 ms, lazy mapped child spawn→ready
+  306–407 ms, the 9a/9b check sets green on both; the legacy smoke arm
+  on the same binary (legacy capture → split → join → verify) is the
+  Track-A regression, and gate9b with `QEMU_BIN` pointed at 11.0.91
+  passes 12/12. **T2 P2P-engaging prefetch:** arm A1 reproduces the 9.7
+  finding (all fault GETs sub-piece, origin `/snap-` 22–24); arm B (host
+  B, big-run hinted warm after host A) pulls the prefetched spans through
+  the scheduler — origin delta **2** (pre-warm residue only), adopted
+  bytes identical to host A's warm, resume 111–216 ms; whole-piece
+  amplification reported openly (host A warm egress 71.3–85.2 MB vs 31.1
+  MB adopted). **T3 warm pools:** QEMU pool slots (spawn→inject→dup
+  outside the window) cut assign→ready to 271–333 ms vs direct
+  spawn→ready 407–409 ms (0.68×), with an N=3 drain of 307–339 ms
+  running concurrent with parent compute; the FC pooled skeleton
+  (serve `--assign-sock` + nydusd + FC pre-configured) puts 4 checkouts
+  (assign → snapshot/load → resume → VERIFY_OK) in a 335–398 ms window
+  vs the serial serve+daemon anchor 1239–1250 ms (9d D5's baseline
+  1153–1256 ms reproduced). **Two gate-found product bugs, both fixed
+  before the counted runs:** (1) QEMU 11 emits `QEMU_VM_COMMAND` (0x08)
+  sections (MIG_CMD_SWITCHOVER_START, default-on) between ram sections —
+  both memsnap parsers (legacy and mapped-ram) died "unexpected section
+  type" on real 11.0.91 streams; fixed by accepting and validating
+  command sections (skip SWITCHOVER_START, loud on others); (2)
+  `memsnap serve` never enabled `mapped-ram` on the child QMP before
+  `migrate-incoming` — QEMU 11 rejects mapped-framed streams; the serve
+  now sniffs the stream config and issues `migrate-set-capabilities`
+  first (legacy streams byte-exact as before). **Accommodations,
+  stamped:** gate11 check 13 re-scoped from frozen per-slot volume
+  equality to the Phase-12 superset invariant (spans extend over every
+  consecutive missing record to the artifact end; `--prefetch-min-run 1`
+  removes the floor, not the extension — the CLI doc and landed tests
+  now say so); gate11's dormant S3 arm has a latent capture-boundary bug
+  (do not run gate11 with a mapped-ram-capable `QEMU_BIN`; Gate 12 T1
+  supersedes it — warning stamped in the gate11 header); no-hints
+  unconditional prefetch is opt-in (`--prefetch-all`, default off) so
+  gate 9.7/gate11 r2a's frozen arms keep exact Phase-11 behavior.
+  **Regression:** `cargo test -p agentvfs` 284/284, clippy clean,
+  gate9b + gate11 (host QEMU) unmodified and green. One flake candidate
+  recorded with evidence limits (warmup 9: one FC child restored but
+  stalled pre-fs — lost-kick suspicion in the FC/vhost-user restore
+  path, not Phase 12 code; 5 consecutive green FC arms since).
 
 ## Failure Conditions
 
@@ -1870,6 +1990,11 @@ spike (boot / staleness envelope)                 [done]
      (live arm dormant on QEMU 8.2.2), thint prefetch −37–59% cold
      resume, readahead 7.8–18× fewer fill ioctls; frozen capture
      retained]
+  -> PHASE 12: fork-window latency (mapped-ram live, P2P prefetch, warm pools)
+     [done — Gate 12 16/16 ×3 +verify; mapped-ram live on vendored QEMU
+     11.0.91 (capture/split parity), big-run prefetch rides P2P (origin
+     delta 2 on the second host), QEMU pool assign→ready 271–333 ms,
+     FC 4-checkout window 335–398 ms vs ~1.25 s serial]
   -> optional: kata / DAX
 ```
 

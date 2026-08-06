@@ -44,7 +44,7 @@ Two requirements shape the evaluation:
 |---|---|---|
 | git worktree + CRIU | stock tools composed, process-level | no atomic memory↔fs pairing (two systems, two commit protocols); fs coverage gap (untracked artifacts, package installs invisible to git); CRIU dumpability refusals; no hardware isolation |
 | BranchFS + CRIU | agent-fs composed, process-level | pairing gap and CRIU constraints as above; whole-file copy-up; mmap SIGBUS after commit/abort vs restored process mappings; no intra-branch history |
-| DeltaBox | paired C/R, Firecracker (arXiv 2605.22781) | custom guest-kernel filesystem + patched CRIU (no stock images); layer-switch rollback is all-or-nothing (no one-file restore, no directory branch); no content addressing (no cross-sandbox/host dedup or lazy fetch); template-pool resident-RAM tradeoff |
+| DeltaBox | paired C/R, Firecracker (arXiv 2605.22781) | custom guest-kernel filesystem + patched CRIU (no stock images); layer-switch rollback is all-or-nothing (no one-file restore, no directory branch); no content addressing (no cross-sandbox/host dedup or lazy fetch); template-pool resident-RAM tradeoff. Split into **deltabox-paper** (cited numbers) and **deltabox-sim** (measured userspace simulation, `2026-08-06-deltabox-simulation-design.md`) |
 | AgentENV | production VM fork (`thirdparty/AgentENV`) | block-level COW — no file-granular restore/branch; not content-addressed; monolithic memory snapshots per snapshot; crash-consistency vs fs-level checkpoint |
 | AgentVFS (ours) | explore-branch machinery (Gates 0–12) | — |
 
@@ -104,10 +104,13 @@ granularity.
 
 ## Recon items (must close before budgets are frozen)
 
-- **R1 — DeltaBox artifact.** Public implementation? DeltaFS kernel
-  module / patched CRIU? If none: DeltaBox's row is paper-cited numbers
-  in a clearly marked column, never mixed with measured cells, and its
-  structural limits are argued from the paper's own design description.
+- **R1 — DeltaBox artifact. RESOLVED 2026-08-06 (no public artifact).**
+  arXiv (2605.22781 v1/v2) and code search find only the paper and reviews
+  of it; no DeltaFS module, no patched CRIU, no organization repository.
+  Consequence: the DeltaBox row splits into `deltabox-paper` (cited
+  numbers, clearly marked, never mixed with measured cells) and
+  `deltabox-sim` (measured userspace mechanism simulation — spec
+  `2026-08-06-deltabox-simulation-design.md`, code `baselines/deltabox-sim/`).
 - **R2 — AgentENV build.** Does `thirdparty/AgentENV` build and fork a
   Firecracker sandbox on this host? Pin the revision and the command.
 - **R3 — Trajectory source. RESOLVED 2026-08-06 (self-generated, one
@@ -208,10 +211,11 @@ granularity.
    paper-cited), note. 3 consecutive counted runs + 1 independent
    verification; miscalibrations stamped, not retconned.
 7. **Non-goals**: no SWE-bench resolve-rate grading (task success is
-   not the measurement); no live LLM; no DeltaBox reimplementation; no
-   new AgentVFS features (a bug found in landed machinery gets its own
-   fix commit and gate note); no QEMU arm (Firecracker is the VM
-   baseline substrate).
+   not the measurement); no live LLM; no DeltaBox *kernel-module*
+   reimplementation (the userspace mechanism simulation is spec'd at
+   `2026-08-06-deltabox-simulation-design.md`); no new AgentVFS features
+   (a bug found in landed machinery gets its own fix commit and gate
+   note); no QEMU arm (Firecracker is the VM baseline substrate).
 
 ## Gate sketch (budgets frozen pre-run from warmup evidence)
 
@@ -225,9 +229,10 @@ empty evidence column. Regression: `cargo test -p agentvfs` + gate9d
 
 ## Risks / open questions
 
-- DeltaBox without an artifact leaves the strongest academic baseline
-  paper-cited only — acceptable, but the tradeoff table then carries no
-  measured DeltaBox cells; say so plainly.
+- DeltaBox without an artifact is covered by the split row: deltabox-sim
+  carries measured cells (mechanism-level, deviations D1–D6 stamped), and
+  deltabox-paper carries the cited cells; the kernel-ioctl number stays
+  paper-cited and is never blended into measured cells.
 - Self-generated trajectories (R3): one harness, one model, one attempt
   per instance — the trajectories represent one agent design; say so in
   the paper rather than claiming generality. Generation nondeterminism

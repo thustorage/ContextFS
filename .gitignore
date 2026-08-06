@@ -31,7 +31,7 @@ vmlinux.h
 __pycache__/
 
 # Local-only baseline projects used by benchmarks/agent-sim/ — not shipped
-baselines/
+# baselines/
 
 # Local-only benchmark corpora and reference papers; not shipped
 benchmarks/AgentBench/
@@ -54,3 +54,5 @@ CLAUDE.md
 /target/
 .venv-pptx/
 /.gate8/
+baselines/agentfs
+baselines/branchfs

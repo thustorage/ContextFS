@@ -20,6 +20,7 @@
   "tmp_root": "/mnt/disk/tmp/trajgen",
   "prune_images_after_run": true,
   "min_free_gb": 10,
+  "concurrency": 4,
 
   "dataset": "princeton-nlp/SWE-bench_Verified",
   "dataset_split": "test",

@@ -156,11 +156,14 @@ granularity.
    with state-verb annotations added from trajectory shape; three
    shapes: **linear** debug-test loop, **fanout** (MCTS-style
    branch-and-backtrack at a decision point), **reset** (RL-rollout-style
-   repeated restore of a warm starting state) — all three required. 5–8
-   instances from SWE-bench Verified, selection criteria: trajectory did
-   substantive work (R3), prebuilt x86_64 image available (verified per
-   R5), repo size moderate, test runtime in minutes, at least one
-   package-install step.
+   repeated restore of a warm starting state) — all three required.
+   Generation corpus: **all 500 SWE-bench Verified instances** (one
+   trajectory each), produced by the parallel generator
+   (`benchmarks/trajectory-gen/`, concurrency + pull backoff). The arms
+   A1–A7 run on a reviewed 5–8 instance subset whose trajectories did
+   substantive work (edits + test runs; task resolution not graded);
+   the full 500-trajectory corpus serves the scale analyses
+   (per-verb latency distributions, step-count coverage).
 2. **Canonical rootfs per instance, shared by every baseline** — host
    directory for the process-level baselines, guest rootfs for the VM
    baselines (Gate 10's shared-fixture principle). Network off; package

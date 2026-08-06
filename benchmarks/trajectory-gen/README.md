@@ -70,9 +70,29 @@ Config fields:
 | `tmp_root` | where ALL temp files live (node runtime, npm cache, per-instance workdirs). Default `/mnt/disk/tmp/trajgen`. Never `/tmp` |
 | `prune_images_after_run` | `docker rmi` each image after its instance finishes — peak disk is one image instead of the whole set |
 | `min_free_gb` | disk guard: abort before pulling if /var/lib/docker or tmp_root has less free |
+| `concurrency` | worker threads (instances in parallel). Peak image disk ≈ concurrency × ~6.5 GB on /var/lib/docker — keep it ≤ 4 on this host (38 GiB free) unless docker's data-root moves to /mnt/disk |
 | `instances` | explicit instance id list; empty = first `instance_count` of the dataset |
 | `max_minutes_per_instance` | hard cap per run; on timeout the session is salvaged and marked `timed_out` |
 | `workdir` | output directory (under `benchmarks/trajectory-gen/`), per-run subdir |
+
+### Full-corpus (500 Verified) runs
+
+Set `"instance_count": 500`. Realistic expectations (2026-08-06 host):
+
+- **Wall time**: ~15–18 h at concurrency 4 (per-instance 1–30 min + pulls;
+  concurrency 1 would be ~60–70 h).
+- **Docker Hub rate limits** are the binding constraint: anonymous pulls
+  are ~100/6h/IP, authenticated ~200/6h. 500 distinct images means you
+  should `docker login` first; the driver retries failed pulls with
+  60s/300s/900s backoff and records persistent failures as instance
+  failures (re-run them later with `--only`).
+- **Disk**: pruning keeps peak ≈ concurrency × ~6.5 GB; the guard aborts
+  before pulling below `min_free_gb`. For higher concurrency, move
+  docker's data-root to /mnt/disk (needs sudo; not done by the driver).
+- **Cost**: tens of dollars at deepseek-flash prices; hundreds for a
+  frontier model.
+- Failed instances are re-runnable: `grep -l '"status": "failed"' out/<run>/*.meta.json`,
+  collect their ids into `"instances"`, and rerun with a fresh `run_id`.
 
 ### `compat` cheatsheet (third-party OpenAI-compatible endpoints)
 

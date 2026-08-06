@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -123,6 +124,25 @@ def check_disk(cfg):
             f"only {tmp_free >> 30} GiB free on {cfg['tmp_root']} "
             f"(need {cfg['min_free_gb'] // 2})"
         )
+
+
+def pull_with_retry(cfg, iid, image):
+    """docker pull with bounded backoff (Docker Hub rate limits, flakes)."""
+    delays = [60, 300, 900]
+    tail = ""
+    for attempt in range(len(delays) + 1):
+        r = subprocess.run(["docker", "pull", image], capture_output=True, text=True)
+        if r.returncode == 0:
+            if attempt:
+                log(f"[{iid}] pull succeeded on attempt {attempt + 1}")
+            return
+        tail = (r.stderr or r.stdout or "").strip().splitlines()
+        tail = tail[-1][:200] if tail else "unknown error"
+        if attempt < len(delays):
+            d = delays[attempt]
+            log(f"[{iid}] pull failed (attempt {attempt + 1}), retry in {d}s: {tail}")
+            time.sleep(d)
+    raise RuntimeError(f"docker pull failed after retries: {tail}")
 
 
 def setup_node(cfg):
@@ -230,7 +250,7 @@ def run_instance(cfg, inst, out_dir, node_dir):
             ["docker", "image", "inspect", image], capture_output=True
         ).returncode == 0:
             log(f"[{iid}] pulling {image}")
-            sh(["docker", "pull", image])
+            pull_with_retry(cfg, iid, image)
         meta["image_digest"] = sh_out(
             ["docker", "image", "inspect", image, "--format", "{{json .RepoDigests}}"]
         ).strip()
@@ -422,12 +442,24 @@ def main():
     (out_dir / "gen-config.snapshot.json").write_text(json.dumps(snapshot, indent=2))
 
     metas = []
-    for inst in instances:
-        iid = inst["instance_id"]
-        meta = run_instance(cfg, inst, out_dir, node_dir)
-        metas.append(meta)
-        (out_dir / f"{iid}.meta.json").write_text(json.dumps(meta, indent=2))
-        log(f"[{iid}] -> {meta['status']}")
+    workers = int(cfg.get("concurrency", 1))
+    log(f"running {len(instances)} instances with concurrency {workers}")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(run_instance, cfg, inst, out_dir, node_dir): inst
+            for inst in instances
+        }
+        for fut in as_completed(futs):
+            inst = futs[fut]
+            meta = fut.result()
+            metas.append(meta)
+            (out_dir / f"{inst['instance_id']}.meta.json").write_text(
+                json.dumps(meta, indent=2)
+            )
+            log(
+                f"[{inst['instance_id']}] -> {meta['status']}"
+                f"  ({len(metas)}/{len(instances)})"
+            )
     ok = sum(1 for m in metas if m["status"] != "failed")
     log(f"done: {ok}/{len(metas)} succeeded; artifacts in {out_dir}")
     if ok < len(metas):

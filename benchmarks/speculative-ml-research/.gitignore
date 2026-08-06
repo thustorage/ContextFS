@@ -5,3 +5,4 @@
 /config-*.local.yml
 # tee'd run logs
 /*.log
+pytest-of-zzh/

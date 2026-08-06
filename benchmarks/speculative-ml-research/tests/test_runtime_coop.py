@@ -47,6 +47,11 @@ class CoopToy:
             line = self.proc.stdout.readline()
         assert line.startswith("READY gen=1"), line
 
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
     def snapshot(self):
         # A boundary with no pending snapshot returns "continue" immediately
         # and is NOT re-armed, so: start the (blocking) snapshot request,
@@ -69,28 +74,31 @@ class CoopToy:
 
 def test_cooperative_snapshot_restore_roundtrip(daemon, tmp_path):
     toy = CoopToy(daemon)
-    _send(toy.proc, "inc"); _read_ack(toy.proc)
-    _send(toy.proc, "inc"); ack = _read_ack(toy.proc)
-    assert "counter=2" in ack and "gen=1" in ack
+    try:
+        _send(toy.proc, "inc"); _read_ack(toy.proc)
+        _send(toy.proc, "inc"); ack = _read_ack(toy.proc)
+        assert "counter=2" in ack and "gen=1" in ack
 
-    snap = toy.snapshot()                   # union captured at counter=2
-    union_id = snap["union_state_id"]
+        snap = toy.snapshot()               # union captured at counter=2
+        union_id = snap["union_state_id"]
 
-    _send(toy.proc, "inc"); _read_ack(toy.proc)
-    _send(toy.proc, "write after.txt"); _read_ack(toy.proc)
-    assert (daemon.mount / "after.txt").read_text() == "counter=3\n"
+        _send(toy.proc, "inc"); _read_ack(toy.proc)
+        _send(toy.proc, "write after.txt"); _read_ack(toy.proc)
+        assert (daemon.mount / "after.txt").read_text() == "counter=3\n"
 
-    res = _ctl(toy.sock, "runtime", "restore", union_id)
-    assert res.get("ok"), res
-    # The restored grandchild re-emits the boundary ACK from the snapshot
-    # point: snapshot-time counter, bumped generation.
-    ack = _read_ack(toy.proc)
-    assert "counter=2" in ack and "gen=2" in ack
-    # Coupled fs rollback: the post-snapshot file is gone.
-    assert not (daemon.mount / "after.txt").exists()
-    # Memory proof: a fresh write shows the RESTORED counter.
-    _send(toy.proc, "write restored.txt"); _read_ack(toy.proc)
-    assert (daemon.mount / "restored.txt").read_text() == "counter=2\n"
-    _send(toy.proc, "exit")
-    toy.proc.wait(timeout=10)
-    _ctl(toy.sock, "runtime", "drop", snap["template_id"])  # retire template
+        res = _ctl(toy.sock, "runtime", "restore", union_id)
+        assert res.get("ok"), res
+        # The restored grandchild re-emits the boundary ACK from the snapshot
+        # point: snapshot-time counter, bumped generation.
+        ack = _read_ack(toy.proc)
+        assert "counter=2" in ack and "gen=2" in ack
+        # Coupled fs rollback: the post-snapshot file is gone.
+        assert not (daemon.mount / "after.txt").exists()
+        # Memory proof: a fresh write shows the RESTORED counter.
+        _send(toy.proc, "write restored.txt"); _read_ack(toy.proc)
+        assert (daemon.mount / "restored.txt").read_text() == "counter=2\n"
+        _send(toy.proc, "exit")
+        toy.proc.wait(timeout=10)
+        _ctl(toy.sock, "runtime", "drop", snap["template_id"])  # retire template
+    finally:
+        toy.close()

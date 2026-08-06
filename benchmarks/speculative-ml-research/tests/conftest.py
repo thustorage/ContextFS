@@ -70,7 +70,7 @@ def daemon(tmp_path):
         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
     )
     if not wait_daemon_ready(sock, mount / "base.txt"):
-        proc.kill()
+        stop_daemon(proc, mount)
         pytest.skip("agentvfs daemon failed to start (FUSE unavailable?)")
     yield DaemonHandle(mount=mount, sock=sock, store=store, src=src, proc=proc)
     stop_daemon(proc, mount)

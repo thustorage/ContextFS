@@ -66,31 +66,37 @@ def test_state_restore_mode_runtime_restores_process(daemon):
     require_coop()
     a = make_avfs(daemon)
     toy = CoopToy(daemon, rid="toy-rt")
-    _send(toy.proc, "inc"); _read_ack(toy.proc)
-    snap = toy.snapshot()
-    sid = a.state_append("sml-actor", '{"n":1}',
-                         union_state=snap["union_state_id"])
-    _send(toy.proc, "inc"); _read_ack(toy.proc)
-    res = a.state_restore(sid, mode="runtime")
-    assert res["runtime"]["template_id"] == snap["template_id"]
-    ack = _read_ack(toy.proc)      # grandchild re-emits the boundary ACK
-    assert "counter=1" in ack and "gen=2" in ack
-    _send(toy.proc, "exit"); toy.proc.wait(timeout=10)
-    a.runtime_drop(snap["template_id"])
+    try:
+        _send(toy.proc, "inc"); _read_ack(toy.proc)
+        snap = toy.snapshot()
+        sid = a.state_append("sml-actor", '{"n":1}',
+                             union_state=snap["union_state_id"])
+        _send(toy.proc, "inc"); _read_ack(toy.proc)
+        res = a.state_restore(sid, mode="runtime")
+        assert res["runtime"]["template_id"] == snap["template_id"]
+        ack = _read_ack(toy.proc)      # grandchild re-emits the boundary ACK
+        assert "counter=1" in ack and "gen=2" in ack
+        _send(toy.proc, "exit"); toy.proc.wait(timeout=10)
+        a.runtime_drop(snap["template_id"])
+    finally:
+        toy.close()
 
 
 def test_runtime_drop_then_restore_fails(daemon):
     a = make_avfs(daemon)
     toy = CoopToy(daemon, rid="toy-drop")
-    snap = toy.snapshot()
-    a.runtime_drop(snap["template_id"])
-    # the parked template consumes the drop within ~5ms and its record is
-    # reaped — a later restore errors ("unknown template" typically)
-    import time as _t
-    _t.sleep(0.2)
-    with pytest.raises(CtlError):
-        a.runtime_restore(snap["union_state_id"])
-    _send(toy.proc, "exit"); toy.proc.wait(timeout=10)
+    try:
+        snap = toy.snapshot()
+        a.runtime_drop(snap["template_id"])
+        # the parked template consumes the drop within ~5ms and its record is
+        # reaped — a later restore errors ("unknown template" typically)
+        import time as _t
+        _t.sleep(0.2)
+        with pytest.raises(CtlError):
+            a.runtime_restore(snap["union_state_id"])
+        _send(toy.proc, "exit"); toy.proc.wait(timeout=10)
+    finally:
+        toy.close()
 
 
 def test_runtime_restore_unknown_union_errors(daemon):

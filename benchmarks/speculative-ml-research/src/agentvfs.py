@@ -236,6 +236,15 @@ def wait_daemon_ready(sock, sentinel: Path, tries: int = 200,
     return False
 
 
+def _is_mounted(mount) -> bool:
+    target = str(mount)
+    try:
+        with open("/proc/mounts") as f:
+            return any(line.split()[1] == target for line in f)
+    except OSError:
+        return False
+
+
 def stop_daemon(proc, mount) -> None:
     subprocess.run(["fusermount3", "-u", str(mount)], capture_output=True)
     try:
@@ -243,3 +252,8 @@ def stop_daemon(proc, mount) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=10)
+    if _is_mounted(mount):
+        # The plain unmount failed (mount still busy, or the daemon died
+        # mid-test leaving a dead FUSE mount behind). Detach lazily so the
+        # kernel entry doesn't linger as "Transport endpoint is not connected".
+        subprocess.run(["fusermount3", "-uz", str(mount)], capture_output=True)

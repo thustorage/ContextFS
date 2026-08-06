@@ -74,15 +74,38 @@ def norm_edits(args):
     """Normalize a pi edit call to a list of {oldText,newText} replacements."""
     if "edits" in args and isinstance(args["edits"], list):
         return [
-            {"oldText": e["oldText"], "newText": e["newText"]} for e in args["edits"]
+            {"oldText": e["oldText"], "newText": e["newText"]}
+            for e in args["edits"]
+            if isinstance(e, dict) and "oldText" in e and "newText" in e
         ]
-    return [{"oldText": args["oldText"], "newText": args["newText"]}]
+    if "oldText" in args and "newText" in args:
+        return [{"oldText": args["oldText"], "newText": args["newText"]}]
+    return []
+
+
+def to_step(name, args):
+    """Map a pi tool call to a replay step; None if the call is malformed.
+
+    Models occasionally emit calls missing required arguments; pi rejects
+    them with an error tool result, so they had no fs effect in the real
+    run and are dropped (counted in stats).
+    """
+    if name == "bash" and "command" in args:
+        return {"kind": "exec", "command": args["command"]}
+    if name == "write" and "path" in args and "content" in args:
+        return {"kind": "write", "path": args["path"], "content": args["content"]}
+    if name == "edit" and "path" in args:
+        edits = norm_edits(args)
+        if edits:
+            return {"kind": "edit", "path": args["path"], "edits": edits}
+    return None
 
 
 def convert(branch, include_readonly=False):
     """Yield replay step dicts, plus a stats dict."""
     steps = []
     dropped_readonly = 0
+    dropped_malformed = 0
     pending_gap_ms = 0
 
     def emit_think():
@@ -112,24 +135,12 @@ def convert(branch, include_readonly=False):
         mutating = [c for c in calls if c.get("name") in MUTATING_TOOLS]
         readonly = [c for c in calls if c.get("name") in READONLY_TOOLS]
         for call in mutating:
-            emit_think()
-            name = call["name"]
             args = call.get("arguments", {})
-            step = None
-            if name == "bash":
-                step = {"kind": "exec", "command": args["command"]}
-            elif name == "write":
-                step = {
-                    "kind": "write",
-                    "path": args["path"],
-                    "content": args["content"],
-                }
-            elif name == "edit":
-                step = {
-                    "kind": "edit",
-                    "path": args["path"],
-                    "edits": norm_edits(args),
-                }
+            step = to_step(call["name"], args)
+            if step is None:
+                dropped_malformed += 1
+                continue
+            emit_think()
             step["call_id"] = call.get("id")
             steps.append(step)
         if include_readonly:
@@ -189,6 +200,7 @@ def convert(branch, include_readonly=False):
         "n_edit": sum(1 for s in steps if s["kind"] == "edit"),
         "n_think": sum(1 for s in steps if s["kind"] == "think"),
         "n_readonly_dropped": dropped_readonly,
+        "n_malformed_dropped": dropped_malformed,
         "think_seconds_total": round(
             sum(s["seconds"] for s in steps if s["kind"] == "think"), 3
         ),

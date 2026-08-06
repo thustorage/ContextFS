@@ -120,6 +120,31 @@ def build_session(tmp):
             ],
         ),
         tool_result("e10", "e9", 1_022_500, "c5", "edit"),
+        # malformed calls (rejected by pi's tool validation — no fs effect):
+        # edit without path, write without content, bash without command,
+        # edit whose only edits entry lacks oldText — 3 s stream, all dropped
+        assistant(
+            "e11",
+            "e10",
+            1_023_000,
+            1_026_000,
+            [
+                ("c6", "edit", {"edits": [{"oldText": "x", "newText": "y"}]}),
+                ("c7", "write", {"path": "/testbed/z.py"}),
+                ("c8", "bash", {}),
+                ("c9", "edit", {"path": "/t.py", "edits": [{"oldText": "a"}]}),
+            ],
+        ),
+        tool_result("e12", "e11", 1_026_500, "c6", "edit"),
+        # valid call after the malformed ones: its think absorbs their stream time
+        assistant(
+            "e13",
+            "e12",
+            1_027_000,
+            1_028_000,
+            [("c10", "bash", {"command": "echo done"})],
+        ),
+        tool_result("e14", "e13", 1_028_500, "c10", "bash"),
     ]
     p = tmp / "session.jsonl"
     with p.open("w") as f:
@@ -134,7 +159,7 @@ def main():
         session = build_session(Path(td))
         header, branch = load_branch(str(session))
         assert header["id"] == "test-uuid"
-        assert [e["id"] for e in branch] == [f"e{i}" for i in range(1, 11)]
+        assert [e["id"] for e in branch] == [f"e{i}" for i in range(1, 15)]
 
         steps, stats = convert(branch)
         kinds = [s["kind"] for s in steps]
@@ -142,12 +167,14 @@ def main():
             "think", "exec",
             "think", "write", "edit",
             "think", "edit",
+            "think", "exec",
         ], kinds
 
         # think gaps: 5 s before exec; 3+4=7 s before write (the dropped
-        # read's LLM stream time accumulates); 2 s before the last edit.
+        # read's LLM stream time accumulates); 2 s before the last edit;
+        # 3+1=4 s before the final exec (malformed calls' stream time too).
         thinks = [s["seconds"] for s in steps if s["kind"] == "think"]
-        assert thinks == [5.0, 7.0, 2.0], thinks
+        assert thinks == [5.0, 7.0, 2.0, 4.0], thinks
 
         ex = steps[1]
         assert ex["command"] == "ls /testbed" and ex["orig_duration_s"] == 2.0
@@ -164,24 +191,27 @@ def main():
         ]
         assert ed2["orig_duration_s"] == 0.5
 
-        assert stats["n_exec"] == 1 and stats["n_write"] == 1
-        assert stats["n_edit"] == 2 and stats["n_think"] == 3
+        assert stats["n_exec"] == 2 and stats["n_write"] == 1
+        assert stats["n_edit"] == 2 and stats["n_think"] == 4
         assert stats["n_readonly_dropped"] == 1
-        assert stats["think_seconds_total"] == 14.0
+        assert stats["n_malformed_dropped"] == 4
+        assert stats["think_seconds_total"] == 18.0
 
         # --include-readonly keeps the read as a tool step
-        steps_ro, _ = convert(branch, include_readonly=True)
+        steps_ro, stats_ro = convert(branch, include_readonly=True)
         kinds_ro = [s["kind"] for s in steps_ro]
         assert kinds_ro == [
             "think", "exec",
             "think", "tool",
             "think", "write", "edit",
             "think", "edit",
+            "think", "exec",
         ], kinds_ro
         assert steps_ro[3]["tool"] == "read"
-        # read's stream time is emitted separately now: 5, 3, 4, 2
+        # read's stream time is emitted separately now: 5, 3, 4, 2, 4
         thinks_ro = [s["seconds"] for s in steps_ro if s["kind"] == "think"]
-        assert thinks_ro == [5.0, 3.0, 4.0, 2.0], thinks_ro
+        assert thinks_ro == [5.0, 3.0, 4.0, 2.0, 4.0], thinks_ro
+        assert stats_ro["n_malformed_dropped"] == 4
 
         # CLI end-to-end
         out = Path(td) / "out.jsonl"

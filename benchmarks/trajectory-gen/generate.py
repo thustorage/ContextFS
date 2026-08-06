@@ -109,14 +109,22 @@ def image_name(cfg, iid):
     return f"swebench/sweb.eval.{arch}.{hub_id}:latest"
 
 
+def docker_root():
+    """Actual docker data-root (movable via daemon.json data-root)."""
+    try:
+        return sh_out(["docker", "info", "--format", "{{.DockerRootDir}}"]).strip()
+    except Exception:
+        return "/var/lib/docker"
+
+
 def check_disk(cfg):
     """Abort early if the image root or tmp_root is nearly full."""
     need = int(cfg["min_free_gb"]) * (1 << 30)
-    docker_root_free = shutil.disk_usage("/var/lib/docker").free
+    docker_root_free = shutil.disk_usage(cfg.get("_docker_root") or docker_root()).free
     tmp_free = shutil.disk_usage(cfg["tmp_root"]).free
     if docker_root_free < need:
         raise SystemExit(
-            f"only {docker_root_free >> 30} GiB free on /var/lib/docker "
+            f"only {docker_root_free >> 30} GiB free on the docker data-root "
             f"(need {cfg['min_free_gb']}) — free space or lower min_free_gb"
         )
     if tmp_free < need // 2:
@@ -415,6 +423,7 @@ def main():
         Path(cfg["tmp_root"]).mkdir(parents=True, exist_ok=True)
         # process-wide: no temp file of this driver lands in /tmp either
         os.environ["TMPDIR"] = cfg["tmp_root"]
+        cfg["_docker_root"] = docker_root()
     instances = load_instances(cfg)
     if args.only:
         keep = set(args.only.split(","))

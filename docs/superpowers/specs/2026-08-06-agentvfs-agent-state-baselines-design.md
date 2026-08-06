@@ -1,0 +1,240 @@
+# AgentVFS Agent-State Baselines: SWE-bench Trajectory-Replay Limitations Evaluation
+
+- Status: **draft for review** (2026-08-06)
+- Parent: `docs/explore.md` ("What Remains Open" — recorded product gaps);
+  `docs/design/agent-state-as-a-file.md` (the agent-state claim this
+  evaluation motivates)
+- Discussion: 2026-08-06 — scope fixed with the user: agent-state axis
+  (memory + filesystem together); four baselines (git worktree + CRIU,
+  BranchFS + CRIU, DeltaBox, AgentENV) + AgentVFS; SWE-bench workload;
+  pre-recorded trajectories, no live LLM. Decisions confirmed same day:
+  all three trajectory shapes (linear / fanout / reset) are required;
+  Firecracker is the only VM substrate (no QEMU arm); trajectories are
+  **self-generated one time via the LLM API** (R3) and frozen as the
+  replay artifact — no live LLM in any measured run, and no public
+  trajectory source is used.
+
+## Context
+
+The landed and gated machinery (Gates 0–12) makes the agent-state claim:
+fork a running sandbox — memory *and* filesystem — by reference, with
+file-granular checkpoint/rollback/branch, CAS-shaped memory snapshots,
+and cross-host lazy resume. The latex paper
+(`docs/papers/agentvfs-latex/`) predates this: it describes filesystem
+state only and explicitly declares process memory out of scope
+(`3-Motivation.tex:121`). What is missing is the **measured limitations
+analysis of existing agent-state approaches** — the evidence base that
+motivates AgentVFS on the agent-state axis.
+
+Two requirements shape the evaluation:
+
+1. **Eliminate LLM interference.** No live model calls: nondeterminism
+   and response-time variance would swamp the state-management numbers.
+   Pre-recorded trajectories are replayed identically on every baseline.
+   Precedent: Gate 10's deterministic-engine cross-mode oracle (identical
+   trajectories and hit rates byte-for-byte across mechanisms).
+2. **Every limitation is structural, then measured.** Each baseline is
+   analyzed for the capability its contract cannot express, and every
+   claim is then either demonstrated by a test arm or stamped
+   "cannot express". An absence is a result, not a skip.
+
+## Baselines and the limitation each is expected to expose
+
+| Baseline | Shape | Expected structural limits (to be demonstrated, not assumed) |
+|---|---|---|
+| git worktree + CRIU | stock tools composed, process-level | no atomic memory↔fs pairing (two systems, two commit protocols); fs coverage gap (untracked artifacts, package installs invisible to git); CRIU dumpability refusals; no hardware isolation |
+| BranchFS + CRIU | agent-fs composed, process-level | pairing gap and CRIU constraints as above; whole-file copy-up; mmap SIGBUS after commit/abort vs restored process mappings; no intra-branch history |
+| DeltaBox | paired C/R, Firecracker (arXiv 2605.22781) | custom guest-kernel filesystem + patched CRIU (no stock images); layer-switch rollback is all-or-nothing (no one-file restore, no directory branch); no content addressing (no cross-sandbox/host dedup or lazy fetch); template-pool resident-RAM tradeoff |
+| AgentENV | production VM fork (`thirdparty/AgentENV`) | block-level COW — no file-granular restore/branch; not content-addressed; monolithic memory snapshots per snapshot; crash-consistency vs fs-level checkpoint |
+| AgentVFS (ours) | explore-branch machinery (Gates 0–12) | — |
+
+Honesty constraints, recorded up front: DeltaBox's reported 14 ms
+checkpoint / ≤6 ms template-fork restore beats AgentVFS's capture and
+resume numbers — the tradeoff (resident template pool, custom kernel
+filesystem, no distribution) is presented as a tradeoff table, not hidden.
+AgentENV's block-rootfs shape gets clean-page sharing on restore that
+AgentVFS pays the uffd machinery for (Gate 9b) — the known price of file
+granularity.
+
+## Verified facts (from recon, 2026-08-06)
+
+- SWE-bench sizes: full 2,294 instances (12 Python repos); Lite 300;
+  Verified 500 (human-validated, standard leaderboard set, full prebuilt
+  x86_64 image coverage); Multimodal 617 (JavaScript/visual — out of
+  scope); Multilingual 300. Dataset on HuggingFace
+  (`princeton-nlp/SWE-bench_*`); harness checkout at
+  `benchmarks/SWE-bench/`. Instances are drawn from **Verified** — the
+  move to self-generated trajectories (R3) removes the public-source
+  constraint that had pushed the set to Lite.
+- Public SWE-agent trajectory sources, surveyed 2026-08-06 (the reason
+  R3 is self-generation): the official `SWE-bench/experiments` repo has
+  purged all `trajs/` folders (authenticated code search: 0 `.traj`
+  files; its README still documents them — stale); the
+  `getappmap/SWE-bench_experiments` fork (HEAD `99e56570`) retains two
+  April-2024 Lite runs (300 trajectories each, GPT-4 / Claude 3 Opus,
+  classic ACI format, **no per-step timestamps** — verified by sampling
+  `astropy__astropy-12907.traj`); `SWE-bench/SWE-smith-trajectories` on
+  HuggingFace (5,017 trajectories, SWE-agent + Claude 3.7 Sonnet) covers
+  SWE-smith tasks, not SWE-bench instances, and stores fine-tuning chat
+  transcripts (`messages` field), not raw action logs. No recent
+  replayable SWE-bench trajectory exists publicly.
+- DeltaBox design (from the paper): DeltaFS is a standalone Linux kernel
+  filesystem with hot layer switching (rollback = layer switch,
+  per-inode generation counters redirect active fds); DeltaCR is a CRIU
+  extension (incremental dumps for durability + fork() from a bounded,
+  LRU-evicted pool of frozen template processes for restore; async-warm
+  thread absorbs post-restore COW faults). Reported: ~14 ms coupled
+  checkpoint, ≤6 ms P95 template-fork restore, state-management overhead
+  cut from 47–77% to 3–6% of trajectory time on SWE-bench MCTS
+  workloads. Artifact availability: **unresolved — recon item R1**.
+- AgentENV (`thirdparty/AgentENV`): `SandboxBackend` trait
+  (pause/snapshot/fork, terminal-vs-recoverable capture errors,
+  `src/sandbox/backend.rs:172-260`); Firecracker backend with
+  `overlaybd_snapshot.rs` (block-level LSMT COW over ublk), `pool.rs`;
+  memory snapshots monolithic per snapshot. Buildability on this host:
+  **unresolved — recon item R2**.
+- Replay-harness precedent: `benchmarks/agent-sim/` — per-method adapter
+  drivers (`drivers/*.sh`) emitting one result schema (`perop.csv`,
+  `totals.csv`, `summary.md`); exit non-zero on any failed verb. This is
+  the fs-state-only predecessor of this evaluation's harness.
+- Determinism caveat (Gate 9.7 stamp): guest page touches are not
+  bit-exact deterministic — memory images are compared by size and
+  latency, never by hash. The determinism contract covers commands,
+  fs-visible effects, and the state-verb sequence only.
+
+## Recon items (must close before budgets are frozen)
+
+- **R1 — DeltaBox artifact.** Public implementation? DeltaFS kernel
+  module / patched CRIU? If none: DeltaBox's row is paper-cited numbers
+  in a clearly marked column, never mixed with measured cells, and its
+  structural limits are argued from the paper's own design description.
+- **R2 — AgentENV build.** Does `thirdparty/AgentENV` build and fork a
+  Firecracker sandbox on this host? Pin the revision and the command.
+- **R3 — Trajectory source. RESOLVED 2026-08-06 (self-generated, one
+  time, offline; per user decision).** No recent replayable public
+  SWE-bench trajectory exists (survey above), so trajectories are
+  generated once via the LLM API and frozen as the replay artifact:
+  - **Harness: pi** (the vendored `thirdparty/pi` monorepo, run as the
+    pinned `@earendil-works/pi-coding-agent` CLI inside the instance
+    container). Its mutating built-in tools map 1:1 to replay steps
+    (`bash` → `exec`, `write` → `write`, `edit` → `edit` with
+    oldText/newText replacements); `read`/`grep`/`find`/`ls` are
+    read-only and dropped (their latency still accumulates into think
+    gaps). Its session JSONL carries Unix-ms timestamps per message, so
+    think gaps are recorded, not estimated — the 2024 public SWE-agent
+    `.traj` format has no timestamps. Generator implemented at
+    `benchmarks/trajectory-gen/` (driver + session converter, converter
+    tested against the documented session format).
+  - **One pinned frontier coding model + pinned parameters**, recorded
+    in the artifact header; one attempt per instance; generation cost is
+    tens of dollars for the whole set.
+  - **Recording**: the pi session file, converted once into the JSONL
+    replay format (Design 1) and frozen.
+  - **Selection**: keep instances whose trajectory did substantive work
+    (edits + test runs + ≥ 1 package install — the A2 probes need them);
+    task resolution is not graded.
+  - The frozen artifact is published with the paper's artifacts.
+- **R4 — CRIU on this host.** Version; dumpability of the workload
+  process tree (shell → python/pytest, no external network); enumerate
+  every expected refusal (TCP, external unix sockets, fds) so the
+  finding list starts from evidence.
+- **R5 — rootfs extraction.** SWE-bench per-instance Docker images are
+  GB-scale with conda envs; pin the extraction path to one canonical
+  rootfs per instance, and the guest RAM size it implies (512 MiB gate
+  precedent is likely too small — freeze after warmup).
+- **R6 — offline package mirror.** pip/apt from pre-seeded local cache
+  only; verify a recorded install trajectory replays byte-identical fs
+  effects twice.
+
+## Design
+
+1. **Trajectory format (JSONL, one record per step).** Step kinds:
+   `exec` (argv, optional stdin, env overlay), `think` (sleep seconds —
+   the recorded inter-tool-call gap), `checkpoint <label>`, `fork <N>
+   <label>`, `rollback <label>`, `probe <name>` (measurement points
+   defined in item 5). Derived from the self-generated trajectories (R3)
+   with state-verb annotations added from trajectory shape; three
+   shapes: **linear** debug-test loop, **fanout** (MCTS-style
+   branch-and-backtrack at a decision point), **reset** (RL-rollout-style
+   repeated restore of a warm starting state) — all three required. 5–8
+   instances from SWE-bench Verified, selection criteria: trajectory did
+   substantive work (R3), prebuilt x86_64 image available (verified per
+   R5), repo size moderate, test runtime in minutes, at least one
+   package-install step.
+2. **Canonical rootfs per instance, shared by every baseline** — host
+   directory for the process-level baselines, guest rootfs for the VM
+   baselines (Gate 10's shared-fixture principle). Network off; package
+   installs replay against the R6 mirror.
+3. **Per-baseline adapter implementing one verb set**: `exec`,
+   `checkpoint`, `fork N`, `rollback`, plus the probes. Adapters emit
+   the identical result schema (item 6). Think gaps are replayed as
+   recorded sleeps (capped at a value frozen in the gate header) —
+   mechanisms that amortize work into think time (DeltaBox's async
+   pipeline, AgentVFS's Phase 12 pool drains) must not be penalized by
+   gap-free replay.
+4. **Pairing glue is part of the finding.** The CRIU compositions have
+   no atomic memory↔fs pairing anywhere; the adapter builds the
+   quiesce → CRIU dump → git-commit / branch-commit protocol itself,
+   and every CRIU refusal routed around (R4) is logged as a finding row.
+5. **Arms** (each either demonstrates a limitation or stamps
+   `cannot-express`; budgets frozen pre-run):
+   - **A1 atomicity** — file written immediately before the checkpoint
+     boundary; after restore: held-fd read == fresh-open read ==
+     expected bytes (Gate 6 probe shape).
+   - **A2 coverage** — untracked build artifacts, a pip install, a
+     background subprocess, an mmap'd executable, each observed across
+     checkpoint → fork → restore.
+   - **A3 granularity** — restore one clobbered file without discarding
+     unrelated progress; branch one directory without branching the
+     workspace.
+   - **A4 fork economics** — physical store bytes and resident RAM for
+     N=4 children vs N independent runs; scaling in N.
+   - **A5 C/R frequency** — state-management share of trajectory wall
+     time (DeltaBox's own metric; neutral ground), plus per-verb
+     checkpoint/restore latency distributions.
+   - **A6 distribution** — bytes to materialize the same state on a
+     second host; lazy resume. Expected: AgentVFS-only; others stamped
+     cannot-express (whole-image transfer recorded as their cost).
+   - **A7 durability** — kill mid-capture; torn image; verified
+     adoption vs silent acceptance.
+6. **Result schema** (extends agent-sim): `perop.csv` =
+   baseline, instance, shape, step_idx, verb, latency_us,
+   store_bytes_delta, rss_bytes_delta, status
+   (`ok|failed|cannot-express|paper-cited`); `findings.csv` =
+   baseline, arm, claim, evidence (measured | artifact-absent |
+   paper-cited), note. 3 consecutive counted runs + 1 independent
+   verification; miscalibrations stamped, not retconned.
+7. **Non-goals**: no SWE-bench resolve-rate grading (task success is
+   not the measurement); no live LLM; no DeltaBox reimplementation; no
+   new AgentVFS features (a bug found in landed machinery gets its own
+   fix commit and gate note); no QEMU arm (Firecracker is the VM
+   baseline substrate).
+
+## Gate sketch (budgets frozen pre-run from warmup evidence)
+
+Matrix: baselines × instances × 3 shapes; arms A1–A7 per shape.
+Assertions: the determinism contract holds on every baseline (same
+commands, same fs-visible effects within tolerance, same verb sequence);
+every expected-limitation row in the baselines table is either
+demonstrated by an arm or explicitly withdrawn; findings.csv has no
+empty evidence column. Regression: `cargo test -p agentvfs` + gate9d
+(the FC machinery the VM arms ride on).
+
+## Risks / open questions
+
+- DeltaBox without an artifact leaves the strongest academic baseline
+  paper-cited only — acceptable, but the tradeoff table then carries no
+  measured DeltaBox cells; say so plainly.
+- Self-generated trajectories (R3): one harness, one model, one attempt
+  per instance — the trajectories represent one agent design; say so in
+  the paper rather than claiming generality. Generation nondeterminism
+  is acceptable (the artifact is frozen once, before budgets), but the
+  selected trajectories must be reviewed for realism before the freeze,
+  and the artifact is published so the review is reproducible.
+- CRIU refusals may confine the workload (no live network, restricted
+  fds) — the confinement list is itself reported as a finding.
+- SWE-bench image size vs guest RAM (R5): if instances need > 2 GiB
+  guest RAM, capture-latency arms need re-budgeted expectations — freeze
+  from warmup evidence.
+- Think-gap cap choice trades wall time vs fairness; record the cap and
+  the sensitivity (one arm with cap 0 vs cap frozen) if cheap.

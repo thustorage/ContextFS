@@ -1,0 +1,28 @@
+{
+  "_comment": "Copy to gen-config.json and fill in base_url + model + api_key. gen-config.json is gitignored.",
+
+  "provider": "custom",
+  "base_url": "https://your-endpoint.example.com/v1",
+  "model": "REPLACE_WITH_MODEL_ID",
+  "api_key": "REPLACE_WITH_API_KEY",
+  "api_key_env": "",
+
+  "reasoning": false,
+  "thinking": "off",
+  "context_window": 262144,
+  "max_tokens": 32768,
+  "compat": {},
+
+  "pi_version": "0.80.6",
+  "node_version": "24.14.0",
+  "arch": "x86_64",
+
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "dataset_split": "test",
+  "instances": [],
+  "instance_count": 8,
+
+  "max_minutes_per_instance": 45,
+  "workdir": "out",
+  "run_id": ""
+}

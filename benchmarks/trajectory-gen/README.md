@@ -13,23 +13,34 @@ Per SWE-bench Verified instance:
 1. Pulls `swebench/sweb.eval.x86_64.<instance>:latest` (repo at base commit,
   conda env baked in). Containers run with `--network host`: bridge egress
   is not guaranteed on every host, and the container needs outbound access
-  to the npm registry and the LLM API (verified 2026-08-06 on the gate
-  host: bridge has no egress, host network works).
-2. Copies a pinned node tarball in and `npm install -g`s the pinned pi CLI
-  (`@earendil-works/pi-coding-agent`, the same pi as `thirdparty/pi`).
-3. Runs pi headless in `/testbed` on the instance's problem statement
-  (`pi -p`), with extensions/skills/prompt-templates/context-files disabled
-  for reproducibility. `PATH` is `/opt/node/bin` + the image's
+  to the LLM API (verified 2026-08-06 on the gate host: bridge has no
+  egress, host network works).
+2. node + pi are prepared **once on the host** under `tmp_root`
+  (`<tmp_root>/node-v<ver>/`) and bind-mounted read-only at `/opt/node` —
+  no per-instance npm install, nothing written into the container layer.
+3. A per-instance workdir under `tmp_root` is bind-mounted at `/work`
+  (prompt.md, pi-home/models.json, sessions/). pi runs headless in
+  `/testbed` on the problem statement (`pi -p`), with
+  extensions/skills/prompt-templates/context-files disabled for
+  reproducibility. `PATH` is `/opt/node/bin` + the image's
   `/opt/miniconda3/envs/testbed/bin` + image defaults — the image's own
   PATH carries only conda base, and pytest/repo deps live in the
   `testbed` env (verified against the astropy image).
-4. Extracts the pi session JSONL and converts it with
-  `pi_session_to_replay.py` into `<iid>.steps.jsonl` — `think` / `exec` /
-  `write` / `edit` steps with recorded think gaps (pi session messages carry
-  Unix-ms timestamps; the 2024 public SWE-agent `.traj` format does not —
-  that is why we generate).
+4. The session converts with `pi_session_to_replay.py` into
+  `<iid>.steps.jsonl` — `think` / `exec` / `write` / `edit` steps with
+  recorded think gaps (assistant message ts = stream start, entry ts =
+  stream end; verified against a real session).
 5. Writes `<iid>.meta.json` with provenance (model, provider, pi/node
-  versions, image digest, timing, step stats).
+  versions, image digest, timing, step stats), then **removes the
+  workdir and prunes the image** (`prune_images_after_run`).
+
+**Disk rule: nothing touches `/tmp`.** All temp files live under
+`tmp_root` (default `/mnt/disk/tmp/trajgen`): the node tarball and
+extracted runtime, the npm cache, and every per-instance workdir (which
+is deleted after its artifacts are extracted). A disk guard
+(`min_free_gb`) aborts before pulling if space is short. The only
+root-filesystem consumption is the pulled image itself, and only for
+the duration of one instance when pruning is on.
 
 ## Usage
 
@@ -55,7 +66,10 @@ Config fields:
 | `context_window` / `max_tokens` | model limits written into models.json |
 | `compat` | OpenAI-compat quirk flags passed verbatim into models.json — see below |
 | `pi_version` | pinned pi CLI version (host default 0.80.6) |
-| `node_version` | pinned node tarball for the containers |
+| `node_version` | pinned node runtime for the containers |
+| `tmp_root` | where ALL temp files live (node runtime, npm cache, per-instance workdirs). Default `/mnt/disk/tmp/trajgen`. Never `/tmp` |
+| `prune_images_after_run` | `docker rmi` each image after its instance finishes — peak disk is one image instead of the whole set |
+| `min_free_gb` | disk guard: abort before pulling if /var/lib/docker or tmp_root has less free |
 | `instances` | explicit instance id list; empty = first `instance_count` of the dataset |
 | `max_minutes_per_instance` | hard cap per run; on timeout the session is salvaged and marked `timed_out` |
 | `workdir` | output directory (under `benchmarks/trajectory-gen/`), per-run subdir |

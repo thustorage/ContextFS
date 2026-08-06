@@ -17,6 +17,10 @@
   "node_version": "24.14.0",
   "arch": "x86_64",
 
+  "tmp_root": "/mnt/disk/tmp/trajgen",
+  "prune_images_after_run": true,
+  "min_free_gb": 10,
+
   "dataset": "princeton-nlp/SWE-bench_Verified",
   "dataset_split": "test",
   "instances": [],

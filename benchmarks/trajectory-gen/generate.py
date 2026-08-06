@@ -8,12 +8,21 @@ Run with the SWE-bench venv python (needs `datasets`):
     benchmarks/SWE-bench/.venv/bin/python benchmarks/trajectory-gen/generate.py \
         --config benchmarks/trajectory-gen/gen-config.json
 
+Disk layout (host rule: NOTHING touches /tmp; all temp under tmp_root):
+  <tmp_root>/node-v<ver>.tar.xz   node tarball cache
+  <tmp_root>/node-v<ver>/         extracted node + pinned pi (one-time setup,
+                                  bind-mounted read-only at /opt/node)
+  <tmp_root>/npm-cache/           npm cache for the one-time setup
+  <tmp_root>/i-<iid>/             per-instance workdir, bind-mounted at /work:
+      prompt.md, pi-home/models.json, sessions/   (removed after the run)
+
 Per instance the driver:
   1. pulls swebench/sweb.eval.<arch>.<iid>:latest (iid lowercased, __ -> _1776_),
-  2. starts it, copies a pinned node tarball in, npm-installs the pinned pi CLI,
+  2. starts it with the shared node dir and the instance workdir mounted,
   3. runs pi headless in /testbed on the instance problem statement,
-  4. extracts the pi session file and converts it to <iid>.steps.jsonl,
-  5. writes <iid>.meta.json (provenance + generation stats).
+  4. copies the pi session out, converts it to <iid>.steps.jsonl,
+  5. writes <iid>.meta.json, removes the workdir, prunes the image
+     (config: prune_images_after_run).
 """
 import argparse
 import json
@@ -21,7 +30,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -62,6 +70,9 @@ def load_config(path):
             "no API key: set api_key in the config or the env var named by api_key_env"
         )
     cfg["_api_key"] = api_key
+    cfg.setdefault("tmp_root", "/mnt/disk/tmp/trajgen")
+    cfg.setdefault("prune_images_after_run", True)
+    cfg.setdefault("min_free_gb", 10)
     return cfg
 
 
@@ -97,51 +108,107 @@ def image_name(cfg, iid):
     return f"swebench/sweb.eval.{arch}.{hub_id}:latest"
 
 
-def ensure_node_tarball(cfg, cache_dir):
+def check_disk(cfg):
+    """Abort early if the image root or tmp_root is nearly full."""
+    need = int(cfg["min_free_gb"]) * (1 << 30)
+    docker_root_free = shutil.disk_usage("/var/lib/docker").free
+    tmp_free = shutil.disk_usage(cfg["tmp_root"]).free
+    if docker_root_free < need:
+        raise SystemExit(
+            f"only {docker_root_free >> 30} GiB free on /var/lib/docker "
+            f"(need {cfg['min_free_gb']}) — free space or lower min_free_gb"
+        )
+    if tmp_free < need // 2:
+        raise SystemExit(
+            f"only {tmp_free >> 30} GiB free on {cfg['tmp_root']} "
+            f"(need {cfg['min_free_gb'] // 2})"
+        )
+
+
+def setup_node(cfg):
+    """One-time: download node, extract under tmp_root, npm-install pi there.
+
+    The extracted dir is produced entirely on the host (linux-x64 == the
+    containers' platform) and bind-mounted read-only into every container,
+    so no per-instance npm install and no writes into the container layer.
+    """
+    tmp_root = Path(cfg["tmp_root"])
     ver = cfg["node_version"]
-    tgz = cache_dir / f"node-v{ver}-linux-x64.tar.xz"
+    node_dir = tmp_root / f"node-v{ver}"
+    pi_bin = node_dir / "bin" / "pi"
+    if pi_bin.exists():
+        return node_dir
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tgz = tmp_root / f"node-v{ver}-linux-x64.tar.xz"
+    legacy_cache = HERE / "cache" / tgz.name
+    if not tgz.exists() and legacy_cache.exists():
+        log(f"reusing cached tarball {legacy_cache}")
+        shutil.copy2(legacy_cache, tgz)
     if not tgz.exists():
         url = NODE_DIST.format(v=ver)
         log(f"downloading {url}")
-        urllib.request.urlretrieve(url, tgz)
-    return tgz
+        sh(["curl", "-fL", "--retry", "3", "--retry-delay", "2", "-o", str(tgz), url])
+    log(f"extracting node {ver} under {tmp_root}")
+    extracted = tmp_root / f"node-v{ver}-linux-x64"
+    if not node_dir.exists():
+        sh(["tar", "-xJf", str(tgz), "-C", str(tmp_root)])
+        extracted.rename(node_dir)
+    env = dict(
+        os.environ,
+        HOME=str(tmp_root / "npm-home"),
+        npm_config_cache=str(tmp_root / "npm-cache"),
+        TMPDIR=str(tmp_root),
+    )
+    log(f"installing pi {cfg['pi_version']} into {node_dir}")
+    sh(
+        [
+            str(node_dir / "bin" / "npm"),
+            "install",
+            "-g",
+            "--prefix",
+            str(node_dir),
+            "--no-fund",
+            "--no-audit",
+            f"@earendil-works/pi-coding-agent@{cfg['pi_version']}",
+        ],
+        env=env,
+    )
+    sh_out([str(pi_bin), "--version"])
+    return node_dir
 
 
-def write_models_json(cfg, cname):
-    """Write a custom-provider models.json into the container's pi config dir.
-
-    Only when base_url is set (third-party OpenAI-compatible endpoint). The
-    API key is NOT written to disk: auth comes from the CLI --api-key flag.
-    """
-    if not cfg.get("base_url"):
-        return
-    model = {
-        "id": cfg["model"],
-        "reasoning": bool(cfg.get("reasoning", False)),
-        "contextWindow": int(cfg.get("context_window", 128000)),
-        "maxTokens": int(cfg.get("max_tokens", 16384)),
-    }
-    provider = {
-        "baseUrl": cfg["base_url"],
-        "api": "openai-completions",
-        "models": [model],
-    }
-    if cfg.get("compat"):
-        provider["compat"] = cfg["compat"]
-    doc = {"providers": {cfg["provider"]: provider}}
-    sh(["docker", "exec", cname, "mkdir", "-p", "/tmp/pi-home/agent"])
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", prefix="trajgen-models-", delete=False
-    ) as f:
-        json.dump(doc, f, indent=2)
-        tmp = f.name
-    try:
-        sh(["docker", "cp", tmp, f"{cname}:/tmp/pi-home/agent/models.json"])
-    finally:
-        os.unlink(tmp)
+def sanitize(iid):
+    return iid.lower().replace("__", "-").replace("_", "-")
 
 
-def run_instance(cfg, inst, out_dir, node_tgz):
+def prepare_workdir(cfg, inst, inst_dir):
+    """Create the per-instance workdir (bind-mounted at /work)."""
+    (inst_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    prompt = PROMPT_TEMPLATE.format(
+        repo=inst["repo"], problem_statement=inst["problem_statement"]
+    )
+    (inst_dir / "prompt.md").write_text(prompt)
+    if cfg.get("base_url"):
+        agent_dir = inst_dir / "pi-home" / "agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        model = {
+            "id": cfg["model"],
+            "reasoning": bool(cfg.get("reasoning", False)),
+            "contextWindow": int(cfg.get("context_window", 128000)),
+            "maxTokens": int(cfg.get("max_tokens", 16384)),
+        }
+        provider = {
+            "baseUrl": cfg["base_url"],
+            "api": "openai-completions",
+            "models": [model],
+        }
+        if cfg.get("compat"):
+            provider["compat"] = cfg["compat"]
+        doc = {"providers": {cfg["provider"]: provider}}
+        (agent_dir / "models.json").write_text(json.dumps(doc, indent=2))
+
+
+def run_instance(cfg, inst, out_dir, node_dir):
     """Run pi for one instance. Returns a meta dict (never raises)."""
     iid = inst["instance_id"]
     image = image_name(cfg, iid)
@@ -153,9 +220,12 @@ def run_instance(cfg, inst, out_dir, node_tgz):
         "image": image,
         "status": "failed",
     }
-    cname = f"trajgen-{iid.lower().replace('__', '-').replace('_', '-')}-{os.getpid()}"
+    tag = sanitize(iid)
+    cname = f"trajgen-{tag}-{os.getpid()}"
+    inst_dir = Path(cfg["tmp_root"]) / f"i-{tag}"
     started = time.time()
     try:
+        check_disk(cfg)
         if not subprocess.run(
             ["docker", "image", "inspect", image], capture_output=True
         ).returncode == 0:
@@ -165,48 +235,32 @@ def run_instance(cfg, inst, out_dir, node_tgz):
             ["docker", "image", "inspect", image, "--format", "{{json .RepoDigests}}"]
         ).strip()
 
+        if inst_dir.exists():
+            shutil.rmtree(inst_dir)
+        prepare_workdir(cfg, inst, inst_dir)
+
         # --network host: bridge egress is not guaranteed on every host
-        # (npm registry + LLM API must be reachable from inside), and the
-        # container runs a trusted official image for a one-shot local job.
-        sh(["docker", "run", "-d", "--name", cname, "--network", "host",
-            image, "sleep", "infinity"])
+        # (LLM API must be reachable from inside). The shared node dir is
+        # read-only; everything pi writes lands in /work (tmp_root).
+        sh(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                cname,
+                "--network",
+                "host",
+                "-v",
+                f"{node_dir}:/opt/node:ro",
+                "-v",
+                f"{inst_dir}:/work",
+                image,
+                "sleep",
+                "infinity",
+            ]
+        )
         try:
-            sh(["docker", "cp", str(node_tgz), f"{cname}:/tmp/node.tar.xz"])
-            sh(
-                [
-                    "docker",
-                    "exec",
-                    cname,
-                    "sh",
-                    "-c",
-                    "mkdir -p /opt/node /out /tmp/pi-home && "
-                    "tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1",
-                ]
-            )
-            log(f"[{iid}] installing pi {cfg['pi_version']}")
-            sh(
-                [
-                    "docker",
-                    "exec",
-                    "-e",
-                    "HOME=/root",
-                    cname,
-                    "sh",
-                    "-c",
-                    "export PATH=/opt/node/bin:$PATH && npm install -g --no-fund "
-                    f"--no-audit @earendil-works/pi-coding-agent@{cfg['pi_version']}",
-                ]
-            )
-
-            write_models_json(cfg, cname)
-
-            prompt = PROMPT_TEMPLATE.format(
-                repo=inst["repo"], problem_statement=inst["problem_statement"]
-            )
-            prompt_file = out_dir / f"{iid}.prompt.md"
-            prompt_file.write_text(prompt)
-            sh(["docker", "cp", str(prompt_file), f"{cname}:/tmp/prompt.md"])
-
             thinking = cfg.get("thinking")
             if thinking is None:
                 # Third-party OpenAI-compatible models default to no thinking
@@ -216,26 +270,29 @@ def run_instance(cfg, inst, out_dir, node_tgz):
                 # testbed conda env first (repo deps), then node; image PATH last
                 "export PATH=/opt/node/bin:/opt/miniconda3/envs/testbed/bin:$PATH && "
                 "cd /testbed && "
-                'pi -p "$(cat /tmp/prompt.md)" '
+                'pi -p "$(cat /work/prompt.md)" '
                 f"--provider {cfg['provider']} --model {cfg['model']} "
                 f"--api-key \"$PI_TRAJ_KEY\" --thinking {thinking} "
-                "--session-dir /out/sessions "
+                "--session-dir /work/sessions "
                 "--no-extensions --no-skills --no-prompt-templates --no-context-files"
             )
             log(f"[{iid}] running pi ({cfg['provider']}/{cfg['model']})")
             t0 = time.time()
             timed_out = False
+            pi_rc = None
             try:
-                sh(
+                # check=False: a nonzero pi exit (API error mid-run, rate
+                # limit) must not discard a salvaged session file
+                pi_rc = subprocess.run(
                     [
                         "docker",
                         "exec",
                         "-e",
                         f"PI_TRAJ_KEY={cfg['_api_key']}",
                         "-e",
-                        "HOME=/tmp/pi-home",
+                        "HOME=/work/pi-home",
                         "-e",
-                        "PI_CODING_AGENT_DIR=/tmp/pi-home/agent",
+                        "PI_CODING_AGENT_DIR=/work/pi-home/agent",
                         "-e",
                         "PI_SKIP_VERSION_CHECK=1",
                         "-e",
@@ -246,7 +303,7 @@ def run_instance(cfg, inst, out_dir, node_tgz):
                         pi_cmd,
                     ],
                     timeout=int(cfg.get("max_minutes_per_instance", 45)) * 60,
-                )
+                ).returncode
             except subprocess.TimeoutExpired:
                 timed_out = True
                 log(f"[{iid}] TIMEOUT — killing pi, salvaging session")
@@ -258,14 +315,32 @@ def run_instance(cfg, inst, out_dir, node_tgz):
                 time.sleep(5)
             meta["generation_seconds"] = round(time.time() - t0, 1)
             meta["timed_out"] = timed_out
+            meta["pi_exit_code"] = pi_rc
 
-            sess_dir = out_dir / iid
-            sess_dir.mkdir(parents=True, exist_ok=True)
-            sh(["docker", "cp", f"{cname}:/out/sessions/.", str(sess_dir)])
-            sessions = list(sess_dir.rglob("*.jsonl"))
+            # pi runs as root (edits root-owned /testbed + conda env); make
+            # the workdir host-owned again so cleanup and reads work.
+            sh(
+                [
+                    "docker",
+                    "exec",
+                    cname,
+                    "chown",
+                    "-R",
+                    f"{os.getuid()}:{os.getgid()}",
+                    "/work",
+                ],
+                check=False,
+                capture_output=True,
+            )
+
+            sess_out = out_dir / iid / "sessions"
+            sess_out.mkdir(parents=True, exist_ok=True)
+            sessions = list((inst_dir / "sessions").rglob("*.jsonl"))
             if not sessions:
                 meta["error"] = "no session file produced"
                 return meta
+            for s in sessions:
+                shutil.copy2(s, sess_out / s.name)
             session = max(sessions, key=lambda p: p.stat().st_mtime)
             meta["session_file"] = session.name
 
@@ -280,10 +355,18 @@ def run_instance(cfg, inst, out_dir, node_tgz):
                 return meta
             meta["steps_stats"] = json.loads(conv.stderr)
             meta["steps_file"] = steps_file.name
+            # keep the exact prompt alongside the artifacts
+            shutil.copy2(inst_dir / "prompt.md", out_dir / f"{iid}.prompt.md")
+            if meta["steps_stats"]["n_steps"] == 0:
+                meta["error"] = f"empty trajectory (pi_exit_code {pi_rc})"
+                return meta
             meta["status"] = "ok" if not timed_out else "timed_out"
             return meta
         finally:
             sh(["docker", "rm", "-f", cname], check=False, capture_output=True)
+            shutil.rmtree(inst_dir, ignore_errors=True)
+            if cfg["prune_images_after_run"]:
+                sh(["docker", "rmi", image], check=False, capture_output=True)
     except Exception as e:  # noqa: BLE001 — per-instance failure must not kill the run
         meta["error"] = f"{type(e).__name__}: {e}"
         if isinstance(e, subprocess.CalledProcessError):
@@ -304,9 +387,14 @@ def main():
     )
     args = ap.parse_args()
 
-    cfg = load_config(args.config) if not args.dry_run else json.loads(
-        Path(args.config).read_text()
-    )
+    if args.dry_run:
+        cfg = json.loads(Path(args.config).read_text())
+        cfg.setdefault("tmp_root", "/mnt/disk/tmp/trajgen")
+    else:
+        cfg = load_config(args.config)
+        Path(cfg["tmp_root"]).mkdir(parents=True, exist_ok=True)
+        # process-wide: no temp file of this driver lands in /tmp either
+        os.environ["TMPDIR"] = cfg["tmp_root"]
     instances = load_instances(cfg)
     if args.only:
         keep = set(args.only.split(","))
@@ -326,9 +414,7 @@ def main():
     run_id = cfg.get("run_id") or time.strftime("%Y%m%d-%H%M%S")
     out_dir = HERE / cfg.get("workdir", "out") / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = HERE / "cache"
-    cache_dir.mkdir(exist_ok=True)
-    node_tgz = ensure_node_tarball(cfg, cache_dir)
+    node_dir = setup_node(cfg)
 
     snapshot = {k: v for k, v in cfg.items() if not k.startswith("_")}
     snapshot["api_key"] = "<redacted>"
@@ -338,7 +424,7 @@ def main():
     metas = []
     for inst in instances:
         iid = inst["instance_id"]
-        meta = run_instance(cfg, inst, out_dir, node_tgz)
+        meta = run_instance(cfg, inst, out_dir, node_dir)
         metas.append(meta)
         (out_dir / f"{iid}.meta.json").write_text(json.dumps(meta, indent=2))
         log(f"[{iid}] -> {meta['status']}")

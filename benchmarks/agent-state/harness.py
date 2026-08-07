@@ -35,6 +35,7 @@ MIRROR = REPO / "benchmarks/agent-state/mirror"
 sys.path.insert(0, str(HERE))
 from adapters_git import GitCriuAdapter  # noqa: E402
 from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
+from adapters_fc import FcAgentvfsAdapter  # noqa: E402
 
 
 def sh(cmd, check=True, **kw):
@@ -113,14 +114,11 @@ class NullAdapter:
 
 
 ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
-            "branchfs-criu": BranchfsCriuAdapter}
+            "branchfs-criu": BranchfsCriuAdapter, "agentvfs-fc": FcAgentvfsAdapter}
 
 
-def watch_verbs(adapter, run_dir, metrics, stop):
-    """Service atverb files until stopped. Files are consumed (unlinked)
-    so a restored driver reusing seq numbers posts fresh files. Handler
-    errors become failed metric rows and ALWAYS post go — a dead watcher
-    must never strand the driver."""
+def file_verb_events(run_dir, stop):
+    """Default verb channel: atverb files in run/ (consumed on read)."""
     rdir = run_dir / "run"
     while not stop.is_set():
         for p in sorted(rdir.glob("atverb-*.json")) if rdir.exists() else []:
@@ -129,22 +127,36 @@ def watch_verbs(adapter, run_dir, metrics, stop):
                 p.unlink()
             except (json.JSONDecodeError, FileNotFoundError):
                 continue
-            ok = True
-            try:
-                m = adapter.at_verb(req["verb"], req)
-            except Exception as e:  # noqa: BLE001 — failures are data, not hangs
-                m = {"verb": req["verb"], "latency_us": 0, "status": "failed",
-                     "note": f"{type(e).__name__}: {e}"}
-                ok = False
-            m["seq"] = req["seq"]
-            m["pc"] = req.get("pc")
-            metrics.append(m)
-            if req["verb"] == "rollback":
-                # the posting driver is dead; the rollback handler writes
-                # go-<seq_k> for the RESTORED driver. A generic go here
-                # becomes a stale file the restored driver trips over.
-                continue
-            (rdir / f"go-{req['seq']}.json").write_text(json.dumps({"ok": ok}))
+            yield req
+        time.sleep(0.05)
+
+
+def default_respond(run_dir, req, ok):
+    """Default response: go file; skipped for rollback (handler responds)."""
+    if req["verb"] == "rollback":
+        return
+    (run_dir / "run" / f"go-{req['seq']}.json").write_text(json.dumps({"ok": ok}))
+
+
+def watch_verbs(adapter, run_dir, metrics, stop):
+    """Service verbs until stopped. Handler errors become failed metric
+    rows and ALWAYS respond — a dead watcher must never strand the driver."""
+    events = (adapter.verb_events(stop) if hasattr(adapter, "verb_events")
+          else file_verb_events(run_dir, stop))
+    respond = (adapter.respond if hasattr(adapter, "respond")
+               else lambda req, ok: default_respond(run_dir, req, ok))
+    for req in events:
+        ok = True
+        try:
+            m = adapter.at_verb(req["verb"], req)
+        except Exception as e:  # noqa: BLE001 — failures are data, not hangs
+            m = {"verb": req["verb"], "latency_us": 0, "status": "failed",
+                 "note": f"{type(e).__name__}: {e}"}
+            ok = False
+        m["seq"] = req["seq"]
+        m["pc"] = req.get("pc")
+        metrics.append(m)
+        respond(req, ok)
         time.sleep(0.05)
 
 

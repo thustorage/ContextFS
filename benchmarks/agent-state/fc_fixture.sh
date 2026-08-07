@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# fc-fixture builder: per frozen instance, the injected rootfs -> RAFS pack,
+# plus the shared initramfs (busybox + virtiofs.ko + /init).
+#
+# Usage: fc_fixture.sh <instance_id>
+#
+# Outputs (under /mnt/disk/agentstate/fc-fixture/):
+#   vmlinuz                      guest kernel (host deb, downloaded once)
+#   irfs.cpio.gz                 shared initramfs
+#   <iid>/boot.rafs + blobs/     RAFS pack of the injected rootfs
+set -euo pipefail
+
+IID="$1"
+REPO=/home/zzh/agentvfs-public
+FIX=/mnt/disk/agentstate/fc-fixture
+SRC=/mnt/disk/agentstate/rootfs/$IID
+OUT=$FIX/$IID
+NYDUS_IMAGE=$REPO/thirdparty/nydus/target/debug/nydus-image
+
+[ -d "$SRC" ] || { echo "canonical rootfs missing: $SRC" >&2; exit 1; }
+
+# --- 1. injected rootfs (never mutate the canonical copy) -------------------
+if [ ! -f "$OUT/rootfs/opt/agentstate/.injected" ]; then
+  echo "[fc-fixture] injecting $IID"
+  rm -rf "$OUT/rootfs"
+  mkdir -p "$OUT"
+  cp -a "$SRC" "$OUT/rootfs"
+  mkdir -p "$OUT/rootfs/opt/agentstate" "$OUT/rootfs/mirror"
+  cp "$REPO/benchmarks/agent-state/replay_driver.py" "$OUT/rootfs/opt/agentstate/"
+  cp "$REPO/benchmarks/agent-state/guest-init.sh" "$OUT/rootfs/opt/agentstate/"
+  chmod +x "$OUT/rootfs/opt/agentstate/guest-init.sh"
+  for shape in linear fanout reset; do
+    ann=$(mktemp -d)
+    python3 "$REPO/benchmarks/agent-state/annotate.py" \
+      "$REPO/benchmarks/trajectory-gen/frozen/$IID.steps.jsonl" \
+      --shape "$shape" --out-dir "$ann" >/dev/null
+    cp "$ann/annotated.jsonl" "$OUT/rootfs/opt/agentstate/steps-$shape.jsonl"
+    rm -rf "$ann"
+  done
+  envname=$(ls "$OUT/rootfs/opt/miniconda3/envs" 2>/dev/null | head -1 || true)
+  echo "${envname:-testbed}" > "$OUT/rootfs/opt/agentstate/conda-env-name"
+  cp -r "$REPO/benchmarks/agent-state/mirror/wheels" "$OUT/rootfs/mirror/"
+  touch "$OUT/rootfs/opt/agentstate/.injected"
+fi
+
+# --- 2. RAFS pack -------------------------------------------------------------
+if [ ! -f "$OUT/boot.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot.rafs" ]; then
+  echo "[fc-fixture] packing RAFS for $IID"
+  mkdir -p "$OUT/blobs"
+  "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot.rafs" -D "$OUT/blobs" "$OUT/rootfs"
+fi
+
+# --- 3. shared initramfs ------------------------------------------------------
+if [ ! -f "$FIX/irfs.cpio.gz" ]; then
+  echo "[fc-fixture] building initramfs"
+  rm -rf "$FIX/irfs" && mkdir -p "$FIX/irfs/bin" "$FIX/irfs/lib/modules"
+  cp "$(command -v busybox)" "$FIX/irfs/bin/busybox"
+  zstd -d -c "/lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko.zst" \
+    > "$FIX/irfs/lib/modules/virtiofs.ko" 2>/dev/null \
+    || cp "/lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko" "$FIX/irfs/lib/modules/"
+  cat > "$FIX/irfs/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mkdir -p /proc /sys /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+insmod /lib/modules/virtiofs.ko
+mkdir -p /newroot
+mount -t virtiofs agentvfs /newroot
+exec switch_root /newroot /opt/agentstate/guest-init.sh
+EOF
+  chmod +x "$FIX/irfs/init"
+  (cd "$FIX/irfs" && find . | cpio -o -H newc --quiet | gzip) > "$FIX/irfs.cpio.gz"
+fi
+
+[ -f "$FIX/vmlinuz" ] || { echo "[fc-fixture] vmlinuz missing — run the kernel download first" >&2; exit 1; }
+echo "[fc-fixture] ready: $OUT"

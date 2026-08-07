@@ -1,0 +1,28 @@
+#!/bin/bash
+# guest-init for the agentvfs-FC adapter: runs the replay driver inside the
+# Firecracker guest (root = AgentVFS layer over RAFS) with the serial
+# transport. Shape comes from the kernel cmdline (asshape=...).
+echo ASRUN_BOOT
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+SHAPE=$(sed -n 's/.*asshape=\([a-z]*\).*/\1/p' /proc/cmdline)
+SHAPE=${SHAPE:-linear}
+ENVNAME=$(cat /opt/agentstate/conda-env-name 2>/dev/null || echo testbed)
+export AGENTSTATE_MIRROR=/mirror
+export AGENTSTATE_CONDA_ENV="/opt/miniconda3/envs/${ENVNAME}/bin"
+
+mkdir -p /tmp/asrun
+cd /testbed
+python3 /opt/agentstate/replay_driver.py "/opt/agentstate/steps-${SHAPE}.jsonl" \
+    --workspace /testbed --run-dir /tmp/asrun \
+    --transport serial --think-cap 0 < /dev/ttyS0
+RC=$?
+
+echo ASRUN_LOG_BEGIN
+cat /tmp/asrun/steps-log.csv 2>/dev/null
+echo ASRUN_LOG_END
+echo ASRUN_DONE rc=$RC
+sync
+reboot -f

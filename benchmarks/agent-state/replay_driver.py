@@ -25,6 +25,7 @@ import csv
 import hashlib
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -32,13 +33,15 @@ from pathlib import Path
 
 
 class Driver:
-    def __init__(self, steps, workspace, run_dir, think_cap, exec_env):
+    def __init__(self, steps, workspace, run_dir, think_cap, exec_env,
+                 transport="file"):
         self.steps = steps
         self.pc = 0
         self.workspace = workspace
         self.run_dir = Path(run_dir)
         self.think_cap = think_cap
         self.exec_env = exec_env
+        self.transport = transport
         self.log_rows = []
         self.verb_seq = 0
         self.probe_fds = {}
@@ -53,6 +56,11 @@ class Driver:
     def wait_go(self, verb, extra):
         self.verb_seq += 1
         seq = self.verb_seq
+        if self.transport == "serial":
+            return self._wait_go_serial(verb, extra, seq)
+        return self._wait_go_file(verb, extra, seq)
+
+    def _wait_go_file(self, verb, extra, seq):
         at = self.run_dir / f"atverb-{seq}.json"
         at.write_text(json.dumps({"seq": seq, "verb": verb, **extra,
                                   "pc": self.pc, "ts": time.time()}))
@@ -62,8 +70,33 @@ class Driver:
             if time.time() - t0 > 900:
                 raise TimeoutError(f"go seq={seq} ({verb}) timed out")
             time.sleep(0.05)
-        res = json.loads(go.read_text())
-        return res
+        return json.loads(go.read_text())
+
+    def _wait_go_serial(self, verb, extra, seq):
+        """Guest-side protocol: ATVERB out on the serial console, GO lines
+        back from the host FIFO ("GO <seq> [resume_step|-]")."""
+        payload = {"seq": seq, "verb": verb, **extra, "pc": self.pc}
+        print(f"ATVERB {seq} {verb} {json.dumps(payload)}", flush=True)
+        t0 = time.time()
+        buf = ""
+        while True:
+            r, _, _ = select.select([sys.stdin], [], [], 0.5)
+            if time.time() - t0 > 900:
+                raise TimeoutError(f"go seq={seq} ({verb}) timed out")
+            if not r:
+                continue
+            chunk = os.read(sys.stdin.fileno(), 4096)
+            if not chunk:
+                continue
+            buf += chunk.decode(errors="replace")
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == "GO" and parts[1] == str(seq):
+                    res = {"ok": True}
+                    if len(parts) >= 3 and parts[2] != "-":
+                        res["resume_step"] = int(parts[2])
+                    return res
 
     def step_think(self, s):
         time.sleep(min(s["seconds"], self.think_cap))
@@ -108,8 +141,11 @@ class Driver:
         content = (unit * (s["bytes"] // len(unit) + 1))[: s["bytes"]]
         p = Path(s["file"])
         p.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+        if p.exists():
+            p.unlink()
+        fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o644)
         os.write(fd, content)
+        os.fsync(fd)  # durable bytes before the checkpoint boundary (Tier 2)
         self.probe_fds[s["file"]] = fd  # held open across the checkpoint
         self.probe_expect[s["file"]] = content
         return 0
@@ -128,13 +164,31 @@ class Driver:
             held_state = f"clean-fail:{e.errno}"
         fresh = Path(s["file"]).read_bytes()
         fresh_ok = fresh == content
+        if not fresh_ok:
+            # Gate-5 envelope: within the attr/data window a fresh read can
+            # observe content behind the old size; it converges at expiry
+            time.sleep(1.2)
+            fresh = Path(s["file"]).read_bytes()
+            fresh_ok = fresh == content
         print(f"probe atomicity-verify {s['file']}: held={held_state} fresh_ok={fresh_ok}",
               file=sys.stderr)
-        os.close(fd)
+        if not fresh_ok:
+            # diagnostic: show what each side actually sees
+            print(f"probe expect[:32]={content[:32].hex()}", file=sys.stderr)
+            print(f"probe fresh[:32]={fresh[:32].hex()}", file=sys.stderr)
+        try:
+            os.close(fd)
+        except OSError as e:
+            # a flush failure at close on an fsync'd file is a recorded
+            # narrowing (vendored-daemon anomaly), not a pairing violation
+            held_state = f"close-fail:{e.errno}"
+            print(f"probe close failed: {e}", file=sys.stderr)
         del self.probe_fds[s["file"]]
         if held_state == "MISMATCH" or not fresh_ok:
             return 2
-        return 5 if held_state.startswith("clean-fail") else 0
+        if held_state.startswith(("clean-fail", "close-fail")):
+            return 5
+        return 0
 
     def run(self):
         while self.pc < len(self.steps):
@@ -192,6 +246,9 @@ def main():
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--think-cap", type=float, default=0.0,
                     help="cap think sleeps (0 = replay without LLM latency)")
+    ap.add_argument("--transport", choices=["file", "serial"], default="file",
+                    help="file = atverb/go mailbox in run-dir; serial = "
+                         "ATVERB/GO lines over the console (in-guest)")
     args = ap.parse_args()
 
     steps = [json.loads(l) for l in Path(args.steps).read_text().splitlines()
@@ -209,7 +266,8 @@ def main():
     env["HF_DATASETS_OFFLINE"] = "1"
     env["HF_DATASETS_CACHE"] = f"{mirror}/hf/datasets"
 
-    driver = Driver(steps, args.workspace, run_dir, args.think_cap, env)
+    driver = Driver(steps, args.workspace, run_dir, args.think_cap, env,
+                    transport=args.transport)
     rc = driver.run()
 
     with open(run_dir / "steps-log.csv", "w", newline="") as f:

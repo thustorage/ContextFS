@@ -1,0 +1,110 @@
+{
+  "source_run": "benchmarks/trajectory-gen/out/20260806-113831",
+  "frozen_at": "2026-08-07",
+  "selection_criteria": [
+    "trajectory did substantive work (edits + >=7 test-run commands)",
+    ">=1 package-install command (A2 coverage probe material)",
+    "repo diversity (7 repos across 8 instances)",
+    "shape diversity: 48-274 steps",
+    "includes the corpus's only background-process trajectory (psf__requests-1921)",
+    "task resolution NOT graded (spec R3)"
+  ],
+  "instances": [
+    {
+      "instance_id": "sphinx-doc__sphinx-9229",
+      "repo": "sphinx-doc/sphinx",
+      "status": "ok",
+      "steps": 274,
+      "exec": 135,
+      "edit": 4,
+      "tests": 22,
+      "installs": 3,
+      "bg": 0,
+      "think_s": 551.073
+    },
+    {
+      "instance_id": "sympy__sympy-16597",
+      "repo": "sympy/sympy",
+      "status": "ok",
+      "steps": 162,
+      "exec": 76,
+      "edit": 5,
+      "tests": 35,
+      "installs": 2,
+      "bg": 0,
+      "think_s": 248.311
+    },
+    {
+      "instance_id": "django__django-11532",
+      "repo": "django/django",
+      "status": "ok",
+      "steps": 148,
+      "exec": 70,
+      "edit": 8,
+      "tests": 34,
+      "installs": 1,
+      "bg": 0,
+      "think_s": 269.924
+    },
+    {
+      "instance_id": "matplotlib__matplotlib-21568",
+      "repo": "matplotlib/matplotlib",
+      "status": "ok",
+      "steps": 149,
+      "exec": 78,
+      "edit": 3,
+      "tests": 28,
+      "installs": 1,
+      "bg": 0,
+      "think_s": 223.532
+    },
+    {
+      "instance_id": "psf__requests-1921",
+      "repo": "psf/requests",
+      "status": "ok",
+      "steps": 74,
+      "exec": 39,
+      "edit": 2,
+      "tests": 14,
+      "installs": 2,
+      "bg": 1,
+      "think_s": 113.493
+    },
+    {
+      "instance_id": "pylint-dev__pylint-4661",
+      "repo": "pylint-dev/pylint",
+      "status": "ok",
+      "steps": 101,
+      "exec": 48,
+      "edit": 7,
+      "tests": 7,
+      "installs": 2,
+      "bg": 0,
+      "think_s": 192.398
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5631",
+      "repo": "pytest-dev/pytest",
+      "status": "ok",
+      "steps": 48,
+      "exec": 23,
+      "edit": 2,
+      "tests": 14,
+      "installs": 1,
+      "bg": 0,
+      "think_s": 62.284
+    },
+    {
+      "instance_id": "psf__requests-6028",
+      "repo": "psf/requests",
+      "status": "ok",
+      "steps": 91,
+      "exec": 48,
+      "edit": 2,
+      "tests": 24,
+      "installs": 3,
+      "bg": 0,
+      "think_s": 156.864
+    }
+  ]
+}

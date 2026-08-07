@@ -1,0 +1,25 @@
+{
+  "instance_id": "matplotlib__matplotlib-21568",
+  "repo": "matplotlib/matplotlib",
+  "base_commit": "f0632c0fc7339f68e992ed63ae4cfac76cd41aad",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "image": "swebench/sweb.eval.x86_64.matplotlib_1776_matplotlib-21568:latest",
+  "status": "ok",
+  "image_digest": "[\"swebench/sweb.eval.x86_64.matplotlib_1776_matplotlib-21568@sha256:a63d388bd0d5c8ebd1ee5bb2fa6f3d8dcb6630ac837e0371e602b0408d94e450\"]",
+  "generation_seconds": 299.9,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-08-06T14-41-31-039Z_019fd785-b19f-7800-a2e2-b91fe2830947.jsonl",
+  "steps_stats": {
+    "n_steps": 149,
+    "n_exec": 78,
+    "n_write": 0,
+    "n_edit": 3,
+    "n_think": 68,
+    "n_readonly_dropped": 3,
+    "think_seconds_total": 223.532,
+    "session_id": "019fd785-b19f-7800-a2e2-b91fe2830947"
+  },
+  "steps_file": "matplotlib__matplotlib-21568.steps.jsonl",
+  "wall_seconds_total": 1543.8
+}

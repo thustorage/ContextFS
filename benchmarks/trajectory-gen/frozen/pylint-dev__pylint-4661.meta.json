@@ -1,0 +1,25 @@
+{
+  "instance_id": "pylint-dev__pylint-4661",
+  "repo": "pylint-dev/pylint",
+  "base_commit": "1d1619ef913b99b06647d2030bddff4800abdf63",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "image": "swebench/sweb.eval.x86_64.pylint-dev_1776_pylint-4661:latest",
+  "status": "ok",
+  "image_digest": "[\"swebench/sweb.eval.x86_64.pylint-dev_1776_pylint-4661@sha256:d75c28c821cdb42ea1b9f96b57ce2de833b639c28d36c65a9cd9de6758d063df\"]",
+  "generation_seconds": 269.8,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-08-06T12-51-58-717Z_019fd721-687d-76fa-b45b-cdd96e1ce4f1.jsonl",
+  "steps_stats": {
+    "n_steps": 101,
+    "n_exec": 48,
+    "n_write": 0,
+    "n_edit": 7,
+    "n_think": 46,
+    "n_readonly_dropped": 2,
+    "think_seconds_total": 192.398,
+    "session_id": "019fd721-687d-76fa-b45b-cdd96e1ce4f1"
+  },
+  "steps_file": "pylint-dev__pylint-4661.steps.jsonl",
+  "wall_seconds_total": 1032.0
+}

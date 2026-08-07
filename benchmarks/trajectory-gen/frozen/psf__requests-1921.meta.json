@@ -1,0 +1,25 @@
+{
+  "instance_id": "psf__requests-1921",
+  "repo": "psf/requests",
+  "base_commit": "3c88e520da24ae6f736929a750876e7654accc3d",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "image": "swebench/sweb.eval.x86_64.psf_1776_requests-1921:latest",
+  "status": "ok",
+  "image_digest": "[\"swebench/sweb.eval.x86_64.psf_1776_requests-1921@sha256:394cd3621cbf2aa70794d91f5eb9009c169da649d9b9ee9e3944b661dfb72088\"]",
+  "generation_seconds": 1084.3,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-08-06T13-44-28-325Z_019fd751-77a5-71f6-a7ab-9a0fe075f924.jsonl",
+  "steps_stats": {
+    "n_steps": 74,
+    "n_exec": 39,
+    "n_write": 0,
+    "n_edit": 2,
+    "n_think": 33,
+    "n_readonly_dropped": 3,
+    "think_seconds_total": 113.493,
+    "session_id": "019fd751-77a5-71f6-a7ab-9a0fe075f924"
+  },
+  "steps_file": "psf__requests-1921.steps.jsonl",
+  "wall_seconds_total": 3678.6
+}

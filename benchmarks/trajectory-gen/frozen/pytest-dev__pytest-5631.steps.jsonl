@@ -1,0 +1,48 @@
+{"kind": "think", "seconds": 2.019}
+{"kind": "exec", "command": "cd /testbed && git log --oneline -5 && python --version", "orig_duration_s": 0.012}
+{"kind": "think", "seconds": 4.74}
+{"kind": "exec", "command": "cd /testbed && grep -rn \"num_mock_patch_args\" --include=\"*.py\" | head -20", "orig_duration_s": 0.01}
+{"kind": "exec", "command": "cd /testbed && ls changelog/ | head -30 && ls changelog/ | wc -l", "orig_duration_s": 0.001}
+{"kind": "think", "seconds": 2.671}
+{"kind": "exec", "command": "cd /tmp && mkdir -p repro && cd repro && cat > test_patch_array.py <<'EOF'\nimport numpy as np\nfrom unittest.mock import patch\n\n\n@patch(\"os.getcwd\", new=np.array([-5.5, 3.0]))\ndef test_patch_array():\n    pass\n\n\n@patch(\"os.getcwd\", new=np.array([-5.5, 3.0]))\ndef test_patch_array_with_arg(arg):\n    pass\nEOF\ncd /testbed && python -m pytest /tmp/repro/test_patch_array.py --collect-only -q 2>&1 | tail -20", "orig_duration_s": 0.297}
+{"kind": "think", "seconds": 1.976}
+{"kind": "exec", "command": "which conda; conda env list 2>/dev/null; pip list 2>/dev/null | grep -i -E \"numpy|mock\"", "orig_duration_s": 0.51}
+{"kind": "think", "seconds": 1.841}
+{"kind": "exec", "command": "source activate testbed 2>/dev/null || conda activate testbed; pip list 2>/dev/null | grep -i -E \"numpy|mock|pytest\"", "orig_duration_s": 0.248}
+{"kind": "think", "seconds": 1.811}
+{"kind": "exec", "command": "source activate testbed; pip install numpy mock 2>&1 | tail -3", "orig_duration_s": 24.18}
+{"kind": "think", "seconds": 1.042}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest /tmp/repro/test_patch_array.py --collect-only -q 2>&1 | tail -25", "orig_duration_s": 0.34}
+{"kind": "think", "seconds": 7.186}
+{"kind": "exec", "command": "cd /testbed && grep -rn \"mock\" testing/python/*.py testing/*.py 2>/dev/null | grep -i -E \"patch|mock\" | head -20", "orig_duration_s": 0.012}
+{"kind": "exec", "command": "cd /testbed && grep -rn \"patchings\\|num_mock\" testing/ | head -20", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 3.744}
+{"kind": "edit", "path": "/testbed/src/_pytest/compat.py", "edits": [{"oldText": "    if any(mock_modules):\n        sentinels = [m.DEFAULT for m in mock_modules if m is not None]\n        return len(\n            [p for p in patchings if not p.attribute_name and p.new in sentinels]\n        )\n    return len(patchings)", "newText": "    if any(mock_modules):\n        sentinels = [m.DEFAULT for m in mock_modules if m is not None]\n        return len(\n            [\n                p\n                for p in patchings\n                if not p.attribute_name and any(p.new is s for s in sentinels)\n            ]\n        )\n    return len(patchings)"}], "orig_duration_s": 0.014}
+{"kind": "think", "seconds": 1.283}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest /tmp/repro/test_patch_array.py --collect-only -q 2>&1 | tail -10", "orig_duration_s": 0.254}
+{"kind": "think", "seconds": 1.524}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest /tmp/repro/test_patch_array.py -q 2>&1 | tail -5", "orig_duration_s": 0.31}
+{"kind": "think", "seconds": 7.391}
+{"kind": "exec", "command": "cd /testbed && cat changelog/5524.bugfix.rst && echo \"---\" && cat changelog/README.rst | head -30", "orig_duration_s": 0.006}
+{"kind": "think", "seconds": 5.004}
+{"kind": "edit", "path": "/testbed/testing/python/integration.py", "edits": [{"oldText": "    def test_getfuncargnames_patching(self):\n        from _pytest.compat import getfuncargnames\n        from unittest.mock import patch\n\n        class T:\n            def original(self, x, y, z):\n                pass\n\n        @patch.object(T, \"original\")\n        def f(x, y, z):\n            pass\n\n        values = getfuncargnames(f)\n        assert values == (\"y\", \"z\")", "newText": "    def test_getfuncargnames_patching(self):\n        from _pytest.compat import getfuncargnames\n        from unittest.mock import patch\n\n        class T:\n            def original(self, x, y, z):\n                pass\n\n        @patch.object(T, \"original\")\n        def f(x, y, z):\n            pass\n\n        values = getfuncargnames(f)\n        assert values == (\"y\", \"z\")\n\n    def test_patch_new_with_array(self, testdir):\n        pytest.importorskip(\"numpy\")\n        testdir.makepyfile(\n            \"\"\"\n            import os\n            import numpy as np\n            from unittest.mock import patch\n\n            @patch(\"os.getcwd\", new=np.array([-5.5, 3.0]))\n            def test_hello():\n                pass\n        \"\"\"\n        )\n        reprec = testdir.inline_run()\n        reprec.assertoutcome(passed=1)"}], "orig_duration_s": 0.016}
+{"kind": "think", "seconds": 1.6}
+{"kind": "write", "path": "/testbed/changelog/3752.bugfix.rst", "content": "Fix ``ValueError`` when collecting tests that patch an attribute with an array (e.g. ``numpy.array``) as ``new`` value.\n", "orig_duration_s": 0.011}
+{"kind": "think", "seconds": 1.492}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/integration.py -q -k \"Mock or mock\" 2>&1 | tail -10", "orig_duration_s": 0.474}
+{"kind": "think", "seconds": 2.129}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/integration.py -q 2>&1 | tail -5 && python -m pytest testing/test_compat.py -q 2>&1 | tail -5", "orig_duration_s": 0.978}
+{"kind": "think", "seconds": 3.365}
+{"kind": "exec", "command": "source activate testbed; cd /tmp/repro && cat > test_patch_array_mock.py <<'EOF'\nimport numpy as np\nimport mock\n\n\n@mock.patch(\"os.getcwd\", new=np.array([-5.5, 3.0]))\ndef test_patch_array_mock():\n    pass\nEOF\ncd /testbed && python -m pytest /tmp/repro/test_patch_array_mock.py -q 2>&1 | tail -3", "orig_duration_s": 0.642}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/ -q 2>&1 | tail -5", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 1.501}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/ -q --ignore=testing/python/metafunc.py 2>&1 | tail -5", "orig_duration_s": 8.271}
+{"kind": "think", "seconds": 1.729}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/fixtures.py -q 2>&1 | grep -E \"FAILED|failed\" | head -10; python -m pytest \"testing/python/fixtures.py::TestFillFixtures::test_extend_fixture_plugin_plugin\" -q 2>&1 | grep -E \"Error|assert\" | head -10", "orig_duration_s": 4.944}
+{"kind": "think", "seconds": 2.872}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest \"testing/python/fixtures.py::TestFillFixtures::test_extend_fixture_plugin_plugin\" 2>&1 | grep -B5 \"RuntimeError\" | head -30", "orig_duration_s": 0.48}
+{"kind": "think", "seconds": 2.103}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest \"testing/python/fixtures.py::TestFillFixtures::test_extend_fixture_plugin_plugin\" 2>&1 | tail -40", "orig_duration_s": 0.431}
+{"kind": "think", "seconds": 3.261}
+{"kind": "exec", "command": "cd /testbed && git diff", "orig_duration_s": 0.829}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/integration.py testing/test_compat.py -q 2>&1 | tail -3", "orig_duration_s": 0.0}

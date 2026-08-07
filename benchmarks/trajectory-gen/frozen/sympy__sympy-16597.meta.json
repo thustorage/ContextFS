@@ -1,0 +1,26 @@
+{
+  "instance_id": "sympy__sympy-16597",
+  "repo": "sympy/sympy",
+  "base_commit": "6fd65310fa3167b9626c38a5487e171ca407d988",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "image": "swebench/sweb.eval.x86_64.sympy_1776_sympy-16597:latest",
+  "status": "ok",
+  "image_digest": "[\"swebench/sweb.eval.x86_64.sympy_1776_sympy-16597@sha256:122f020e5faaa1b4384b2a0c6ef167736826f157e1fa5f4a8a7a3496fbd354cc\"]",
+  "generation_seconds": 655.8,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-08-06T22-45-01-771Z_019fd940-5ccb-749f-b39f-ba075209457c.jsonl",
+  "steps_stats": {
+    "n_steps": 162,
+    "n_exec": 76,
+    "n_write": 0,
+    "n_edit": 5,
+    "n_think": 81,
+    "n_readonly_dropped": 12,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 248.311,
+    "session_id": "019fd940-5ccb-749f-b39f-ba075209457c"
+  },
+  "steps_file": "sympy__sympy-16597.steps.jsonl",
+  "wall_seconds_total": 1190.1
+}

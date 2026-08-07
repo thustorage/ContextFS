@@ -1,0 +1,74 @@
+{"kind": "think", "seconds": 1.481}
+{"kind": "exec", "command": "ls /testbed && cd /testbed && git log --oneline -3", "orig_duration_s": 0.012}
+{"kind": "exec", "command": "cd /testbed && cat requests/sessions.py | head -100", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 2.106}
+{"kind": "exec", "command": "cd /testbed && grep -n \"merge_setting\" requests/sessions.py", "orig_duration_s": 0.006}
+{"kind": "exec", "command": "cd /testbed && grep -n \"headers\" requests/models.py | head -40", "orig_duration_s": 0.001}
+{"kind": "think", "seconds": 1.851}
+{"kind": "exec", "command": "cd /testbed && grep -n \"prepare_headers\\|def prepare\" requests/models.py", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 3.246}
+{"kind": "exec", "command": "cd /testbed && grep -n \"default_headers\" requests/utils.py", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 1.693}
+{"kind": "exec", "command": "cd /testbed && sed -n '280,300p' requests/models.py", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 3.841}
+{"kind": "exec", "command": "cd /testbed && grep -n \"headers\" requests/adapters.py | head -30", "orig_duration_s": 0.007}
+{"kind": "exec", "command": "cd /testbed && grep -n \"def to_native_string\\|def to_key_val_list\" requests/utils.py", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 1.44}
+{"kind": "exec", "command": "cd /testbed && sed -n '140,175p' requests/utils.py && sed -n '640,660p' requests/utils.py", "orig_duration_s": 0.006}
+{"kind": "think", "seconds": 1.509}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\np = requests.Request('GET', 'http://example.com', headers=s.headers).prepare()\nprint(dict(p.headers))\n\"", "orig_duration_s": 0.064}
+{"kind": "think", "seconds": 6.365}
+{"kind": "exec", "command": "cd /testbed && grep -n \"None\" test_requests.py | grep -i \"header\" ", "orig_duration_s": 0.006}
+{"kind": "exec", "command": "cd /testbed && grep -rn \"session.*header\\|headers.*None\" test_requests.py | head -20", "orig_duration_s": 0.001}
+{"kind": "think", "seconds": 1.397}
+{"kind": "exec", "command": "cd /testbed && sed -n '780,830p' test_requests.py", "orig_duration_s": 0.005}
+{"kind": "think", "seconds": 3.393}
+{"kind": "edit", "path": "/testbed/requests/sessions.py", "edits": [{"oldText": "    merged_setting = dict_class(to_key_val_list(session_setting))\n    merged_setting.update(to_key_val_list(request_setting))\n\n    # Remove keys that are set to None.\n    for (k, v) in request_setting.items():\n        if v is None:\n            del merged_setting[k]\n\n    return merged_setting", "newText": "    merged_setting = dict_class(to_key_val_list(session_setting))\n    merged_setting.update(to_key_val_list(request_setting))\n\n    # Remove keys that are set to None in request_setting.\n    for (k, v) in request_setting.items():\n        if v is None:\n            del merged_setting[k]\n\n    # Remove keys that are set to None in session_setting.\n    for (k, v) in session_setting.items():\n        if v is None:\n            del merged_setting[k]\n\n    return merged_setting"}], "orig_duration_s": 0.019}
+{"kind": "think", "seconds": 2.517}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\np = requests.Request('GET', 'http://example.com').prepare()\n# Session headers applied in send(); simulate via merge_setting path used by Session\nfrom requests.sessions import merge_setting\nfrom requests.structures import CaseInsensitiveDict\nmerged = merge_setting({}, s.headers, dict_class=CaseInsensitiveDict)\nprint(dict(merged))\n\"", "orig_duration_s": 0.069}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\np = requests.Request('GET', 'http://example.com', headers=s.headers).prepare()\nprint(dict(p.headers))\n\"", "orig_duration_s": 0.001}
+{"kind": "think", "seconds": 10.319}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\nfrom requests.cookies import RequestsCookieJar\nfrom requests.models import Request, PreparedRequest\nfrom requests.sessions import Session, merge_setting\nfrom requests.structures import CaseInsensitiveDict\n\ns = Session()\ns.headers['Accept-Encoding'] = None\n\n# Simulate what Session.send does\nreq = Request('GET', 'http://example.com')\nprep = PreparedRequest()\nprep.prepare(\n    method=req.method.upper(),\n    url=req.url,\n    headers=merge_setting(req.headers, s.headers, dict_class=CaseInsensitiveDict),\n)\nprint(dict(prep.headers))\nassert 'Accept-Encoding' not in prep.headers\nprint('OK')\n\"", "orig_duration_s": 1.138}
+{"kind": "exec", "command": "cd /testbed && python -m pytest test_requests.py -k \"header_remove or session\" -x -q 2>&1 | tail -20", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 4.001}
+{"kind": "exec", "command": "cd /testbed && git stash && python -m pytest test_requests.py::RequestsTestCase::test_DIGEST_AUTH_SETS_SESSION_COOKIES -x -q 2>&1 | tail -5; git stash pop", "orig_duration_s": 1.407}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\nfrom requests.models import Request, PreparedRequest\nfrom requests.sessions import Session, merge_setting\nfrom requests.structures import CaseInsensitiveDict\nfrom requests.hooks import default_hooks\n\ns = Session()\ns.headers['Accept-Encoding'] = None\n\nreq = Request('GET', 'http://example.com')\nprep = PreparedRequest()\nprep.prepare(\n    method=req.method.upper(),\n    url=req.url,\n    headers=merge_setting(req.headers, s.headers, dict_class=CaseInsensitiveDict),\n    hooks=default_hooks(),\n)\nprint(dict(prep.headers))\nassert 'Accept-Encoding' not in prep.headers\nprint('OK')\n\"", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 7.152}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\nfrom requests.sessions import merge_setting\nfrom requests.structures import CaseInsensitiveDict\n\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\nreq = requests.Request('GET', 'http://example.com')\nprint('req.headers:', dict(req.headers))\nmerged = merge_setting(req.headers, s.headers, dict_class=CaseInsensitiveDict)\nprint('merged:', dict(merged))\n\"", "orig_duration_s": 0.07}
+{"kind": "think", "seconds": 5.456}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\nfrom requests.models import Request, PreparedRequest\nfrom requests.sessions import merge_setting\nfrom requests.structures import CaseInsensitiveDict\nfrom requests.hooks import default_hooks\n\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\n\nreq = Request('GET', 'http://example.com')\nmerged = merge_setting(req.headers, s.headers, dict_class=CaseInsensitiveDict)\nprint('merged:', dict(merged))\n\nprep = PreparedRequest()\nprep.prepare(\n    method=req.method.upper(),\n    url=req.url,\n    headers=merged,\n    hooks=default_hooks(),\n)\nprint(dict(prep.headers))\n\"", "orig_duration_s": 0.076}
+{"kind": "think", "seconds": 5.924}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport threading, http.server, socketserver, json\nimport requests\n\ncaptured = {}\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        captured['headers'] = dict(self.headers)\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'{}')\n    def log_message(self, *a): pass\n\nwith socketserver.TCPServer(('127.0.0.1', 0), H) as srv:\n    port = srv.server_address[1]\n    t = threading.Thread(target=srv.handle_request)\n    t.start()\n    s = requests.Session()\n    s.headers['Accept-Encoding'] = None\n    r = s.get('http://127.0.0.1:%d/' % port)\n    t.join()\n    print('Sent headers:', captured['headers'])\n    assert 'Accept-Encoding' not in captured['headers'], 'Accept-Encoding still sent!'\n    print('OK: Accept-Encoding not sent')\n\n    # also verify del still works and normal session default still sent\n    s2 = requests.Session()\n    t2 = threading.Thread(target=srv.handle_request)\n    t2.start()\n    r2 = s2.get('http://127.0.0.1:%d/' % port)\n    t2.join()\n    print('Default session sends:', r2.request.headers.get('Accept-Encoding'))\n\"", "orig_duration_s": 0.06}
+{"kind": "think", "seconds": 2.376}
+{"kind": "exec", "command": "cd /testbed && sed -n '255,330p' requests/adapters.py", "orig_duration_s": 0.005}
+{"kind": "think", "seconds": 4.204}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\n\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\nr = s.prepare_request(requests.Request('GET', 'http://example.com'))\nprint('Prepared request headers:', dict(r.headers))\nassert 'Accept-Encoding' not in r.headers\nprint('OK: header removed at requests level')\n\n# Default behavior unchanged\ns2 = requests.Session()\nr2 = s2.prepare_request(requests.Request('GET', 'http://example.com'))\nprint('Default:', dict(r2.headers))\nassert r2.headers['Accept-Encoding'] == 'gzip, deflate, compress'\n\n# del still works\ns3 = requests.Session()\ndel s3.headers['Accept-Encoding']\nr3 = s3.prepare_request(requests.Request('GET', 'http://example.com'))\nassert 'Accept-Encoding' not in r3.headers\nprint('OK: del still works')\n\"", "orig_duration_s": 0.066}
+{"kind": "think", "seconds": 2.678}
+{"kind": "edit", "path": "/testbed/test_requests.py", "edits": [{"oldText": "    def test_header_remove_is_case_insensitive(self):\n        # From issue #1321\n        s = requests.Session()\n        s.headers['foo'] = 'bar'\n        r = s.get(httpbin('get'), headers={'FOO': None})\n        assert 'foo' not in r.request.headers", "newText": "    def test_header_remove_is_case_insensitive(self):\n        # From issue #1321\n        s = requests.Session()\n        s.headers['foo'] = 'bar'\n        r = s.get(httpbin('get'), headers={'FOO': None})\n        assert 'foo' not in r.request.headers\n\n    def test_session_header_remove_with_none(self):\n        # From issue #1845\n        s = requests.Session()\n        s.headers['Accept-Encoding'] = None\n        r = s.get(httpbin('get'))\n        assert 'Accept-Encoding' not in r.request.headers"}], "orig_duration_s": 0.012}
+{"kind": "think", "seconds": 2.503}
+{"kind": "exec", "command": "cd /testbed && grep -n \"httpbin\\|HTTPBIN\" test_requests.py | head -10", "orig_duration_s": 1.164}
+{"kind": "exec", "command": "cd /testbed && python -c \"import httpbin; print(httpbin.__file__)\" 2>&1; curl -s -m 3 -o /dev/null -w \"%{http_code}\" http://httpbin.org/get 2>&1 | head -1", "orig_duration_s": 0.0}
+{"kind": "think", "seconds": 6.549}
+{"kind": "exec", "command": "cd /testbed && python -c \"\nimport requests\n\n# Replicate the new test logic without network\ns = requests.Session()\ns.headers['Accept-Encoding'] = None\nreq = requests.Request('GET', 'http://httpbin.org/get')\nr = s.prepare_request(req)\nassert 'Accept-Encoding' not in r.headers\nprint('test_session_header_remove_with_none: PASS')\n\ns2 = requests.Session()\ns2.headers['foo'] = 'bar'\nreq2 = requests.Request('GET', 'http://httpbin.org/get', headers={'FOO': None})\nr2 = s2.prepare_request(req2)\nassert 'foo' not in r2.headers\nprint('test_header_remove_is_case_insensitive: PASS')\n\"", "orig_duration_s": 0.059}
+{"kind": "think", "seconds": 1.757}
+{"kind": "exec", "command": "cd /testbed && python -m pytest test_requests.py -q --deselect test_requests.py::RequestsTestCase::test_DIGEST_AUTH_SETS_SESSION_COOKIES 2>&1 | tail -15", "orig_duration_s": 141.358}
+{"kind": "think", "seconds": 2.824}
+{"kind": "exec", "command": "cd /testbed && git stash && python -m pytest test_requests.py -q --deselect test_requests.py::RequestsTestCase::test_DIGEST_AUTH_SETS_SESSION_COOKIES 2>&1 | tail -3; git stash pop", "orig_duration_s": 226.43}
+{"kind": "think", "seconds": 10.202}
+{"kind": "exec", "command": "cd /testbed && python -m pytest test_requests.py -q --deselect test_requests.py::RequestsTestCase::test_DIGEST_AUTH_SETS_SESSION_COOKIES 2>&1 | grep \"^FAILED\" | sort > /tmp/after.txt; wc -l /tmp/after.txt", "orig_duration_s": 176.305}
+{"kind": "think", "seconds": 1.67}
+{"kind": "exec", "command": "cd /testbed && git stash && python -m pytest test_requests.py -q --deselect test_requests.py::RequestsTestCase::test_DIGEST_AUTH_SETS_SESSION_COOKIES 2>&1 | grep \"^FAILED\" | sort > /tmp/before.txt; git stash pop; wc -l /tmp/before.txt; echo \"--- diff (before vs after) ---\"; diff /tmp/before.txt /tmp/after.txt", "orig_duration_s": 263.189}
+{"kind": "think", "seconds": 3.901}
+{"kind": "exec", "command": "cd /testbed && ls build/ && pip install httpbin 2>&1 | tail -2", "orig_duration_s": 120.105}
+{"kind": "think", "seconds": 1.281}
+{"kind": "exec", "command": "cd /testbed && pip install httpbin 2>&1 | tail -3", "orig_duration_s": 25.148}
+{"kind": "think", "seconds": 1.93}
+{"kind": "exec", "command": "cd /testbed && nohup python -m httpbin.core --port 8765 > /tmp/httpbin.log 2>&1 & echo $! > /tmp/httpbin.pid; sleep 3; curl -s -m 5 http://127.0.0.1:8765/get | head -c 200; echo", "orig_duration_s": 3.113}
+{"kind": "think", "seconds": 1.257}
+{"kind": "exec", "command": "cd /testbed && HTTPBIN_URL=http://127.0.0.1:8765 python -m pytest test_requests.py -q 2>&1 | tail -15", "orig_duration_s": 2.136}
+{"kind": "think", "seconds": 1.791}
+{"kind": "exec", "command": "cd /testbed && git stash && HTTPBIN_URL=http://127.0.0.1:8765 python -m pytest test_requests.py -q 2>&1 | tail -5; git stash pop", "orig_duration_s": 2.616}
+{"kind": "think", "seconds": 3.439}
+{"kind": "exec", "command": "cd /testbed && HTTPBIN_URL=http://127.0.0.1:8765 python -m pytest test_requests.py::RequestsTestCase::test_session_header_remove_with_none test_requests.py::RequestsTestCase::test_header_remove_is_case_insensitive -v 2>&1 | tail -8", "orig_duration_s": 0.236}
+{"kind": "think", "seconds": 1.44}
+{"kind": "exec", "command": "kill $(cat /tmp/httpbin.pid) 2>/dev/null; cd /testbed && git diff", "orig_duration_s": 0.008}

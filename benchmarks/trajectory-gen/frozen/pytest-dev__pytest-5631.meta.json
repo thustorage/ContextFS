@@ -1,0 +1,25 @@
+{
+  "instance_id": "pytest-dev__pytest-5631",
+  "repo": "pytest-dev/pytest",
+  "base_commit": "cb828ebe70b4fa35cd5f9a7ee024272237eab351",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "image": "swebench/sweb.eval.x86_64.pytest-dev_1776_pytest-5631:latest",
+  "status": "ok",
+  "image_digest": "[\"swebench/sweb.eval.x86_64.pytest-dev_1776_pytest-5631@sha256:bc80a8c7e1cfa8f29df70faad774a4331f9fa010127a0397272a5d7675baee7b\"]",
+  "generation_seconds": 113.4,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-08-06T13-34-50-504Z_019fd748-a688-798e-95a9-441e3f360923.jsonl",
+  "steps_stats": {
+    "n_steps": 48,
+    "n_exec": 23,
+    "n_write": 1,
+    "n_edit": 2,
+    "n_think": 22,
+    "n_readonly_dropped": 2,
+    "think_seconds_total": 62.284,
+    "session_id": "019fd748-a688-798e-95a9-441e3f360923"
+  },
+  "steps_file": "pytest-dev__pytest-5631.steps.jsonl",
+  "wall_seconds_total": 438.4
+}

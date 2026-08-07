@@ -1,0 +1,26 @@
+{
+  "instance_id": "django__django-11532",
+  "repo": "django/django",
+  "base_commit": "a5308514fb4bc5086c9a16a8a24a945eeebb073c",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "image": "swebench/sweb.eval.x86_64.django_1776_django-11532:latest",
+  "status": "ok",
+  "image_digest": "[\"swebench/sweb.eval.x86_64.django_1776_django-11532@sha256:71cca6e07b2f4a6b86822259c7a99061b0a57d12b3714c390098f9b9c461c660\"]",
+  "generation_seconds": 573.3,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-08-06T22-26-34-203Z_019fd92f-765b-7b92-8a94-d8ef62907286.jsonl",
+  "steps_stats": {
+    "n_steps": 148,
+    "n_exec": 70,
+    "n_write": 1,
+    "n_edit": 8,
+    "n_think": 69,
+    "n_readonly_dropped": 3,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 269.924,
+    "session_id": "019fd92f-765b-7b92-8a94-d8ef62907286"
+  },
+  "steps_file": "django__django-11532.steps.jsonl",
+  "wall_seconds_total": 744.6
+}

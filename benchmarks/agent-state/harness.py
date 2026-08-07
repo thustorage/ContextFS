@@ -32,6 +32,9 @@ REPO = HERE.parents[1]
 DRIVER = HERE / "replay_driver.py"
 MIRROR = REPO / "benchmarks/agent-state/mirror"
 
+sys.path.insert(0, str(HERE))
+from adapters_git import GitCriuAdapter  # noqa: E402
+
 
 def sh(cmd, check=True, **kw):
     return subprocess.run(cmd, check=check, **kw)
@@ -108,24 +111,38 @@ class NullAdapter:
             sh(["docker", "rm", "-f", self.cname], check=False, capture_output=True)
 
 
-ADAPTERS = {"null": NullAdapter}
+ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter}
 
 
 def watch_verbs(adapter, run_dir, metrics, stop):
-    """Service atverb files until stopped."""
-    seen = set()
+    """Service atverb files until stopped. Files are consumed (unlinked)
+    so a restored driver reusing seq numbers posts fresh files. Handler
+    errors become failed metric rows and ALWAYS post go — a dead watcher
+    must never strand the driver."""
     rdir = run_dir / "run"
     while not stop.is_set():
         for p in sorted(rdir.glob("atverb-*.json")) if rdir.exists() else []:
-            if p.name in seen:
+            try:
+                req = json.loads(p.read_text())
+                p.unlink()
+            except (json.JSONDecodeError, FileNotFoundError):
                 continue
-            seen.add(p.name)
-            req = json.loads(p.read_text())
-            m = adapter.at_verb(req["verb"], req)
+            ok = True
+            try:
+                m = adapter.at_verb(req["verb"], req)
+            except Exception as e:  # noqa: BLE001 — failures are data, not hangs
+                m = {"verb": req["verb"], "latency_us": 0, "status": "failed",
+                     "note": f"{type(e).__name__}: {e}"}
+                ok = False
             m["seq"] = req["seq"]
             m["pc"] = req.get("pc")
             metrics.append(m)
-            (rdir / f"go-{req['seq']}.json").write_text(json.dumps({"ok": True}))
+            if req["verb"] == "rollback":
+                # the posting driver is dead; the rollback handler writes
+                # go-<seq_k> for the RESTORED driver. A generic go here
+                # becomes a stale file the restored driver trips over.
+                continue
+            (rdir / f"go-{req['seq']}.json").write_text(json.dumps({"ok": ok}))
         time.sleep(0.05)
 
 
@@ -155,17 +172,23 @@ def main():
         "shape": args.shape,
         "run_dir": run_dir,
         "think_cap": args.think_cap,
+        "mirror": MIRROR,
+        "driver": DRIVER,
     }
     adapter = ADAPTERS[args.adapter](cfg)
     metrics = []
     t0 = time.time()
+    cell_error = None
     try:
         adapter.prepare()
         adapter.start_driver()
         stop = threading.Event()
         watcher = threading.Thread(target=watch_verbs, args=(adapter, run_dir, metrics, stop), daemon=True)
         watcher.start()
-        adapter.wait_done()
+        try:
+            adapter.wait_done()
+        except RuntimeError as e:
+            cell_error = str(e)
         stop.set()
         watcher.join(timeout=5)
     finally:
@@ -179,13 +202,20 @@ def main():
             f.write(f"{adapter.name},{args.instance},{args.shape},{m['seq']},"
                     f"{m['verb']},{m['latency_us']},{m.get('store_bytes_delta', 0)},"
                     f"{m.get('rss_bytes_delta', 0)},{m['status']}\n")
+    (run_dir / "verbs-detail.jsonl").write_text(
+        "\n".join(json.dumps(m) for m in metrics) + ("\n" if metrics else "")
+    )
     summary = {
         "instance": args.instance, "adapter": adapter.name, "shape": args.shape,
         "wall_s": round(wall, 1), "verbs": len(metrics),
         "perop": perop.name,
     }
+    if cell_error:
+        summary["error"] = cell_error
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
+    if cell_error:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

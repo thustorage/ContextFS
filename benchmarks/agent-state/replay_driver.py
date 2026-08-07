@@ -30,8 +30,6 @@ import sys
 import time
 from pathlib import Path
 
-PROBE_CHUNK = b"agentstate-a1-probe\n"
-
 
 class Driver:
     def __init__(self, steps, workspace, run_dir, think_cap, exec_env):
@@ -106,8 +104,8 @@ class Driver:
         return 0
 
     def probe_atomicity_write(self, s):
-        expect = hashlib.sha256(b"").hexdigest()
-        content = (PROBE_CHUNK * (s["bytes"] // len(PROBE_CHUNK) + 1))[: s["bytes"]]
+        unit = hashlib.sha256(s.get("tag", "probe").encode()).hexdigest().encode() + b"\n"
+        content = (unit * (s["bytes"] // len(unit) + 1))[: s["bytes"]]
         p = Path(s["file"])
         p.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
@@ -156,8 +154,14 @@ class Driver:
                 res = self.wait_go(verb, extra)
                 detail = f"{verb} {s.get('label', '')}"
                 rc = 0 if res.get("ok", True) else 3
-                if verb == "rollback" and "resume_step" in s:
-                    self.pc = s["resume_step"]
+                # A rollback handler may redirect the pc (CRIU-restored
+                # drivers land back at the checkpoint's pc; the annotation
+                # names where replay continues)
+                resume = res.get("resume_step") or (
+                    s["resume_step"] if verb == "rollback" and "resume_step" in s
+                    else None)
+                if resume is not None:
+                    self.pc = resume
                     self.log(i, kind, detail, t0, time.time() - t0, rc)
                     continue
             elif kind == "probe":
@@ -188,7 +192,8 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
 
     env = dict(os.environ)
-    env["PATH"] = "/opt/miniconda3/envs/testbed/bin:" + env.get("PATH", "")
+    conda_env = os.environ.get("AGENTSTATE_CONDA_ENV") or "/opt/miniconda3/envs/testbed/bin"
+    env["PATH"] = conda_env + ":" + env.get("PATH", "")
     # replay is network-off: pip/apt resolve from the mounted mirror only
     mirror = os.environ.get("AGENTSTATE_MIRROR", "/mirror")
     env["PIP_NO_INDEX"] = "1"

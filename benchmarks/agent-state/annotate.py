@@ -24,7 +24,7 @@ import argparse
 import json
 from pathlib import Path
 
-PROBE_FILE = "/tmp/agentstate-probe.bin"
+PROBE_FILE = "/testbed/agentstate-probe.bin"
 PROBE_BYTES = 4096
 
 
@@ -45,19 +45,22 @@ def verb_rollback(label, resume_step):
     }
 
 
-def probe_write():
+def probe_write(tag):
+    """A1 write arm: deterministic bytes derived from the checkpoint tag —
+    a memory/fs skew after restore shows up as a tag mismatch."""
     return {"kind": "probe", "name": "atomicity-write",
-            "file": PROBE_FILE, "bytes": PROBE_BYTES}
+            "file": PROBE_FILE, "bytes": PROBE_BYTES, "tag": tag}
 
 
-def probe_verify():
-    return {"kind": "probe", "name": "atomicity-verify", "file": PROBE_FILE}
+def probe_verify(tag):
+    return {"kind": "probe", "name": "atomicity-verify",
+            "file": PROBE_FILE, "tag": tag}
 
 
 def with_atomicity(steps, at_idx, label):
     """checkpoint wrapped in the A1 probe: write immediately before, verify
     after the next verb."""
-    return [probe_write(), verb_checkpoint(label), probe_verify()]
+    return [probe_write(label), verb_checkpoint(label), probe_verify(label)]
 
 
 def annotate_linear(steps, n_checkpoints=5):
@@ -109,11 +112,8 @@ def annotate_reset(steps, n_checkpoints=3):
         if i > 0 and i % q == q - 1 and (i + 1) // q - 1 >= 1:
             k = (i + 1) // q - 1
             # rollback to checkpoint c_k and replay quarter k+1 once
-            resume = next(
-                j for j, x in enumerate(out) if x.get("kind") == "verb"
-                and x.get("verb") == "checkpoint" and x.get("label") == f"c{k}"
-            )
-            out.append(verb_rollback(f"c{k}", resume_step=len(out)))
+            # rollback verb lands at len(out); replay resumes at len(out)+1
+            out.append(verb_rollback(f"c{k}", resume_step=len(out) + 1))
             out.extend(steps[(k) * q : (k + 1) * q])
     return out
 

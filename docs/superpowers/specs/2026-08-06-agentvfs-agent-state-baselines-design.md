@@ -111,8 +111,14 @@ granularity.
   numbers, clearly marked, never mixed with measured cells) and
   `deltabox-sim` (measured userspace mechanism simulation — spec
   `2026-08-06-deltabox-simulation-design.md`, code `baselines/deltabox-sim/`).
-- **R2 — AgentENV build.** Does `thirdparty/AgentENV` build and fork a
-  Firecracker sandbox on this host? Pin the revision and the command.
+- **R2 — AgentENV build. PARTIALLY RESOLVED 2026-08-07.** Revision pinned:
+  `thirdparty/AgentENV` at `07933a6` (v0.1.0-10-g07933a6, submodule).
+  `cargo build --workspace` clean in 2m35s (rustc 1.94.0 stable,
+  `/dev/kvm` present). Host kernel has `CONFIG_BLK_DEV_UBLK=m`
+  (ublk_drv.ko present, not loaded). Remaining for the adapter phase:
+  one-time root setup (`server --setup-host --runtime-user …
+  --runtime-group …`, `modprobe ublk_drv`, deps provisioning), then one
+  Firecracker snapshot→fork cycle as the smoke.
 - **R3 — Trajectory source. RESOLVED 2026-08-06 (self-generated, one
   time, offline; per user decision).** No recent replayable public
   SWE-bench trajectory exists (survey above), so trajectories are
@@ -137,17 +143,43 @@ granularity.
     (edits + test runs + ≥ 1 package install — the A2 probes need them);
     task resolution is not graded.
   - The frozen artifact is published with the paper's artifacts.
-- **R4 — CRIU on this host.** Version; dumpability of the workload
-  process tree (shell → python/pytest, no external network); enumerate
-  every expected refusal (TCP, external unix sockets, fds) so the
-  finding list starts from evidence.
-- **R5 — rootfs extraction.** SWE-bench per-instance Docker images are
-  GB-scale with conda envs; pin the extraction path to one canonical
-  rootfs per instance, and the guest RAM size it implies (512 MiB gate
-  precedent is likely too small — freeze after warmup).
-- **R6 — offline package mirror.** pip/apt from pre-seeded local cache
-  only; verify a recorded install trajectory replays byte-identical fs
-  effects twice.
+- **R4 — CRIU on this host. RESOLVED 2026-08-07.** Version pinned: **criu
+  4.1.1** (Ubuntu questing debs; bookworm's 3.17 fails vdso kerndat on
+  kernel 6.17 — deltabox-sim Dockerfile note). Dump/restore of the replay
+  driver process tree (shell → python/pytest) is proven by Gate 13 G2/G3.
+  Confinement list for all CRIU baselines (one list, three findings
+  columns): no live network (replay requirement, removes --tcp-established
+  cases); no external unix sockets; no GPU/device fds; the driver must not
+  be a session leader (Gate 13 finding — session pins struct pid → criu
+  EEXIST); template forks reap SIGCHLD (zombies pin pids for clone3
+  set_tid); criu restore is a long-lived companion, not a oneshot. Any
+  further refusal hit during the runs appends to this list as a finding.
+- **R5 — rootfs extraction. RESOLVED 2026-08-07 (paths pinned).** The
+  canonical instance env is the swebench image content itself:
+  `docker export` of `pallets__flask-5014` measures **2.79 GB**
+  uncompressed (small end of the frozen set — expect 2.8–8 GB across
+  repos). Extraction paths per VM baseline: **agentvfs-FC** — export →
+  `nydus-image create` → RAFS (blob + bootstrap) → guest root on the
+  AgentVFS layer (Gate 9c fixture shape, replay driver added in-guest);
+  **AgentENV** — the image is OCI, which its resolver converts to
+  overlaybd natively (`regctl` copy + per-layer `.commit` conversion —
+  no manual step). **Guest RAM: 2 GiB** (the 512 MiB gate fixture is too
+  small for conda-env pytest at SWE-bench scale; frozen from warmup
+  evidence — flask-idle vs scikit-learn pytest peaks).
+- **R6 — offline package mirror. RESOLVED 2026-08-07 (contents; replay
+  verification at adapter time).** The frozen 8's
+  install commands enumerate: swebench (+HF datasets), httpbin,
+  pytest-mock, pytest-httpbin, pysocks, appdirs, numpy, mock, docutils,
+  jinja2, pygments, sphinxcontrib-{applehelp,devhelp,jsmath,qthelp,
+  serializinghtml}, sphinx==4.2.0 (py36 env), and apt `dvipng` (with a
+  `conda install` fallback in the trajectory). Mirror at
+  `benchmarks/agent-state/mirror/` (builder `build-mirror.sh`,
+  re-runnable): `wheels/py3` 97 MB, `wheels/py36` 17 MB, `hf` 7.5 MB
+  datasets snapshot, `debs` = dvipng + dependency chain (6 .debs, ubuntu
+  20.04 — `--network host` required for the download, bridge has no
+  egress on this host). The spec's verification criterion — one install
+  trajectory replays byte-identical fs effects twice against the mirror,
+  network off — runs at adapter time and freezes the mirror contents.
 
 ## Design
 

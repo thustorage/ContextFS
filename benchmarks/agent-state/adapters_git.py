@@ -134,8 +134,7 @@ class GitCriuAdapter:
         if verb == "rollback":
             return self._rollback(extra["label"], extra)
         if verb == "fork":
-            return {"verb": verb, "latency_us": 0, "status": "cannot-express",
-                    "note": "v1: pid/mount-ns children pending; worktree alone inherits no memory"}
+            return self._fork(extra)
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
 
@@ -186,6 +185,7 @@ class GitCriuAdapter:
         t_fs = (time.perf_counter() - t1) * 1e6
         self.ckpt_seq[label] = seq
         self.ckpt_sha[label] = sha
+        self.last_ckpt = label
         # criu validates open-fd backing-file sizes at restore; the driver
         # appends to its log between dump and restore, so restore expects
         # the dump-time size. Record it; _rollback truncates back.
@@ -281,3 +281,70 @@ class GitCriuAdapter:
                 check=False)) * 1024
         except (ValueError, subprocess.CalledProcessError):
             return 0
+
+    # ---------------------------------------------------------- fork
+    def _fork(self, extra):
+        """Driver self-forks N children, each on a git worktree of the
+        last checkpoint (bind-mounted at /testbed in a private mount ns).
+        Children replay fork_len steps and drop child-<i>.json markers;
+        the parent continues main concurrently."""
+        label = extra["label"]
+        n = extra["n"]
+        sha = self.ckpt_sha[self.last_ckpt]
+        suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
+        fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
+                    else 12)
+        t0 = time.perf_counter()
+        self.dexec(["mkdir", "-p", "/wts"])
+        views = []
+        for i in range(1, n + 1):
+            wt = f"/wts/{label}-c{i}"
+            self.dexec(["git", "-C", "/testbed", "-c", "user.email=a@b",
+                        "-c", "user.name=traj",
+                        "worktree", "add", "--detach", wt, sha])
+            views.append(wt)
+        t_setup = (time.perf_counter() - t0) * 1e6
+        m = {
+            "verb": "fork", "label": label, "n": n,
+            "latency_us": int(t_setup),
+            "status": "ok",
+            "_respond": {"fork_children": n, "fork_len": fork_len,
+                         "child_views": views, "fork_label": label},
+        }
+        self.detail.append(m)
+        self._fork_label = label
+        self._fork_n = n
+        return m
+
+    def post_verb(self, req, m):
+        """Collect fork children markers after the go has gone out (the
+        driver starts the children only then), then clean the worktrees."""
+        if req["verb"] != "fork":
+            return
+        import json as _json
+        n = m["n"]
+        t0 = time.perf_counter()
+        deadline = time.time() + 300
+        markers = []
+        last_done = None
+        for i in range(1, n + 1):
+            p = self.run_dir / "run" / f"child-{m['label']}-{i}.json"
+            while not p.exists():
+                if time.time() > deadline:
+                    break
+                time.sleep(0.5)
+            if p.exists():
+                markers.append(_json.loads(p.read_text()))
+                last_done = time.perf_counter()
+        m["children"] = markers
+        if last_done is not None:
+            m["children_done_us"] = int((last_done - t0) * 1e6)
+        m["store_bytes_delta"] = self.dir_bytes("/wts") \
+            if subprocess.run(["docker", "exec", self.cname, "test", "-d", "/wts"],
+                              capture_output=True).returncode == 0 else 0
+        if markers and len(markers) == n:
+            m["status"] = "ok"
+        else:
+            m["status"] = "failed"
+        self.dexec(["git", "-C", "/testbed", "worktree", "prune"], check=False)
+        self.dexec(["rm", "-rf", "/wts"], check=False)

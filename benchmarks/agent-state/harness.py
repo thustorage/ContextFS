@@ -131,11 +131,14 @@ def file_verb_events(run_dir, stop):
         time.sleep(0.05)
 
 
-def default_respond(run_dir, req, ok):
+def default_respond(run_dir, req, ok, extra=None):
     """Default response: go file; skipped for rollback (handler responds)."""
     if req["verb"] == "rollback":
         return
-    (run_dir / "run" / f"go-{req['seq']}.json").write_text(json.dumps({"ok": ok}))
+    payload = {"ok": ok}
+    if extra:
+        payload.update(extra)
+    (run_dir / "run" / f"go-{req['seq']}.json").write_text(json.dumps(payload))
 
 
 def watch_verbs(adapter, run_dir, metrics, stop):
@@ -144,7 +147,7 @@ def watch_verbs(adapter, run_dir, metrics, stop):
     events = (adapter.verb_events(stop) if hasattr(adapter, "verb_events")
           else file_verb_events(run_dir, stop))
     respond = (adapter.respond if hasattr(adapter, "respond")
-               else lambda req, ok: default_respond(run_dir, req, ok))
+               else lambda req, ok, extra=None: default_respond(run_dir, req, ok, extra))
     for req in events:
         ok = True
         try:
@@ -153,10 +156,13 @@ def watch_verbs(adapter, run_dir, metrics, stop):
             m = {"verb": req["verb"], "latency_us": 0, "status": "failed",
                  "note": f"{type(e).__name__}: {e}"}
             ok = False
+        respond_extra = m.pop("_respond", None)
         m["seq"] = req["seq"]
         m["pc"] = req.get("pc")
         metrics.append(m)
-        respond(req, ok)
+        respond(req, ok, respond_extra)
+        if hasattr(adapter, "post_verb"):
+            adapter.post_verb(req, m)
         time.sleep(0.05)
 
 

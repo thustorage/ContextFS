@@ -96,6 +96,8 @@ class Driver:
                     res = {"ok": True}
                     if len(parts) >= 3 and parts[2] != "-":
                         res["resume_step"] = int(parts[2])
+                    if len(parts) >= 4 and parts[3].startswith("fork:"):
+                        res["fork_len"] = int(parts[3].split(":")[1])
                     return res
 
     def step_think(self, s):
@@ -141,9 +143,7 @@ class Driver:
         content = (unit * (s["bytes"] // len(unit) + 1))[: s["bytes"]]
         p = Path(s["file"])
         p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists():
-            p.unlink()
-        fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o644)
+        fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
         os.write(fd, content)
         os.fsync(fd)  # durable bytes before the checkpoint boundary (Tier 2)
         self.probe_fds[s["file"]] = fd  # held open across the checkpoint
@@ -190,6 +190,61 @@ class Driver:
             return 5
         return 0
 
+    def _fork_children(self, res, fork_pc):
+        """CRIU-baseline fork: self-fork N children, each on its own fs
+        view (bind-mounted at /testbed in a private mount namespace),
+        replaying fork_len steps then exiting. go payload:
+        {"fork_children": N, "fork_len": L, "child_views": [path, ...]}"""
+        n = res["fork_children"]
+        views = res.get("child_views", [])
+        self.fork_tag = res.get("fork_label", "")
+        for idx in range(n):
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    self._child_main(idx + 1, views[idx] if idx < len(views) else None,
+                                     res.get("fork_len", 12), fork_pc)
+                finally:
+                    os._exit(0)
+
+    def _child_main(self, idx, view, fork_len, fork_pc):
+        import ctypes
+        if view:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.unshare(0x00020000) != 0:  # CLONE_NEWNS
+                print(f"child {idx}: unshare failed errno={ctypes.get_errno()}",
+                      file=sys.stderr)
+            else:
+                subprocess.run(["mount", "--bind", view, "/testbed"], check=False)
+        done = 0
+        pc = fork_pc + 1
+        while done < fork_len and pc < len(self.steps):
+            s = self.steps[pc]
+            kind = s["kind"]
+            rc = 0
+            if kind == "exec":
+                rc = self.step_exec(s)
+            elif kind == "write":
+                rc = self.step_write(s)
+            elif kind == "edit":
+                rc = self.step_edit(s)
+            self.log(pc, kind, f"child{idx}:{s.get('command', s.get('path', ''))[:60]}",
+                     time.time(), 0.0, rc)
+            done += 1
+            pc += 1
+        tag = getattr(self, "fork_tag", "")
+        stem = f"child-{tag}-{idx}" if tag else f"child-{idx}"
+        with open(self.run_dir / f"{stem}-log.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["idx", "kind", "detail", "started", "dur_s", "rc"])
+            w.writerows(self.log_rows)
+        # per-child workspace hash: proves every child started from the same base
+        h = hashlib.sha256()
+        for p in sorted(Path("/testbed").rglob("agentstate-probe.bin")):
+            h.update(p.read_bytes())
+        (self.run_dir / f"{stem}.json").write_text(json.dumps(
+            {"idx": idx, "view": view, "steps": done, "probe_sha": h.hexdigest()}))
+
     def run(self):
         while self.pc < len(self.steps):
             i = self.pc
@@ -216,6 +271,15 @@ class Driver:
                 res = self.wait_go(verb, extra)
                 detail = f"{verb} {s.get('label', '')}"
                 rc = 0 if res.get("ok", True) else 3
+                # fork handling FIRST: both a parent self-forking children
+                # and an FC child resuming in fork-mode must apply before
+                # the resume jump's continue skips them
+                if verb == "fork" and res.get("fork_children"):
+                    self._fork_children(res, i)
+                elif res.get("fork_len"):
+                    self.fork_remaining = res["fork_len"]
+                    print(f"driver fork-mode: replay {self.fork_remaining} steps",
+                          file=sys.stderr)
                 # A rollback handler may redirect the pc (CRIU-restored
                 # drivers land back at the checkpoint's pc; the annotation
                 # names where replay continues)
@@ -236,6 +300,11 @@ class Driver:
                 rc = 4
             self.log(i, kind, detail, t0, time.time() - t0, rc)
             self.pc += 1
+            if getattr(self, "fork_remaining", None) is not None:
+                self.fork_remaining -= 1
+                if self.fork_remaining <= 0:
+                    print("CHILD_DONE", file=sys.stderr)
+                    return 0
         return 0
 
 

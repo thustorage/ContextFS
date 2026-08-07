@@ -108,6 +108,7 @@ class BranchfsCriuAdapter(GitCriuAdapter):
         t_dump = (time.perf_counter() - t0) * 1e6
         t_fs = self._fs_checkpoint(label)
         self.ckpt_seq[label] = seq
+        self.last_ckpt = label
         log = self.run_dir / "run" / "driver.log"
         self.ckpt_log_size = getattr(self, "ckpt_log_size", {})
         self.ckpt_log_size[label] = log.stat().st_size if log.exists() else 0
@@ -177,3 +178,73 @@ class BranchfsCriuAdapter(GitCriuAdapter):
         }
         self.detail.append(m)
         return m
+
+    # ---------------------------------------------------------- fork
+    def _fork(self, extra):
+        """Children on per-child branchfs mounts: mount /testbed-c<i>
+        over the same store, create child branch from the frozen
+        checkpoint branch there; the driver self-forks onto each view."""
+        label = extra["label"]
+        n = extra["n"]
+        suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
+        fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
+                    else 12)
+        t0 = time.perf_counter()
+        views = []
+        for i in range(1, n + 1):
+            mp = f"/testbed-{label}-c{i}"
+            self.dexec(["mkdir", "-p", mp])
+            self.dexec(["sh", "-c",
+                        f"/opt/branchfs mount {mp} --base /base-ro "
+                        f"--storage {self.store} >> {self.store}/daemon.log 2>&1 &"])
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                r = self.dexec_out(
+                    ["sh", "-c", f"grep -E 'branchfs {mp} fuse' /proc/mounts || true"],
+                    check=False)
+                if "fuse" in r:
+                    break
+                time.sleep(0.2)
+            else:
+                log = self.dexec_out(["tail", "-10", f"{self.store}/daemon.log"],
+                                     check=False)
+                raise RuntimeError(f"branchfs child mount {mp} failed: {log[-200:]}")
+            self.bfs("create", f"child-{label}-{i}", mp, "-p", self.last_ckpt)
+            views.append(mp)
+        t_setup = (time.perf_counter() - t0) * 1e6
+        return {
+            "verb": "fork", "label": label, "n": n,
+            "latency_us": int(t_setup),
+            "status": "ok",
+            "_respond": {"fork_children": n, "fork_len": fork_len,
+                         "child_views": views, "fork_label": label},
+        }
+
+    def post_verb(self, req, m):
+        if req["verb"] != "fork":
+            return
+        import json as _json
+        n = m["n"]
+        t0 = time.perf_counter()
+        deadline = time.time() + 300
+        markers = []
+        last_done = None
+        for i in range(1, n + 1):
+            p = self.run_dir / "run" / f"child-{m['label']}-{i}.json"
+            while not p.exists():
+                if time.time() > deadline:
+                    break
+                time.sleep(0.5)
+            if p.exists():
+                markers.append(_json.loads(p.read_text()))
+                last_done = time.perf_counter()
+        m["children"] = markers
+        if last_done is not None:
+            m["children_done_us"] = int((last_done - t0) * 1e6)
+        m["store_bytes_delta"] = self.dir_bytes(self.store)
+        m["status"] = "ok" if markers and len(markers) == n else "failed"
+        # cleanup child mounts (branches persist in the store — branchfs
+        # has no delete-branch verb; recorded characteristic)
+        for i in range(1, n + 1):
+            self.dexec(["fusermount3", "-u", f"/testbed-{m['label']}-c{i}"],
+                       check=False)

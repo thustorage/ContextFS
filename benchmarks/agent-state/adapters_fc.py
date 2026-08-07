@@ -190,7 +190,7 @@ class FcAgentvfsAdapter:
                 yield payload
             time.sleep(0.1)
 
-    def respond(self, req, ok):
+    def respond(self, req, ok, extra=None):
         if req["verb"] == "rollback":
             return  # at_verb responds after the restore, with resume_step
         line = f"GO {req['seq']} -\n".encode()
@@ -205,8 +205,7 @@ class FcAgentvfsAdapter:
         if verb == "rollback":
             return self._rollback(extra["label"], extra)
         if verb == "fork":
-            return {"verb": verb, "latency_us": 0, "status": "cannot-express",
-                    "note": "v1: eager children next iteration (9c C4 flow)"}
+            return self._fork(extra)
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
 
@@ -261,6 +260,7 @@ class FcAgentvfsAdapter:
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
+        self.last_ckpt = label
         # fs root comes from the committed store (DEVICE_STATE save commits)
         fs_root = sh_out([STORE_DUMP, str(self.sandbox / "store"), "--list"])
         fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
@@ -315,3 +315,138 @@ class FcAgentvfsAdapter:
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
         return m
+
+    # ---------------------------------------------------------- fork
+    def _fork(self, extra):
+        """Eager children from the last checkpoint's snapshot (9c C4
+        flow): per child — store layered on parent_store, own daemon+FC,
+        snapshot/load File backend, GO with fork:len. Children replay the
+        suffix in fork-mode and are discarded after measurement."""
+        n = extra["n"]
+        label = extra["label"]
+        parent_ckpt = self.last_ckpt
+        vmstate, mem = self.ckpt_snap[parent_ckpt]
+        suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
+        fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
+                    else 12)
+        t0 = time.perf_counter()
+        children = []
+        try:
+            for i in range(1, n + 1):
+                cdir = self.sandbox / f"{label}-c{i}"
+                cdir.mkdir(parents=True)
+                cfg = {
+                    "version": 2,
+                    "backend": {"type": "localfs",
+                                "localfs": {"dir": str(self.fixture / "blobs")}},
+                    "cache": {"type": "blobcache", "compressed": False,
+                              "validate": False,
+                              "filecache": {"work_dir": str(cdir / "cache")}},
+                    "rafs": {"mode": "direct", "validate": False,
+                             "enable_xattr": True},
+                    "agentvfs": {"store": str(cdir / "store"),
+                                 "branch": "main",
+                                 "entry_timeout_secs": 1.0,
+                                 "attr_timeout_secs": 1.0,
+                                 "parent_store": str(self.sandbox / "store")},
+                }
+                (cdir / "cfg.json").write_text(json.dumps(cfg))
+                np = subprocess.Popen(
+                    [NYDUSD, "virtiofs",
+                     "--sock", str(cdir / "vhost.sock"),
+                     "--rlimit-nofile", "0",
+                     "--apisock", str(cdir / "api.sock"),
+                     "--log-file", str(cdir / "nydusd.log"),
+                     "--config", str(cdir / "cfg.json"),
+                     "--bootstrap", str(self.fixture / "boot.rafs")],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+                deadline = time.time() + 30
+                while not (cdir / "vhost.sock").exists():
+                    if time.time() > deadline:
+                        raise RuntimeError(f"child {i} nydusd never ready")
+                    time.sleep(0.2)
+                fifo = cdir / "fifo"
+                os.mkfifo(fifo)
+                ffd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+                glog = open(cdir / "guest.log", "ab", buffering=0)
+                fp = subprocess.Popen(
+                    [FC, "--api-sock", "fc.sock",
+                     "--id", f"agentstate-c{i}-{os.getpid()}"],
+                    cwd=cdir, stdin=ffd, stdout=glog,
+                    stderr=subprocess.DEVNULL)
+                deadline = time.time() + 30
+                while not (cdir / "fc.sock").exists():
+                    if time.time() > deadline:
+                        raise RuntimeError(f"child {i} fc never ready")
+                    time.sleep(0.2)
+                tL = time.perf_counter()
+                lr = subprocess.run(
+                    ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
+                     "-X", "PUT", "-H", "Content-Type: application/json",
+                     "--data-raw", json.dumps({
+                         "snapshot_path": str(vmstate),
+                         "mem_backend": {"backend_path": str(mem),
+                                         "backend_type": "File"},
+                         "resume_vm": True}),
+                     "http://localhost/snapshot/load"],
+                    capture_output=True, text=True)
+                load_us = int((time.perf_counter() - tL) * 1e6)
+                children.append({"idx": i, "dir": cdir, "fifo_fd": ffd,
+                                 "fc": fp, "nydusd": np, "load_us": load_us,
+                                 "load_resp": lr.stdout[:200]})
+            for c in children:
+                # children restore from the parent CHECKPOINT's snapshot —
+                # they wait at that checkpoint's seq, and must resume AFTER
+                # the fork verb or they re-post it and park forever
+                seq_k = self.ckpt_seq[parent_ckpt]
+                os.write(c["fifo_fd"],
+                         f"GO {seq_k} {extra['pc'] + 1} fork:{fork_len}\n".encode())
+            done_deadline = time.time() + 600
+            per_child = []
+            for c in children:
+                text = ""
+                while time.time() < done_deadline:
+                    try:
+                        text = (c["dir"] / "guest.log").read_text(errors="replace")
+                    except FileNotFoundError:
+                        text = ""
+                    if "ASRUN_DONE" in text or "CHILD_DONE" in text:
+                        break
+                    time.sleep(0.5)
+                done_at = time.perf_counter()
+                store_bytes = int(sh_out(["du", "-sb", str(c["dir"] / "store")]).split()[0]) \
+                    if (c["dir"] / "store").exists() else 0
+                per_child.append({
+                    "idx": c["idx"], "load_us": c["load_us"],
+                    "done_us": int((done_at - t0) * 1e6),
+                    "store_bytes": store_bytes,
+                    "done": "ASRUN_DONE" in text or "CHILD_DONE" in text,
+                })
+        finally:
+            for c in children:
+                for p in (c["fc"], c["nydusd"]):
+                    if p and p.poll() is None:
+                        p.kill()
+                try:
+                    os.close(c["fifo_fd"])
+                except OSError:
+                    pass
+                import shutil as _shutil
+                # preserve child logs for forensics before removing the dir
+                glog = c["dir"] / "guest.log"
+                if glog.exists():
+                    try:
+                        _shutil.copy2(glog, self.run_dir / "run"
+                                      / f"guest-{label}-c{c['idx']}.log")
+                    except OSError:
+                        pass
+                _shutil.rmtree(c["dir"], ignore_errors=True)
+        return {
+            "verb": "fork", "label": label, "n": n,
+            "latency_us": int((time.perf_counter() - t0) * 1e6),
+            "status": "ok" if all(c["done"] for c in per_child) else "failed",
+            "children": per_child,
+            "store_bytes_delta": sum(c["store_bytes"] for c in per_child),
+            "rss_bytes_delta": 0,
+        }

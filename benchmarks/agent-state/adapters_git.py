@@ -162,6 +162,8 @@ class GitCriuAdapter:
             time.sleep(2)
 
     def teardown(self):
+        self.dexec(["chown", "-R", f"{os.getuid()}:{os.getgid()}", "/work"],
+                   check=False)
         sh(["docker", "rm", "-f", self.cname], check=False, capture_output=True)
         if getattr(self, "cell", None) and self.cell.exists():
             shutil.rmtree(self.cell, ignore_errors=True)

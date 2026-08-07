@@ -34,6 +34,7 @@ MIRROR = REPO / "benchmarks/agent-state/mirror"
 
 sys.path.insert(0, str(HERE))
 from adapters_git import GitCriuAdapter  # noqa: E402
+from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
 
 
 def sh(cmd, check=True, **kw):
@@ -111,7 +112,8 @@ class NullAdapter:
             sh(["docker", "rm", "-f", self.cname], check=False, capture_output=True)
 
 
-ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter}
+ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
+            "branchfs-criu": BranchfsCriuAdapter}
 
 
 def watch_verbs(adapter, run_dir, metrics, stop):

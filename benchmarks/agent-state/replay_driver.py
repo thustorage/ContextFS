@@ -118,15 +118,23 @@ class Driver:
         content = self.probe_expect[s["file"]]
         fd = self.probe_fds[s["file"]]
         os.lseek(fd, 0, os.SEEK_SET)
-        held = os.read(fd, len(content) + 1)
+        # A fs-layer switch (branch create/abort) may invalidate the held
+        # fd — a clean failure (EIO/ENOENT/ESTALE) is a recorded narrowing,
+        # not a pairing violation; a wrong-bytes read is.
+        try:
+            held = os.read(fd, len(content) + 1)
+            held_state = "ok" if held == content else "MISMATCH"
+        except OSError as e:
+            held_state = f"clean-fail:{e.errno}"
         fresh = Path(s["file"]).read_bytes()
-        ok = held == content == fresh
-        print(f"probe atomicity-verify {s['file']}: "
-              f"held==expect={held == content} fresh==expect={fresh == content}",
+        fresh_ok = fresh == content
+        print(f"probe atomicity-verify {s['file']}: held={held_state} fresh_ok={fresh_ok}",
               file=sys.stderr)
         os.close(fd)
         del self.probe_fds[s["file"]]
-        return 0 if ok else 2
+        if held_state == "MISMATCH" or not fresh_ok:
+            return 2
+        return 5 if held_state.startswith("clean-fail") else 0
 
     def run(self):
         while self.pc < len(self.steps):

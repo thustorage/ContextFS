@@ -1143,3 +1143,37 @@ fn crash10_kill_mid_pass2_no_manifest_chunks_orphaned() {
     let h = s2.write_blob(b"after recovery").unwrap();
     assert_eq!(s2.read_blob(&h).unwrap(), b"after recovery");
 }
+
+// ---------- regression: store_dump must not mutate a live store ----------
+
+/// Regression for the agentvfs-fc checkpoint EIO (2026-08-08): store_dump
+/// opened the store read-write (new_pack + init_layout), whose recovery
+/// truncates data.pack/meta.log to the last consistent prefix. Against a
+/// LIVE store — the daemon appends between checkpoint anchors — that cut
+/// records the owner still referenced, and the next guest write went EIO.
+/// store_dump must open read-only and never change a byte.
+#[test]
+fn store_dump_leaves_live_store_bytes_untouched() {
+    let (dir, s) = pack_store();
+    let (root, _blob) = commit_one_file(&s, b"/committed", b"v1");
+    // a live owner's post-anchor append caught mid-write: an invalid tail
+    // beyond the consistent prefix (recover() would truncate this away)
+    let data = dir.path().join(DATA_PACK_FILE);
+    let meta = dir.path().join(META_LOG_FILE);
+    append_bytes(&data, b"\xde\xad\xbe\xefpartial-record-tail");
+    let before_data = std::fs::read(&data).unwrap();
+    let before_meta = std::fs::read(&meta).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_store_dump"))
+        .arg(dir.path())
+        .arg("--list")
+        .output()
+        .expect("run store_dump");
+    assert!(out.status.success(), "store_dump failed: {out:?}");
+
+    assert_eq!(std::fs::read(&data).unwrap(), before_data, "data.pack mutated");
+    assert_eq!(std::fs::read(&meta).unwrap(), before_meta, "meta.log mutated");
+    // and the dump is still functional: it lists the committed tree root
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&hash_to_hex(&root)), "missing root: {stdout}");
+}

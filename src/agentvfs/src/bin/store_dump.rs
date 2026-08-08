@@ -196,11 +196,16 @@ fn main() -> ExitCode {
         list = true;
     }
 
-    let store = ObjectStore::new_pack(Path::new(&store_root));
-    if let Err(e) = store.init_layout() {
-        eprintln!("store_dump: open store '{}': {e}", store_root);
-        return ExitCode::FAILURE;
-    }
+    // Read-only open: the store may be a live daemon's append target, and a
+    // read-write open would recovery-truncate records appended after the
+    // last fsync anchor, corrupting the store under the owner's feet.
+    let store = match ObjectStore::new_pack_read_only(Path::new(&store_root)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("store_dump: open store '{}': {e}", store_root);
+            return ExitCode::FAILURE;
+        }
+    };
 
     if list || stat_path.is_some() {
         let root = match store.read_ref(&branch) {

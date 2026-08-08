@@ -1,0 +1,424 @@
+# SPDX-License-Identifier: Apache-2.0
+"""agentenv-FC baseline adapter — AgentENV production VM fork (spec R2).
+
+Per cell: one AgentENV sandbox (Firecracker + overlaybd + envd; server at
+AENV_SERVER, vendored at thirdparty/AgentENV) cold-created from the
+instance's SWE-bench OCI image. The replay driver runs in-guest with the
+file transport (atverb/go mailbox in /work/run); the host services it by
+polling over `aenv exec` (envd's process.Start), and moves files over
+envd's POST/GET /files through the server proxy (aenv exec has no stdin).
+
+  checkpoint k: POST /sandboxes/{id}/snapshots — the server pauses the VM,
+                seals the overlaybd upper layer, packages a diff memory
+                snapshot, and resumes (Running -> Snapshotting -> Running).
+                The snapshotID persists beyond the sandbox's lifetime.
+                Memory and disk are captured at one pause (block-level
+                COW — no file-granular restore; that is the finding).
+  rollback k:   AgentENV has no rollback verb: DELETE the sandbox and
+                POST /sandboxes {templateID: snapshotID} — a fresh sandbox
+                resumed from checkpoint k's memory+disk state. The driver
+                is parked at checkpoint k's go-wait; the adapter flushes
+                the resurrected atverb-<seq_k>.json and posts
+                go-<seq_k>.json with resume_step.
+  fork N:       POST /sandboxes/{id}/fork {count: N} — the live sandbox is
+                snapshotted in place (keeps running) and N children resume
+                from that memory+disk state. Children are parked at the
+                fork verb's go-wait; each gets go-<seq_f> with resume_step
+                + fork_len, replays the suffix slice, and is deleted once
+                its steps-log lands (post_verb).
+
+TTL gotcha: sandboxes expire (timeout); every create/fork here sets 3600s
+and autoPause=false so cells don't die mid-run.
+"""
+import json
+import re
+import subprocess
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+AENV = str(REPO / "thirdparty/AgentENV/target/debug/aenv")
+SERVER = "http://localhost:8000"
+API_KEY = "agentstate"
+TTL = 3600          # sandbox lifetime, seconds (generous on purpose)
+MEM_MB = 2048
+GRUN = "/work/run"  # in-guest run dir (file-transport mailbox)
+
+
+def image_name(iid, arch="x86_64"):
+    return f"swebench/sweb.eval.{arch}.{iid.lower().replace('__', '_1776_')}:latest"
+
+
+def api(method, path, body=None, timeout=900):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        SERVER + path, data=data, method=method,
+        headers={"X-API-Key": API_KEY, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{method} {path} -> {e.code}: "
+                           f"{e.read().decode()[:400]}")
+    return json.loads(raw) if raw.strip() else {}
+
+
+class AgentenvFcAdapter:
+    name = "agentenv-fc"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.iid = cfg["instance"]
+        self.run_dir = cfg["run_dir"]
+        self.sid = None
+        self.ckpt_snap = {}
+        self.ckpt_seq = {}
+        self.last_ckpt = None
+        self.snapshots = []      # snapshot IDs to delete at teardown
+        self.children = []       # every fork child ID, for teardown
+        self.detail = []
+
+    # ---------------------------------------------------------- helpers
+    def _exec(self, script, sid=None, timeout=180):
+        """Run bash -c script in a sandbox; returns (rc, stdout)."""
+        r = subprocess.run([AENV, "exec", sid or self.sid, "--", "bash", "-c", script],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+
+    def _wait_envd(self, sid, timeout=300):
+        """Poll until envd answers an exec (post-boot / post-resume)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                rc, _ = self._exec("true", sid=sid, timeout=30)
+                if rc == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(1)
+        raise TimeoutError(f"envd never ready on {sid}")
+
+    def _put(self, guest_path, content: bytes, sid=None):
+        """Upload a file via envd's POST /files through the server proxy
+        (aenv exec has no stdin). envd creates the parent dirs."""
+        req = urllib.request.Request(
+            f"{SERVER}/files?path={guest_path}", data=content, method="POST",
+            headers={"X-API-Key": API_KEY,
+                     "x-agentenv-sandbox-id": sid or self.sid,
+                     "x-agentenv-target-port": "49983",
+                     "Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            if r.status != 200:
+                raise RuntimeError(f"upload {guest_path} -> {r.status}")
+
+    def _get(self, guest_path, sid=None):
+        req = urllib.request.Request(
+            f"{SERVER}/files?path={guest_path}",
+            headers={"X-API-Key": API_KEY,
+                     "x-agentenv-sandbox-id": sid or self.sid,
+                     "x-agentenv-target-port": "49983"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return r.read()
+
+    def _post_go(self, seq, payload, sid=None):
+        """Write go-<seq>.json in the guest; tmp + rename so the driver's
+        poll never reads a partial file."""
+        self._put(f"{GRUN}/.go-{seq}.tmp", json.dumps(payload).encode(), sid=sid)
+        self._exec(f"mv {GRUN}/.go-{seq}.tmp {GRUN}/go-{seq}.json", sid=sid)
+
+    # ---------------------------------------------------------- harness API
+    def prepare(self):
+        t0 = time.perf_counter()
+        sb = api("POST", "/sandboxes-cold",
+                 {"image": image_name(self.iid), "timeout": TTL,
+                  "memoryMB": MEM_MB, "autoPause": False,
+                  "allowInternetAccess": False},   # replay is network-off
+                 timeout=3600)                     # first use converts the OCI image
+        self.sid = sb["sandboxID"]
+        self.prepare_s = round(time.perf_counter() - t0, 1)
+        self._wait_envd(self.sid)
+        self._put("/work/replay_driver.py", Path(self.cfg["driver"]).read_bytes())
+        self._put("/work/annotated.jsonl",
+                  (self.run_dir / "annotated.jsonl").read_bytes())
+        # conda env the driver prepends to PATH (its default matches
+        # SWE-bench's testbed env; probe in case the image differs)
+        rc, out = self._exec("ls -d /opt/miniconda3/envs/*/bin 2>/dev/null | head -1")
+        self.conda_env = out.strip() if rc == 0 and out.strip() else ""
+        self._stage_mirror()
+
+    def _stage_mirror(self):
+        """The replay sets PIP_NO_INDEX/PIP_FIND_LINKS=/mirror; with no
+        host mounts on this substrate the wheels go in over envd's file
+        API (skipped when the image already satisfies the installs)."""
+        probe = (self.conda_env + "/python3") if self.conda_env else "python3"
+        rc, _ = self._exec(f"{probe} -c 'import numpy, mock'")
+        if rc == 0:
+            self.mirror_note = "installs preinstalled in image; mirror not staged"
+            return
+        n = 0
+        for d in ("py3", "py36"):
+            for w in sorted((Path(self.cfg["mirror"]) / f"wheels/{d}").glob("*.whl")):
+                self._put(f"/mirror/wheels/{d}/{w.name}", w.read_bytes())
+                n += 1
+        self.mirror_note = f"staged {n} wheels over envd /files"
+
+    def start_driver(self):
+        conda = f"AGENTSTATE_CONDA_ENV={self.conda_env}" if self.conda_env else ""
+        # the backgrounded group needs its own std redirected too — an
+        # unredirected subshell holds envd's exec stream open until the
+        # driver exits (observed: exec hangs for the whole replay)
+        rc, out = self._exec(
+            f"( mkdir -p {GRUN} && cd /testbed && "
+            f"AGENTSTATE_MIRROR=/mirror {conda} nohup python3 /work/replay_driver.py "
+            f"/work/annotated.jsonl --workspace /testbed --run-dir {GRUN} "
+            f"--think-cap {self.cfg['think_cap']} "
+            f"> {GRUN}/driver.log 2>&1 < /dev/null ) > /dev/null 2>&1 < /dev/null "
+            f"& echo driver-started")
+        if "driver-started" not in out:
+            raise RuntimeError(f"driver launch failed rc={rc}: {out[:300]}")
+
+    def verb_events(self, stop):
+        """Poll the guest mailbox for atverb-*.json (file transport; the
+        host cannot see the guest fs, so the mailbox rides aenv exec).
+        Parsed files are deleted; unparseable (partially written) ones are
+        left for the next poll."""
+        poll = (f"for f in {GRUN}/atverb-*.json; do [ -e \"$f\" ] || continue; "
+                "echo \"@@ $f\"; cat \"$f\"; echo; done")
+        while not stop.is_set():
+            sid = self.sid
+            if not sid:
+                time.sleep(0.4)  # mid-rollback: sandbox being replaced
+                continue
+            try:
+                rc, out = self._exec(poll, sid=sid, timeout=60)
+            except subprocess.TimeoutExpired:
+                continue
+            if rc == 0 and out:
+                parsed = []
+                for m in re.finditer(r"@@ (\S+)\n(.*?)(?=\n@@ |\Z)", out, re.S):
+                    try:
+                        parsed.append((m.group(1), json.loads(m.group(2))))
+                    except json.JSONDecodeError:
+                        continue
+                if parsed:
+                    self._exec("rm -f " + " ".join(f for f, _ in parsed),
+                               sid=sid, timeout=60)
+                for _, payload in parsed:
+                    yield payload
+            time.sleep(0.4)
+
+    def respond(self, req, ok, extra=None):
+        if req["verb"] == "rollback":
+            return  # at_verb posts the go after the restore, with resume_step
+        payload = {"ok": ok}
+        if extra:
+            payload.update(extra)
+        self._post_go(req["seq"], payload)
+
+    def at_verb(self, verb, extra):
+        if verb == "checkpoint":
+            return self._checkpoint(extra["label"], extra["seq"])
+        if verb == "rollback":
+            return self._rollback(extra["label"], extra)
+        if verb == "fork":
+            return self._fork(extra)
+        return {"verb": verb, "latency_us": 0, "status": "failed",
+                "note": f"unknown verb {verb}"}
+
+    def wait_done(self):
+        """Driver gone is only fatal if it stays gone — a rollback replaces
+        the whole sandbox (exec fails) for the restore window."""
+        t0 = time.time()
+        gone_since = None
+        while True:
+            if time.time() - t0 > 3600:
+                raise TimeoutError("driver never finished")
+            try:
+                rc, out = self._exec(
+                    f"test -f {GRUN}/steps-log.csv && echo done || "
+                    # [r] anchor: a bare pattern matches this wrapper's own
+                    # cmdline and "gone" would never print
+                    f"{{ pgrep -f '[r]eplay_driver.py' >/dev/null || echo gone; }}",
+                    timeout=60)
+            except subprocess.TimeoutExpired:
+                time.sleep(2)
+                continue
+            if "done" in out:
+                (self.run_dir / "run").mkdir(exist_ok=True)
+                (self.run_dir / "run" / "steps-log.csv").write_bytes(
+                    self._get(f"{GRUN}/steps-log.csv"))
+                (self.run_dir / "run" / "driver.log").write_bytes(
+                    self._get(f"{GRUN}/driver.log"))
+                return
+            if "gone" in out:
+                if gone_since is None:
+                    gone_since = time.time()
+                elif time.time() - gone_since > 120:
+                    raise RuntimeError("driver died mid-run (see archived logs)")
+            else:
+                gone_since = None
+            time.sleep(2)
+
+    def teardown(self):
+        for sid in {self.sid, *(c["sid"] for c in self.children)}:
+            if sid:
+                try:
+                    api("DELETE", f"/sandboxes/{sid}", timeout=60)
+                except Exception:  # noqa: BLE001 — teardown is best-effort
+                    pass
+        # snapshots persist beyond the sandbox (they are templates)
+        for snap in self.snapshots:
+            try:
+                api("DELETE", f"/templates/{snap}", timeout=300)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---------------------------------------------------------- verbs
+    def _checkpoint(self, label, seq):
+        t0 = time.perf_counter()
+        info = api("POST", f"/sandboxes/{self.sid}/snapshots", {})
+        t_snap = (time.perf_counter() - t0) * 1e6
+        snap = info["snapshotID"]
+        self.ckpt_snap[label] = snap
+        self.ckpt_seq[label] = seq
+        self.last_ckpt = label
+        self.snapshots.append(snap)
+        m = {
+            "verb": "checkpoint", "label": label,
+            "latency_us": int(t_snap),
+            "status": "ok", "snapshot": snap,
+            # SnapshotInfo.diskSizeMB is the sandbox's full virtual disk
+            # (64 GiB), not the snapshot delta — not a store cost, record 0
+            "store_bytes_delta": 0,
+            "rss_bytes_delta": 0,
+        }
+        self.detail.append(m)
+        return m
+
+    def _rollback(self, label, extra):
+        snap = self.ckpt_snap[label]
+        seq_k = self.ckpt_seq[label]
+        # archive the dying lineage's driver log (holds its probe lines)
+        try:
+            archived = self._get(f"{GRUN}/driver.log")
+            (self.run_dir / "run").mkdir(exist_ok=True)
+            (self.run_dir / "run" / f"driver-archived-{label}-{extra['seq']}.log"
+             ).write_bytes(archived)
+        except Exception:  # noqa: BLE001 — forensic only
+            pass
+        t0 = time.perf_counter()
+        api("DELETE", f"/sandboxes/{self.sid}")
+        self.sid = None
+        t_del = (time.perf_counter() - t0) * 1e6
+        t1 = time.perf_counter()
+        sb = api("POST", "/sandboxes",
+                 {"templateID": snap, "timeout": TTL, "autoPause": False,
+                  "allowInternetAccess": False})
+        self.sid = sb["sandboxID"]
+        t_create = (time.perf_counter() - t1) * 1e6
+        t2 = time.perf_counter()
+        self._wait_envd(self.sid)
+        t_boot = (time.perf_counter() - t2) * 1e6
+        # the restored fs is at the checkpoint instant: its atverb-<seq_k>
+        # (deleted host-side after the snapshot) is resurrected — flush it
+        # before the watcher polls again, then answer the parked driver
+        self._exec(f"rm -f {GRUN}/atverb-*.json")
+        self._post_go(seq_k, {"ok": True, "resume_step": extra.get("resume_step")})
+        m = {
+            "verb": "rollback", "label": label,
+            "latency_us": int((time.perf_counter() - t0) * 1e6),
+            "delete_us": int(t_del), "create_us": int(t_create),
+            "boot_us": int(t_boot),
+            "status": "ok", "store_bytes_delta": 0, "rss_bytes_delta": 0,
+        }
+        self.detail.append(m)
+        return m
+
+    # ---------------------------------------------------------- fork
+    def _fork(self, extra):
+        n, label = extra["n"], extra["label"]
+        suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
+        fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
+                    else 12)
+        # inheritance reference: probe file hash at the fork instant
+        _, psha = self._exec("sha256sum /testbed/agentstate-probe.bin"
+                             " 2>/dev/null | cut -d' ' -f1")
+        t0 = time.perf_counter()
+        res = api("POST", f"/sandboxes/{self.sid}/fork",
+                  {"count": n, "timeout": TTL})
+        t_api = (time.perf_counter() - t0) * 1e6
+        children = []
+        for i, entry in enumerate(res, 1):
+            if "sandbox" not in entry:
+                children.append({"idx": i, "sid": None, "done": False,
+                                 "error": json.dumps(entry.get("error"))[:200]})
+                continue
+            cid = entry["sandbox"]["sandboxID"]
+            bt0 = time.perf_counter()
+            self._wait_envd(cid)
+            children.append({"idx": i, "sid": cid,
+                             "boot_us": int((time.perf_counter() - bt0) * 1e6)})
+        for c in children:
+            if c["sid"]:
+                self._post_go(extra["seq"],
+                              {"ok": True, "resume_step": extra["pc"] + 1,
+                               "fork_len": fork_len}, sid=c["sid"])
+        self.children.extend(c for c in children if c["sid"])
+        m = {
+            "verb": "fork", "label": label, "n": n,
+            "latency_us": int((time.perf_counter() - t0) * 1e6),
+            "api_us": int(t_api),
+            "status": "ok" if all(c["sid"] for c in children) else "failed",
+            "children": children, "fork_probe_sha": psha.strip(),
+            "store_bytes_delta": 0, "rss_bytes_delta": 0,
+        }
+        self.detail.append(m)
+        self._fork_t0 = t0
+        return m
+
+    def post_verb(self, req, m):
+        """After the parent's go: wait for each child to replay its suffix
+        (steps-log.csv appears), land child logs + the inheritance check,
+        then delete the children."""
+        if req["verb"] != "fork":
+            return
+        label = m["label"]
+        deadline = time.time() + 600
+        try:
+            for c in m["children"]:
+                if not c["sid"]:
+                    continue
+                while time.time() < deadline:
+                    try:
+                        rc, out = self._exec(
+                            f"test -f {GRUN}/steps-log.csv && echo yes",
+                            sid=c["sid"], timeout=60)
+                    except subprocess.TimeoutExpired:
+                        rc, out = 1, ""
+                    if "yes" in out:
+                        break
+                    time.sleep(2)
+                c["done"] = "yes" in out
+                c["done_us"] = int((time.perf_counter() - self._fork_t0) * 1e6)
+                try:
+                    (self.run_dir / "run"
+                     / f"child-{label}-{c['idx']}-log.csv").write_bytes(
+                        self._get(f"{GRUN}/steps-log.csv", sid=c["sid"]))
+                except Exception:  # noqa: BLE001 — forensic only
+                    pass
+                _, csha = self._exec("sha256sum /testbed/agentstate-probe.bin"
+                                     " 2>/dev/null | cut -d' ' -f1", sid=c["sid"])
+                c["probe_sha_match"] = (bool(csha.strip())
+                                        and csha.strip() == m["fork_probe_sha"])
+        finally:
+            for c in m["children"]:
+                if c["sid"]:
+                    try:
+                        api("DELETE", f"/sandboxes/{c['sid']}", timeout=60)
+                    except Exception:  # noqa: BLE001
+                        pass
+        if not (all(c.get("done") for c in m["children"])
+                and all(c.get("probe_sha_match") for c in m["children"])):
+            m["status"] = "failed"

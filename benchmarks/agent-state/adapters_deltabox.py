@@ -255,7 +255,12 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         """Topology A per stack: per-child private upper over the last
         checkpoint's shared frozen stacks; the driver self-forks and
         bind-mounts all four views (D10: active-driver fork instead of
-        template fork)."""
+        template fork).
+
+        Latency note: covers fork_attach only (16 overlay mounts, ~1.1 s);
+        the children's suffix replay is measured separately in post_verb
+        as children_done_us — NOT included. Simulated fs semantics, so
+        this is a nominal mechanism cost, not a performance claim."""
         label = extra["label"]
         n = extra["n"]
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"

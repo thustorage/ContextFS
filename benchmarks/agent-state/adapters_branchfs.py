@@ -174,7 +174,12 @@ class BranchfsCriuAdapter(GitCriuAdapter):
     def _fork(self, extra):
         """Per child, per path: a staging mount on the path's store with a
         child branch off the checkpoint branch; the driver self-forks and
-        binds all four staging mounts (private mount ns)."""
+        binds all four staging mounts (private mount ns).
+
+        Latency note: covers the 16-mount setup only (~3–5 s); the
+        children's suffix replay (~4–12 s) is measured separately in
+        post_verb as children_done_us — NOT included, unlike the VM arms'
+        block-until-done fork."""
         label = extra["label"]
         n = extra["n"]
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"

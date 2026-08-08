@@ -30,6 +30,9 @@ RC=$?
 echo ASRUN_LOG_BEGIN
 cat /tmp/asrun/steps-log.csv 2>/dev/null
 echo ASRUN_LOG_END
+echo ASRUN_EXECLOG_BEGIN
+cat /tmp/asrun/exec.log 2>/dev/null
+echo ASRUN_EXECLOG_END
 echo ASRUN_DONE rc=$RC
 sync
 reboot -f

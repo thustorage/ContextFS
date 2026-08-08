@@ -24,8 +24,12 @@ envd's POST/GET /files through the server proxy (aenv exec has no stdin).
                 snapshotted in place (keeps running) and N children resume
                 from that memory+disk state. Children are parked at the
                 fork verb's go-wait; each gets go-<seq_f> with resume_step
-                + fork_len, replays the suffix slice, and is deleted once
-                its steps-log lands (post_verb).
+                + fork_len. The verb blocks until every child has replayed
+                the suffix and the probe hash is verified (agentvfs-fc
+                semantics: latency = children booted + suffix done), then
+                records the children's writable uppers (host-side walk of
+                firecracker-work/agentenv-fc-*/overlaybd/upper.*) and
+                deletes them (post_verb).
 
 TTL gotcha: sandboxes expire (timeout); every create/fork here sets 3600s
 and autoPause=false so cells don't die mid-run.
@@ -345,7 +349,9 @@ class AgentenvFcAdapter:
         # (deleted host-side after the snapshot) is resurrected — flush it
         # before the watcher polls again, then answer the parked driver
         self._exec(f"rm -f {GRUN}/atverb-*.json")
-        self._post_go(seq_k, {"ok": True, "resume_step": extra.get("resume_step")})
+        self._restore_n = getattr(self, "_restore_n", 0) + 1
+        self._post_go(seq_k, {"ok": True, "resume_step": extra.get("resume_step"),
+                              "lineage": f"restore{self._restore_n}"})
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -358,6 +364,15 @@ class AgentenvFcAdapter:
 
     # ---------------------------------------------------------- fork
     def _fork(self, extra):
+        """Fork semantics match agentvfs-fc: the verb blocks until all N
+        children are envd-ready AND have replayed the suffix to completion
+        AND the probe hash is verified — the parent's go goes out only
+        then. store_bytes_delta = the children's own writable layers
+        (per-runtime overlaybd/upper.data+index under firecracker-work,
+        walked host-side at completion; the API exposes no per-sandbox
+        store stats). fork_snapshot_bytes records the fork's in-place
+        snapshot (a fork-side store cost agentvfs-fc pays at checkpoint
+        time instead)."""
         n, label = extra["n"], extra["label"]
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
@@ -365,6 +380,7 @@ class AgentenvFcAdapter:
         # inheritance reference: probe file hash at the fork instant
         _, psha = self._exec("sha256sum /testbed/agentstate-probe.bin"
                              " 2>/dev/null | cut -d' ' -f1")
+        pre_snap = self._snap_bytes()
         t0 = time.perf_counter()
         res = api("POST", f"/sandboxes/{self.sid}/fork",
                   {"count": n, "timeout": TTL})
@@ -386,59 +402,105 @@ class AgentenvFcAdapter:
                               {"ok": True, "resume_step": extra["pc"] + 1,
                                "fork_len": fork_len}, sid=c["sid"])
         self.children.extend(c for c in children if c["sid"])
+        # wait for every child's steps-log (suffix replayed to completion)
+        deadline = time.time() + 600
+        for c in children:
+            if not c["sid"]:
+                continue
+            while time.time() < deadline:
+                try:
+                    rc, out = self._exec(
+                        f"test -f {GRUN}/steps-log.csv && echo yes",
+                        sid=c["sid"], timeout=60)
+                except subprocess.TimeoutExpired:
+                    rc, out = 1, ""
+                if "yes" in out:
+                    break
+                time.sleep(2)
+            c["done"] = "yes" in out
+            c["done_us"] = int((time.perf_counter() - t0) * 1e6)
+            try:
+                (self.run_dir / "run"
+                 / f"child-{label}-{c['idx']}-log.csv").write_bytes(
+                    self._get(f"{GRUN}/steps-log.csv", sid=c["sid"]))
+            except Exception:  # noqa: BLE001 — forensic only
+                pass
+            _, csha = self._exec("sha256sum /testbed/agentstate-probe.bin"
+                                 " 2>/dev/null | cut -d' ' -f1", sid=c["sid"])
+            c["probe_sha_match"] = (bool(csha.strip())
+                                    and csha.strip() == psha.strip())
+        # children own one runtime dir each (TempDir agentenv-fc-*);
+        # resolve sid -> dir via the child's serial log (the FC socket
+        # path) — the dirs are warm-pooled, so time-based attribution
+        # races (measured: a child got a dir born 45 min before its fork)
+        for c in children:
+            if c["sid"]:
+                c["store_bytes"] = self._child_upper_bytes(c["sid"])
         m = {
             "verb": "fork", "label": label, "n": n,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "api_us": int(t_api),
-            "status": "ok" if all(c["sid"] for c in children) else "failed",
+            "status": "ok" if (all(c["sid"] for c in children)
+                               and all(c.get("done") for c in children)
+                               and all(c.get("probe_sha_match")
+                                       for c in children)) else "failed",
             "children": children, "fork_probe_sha": psha.strip(),
-            "store_bytes_delta": 0, "rss_bytes_delta": 0,
+            "store_bytes_delta": sum(c.get("store_bytes", 0) for c in children),
+            "fork_snapshot_bytes": self._snap_bytes() - pre_snap,
+            "rss_bytes_delta": 0,
         }
         self.detail.append(m)
-        self._fork_t0 = t0
         return m
 
+    # ---------------------------------------------------------- store walk
+    def _child_upper_bytes(self, sid):
+        """Writable-upper bytes of a child sandbox. sid -> runtime dir via
+        the serial log's FC socket path (pooled dirs make mtime/set-diff
+        attribution unreliable)."""
+        log = Path(f"/mnt/disk/agentenv/home/logs/serial/{sid}/firecracker-stdout.log")
+        try:
+            head = log.read_text(errors="replace")[:8192]
+        except OSError:
+            return 0
+        m = re.search(r"firecracker-work/(agentenv-fc-[^/\"]+)/firecracker\.socket",
+                      head)
+        return self._upper_bytes(m.group(1)) if m else 0
+
+    @staticmethod
+    def _upper_bytes(dirname):
+        """Bytes of a sandbox runtime's writable overlaybd upper."""
+        total = 0
+        for f in ("upper.data", "upper.index"):
+            p = Path("/mnt/disk/agentenv/home/firecracker-work") / dirname \
+                / "overlaybd" / f
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+        return total
+
+    def _snap_bytes(self):
+        base = Path("/mnt/disk/agentenv/home/firecracker-work/managed-snapshots")
+        if not self.sid or not base.exists():
+            return 0
+        total = 0
+        for p in base.rglob("*"):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                pass
+        return total
+
     def post_verb(self, req, m):
-        """After the parent's go: wait for each child to replay its suffix
-        (steps-log.csv appears), land child logs + the inheritance check,
-        then delete the children."""
+        """Children already completed inside _fork (agentvfs-fc
+        semantics); post_verb only deletes them (always, even on
+        failure)."""
         if req["verb"] != "fork":
             return
-        label = m["label"]
-        deadline = time.time() + 600
-        try:
-            for c in m["children"]:
-                if not c["sid"]:
-                    continue
-                while time.time() < deadline:
-                    try:
-                        rc, out = self._exec(
-                            f"test -f {GRUN}/steps-log.csv && echo yes",
-                            sid=c["sid"], timeout=60)
-                    except subprocess.TimeoutExpired:
-                        rc, out = 1, ""
-                    if "yes" in out:
-                        break
-                    time.sleep(2)
-                c["done"] = "yes" in out
-                c["done_us"] = int((time.perf_counter() - self._fork_t0) * 1e6)
+        for c in m["children"]:
+            if c["sid"]:
                 try:
-                    (self.run_dir / "run"
-                     / f"child-{label}-{c['idx']}-log.csv").write_bytes(
-                        self._get(f"{GRUN}/steps-log.csv", sid=c["sid"]))
-                except Exception:  # noqa: BLE001 — forensic only
+                    api("DELETE", f"/sandboxes/{c['sid']}", timeout=60)
+                except Exception:  # noqa: BLE001
                     pass
-                _, csha = self._exec("sha256sum /testbed/agentstate-probe.bin"
-                                     " 2>/dev/null | cut -d' ' -f1", sid=c["sid"])
-                c["probe_sha_match"] = (bool(csha.strip())
-                                        and csha.strip() == m["fork_probe_sha"])
-        finally:
-            for c in m["children"]:
-                if c["sid"]:
-                    try:
-                        api("DELETE", f"/sandboxes/{c['sid']}", timeout=60)
-                    except Exception:  # noqa: BLE001
-                        pass
-        if not (all(c.get("done") for c in m["children"])
-                and all(c.get("probe_sha_match") for c in m["children"])):
-            m["status"] = "failed"

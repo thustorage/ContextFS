@@ -219,12 +219,17 @@ class FcAgentvfsAdapter:
             except FileNotFoundError:
                 text = ""
             if "ASRUN_DONE" in text:
-                # land the in-guest steps log alongside the other adapters
+                # land the in-guest logs alongside the other adapters
                 m = re.search(r"ASRUN_LOG_BEGIN\n(.*?)ASRUN_LOG_END",
                               text, re.S)
                 if m:
                     (self.run_dir / "run").mkdir(exist_ok=True)
                     (self.run_dir / "run" / "steps-log.csv").write_text(m.group(1))
+                m = re.search(r"ASRUN_EXECLOG_BEGIN\n(.*?)ASRUN_EXECLOG_END",
+                              text, re.S)
+                if m:
+                    (self.run_dir / "run").mkdir(exist_ok=True)
+                    (self.run_dir / "run" / "exec.log").write_text(m.group(1))
                 return
             if self.fc_proc and self.fc_proc.poll() is not None and "reboot" not in text:
                 tail = text[-2000:]
@@ -306,8 +311,10 @@ class FcAgentvfsAdapter:
         # the restored driver is parked at the CHECKPOINT's wait (snapshot
         # state), not the rollback verb's — respond to the checkpoint's seq
         seq_k = self.ckpt_seq[label]
+        self._restore_n = getattr(self, "_restore_n", 0) + 1
         os.write(self.fifo_fd,
-                 f"GO {seq_k} {resume if resume is not None else '-'}\n".encode())
+                 f"GO {seq_k} {resume if resume is not None else '-'}"
+                 f" lin:restore{self._restore_n}\n".encode())
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -323,7 +330,12 @@ class FcAgentvfsAdapter:
         """Eager children from the last checkpoint's snapshot (9c C4
         flow): per child — store layered on parent_store, own daemon+FC,
         snapshot/load File backend, GO with fork:len. Children replay the
-        suffix in fork-mode and are discarded after measurement."""
+        suffix in fork-mode and are discarded after measurement.
+
+        Latency note: BLOCKS until all children finish the suffix (the
+        parent's GO goes out after) — the reference semantics the other
+        VM arm (agentenv-fc) was aligned to; CRIU arms measure setup only
+        and report children_done_us separately."""
         n = extra["n"]
         label = extra["label"]
         parent_ckpt = self.last_ckpt

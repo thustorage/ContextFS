@@ -40,7 +40,13 @@ PROBE_BYTES = 4096
 
 
 def load_steps(path):
-    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    steps = [json.loads(l) for l in Path(path).read_text().splitlines()
+             if l.strip()]
+    # orig = the step's index in the frozen trajectory. Replayed quarters
+    # and fork suffixes carry it through, so the harness's rc comparator
+    # can pair a re-executed step with the SAME original step's first pass
+    # instead of naive annotated-index pairing.
+    return [dict(s, orig=i) for i, s in enumerate(steps)]
 
 
 def verb_checkpoint(label):

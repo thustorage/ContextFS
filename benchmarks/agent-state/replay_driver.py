@@ -31,7 +31,13 @@ steps deterministically:
            COVERAGE-PROBE lines to stderr; pass/fail interpretation is
            the adapter's, per arm.
 
-Per-step log to run/steps-log.csv: idx,kind,detail,started,dur_s,rc
+Per-step log to run/steps-log.csv:
+idx,orig,lineage,kind,detail,started,dur_s,rc (orig = frozen-trajectory
+index; lineage = main / restoreN / child-<fork>-<i>). exec steps capture
+combined stdout/stderr (tail-capped) into run/exec.log, one entry per
+step with idx/orig/lineage — so a mismatched rc is debuggable. A STEP
+json line per step also goes to stderr (the only channel that survives
+restores on every arm).
 """
 import argparse
 import csv
@@ -59,6 +65,9 @@ class Driver:
         self.verb_seq = 0
         self.probe_fds = {}
         self.probe_expect = {}
+        # lineage label for rc pairing: "main" until a rollback go-payload
+        # renames it (restore1, restore2, ...); fork children set their own
+        self.lineage = "main"
         # conda env root (for the coverage marker inside the env)
         conda_bin = os.environ.get("AGENTSTATE_CONDA_ENV") \
             or "/opt/miniconda3/envs/testbed/bin"
@@ -66,10 +75,32 @@ class Driver:
             if conda_bin.endswith("/bin") else conda_bin
 
     def log(self, idx, kind, detail, started, dur, rc):
+        orig = self.steps[idx].get("orig") if 0 <= idx < len(self.steps) else None
         self.log_rows.append(
-            [idx, kind, detail.replace("\n", "\\n")[:200],
+            [idx, orig, self.lineage, kind,
+             detail.replace("\n", "\\n")[:200],
              f"{started:.3f}", f"{dur:.3f}", rc]
         )
+        # one durable per-step record on stderr (driver.log / serial
+        # console): survives restores via the adapters' log archives, so
+        # the comparator sees every lineage, not just the final one
+        print(f"STEP {json.dumps({'idx': idx, 'orig': orig, 'lin': self.lineage, 'kind': kind, 'rc': rc})}",
+              file=sys.stderr, flush=True)
+
+    def _exec_log(self, idx, command, rc, out):
+        """Append one exec step's captured output to run/exec.log.
+        Open/append/close per entry: a persistent fd would be seen by criu
+        (restore validates backing-file sizes against dump time)."""
+        entry = (f"=== exec idx={idx} orig={self.steps[idx].get('orig')} "
+                 f"lineage={self.lineage} rc={rc} cmd={command[:160]}\n")
+        try:
+            with open(self.run_dir / "exec.log", "ab") as fh:
+                fh.write(entry.encode())
+                fh.write(out[-262144:])  # tail-capped; errors live at the end
+                if not out.endswith(b"\n"):
+                    fh.write(b"\n")
+        except OSError as e:
+            print(f"exec.log write failed: {e}", file=sys.stderr)
 
     def wait_go(self, verb, extra):
         self.verb_seq += 1
@@ -114,8 +145,11 @@ class Driver:
                     res = {"ok": True}
                     if len(parts) >= 3 and parts[2] != "-":
                         res["resume_step"] = int(parts[2])
-                    if len(parts) >= 4 and parts[3].startswith("fork:"):
-                        res["fork_len"] = int(parts[3].split(":")[1])
+                    for tok in parts[3:]:
+                        if tok.startswith("fork:"):
+                            res["fork_len"] = int(tok.split(":")[1])
+                        elif tok.startswith("lin:"):
+                            res["lineage"] = tok.split(":", 1)[1]
                     return res
 
     def step_think(self, s):
@@ -127,9 +161,11 @@ class Driver:
             ["bash", "-c", s["command"]],
             cwd=self.workspace,
             env=self.exec_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            # captured (was DEVNULL) into run/exec.log for rc forensics
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
+        self._exec_log(self.pc, s["command"], r.returncode, r.stdout)
         return r.returncode
 
     def step_write(self, s):
@@ -326,6 +362,9 @@ class Driver:
 
     def _child_main(self, idx, view, fork_len, fork_pc):
         import ctypes
+        tag = getattr(self, "fork_tag", "")
+        stem = f"child-{tag}-{idx}" if tag else f"child-{idx}"
+        self.lineage = stem
         if view:
             libc = ctypes.CDLL(None, use_errno=True)
             if libc.unshare(0x00020000) != 0:  # CLONE_NEWNS
@@ -338,6 +377,7 @@ class Driver:
         done = 0
         pc = fork_pc + 1
         while done < fork_len and pc < len(self.steps):
+            self.pc = pc  # step_exec records exec.log entries via self.pc
             s = self.steps[pc]
             kind = s["kind"]
             rc = 0
@@ -351,11 +391,10 @@ class Driver:
                      time.time(), 0.0, rc)
             done += 1
             pc += 1
-        tag = getattr(self, "fork_tag", "")
-        stem = f"child-{tag}-{idx}" if tag else f"child-{idx}"
         with open(self.run_dir / f"{stem}-log.csv", "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["idx", "kind", "detail", "started", "dur_s", "rc"])
+            w.writerow(["idx", "orig", "lineage", "kind", "detail",
+                        "started", "dur_s", "rc"])
             w.writerows(self.log_rows)
         # per-child workspace hash: proves every child started from the same
         # base. Exact path, not an rglob: on branchfs views the FUSE root
@@ -421,6 +460,10 @@ class Driver:
                     else None)
                 if resume is not None:
                     self.pc = resume
+                    # a rollback handler names the new lineage in the go
+                    # payload (restore1, restore2, ...); memory-restored
+                    # drivers otherwise can't tell their lineages apart
+                    self.lineage = res.get("lineage", self.lineage)
                     self.log(i, kind, detail, t0, time.time() - t0, rc)
                     continue
             elif kind == "probe":
@@ -482,7 +525,8 @@ def main():
 
     with open(run_dir / "steps-log.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["idx", "kind", "detail", "started", "dur_s", "rc"])
+        w.writerow(["idx", "orig", "lineage", "kind", "detail",
+                    "started", "dur_s", "rc"])
         w.writerows(driver.log_rows)
     print(f"driver done: {len(steps)} steps, rc={rc}")
     return rc

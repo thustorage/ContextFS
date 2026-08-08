@@ -361,7 +361,12 @@ class GitCriuAdapter:
             return {"verb": "rollback", "label": label, "latency_us": 0,
                     "status": "failed", "note": f"restore failed: {log[-300:]}"}
         go = self.run_dir / "run" / f"go-{seq_k}.json"
-        go.write_text(json.dumps({"ok": True, "resume_step": extra.get("resume_step")}))
+        self._restore_n = getattr(self, "_restore_n", 0) + 1
+        go.write_text(json.dumps({"ok": True,
+                                  "resume_step": extra.get("resume_step"),
+                                  # names the restored lineage for the rc
+                                  # comparator (restore1, restore2, ...)
+                                  "lineage": f"restore{self._restore_n}"}))
         t_restore = (time.perf_counter() - t0) * 1e6
         rss = self.driver_rss()
         m = {
@@ -388,7 +393,12 @@ class GitCriuAdapter:
         """Driver self-forks N children; per child one worktree per repo,
         all four covered paths bind-mounted from them in a private mount
         ns. The rootfs worktree materializes the conda env BY VALUE — that
-        per-child copy cost is the A4 fork-economics finding."""
+        per-child copy cost is the A4 fork-economics finding.
+
+        Latency note: covers worktree materialization only (dominant cost,
+        41–51 s); the children's suffix replay (~1–2 s) is measured
+        separately in post_verb as children_done_us — NOT included,
+        unlike the VM arms' block-until-done fork."""
         label = extra["label"]
         n = extra["n"]
         sha, sha_root = self.ckpt_sha[self.last_ckpt]

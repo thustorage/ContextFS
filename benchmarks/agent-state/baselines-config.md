@@ -97,7 +97,7 @@ Probe verdicts (full-suite reset, 2026-08-08): **all pass, both directions, file
 | rollback k | boot fresh FC from `snap-k.{vmstate,mem}` (`mem_backend File`) → driver parked at k's go-wait | post-fix warmup 0.89–0.94 s |
 | fork N=4 | N children boot from the same snapshot files **by reference** (no copy) | warmup store 0.1–3.1 MB/child |
 
-Probe verdicts (full-suite reset, 2026-08-08): **FAILS with a background writer active through the checkpoint** — a detached ticker writing every 0.5 s leaves the guest with dirty/in-flight virtiofs writes at the DEVICE_STATE commit, and the agentvfs writable layer then EIOs the next new-file create (`OSError errno 5`, nondeterministic checkpoint: c1-post in 2 runs, c3-post in 1; driver dies, cell errors). With tickers stripped but coverage probes kept (same creates, same points): 6/6 clean, both directions pass. Gate-note candidate for the fs-commit path (quiesce or drain guest writeback before DEVICE_STATE save).
+Probe verdicts (post-fix, 2026-08-08): with the store_dump read-only fix (§7a), reset 6/6 + fanout 4/4 clean **with the detached writer active through every checkpoint**, both probe directions pass. The pre-fix EIO failure mode and root cause are recorded in §7a. Full sweep numbers in §7b.
 
 ## 7. Fairness actions — LANDED 2026-08-08
 
@@ -106,10 +106,42 @@ Probe verdicts (full-suite reset, 2026-08-08): **FAILS with a background writer 
 3. ✅ **R-a resolved**: criu dumps now go to a host-dir bind mount (`cell/criu-images`) — same host disk the VM arms write snapshots to. Post-fix checkpoint latency unchanged within noise (dumps are only 7–21 MB).
 4. ✅ **R-b resolved**: agentenv checkpoint `store_bytes_delta` = host-side apparent-size walk of `/mnt/disk/agentenv/home/snapshot-store` + `snapshot-local-cache` before/after the snapshot POST. First real numbers: 242–504 MB per checkpoint.
 5. ✅ Bonus fix: docker-arm teardown now chowns `/testbed` + `/opt/miniconda3` too — pre-existing root-owned-dir leak that stranded multi-GB cell dirs is gone (verified: cells self-clean; also reclaimed the two stale cells incl. the Aug-7 one).
-6. Post-fix warmup sweep on the remaining shapes/arms still needed before budget freeze (branchfs numbers above are pre-envelope).
-7. **Guest-env alignment (landed 2026-08-08)**: guest-init.sh now exports `PATH=/opt/miniconda3/bin:$AGENTSTATE_CONDA_ENV:...`, sets `HOME=${HOME:-/root}` (kernel/initrd env leaves HOME unset — `git config --global` silently failed without it), and sets git `safe.directory /testbed`. Verified in-guest: git/conda/pip all functional. **Open for the sweep**: a few `source activate … pip list | grep` composite steps still return different rcs vs the container arms (2 vs 0 / 1 vs 0) — needs the lineage-aware rc comparator and possibly exec-output capture in the driver; settle before counted runs. Null adapter cannot service reset/fanout (no rollback semantics — hangs); the determinism reference for those shapes needs the docker-direct path.
+6. ✅ **Post-fix warmup sweep (2026-08-08)**: 12/15 cells clean on pytest-5631 — all verbs `ok`, both probe directions pass. agentenv-fc's 3 cells are pending (the AgentENV server was down mid-sweep — connection refused on :8000; re-run queued for its restart). Numbers in §7b.
+7. **Guest-env alignment (landed 2026-08-08)**: guest-init.sh now exports `PATH=/opt/miniconda3/bin:$AGENTSTATE_CONDA_ENV:...`, sets `HOME=${HOME:-/root}` (kernel/initrd env leaves HOME unset — `git config --global` silently failed without it), and sets git `safe.directory /testbed`. Verified in-guest: git/conda/pip all functional. **Open for the sweep**: a few `source activate … pip list | grep` composite steps still return different rcs vs the container arms (2 vs 0 / 1 vs 0) — needs the lineage-aware rc comparator and possibly exec-output capture in the driver; settle before counted runs. Null adapter cannot service reset/fanout (no rollback semantics — hangs); the determinism reference for those shapes needs the docker-direct path. **Resolved 2026-08-08** (comparator + exec.log landed): the composite-step divergence is gone at HEAD — with exec output captured, the sweep-era failures trace to guest-side output-write EIOs (`grep: write error: Input/output error`), a boot-state-dependent virtiofs/initrd anomaly under the old DEVNULL-capture driver, not a semantic step difference; current full reset on agentvfs-fc shows 0 cross-arm divergences vs the null reference, so `ACCEPTED_RC_DIVERGENCE` stays empty.
 8. **Gate chain env alignment (landed 2026-08-08)**: gate9d/gate9c pin `OUT="$P0"` when calling build-workbench-fixture.sh; the builder mkdirs `$OUT/blobs`; gate9d invokes sub-gates with env-scoped OUT/P0. Whole chain now runs with `OUT=/mnt/disk/tmp/p9d-gate P0=/mnt/disk/tmp/p0` (no /tmp). gate9d: 40/43 — d4_fc_set_exact + d4_qemu_unset_hazard_detected stale on kernel 7.0.0-28 (6.17-era O_DIRECT FUSE pinning assumptions; QEMU-unset no longer corrupts on 7.0 — a finding bounding the erratum), r4 pin raised 225→292. Stamps in the gate9d header.
 
 ## 7a. Bug found and fixed during probe bring-up (2026-08-08)
 
 **agentvfs-fc EIO under a live writer (fixed).** Symptom: with a detached background writer in the guest, the first post-checkpoint create/close failed EIO (3/3; clean without). Root cause: the adapter's checkpoint reads the fs root via `store_dump --list` on the **live** store; store_dump opened the pack store read-write, and its open-time `recover()` truncates `data.pack`/`meta.log` to the last fsynced prefix — racing the daemon's continuous appends (per-close flushes from open-per-write traffic), it cut records the daemon still referenced. Bisect: snapshot-only green; snapshot+store_dump red (memsnap exonerated); no-writer green. Fix: store_dump now opens with `ObjectStore::new_pack_read_only` (the never-truncating open the pack store already provided for exactly this case). Regression: `tests/pack_store.rs::store_dump_leaves_live_store_bytes_untouched` (red pre-fix). Verified: reset 6/6 + fanout 4/4 with all coverage/ticker probes both directions. Gate note: gate9d re-run deferred — host reboot to kernel 7.0.0-28 reset `/dev/userfaultfd` perms (gate prints the remedy); re-run before the matrix.
+
+## 7b. Warmup sweep results (2026-08-08, pytest-5631, all fixes in)
+
+Median per-verb latency (ms) and store delta (MB) per cell; raw data in `out/pytest-dev__pytest-5631.<arm>.<shape>/perop.csv`. Every verb status `ok`, 0 bad rows.
+
+| shape | arm | checkpoint ms | rollback ms | fork N=4 | store/ckpt MB |
+|---|---|---|---|---|---|
+| linear | git-criu | 604 (first cold: 5662) | — | — | 669 |
+| linear | branchfs-criu | 922 | — | — | 81 |
+| linear | deltabox-sim | 194 | — | — | 81 |
+| linear | agentvfs-fc | 859 | — | — | 529 |
+| fanout | git-criu | 3504 | — | 51.6 s, +8.35 GB | 681 |
+| fanout | branchfs-criu | 961 | — | 3.2 s, +74 MB | 81 |
+| fanout | deltabox-sim | 218 | — | 1.15 s, +75 MB | 81 |
+| fanout | agentenv-fc | 546 | — | 3.56 / 20.28 s (children to completion, note e), +395 / +39 MB | 564 |
+| fanout | agentvfs-fc | 1147 | — | 7.2–68.9 s (note b), +78 MB | 422 |
+| reset | git-criu | 1033 | 1778 | — | 669 |
+| reset | branchfs-criu | 974 | 1169 | — | 81 |
+| reset | deltabox-sim | 199 | 1079 | — | 81 |
+| reset | agentenv-fc | 466 | 402 | — | 369 |
+| reset | agentvfs-fc | 1036 | 938 | — | 521 |
+| linear | agentenv-fc | 534 | — | — | 544 |
+
+All 15/15 cells now complete (agentenv-fc ran 15:21–15:23 after the server restart; rc=0, fork children `probe_sha_match=true` 8/8).
+
+Observations feeding the budget freeze:
+
+a. **git-criu cold vs steady state**: first checkpoint ~5.7 s / ~650 MB (cold dump of /testbed + conda); steady state ~0.6–1.0 s. Its fanout fork materializes a full git worktree per child: 43–60 s and **8.35 GB** store delta — the A4 headline row.
+b. **agentvfs-fc fork spread is workload, not noise**: f1 7.2 s vs f2 68.9 s because the post-c2 suffix steps write ~40 MB/child (vs ~0.08 MB post-c1); children run concurrently so wall ≈ slowest child. Fanout budgets need either per-suffix values or a ≥ 90 s envelope.
+c. **Store accounting differs by substrate family**: agentvfs-fc/agentenv-fc checkpoint store (~420–530 MB) is guest-memory pages + fs layer; branchfs/deltabox store only fs deltas (~81 MB) because CRIU images (7–21 MB) ride the host bind mount (§7 item 3). Keep this split explicit in findings.csv — never equate "store" across families.
+d. **deltabox-sim is the latency floor on every verb** (simulation of the DeltaBox API cost, no real CRIU/VM) — it is the semantics/cost reference, not a performance competitor.
+e. **agentenv-fc fork accounting — FIXED 2026-08-08**: the fork verb now blocks until all N children are envd-ready, have replayed the suffix to completion, and pass the probe-hash check (agentvfs-fc semantics; the parent's go goes out only then). Post-fix numbers on pytest-5631: f1 3.56 s / f2 20.28 s (children-done bound; create API itself is 0.3–0.4 s), 8/8 `probe_sha_match`. Store: each child's writable overlaybd upper is walked host-side (`firecracker-work/agentenv-fc-*/overlaybd/upper.*`; sid→dir mapping recovered from the child's serial-log socket path — the runtime dirs are warm-pooled, so mtime/set-diff attribution races, measured). Per-child uppers: f1 4×98.6 MB (395 MB total), f2 4×9.7 MB (39 MB total); the fork's in-place snapshot (530/679 MB) is recorded separately as `fork_snapshot_bytes` — agentvfs-fc pays that cost at checkpoint time. CRIU arms' fork latency covers setup only (materialization/mounts) with `children_done_us` measured alongside — one-line notes stamped in each adapter. Checkpoint/rollback accounting *is* comparable across the VM arms (both full-guest snapshot store: agentenv 369–564 MB vs agentvfs 422–529 MB; agentenv rb 402 ms vs agentvfs 938 ms).

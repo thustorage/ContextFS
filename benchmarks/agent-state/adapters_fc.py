@@ -164,7 +164,7 @@ class FcAgentvfsAdapter:
         self.fifo_fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
         self._start_fc()
         self.fc("PUT", "/machine-config",
-                {"vcpu_count": 1, "mem_size_mib": 2048})
+                {"vcpu_count": 2, "mem_size_mib": 2048})
         self.fc("PUT", "/boot-source", {
             "kernel_image_path": str(FIX / "vmlinuz"),
             "initrd_path": str(FIX / "irfs.cpio.gz"),
@@ -245,6 +245,8 @@ class FcAgentvfsAdapter:
                     shutil.copy2(src, self.run_dir / "run" / f)
                 except OSError:
                     pass
+        from adapters_git import collect_coverage_probes
+        collect_coverage_probes(self.run_dir)
         shutil.rmtree(self.sandbox, ignore_errors=True)
 
     # ---------------------------------------------------------- verbs

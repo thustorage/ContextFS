@@ -16,6 +16,17 @@ Verb steps (injected into the annotated JSONL):
   {"kind":"verb","verb":"rollback","label":"c1","resume_step":17}
   {"kind":"probe","name":"atomicity-write","file":"...","bytes":N}
   {"kind":"probe","name":"atomicity-verify","file":"...","expect_file":"..."}
+  {"kind":"probe","name":"coverage-write","tag":"c1-pre"}
+  {"kind":"probe","name":"coverage-verify","tag":"c1-pre","expect":"present|absent"}
+  {"kind":"probe","name":"ticker-start","tag":"c1-pre"}
+  {"kind":"probe","name":"ticker-verify","tag":"c1-pre","expect":"alive|dead"}
+
+Coverage probes measure the acceptance criterion in both directions:
+pre-checkpoint files/processes must SURVIVE a rollback to their
+checkpoint; post-checkpoint ones must be GONE. "<label>-pre" material is
+written before the checkpoint, "<label>-post" right after it; the
+post-rollback verifies (reset shape) assert present/alive for pre and
+absent/dead for post.
 
 Usage: annotate.py <frozen.steps.jsonl> --shape linear|fanout|reset --out-dir D
 Writes D/annotated.jsonl (+ D/fork-<label>-suffix.jsonl for fanout forks).
@@ -57,10 +68,46 @@ def probe_verify(tag):
             "file": PROBE_FILE, "tag": tag}
 
 
+def coverage_write(tag):
+    return {"kind": "probe", "name": "coverage-write", "tag": tag}
+
+
+def coverage_verify(tag, expect):
+    return {"kind": "probe", "name": "coverage-verify",
+            "tag": tag, "expect": expect}
+
+
+def ticker_start(tag):
+    return {"kind": "probe", "name": "ticker-start", "tag": tag}
+
+
+def ticker_verify(tag, expect):
+    return {"kind": "probe", "name": "ticker-verify",
+            "tag": tag, "expect": expect}
+
+
 def with_atomicity(steps, at_idx, label):
-    """checkpoint wrapped in the A1 probe: write immediately before, verify
-    after the next verb."""
-    return [probe_write(label), verb_checkpoint(label), probe_verify(label)]
+    """checkpoint wrapped in the A1 + coverage probes: writes immediately
+    before (survival material), verifies + post-checkpoint material after
+    (absence material, asserted by the post-rollback verifies)."""
+    return [probe_write(label),
+            coverage_write(f"{label}-pre"),
+            ticker_start(f"{label}-pre"),
+            verb_checkpoint(label),
+            probe_verify(label),
+            coverage_verify(f"{label}-pre", "present"),
+            coverage_write(f"{label}-post"),
+            ticker_start(f"{label}-post")]
+
+
+def rollback_verifies(label):
+    """Post-rollback assertions, both directions: pre-checkpoint state
+    survives (files present+intact, ticker alive+consistent);
+    post-checkpoint state is gone (files absent, ticker dead)."""
+    return [coverage_verify(f"{label}-pre", "present"),
+            coverage_verify(f"{label}-post", "absent"),
+            ticker_verify(f"{label}-pre", "alive"),
+            ticker_verify(f"{label}-post", "dead")]
 
 
 def annotate_linear(steps, n_checkpoints=5):
@@ -111,9 +158,11 @@ def annotate_reset(steps, n_checkpoints=3):
         out.append(s)
         if i > 0 and i % q == q - 1 and (i + 1) // q - 1 >= 1:
             k = (i + 1) // q - 1
-            # rollback to checkpoint c_k and replay quarter k+1 once
-            # rollback verb lands at len(out); replay resumes at len(out)+1
+            # rollback to checkpoint c_k and replay quarter k+1 once;
+            # resume_step lands on the post-rollback verifies (they run in
+            # the restored lineage), then the quarter replays
             out.append(verb_rollback(f"c{k}", resume_step=len(out) + 1))
+            out.extend(rollback_verifies(f"c{k}"))
             out.extend(steps[(k) * q : (k + 1) * q])
     return out
 

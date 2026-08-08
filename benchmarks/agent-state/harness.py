@@ -113,6 +113,8 @@ class NullAdapter:
     def teardown(self):
         if self.cname:
             sh(["docker", "rm", "-f", self.cname], check=False, capture_output=True)
+        from adapters_git import collect_coverage_probes
+        collect_coverage_probes(self.run_dir)
 
 
 ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,

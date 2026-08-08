@@ -31,6 +31,7 @@ TTL gotcha: sandboxes expire (timeout); every create/fork here sets 3600s
 and autoPause=false so cells don't die mid-run.
 """
 import json
+import os
 import re
 import subprocess
 import time
@@ -45,6 +46,22 @@ API_KEY = "agentstate"
 TTL = 3600          # sandbox lifetime, seconds (generous on purpose)
 MEM_MB = 2048
 GRUN = "/work/run"  # in-guest run dir (file-transport mailbox)
+# host-side snapshot store (A4): the API's diskSizeMB is the 64 GiB virtual
+# disk, not the snapshot delta, so checkpoint store cost is du'd here
+SNAP_STORES = [Path("/mnt/disk/agentenv/home/snapshot-store"),
+               Path("/mnt/disk/agentenv/home/snapshot-local-cache")]
+
+
+def snap_store_bytes():
+    total = 0
+    for store in SNAP_STORES:
+        for root, _, files in os.walk(store):
+            for f in files:
+                try:
+                    total += os.lstat(os.path.join(root, f)).st_size
+                except OSError:
+                    pass
+    return total
 
 
 def image_name(iid, arch="x86_64"):
@@ -262,6 +279,8 @@ class AgentenvFcAdapter:
             time.sleep(2)
 
     def teardown(self):
+        from adapters_git import collect_coverage_probes
+        collect_coverage_probes(self.run_dir)
         for sid in {self.sid, *(c["sid"] for c in self.children)}:
             if sid:
                 try:
@@ -277,6 +296,7 @@ class AgentenvFcAdapter:
 
     # ---------------------------------------------------------- verbs
     def _checkpoint(self, label, seq):
+        store_before = snap_store_bytes()
         t0 = time.perf_counter()
         info = api("POST", f"/sandboxes/{self.sid}/snapshots", {})
         t_snap = (time.perf_counter() - t0) * 1e6
@@ -289,9 +309,9 @@ class AgentenvFcAdapter:
             "verb": "checkpoint", "label": label,
             "latency_us": int(t_snap),
             "status": "ok", "snapshot": snap,
-            # SnapshotInfo.diskSizeMB is the sandbox's full virtual disk
-            # (64 GiB), not the snapshot delta — not a store cost, record 0
-            "store_bytes_delta": 0,
+            # API diskSizeMB is the 64 GiB virtual disk, not the delta —
+            # host-side apparent-size walk of the snapshot store instead
+            "store_bytes_delta": snap_store_bytes() - store_before,
             "rss_bytes_delta": 0,
         }
         self.detail.append(m)

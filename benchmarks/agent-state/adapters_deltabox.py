@@ -9,29 +9,38 @@ spec's "one orchestrator, three fs backends"): same privileged container
 adapters_branchfs.py; the fs half is DeltaFS-sim
 (baselines/deltabox-sim/overlay_backend.py), driven in-container over
 docker exec — overlay mounts must live in the container's mount
-namespace. /testbed is a symlink to the live overlay mount /deltafs/ws
-(base lower = the canonical rootfs testbed, bind-mounted read-only), so
-the backend's umount -l + mount --move switch is visible to the driver
-with no /testbed remount (the symlink re-resolves per lookup).
+namespace.
 
-  checkpoint k: driver quiescent at its atverb wait -> criu dump to tmpfs
-                (full dump per checkpoint — D6: cross-restore incremental
-                chains are off-label for stock criu) -> SIGSTOP driver ->
-                DeltaFS-sim layer switch (rename upper -> layers/k, fresh
-                upper, stage-mount, umount -l, mount --move) -> SIGCONT.
-                D7: the switch cannot overlap the dump (stock criu cannot
-                resolve an fd through a detached mount), so the checkpoint
-                total is dump+switch, never max(dump, switch).
-  rollback k:   SIGKILL driver -> DeltaFS-sim reassembles k's layer stack
-                (active upper discarded) -> criu restore (eager — D8) ->
-                the restored driver is parked at k's go-wait ->
+Full-fs coverage (acceptance 2026-08-08): one DeltaFS-sim stack per
+covered path — /testbed, /opt/miniconda3, /tmp, /root — each a backend
+root /deltafs/<key> with its base lower bind-mounted read-only (the
+canonical rootfs testbed / conda env), its live overlay at
+/deltafs/<key>/ws, and a symlink at the real path that re-resolves onto
+the new mount after every layer switch. This is MORE faithful to the
+paper than the /testbed-only arm was: DeltaFS versions the whole guest
+root. The coupled checkpoint switches all four stacks; rollback
+reassembles all.
+
+  checkpoint k: driver quiescent at its atverb wait -> criu dump to the
+                host-disk bind (full dump per checkpoint — D6: cross-
+                restore incremental chains are off-label for stock criu)
+                -> SIGSTOP driver -> per-stack layer switch (rename
+                upper -> layers/k, fresh upper, stage-mount, umount -l,
+                mount --move) -> SIGCONT. D7: the switch cannot overlap
+                the dump (stock criu cannot resolve an fd through a
+                detached mount), so the checkpoint total is dump+switches,
+                never max(dump, switch).
+  rollback k:   SIGKILL driver -> per-stack reassembly of k's layer
+                stack (active uppers discarded) -> criu restore (eager —
+                D8) -> the restored driver is parked at k's go-wait ->
                 go-<seq_k> posted with resume_step.
-  fork N:       Topology A — per-child private fresh upper over the last
-                checkpoint's shared frozen stack (fork_attach); the driver
-                self-forks onto each view (private mount ns, bind at
-                /testbed), replays the suffix slice, drops child markers.
+  fork N:       Topology A per stack — per-child private fresh upper
+                over the last checkpoint's shared frozen stack
+                (fork_attach); the driver self-forks and bind-mounts all
+                four views (private mount ns), replays the suffix slice,
+                drops child markers.
 
-New deviations on the real replay driver (beyond the sim spec's D1-D8):
+Deviations on the real replay driver (sim spec's D1-D8 plus):
 
   D9 template pool / async-warm cannot-express: the paper's fast restore
      (fork from the frozen template) and the §4.2.2 CoW pre-pay need the
@@ -42,15 +51,22 @@ New deviations on the real replay driver (beyond the sim spec's D1-D8):
   D10 fanout children fork from the ACTIVE driver at the fork verb (child
      memory = live state) instead of the checkpoint's frozen template;
      the fs half is unchanged Topology A. Between checkpoint and fork the
-     annotation runs only the A1 verify probe, so the fs states agree.
+     annotation runs only probe steps, so the fs states agree.
+  D11 detached background writers (the runtime probe's tickers, and any
+     agent `cmd &`) outlive every rollback; because they append
+     open-per-write, their post-switch writes land in the ACTIVE upper
+     (the D2 frozen-layer sweep stays clean) and the memory↔fs skew
+     shows up as counter gaps in the visible file instead. The D2 sweep
+     runs at teardown into run/d2-sweep.json (per stack).
 
-Driver cwd stays on /work (never on the overlay): a cwd on the workspace
-would pin a detached mount generation across a switch and fail the NEXT
-criu dump (D7's can't-lookup-mount on the cwd reference). store_bytes_delta
-= criu image dir bytes + DeltaFS-sim storage_bytes() (uppers + frozen
-layers + fork uppers; the base lower is excluded, matching the sim's
+Driver cwd stays on /work (never on a covered path): a cwd on a versioned
+mount would pin a detached generation across a switch and fail the NEXT
+criu dump (D7's can't-lookup-mount on the cwd reference). Same rule for
+the tickers (cwd=/). store_bytes_delta = criu image dir bytes + the sum
+of DeltaFS-sim storage_bytes() over the four stacks (uppers + frozen
+layers + fork uppers; base lowers excluded, matching the sim's
 mutable-store definition). The D2 frozen-layer sweep runs at teardown
-into run/d2-sweep.json.
+into run/d2-sweep.json (per stack).
 """
 import json
 import os
@@ -66,8 +82,17 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 OVERLAY_PY = REPO / "baselines/deltabox-sim/overlay_backend.py"
 
-DROOT = "/deltafs"        # in-container backend root (bind, same cell dir)
-DSRC = "/deltafs-src"     # in-container ro bind of the canonical testbed
+DROOT = "/deltafs"        # in-container backend roots (bind, same cell dir)
+DSRC = "/deltafs-src"     # in-container ro binds of the canonical trees
+
+# covered path -> stack key; backend root /deltafs/<key>, live view at
+# /deltafs/<key>/ws, symlinked from the real path
+COVERED_STACKS = {
+    "/testbed": "testbed",
+    "/opt/miniconda3": "conda",
+    "/tmp": "tmp",
+    "/root": "root",
+}
 
 
 def sh(cmd, check=True, **kw):
@@ -82,19 +107,20 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         self.cname = f"agentstate-deltabox-{os.getpid()}"
 
     # ---------------------------------------------------------- helpers
-    def _backend_call(self, method, *args):
+    def _backend_call(self, stack, method, *args):
         """Run one OverlayBackend method in-container; returns its JSON
         result. Each call reopens the backend from its index.json; the
         mounts persist in the container's mount namespace."""
+        root = f"{DROOT}/{stack}"
         code = ("import sys, json; sys.path.insert(0, '/opt/dbsim'); "
                 "from overlay_backend import OverlayBackend; "
-                f"b = OverlayBackend({DROOT!r}); "
+                f"b = OverlayBackend({root!r}); "
                 f"print(json.dumps(b.{method}(*{list(args)!r})))")
         return json.loads(self.dexec_out(["python3", "-c", code]))
 
-    def _store_bytes(self):
-        return self._backend_call("storage_bytes") \
-            + self.dir_bytes("/criu-images")
+    def _fs_store_bytes(self):
+        return sum(self._backend_call(key, "storage_bytes")
+                   for key in COVERED_STACKS.values())
 
     # ---------------------------------------------------------- harness API
     def prepare(self):
@@ -108,16 +134,20 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         shutil.copytree(root, cell, symlinks=True)
         self.cell = cell
         (cell / "deltafs").mkdir()
+        (cell / "criu-images").mkdir()
         envs = self.dexec_env_name(cell)
         self.env_path = f"/opt/miniconda3/envs/{envs}/bin"
         sh([
             "docker", "run", "-d", "--name", self.cname,
             "--init",                                 # tini as PID 1: reaps
             "--privileged", "--network", "none",
-            "--tmpfs", "/criu-images:rw,exec,size=2g",
-            "-v", f"{cell}/testbed:{DSRC}:ro",        # pristine base lower
+            # same envelope as the VM arms' guests (2 vCPU / 2 GiB, no swap)
+            "--memory=2g", "--memory-swap=2g", "--cpus=2",
+            # dumps go to host disk, like the VM arms' snapshots (was tmpfs)
+            "-v", f"{cell}/criu-images:/criu-images",
+            "-v", f"{cell}/testbed:{DSRC}/testbed:ro",
+            "-v", f"{cell}/opt/miniconda3:{DSRC}/conda:ro",
             "-v", f"{cell}/deltafs:{DROOT}",
-            "-v", f"{cell}/opt/miniconda3:/opt/miniconda3",
             "-v", f"{Path(self.cfg['mirror'])}:/mirror:ro",
             "-v", f"{self.run_dir}:/work",
             "--entrypoint", "sleep",
@@ -126,13 +156,22 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         sh(["docker", "cp", str(self.cfg["driver"]), f"{self.cname}:/work/replay_driver.py"])
         self.dexec(["mkdir", "-p", "/opt/dbsim"])
         sh(["docker", "cp", str(OVERLAY_PY), f"{self.cname}:/opt/dbsim/overlay_backend.py"])
-        # base lower is a symlink to the ro bind (no second copy of the
-        # testbed; DeltaFS never writes the base)
-        self.dexec(["ln", "-sfn", DSRC, f"{DROOT}/base"])
-        self._backend_call("storage_bytes")  # fresh init: mounts /deltafs/ws
-        # /testbed becomes the live view; the symlink re-resolves onto the
-        # new mount after every layer switch
-        self.dexec(["sh", "-c", f"rm -rf /testbed && ln -s {DROOT}/ws /testbed"])
+        # base lowers: symlinks to the ro binds for testbed/conda (no
+        # second copy; DeltaFS never writes the base); an empty dir for
+        # /tmp; a prepare-time capture of the image's /root
+        for key in ("testbed", "conda"):
+            self.dexec(["mkdir", "-p", f"{DROOT}/{key}"])
+            self.dexec(["ln", "-sfn", f"{DSRC}/{key}", f"{DROOT}/{key}/base"])
+        self.dexec(["sh", "-c",
+                    f"mkdir -p {DROOT}/tmp/base {DROOT}/root/base"
+                    f" && cp -a /root/. {DROOT}/root/base/"])
+        for key in COVERED_STACKS.values():
+            self._backend_call(key, "storage_bytes")  # fresh init: mounts ws
+        # real paths become symlinks to the live views (re-resolve onto
+        # the new mount after every layer switch); /root's image content
+        # was captured into its base above
+        for mp, key in COVERED_STACKS.items():
+            self.dexec(["sh", "-c", f"rm -rf {mp} && ln -s {DROOT}/{key}/ws {mp}"])
         # the base-lower files are host-owned, so in-container root needs
         # this (same as git-criu)
         self.dexec(["git", "config", "--global", "--add", "safe.directory", "/testbed"])
@@ -143,33 +182,45 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
             "docker", "exec", "-d", "-e", "AGENTSTATE_MIRROR=/mirror",
             "-e", f"AGENTSTATE_CONDA_ENV={self.env_path or ''}",
             self.cname, "sh", "-c",
-            # cwd on /work, never the overlay (see module docstring)
+            # cwd on /work, never a covered path (see module docstring);
+            # and the driver runs the ROOTFS python3: its interpreter
+            # mmaps must not sit on a versioned stack — after a layer
+            # switch they reference a detached generation and the NEXT
+            # criu dump fails with can't-lookup-mount (D7, measured on
+            # the fanout shape where no restore refreshes them). Steps
+            # still run the conda env via exec_env PATH.
             env_prefix + "cd /work && "
-            "python3 /work/replay_driver.py /work/annotated.jsonl "
+            "/usr/bin/python3 /work/replay_driver.py /work/annotated.jsonl "
             "--workspace /testbed --run-dir /work/run "
             f"--think-cap {self.cfg['think_cap']} "
             "> /work/run/driver.log 2>&1 & echo $! > /work/run/driver.pid",
         ])
 
     def teardown(self):
-        # D2 frozen-layer sweep (findings evidence) before the cell goes
+        from adapters_git import collect_coverage_probes
+        collect_coverage_probes(self.run_dir)
+        # D2 frozen-layer sweep per stack, before the cell goes
         try:
-            sweep = {l: self._backend_call("check_frozen", l)
-                     for l in self._backend_call("snapshot_labels")}
+            sweep = {}
+            for key in COVERED_STACKS.values():
+                sweep[key] = {l: self._backend_call(key, "check_frozen", l)
+                              for l in self._backend_call(key, "snapshot_labels")}
             (self.run_dir / "run").mkdir(exist_ok=True)
             (self.run_dir / "run" / "d2-sweep.json").write_text(json.dumps(sweep))
         except Exception:  # noqa: BLE001 — teardown is best-effort
             pass
         try:
-            # umount the workspace + detach forks first, else the chown
-            # below walks the live overlay view (copy-up storm)
-            self._backend_call("close")
+            # umount the workspaces + detach forks first, else the chown
+            # below walks the live overlay views (copy-up storm)
+            for key in COVERED_STACKS.values():
+                self._backend_call(key, "close")
         except Exception:  # noqa: BLE001
             pass
         # overlay workdirs contain mode-000 dirs: rmtree needs both the
         # ownership change and the permission bits
         self.dexec(["sh", "-c",
                     f"chown -R {os.getuid()}:{os.getgid()} /work {DROOT} /opt/miniconda3"
+                    f" /criu-images"
                     f" && chmod -R u+rwX {DROOT}"], check=False)
         sh(["docker", "rm", "-f", self.cname], check=False, capture_output=True)
         if getattr(self, "cell", None) and self.cell.exists():
@@ -177,80 +228,61 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
 
     # ---------------------------------------------------------- verbs
     def _fs_checkpoint(self, label):
-        """DeltaFS-sim layer switch with the driver re-stopped (D7: the
-        switch cannot overlap the dump on stock criu)."""
+        """Coupled per-stack layer switches with the driver re-stopped
+        (D7: the switch cannot overlap the dump on stock criu)."""
         pid = self.driver_pid()
         self.dexec(["kill", "-STOP", str(pid)])
         try:
-            return self._backend_call("checkpoint", label)
+            return sum(self._backend_call(key, "checkpoint", label)
+                       for key in COVERED_STACKS.values())
         finally:
             self.dexec(["kill", "-CONT", str(pid)])
 
     def _fs_rollback(self, label):
-        """DeltaFS-sim stack reassembly (O(1) metadata, active upper
-        discarded). Used by the inherited rollback protocol."""
-        return self._backend_call("rollback", label)
-
-    def _checkpoint(self, label, seq):
-        pid = self.driver_pid()
+        """Per-stack reassembly of k's stack (O(1) metadata, active
+        uppers discarded). Used by the inherited rollback protocol."""
         t0 = time.perf_counter()
-        self.dexec(["bash", "-c",
-                    f"rm -rf /criu-images/{label} && mkdir -p /criu-images/{label}"])
-        dump_rc = self.dexec([
-            "criu", "dump", "-t", str(pid), "-D", f"/criu-images/{label}",
-            "--track-mem", "--leave-running", "--shell-job",
-            "-o", "dump.log"], check=False).returncode
-        t_dump = (time.perf_counter() - t0) * 1e6
-        t_fs = self._fs_checkpoint(label)
-        self.ckpt_seq[label] = seq
-        self.last_ckpt = label
-        # criu validates open-fd backing-file sizes at restore; the driver
-        # appends to its log between dump and restore. Record the size;
-        # the inherited rollback truncates back.
-        log = self.run_dir / "run" / "driver.log"
-        self.ckpt_log_size = getattr(self, "ckpt_log_size", {})
-        self.ckpt_log_size[label] = log.stat().st_size if log.exists() else 0
-        m = {
-            "verb": "checkpoint", "label": label,
-            "latency_us": int(t_dump + t_fs),
-            "dump_us": int(t_dump), "fs_us": int(t_fs),
-            "status": "ok" if dump_rc == 0 else "failed",
-            "store_bytes_delta": self._store_bytes(),
-        }
-        self.detail.append(m)
-        return m
+        for key in COVERED_STACKS.values():
+            self._backend_call(key, "rollback", label)
+        return (time.perf_counter() - t0) * 1e6
 
-    # _rollback is inherited from BranchfsCriuAdapter and is fully generic:
-    # kill driver -> self._fs_rollback(label) (the hook above) -> log
-    # archive/truncate -> criu restore (eager) -> go-<seq_k> + resume_step.
+    # _checkpoint/_rollback are inherited from GitCriuAdapter via
+    # BranchfsCriuAdapter: the shared skeleton calls the _fs_* hooks
+    # above; the criu dump/restore protocol is identical.
 
     # ---------------------------------------------------------- fork
     def _fork(self, extra):
-        """Topology A on the real driver: per-child private upper over the
-        last checkpoint's shared frozen stack; the driver self-forks onto
-        each view (D10: active-driver fork instead of template fork)."""
+        """Topology A per stack: per-child private upper over the last
+        checkpoint's shared frozen stacks; the driver self-forks and
+        bind-mounts all four views (D10: active-driver fork instead of
+        template fork)."""
         label = extra["label"]
         n = extra["n"]
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
                     else 12)
         t0 = time.perf_counter()
-        views = [self._backend_call("fork_attach", self.last_ckpt, f"{label}-c{i}")
-                 for i in range(1, n + 1)]
+        views = []
+        for i in range(1, n + 1):
+            cid = f"{label}-c{i}"
+            views.append({mp: self._backend_call(key, "fork_attach",
+                                                 self.last_ckpt, cid)
+                          for mp, key in COVERED_STACKS.items()})
         t_setup = (time.perf_counter() - t0) * 1e6
         m = {
             "verb": "fork", "label": label, "n": n,
             "latency_us": int(t_setup),
             "status": "ok",
             "_respond": {"fork_children": n, "fork_len": fork_len,
-                         "child_views": views, "fork_label": label},
+                         "child_views": views, "fork_label": label,
+                         "cov_tag": self.last_ckpt},
         }
         self.detail.append(m)
         return m
 
     def post_verb(self, req, m):
         """Collect child markers after the go, then drop the per-child
-        uppers (fork_detach)."""
+        uppers (fork_detach per stack)."""
         if req["verb"] != "fork":
             return
         import json as _json
@@ -271,10 +303,14 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         m["children"] = markers
         if last_done is not None:
             m["children_done_us"] = int((last_done - t0) * 1e6)
-        m["store_bytes_delta"] = self._store_bytes()
-        m["status"] = "ok" if markers and len(markers) == n else "failed"
+        m["store_bytes_delta"] = self._fs_store_bytes()
+        if markers and len(markers) == n:
+            m["status"] = "ok"
+        else:
+            m["status"] = "failed"
         for i in range(1, n + 1):
-            try:
-                self._backend_call("fork_detach", f"{m['label']}-c{i}")
-            except Exception:  # noqa: BLE001 — child cleanup is best-effort
-                pass
+            for key in COVERED_STACKS.values():
+                try:
+                    self._backend_call(key, "fork_detach", f"{m['label']}-c{i}")
+                except Exception:  # noqa: BLE001 — child cleanup is best-effort
+                    pass

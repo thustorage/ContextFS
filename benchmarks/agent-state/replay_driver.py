@@ -16,7 +16,20 @@ steps deterministically:
            rewinds its pc and replays from there.
   probe  — atomicity-write: create file with deterministic bytes and hold
            the fd open; atomicity-verify: after a restore, read through
-           the held fd and a fresh open, compare (A1 shape, Gate 6 style)
+           the held fd and a fresh open, compare (A1 shape, Gate 6 style).
+           coverage-write/verify: deterministic bytes at one file per
+           covered path (/tmp, the conda env, /root); verify checks
+           presence+bytes (survival) or absence (the post-checkpoint
+           direction — catches state that escapes a scoped restore).
+           ticker-start/verify: a DETACHED background ticker (setsid +
+           wrapper exit → reparented to init, outside the driver's
+           process tree — what an agent's `cmd &` produces; a direct
+           child would be captured by criu's tree dump and restored,
+           which is NOT what the runtime probe measures). verify checks
+           the process (pgrep) and the logfile (present/sequential/
+           growing) against the expectation. All probes print structured
+           COVERAGE-PROBE lines to stderr; pass/fail interpretation is
+           the adapter's, per arm.
 
 Per-step log to run/steps-log.csv: idx,kind,detail,started,dur_s,rc
 """
@@ -46,6 +59,11 @@ class Driver:
         self.verb_seq = 0
         self.probe_fds = {}
         self.probe_expect = {}
+        # conda env root (for the coverage marker inside the env)
+        conda_bin = os.environ.get("AGENTSTATE_CONDA_ENV") \
+            or "/opt/miniconda3/envs/testbed/bin"
+        self.conda_root = str(Path(conda_bin).parent) \
+            if conda_bin.endswith("/bin") else conda_bin
 
     def log(self, idx, kind, detail, started, dur, rc):
         self.log_rows.append(
@@ -190,14 +208,113 @@ class Driver:
             return 5
         return 0
 
+    # ------------------------------------------------- coverage probes
+    # One deterministic file per covered path (/tmp, conda env, /root).
+    # Expected bytes derive from (tag, path) only — no driver memory, so a
+    # restored lineage can verify state it never saw written.
+    def _cov_files(self, tag):
+        return [f"/tmp/agentstate-cov-{tag}.bin",
+                f"{self.conda_root}/agentstate-cov-{tag}.marker",
+                f"/root/agentstate-cov-{tag}.marker"]
+
+    @staticmethod
+    def _cov_bytes(tag, path):
+        unit = hashlib.sha256(f"{tag}:{path}".encode()).hexdigest().encode() + b"\n"
+        return (unit * (1024 // len(unit) + 1))[:1024]
+
+    def _cov_emit(self, name, tag, **kw):
+        print(f"COVERAGE-PROBE {json.dumps({'name': name, 'tag': tag, **kw})}",
+              file=sys.stderr)
+
+    def probe_coverage_write(self, s):
+        tag = s["tag"]
+        files = []
+        for p in self._cov_files(tag):
+            q = Path(p)
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_bytes(self._cov_bytes(tag, p))
+            files.append(p)
+        self._cov_emit("coverage-write", tag, files=files, ok=True)
+        return 0
+
+    def probe_coverage_verify(self, s):
+        tag, expect = s["tag"], s["expect"]
+        bad = 0
+        for p in self._cov_files(tag):
+            q = Path(p)
+            if expect == "present":
+                ok = q.exists() and q.read_bytes() == self._cov_bytes(tag, p)
+                observed = ("ok" if ok else
+                            "absent" if not q.exists() else "wrong-bytes")
+            else:  # absent
+                ok = not q.exists()
+                observed = "absent" if ok else "present"
+            bad += 0 if ok else 1
+            self._cov_emit("coverage-verify", tag, path=p, expect=expect,
+                           observed=observed, ok=ok)
+        return 0 if bad == 0 else 2
+
+    # --------------------------------------------------- runtime probes
+    def probe_ticker_start(self, s):
+        """Spawn a DETACHED ticker appending a counter line every 0.5s.
+        The wrapper exits at once; setsid + orphaning reparent the ticker
+        to init — outside the driver's process tree, so a criu dump of the
+        driver does NOT capture it (the honest `cmd &` case; a direct
+        child would be dumped and restored)."""
+        tag = s["tag"]
+        log = f"/tmp/agentstate-ticker-{tag}.log"
+        subprocess.run(
+            ["bash", "-c",
+             # `;` not `&&`: only the setsid ticker is backgrounded — the
+             # log file exists before this step returns
+             f": > {log}; setsid bash -c 'i=0; while :; do"
+             f" echo $i >> {log}; i=$((i+1)); sleep 0.5; done'"
+             f" </dev/null >/dev/null 2>&1 &"],
+            cwd="/", check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._cov_emit("ticker-start", tag, log=log, ok=True)
+        return 0
+
+    def probe_ticker_verify(self, s):
+        """expect=alive: process present AND log present, sequential from 0,
+        and still growing (a live writer to a detached inode — fs rolled
+        back under a surviving process — shows as present-but-static; a
+        counter jump shows the process outlived the state).
+        expect=dead: process gone AND log gone."""
+        tag, expect = s["tag"], s["expect"]
+        log = f"/tmp/agentstate-ticker-{tag}.log"
+        proc = subprocess.run(
+            ["pgrep", "-f", f"[a]gentstate-ticker-{tag}[.]log"],
+            capture_output=True).returncode == 0
+        p = Path(log)
+        lines = p.read_text().splitlines() if p.exists() else None
+        seq = lines is not None and lines == [str(i) for i in range(len(lines))]
+        growing = None
+        if expect == "alive" and proc and lines is not None:
+            n0 = len(lines)
+            time.sleep(1.2)
+            growing = len(p.read_text().splitlines()) > n0
+        if expect == "alive":
+            ok = proc and lines is not None and seq and bool(growing)
+        else:
+            ok = (not proc) and lines is None
+        self._cov_emit("ticker-verify", tag, expect=expect, proc=proc,
+                       file=("absent" if lines is None else
+                             f"{len(lines)}L seq={seq} growing={growing}"),
+                       ok=ok)
+        return 0 if ok else 2
+
     def _fork_children(self, res, fork_pc):
         """CRIU-baseline fork: self-fork N children, each on its own fs
-        view (bind-mounted at /testbed in a private mount namespace),
-        replaying fork_len steps then exiting. go payload:
-        {"fork_children": N, "fork_len": L, "child_views": [path, ...]}"""
+        view (private mount namespace), replaying fork_len steps then
+        exiting. go payload: {"fork_children": N, "fork_len": L,
+        "child_views": [view, ...], "fork_label": ..., "cov_tag": ...}.
+        A view is either a path str (bound at /testbed, legacy) or a
+        {target: source} dict bound per entry (full-fs coverage)."""
         n = res["fork_children"]
         views = res.get("child_views", [])
         self.fork_tag = res.get("fork_label", "")
+        self.fork_cov_tag = res.get("cov_tag", "")
         for idx in range(n):
             pid = os.fork()
             if pid == 0:
@@ -215,7 +332,9 @@ class Driver:
                 print(f"child {idx}: unshare failed errno={ctypes.get_errno()}",
                       file=sys.stderr)
             else:
-                subprocess.run(["mount", "--bind", view, "/testbed"], check=False)
+                binds = view.items() if isinstance(view, dict) else [("/testbed", view)]
+                for target, src in binds:
+                    subprocess.run(["mount", "--bind", src, target], check=False)
         done = 0
         pc = fork_pc + 1
         while done < fork_len and pc < len(self.steps):
@@ -238,12 +357,26 @@ class Driver:
             w = csv.writer(f)
             w.writerow(["idx", "kind", "detail", "started", "dur_s", "rc"])
             w.writerows(self.log_rows)
-        # per-child workspace hash: proves every child started from the same base
+        # per-child workspace hash: proves every child started from the same
+        # base. Exact path, not an rglob: on branchfs views the FUSE root
+        # exposes @<branch> selector dirs, and an rglob would sum every
+        # branch's copy of the probe file (measured: it did).
         h = hashlib.sha256()
-        for p in sorted(Path("/testbed").rglob("agentstate-probe.bin")):
-            h.update(p.read_bytes())
+        probe = Path("/testbed/agentstate-probe.bin")
+        if probe.exists():
+            h.update(probe.read_bytes())
+        # coverage inheritance: hash the pre-checkpoint coverage files the
+        # child can see (absent paths recorded as null)
+        cov = {}
+        cov_tag = getattr(self, "fork_cov_tag", "")
+        if cov_tag:
+            for p in self._cov_files(f"{cov_tag}-pre"):
+                q = Path(p)
+                cov[p] = hashlib.sha256(q.read_bytes()).hexdigest()[:12] \
+                    if q.exists() else None
         (self.run_dir / f"{stem}.json").write_text(json.dumps(
-            {"idx": idx, "view": view, "steps": done, "probe_sha": h.hexdigest()}))
+            {"idx": idx, "view": view, "steps": done, "probe_sha": h.hexdigest(),
+             "cov": cov}))
 
     def run(self):
         while self.pc < len(self.steps):
@@ -295,6 +428,14 @@ class Driver:
                     rc = self.probe_atomicity_write(s)
                 elif s["name"] == "atomicity-verify":
                     rc = self.probe_atomicity_verify(s)
+                elif s["name"] == "coverage-write":
+                    rc = self.probe_coverage_write(s)
+                elif s["name"] == "coverage-verify":
+                    rc = self.probe_coverage_verify(s)
+                elif s["name"] == "ticker-start":
+                    rc = self.probe_ticker_start(s)
+                elif s["name"] == "ticker-verify":
+                    rc = self.probe_ticker_verify(s)
                 detail = s["name"]
             else:
                 rc = 4

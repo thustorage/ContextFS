@@ -239,10 +239,13 @@ class OverlayBackend:
     # ------------------------------------------------------------- misc
 
     def storage_bytes(self):
-        """Physical bytes of the mutable store (excludes base/)."""
+        """Physical bytes of the mutable store (excludes base/).
+        -x: never descend into the mounted views (forks/<cid>/ws is a
+        live overlay mount; walking it would count the shared base tree
+        once per child — measured on the agent-state harness fanout arm)."""
         total = 0
         for sub in ("upper", "layers", "forks"):
-            p = subprocess.run(["/usr/bin/du", "-sb", os.path.join(self.root, sub)],
+            p = subprocess.run(["/usr/bin/du", "-sbx", os.path.join(self.root, sub)],
                                capture_output=True, text=True)
             if p.returncode == 0:
                 total += int(p.stdout.split()[0])

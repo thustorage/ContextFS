@@ -1,25 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """git worktree + CRIU baseline adapter (process-level, no template pool).
 
-The "compose stock tools" baseline: fs state via git commits on the
-/testbed repo, process state via stock CRIU 4.1.1 dumps of the replay
-driver. Runs inside agentstate-criu:questing with the canonical rootfs
-bind-mounted; replay is network-off against the mirror.
+The "compose stock tools" baseline: fs state via git commits, process
+state via stock CRIU 4.1.1 dumps of the replay driver. Runs inside
+agentstate-criu:questing with the canonical rootfs bind-mounted; replay
+is network-off against the mirror.
 
-  checkpoint k: driver quiescent (atverb) → criu dump onto tmpfs
-                (incremental chain, --leave-running) + git add -A /
-                git commit → label = sha. Both walls measured separately —
-                this baseline has no async masking (that is DeltaCR's
-                differentiator), the pairing glue is built here and its
-                cost is the finding (A1).
-  rollback k:   SIGKILL driver → git reset --hard sha + git clean -fdx →
+Full-fs coverage (acceptance 2026-08-08): the covered mutable scope is
+/testbed, /opt/miniconda3, /tmp, /root (/var excluded as infra noise —
+the coverage boundary is itself a findings row). TWO repos:
+  - /testbed's own SWE-bench repo (as before) — it cannot join the /
+    repo because git would add an embedded repo as a gitlink, and the
+    trajectory's own `git log/diff` steps need it intact;
+  - a repo at / covering /opt/miniconda3 + /tmp + /root via
+    .git/info/exclude (/* + negations; git never descends /proc, /sys,
+    /criu-images, /work, /mirror). `git clean` on it is -fd WITHOUT -x:
+    ignored == excluded == protected.
+
+  checkpoint k: driver quiescent (atverb) → criu dump onto host-disk
+                bind (--leave-running) + git add -A / commit in BOTH
+                repos → label = (sha, sha_root). The per-checkpoint
+                add cost over the 1.6 GB conda env is the pairing-glue
+                finding and lands in the fs_us split.
+  rollback k:   SIGKILL driver → git reset --hard + clean in both repos →
                 criu restore (eager; deltabox-sim D8 convention) → the
                 restored driver is parked at checkpoint k's go-wait →
-                go-<seq_k> posted → it replays from there (memory and fs
-                both at the checkpoint instant — the A1 pairing).
-  fork N:       v1 stamps cannot-express (pid/mount-namespace child work
-                is the follow-up; git worktree children alone do not
-                inherit memory).
+                go-<seq_k> posted → it replays from there.
+  fork N:       per child: one worktree per repo; the driver self-forks
+                and bind-mounts all four covered paths from the worktrees
+                (private mount ns). Full-scope worktrees are BY-VALUE
+                (conda copied per child) — the A4 fork-economics finding.
 
 Store/RSS deltas: dump-dir bytes, .git bytes after commit, driver RSS.
 """
@@ -46,6 +56,36 @@ def image_name(iid, arch="x86_64"):
     return f"swebench/sweb.eval.{arch}.{iid.lower().replace('__', '_1776_')}:latest"
 
 
+# covered mutable scope for the full-fs arms (findings note: /var is
+# excluded as infra noise — the coverage boundary is itself a finding)
+COVERED = ["/testbed", "/opt/miniconda3", "/tmp", "/root"]
+
+
+def collect_coverage_probes(run_dir):
+    """Parse COVERAGE-PROBE lines from every driver log under run/ into
+    run/coverage-probes.json (restored lineages leave their prints in the
+    per-rollback archived logs). Adapters call this in teardown."""
+    import glob
+    rows = []
+    for log in sorted(glob.glob(str(Path(run_dir) / "run" / "*.log"))):
+        try:
+            with open(log, errors="replace") as fh:
+                for line in fh:
+                    if "COVERAGE-PROBE " in line:
+                        try:
+                            d = json.loads(line.split("COVERAGE-PROBE ", 1)[1])
+                        except json.JSONDecodeError:
+                            continue
+                        d["log"] = os.path.basename(log)
+                        rows.append(d)
+        except OSError:
+            continue
+    if rows:
+        (Path(run_dir) / "run" / "coverage-probes.json").write_text(
+            json.dumps(rows, indent=1) + "\n")
+    return rows
+
+
 class GitCriuAdapter:
     name = "git-criu"
 
@@ -68,9 +108,9 @@ class GitCriuAdapter:
     def driver_pid(self):
         return int((self.run_dir / "run" / "driver.pid").read_text().strip())
 
-    def git(self, *args, wall=False):
+    def git(self, *args, wall=False, repo="/testbed"):
         t0 = time.perf_counter()
-        self.dexec(["git", "-C", "/testbed", "-c", "user.email=a@b",
+        self.dexec(["git", "-C", repo, "-c", "user.email=a@b",
                     "-c", "user.name=traj"] + list(args))
         return (time.perf_counter() - t0) * 1e6 if wall else None
 
@@ -88,6 +128,7 @@ class GitCriuAdapter:
             shutil.rmtree(cell)
         shutil.copytree(root, cell, symlinks=True)
         self.cell = cell
+        (cell / "criu-images").mkdir()
         envs = self.dexec_env_name(cell)
         self.env_path = f"/opt/miniconda3/envs/{envs}/bin"
         sh([
@@ -95,7 +136,10 @@ class GitCriuAdapter:
             "--init",                                 # tini as PID 1: reaps
             # zombies — a killed driver must not pin pids for criu restore
             "--privileged", "--network", "none",
-            "--tmpfs", "/criu-images:rw,exec,size=2g",
+            # same envelope as the VM arms' guests (2 vCPU / 2 GiB, no swap)
+            "--memory=2g", "--memory-swap=2g", "--cpus=2",
+            # dumps go to host disk, like the VM arms' snapshots (was tmpfs)
+            "-v", f"{cell}/criu-images:/criu-images",
             "-v", f"{cell}/testbed:/testbed",
             "-v", f"{cell}/opt/miniconda3:/opt/miniconda3",
             "-v", f"{Path(self.cfg['mirror'])}:/mirror:ro",
@@ -106,6 +150,32 @@ class GitCriuAdapter:
         sh(["docker", "cp", str(self.cfg["driver"]), f"{self.cname}:/work/replay_driver.py"])
         # /testbed is bind-mounted from a host uid dir; container root needs this
         self.dexec(["git", "config", "--global", "--add", "safe.directory", "/testbed"])
+        self._init_root_repo()
+
+    def _init_root_repo(self):
+        """The / repo covers /opt/miniconda3 + /tmp + /root (/testbed keeps
+        its own repo — an embedded repo would be added as a gitlink).
+        Exclude prunes every other top-level dir, so git never descends
+        /proc, /sys, /criu-images, /work, /mirror. The initial add hashes
+        the whole conda env once, off the verb path; its cost is recorded.
+        """
+        self.dexec(["git", "-C", "/", "init", "-q"])
+        self.dexec_out(["sh", "-c",
+                        "cat > /.git/info/exclude <<'EOF'\n"
+                        "/*\n"
+                        "!/opt\n"
+                        "/opt/*\n"
+                        "!/opt/miniconda3\n"
+                        "!/tmp\n"
+                        "!/root\n"
+                        "EOF"])
+        t0 = time.perf_counter()
+        self.git("add", "-A", repo="/")
+        self.git("commit", "-q", "-m", "base", repo="/")
+        us = int((time.perf_counter() - t0) * 1e6)
+        (self.run_dir / "run").mkdir(exist_ok=True)
+        (self.run_dir / "run" / "prepare-notes.json").write_text(json.dumps(
+            {"root_repo_initial_add_us": us}))
 
     @staticmethod
     def dexec_env_name(cell):
@@ -161,13 +231,51 @@ class GitCriuAdapter:
             time.sleep(2)
 
     def teardown(self):
-        self.dexec(["chown", "-R", f"{os.getuid()}:{os.getgid()}", "/work"],
+        collect_coverage_probes(self.run_dir)
+        if os.environ.get("AGENTSTATE_KEEP_CELL"):
+            # debug knob: leave the container + cell for postmortem
+            return
+        self.dexec(["chown", "-R", f"{os.getuid()}:{os.getgid()}", "/work",
+                    "/criu-images", "/testbed", "/opt/miniconda3"],
                    check=False)
         sh(["docker", "rm", "-f", self.cname], check=False, capture_output=True)
         if getattr(self, "cell", None) and self.cell.exists():
             shutil.rmtree(self.cell, ignore_errors=True)
 
     # ---------------------------------------------------------- verbs
+    # fs hooks — overridden per arm (git repos / branchfs mounts /
+    # deltabox stacks); the CRIU + protocol skeleton is shared.
+    def _fs_checkpoint(self, label):
+        t1 = time.perf_counter()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", label, "--allow-empty")
+        sha = self.git_rev()
+        t_tb = (time.perf_counter() - t1) * 1e6
+        t2 = time.perf_counter()
+        # the / repo: /opt/miniconda3 + /tmp + /root — the conda add scan
+        # is the pairing-glue cost, kept in its own split
+        self.git("add", "-A", repo="/")
+        self.git("commit", "-q", "-m", label, "--allow-empty", repo="/")
+        sha_root = self.git_rev(repo="/")
+        self._fs_split = {"fs_testbed_us": int(t_tb),
+                          "fs_rootrepo_us": int((time.perf_counter() - t2) * 1e6)}
+        self.ckpt_sha[label] = (sha, sha_root)
+        return t_tb + self._fs_split["fs_rootrepo_us"]
+
+    def _fs_rollback(self, label):
+        sha, sha_root = self.ckpt_sha[label]
+        t0 = time.perf_counter()
+        self.git("reset", "--hard", "-q", sha)
+        self.git("clean", "-fdxq")
+        # the / repo: clean WITHOUT -x — ignored == excluded == protected
+        # (/proc, /sys, /criu-images, /work must survive the clean)
+        self.git("reset", "--hard", "-q", sha_root, repo="/")
+        self.git("clean", "-fdq", repo="/")
+        return (time.perf_counter() - t0) * 1e6
+
+    def _fs_store_bytes(self):
+        return self.dir_bytes("/testbed/.git") + self.dir_bytes("/.git")
+
     def _checkpoint(self, label, seq):
         pid = self.driver_pid()
         t0 = time.perf_counter()
@@ -178,13 +286,8 @@ class GitCriuAdapter:
             "--track-mem", "--leave-running", "--shell-job",
             "-o", "dump.log"], check=False).returncode
         t_dump = (time.perf_counter() - t0) * 1e6
-        t1 = time.perf_counter()
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", label, "--allow-empty")
-        sha = self.git_rev()
-        t_fs = (time.perf_counter() - t1) * 1e6
+        t_fs = self._fs_checkpoint(label)
         self.ckpt_seq[label] = seq
-        self.ckpt_sha[label] = sha
         self.last_ckpt = label
         # criu validates open-fd backing-file sizes at restore; the driver
         # appends to its log between dump and restore, so restore expects
@@ -196,24 +299,23 @@ class GitCriuAdapter:
             "verb": "checkpoint", "label": label,
             "latency_us": int(t_dump + t_fs),
             "dump_us": int(t_dump), "fs_us": int(t_fs),
+            **getattr(self, "_fs_split", {}),
             "status": "ok" if dump_rc == 0 else "failed",
             "store_bytes_delta": self.dir_bytes(f"/criu-images/{label}")
-            + self.dir_bytes("/testbed/.git"),
+            + self._fs_store_bytes(),
         }
         self.detail.append(m)
         return m
 
-    def git_rev(self):
-        return self.dexec_out(["git", "-C", "/testbed", "rev-parse", "HEAD"])
+    def git_rev(self, repo="/testbed"):
+        return self.dexec_out(["git", "-C", repo, "rev-parse", "HEAD"])
 
     def _rollback(self, label, extra):
-        sha = self.ckpt_sha[label]
         seq_k = self.ckpt_seq[label]
         t0 = time.perf_counter()
         self.dexec(["pkill", "-9", "-f", "replay_driver.py"], check=False)
         time.sleep(0.5)
-        self.git("reset", "--hard", "-q", sha)
-        self.git("clean", "-fdxq")
+        t_fs = self._fs_rollback(label)
         # criu refuses to restore an fd whose backing file changed size:
         # archive the log and truncate it back to its dump-time size.
         # The file is root-owned by the container driver — operate in-container.
@@ -221,7 +323,6 @@ class GitCriuAdapter:
                     f"cp /work/run/driver.log /work/run/driver-archived-{label}.log 2>/dev/null; "
                     f"truncate -s {self.ckpt_log_size.get(label, 0)} /work/run/driver.log"],
                    check=False)
-        t_fs = (time.perf_counter() - t0) * 1e6
         self.dexec(["mkdir", "-p", f"/criu-images/{label}/.restore"])
         sh([
             "docker", "exec", "-d", self.cname,
@@ -284,13 +385,13 @@ class GitCriuAdapter:
 
     # ---------------------------------------------------------- fork
     def _fork(self, extra):
-        """Driver self-forks N children, each on a git worktree of the
-        last checkpoint (bind-mounted at /testbed in a private mount ns).
-        Children replay fork_len steps and drop child-<i>.json markers;
-        the parent continues main concurrently."""
+        """Driver self-forks N children; per child one worktree per repo,
+        all four covered paths bind-mounted from them in a private mount
+        ns. The rootfs worktree materializes the conda env BY VALUE — that
+        per-child copy cost is the A4 fork-economics finding."""
         label = extra["label"]
         n = extra["n"]
-        sha = self.ckpt_sha[self.last_ckpt]
+        sha, sha_root = self.ckpt_sha[self.last_ckpt]
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
                     else 12)
@@ -298,18 +399,25 @@ class GitCriuAdapter:
         self.dexec(["mkdir", "-p", "/wts"])
         views = []
         for i in range(1, n + 1):
-            wt = f"/wts/{label}-c{i}"
+            base = f"/wts/{label}-c{i}"
             self.dexec(["git", "-C", "/testbed", "-c", "user.email=a@b",
                         "-c", "user.name=traj",
-                        "worktree", "add", "--detach", wt, sha])
-            views.append(wt)
+                        "worktree", "add", "--detach", f"{base}/tb", sha])
+            self.dexec(["git", "-C", "/", "-c", "user.email=a@b",
+                        "-c", "user.name=traj",
+                        "worktree", "add", "--detach", f"{base}/rootfs", sha_root])
+            views.append({"/testbed": f"{base}/tb",
+                          "/opt/miniconda3": f"{base}/rootfs/opt/miniconda3",
+                          "/tmp": f"{base}/rootfs/tmp",
+                          "/root": f"{base}/rootfs/root"})
         t_setup = (time.perf_counter() - t0) * 1e6
         m = {
             "verb": "fork", "label": label, "n": n,
             "latency_us": int(t_setup),
             "status": "ok",
             "_respond": {"fork_children": n, "fork_len": fork_len,
-                         "child_views": views, "fork_label": label},
+                         "child_views": views, "fork_label": label,
+                         "cov_tag": self.last_ckpt},
         }
         self.detail.append(m)
         self._fork_label = label
@@ -347,4 +455,5 @@ class GitCriuAdapter:
         else:
             m["status"] = "failed"
         self.dexec(["git", "-C", "/testbed", "worktree", "prune"], check=False)
+        self.dexec(["git", "-C", "/", "worktree", "prune"], check=False)
         self.dexec(["rm", "-rf", "/wts"], check=False)

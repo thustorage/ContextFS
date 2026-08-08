@@ -1,0 +1,109 @@
+# Agent-state baselines — per-baseline & per-operation configuration (REVIEW)
+
+Status: **fairness fixes landed 2026-08-08** (cgroup envelope, host-disk dumps, vCPU alignment, agentenv store du). Sources: `benchmarks/agent-state/adapters_{git,branchfs,deltabox,agentenv,fc}.py`
+and warmup cells on `pytest-dev__pytest-5631` (reset, 3 checkpoints + 3 rollbacks; fanout N=4), re-run after the fixes.
+
+## 0. Shared workload environment (identical across all five)
+
+| item | value |
+|---|---|
+| workload | frozen replay of `benchmarks/trajectory-gen/frozen/<iid>.steps.jsonl` (same `replay_driver.py`, same steps, think-cap 0) |
+| instance env | canonical SWE-bench image content (`/testbed` + `/opt/miniconda3`); identical bytes on all arms |
+| network | off; installs replay against the offline mirror (`--network none` / `allowInternetAccess:false` / FC guest has no NIC) |
+| state verbs | `checkpoint k`, `rollback k`, `fork N=4` at annotated points; checkpoints fire at quiescent go-waits (driver parked between steps) |
+| measurement | perop.csv: latency_us, store_bytes_delta, rss_bytes_delta per verb |
+
+## 1. Resource envelope (aligned)
+
+| arm | CPU | RAM | snapshot/dump target | captured at checkpoint (warmup) |
+|---|---|---|---|---|
+| git-criu | 2 (`--cpus=2`) | 2 GiB, no swap (`--memory=2g --memory-swap=2g`) | host disk (bind `cell/criu-images`) | CRIU dump ~21 MB |
+| branchfs-criu | 2 (same) | 2 GiB (same) | host disk (same) | CRIU dump 7.3–7.5 MB |
+| deltabox-sim | 2 (same) | 2 GiB (same) | host disk (same) | CRIU dump 7.7→22 MB |
+| agentenv-fc | 2 vCPU (server default) | 2048 MB guest | host disk (`snapshot-store/`) | diff snapshot 242–504 MB |
+| agentvfs-fc | 2 vCPU (`adapters_fc.py:167`, was 1) | 2048 MiB guest | host disk (sandbox dir) | vmstate+memsnap 183→488 MB |
+
+Captured-state asymmetry is architectural, not a config bug: at quiescent checkpoints the driver process tree is ~7–21 MB RSS while a VM snapshot covers the whole 2 GiB guest (both VM arms pay hundreds of MB of store for it). This **is** a finding — perop `store_bytes_delta` records it; the process tree is not inflated artificially.
+
+## 1a. Coverage boundary & probe suite (2026-08-08)
+
+**Covered mutable scope**: `/testbed`, `/opt/miniconda3`, `/tmp`, `/root` — identical across the three process-level arms and content-equivalent on the VM arms (whole guest). **`/var` is excluded as infra noise** — the coverage boundary is itself a findings row.
+
+**Probe suite** (`annotate.py` + `replay_driver.py`, arm-agnostic; verdicts land in `run/coverage-probes.json` via each adapter's teardown): around every checkpoint, deterministic files at `/tmp` + conda env + `/root` and a detached background ticker (`setsid` + orphaned — what an agent's `cmd &` produces) are written pre- and post-checkpoint; after each rollback the suite asserts both directions: pre material must survive (files byte-exact, ticker alive with counter consistent with the checkpoint instant) and post material must be gone (files absent, ticker dead).
+
+- **fs coverage**: all three CRIU arms pass both directions post-change; both VM arms pass.
+- **runtime coverage = VM-arms-only** (measured): on the CRIU arms the detached ticker is never in the dump tree and never killed at rollback — the pre-checkpoint ticker survives with its counter skewed past the checkpoint instant (git/deltabox: gap in the visible log; branchfs: echo-reopen resumes the restored file, occasionally passing by timing luck), and the post-checkpoint ticker survives and recreates its log within one tick. Expected and recorded per arm; the expectation flips only with a full-machine restore.
+- **agentvfs-fc hazard (measured)**: a background writer through the checkpoint window breaks the fs commit — see §6.
+
+## 2. git-criu
+
+**Substrate**: `docker run -d --init --privileged --network none --memory=2g --memory-swap=2g --cpus=2 -v cell/criu-images:/criu-images -v cell/testbed:/testbed -v cell/opt/miniconda3:/opt/miniconda3 agentstate-criu:questing` (criu 4.1.1; tini PID 1 reaps zombies; teardown chowns all bind sources so cells self-clean).
+
+**Coverage (full-fs, 2026-08-08)**: the covered mutable scope is `/testbed`, `/opt/miniconda3`, `/tmp`, `/root`. Two repos: the testbed's own SWE-bench repo (kept separate — an embedded repo added from a parent repo becomes a gitlink, and the trajectory's `git log/diff` steps need it), plus a repo at `/` whose `.git/info/exclude` is `/*` + negations for `/opt/miniconda3`, `/tmp`, `/root` (git never descends /proc, /sys, /criu-images, /work, /mirror; `clean` on it is `-fd` **without** -x — ignored == excluded == protected). Initial /-repo add at prepare: 15.5 s (1.6 GB conda env, one-time, off the verb path).
+
+| verb | mechanism | config |
+|---|---|---|
+| checkpoint k | driver quiescent at atverb → `criu dump -t PID -D /criu-images/k --track-mem --leave-running --shell-job` → `git add -A && git commit` in both repos | post-fullfs warmup 539–1235 ms (dump 100–196 ms; fs split: testbed 121–274 ms, /-repo 234–1014 ms — the conda add scan is the pairing-glue cost); store = dump + both .git dirs (644–669 MB cumulative) |
+| rollback k | SIGKILL driver → truncate driver.log to dump-time size → `git reset --hard` + `git clean` in both repos → `criu restore` (eager) → parked at k's go-wait → `go {resume_step}` | post-fullfs warmup 1.16–2.88 s (fs 0.37–1.42 s) |
+| fork N=4 | per child one worktree per repo; driver self-forks and binds all four covered paths from them (private mount ns) | post-fullfs warmup setup **41–51 s**, store ≈ **8.35 GB/fork** — by-value children (the conda env is materialized per child); the A4 fork-economics finding |
+
+Probe verdicts (reset, both directions): fs coverage present+absent **pass all**; runtime ticker probes **fail as designed** (pre-checkpoint ticker survives unmanaged — counter skew vs checkpoint instant; post-checkpoint ticker never dies and recreates its log within one tick).
+
+## 3. branchfs-criu
+
+Same container/CRIU half as git-criu; fs half is BranchFS (FUSE) over per-path content stores.
+
+**Coverage (full-fs, 2026-08-08)**: one store per covered path (`/work/branchfs-data/{testbed,conda,tmp,root}`) — a branchfs store keys to ONE base tree (`BranchManager.base_path`); the per-mount branch map + `.branchfs_ctl switch:<name>` would let several mountpoints show the same branch, but a branch versions only its own store's base, so four stores with group verbs. Bases re-bound ro at `/base-ro/<key>`; mounts at the real paths. `--passthrough` is NOT used: criu cannot re-open the dumped process's passthrough-FUSE fds via /proc (EIO — measured); plain FUSE dumps fine. The driver runs the rootfs python3: its interpreter pages must not be mmap'd from a mount whose branch switches under it (post-switch page-in kills the process — measured).
+
+| verb | mechanism | config |
+|---|---|---|
+| checkpoint k | same `criu dump` → per mount: `create <k> -p <current>` + `create work-<k> -p <k>` | post-fullfs warmup 907–975 ms (fs group 705–817 ms). NOTE: `-p <current>` is load-bearing — bare `create` forks **main** and silently drops everything written since the last checkpoint (measured; the pre-fullfs arm had this latent loss at c2/c3 — nothing measured it until the coverage probes) |
+| rollback k | kill driver → per mount `abort` (discards work-<k>, falls back to the frozen <k>) → same eager `criu restore` | post-fullfs warmup 1.11–1.23 s (fs 0.35–0.44 s) |
+| fork N=4 | per child per path: staging mount + child branch off the checkpoint branch; driver self-forks onto the 4 binds | warmup setup 3.8–4.6 s; store ≈ 73–75 MB mid-run, but every branch materializes a full base copy — **2.1 GB per branch on the conda store (25 GB total in one fanout cell)**: by-value across branches (the old 0.85 MB/child "by-reference" number was an artifact of the 18 MB testbed base) |
+
+Probe verdicts: fs coverage **passes both directions** after the `-p` fix; runtime tickers fail as designed (post never dead; "alive" passes only when the surviving writer's counter happens to align — echo-reopen appenders resume writing the restored file). Also measured: FUSE roots expose `@<branch>` selector dirs — fork children can read sibling/parent live branch state (isolation by convention).
+
+## 4. deltabox-sim
+
+Same container; one DeltaFS-sim stack per covered path (`/deltafs/{testbed,conda,tmp,root}`, base lowers ro-bound; real paths are symlinks to `/deltafs/<key>/ws`). Driver cwd is `/work` and the driver runs the rootfs python3 — interpreter mmaps must not sit on a versioned stack (post-switch the next criu dump fails can't-lookup-mount — measured on fanout where no restore refreshes them; D7 family). Deviations D1–D11 stamped (D9/D10 real-driver mappings; D11 = detached background writers).
+
+| verb | mechanism | config |
+|---|---|---|
+| checkpoint k | `criu dump` (full; D6) → SIGSTOP → per-stack layer switch (4× rename/fresh/mount-move) → SIGCONT | post-fullfs warmup 189–213 ms total (dump 149–163 ms; switches 33–50 ms) |
+| rollback k | SIGKILL → per-stack reassembly → eager `criu restore` (D8; fast path cannot-express = D9) | post-fullfs warmup 1.11–1.61 s (fs 0.29–0.35 s) |
+| fork N=4 | Topology A per stack: per-child private upper over each shared frozen stack; driver self-forks onto the 4 binds (D10) | post-fullfs warmup setup 1.13–1.19 s; store ≈ 73–77 MB/fork (du `-x` — plain `du` walks through child mounts and counts the shared base per child; fixed in overlay_backend.storage_bytes) |
+
+Probe verdicts: fs coverage **passes both directions**; runtime tickers fail as designed (pre: alive but counter skewed past the checkpoint instant; post: never dead). D2 sweep clean (open-per-write appenders never touch frozen layers).
+
+## 5. agentenv-fc
+
+**Substrate**: AgentENV `07933a6` server (root, host kernel **7.0.0-28** — 6.17.0-35 oopses in `ublk_init_queues`), Firecracker + overlaybd/ublk. `POST /sandboxes-cold {image: swebench/sweb.eval.x86_64.<iid>, timeout: 3600, memoryMB: 2048, autoPause: false, allowInternetAccess: false}` — vCPU unset → server default **2**.
+
+| verb | mechanism | config |
+|---|---|---|
+| checkpoint k | `POST /sandboxes/{id}/snapshots` — pause → seal overlaybd upper → diff-memsnap package → resume | post-fix warmup 307–537 ms; store = host-side du of `snapshot-store/` + `snapshot-local-cache/` before/after: **242–504 MB per checkpoint** (memory pages dominate) |
+| rollback k | **no rollback verb**: archive driver.log → `DELETE /sandboxes/{id}` → `POST /sandboxes {templateID: snapshotID, timeout: 3600, autoPause: false, allowInternetAccess: false}`; memory+disk resume at snapshot instant | post-fix warmup 334–416 ms (delete ~70 + create ~75 + envd-ready ~100 ms) |
+| fork N=4 | `POST /sandboxes/{id}/fork {count: 4, timeout: 3600}` — parent snapshotted in place once, N children boot from it | warmup API ~320–340 ms; children exec-ready <100 ms each |
+
+Probe verdicts (full-suite reset, 2026-08-08): **all pass, both directions, files and processes** — pre-checkpoint ticker resumes with its counter exactly at the checkpoint instant (memory↔fs paired); post-checkpoint ticker never exists after rollback. 6/6 verbs; checkpoint 283–483 ms, rollback 345–383 ms.
+
+## 6. agentvfs-fc (system under test)
+
+**Substrate**: Firecracker direct (`machine-config {vcpu_count: 2, mem_size_mib: 2048}`, vendored nydusd + writable CAS layer root, kernel+initrd fixture). In-guest driver over serial/file mailbox.
+
+| verb | mechanism | config |
+|---|---|---|
+| checkpoint k | FC snapshot (pause → `snap-k.vmstate` + `snap-k.mem` → resume) + memsnap split (manifest + fs root) | post-fix (2 vCPU) warmup total 0.98–1.42 s; store 188→518 MB cumulative (full-guest pages + CAS layer) |
+| rollback k | boot fresh FC from `snap-k.{vmstate,mem}` (`mem_backend File`) → driver parked at k's go-wait | post-fix warmup 0.89–0.94 s |
+| fork N=4 | N children boot from the same snapshot files **by reference** (no copy) | warmup store 0.1–3.1 MB/child |
+
+Probe verdicts (full-suite reset, 2026-08-08): **FAILS with a background writer active through the checkpoint** — a detached ticker writing every 0.5 s leaves the guest with dirty/in-flight virtiofs writes at the DEVICE_STATE commit, and the agentvfs writable layer then EIOs the next new-file create (`OSError errno 5`, nondeterministic checkpoint: c1-post in 2 runs, c3-post in 1; driver dies, cell errors). With tickers stripped but coverage probes kept (same creates, same points): 6/6 clean, both directions pass. Gate-note candidate for the fs-commit path (quiesce or drain guest writeback before DEVICE_STATE save).
+
+## 7. Fairness actions — LANDED 2026-08-08
+
+1. ✅ **C-grouped docker arms**: `--memory=2g --memory-swap=2g --cpus=2` on the `agentstate-criu:questing` container (`adapters_git.py` prepare; deltabox's own `docker run` updated too; branchfs inherits). All five arms now: 2 CPU / 2 GiB / no swap / no net.
+2. ✅ **agentvfs-fc vCPU 1→2** (`adapters_fc.py:167`); smoke 6/6 ok.
+3. ✅ **R-a resolved**: criu dumps now go to a host-dir bind mount (`cell/criu-images`) — same host disk the VM arms write snapshots to. Post-fix checkpoint latency unchanged within noise (dumps are only 7–21 MB).
+4. ✅ **R-b resolved**: agentenv checkpoint `store_bytes_delta` = host-side apparent-size walk of `/mnt/disk/agentenv/home/snapshot-store` + `snapshot-local-cache` before/after the snapshot POST. First real numbers: 242–504 MB per checkpoint.
+5. ✅ Bonus fix: docker-arm teardown now chowns `/testbed` + `/opt/miniconda3` too — pre-existing root-owned-dir leak that stranded multi-GB cell dirs is gone (verified: cells self-clean; also reclaimed the two stale cells incl. the Aug-7 one).
+6. Post-fix warmup sweep on the remaining shapes/arms still needed before budget freeze (branchfs numbers above are pre-envelope).

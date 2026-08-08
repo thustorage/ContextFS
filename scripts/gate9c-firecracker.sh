@@ -274,7 +274,9 @@ log "building firecracker (subshell cd: the tree's .cargo/config.toml redirects 
 ( cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" \
     cargo build >&2 )
 
-"$ROOT/scripts/build-workbench-fixture.sh" >&2
+# build the workbench fixture INTO $P0 (the builder's OUT default is /tmp/p0;
+# an ambient OUT from a caller's env would misplace it)
+OUT="$P0" "$ROOT/scripts/build-workbench-fixture.sh" >&2
 
 for f in "$P0/vmlinuz" "$P0/boot.rafs" "$P0/boot-workbench.rafs" "$P0/rootfs/p0fix/orig" \
          "$WORK/bench.tar" "$WORK/bin/exec_probe_v1" "$WORK/bin/exec_probe_v2" \

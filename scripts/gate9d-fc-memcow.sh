@@ -127,6 +127,22 @@
 # daemon/VMM command lines carrying $OUT .sock paths — never launcher
 # shells). Prints GATE9D_PASS/GATE9D_FAIL per check + a summary line;
 # exit 0 only when every check passes.
+#
+# Miscalibration stamps (dated, measured, check logic NOT retconned):
+#   2026-08-08, host kernel 6.17.0-35 -> 7.0.0-28 (the ublk_init_queues
+#   oops fix; see benchmarks/agent-state/baselines-config.md §7a context):
+#   40/43 with OUT/P0 under /mnt/disk/tmp. The three misses:
+#   - d4_fc_set_exact: backend-pages=0 (want >=5) — 7.0's O_DIRECT FUSE
+#     path no longer pins the user pages the way 6.17's fuse_direct_io
+#     did; the 6.17 pinning assumption in the D4 header text is stale.
+#   - d4_qemu_unset_hazard_detected: stock 9b shows NO corruption on 7.0
+#     (D4A_FILE_OK/D4_WB_INTACT) — the erratum the arm encodes is
+#     kernel-version-dependent; on 7.0 it is not reproducible.
+#   Both need a D4 re-budget for 7.0 (or a kernel-conditional expectation);
+#   left loud until then. FC machinery arms (d1/d2/d3/d5) all green on 7.0.
+#   - r4_cargo_test: pin raised 225 -> 292 (suite growth since the freeze,
+#     incl. tests/pack_store.rs::store_dump_leaves_live_store_bytes_untouched
+#     from the 2026-08-08 store_dump fix, commit f785819).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -296,7 +312,9 @@ log "building firecracker (subshell cd: the tree's .cargo/config.toml redirects 
 ( cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" \
     cargo build >&2 )
 
-"$ROOT/scripts/build-workbench-fixture.sh" >&2
+# build the workbench fixture INTO $P0 (the builder's own OUT default is
+# /tmp/p0; an exported OUT from our env prefix would misplace it there)
+OUT="$P0" "$ROOT/scripts/build-workbench-fixture.sh" >&2
 
 for f in "$P0/vmlinuz" "$P0/boot.rafs" "$P0/boot-workbench.rafs" "$P0/rootfs/p0fix/orig" \
          "$WORK/bench.tar" "$P0/irfs2/bin/busybox" "$P0/irfs2/lib/modules/virtiofs.ko" \
@@ -2100,7 +2118,9 @@ fi
 # =================================================================================
 log "regression r1: scripts/gate9c-firecracker.sh (unmodified, 44 checks)"
 r1_ok=0
-if bash "$ROOT/scripts/gate9c-firecracker.sh" > "$OUT/r1-gate9c.log" 2>&1; then
+# env-scoped: gate9c's scratch under ours, fixture rooted at $P0 — an
+# ambient OUT/P0 from our own env prefix must not leak into the sub-gates
+if OUT="$OUT/r1-9c" P0="$P0" bash "$ROOT/scripts/gate9c-firecracker.sh" > "$OUT/r1-gate9c.log" 2>&1; then
   grep -q 'GATE9C_PASS (44 checks' "$OUT/r1-gate9c.log" && r1_ok=1
 fi
 if [[ $r1_ok = 1 && -z $(grep '^GATE9C_FAIL' "$OUT/r1-gate9c.log") ]]; then
@@ -2111,7 +2131,7 @@ fi
 
 log "regression r2: scripts/gate9b-runcow.sh (12/12)"
 r2_ok=0
-if bash "$ROOT/scripts/gate9b-runcow.sh" > "$OUT/r2-gate9b.log" 2>&1; then
+if OUT="$P0" bash "$ROOT/scripts/gate9b-runcow.sh" > "$OUT/r2-gate9b.log" 2>&1; then
   grep -q 'GATE9B_PASS (12 checks' "$OUT/r2-gate9b.log" && r2_ok=1
 fi
 [[ $r2_ok = 1 ]] && ok r2_gate9b "(gate9b unmodified: 12/12)" \
@@ -2119,22 +2139,22 @@ fi
 
 log "regression r3: scripts/gate9-memsnap.sh (12/12)"
 r3_ok=0
-if bash "$ROOT/scripts/gate9-memsnap.sh" > "$OUT/r3-gate9a.log" 2>&1; then
+if OUT="$P0" bash "$ROOT/scripts/gate9-memsnap.sh" > "$OUT/r3-gate9a.log" 2>&1; then
   grep -q 'GATE9_PASS (12 checks' "$OUT/r3-gate9a.log" && r3_ok=1
 fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (225 — the 9e tests raised the pin from 222)"
+log "regression r4: cargo test -p agentvfs (292 — 2026-08-08 stamp: store_dump read-only regression test + suite growth; was 225)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 225 ]]; then
+if [[ ${r4_total:-0} = 292 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 225 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 292 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

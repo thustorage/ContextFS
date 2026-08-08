@@ -855,6 +855,7 @@ if [[ ! -x $nydus_image ]]; then
 fi
 if [[ $need_rafs = 1 || ! -f $OUT/boot-workbench.rafs ]]; then
   log "packing workbench RAFS image (dir-rafs)"
+  mkdir -p "$OUT/blobs"
   "$nydus_image" create -t dir-rafs -B "$OUT/boot-workbench.rafs" -D "$OUT/blobs" "$OUT/rootfs"
   # Same tree as gate2's fixture now: refresh boot.rafs too so a gate2 rerun
   # keeps matching its host-side listing.

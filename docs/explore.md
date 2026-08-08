@@ -572,6 +572,36 @@ parse path; the control channel authenticates and enforces branch isolation.
   never run gate11 with a mapped-ram-capable `QEMU_BIN`; Gate 12 T1 supersedes
   it.
 
+## Memory-Snapshot Path — Optimization Backlog (2026-08-08)
+
+From the agent-state baselines warmup sweep (5 arms × 3 shapes on
+pytest-5631, `benchmarks/agent-state/baselines-config.md` §7b): with snapshot
+sizes comparable to AgentENV-fc, agentvfs-fc checkpoint is ~1.0–1.25 s vs
+~0.41–0.65 s and rollback ~0.94 s vs ~0.40 s. The fs layer itself is not the
+cost (fs commit 7–9 ms, fs rollback 21–26 ms). The four levers, in order of
+measured headroom:
+
+1. **Dirty-range-driven incremental split** — `memsnap split_firecracker`
+   walks + hashes all 2 GiB of guest pages per checkpoint (~4 s, post-resume)
+   while the adapter issues `snapshot_type: Full` (~1 s). Firecracker exposes
+   `GET /vm/dirty-memory-ranges` (KVM dirty log; the exact API AgentENV's Diff
+   snapshots use). Split should hash only dirtied pages → checkpoint time and
+   store both become O(dirty), matching the CAS dedup that already makes
+   unchanged pages free in bytes.
+2. **Memserve-based restore** — rollback currently mmap-loads the raw
+   `snap-*.mem` file (516–567 ms load). The userfaultfd memserve path
+   (`memserve_fc.rs`, gate9d-tested) can serve pages lazily from the CAS pack
+   → restore becomes O(working set), not O(image).
+3. **Drop the raw mem file after split** — memory is currently stored twice
+   per checkpoint (raw sparse mem file for rollback + deduped chunks in
+   mem.pack). With (2) in place the raw file is redundant; deleting it removes
+   the double write and makes the recorded store metric honest.
+4. **Warm-pool the FC+nydusd pair** — agentvfs-fc rollback cold-spawns
+   nydusd + Firecracker per rollback (403–604 ms of the ~0.94 s). AgentENV
+   hides the same cost with a warm microVM pool (pool low_watermark=2).
+   Harness/infra fix, no design change; narrows rollback to fs-rollback +
+   load only.
+
 ## Expected Progression
 
 ```text

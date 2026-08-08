@@ -26,6 +26,9 @@ Home of the R3 evaluation's replay harness (parent spec
   - `null` — no state capture; A0 control row (fork = cannot-express).
   - git-worktree+CRIU, branchfs+CRIU — shared GSD-sim orchestrator
     (`baselines/deltabox-sim/`), fs backend slot (next).
+  - deltabox-sim — DeltaFS-sim overlay backend on the same CRIU
+    machinery (`adapters_deltabox.py`; no template pool on the stock
+    replay driver — rollbacks are the D8-eager slow path).
   - agentvfs-FC, agentenv-FC — VM baselines (agentenv-FC: AgentENV
     snapshot/fork API + envd file/exec channel, `adapters_agentenv.py`).
 

@@ -37,6 +37,7 @@ from adapters_git import GitCriuAdapter  # noqa: E402
 from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
 from adapters_fc import FcAgentvfsAdapter  # noqa: E402
 from adapters_agentenv import AgentenvFcAdapter  # noqa: E402
+from adapters_deltabox import DeltaboxSimAdapter  # noqa: E402
 
 
 def sh(cmd, check=True, **kw):
@@ -116,7 +117,7 @@ class NullAdapter:
 
 ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "branchfs-criu": BranchfsCriuAdapter, "agentvfs-fc": FcAgentvfsAdapter,
-            "agentenv-fc": AgentenvFcAdapter}
+            "agentenv-fc": AgentenvFcAdapter, "deltabox-sim": DeltaboxSimAdapter}
 
 
 def file_verb_events(run_dir, stop):

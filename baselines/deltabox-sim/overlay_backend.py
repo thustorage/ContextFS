@@ -78,8 +78,13 @@ class OverlayBackend:
             self._mount(self._current_stack(), self.upper, self.ws)
         else:
             self._index = json.load(open(self._index_path))
-            self._seq = max(s["seq"] for s in self._index["snapshots"].values()) \
-                if self._index["snapshots"] else 0
+            # derive the mount seq from durable state, not just the index:
+            # harness adapters drive this module from short-lived
+            # per-call processes, and two mounts sharing a workdir corrupt
+            # each other's copy-ups (overlayfs workdirs are per-mount)
+            seqs = [s["seq"] for s in self._index["snapshots"].values()]
+            seqs += [int(d) for d in os.listdir(self.work) if d.isdigit()]
+            self._seq = max(seqs, default=0)
             if not self._is_mounted(self.ws):
                 os.makedirs(self.upper, exist_ok=True)
                 self._mount(self._current_stack(), self.upper, self.ws)

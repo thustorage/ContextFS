@@ -12,6 +12,13 @@ SHAPE=${SHAPE:-linear}
 ENVNAME=$(cat /opt/agentstate/conda-env-name 2>/dev/null || echo testbed)
 export AGENTSTATE_MIRROR=/mirror
 export AGENTSTATE_CONDA_ENV="/opt/miniconda3/envs/${ENVNAME}/bin"
+# match the container arms' environment: full conda PATH (activate/pip live
+# in miniconda3/bin, not the env dir) and git safe.directory (RAFS preserves
+# host uids; guest root would otherwise hit "dubious ownership", rc=128).
+# HOME may be unset in the init environment; git config --global needs it.
+export PATH="/opt/miniconda3/bin:${AGENTSTATE_CONDA_ENV}:$PATH"
+export HOME="${HOME:-/root}"
+git config --global --add safe.directory /testbed 2>/dev/null
 
 mkdir -p /tmp/asrun
 cd /testbed

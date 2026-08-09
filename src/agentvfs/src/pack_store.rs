@@ -10,6 +10,8 @@
 //!   data.pack  8-byte magic "avpdata1", then self-framing object records
 //!   mem.pack   8-byte magic "avpmem1\0", then memory-snapshot records (9a)
 //!   meta.log   8-byte magic "avpmeta1", then Index, Head, IndexMem envelopes
+//!   index.snap / index-mem.snap  open-time index caches (below) — caches,
+//!   never authoritative
 //!
 //! data.pack record:
 //!   "AVD1"(4) ‖ payload_len u32 LE ‖ tag_len u8 ‖ tag ‖ body ‖ checksum u64 LE
@@ -33,6 +35,20 @@
 //! corruption inside the fsynced region anchored by the last Head's
 //! data_sync_offset means the storage stack violated the ordering rule and
 //! is `Corrupt` — continuing would invent state.
+//!
+//! Index snapshot caches make opens O(tail), not O(history): the RW owner
+//! persists the recovered index/heads and the trusted extents after its
+//! open scan and at every fsynced-prefix advance (write_ref, compact, and
+//! MemStore::commit for the mem half), via tmp-file + rename with a payload
+//! checksum. An opener adopts a snapshot only when it names the same
+//! (dev, ino) pack files — a compact rename swap invalidates it — and both
+//! files still reach the snapshotted extents — a recover-truncate below
+//! them invalidates it; anything else falls back to the full scan, and the
+//! tail past the extents gets exactly the full scan's validation. An
+//! adopted prefix is trusted, not re-read: corruption inside it (never a
+//! crash signature — the storage stack lying about fsynced bytes) is then
+//! detected only lazily at read, not at open. Read-only opens never write
+//! or delete the snapshots.
 //!
 //! Phase 6 adds a read-only open mode (`open_read_only`) for the lower layer
 //! of a forked child's layered store: same scan, but no create, no append
@@ -66,6 +82,11 @@ use crate::working_tree::EntryKind;
 pub const DATA_PACK_FILE: &str = "data.pack";
 pub const META_LOG_FILE: &str = "meta.log";
 pub const MEM_PACK_FILE: &str = "mem.pack";
+/// Open-time index caches (see the module doc): index.snap caches the FS
+/// half (data.pack/meta.log index + heads), index-mem.snap the mem half
+/// (mem.pack index + meta.log harvest position).
+pub const INDEX_SNAP_FILE: &str = "index.snap";
+pub const MEM_SNAP_FILE: &str = "index-mem.snap";
 pub const PACK_VERSION: &[u8; 2] = b"2\n";
 pub const DATA_FILE_MAGIC: &[u8; 8] = b"avpdata1";
 pub const META_FILE_MAGIC: &[u8; 8] = b"avpmeta1";
@@ -352,14 +373,27 @@ fn scan_data_record(file: &std::fs::File, pos: u64, file_len: u64) -> Result<Opt
 struct RecoveredState {
     index: HashMap<Hash, IndexEntry>,
     heads: BTreeMap<String, HeadState>,
+    /// The head anchor (last Head's data_sync_offset) at `meta_len`.
+    d0: u64,
     data_len: u64,
     meta_len: u64,
 }
 
+/// A trusted prefix adopted from a valid snapshot: meta.log envelopes
+/// before `meta_len` and data.pack records before `data_len` are not
+/// re-parsed; the scan state starts from the snapshotted index/heads.
+struct TrustedBase {
+    d0: u64,
+    data_len: u64,
+    meta_len: u64,
+    index: HashMap<Hash, IndexEntry>,
+    heads: BTreeMap<String, HeadState>,
+}
+
 /// Open-path recovery (spec: Recovery). Both files' magics are already
 /// validated by the caller. Truncates both files to the consistent prefix.
-fn recover(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState> {
-    let recovered = scan_consistent_prefix(data, meta)?;
+fn recover(data: &std::fs::File, meta: &std::fs::File, base: Option<TrustedBase>) -> Result<RecoveredState> {
+    let recovered = scan_consistent_prefix_from(data, meta, base)?;
     // Truncate crash garbage. The removed bytes were never fsynced, so no
     // fsync is owed here; the next checkpoint covers the kept prefix.
     data.set_len(recovered.data_len)?;
@@ -371,22 +405,44 @@ fn recover(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState>
 /// scanned to their last consistent prefix exactly as `recover` does, but
 /// nothing is truncated (a read-only opener cannot, and must not: the file
 /// may be another live store's append target). Returns the recovered
-/// index/heads and the trusted extents.
-fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<RecoveredState> {
+/// index/heads and the trusted extents. `base` is an adopted snapshot
+/// prefix: the tail past its extents gets exactly the full scan's
+/// envelope/record validation — same parsers, same prefix rules — only
+/// starting mid-stream.
+fn scan_consistent_prefix_from(
+    data: &std::fs::File,
+    meta: &std::fs::File,
+    base: Option<TrustedBase>,
+) -> Result<RecoveredState> {
     let data_file_len = data.metadata()?.len();
     let meta_file_len = meta.metadata()?.len();
+    let TrustedBase {
+        mut index,
+        mut heads,
+        d0: base_d0,
+        data_len: base_data_len,
+        meta_len: base_meta_len,
+    } = base.unwrap_or(TrustedBase {
+        d0: MAGIC_LEN,
+        data_len: MAGIC_LEN,
+        meta_len: MAGIC_LEN,
+        index: HashMap::new(),
+        heads: BTreeMap::new(),
+    });
 
-    // 1. Scan meta.log envelope-by-envelope to the last record with a valid
-    //    length+checksum; the first bad record stops the scan (extent M1).
+    // 1. Scan meta.log envelope-by-envelope from the trusted extent to the
+    //    last record with a valid length+checksum; the first bad record
+    //    stops the scan.
     let mut records: Vec<(u64, MetaRecord)> = Vec::new();
-    let mut pos = MAGIC_LEN;
+    let mut pos = base_meta_len;
     while let Some((rec, len)) = parse_meta_envelope(meta, pos, meta_file_len)? {
         pos += len;
         records.push((pos, rec));
     }
 
-    // 2. The last Head in the scanned prefix anchors the trusted data extent
-    //    D0 (default: just the magic).
+    // 2. The last Head in the scanned prefix anchors the trusted data
+    //    extent D0: the tail's last Head wins, the snapshot's anchor
+    //    otherwise (default: just the magic).
     let d0 = records
         .iter()
         .rev()
@@ -396,14 +452,16 @@ fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<
             } => Some(*data_sync_offset),
             _ => None,
         })
-        .unwrap_or(MAGIC_LEN);
+        .unwrap_or(base_d0);
 
-    // 3. Scan data.pack forward. Records before D0 are inside the fsynced
-    //    region: corruption there means the ordering rule was violated by the
-    //    storage stack -> Corrupt (refuse to open). From D0 on, the first
-    //    incomplete or invalid record ends the prefix (extent D1).
-    let mut d1 = MAGIC_LEN;
-    let mut p = MAGIC_LEN;
+    // 3. Scan data.pack forward from the trusted extent. Records before D0
+    //    are inside the fsynced region: corruption there means the ordering
+    //    rule was violated by the storage stack -> Corrupt (refuse to open).
+    //    From D0 on, the first incomplete or invalid record ends the prefix
+    //    (extent D1). With an adopted snapshot the already-trusted prefix
+    //    [MAGIC_LEN, base_data_len) is not re-read (see the module doc).
+    let mut d1 = base_data_len;
+    let mut p = base_data_len;
     while p < data_file_len {
         match scan_data_record(data, p, data_file_len)? {
             Some(len) => {
@@ -426,11 +484,9 @@ fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<
         )));
     }
 
-    // 4. Keep the longest meta prefix in which every Index record resolves
+    // 4. Keep the longest meta tail in which every Index record resolves
     //    within D1; Heads are position-independent (latest per name wins).
-    let mut index = HashMap::new();
-    let mut heads: BTreeMap<String, HeadState> = BTreeMap::new();
-    let mut kept_end = MAGIC_LEN;
+    let mut kept_end = base_meta_len;
     for (end, rec) in records {
         match rec {
             MetaRecord::Index {
@@ -465,9 +521,225 @@ fn scan_consistent_prefix(data: &std::fs::File, meta: &std::fs::File) -> Result<
     Ok(RecoveredState {
         index,
         heads,
+        d0,
         data_len: d1,
         meta_len: kept_end,
     })
+}
+
+// -- the index snapshot cache (index.snap / index-mem.snap) -------------------
+
+const INDEX_SNAP_MAGIC: &[u8; 8] = b"avpisnap";
+const MEM_SNAP_MAGIC: &[u8; 8] = b"avpmsnap";
+const SNAP_VERSION: u32 = 1;
+
+fn snap_dev_ino(f: &std::fs::File) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+fn snap_dev_ino_path(root: &Path, name: &str) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(root.join(name))?;
+    Ok((m.dev(), m.ino()))
+}
+
+/// Serialize the FS snapshot: magic ‖ version ‖ the two pack files'
+/// (dev, ino) identities ‖ d0 ‖ trusted data extent ‖ trusted meta extent ‖
+/// heads ‖ the index (offset-sorted: deterministic bytes) ‖ checksum.
+/// The checksum covers every preceding byte.
+#[allow(clippy::too_many_arguments)]
+fn encode_index_snap(
+    data_dev: u64,
+    data_ino: u64,
+    meta_dev: u64,
+    meta_ino: u64,
+    d0: u64,
+    data_len: u64,
+    meta_len: u64,
+    index: &HashMap<Hash, IndexEntry>,
+    heads: &BTreeMap<String, HeadState>,
+) -> Result<Vec<u8>> {
+    let mut entries: Vec<(&Hash, &IndexEntry)> = index.iter().collect();
+    entries.sort_by_key(|(_, e)| e.offset);
+    let heads_len: usize = heads.keys().map(|n| 2 + n.len() + 40).sum();
+    let mut b = Vec::with_capacity(8 + 4 + 7 * 8 + 4 + heads_len + 4 + 48 * entries.len() + 8);
+    b.extend_from_slice(INDEX_SNAP_MAGIC);
+    b.extend_from_slice(&SNAP_VERSION.to_le_bytes());
+    for v in [data_dev, data_ino, meta_dev, meta_ino, d0, data_len, meta_len] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&(heads.len() as u32).to_le_bytes());
+    for (name, h) in heads {
+        if name.len() > u16::MAX as usize {
+            return Err(CasError::InvalidInput("index.snap: head name too long".into()));
+        }
+        b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        b.extend_from_slice(&h.root.0);
+        b.extend_from_slice(&h.seqno.to_le_bytes());
+    }
+    if entries.len() > u32::MAX as usize {
+        return Err(CasError::InvalidInput("index.snap: index too large".into()));
+    }
+    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (h, e) in entries {
+        b.extend_from_slice(&h.0);
+        b.extend_from_slice(&e.offset.to_le_bytes());
+        b.extend_from_slice(&e.record_len.to_le_bytes());
+    }
+    let c = checksum8(&b);
+    b.extend_from_slice(&c.to_le_bytes());
+    Ok(b)
+}
+
+/// A strict little cursor for snapshot payloads: every length is checked
+/// before it is trusted, and trailing bytes reject the file.
+struct SnapCursor<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapCursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.b.len() - self.pos < n {
+            return None;
+        }
+        let s = &self.b[self.pos..self.pos + n];
+        self.pos += n;
+        Some(s)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    /// Bounded-index parse: a claimed count can never exceed what the
+    /// remaining bytes could hold (a corrupt count must not trigger a
+    /// huge pre-allocation).
+    fn index_entries(&mut self, count: u32) -> Option<HashMap<Hash, IndexEntry>> {
+        if count as usize > (self.b.len() - self.pos) / 48 {
+            return None;
+        }
+        let mut index = HashMap::with_capacity(count as usize);
+        for _ in 0..count {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(self.take(32)?);
+            let offset = self.u64()?;
+            let record_len = self.u64()?;
+            index.insert(Hash(h), IndexEntry { offset, record_len });
+        }
+        Some(index)
+    }
+
+    fn done(&self) -> bool {
+        self.pos == self.b.len()
+    }
+}
+
+/// Read a snapshot file and validate its framing: magic, version, and the
+/// trailing checksum over every preceding byte. None on any deviation —
+/// a missing or corrupt cache means a full scan, never an error.
+fn read_snap_file(root: &Path, name: &str, magic: &[u8; 8]) -> Option<Vec<u8>> {
+    let b = std::fs::read(root.join(name)).ok()?;
+    if b.len() < 8 + 4 + 8 || b[..8] != magic[..] {
+        return None;
+    }
+    let (payload, cksum) = b.split_at(b.len() - 8);
+    if checksum8(payload).to_le_bytes() != cksum[..] {
+        return None;
+    }
+    if u32::from_le_bytes(payload[8..12].try_into().ok()?) != SNAP_VERSION {
+        return None;
+    }
+    Some(b)
+}
+
+/// Adopt the FS snapshot iff it parses, names these exact pack files
+/// (dev+ino — a compact rename swap invalidates it), and both files still
+/// reach its trusted extents (a recover-truncate below them invalidates
+/// it). None of this mutates anything — the read-only open uses it too.
+fn load_index_snap(root: &Path, data: &std::fs::File, meta: &std::fs::File) -> Option<TrustedBase> {
+    let b = read_snap_file(root, INDEX_SNAP_FILE, INDEX_SNAP_MAGIC)?;
+    let mut c = SnapCursor {
+        b: &b[12..b.len() - 8],
+        pos: 0,
+    };
+    let (data_dev, data_ino) = (c.u64()?, c.u64()?);
+    let (meta_dev, meta_ino) = (c.u64()?, c.u64()?);
+    let (d0, data_len, meta_len) = (c.u64()?, c.u64()?, c.u64()?);
+    if d0 < MAGIC_LEN || data_len < MAGIC_LEN || meta_len < MAGIC_LEN || d0 > data_len {
+        return None;
+    }
+    let head_count = c.u32()?;
+    let mut heads = BTreeMap::new();
+    for _ in 0..head_count {
+        let name_len = c.u16()? as usize;
+        let name = std::str::from_utf8(c.take(name_len)?).ok()?.to_string();
+        let mut root = [0u8; 32];
+        root.copy_from_slice(c.take(32)?);
+        let seqno = c.u64()?;
+        heads.insert(name, HeadState {
+            root: Hash(root),
+            seqno,
+        });
+    }
+    let index_count = c.u32()?;
+    let index = c.index_entries(index_count)?;
+    if !c.done() {
+        return None;
+    }
+    if snap_dev_ino(data).ok()? != (data_dev, data_ino) || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino) {
+        return None;
+    }
+    if data.metadata().ok()?.len() < data_len || meta.metadata().ok()?.len() < meta_len {
+        return None;
+    }
+    Some(TrustedBase {
+        d0,
+        data_len,
+        meta_len,
+        index,
+        heads,
+    })
+}
+
+/// Persist a snapshot via tmp-file + rename, so a concurrent reader sees
+/// the old or the new self-consistent file, never a torn one. Best-effort
+/// at every call site: a lost or unwritable cache costs one full scan at
+/// the next open, never correctness.
+fn persist_snap_file(root: &Path, name: &str, body: &[u8]) -> Result<()> {
+    let tmp = root.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, root.join(name))?;
+    Ok(())
+}
+
+/// The FS snapshot's persist choke points: the RW open's post-scan state,
+/// write_ref's fsynced-prefix advance, and compact's rename swap.
+fn persist_index_snap(
+    root: &Path,
+    d0: u64,
+    data_len: u64,
+    meta_len: u64,
+    index: &HashMap<Hash, IndexEntry>,
+    heads: &BTreeMap<String, HeadState>,
+) -> Result<()> {
+    let (data_dev, data_ino) = snap_dev_ino_path(root, DATA_PACK_FILE)?;
+    let (meta_dev, meta_ino) = snap_dev_ino_path(root, META_LOG_FILE)?;
+    let b = encode_index_snap(
+        data_dev, data_ino, meta_dev, meta_ino, d0, data_len, meta_len, index, heads,
+    )?;
+    persist_snap_file(root, INDEX_SNAP_FILE, &b)
 }
 
 /// Parse the framing of the data record at `entry.offset`: returns
@@ -580,7 +852,21 @@ impl PackStore {
         }
         let data = self.open_or_create(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
         let meta = self.open_or_create(META_LOG_FILE, META_FILE_MAGIC)?;
-        let recovered = recover(&data, &meta)?;
+        let base = load_index_snap(&self.root, &data, &meta);
+        let base_extents = base.as_ref().map(|b| (b.data_len, b.meta_len));
+        let recovered = recover(&data, &meta, base)?;
+        // Re-persist the cache only when the open moved state past the
+        // adopted snapshot — a clean reopen rewrites nothing.
+        if base_extents != Some((recovered.data_len, recovered.meta_len)) {
+            let _ = persist_index_snap(
+                &self.root,
+                recovered.d0,
+                recovered.data_len,
+                recovered.meta_len,
+                &recovered.index,
+                &recovered.heads,
+            );
+        }
         let data_read = std::fs::OpenOptions::new()
             .read(true)
             .open(self.root.join(DATA_PACK_FILE))?;
@@ -631,8 +917,11 @@ impl PackStore {
         let data = self.open_existing_read_only(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
         let meta = self.open_existing_read_only(META_LOG_FILE, META_FILE_MAGIC)?;
         // The scan half of recovery only: a torn tail simply ends the prefix
-        // here (nothing is truncated away).
-        let recovered = scan_consistent_prefix(&data, &meta)?;
+        // here (nothing is truncated away). A valid snapshot is adopted
+        // (read-only opens never write or delete it) and the scan covers
+        // just the tail past its extents.
+        let base = load_index_snap(&self.root, &data, &meta);
+        let recovered = scan_consistent_prefix_from(&data, &meta, base)?;
         let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
         wr.index = recovered.index;
         wr.heads = recovered.heads;
@@ -1006,9 +1295,32 @@ impl PackStore {
                 "failed to fsync pack metadata file for ref update",
             ))
         })?;
+        // meta.log is shared with the memory-snapshot writer, whose
+        // IndexMem flush appends between this store's own envelopes, so the
+        // local append bookkeeping lags the real file. The index cache must
+        // never carry a non-boundary extent — a later adopted open would
+        // truncate meta.log to it, destroying fsynced envelopes — and every
+        // writer appends whole envelopes per write(), so the file end is
+        // always an envelope boundary: re-sync the bookkeeping to it.
+        let meta_len = ap.meta.metadata().map_err(CasError::Io)?.len();
+        ap.meta_len = meta_len;
         drop(ap_lk);
-        let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
-        wr.heads.insert(name.to_string(), HeadState { root: *root, seqno });
+        let (index, heads) = {
+            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.heads.insert(name.to_string(), HeadState { root: *root, seqno });
+            (wr.index.clone(), wr.heads.clone())
+        };
+        // The cache's persist choke point: the fsynced prefix just advanced
+        // to (data_sync_offset, meta_len) with this Head as the anchor.
+        // Best-effort — a lost snapshot costs one full scan at the next open.
+        let _ = persist_index_snap(
+            &self.root,
+            data_sync_offset,
+            data_sync_offset,
+            meta_len,
+            &index,
+            &heads,
+        );
         Ok(())
     }
 
@@ -1257,7 +1569,10 @@ impl PackStore {
         dir.sync_all()?;
 
         // Rebuild: swap the append handles (the old fds point at unlinked
-        // inodes) and the read state atomically under the write lock.
+        // inodes) and the read state atomically under the write lock. The
+        // rename swap changed the pack files' inodes, invalidating any
+        // prior index.snap by identity — persist the compacted state as the
+        // new cache (replayed Heads all carry dso = the new data extent).
         let data_append = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
@@ -1269,6 +1584,8 @@ impl PackStore {
         let data_read = std::fs::OpenOptions::new()
             .read(true)
             .open(self.root.join(DATA_PACK_FILE))?;
+        let snap_d0 = if heads_snap.is_empty() { MAGIC_LEN } else { data_len };
+        let _ = persist_index_snap(&self.root, snap_d0, data_len, meta_len, &new_index, &heads_snap);
         {
             let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
             wr.index = new_index;
@@ -1326,6 +1643,89 @@ fn open_pack_append(root: &Path, name: &str, magic: &[u8; 8]) -> Result<std::fs:
     }
 }
 
+/// The mem half's snapshot payload: magic ‖ version ‖ mem.pack and
+/// meta.log (dev, ino) identities ‖ trusted mem extent ‖ meta.log harvest
+/// position ‖ the mem index (offset-sorted) ‖ checksum over every
+/// preceding byte. No heads/d0 — mem.pack has no fsynced-anchor records.
+fn encode_mem_snap(
+    mem_dev: u64,
+    mem_ino: u64,
+    meta_dev: u64,
+    meta_ino: u64,
+    mem_len: u64,
+    meta_end: u64,
+    index: &HashMap<Hash, IndexEntry>,
+) -> Result<Vec<u8>> {
+    let mut entries: Vec<(&Hash, &IndexEntry)> = index.iter().collect();
+    entries.sort_by_key(|(_, e)| e.offset);
+    if entries.len() > u32::MAX as usize {
+        return Err(CasError::InvalidInput("index-mem.snap: index too large".into()));
+    }
+    let mut b = Vec::with_capacity(8 + 4 + 6 * 8 + 4 + 48 * entries.len() + 8);
+    b.extend_from_slice(MEM_SNAP_MAGIC);
+    b.extend_from_slice(&SNAP_VERSION.to_le_bytes());
+    for v in [mem_dev, mem_ino, meta_dev, meta_ino, mem_len, meta_end] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (h, e) in entries {
+        b.extend_from_slice(&h.0);
+        b.extend_from_slice(&e.offset.to_le_bytes());
+        b.extend_from_slice(&e.record_len.to_le_bytes());
+    }
+    let c = checksum8(&b);
+    b.extend_from_slice(&c.to_le_bytes());
+    Ok(b)
+}
+
+/// The mem snapshot's adoption rule, mirroring load_index_snap: parse +
+/// checksum + version, the same mem.pack/meta.log identities (a compact
+/// rename swap invalidates), and both files still reaching the snapshotted
+/// positions (a recover-truncate below them invalidates).
+fn load_mem_snap(
+    root: &Path,
+    mem: &std::fs::File,
+    meta: &std::fs::File,
+) -> Option<(u64, u64, HashMap<Hash, IndexEntry>)> {
+    let b = read_snap_file(root, MEM_SNAP_FILE, MEM_SNAP_MAGIC)?;
+    let mut c = SnapCursor {
+        b: &b[12..b.len() - 8],
+        pos: 0,
+    };
+    let (mem_dev, mem_ino) = (c.u64()?, c.u64()?);
+    let (meta_dev, meta_ino) = (c.u64()?, c.u64()?);
+    let (mem_len, meta_end) = (c.u64()?, c.u64()?);
+    if mem_len < MAGIC_LEN || meta_end < MAGIC_LEN {
+        return None;
+    }
+    let index_count = c.u32()?;
+    let index = c.index_entries(index_count)?;
+    if !c.done() {
+        return None;
+    }
+    if snap_dev_ino(mem).ok()? != (mem_dev, mem_ino) || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino) {
+        return None;
+    }
+    if mem.metadata().ok()?.len() < mem_len || meta.metadata().ok()?.len() < meta_end {
+        return None;
+    }
+    Some((mem_len, meta_end, index))
+}
+
+/// Persist the mem snapshot at commit (the fsynced-prefix advance of the
+/// mem half). Best-effort like the FS half's.
+fn persist_mem_snap(
+    root: &Path,
+    mem_len: u64,
+    meta_end: u64,
+    index: &HashMap<Hash, IndexEntry>,
+) -> Result<()> {
+    let (mem_dev, mem_ino) = snap_dev_ino_path(root, MEM_PACK_FILE)?;
+    let (meta_dev, meta_ino) = snap_dev_ino_path(root, META_LOG_FILE)?;
+    let b = encode_mem_snap(mem_dev, mem_ino, meta_dev, meta_ino, mem_len, meta_end, index)?;
+    persist_snap_file(root, MEM_SNAP_FILE, &b)
+}
+
 /// Phase 9a: the mem.pack half of a store — writer/reader for CAS-shaped
 /// memory snapshots. Opens the store WITHOUT truncating anything: the FS
 /// daemon may be live and appending to data.pack/meta.log, so a torn tail
@@ -1335,6 +1735,7 @@ fn open_pack_append(root: &Path, name: &str, magic: &[u8; 8]) -> Result<std::fs:
 /// flushed one envelope per write() on O_APPEND — the interleave discipline
 /// the FS writer already relies on.
 pub struct MemStore {
+    root: PathBuf,
     mem: std::fs::File,
     mem_len: u64,
     meta: std::fs::File,
@@ -1349,7 +1750,8 @@ impl MemStore {
     /// (created with magic if the store was never initialized); data.pack is
     /// opened when present, only for the closing fsync. The index is
     /// harvested from IndexMem envelopes resolving within mem.pack's own
-    /// scanned consistent prefix.
+    /// scanned consistent prefix — a valid index-mem.snap supplies the
+    /// prefix state, and the scan/harvest covers only the tail past it.
     pub fn open(root: &Path) -> Result<MemStore> {
         let content = std::fs::read(root.join("version"))?;
         if content != PACK_VERSION {
@@ -1366,11 +1768,16 @@ impl MemStore {
             .open(root.join(DATA_PACK_FILE))
             .ok();
 
-        // mem.pack's consistent prefix: first invalid record ends it. There
-        // is no fsynced-anchor record for mem.pack (Heads anchor data.pack
-        // only); IndexMem resolution below is the cross-check.
+        let (mut mem_len, mut pos, mut index) = match load_mem_snap(root, &mem, &meta) {
+            Some((mem_len, meta_end, index)) => (mem_len, meta_end, index),
+            None => (MAGIC_LEN, MAGIC_LEN, HashMap::new()),
+        };
+
+        // mem.pack's consistent prefix, from the trusted extent: first
+        // invalid record ends it. There is no fsynced-anchor record for
+        // mem.pack (Heads anchor data.pack only); IndexMem resolution below
+        // is the cross-check.
         let mem_file_len = mem.metadata()?.len();
-        let mut mem_len = MAGIC_LEN;
         while mem_len < mem_file_len {
             match scan_data_record(&mem, mem_len, mem_file_len)? {
                 Some(len) => mem_len += len,
@@ -1378,12 +1785,11 @@ impl MemStore {
             }
         }
 
-        // Harvest IndexMem envelopes from meta.log's consistent prefix,
-        // keeping only those resolving within mem_len. A torn meta tail
-        // ends the scan (the daemon may be appending concurrently).
+        // Harvest IndexMem envelopes from meta.log's consistent prefix past
+        // the trusted position, keeping only those resolving within mem_len.
+        // A torn meta tail ends the scan (the daemon may be appending
+        // concurrently).
         let meta_file_len = meta.metadata()?.len();
-        let mut index = HashMap::new();
-        let mut pos = MAGIC_LEN;
         while let Some((rec, len)) = parse_meta_envelope(&meta, pos, meta_file_len)? {
             pos += len;
             if let MetaRecord::IndexMem {
@@ -1403,6 +1809,7 @@ impl MemStore {
         }
 
         Ok(MemStore {
+            root: root.to_path_buf(),
             mem,
             mem_len,
             meta,
@@ -1479,6 +1886,8 @@ impl MemStore {
     /// envelopes behind an unresolvable FS record. An IndexMem envelope
     /// visible after recovery therefore always names fsynced mem bytes (the
     /// data-before-metadata rule, extended to the second data file).
+    /// Also the mem snapshot's persist point: the flushed prefix is fsynced,
+    /// so the next open adopts it and re-harvests only the tail.
     pub fn commit(&mut self) -> Result<()> {
         self.mem.sync_data().map_err(|e| {
             CasError::Io(std::io::Error::new(e.kind(), "failed to fsync mem pack file"))
@@ -1500,6 +1909,10 @@ impl MemStore {
                 "failed to fsync pack metadata file",
             ))
         })?;
+        // Best-effort, after the fsyncs: a lost cache costs one full scan.
+        if let Ok(meta_end) = self.meta.metadata().map(|m| m.len()) {
+            let _ = persist_mem_snap(&self.root, self.mem_len, meta_end, &self.index);
+        }
         Ok(())
     }
 }

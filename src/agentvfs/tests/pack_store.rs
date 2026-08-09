@@ -9,7 +9,10 @@ use std::time::Instant;
 use agentvfs::attrs::{read_attrs_block, write_attrs_block, AttrsBlock};
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::object_store::{ObjectStore, BLOB_PAYLOAD_OFFSET};
-use agentvfs::pack_store::{DATA_FILE_MAGIC, DATA_PACK_FILE, META_FILE_MAGIC, META_LOG_FILE};
+use agentvfs::pack_store::{
+    MemStore, DATA_FILE_MAGIC, DATA_PACK_FILE, INDEX_SNAP_FILE, MEM_PACK_FILE, MEM_SNAP_FILE,
+    META_FILE_MAGIC, META_LOG_FILE,
+};
 use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
 use agentvfs::CasError;
@@ -638,6 +641,12 @@ fn crash7_corruption_before_head_anchor_refuses_to_open() {
     f.write_at(b"X", 29).unwrap();
     drop(f);
 
+    // The fsynced-region rule below is the full-scan path: an adopted
+    // index.snap trusts the prefix instead of re-reading it, so drop the
+    // cache to exercise the rule (the index_snap tests cover the adopted
+    // and corrupt-cache-fallback paths).
+    std::fs::remove_file(dir.path().join(INDEX_SNAP_FILE)).unwrap();
+
     let s2 = ObjectStore::new_pack(dir.path());
     match s2.init_layout() {
         Err(CasError::Corrupt(_)) => {}
@@ -663,7 +672,7 @@ fn commit_rollback_fork_are_constant_time() {
         let data = dir.path().join(DATA_PACK_FILE);
         let meta = dir.path().join(META_LOG_FILE);
         let root_entries = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(root_entries, 3, "version + data.pack + meta.log only");
+        assert_eq!(root_entries, 4, "version + data.pack + meta.log + index.snap only");
 
         // commit: 200 new branch heads
         let meta_before = file_len(&meta);
@@ -1163,6 +1172,8 @@ fn store_dump_leaves_live_store_bytes_untouched() {
     append_bytes(&data, b"\xde\xad\xbe\xefpartial-record-tail");
     let before_data = std::fs::read(&data).unwrap();
     let before_meta = std::fs::read(&meta).unwrap();
+    let snap = dir.path().join(INDEX_SNAP_FILE);
+    let before_snap = std::fs::read(&snap).expect("commit persisted index.snap");
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_store_dump"))
         .arg(dir.path())
@@ -1173,7 +1184,282 @@ fn store_dump_leaves_live_store_bytes_untouched() {
 
     assert_eq!(std::fs::read(&data).unwrap(), before_data, "data.pack mutated");
     assert_eq!(std::fs::read(&meta).unwrap(), before_meta, "meta.log mutated");
+    assert_eq!(
+        std::fs::read(&snap).unwrap(),
+        before_snap,
+        "read-only open touched index.snap"
+    );
     // and the dump is still functional: it lists the committed tree root
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&hash_to_hex(&root)), "missing root: {stdout}");
+
+    // A read-only open must not create the cache either.
+    std::fs::remove_file(&snap).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_store_dump"))
+        .arg(dir.path())
+        .arg("--list")
+        .output()
+        .expect("run store_dump");
+    assert!(out.status.success(), "store_dump failed: {out:?}");
+    assert!(!snap.exists(), "read-only open created index.snap");
+}
+
+// ---------- index snapshot cache: O(tail) opens ----------
+
+/// Every written blob reads back its exact bytes, and the refs list
+/// matches — the observable content of a recovered read state.
+fn assert_store_state(s: &ObjectStore, blobs: &[(Hash, &[u8])], refs: &[(String, Hash)]) {
+    let mut listed = s.list_refs().unwrap();
+    listed.sort();
+    let mut want_refs = refs.to_vec();
+    want_refs.sort();
+    assert_eq!(listed, want_refs, "refs");
+    for (h, content) in blobs {
+        assert!(s.object_exists(h), "missing object {}", hash_to_hex(h));
+        assert_eq!(&s.read_blob(h).unwrap()[..], *content, "object bytes");
+    }
+}
+
+#[test]
+fn index_snap_open_matches_full_scan() {
+    let (dir, s) = pack_store();
+    // Two committed generations on two branches (the snapshot covers them).
+    // commit_one_file writes "main" internally, so the second call moves it.
+    let (root1, blob1) = commit_one_file(&s, b"/main", b"v1");
+    s.write_ref("topic", &root1).unwrap();
+    let (root2, blob2) = commit_one_file(&s, b"/topic", b"v2-more");
+    let mut blobs: Vec<(Hash, &[u8])> = vec![(blob1, b"v1"), (blob2, b"v2-more")];
+    let refs: Vec<(String, Hash)> = vec![("main".to_string(), root2), ("topic".to_string(), root1)];
+    // Post-snapshot appends with no ref: the tail the adopted open re-scans.
+    let t1 = s.write_blob(b"tail-one").unwrap();
+    let t2 = s.write_blob(b"tail-two-longer").unwrap();
+    blobs.push((t1, b"tail-one"));
+    blobs.push((t2, b"tail-two-longer"));
+    drop(s);
+    let snap = dir.path().join(INDEX_SNAP_FILE);
+    assert!(snap.exists(), "write_ref persists index.snap");
+
+    // Open with the snapshot adopted.
+    let with = reopen_pack(dir.path());
+    assert_store_state(&with, &blobs, &refs);
+    drop(with);
+    // Open without it (full scan): byte-identical observable state.
+    std::fs::remove_file(&snap).unwrap();
+    let without = reopen_pack(dir.path());
+    assert_store_state(&without, &blobs, &refs);
+}
+
+#[test]
+fn index_snap_reopen_does_not_reparse_the_prefix() {
+    let (dir, s) = pack_store();
+    let (root, _) = commit_one_file(&s, b"/committed", b"v1");
+    let (root2, _) = commit_one_file(&s, b"/second", b"v2");
+    drop(s);
+    let snap = dir.path().join(INDEX_SNAP_FILE);
+    let snap_bytes = std::fs::read(&snap).unwrap();
+    let meta = dir.path().join(META_LOG_FILE);
+    let data = dir.path().join(DATA_PACK_FILE);
+
+    // Corrupt the FIRST meta envelope's payload (offset 8 magic + 5 header
+    // + 10 into the payload = 23): a full re-parse stops there and loses
+    // both Heads. Plus garbage tails past the snapshot's extents.
+    let f = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+    f.write_at(b"\xff", 23).unwrap();
+    drop(f);
+    append_bytes(&meta, b"\xaa\xbb\xccpartial-tail");
+    append_bytes(&data, b"\xdd\xee");
+
+    // The adopted open trusts the prefix: the heads survive, the garbage
+    // tails are scanned out and truncated. A clean reopen rewrites nothing.
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(
+        s2.read_ref("main").unwrap(),
+        Some(root2),
+        "trusted prefix adopted (a full scan would lose the heads)"
+    );
+    assert_eq!(
+        std::fs::read(&snap).unwrap(),
+        snap_bytes,
+        "a clean reopen does not rewrite the snapshot"
+    );
+    drop(s2);
+
+    // Negative control: without the cache the same files full-scan to the
+    // corrupted envelope — the heads are gone.
+    std::fs::remove_file(&snap).unwrap();
+    let s3 = reopen_pack(dir.path());
+    assert_eq!(s3.read_ref("main").unwrap(), None, "full scan stops at the corrupt envelope");
+    let _ = root;
+}
+
+#[test]
+fn index_snap_corrupt_or_truncated_falls_back_to_full_scan() {
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/f", b"payload");
+    drop(s);
+    let snap = dir.path().join(INDEX_SNAP_FILE);
+
+    // Corrupt snapshot bytes (trailing garbage shifts the checksum split).
+    append_bytes(&snap, b"\x00");
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root), "corrupt cache: full scan");
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"payload");
+    drop(s2);
+    // The RW open re-persisted a valid cache.
+    let snap_bytes = std::fs::read(&snap).unwrap();
+
+    // Recover-truncate both files below the snapshotted extents (crash5
+    // shape): the cache is invalid against the shorter files.
+    truncate(&dir.path().join(DATA_PACK_FILE), 8);
+    truncate(&dir.path().join(META_LOG_FILE), 8);
+    let s3 = reopen_pack(dir.path());
+    assert_eq!(s3.read_ref("main").unwrap(), None, "truncated store opens empty");
+    assert!(!s3.object_exists(&blob));
+    drop(s3);
+    // ... and the cache self-healed to the empty state (not the stale one).
+    let snap_after = std::fs::read(&snap).unwrap();
+    assert_ne!(snap_after, snap_bytes, "RW open re-persisted after the truncate");
+}
+
+#[test]
+fn index_snap_corrupt_cache_still_catches_prefix_corruption() {
+    // crash7's fsynced-region rule on the fallback path: corrupt a payload
+    // byte before the head anchor AND break the cache — the full scan must
+    // still refuse to open.
+    let (dir, s) = pack_store();
+    let ha = s.write_blob(b"aaaa").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &ha).unwrap();
+    checkpoint(&s);
+    drop(s);
+    let data = dir.path().join(DATA_PACK_FILE);
+    let f = std::fs::OpenOptions::new().write(true).open(&data).unwrap();
+    f.write_at(b"X", 29).unwrap();
+    drop(f);
+    append_bytes(&dir.path().join(INDEX_SNAP_FILE), b"\x00");
+    let s2 = ObjectStore::new_pack(dir.path());
+    match s2.init_layout() {
+        Err(CasError::Corrupt(_)) => {}
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+}
+
+#[test]
+fn index_snap_shared_meta_log_persist_uses_true_file_end() {
+    // The rollback path's interleave: the daemon (FS store) stays open
+    // while a memsnap split flushes IndexMem envelopes into the shared
+    // meta.log. The daemon's append bookkeeping then lags the real file;
+    // a write_ref that persisted that stale length would plant a
+    // mid-envelope trusted extent, and the next adopted open would
+    // truncate meta.log to it — destroying the fsynced flush (the live
+    // 2026-08-09 agentvfs-fc failure).
+    let (dir, s) = pack_store();
+    let (root, _blob) = commit_one_file(&s, b"/committed", b"v1");
+
+    // The split flushes IndexMem envelopes while `s` stays open.
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let mut mem_hashes = Vec::new();
+    for i in 0..40u32 {
+        let body = format!("mem record {i}").into_bytes();
+        mem_hashes.push((m.write_record(b"chunk", &body).unwrap(), body));
+    }
+    m.commit().unwrap();
+    drop(m);
+    let meta = dir.path().join(META_LOG_FILE);
+    let meta_len = file_len(&meta);
+
+    // The daemon keeps writing (its bookkeeping is now stale) and commits
+    // a ref — the persist must use the true envelope-boundary file end.
+    let h2 = s.write_blob(b"post-split guest work").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &root).unwrap();
+    let snap_bytes = std::fs::read(dir.path().join(INDEX_SNAP_FILE)).unwrap();
+    assert!(
+        snap_bytes.len() > 8 + 4 + 56 + 8,
+        "snapshot carries the fixed header"
+    );
+    // A mid-envelope extent would truncate the shared log on the next
+    // open: with the flush intact, every mem record still resolves.
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    assert_eq!(s2.read_blob(&h2).unwrap(), b"post-split guest work");
+    let m2 = MemStore::open(dir.path()).unwrap();
+    for (h, body) in &mem_hashes {
+        assert_eq!(
+            &m2.read_record(b"chunk", h).unwrap()[..],
+            &body[..],
+            "IndexMem flush survives the shared-log reopen"
+        );
+    }
+    assert_eq!(file_len(&meta), meta_len + 61 + head_record_len("main"));
+}
+
+#[test]
+fn mem_index_snap_open_adopts_and_falls_back() {
+    let (dir, _s) = pack_store();
+    let body1 = b"mem record one".as_slice();
+    let body2 = b"mem record two, longer".as_slice();
+    let body3 = b"mem record three".as_slice();
+    let snap = dir.path().join(MEM_SNAP_FILE);
+    let meta = dir.path().join(META_LOG_FILE);
+
+    let mut m = MemStore::open(dir.path()).unwrap();
+    assert!(!snap.exists(), "opens never write the mem snapshot");
+    let h1 = m.write_record(b"chunk", body1).unwrap();
+    m.commit().unwrap();
+    assert!(snap.exists(), "commit persists index-mem.snap");
+    let h2 = m.write_record(b"chunk", body2).unwrap();
+    m.commit().unwrap();
+    let snap_s2 = std::fs::read(&snap).unwrap();
+    // A third commit, then its snapshot is rolled back by hand — the crash
+    // window the tail exists for: h3's envelopes are fsynced in meta.log
+    // but the snapshot still names the previous commit's extents.
+    let h3 = m.write_record(b"chunk", body3).unwrap();
+    m.commit().unwrap();
+    let snap_s3 = std::fs::read(&snap).unwrap();
+    let want_mem_len = m.mem_len();
+    drop(m);
+
+    // Adopted open: the tail past the stale snapshot re-scans h3's record
+    // and envelope; every record resolves. Opens never rewrite the cache.
+    std::fs::write(&snap, &snap_s2).unwrap();
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.mem_len(), want_mem_len);
+    assert_eq!(m2.read_record(b"chunk", &h1).unwrap(), body1);
+    assert_eq!(m2.read_record(b"chunk", &h2).unwrap(), body2);
+    assert_eq!(m2.read_record(b"chunk", &h3).unwrap(), body3, "tail harvest");
+    assert_eq!(
+        std::fs::read(&snap).unwrap(),
+        snap_s2,
+        "opens never rewrite the mem snapshot"
+    );
+    drop(m2);
+
+    // Corrupt the cache: the full harvest finds the same state.
+    append_bytes(&snap, b"\x00");
+    let m3 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m3.mem_len(), want_mem_len, "corrupt cache: full scan");
+    assert_eq!(m3.read_record(b"chunk", &h3).unwrap(), body3);
+    drop(m3);
+
+    // Proof the adopted open skips the prefix: restore the valid cache,
+    // corrupt the FIRST meta envelope (a full re-harvest stops there and
+    // loses every record).
+    std::fs::write(&snap, &snap_s3).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+    f.write_at(b"\xff", 20).unwrap(); // inside the first envelope's payload
+    drop(f);
+    let m4 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(
+        m4.read_record(b"chunk", &h3).unwrap(),
+        body3,
+        "trusted prefix adopted (a full harvest would lose the records)"
+    );
+    drop(m4);
+    std::fs::remove_file(&snap).unwrap();
+    let m5 = MemStore::open(dir.path()).unwrap();
+    assert!(
+        m5.read_record(b"chunk", &h3).is_err(),
+        "full harvest stops at the corrupt envelope"
+    );
 }

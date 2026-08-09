@@ -146,6 +146,12 @@
 #   2026-08-08: r4 pin raised 292 -> 296 (tests/memsnap_fc.rs gained the 4
 #   dirty-range incremental-split tests of the Diff-mem-file split rider;
 #   no existing check touched).
+#   2026-08-09: r4 pin raised 296 -> 301 (tests/pack_store.rs gained the 5
+#   index.snap open-cache tests; crash7 drops the cache to keep testing the
+#   full-scan fsynced-region rule, and the O(1) bench's dir-entry count went
+#   3 -> 4 for index.snap — check logic otherwise untouched).
+#   2026-08-09: r4 pin raised 301 -> 302 (the shared-meta.log stale-extent
+#   regression test index_snap_shared_meta_log_persist_uses_true_file_end).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -2148,16 +2154,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (296 — 2026-08-08 stamp: +4 dirty-range incremental-split tests in tests/memsnap_fc.rs; was 292)"
+log "regression r4: cargo test -p agentvfs (302 — 2026-08-09 stamp: +1 shared-meta.log stale-extent regression test; was 301)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 296 ]]; then
+if [[ ${r4_total:-0} = 302 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 296 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 302 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

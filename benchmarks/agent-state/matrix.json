@@ -1,0 +1,88 @@
+{
+  "frozen": "2026-08-09",
+  "evidence": "benchmarks/agent-state/baselines-config.md §7b warmup sweep (2026-08-08) + post-optimization re-measure (2026-08-09: Diff+incremental split, memserve uffd restore, FC warm pool, pack-store index.snap cache)",
+  "spec": "docs/superpowers/specs/2026-08-06-agentvfs-agent-state-baselines-design.md",
+  "instances": [
+    "pytest-dev__pytest-5631",
+    "psf__requests-1921",
+    "psf__requests-6028",
+    "pylint-dev__pylint-4661",
+    "django__django-11532",
+    "matplotlib__matplotlib-21568",
+    "sympy__sympy-16597",
+    "sphinx-doc__sphinx-9229"
+  ],
+  "calibration_instance": "pytest-dev__pytest-5631",
+  "shapes": ["linear", "fanout", "reset"],
+  "fanout_n": 4,
+  "think_cap_s": 0.0,
+  "sensitivity_cells": {
+    "note": "one fanout cell pair with think_cap_s=2.0 on the calibration instance (git-criu + agentvfs-fc) to record the cap's wall-time sensitivity; not part of counted runs",
+    "think_cap_s": 2.0
+  },
+  "arms": {
+    "null":          {"shapes": ["linear"], "role": "determinism reference (no rollback semantics — cannot service reset/fanout)"},
+    "git-criu":      {"shapes": ["linear", "fanout", "reset"]},
+    "branchfs-criu": {"shapes": ["linear", "fanout", "reset"]},
+    "deltabox-sim":  {"shapes": ["linear", "fanout", "reset"]},
+    "agentenv-fc":   {"shapes": ["linear", "fanout", "reset"]},
+    "agentvfs-fc":   {"shapes": ["linear", "fanout", "reset"]}
+  },
+  "runs": {"counted": 3, "verification": 1},
+  "execution": {
+    "fc_arms": "strictly sequential; never concurrent with other FC/VM work",
+    "container_arms": "sequential in v1 (timings are findings); parallelize only with a stamped re-budget",
+    "cell_timeout_s": {"linear": 900, "fanout": 1800, "reset": 900},
+    "timeout_note": "≈5-10× warmup cell walls (30–160 s); a timeout means stuck, not slow"
+  },
+  "assertions": {
+    "every_cell": [
+      "all verb rows status ok (a stamped cannot-express row must carry a note)",
+      "rc_validation.unexpected == 0 (lineage-aware; ACCEPTED_RC_DIVERGENCE is empty at freeze)",
+      "fs coverage probes pass BOTH directions (pre survives, post is gone)"
+    ],
+    "runtime_probes": {
+      "git-criu,branchfs-criu,deltabox-sim": "ticker probes must FAIL as designed (pre-checkpoint ticker survives with counter skew; post-checkpoint ticker never dies) — the measured limitation row; absence of the failure is itself a gate failure",
+      "agentenv-fc,agentvfs-fc": "ticker probes pass both directions (counter exactly at the checkpoint instant; post-checkpoint ticker never exists)"
+    },
+    "a4_fork_store_bytes": {
+      "git-criu":    {"min": 5000000000, "note": "by-value worktrees; warmup 8.35 GB/fork"},
+      "agentenv-fc": {"max": 1500000000, "note": "child overlaybd uppers; warmup 39–395 MB"},
+      "agentvfs-fc": {"max": 500000000,  "note": "by-reference children; warmup 78 MB"}
+    },
+    "calibration_latency_bounds_ms": {
+      "_rule": "perop median per verb, calibration instance only, ≈3× warmup; regression tripwires, not targets",
+      "linear": {
+        "git-criu":      {"checkpoint": 18000},
+        "branchfs-criu": {"checkpoint": 2800},
+        "deltabox-sim":  {"checkpoint": 600},
+        "agentenv-fc":   {"checkpoint": 1700},
+        "agentvfs-fc":   {"checkpoint": 4500}
+      },
+      "fanout": {
+        "git-criu":      {"checkpoint": 10500, "fork": 155000},
+        "branchfs-criu": {"checkpoint": 2900,  "fork": 10000},
+        "deltabox-sim":  {"checkpoint": 700,   "fork": 3500},
+        "agentenv-fc":   {"checkpoint": 1700,  "fork": 61000},
+        "agentvfs-fc":   {"checkpoint": 4500,  "fork": 207000}
+      },
+      "reset": {
+        "git-criu":      {"checkpoint": 3100, "rollback": 5400},
+        "branchfs-criu": {"checkpoint": 3000, "rollback": 3600},
+        "deltabox-sim":  {"checkpoint": 600,  "rollback": 3300},
+        "agentenv-fc":   {"checkpoint": 1400, "rollback": 1300},
+        "agentvfs-fc":   {"checkpoint": 4500, "rollback": 1600}
+      }
+    },
+    "non_calibration_instances": "completion + probes + rc only; latency/store recorded as findings (first measurement, no bounds)"
+  },
+  "findings_arms": {
+    "A1_atomicity": "measured — fs probes (file written immediately pre-boundary, byte-exact after restore)",
+    "A2_coverage": "measured — coverage-probes.json verdicts per arm",
+    "A3_granularity": "stamped not-matrix-exercised (single-file restore granularity is a CLI property, not a replay workload)",
+    "A4_fork_economics": "measured — fork store bytes + children wall time",
+    "A5_cr_frequency": "measured — perop latency distributions, state-management share of cell wall",
+    "A6_distribution": "stamped cannot-express for CRIU/deltabox arms; agentvfs/agentenv evidence cited from gates 8/9e (cross-host), not re-run here",
+    "A7_durability": "stamped evidence=unit-gates (pack_store crash7 + kill-mid-capture tests), not a matrix cell"
+  }
+}

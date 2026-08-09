@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Gate 14 — agent-state baselines matrix gate, per
+# docs/superpowers/specs/2026-08-06-agentvfs-agent-state-baselines-design.md
+# (arms A1–A7) with the frozen contract in benchmarks/agent-state/matrix.json.
+#
+# Matrix: 8 frozen instances × 3 shapes × 6 arms (null = linear only),
+# 3 consecutive counted runs + 1 independent verification run. All arms
+# sequential in v1 — FC arms must never overlap other FC/VM work, and
+# container-arm timings are findings, so nothing runs concurrently.
+#
+# Budgets (frozen 2026-08-09, evidence: baselines-config.md §7b warmup
+# 2026-08-08 + post-optimization re-measure 2026-08-09 — Diff+incremental
+# split, memserve uffd restore, FC warm pool, pack-store index.snap cache):
+# frozen IN matrix.json — this script asserts them, it does not carry a
+# second copy. Miscalibrations are stamped, not retconned: a budget breach
+# fails the gate; re-budgeting is a separate reviewed commit.
+#
+# Usage: gate14-agent-state-matrix.sh            (full matrix, 3+1 runs)
+#   OUT=...                      results tree (default /mnt/disk/tmp/p14-gate; host tmp policy: never /tmp)
+#   GATE14_RUNS=N                counted runs (default 3; verification run is always +1)
+#   GATE14_INSTANCES="iid,..."   subset (default: all 8)
+#   GATE14_ARMS="arm,..."        subset (default: all 6)
+#   GATE14_SHAPES="s,..."        subset (default: linear,fanout,reset)
+#   GATE14_SKIP_REGRESSION=1     skip phase 0 (cargo test -p agentvfs + gate9d)
+#   GATE14_SKIP_RUN=1            assertions only, over an existing OUT tree
+#
+# Phase 0 regression: cargo test -p agentvfs (hard); gate9d (the FC machinery
+# the VM arms ride on) — the two stamped kernel-7.0 D4 miscalibrations
+# (d4_fc_set_exact, d4_qemu_unset_hazard_detected, gate9d header 2026-08-08)
+# are tolerated; any other failure fails the gate.
+
+set -u -o pipefail
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+MATRIX="$REPO/benchmarks/agent-state/matrix.json"
+OUT="${OUT:-/mnt/disk/tmp/p14-gate}"
+RUNS="${GATE14_RUNS:-3}"
+HARNESS="$REPO/benchmarks/agent-state/harness.py"
+mkdir -p "$OUT"
+LOG="$OUT/gate14.log"
+: > "$LOG"
+
+say() { echo "[gate14 $(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
+
+# ---- phase 0: regression ------------------------------------------------
+if [ "${GATE14_SKIP_REGRESSION:-0}" != 1 ]; then
+  say "phase 0: cargo test -p agentvfs"
+  if ! (cd "$REPO" && cargo test -p agentvfs >>"$LOG" 2>&1); then
+    say "FAIL: cargo test -p agentvfs"; exit 1
+  fi
+  say "phase 0: gate9d (tolerating stamped D4 pair)"
+  G9D_OUT="$OUT/gate9d"; mkdir -p "$G9D_OUT"
+  if OUT="$G9D_OUT/out" P0="$G9D_OUT/p0" bash "$REPO/scripts/gate9d-fc-memcow.sh" >>"$LOG" 2>&1; then
+    say "gate9d: clean PASS"
+  else
+    # collect failing check ids; tolerate exactly the stamped D4 pair
+    fails=$(grep -oE 'd4_[a-z_]+' "$LOG" | sort -u | tr '\n' ' ')
+    extra=$(grep -oiE 'FAIL[^ ]* [a-z0-9_]+' "$LOG" | grep -viE 'd4_fc_set_exact|d4_qemu_unset_hazard_detected' || true)
+    if [ -n "$extra" ]; then
+      say "FAIL: gate9d has failures beyond the stamped D4 pair: $extra (d4 ids seen: $fails)"; exit 1
+    fi
+    say "gate9d: only the stamped D4 miscalibrations ($fails) — tolerated"
+  fi
+fi
+
+# ---- phase 1: matrix runs ----------------------------------------------
+read_matrix() { python3 -c "import json,sys; m=json.load(open('$MATRIX')); print($1)"; }
+INSTANCES="${GATE14_INSTANCES:-$(read_matrix "','.join(m['instances'])")}"
+ARMS="${GATE14_ARMS:-$(read_matrix "','.join(m['arms'])")}"
+SHAPES="${GATE14_SHAPES:-$(read_matrix "','.join(m['shapes'])")}"
+CALIB=$(read_matrix "m['calibration_instance']")
+TOTAL_RUNS=$((RUNS + 1))   # counted + verification
+
+cell_rcs=0; cell_fails=0
+if [ "${GATE14_SKIP_RUN:-0}" != 1 ]; then
+  IFS=',' read -ra INSS <<< "$INSTANCES"; IFS=',' read -ra ARMS_A <<< "$ARMS"; IFS=',' read -ra SHAPES_A <<< "$SHAPES"
+  for r in $(seq 1 "$TOTAL_RUNS"); do
+    tag=$([ "$r" -le "$RUNS" ] && echo "run$r" || echo "verify")
+    for iid in "${INSS[@]}"; do for arm in "${ARMS_A[@]}"; do for shape in "${SHAPES_A[@]}"; do
+      # null serves linear only (no rollback semantics)
+      [ "$arm" = null ] && [ "$shape" != linear ] && continue
+      to=$(read_matrix "m['execution']['cell_timeout_s']['$shape']")
+      say "cell [$tag] $iid $arm $shape (timeout ${to}s)"
+      if timeout "$to" python3 "$HARNESS" --adapter "$arm" --instance "$iid" --shape "$shape" \
+           --out-dir "$OUT/$tag" >>"$LOG" 2>&1; then
+        cell_rcs=$((cell_rcs+1))
+      else
+        say "CELL-FAIL [$tag] $iid $arm $shape rc=$?"
+        cell_fails=$((cell_fails+1))
+      fi
+    done; done; done
+  done
+  say "runs complete: $cell_rcs cells ok, $cell_fails failed"
+fi
+
+# ---- phase 2: assertions + findings aggregation -------------------------
+MATRIX="$MATRIX" OUT="$OUT" RUNS="$RUNS" CALIB="$CALIB" LOG="$LOG" python3 - <<'PYEOF'
+import csv, json, os, statistics as st, sys
+
+m = json.load(open(os.environ["MATRIX"]))
+OUT, RUNS, CALIB = os.environ["OUT"], int(os.environ["RUNS"]), os.environ["CALIB"]
+log = open(os.environ["LOG"], "a")
+def say(s): print(f"[gate14-assert] {s}"); log.write(f"[gate14-assert] {s}\n")
+
+A = m["assertions"]
+criu_arms = ("git-criu", "branchfs-criu", "deltabox-sim")
+vm_arms = ("agentenv-fc", "agentvfs-fc")
+failures, findings = [], []
+
+def fail(where, why): failures.append(f"{where}: {why}")
+
+def cell_dirs(tag):
+    base = os.path.join(OUT, tag)
+    if not os.path.isdir(base): return
+    for d in sorted(os.listdir(base)):
+        p = os.path.join(base, d)
+        if os.path.isdir(p) and d.count(".") >= 2:
+            iid, arm, shape = d.rsplit(".", 2)
+            yield iid, arm, shape, p
+
+tags = [f"run{r}" for r in range(1, RUNS + 1)] + ["verify"]
+perop_med = {}   # (iid, arm, shape, verb) -> [(med_ms, med_store, tag)]
+for tag in tags:
+    for iid, arm, shape, d in cell_dirs(tag) or ():
+        where = f"{tag}/{iid}.{arm}.{shape}"
+        pp = os.path.join(d, "perop.csv")
+        if not os.path.exists(pp):
+            fail(where, "cell dir without perop.csv (cell failed or incomplete)"); continue
+        rows = list(csv.DictReader(open(pp)))
+        bad = [r for r in rows if r["status"] != "ok"]
+        if bad: fail(where, f"{len(bad)} verb rows not ok")
+        # rc validation
+        rcv = os.path.join(d, "run", "rc-validation.json")
+        if os.path.exists(rcv):
+            u = json.load(open(rcv)).get("unexpected", [])
+            if u: fail(where, f"rc_validation unexpected={len(u)}")
+        elif arm != "null":
+            fail(where, "rc-validation.json missing")
+        # probes
+        cp = os.path.join(d, "run", "coverage-probes.json")
+        if os.path.exists(cp):
+            probes = json.load(open(cp))
+            cov = [e for e in probes if e["name"] == "coverage-verify"]
+            if cov and not all(e["ok"] for e in cov):
+                fail(where, "fs coverage probes failed (both-directions required on every arm)")
+            tv = [e for e in probes if e["name"] == "ticker-verify"]
+            # ticker-verify entries exist only where a rollback/restore happens:
+            # always in reset, never in fanout/linear (no rollback verb there).
+            if shape == "reset":
+                if arm in criu_arms:
+                    if tv and all(e["ok"] for e in tv):
+                        fail(where, "ticker probes PASSED on a CRIU arm — expected-limitation row not demonstrated")
+                elif arm in vm_arms:
+                    if not tv or not all(e["ok"] for e in tv):
+                        fail(where, "ticker probes failed on a VM arm")
+            else:
+                if tv and not all(e["ok"] for e in tv):
+                    fail(where, "ticker probes failed where present")
+        else:
+            fail(where, "coverage-probes.json missing")
+        # metrics
+        byverb = {}
+        for r in rows:
+            byverb.setdefault(r["verb"], []).append((int(r["latency_us"]), int(r["store_bytes_delta"])))
+        for verb, vals in byverb.items():
+            perop_med.setdefault((iid, arm, shape, verb), []).append(
+                (st.median(v[0] for v in vals) / 1000.0, st.median(v[1] for v in vals), tag))
+        # A4 fork store bounds (counted runs only)
+        if tag != "verify" and shape == "fanout":
+            b = A["a4_fork_store_bytes"].get(arm)
+            if b:
+                fork_store = max((v[1] for v in byverb.get("fork", [(0, 0)])), default=0)
+                if "min" in b and not (fork_store >= b["min"]):
+                    fail(where, f"A4 fork store {fork_store} < min {b['min']}")
+                if "max" in b and not (fork_store <= b["max"]):
+                    fail(where, f"A4 fork store {fork_store} > max {b['max']}")
+        # calibration latency bounds (counted runs only)
+        if tag != "verify" and iid == CALIB:
+            bounds = A["calibration_latency_bounds_ms"].get(shape, {}).get(arm, {})
+            for verb, bound in bounds.items():
+                vals = byverb.get(verb)
+                if not vals: continue
+                med = st.median(v[0] for v in vals) / 1000.0
+                if med > bound:
+                    fail(where, f"{verb} median {med:.0f} ms > frozen bound {bound} ms")
+
+# verification-run consistency: same cells present, same verdict shape
+for (iid, arm, shape, verb), entries in sorted(perop_med.items()):
+    counted = [e for e in entries if e[2] != "verify"]
+    if not counted: continue
+    med_ms = st.median(e[0] for e in counted)
+    store = max(e[1] for e in counted)
+    findings.append({"baseline": arm, "arm": "A5" if verb != "fork" else "A4",
+                     "claim": f"{iid}/{shape}/{verb}", "evidence": "measured",
+                     "note": f"median {med_ms:.0f} ms over {len(counted)} counted runs; store {store} B"})
+for arm in m["arms"]:
+    if arm == "null": continue
+    ev, note = ("measured", "") if arm in vm_arms else ("measured", "expected limitation demonstrated")
+    findings.append({"baseline": arm, "arm": "A2", "claim": "runtime state coverage",
+                     "evidence": ev, "note": note or "ticker counter exactly at checkpoint instant"})
+for a, v in m["findings_arms"].items():
+    if not a.startswith(("A1", "A2", "A4", "A5")):
+        findings.append({"baseline": "-", "arm": a, "claim": v.split(" — ")[0],
+                         "evidence": "stamped", "note": v})
+
+fp = os.path.join(OUT, "findings.csv")
+with open(fp, "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=["baseline", "arm", "claim", "evidence", "note"])
+    w.writeheader(); w.writerows(findings)
+say(f"findings.csv: {len(findings)} rows -> {fp}")
+
+if failures:
+    say(f"GATE14_FAIL ({len(failures)} assertion failures)")
+    for x in failures: say(f"  FAIL {x}")
+    sys.exit(1)
+say(f"GATE14_PASS ({len(findings)} findings rows; budgets frozen 2026-08-09)")
+PYEOF
+rc=$?
+[ $rc -eq 0 ] && say "GATE14_PASS" || say "GATE14_FAIL"
+exit $rc

@@ -572,14 +572,14 @@ parse path; the control channel authenticates and enforces branch isolation.
   never run gate11 with a mapped-ram-capable `QEMU_BIN`; Gate 12 T1 supersedes
   it.
 
-## Memory-Snapshot Path — Optimization Backlog (2026-08-08)
+## Memory-Snapshot Path — Optimization Backlog (2026-08-08; ALL FOUR LANDED 2026-08-08)
 
 From the agent-state baselines warmup sweep (5 arms × 3 shapes on
 pytest-5631, `benchmarks/agent-state/baselines-config.md` §7b): with snapshot
 sizes comparable to AgentENV-fc, agentvfs-fc checkpoint is ~1.0–1.25 s vs
 ~0.41–0.65 s and rollback ~0.94 s vs ~0.40 s. The fs layer itself is not the
 cost (fs commit 7–9 ms, fs rollback 21–26 ms). The four levers, in order of
-measured headroom:
+measured headroom (post-landed numbers in baselines-config.md §7b note g):
 
 1. **Dirty-range-driven incremental split** — `memsnap split_firecracker`
    walks + hashes all 2 GiB of guest pages per checkpoint (~4 s, post-resume)
@@ -600,7 +600,11 @@ measured headroom:
    nydusd + Firecracker per rollback (403–604 ms of the ~0.94 s). AgentENV
    hides the same cost with a warm microVM pool (pool low_watermark=2).
    Harness/infra fix, no design change; narrows rollback to fs-rollback +
-   load only.
+   load only. (Landed FC-only: a pre-spawned daemon on the live store either
+   recover-truncates the active daemon's unfsynced appends — the f785819
+   hazard — or breaks the commit chain past one restore via a read-only
+   parent open; the daemon spawns at claim as the store's sole RW owner,
+   which is exactly the rollback's discard semantics.)
 
 ## Expected Progression
 

@@ -5,18 +5,50 @@ Per cell: nydusd serves an AgentVfs backend over the instance's RAFS pack;
 a Firecracker guest boots root-on-layer and runs the replay driver with
 the serial transport (ATVERB/GO lines on the console FIFO).
 
-  checkpoint k: PATCH /vm Paused → PUT /snapshot/create (Full; DEVICE_STATE
-                save commits the fs inside the snap) → PATCH /vm Resumed +
-                GO → memsnap split (manifest recorded, with the fs root).
-                Memory and fs are captured at one VMM stop — the pairing
-                is structural, no glue (that is the point).
+  checkpoint k: PATCH /vm Paused → PUT /snapshot/create → PATCH /vm
+                Resumed + GO → memsnap split → the raw snap-k.mem is
+                DELETED (opt 3). The first checkpoint on a given VM
+                process is Full + a parentless split; later ones are
+                Diff (track_dirty_pages, fresh mem path each — FC merges
+                a Diff into an existing file) + `split --incremental
+                --parent-manifest <mem_base>` (opt 1): only dirty extents
+                are hashed, holes inherit the parent's chunk hash, the
+                emitted manifest is complete. mem_base = the manifest the
+                current VM process started from (updated per checkpoint
+                and per rollback claim; fork children restore from the
+                fork checkpoint's complete manifest, unchanged by opt 1).
+                DEVICE_STATE save still commits the fs at the VMM stop —
+                the memory/fs pairing stays structural.
+                Metric fields: latency_us = the FC snapshot create call;
+                dump_us = the split (O(dirty) when incremental);
+                fs_us = the pause; snap_type + diff_pages (SEEK_DATA
+                extents of the Diff mem file) record the mode.
   rollback k:   POST /api/v2/agentvfs/rollback {root} on the live daemon
-                (fs ref moves) → kill FC + daemon → fresh daemon on the
-                same store + fresh FC → PUT /snapshot/load (File backend,
-                eager) → GO with resume_step. The restored guest's driver
-                jumps past the rollback annotation and replays.
-  fork N:       v1 stamps cannot-express (eager children are the next
-                iteration — 9c C4 flow).
+                (fs ref moves) → kill the active FC+daemon+serve → spawn
+                a fresh daemon on the same store (its RW-open recovery of
+                the dead lineage's unfsynced tail is exactly the discard
+                we want) + claim a WARM-POOL Firecracker (pre-spawned,
+                parked pre-boot; pool size via AGENTVFS_FC_POOL, default
+                1; replenished post-rollback off the verb path) → memsnap
+                serve --firecracker on the checkpoint's manifest+store →
+                PUT /snapshot/load with the uffd mem backend (opt 2: lazy,
+                working-set-sized) → GO with resume_step + lin:restoreN.
+                NOTE the pool is FC-only by necessity: a daemon pre-opened
+                on the live store either recover-truncates the active
+                daemon's unfsynced appends (the f785819 hazard) or, via a
+                layered parent_store open (flat read-only), breaks the
+                commit chain past one restore. AGENTVFS_FC_RESTORE picks
+                coherent MODES, not per-step mixes: =uffd (default) is the
+                opt 1–4 chain (Diff splits + memserve + pool + mem files
+                dropped); =file is the whole legacy chain (Full snapshots
+                + full splits + raw mem kept + File restore) — a Diff mem
+                file cannot be File-loaded, so the fallback must pick the
+                chain at the checkpoint already.
+  fork N:       per child — store layered on parent_store, own memsnap
+                serve on the checkpoint manifest + parent store, own
+                daemon (AGENTVFS_MEMSERVE_SOCK) + FC, snapshot/load Uffd
+                (the gate9d D5 shape), GO with fork:len; the verb blocks
+                to last-child-done.
 """
 import json
 import os
@@ -51,17 +83,32 @@ class FcAgentvfsAdapter:
         # short path: unix sockets cap at ~108 chars (SUN_LEN); the gate
         # scripts use /tmp for the same reason
         self.sandbox = Path(f"/mnt/disk/asfc/{os.getpid()}")
+        self.act = self.sandbox       # active FC+daemon dir (pool claim moves it)
         self.ckpt_root = {}
         self.ckpt_snap = {}
+        self.ckpt_manifest = {}
         self.fc_proc = None
         self.nydusd_proc = None
+        self.serve_proc = None
         self.fifo_fd = None
         self.glog_off = 0
+        self.pool = []                # warm FC entries (dicts)
+        self._pool_seq = 0
+        self._serve_seq = 0
+        self.pooled_serve = None      # {"manifest","dir","proc"} for the latest checkpoint
+        self.restore_mode = os.environ.get("AGENTVFS_FC_RESTORE", "uffd")
+        self.pool_size = (int(os.environ.get("AGENTVFS_FC_POOL", "1"))
+                          if self.restore_mode != "file" else 0)
+        # opt 1: the manifest of the memory state the CURRENT VM process
+        # started from (None after a fresh boot → first checkpoint is
+        # Full; Diff checkpoints inherit against it). Updated at every
+        # checkpoint and at every rollback claim.
+        self.mem_base = None
 
     # ---------------------------------------------------------- helpers
     def fc(self, method, path, body):
         r = subprocess.run(
-            ["curl", "-sS", "--unix-socket", str(self.sandbox / "fc.sock"),
+            ["curl", "-sS", "--unix-socket", str(self.act / "fc.sock"),
              "-X", method, "-H", "Content-Type: application/json",
              "--data-raw", json.dumps(body),
              f"http://localhost{path}"],
@@ -69,7 +116,7 @@ class FcAgentvfsAdapter:
         return r.stdout
 
     def api(self, method, path, body=None):
-        cmd = ["curl", "-sS", "--unix-socket", str(self.sandbox / "api.sock"),
+        cmd = ["curl", "-sS", "--unix-socket", str(self.act / "api.sock"),
                "-X", method]
         if body is not None:
             cmd += ["-H", "Content-Type: application/json",
@@ -78,64 +125,143 @@ class FcAgentvfsAdapter:
                            capture_output=True, text=True)
         return r.stdout
 
-    def _write_cfg(self):
+    def _write_cfg(self, dir, store=None):
         cfg = {
             "version": 2,
             "backend": {"type": "localfs",
                         "localfs": {"dir": str(self.fixture / "blobs")}},
             "cache": {"type": "blobcache", "compressed": False,
                       "validate": False,
-                      "filecache": {"work_dir": str(self.sandbox / "cache")}},
+                      "filecache": {"work_dir": str(dir / "cache")}},
             "rafs": {"mode": "direct", "validate": False,
                      "enable_xattr": True},
-            "agentvfs": {"store": str(self.sandbox / "store"),
+            "agentvfs": {"store": str(store or (self.sandbox / "store")),
                          "branch": "main",
                          "entry_timeout_secs": 1.0,
                          "attr_timeout_secs": 1.0},
         }
-        (self.sandbox / "cfg.json").write_text(json.dumps(cfg))
+        (dir / "cfg.json").write_text(json.dumps(cfg))
 
-    def _start_nydusd(self):
-        self.nydusd_proc = subprocess.Popen(
+    def _start_nydusd(self, dir, memserve_bsock=None):
+        env = dict(os.environ)
+        if memserve_bsock:
+            # the vendored daemon's cooperative-registration marked block
+            env["AGENTVFS_MEMSERVE_SOCK"] = str(memserve_bsock)
+        proc = subprocess.Popen(
             [NYDUSD, "virtiofs",
-             "--sock", str(self.sandbox / "vhost.sock"),
+             "--sock", str(dir / "vhost.sock"),
              "--rlimit-nofile", "0",
-             "--apisock", str(self.sandbox / "api.sock"),
-             "--log-file", str(self.sandbox / "nydusd.log"),
-             "--config", str(self.sandbox / "cfg.json"),
+             "--apisock", str(dir / "api.sock"),
+             "--log-file", str(dir / "nydusd.log"),
+             "--config", str(dir / "cfg.json"),
              "--bootstrap", str(self.fixture / "boot.rafs")],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL)
+            stderr=subprocess.DEVNULL, env=env)
         deadline = time.time() + 30
         while time.time() < deadline:
-            if (self.sandbox / "vhost.sock").exists() and \
-               (self.sandbox / "api.sock").exists():
-                return
+            if (dir / "vhost.sock").exists() and (dir / "api.sock").exists():
+                return proc
             time.sleep(0.2)
-        raise RuntimeError("nydusd sockets never appeared — see nydusd.log")
+        raise RuntimeError(f"nydusd sockets never appeared — see {dir}/nydusd.log")
 
-    def _start_fc(self):
-        glog = open(self.sandbox / "guest.log", "ab", buffering=0)
-        fclog = open(self.sandbox / "fc.log", "ab", buffering=0)
-        self.fc_proc = subprocess.Popen(
+    def _start_fc(self, dir, glog_path=None):
+        """FC with cwd=dir (the vmstate's relative vhost.sock resolves
+        there). The ACTIVE guest's serial console appends to the shared
+        sandbox guest.log (verb_events tracks one offset across restore
+        generations); fork children get their own dir-local logs."""
+        fifo = dir / "fifo"
+        if fifo.exists():
+            fifo.unlink()
+        os.mkfifo(fifo)
+        ffd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        glog = open(glog_path or (self.sandbox / "guest.log"), "ab", buffering=0)
+        fclog = open(dir / "fc.log", "ab", buffering=0)
+        proc = subprocess.Popen(
             [FC, "--api-sock", "fc.sock", "--id", f"agentstate-{os.getpid()}"],
-            cwd=self.sandbox, stdin=self.fifo_fd, stdout=glog, stderr=fclog)
+            cwd=dir, stdin=ffd, stdout=glog, stderr=fclog)
         deadline = time.time() + 30
         while time.time() < deadline:
-            if (self.sandbox / "fc.sock").exists():
-                return
+            if (dir / "fc.sock").exists():
+                return proc, ffd
             time.sleep(0.2)
-        raise RuntimeError("fc.sock never appeared — see fc.log")
+        raise RuntimeError(f"fc.sock never appeared — see {dir}/fc.log")
 
-    def _kill_vms(self):
-        for p in (self.fc_proc, self.nydusd_proc):
+    def _start_serve(self, manifest, store, dir):
+        """memsnap serve --firecracker: binds --sock (FC's uffd backend)
+        and --backend-sock (nydusd's SET_MEM_TABLE registration) before
+        either peer connects (gate9d start_serve order)."""
+        slog = open(dir / "serve.log", "ab", buffering=0)
+        proc = subprocess.Popen(
+            [MEMSNAP, "serve", "--firecracker",
+             "--manifest", manifest, "--store", str(store),
+             "--sock", str(dir / "serve.sock"),
+             "--backend-sock", str(dir / "serve-backend.sock")],
+            stdin=subprocess.DEVNULL, stdout=slog, stderr=subprocess.STDOUT)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if (dir / "serve.sock").exists() and (dir / "serve-backend.sock").exists():
+                return proc
+            time.sleep(0.1)
+        raise RuntimeError(f"memsnap serve sockets never appeared — see {dir}/serve.log")
+
+    def _kill_active(self):
+        for p in (self.fc_proc, self.nydusd_proc, self.serve_proc):
             if p and p.poll() is None:
                 p.kill()
-        for f in ("vhost.sock", "api.sock", "fc.sock"):
+        self.fc_proc = self.nydusd_proc = self.serve_proc = None
+        for f in ("vhost.sock", "api.sock", "fc.sock",
+                  "serve.sock", "serve-backend.sock"):
             try:
-                (self.sandbox / f).unlink()
+                (self.act / f).unlink()
             except FileNotFoundError:
                 pass
+
+    # ---------------------------------------------------------- warm pool
+    # FC-only by design (see module docstring): a pre-spawned daemon on the
+    # live store is a recover-truncate hazard, and a layered (parent_store)
+    # pool daemon breaks the commit chain past one restore.
+    def _pool_spawn(self):
+        """One pre-boot Firecracker parked at its own pool dir. No fs
+        state, so it can be spawned at any time."""
+        self._pool_seq += 1
+        pdir = self.sandbox / f"pool-{self._pool_seq}"
+        pdir.mkdir(parents=True)
+        fc, ffd = self._start_fc(pdir)
+        self.pool.append({"dir": pdir, "fc": fc, "fifo_fd": ffd})
+
+    def _pool_claim(self):
+        if not self.pool:
+            self._pool_spawn()  # cold claim — still correct, just slower
+        return self.pool.pop()
+
+    def _pool_spawn_serve(self, manifest):
+        """Pre-arm a memsnap serve for the checkpoint just taken (post-
+        checkpoint post_verb). The serve's store open is read-only and its
+        manifest covers exactly the pages the next rollback may restore —
+        spawning it here takes its O(store-index) startup (measured
+        0.3–0.6 s) off the rollback path. A rollback to a non-latest
+        checkpoint would miss and start a fresh serve at claim."""
+        if self.pooled_serve and self.pooled_serve["proc"].poll() is None:
+            self.pooled_serve["proc"].kill()   # unclaimed previous serve
+        self.pooled_serve = None
+        self._serve_seq += 1
+        sdir = self.sandbox / f"servepool-{self._serve_seq}"
+        sdir.mkdir(parents=True)
+        proc = self._start_serve(manifest, self.sandbox / "store", sdir)
+        self.pooled_serve = {"manifest": manifest, "dir": sdir, "proc": proc}
+
+    def _serve_claim(self, manifest):
+        """The pooled serve only ever covers the LATEST checkpoint (the
+        reset shape's rollback target); anything else starts fresh.
+        Returns (dir, proc, pooled_hit)."""
+        ps = self.pooled_serve
+        self.pooled_serve = None
+        if ps and ps["manifest"] == manifest and ps["proc"].poll() is None:
+            return ps["dir"], ps["proc"], True
+        if ps and ps["proc"].poll() is None:
+            ps["proc"].kill()
+        proc = self._start_serve(manifest, self.sandbox / "store", self.act)
+        return self.act, proc, False
 
     def _glog_tail(self, marker, timeout=600):
         deadline = time.time() + timeout
@@ -154,17 +280,19 @@ class FcAgentvfsAdapter:
         self.fixture = FIX / self.iid
         if not (self.fixture / "boot.rafs").exists():
             sh(["bash", str(Path(__file__).parent / "fc_fixture.sh"), self.iid])
+        if self.restore_mode != "file" and \
+                not os.access("/dev/userfaultfd", os.R_OK | os.W_OK):
+            raise RuntimeError("/dev/userfaultfd not accessible; "
+                               "run: sudo chmod 0666 /dev/userfaultfd")
         self.sandbox.mkdir(parents=True, exist_ok=True)
-        self._write_cfg()
-        self._start_nydusd()
-        fifo = self.sandbox / "fifo"
-        if fifo.exists():
-            fifo.unlink()
-        os.mkfifo(fifo)
-        self.fifo_fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-        self._start_fc()
+        self._write_cfg(self.sandbox)
+        self.nydusd_proc = self._start_nydusd(self.sandbox)
+        self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
         self.fc("PUT", "/machine-config",
-                {"vcpu_count": 2, "mem_size_mib": 2048})
+                # dirty tracking is only needed for Diff checkpoints
+                # (uffd mode); a restored VM inherits it via the vmstate
+                {"vcpu_count": 2, "mem_size_mib": 2048,
+                 "track_dirty_pages": self.restore_mode != "file"})
         self.fc("PUT", "/boot-source", {
             "kernel_image_path": str(FIX / "vmlinuz"),
             "initrd_path": str(FIX / "irfs.cpio.gz"),
@@ -173,6 +301,8 @@ class FcAgentvfsAdapter:
                 {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"})
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
         self._glog_tail("ASRUN_BOOT", timeout=180)
+        if self.pool_size:
+            self._pool_spawn()  # first warm FC; FC-only pool has no fs state
 
     def verb_events(self, stop):
         """Tail guest.log for ATVERB lines (serial transport)."""
@@ -198,6 +328,25 @@ class FcAgentvfsAdapter:
 
     def start_driver(self):
         pass  # guest boots straight into the driver (guest-init.sh)
+
+    def post_verb(self, req, m):
+        """Off-verb pool work: after a checkpoint, pre-arm the serve for
+        it (its store-open cost leaves the rollback path); after a
+        rollback, replenish the warm FC pool. Failures only make the next
+        claim colder."""
+        if not self.pool_size:
+            return
+        t0 = time.perf_counter()
+        try:
+            if req["verb"] == "checkpoint":
+                self._pool_spawn_serve(m["manifest"])
+                m["serve_prearm_us"] = int((time.perf_counter() - t0) * 1e6)
+            elif req["verb"] == "rollback":
+                while len(self.pool) < self.pool_size:
+                    self._pool_spawn()
+                m["pool_replenish_us"] = int((time.perf_counter() - t0) * 1e6)
+        except Exception as e:  # noqa: BLE001
+            m["pool_note"] = f"pool work failed: {type(e).__name__}: {e}"
 
     def at_verb(self, verb, extra):
         if verb == "checkpoint":
@@ -237,7 +386,18 @@ class FcAgentvfsAdapter:
             time.sleep(1)
 
     def teardown(self):
-        self._kill_vms()
+        self._kill_active()
+        if self.pooled_serve and self.pooled_serve["proc"].poll() is None:
+            self.pooled_serve["proc"].kill()
+        self.pooled_serve = None
+        for e in self.pool:                      # warm-pool entries
+            if e["fc"].poll() is None:
+                e["fc"].kill()
+            try:
+                os.close(e["fifo_fd"])
+            except OSError:
+                pass
+        self.pool = []
         if self.fifo_fd is not None:
             os.close(self.fifo_fd)
             self.fifo_fd = None
@@ -255,14 +415,52 @@ class FcAgentvfsAdapter:
         shutil.rmtree(self.sandbox, ignore_errors=True)
 
     # ---------------------------------------------------------- verbs
+    @staticmethod
+    def _sparse_pages(path):
+        """Present 4 KiB pages in a (sparse) mem file, via SEEK_DATA —
+        the Diff snapshot's dirty-page count."""
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            size = os.path.getsize(path)
+            off = data = 0
+            while off < size:
+                try:
+                    d = os.lseek(fd, off, os.SEEK_DATA)
+                except OSError:
+                    break
+                try:
+                    h = os.lseek(fd, d, os.SEEK_HOLE)
+                except OSError:
+                    h = size
+                data += h - d
+                off = h
+            return data // 4096
+        finally:
+            os.close(fd)
+
     def _checkpoint(self, label, seq):
+        uffd = self.restore_mode != "file"
+        # opt 1: first checkpoint on THIS VM process is Full (a parentless
+        # split); every later one on the same process is a Diff into a
+        # FRESH mem path (FC merges a Diff into an existing same-size file
+        # — reuse would corrupt) + an incremental split against the newest
+        # memory manifest this process started from (self.mem_base).
+        # Invariant: post-uffd-restore memory content == the parent
+        # manifest exactly — untouched pages are holes and inherit the
+        # parent's chunk hash; guest-written pages are dirty-tracked and
+        # present in the Diff. FC's dirty tracking (KVM log / mincore) is
+        # a superset of truly-dirty, so inheritance is content-correct.
+        full = self.mem_base is None or not uffd
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         t1 = time.perf_counter()
         self.fc("PUT", "/snapshot/create", {
             "snapshot_path": str(self.sandbox / f"snap-{label}.vmstate"),
             "mem_file_path": str(self.sandbox / f"snap-{label}.mem"),
-            "snapshot_type": "Full"})
+            "snapshot_type": "Full" if full else "Diff"})
         t_snap = (time.perf_counter() - t1) * 1e6
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
@@ -271,42 +469,75 @@ class FcAgentvfsAdapter:
         # fs root comes from the committed store (DEVICE_STATE save commits)
         fs_root = sh_out([STORE_DUMP, str(self.sandbox / "store"), "--list"])
         fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
+        mem = self.sandbox / f"snap-{label}.mem"
+        diff_pages = self._sparse_pages(mem) if not full else None
         t2 = time.perf_counter()
-        manifest = sh_out([MEMSNAP, "split", "--firecracker",
-                           "--mem-file", str(self.sandbox / f"snap-{label}.mem"),
-                           "--vmstate", str(self.sandbox / f"snap-{label}.vmstate"),
-                           "--store", str(self.sandbox / "store"),
-                           "--fs-root", fs_root])
+        split_cmd = [MEMSNAP, "split", "--firecracker",
+                     "--mem-file", str(mem),
+                     "--vmstate", str(self.sandbox / f"snap-{label}.vmstate"),
+                     "--store", str(self.sandbox / "store"),
+                     "--fs-root", fs_root]
+        if not full:
+            split_cmd += ["--incremental", "--parent-manifest", self.mem_base]
+        manifest = sh_out(split_cmd)
         t_split = (time.perf_counter() - t2) * 1e6
         self.ckpt_root[label] = fs_root
-        self.ckpt_snap[label] = (self.sandbox / f"snap-{label}.vmstate",
-                                 self.sandbox / f"snap-{label}.mem")
+        self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
+        self.ckpt_manifest[label] = manifest.strip()
+        self.mem_base = manifest.strip()   # newest memory state on this VM
+        if uffd:
+            # opt 3: the raw mem file is redundant once the split lands
+            # (rollback/fork ride the memserve path); kept in file mode
+            mem.unlink()
         store_bytes = int(sh_out(["du", "-sb", str(self.sandbox / "store")]).split()[0])
         m = {
             "verb": "checkpoint", "label": label,
             "latency_us": int(t_snap),
             "dump_us": int(t_split), "fs_us": int((t1 - t0) * 1e6),
+            "snap_type": "Full" if full else "Diff",
+            "diff_pages": diff_pages,
             "status": "ok", "fs_root": fs_root, "manifest": manifest.strip(),
             "store_bytes_delta": store_bytes,
         }
         return m
 
     def _rollback(self, label, extra):
+        if self.restore_mode == "file":
+            return self._rollback_file(label, extra)
         root = self.ckpt_root[label]
-        vmstate, mem = self.ckpt_snap[label]
+        vmstate = self.ckpt_snap[label]
+        manifest = self.ckpt_manifest[label]
         t0 = time.perf_counter()
         resp = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_fs = (time.perf_counter() - t0) * 1e6
         t1 = time.perf_counter()
-        self._kill_vms()
-        self._start_nydusd()
-        self._start_fc()
-        t2 = time.perf_counter()
+        self._kill_active()
+        entry = self._pool_claim()
+        if self.fifo_fd is not None:
+            os.close(self.fifo_fd)
+        self.act = entry["dir"]
+        self.fc_proc = entry["fc"]
+        self.fifo_fd = entry["fifo_fd"]
+        tS = time.perf_counter()
+        sdir, self.serve_proc, serve_pooled = self._serve_claim(manifest)
+        t_serve = (time.perf_counter() - tS) * 1e6
+        # the daemon spawns only now: sole RW owner of the shared store,
+        # so its open-time recovery can only discard the dead lineage's
+        # unfsynced tail — which is precisely the rollback's job
+        self._write_cfg(self.act)
+        self.nydusd_proc = self._start_nydusd(self.act,
+                                                sdir / "serve-backend.sock")
+        # pin the fs ref explicitly (don't rely on the killed daemon's
+        # rollback write having fsynced before its recovery)
+        resp2 = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
+        t_claim = (time.perf_counter() - t1) * 1e6
+        t3 = time.perf_counter()
         load_resp = self.fc("PUT", "/snapshot/load", {
             "snapshot_path": str(vmstate),
-            "mem_backend": {"backend_path": str(mem), "backend_type": "File"},
+            "mem_backend": {"backend_path": str(sdir / "serve.sock"),
+                            "backend_type": "Uffd"},
             "resume_vm": True})
-        t_load = (time.perf_counter() - t2) * 1e6
+        t_load = (time.perf_counter() - t3) * 1e6
         resume = extra.get("resume_step")
         # the restored driver is parked at the CHECKPOINT's wait (snapshot
         # state), not the rollback verb's — respond to the checkpoint's seq
@@ -315,6 +546,50 @@ class FcAgentvfsAdapter:
         os.write(self.fifo_fd,
                  f"GO {seq_k} {resume if resume is not None else '-'}"
                  f" lin:restore{self._restore_n}\n".encode())
+        # the claimed VM process started from this manifest — the next
+        # checkpoint's incremental split inherits against it
+        self.mem_base = manifest
+        m = {
+            "verb": "rollback", "label": label,
+            "latency_us": int((time.perf_counter() - t0) * 1e6),
+            "fs_us": int(t_fs), "respawn_us": int(t_claim),
+            "serve_us": int(t_serve), "serve_pooled": serve_pooled,
+            "load_us": int(t_load),
+            "status": "ok", "rollback_resp": resp[:100], "pool_resp": resp2[:100],
+            "load_resp": load_resp[:200],
+            "store_bytes_delta": 0, "rss_bytes_delta": 0,
+        }
+        return m
+
+    def _rollback_file(self, label, extra):
+        """Pre-opt eager path (AGENTVFS_FC_RESTORE=file): fresh daemon+FC
+        on the same store, File-backend load of the raw mem file."""
+        root = self.ckpt_root[label]
+        vmstate = self.ckpt_snap[label]
+        mem = self.sandbox / f"snap-{label}.mem"
+        t0 = time.perf_counter()
+        resp = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
+        t_fs = (time.perf_counter() - t0) * 1e6
+        t1 = time.perf_counter()
+        self._kill_active()
+        self.nydusd_proc = self._start_nydusd(self.sandbox)
+        self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
+        self.act = self.sandbox
+        t2 = time.perf_counter()
+        load_resp = self.fc("PUT", "/snapshot/load", {
+            "snapshot_path": str(vmstate),
+            "mem_backend": {"backend_path": str(mem), "backend_type": "File"},
+            "resume_vm": True})
+        t_load = (time.perf_counter() - t2) * 1e6
+        resume = extra.get("resume_step")
+        seq_k = self.ckpt_seq[label]
+        self._restore_n = getattr(self, "_restore_n", 0) + 1
+        os.write(self.fifo_fd,
+                 f"GO {seq_k} {resume if resume is not None else '-'}"
+                 f" lin:restore{self._restore_n}\n".encode())
+        # the restored VM's memory == this manifest's content (file mode
+        # always Full-splits, but keep the tracker truthful)
+        self.mem_base = self.ckpt_manifest[label]
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -327,10 +602,12 @@ class FcAgentvfsAdapter:
 
     # ---------------------------------------------------------- fork
     def _fork(self, extra):
-        """Eager children from the last checkpoint's snapshot (9c C4
-        flow): per child — store layered on parent_store, own daemon+FC,
-        snapshot/load File backend, GO with fork:len. Children replay the
-        suffix in fork-mode and are discarded after measurement.
+        """Lazy children from the last checkpoint (gate9d D5 shape): per
+        child — own store layered on parent_store, own memsnap serve on
+        the checkpoint manifest + parent store, own daemon + FC,
+        snapshot/load with the uffd backend (File backend + raw mem file
+        under AGENTVFS_FC_RESTORE=file), GO with fork:len. Children replay
+        the suffix in fork-mode and are discarded after measurement.
 
         Latency note: BLOCKS until all children finish the suffix (the
         parent's GO goes out after) — the reference semantics the other
@@ -339,7 +616,10 @@ class FcAgentvfsAdapter:
         n = extra["n"]
         label = extra["label"]
         parent_ckpt = self.last_ckpt
-        vmstate, mem = self.ckpt_snap[parent_ckpt]
+        vmstate = self.ckpt_snap[parent_ckpt]
+        manifest = self.ckpt_manifest[parent_ckpt]
+        use_uffd = self.restore_mode != "file"
+        mem = self.sandbox / f"snap-{parent_ckpt}.mem"  # file fallback only
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
                     else 12)
@@ -365,49 +645,27 @@ class FcAgentvfsAdapter:
                                  "parent_store": str(self.sandbox / "store")},
                 }
                 (cdir / "cfg.json").write_text(json.dumps(cfg))
-                np = subprocess.Popen(
-                    [NYDUSD, "virtiofs",
-                     "--sock", str(cdir / "vhost.sock"),
-                     "--rlimit-nofile", "0",
-                     "--apisock", str(cdir / "api.sock"),
-                     "--log-file", str(cdir / "nydusd.log"),
-                     "--config", str(cdir / "cfg.json"),
-                     "--bootstrap", str(self.fixture / "boot.rafs")],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL)
-                deadline = time.time() + 30
-                while not (cdir / "vhost.sock").exists():
-                    if time.time() > deadline:
-                        raise RuntimeError(f"child {i} nydusd never ready")
-                    time.sleep(0.2)
-                fifo = cdir / "fifo"
-                os.mkfifo(fifo)
-                ffd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-                glog = open(cdir / "guest.log", "ab", buffering=0)
-                fp = subprocess.Popen(
-                    [FC, "--api-sock", "fc.sock",
-                     "--id", f"agentstate-c{i}-{os.getpid()}"],
-                    cwd=cdir, stdin=ffd, stdout=glog,
-                    stderr=subprocess.DEVNULL)
-                deadline = time.time() + 30
-                while not (cdir / "fc.sock").exists():
-                    if time.time() > deadline:
-                        raise RuntimeError(f"child {i} fc never ready")
-                    time.sleep(0.2)
+                srv = (self._start_serve(manifest, self.sandbox / "store", cdir)
+                       if use_uffd else None)
+                np = self._start_nydusd(cdir, cdir / "serve-backend.sock"
+                                        if use_uffd else None)
+                fp, ffd = self._start_fc(cdir, cdir / "guest.log")
                 tL = time.perf_counter()
                 lr = subprocess.run(
                     ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
                      "-X", "PUT", "-H", "Content-Type: application/json",
                      "--data-raw", json.dumps({
                          "snapshot_path": str(vmstate),
-                         "mem_backend": {"backend_path": str(mem),
-                                         "backend_type": "File"},
+                         "mem_backend": {"backend_path": str(
+                                             cdir / "serve.sock" if use_uffd else mem),
+                                         "backend_type": "Uffd" if use_uffd else "File"},
                          "resume_vm": True}),
                      "http://localhost/snapshot/load"],
                     capture_output=True, text=True)
                 load_us = int((time.perf_counter() - tL) * 1e6)
                 children.append({"idx": i, "dir": cdir, "fifo_fd": ffd,
-                                 "fc": fp, "nydusd": np, "load_us": load_us,
+                                 "fc": fp, "nydusd": np, "serve": srv,
+                                 "load_us": load_us,
                                  "load_resp": lr.stdout[:200]})
             for c in children:
                 # children restore from the parent CHECKPOINT's snapshot —
@@ -431,15 +689,34 @@ class FcAgentvfsAdapter:
                 done_at = time.perf_counter()
                 store_bytes = int(sh_out(["du", "-sb", str(c["dir"] / "store")]).split()[0]) \
                     if (c["dir"] / "store").exists() else 0
+                # the serve prints SERVED when its streams are gone:
+                # kill the VMM+daemon, then let the serve exit on its own
+                for p in (c["fc"], c["nydusd"]):
+                    if p and p.poll() is None:
+                        p.kill()
+                served = None
+                if c.get("serve") is not None:
+                    try:
+                        c["serve"].wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        c["serve"].kill()
+                    try:
+                        sm = re.search(r"^SERVED faults=\d+ pages=\d+ bytes=(\d+)",
+                                       (c["dir"] / "serve.log").read_text(errors="replace"),
+                                       re.M)
+                        served = int(sm.group(1)) if sm else None
+                    except OSError:
+                        pass
                 per_child.append({
                     "idx": c["idx"], "load_us": c["load_us"],
                     "done_us": int((done_at - t0) * 1e6),
                     "store_bytes": store_bytes,
+                    "served_bytes": served,
                     "done": "ASRUN_DONE" in text or "CHILD_DONE" in text,
                 })
         finally:
             for c in children:
-                for p in (c["fc"], c["nydusd"]):
+                for p in (c["fc"], c["nydusd"], c.get("serve")):
                     if p and p.poll() is None:
                         p.kill()
                 try:
@@ -448,13 +725,14 @@ class FcAgentvfsAdapter:
                     pass
                 import shutil as _shutil
                 # preserve child logs for forensics before removing the dir
-                glog = c["dir"] / "guest.log"
-                if glog.exists():
-                    try:
-                        _shutil.copy2(glog, self.run_dir / "run"
-                                      / f"guest-{label}-c{c['idx']}.log")
-                    except OSError:
-                        pass
+                for lf in ("guest.log", "serve.log"):
+                    src = c["dir"] / lf
+                    if src.exists():
+                        try:
+                            _shutil.copy2(src, self.run_dir / "run"
+                                          / f"{lf[:-4]}-{label}-c{c['idx']}.log")
+                        except OSError:
+                            pass
                 _shutil.rmtree(c["dir"], ignore_errors=True)
         return {
             "verb": "fork", "label": label, "n": n,

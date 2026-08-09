@@ -53,11 +53,18 @@ fi
 # --- 3. shared initramfs ------------------------------------------------------
 if [ ! -f "$FIX/irfs.cpio.gz" ]; then
   echo "[fc-fixture] building initramfs"
+  # the virtiofs module must match the GUEST kernel (vmlinuz), not the
+  # host's uname -r — they diverge after a host kernel upgrade (latent
+  # until a 6.17-host -> 7.0-host rebuild produced an unloadable module)
+  [ -f "$FIX/vmlinuz" ] || { echo "[fc-fixture] vmlinuz missing — run the kernel download first" >&2; exit 1; }
+  GUEST_KVER=$(file "$FIX/vmlinuz" | grep -oE 'version [0-9][0-9.]*-[0-9]+-generic' | awk '{print $2}')
+  [ -n "$GUEST_KVER" ] || { echo "[fc-fixture] cannot read guest kernel version from $FIX/vmlinuz" >&2; exit 1; }
+  echo "[fc-fixture] guest kernel: $GUEST_KVER"
   rm -rf "$FIX/irfs" && mkdir -p "$FIX/irfs/bin" "$FIX/irfs/lib/modules"
   cp "$(command -v busybox)" "$FIX/irfs/bin/busybox"
-  zstd -d -c "/lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko.zst" \
+  zstd -d -c "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko.zst" \
     > "$FIX/irfs/lib/modules/virtiofs.ko" 2>/dev/null \
-    || cp "/lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko" "$FIX/irfs/lib/modules/"
+    || cp "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko" "$FIX/irfs/lib/modules/"
   cat > "$FIX/irfs/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -65,6 +72,9 @@ mkdir -p /proc /sys /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# loopback up before the real root — agent trajectories run test servers
+# on 127.0.0.1 (docker's --network none keeps lo up; a bare guest must too)
+ip link set lo up 2>/dev/null || true
 insmod /lib/modules/virtiofs.ko
 mkdir -p /newroot
 mount -t virtiofs agentvfs /newroot

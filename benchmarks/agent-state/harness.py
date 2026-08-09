@@ -97,6 +97,7 @@ class NullAdapter:
 
     def wait_done(self):
         t0 = time.time()
+        gone_since = None
         while not (self.run_dir / "run" / "steps-log.csv").exists():
             if time.time() - t0 > 3600:
                 raise TimeoutError("driver never finished")
@@ -105,9 +106,17 @@ class NullAdapter:
                 capture_output=True,
             )
             if r.returncode != 0:
-                log = self.run_dir / "run" / "driver.log"
-                tail = log.read_text()[-2000:] if log.exists() else "(no driver.log)"
-                raise RuntimeError(f"driver died mid-run:\n{tail}")
+                # same grace idiom as adapters_git/adapters_agentenv: a clean
+                # exit beats the steps-log flush by a moment — only declare
+                # death if the driver stays gone (and no log appears).
+                if gone_since is None:
+                    gone_since = time.time()
+                elif time.time() - gone_since > 120:
+                    log = self.run_dir / "run" / "driver.log"
+                    tail = log.read_text()[-2000:] if log.exists() else "(no driver.log)"
+                    raise RuntimeError(f"driver died mid-run:\n{tail}")
+            else:
+                gone_since = None
             time.sleep(2)
 
     def teardown(self):

@@ -19,6 +19,9 @@ export AGENTSTATE_CONDA_ENV="/opt/miniconda3/envs/${ENVNAME}/bin"
 export PATH="/opt/miniconda3/bin:${AGENTSTATE_CONDA_ENV}:$PATH"
 export HOME="${HOME:-/root}"
 git config --global --add safe.directory /testbed 2>/dev/null
+# NOTE: loopback (lo) is brought up by the initrd /init (fc_fixture.sh,
+# busybox ip) before switch_root — an in-guest ioctl here was tried and
+# perturbed /dev state on this kernel; keep it in the initrd.
 
 mkdir -p /tmp/asrun
 cd /testbed

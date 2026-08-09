@@ -12,7 +12,7 @@ use agentvfs::memsnap::{
     zero_chunk_hash, BlockManifest, Manifest, RangeSource, CHUNK_RECORD_LEN,
     MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
-use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, FC_BLOCK_NAME};
+use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, split_firecracker_incremental, FC_BLOCK_NAME};
 use agentvfs::object_store::ObjectStore;
 use agentvfs::pack_store::MemStore;
 
@@ -164,6 +164,230 @@ fn incremental_split_stores_only_novel_pages() {
     let mman_rec = 16 + (1 + 4 + mman_body.len() as u64);
     assert_eq!(len2 - len1, 2 * chunk_rec + mman_rec);
     assert_eq!(meta2 - meta1, 3 * (13 + 48));
+}
+
+// -- Phase 9d incremental: dirty-range-driven split of Diff mem files ------------
+
+fn fc_split_inc(
+    dir: &std::path::Path,
+    mem_path: &std::path::Path,
+    root: Hash,
+    threads: usize,
+    parent: Option<&Hash>,
+) -> Hash {
+    let f = std::fs::File::open(mem_path).expect("open mem file");
+    let size = f.metadata().expect("metadata").len();
+    let mut mem = MemStore::open(dir).expect("MemStore::open");
+    split_firecracker_incremental(&f, size, VMSTATE, root, &mut mem, threads, parent)
+        .expect("incremental split")
+}
+
+/// The incremental split of a Diff mem file against its parent produces the
+/// manifest a FULL split of the merged memory contents produces — the
+/// restore side never needs the raw diff.
+#[test]
+fn incremental_split_matches_full_split_of_merged_content() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    // 64-page base: pattern pages at 0/3/6/9/12/15, holes elsewhere.
+    let base = mem_file(
+        dir.path(),
+        "mem-base",
+        64,
+        &[(0, 0x10), (3, 0x11), (6, 0x12), (9, 0x13), (12, 0x14), (15, 0x15)],
+    );
+    let m1 = fc_split(dir.path(), &base, root);
+
+    // The Diff (sparse — only present pages are pwritten): slot 3 changes,
+    // slot 20 turns non-zero, slot 6 is dirtied back to all zeros, slot 9
+    // is re-written with UNCHANGED content (Firecracker marks written pages
+    // dirty regardless of content).
+    let diff = mem_file(
+        dir.path(),
+        "mem-diff",
+        64,
+        &[(3, 0xD3), (6, 0x00), (9, 0x13), (20, 0xD4)],
+    );
+    let m_inc = fc_split_inc(dir.path(), &diff, root, 1, Some(&m1));
+
+    // The merged contents = the base with the diff applied (slot 6's zeros
+    // may be a written page or a hole — both collapse); a full split of it
+    // is the reference manifest.
+    let merged = mem_file(
+        dir.path(),
+        "mem-merged",
+        64,
+        &[(0, 0x10), (3, 0xD3), (9, 0x13), (12, 0x14), (15, 0x15), (20, 0xD4)],
+    );
+    let m_expect = fc_split(dir.path(), &merged, root);
+    assert_eq!(m_inc, m_expect, "incremental(diff, parent) == full(merged contents)");
+
+    // Slot-level: the zero-dirtied page overrides its non-zero parent entry
+    // with the zero chunk; the unchanged-but-present page keeps the parent's
+    // chunk hash; holes inherit both ways.
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let pm = decode_manifest(&mem.read_record(MMAN_TAG, &m1).expect("parent mman")).expect("decode parent");
+    let im = decode_manifest(&mem.read_record(MMAN_TAG, &m_inc).expect("inc mman")).expect("decode inc");
+    assert_ne!(pm.blocks[0].page_hashes[6], zero_chunk_hash());
+    assert_eq!(im.blocks[0].page_hashes[6], zero_chunk_hash(), "zero-dirtied slot");
+    assert_eq!(
+        im.blocks[0].page_hashes[9],
+        pm.blocks[0].page_hashes[9],
+        "unchanged content, same chunk"
+    );
+    assert_eq!(
+        im.blocks[0].page_hashes[12],
+        pm.blocks[0].page_hashes[12],
+        "hole inherits a non-zero chunk"
+    );
+    assert_eq!(im.blocks[0].page_hashes[1], zero_chunk_hash(), "hole over a hole stays zero");
+
+    // The hash-pool path (--hash-threads >= 2) produces the identical
+    // manifest.
+    assert_eq!(
+        fc_split_inc(dir.path(), &diff, root, 4, Some(&m1)),
+        m_inc,
+        "hash pool: same manifest at any width"
+    );
+}
+
+/// Byte accounting: the incremental split stores only the diff's novel
+/// pages — a present page whose content already exists in the store (its
+/// own parent slot's content, or any other page's) dedups through the chunk
+/// index and appends nothing.
+#[test]
+fn incremental_split_stores_only_novel_dirty_pages() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let writes: Vec<(u64, u8)> = (0..8u64).map(|i| (i, 0x10 + i as u8)).collect();
+    let base = mem_file(dir.path(), "mem-inc-base", 64, &writes);
+    let m1 = fc_split(dir.path(), &base, root);
+    let len1 = MemStore::open(dir.path()).expect("reopen").mem_len();
+    let meta1 = std::fs::metadata(dir.path().join("meta.log"))
+        .expect("meta.log")
+        .len();
+
+    // The Diff: two novel pages (40/41), one page re-written with its own
+    // unchanged content (3 -> 0x13), one page duplicating another slot's
+    // content (42 = slot 0's 0x10), one page dirtied back to zeros (2).
+    let diff = mem_file(
+        dir.path(),
+        "mem-inc-diff",
+        64,
+        &[(2, 0x00), (3, 0x13), (40, 0xE0), (41, 0xE1), (42, 0x10)],
+    );
+    let m2 = fc_split_inc(dir.path(), &diff, root, 1, Some(&m1));
+
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let len2 = mem.mem_len();
+    let meta2 = std::fs::metadata(dir.path().join("meta.log"))
+        .expect("meta.log")
+        .len();
+    // mem.pack grows by the two novel chunks + the new manifest; meta.log by
+    // the three IndexMem envelopes. The deduped pages and the (unchanged)
+    // vmstate's mtail record append nothing.
+    let chunk_rec = 16 + (1 + 5 + 8 + PAGE_SIZE); // record: overhead + tag+body
+    let mman_body = mem.read_record(MMAN_TAG, &m2).expect("mman 2");
+    let mman_rec = 16 + (1 + 4 + mman_body.len() as u64);
+    assert_eq!(len2 - len1, 2 * chunk_rec + mman_rec);
+    assert_eq!(meta2 - meta1, 3 * (13 + 48));
+
+    let im = decode_manifest(&mman_body).expect("decode");
+    let pm = decode_manifest(&mem.read_record(MMAN_TAG, &m1).expect("parent mman")).expect("decode parent");
+    assert_eq!(im.blocks[0].page_hashes[2], zero_chunk_hash(), "zero-dirtied slot");
+    assert_eq!(
+        im.blocks[0].page_hashes[3],
+        pm.blocks[0].page_hashes[3],
+        "unchanged content dedups against its own parent slot"
+    );
+    assert_eq!(
+        im.blocks[0].page_hashes[42],
+        pm.blocks[0].page_hashes[0],
+        "content duplicates another slot's chunk"
+    );
+    assert_ne!(
+        im.blocks[0].page_hashes[40],
+        pm.blocks[0].page_hashes[40],
+        "novel page over an inherited hole"
+    );
+}
+
+/// The parent must be a Firecracker manifest of exactly this mem file's
+/// page space — anything else is a loud error, never a mis-split.
+#[test]
+fn incremental_split_rejects_a_mismatched_parent() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let diff = mem_file(dir.path(), "mem-rej-diff", 64, &[(7, 0x77)]);
+    let f = std::fs::File::open(&diff).expect("open");
+    let size = f.metadata().expect("metadata").len();
+    let mut mem = MemStore::open(dir.path()).expect("open");
+
+    // Parent over a different page count.
+    let small = mem_file(dir.path(), "mem-small", 32, &[(1, 0x5A)]);
+    let m_small = fc_split(dir.path(), &small, root);
+    assert!(
+        split_firecracker_incremental(&f, size, VMSTATE, root, &mut mem, 1, Some(&m_small)).is_err(),
+        "parent page-space mismatch"
+    );
+
+    // A QEMU manifest is not a parent.
+    let qemu_manifest = Manifest {
+        version: MANIFEST_VERSION_BITMAP,
+        prefix: qemu_prefix(),
+        section_id: 3,
+        instance_id: 0,
+        version_id: 4,
+        blocks: vec![BlockManifest {
+            name: b"pc.ram".to_vec(),
+            used_length: 64 * PAGE_SIZE,
+            page_hashes: vec![zero_chunk_hash(); 64],
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    };
+    let mbody = encode_manifest(&qemu_manifest).expect("encode qemu manifest");
+    let mq = mem.write_record(MMAN_TAG, &mbody).expect("write mman");
+    assert!(
+        split_firecracker_incremental(&f, size, VMSTATE, root, &mut mem, 1, Some(&mq)).is_err(),
+        "a QEMU manifest is not an incremental parent"
+    );
+
+    // An absent manifest is not a parent either.
+    let bogus = object_hash(b"mman", b"not a snapshot");
+    assert!(
+        split_firecracker_incremental(&f, size, VMSTATE, root, &mut mem, 1, Some(&bogus)).is_err(),
+        "absent parent"
+    );
+
+    // A mem file shorter than its declared size fails as in the full split.
+    assert!(
+        split_firecracker_incremental(&f, size + PAGE_SIZE, VMSTATE, root, &mut mem, 1, None).is_err(),
+        "mem file shorter than its declared size"
+    );
+}
+
+/// --incremental without a parent is a full split (holes are zero pages)
+/// with the hole reads skipped — a byte-identical manifest.
+#[test]
+fn incremental_split_without_a_parent_is_a_full_split() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let path = mem_file(dir.path(), "mem-nopar", 64, &[(0, 0x11), (5, 0x55), (63, 0xEE)]);
+    let m_full = fc_split(dir.path(), &path, root);
+    assert_eq!(
+        fc_split_inc(dir.path(), &path, root, 1, None),
+        m_full,
+        "parentless incremental == full split"
+    );
+    // A fully-sparse file (an empty Diff) is all holes either way.
+    let sparse = mem_file(dir.path(), "mem-empty", 64, &[]);
+    assert_eq!(
+        fc_split_inc(dir.path(), &sparse, root, 1, None),
+        fc_split(dir.path(), &sparse, root),
+        "no present extents at all"
+    );
 }
 
 #[test]

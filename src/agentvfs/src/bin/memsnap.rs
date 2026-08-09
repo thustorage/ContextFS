@@ -13,11 +13,16 @@
 //!             original sequential path). A file input advertising the
 //!             mapped-ram capability is split by the fixed-offset codec
 //!             (Phase 11 Design item 3); stdin is legacy streams only
-//!        memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N]
+//!        memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]
 //!          -> Phase 9d: split a raw Firecracker mem file (headerless guest
 //!             RAM) into the store; prints the manifest hash. --fs-root
 //!             names the paired FS tree; 'none' records an explicit
-//!             unpaired snapshot
+//!             unpaired snapshot. --incremental treats the mem file as a
+//!             Diff snapshot (track_dirty_pages): only present extents
+//!             (SEEK_DATA) are hashed, hole slots inherit their chunk from
+//!             --parent-manifest's snapshot — a complete manifest, equal to
+//!             a full split of the merged memory contents; without a parent
+//!             the split degenerates to a full one (holes are zero pages)
 //!        memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>
 //!          -> writes the regenerated migration stream (--light: page-less,
 //!             for the Phase 9b uffd-served restore). Output format defaults
@@ -144,7 +149,7 @@ use agentvfs::memsnap::{
     fetch_prefix, fetch_snapshot, join_stream, join_stream_light, load_thint, split_stream_with,
     CurlSource, Manifest, Thint, MMAN_TAG,
 };
-use agentvfs::memsnap_fc::{join_firecracker, split_firecracker_with};
+use agentvfs::memsnap_fc::{join_firecracker, split_firecracker_incremental, split_firecracker_with};
 use agentvfs::memsnap_mapped::{
     join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
 };
@@ -156,7 +161,7 @@ use agentvfs::{CasError, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
-         \x20      memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N]\n\
+         \x20      memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
@@ -229,8 +234,14 @@ fn thint_pairs(m: &Manifest, t: &Thint) -> Vec<(usize, Vec<u8>)> {
 
 /// Phase 9d split: flag pairs in any order; --fs-root is required so an
 /// unpaired snapshot is an explicit decision ('none'), never a default.
+/// --incremental treats the mem file as a Diff snapshot (track_dirty_pages,
+/// snapshot_type Diff): only present extents are hashed and hole slots
+/// inherit their chunk from --parent-manifest's snapshot (no parent: the
+/// split degenerates to a full one, with hole reads skipped).
 fn fc_split_cmd(args: &[String]) -> Result<()> {
     let (mut mem_file, mut vmstate, mut store, mut fs_root) = (None, None, None, None);
+    let mut parent: Option<String> = None;
+    let mut incremental = false;
     let mut threads = default_hash_threads();
     let mut i = 3; // args[1] = "split", args[2] = "--firecracker"
     while i < args.len() {
@@ -253,6 +264,14 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             }
             "--fs-root" => {
                 fs_root = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--incremental" => {
+                incremental = true;
+                i += 1;
+            }
+            "--parent-manifest" => {
+                parent = Some(val(i)?.clone());
                 i += 2;
             }
             "--hash-threads" => {
@@ -281,14 +300,36 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         Some(hex) => hex_to_hash_strict(hex)
             .ok_or_else(|| fc_bad_usage("--fs-root: invalid hash hex"))?,
     };
+    let parent = match parent {
+        None => None,
+        Some(hex) => Some(
+            hex_to_hash_strict(&hex)
+                .ok_or_else(|| fc_bad_usage("--parent-manifest: invalid hash hex"))?,
+        ),
+    };
+    if parent.is_some() && !incremental {
+        return Err(fc_bad_usage("--parent-manifest requires --incremental"));
+    }
     let f = std::fs::File::open(&mem_file)
         .map_err(|e| CasError::InvalidInput(format!("open {}: {e}", mem_file.display())))?;
     let mem_size = f.metadata().map_err(CasError::Io)?.len();
     let vmstate_bytes = std::fs::read(&vmstate)
         .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", vmstate.display())))?;
-    let mut r = BufReader::new(f);
     let mut store = MemStore::open(&store)?;
-    let h = split_firecracker_with(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store, threads)?;
+    let h = if incremental {
+        split_firecracker_incremental(
+            &f,
+            mem_size,
+            &vmstate_bytes,
+            fs_root,
+            &mut store,
+            threads,
+            parent.as_ref(),
+        )?
+    } else {
+        let mut r = BufReader::new(f);
+        split_firecracker_with(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store, threads)?
+    };
     println!("{h}");
     Ok(())
 }

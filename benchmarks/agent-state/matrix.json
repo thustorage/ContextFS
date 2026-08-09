@@ -4,14 +4,16 @@
   "spec": "docs/superpowers/specs/2026-08-06-agentvfs-agent-state-baselines-design.md",
   "instances": [
     "pytest-dev__pytest-5631",
-    "psf__requests-1921",
-    "psf__requests-6028",
     "pylint-dev__pylint-4661",
     "django__django-11532",
     "matplotlib__matplotlib-21568",
     "sympy__sympy-16597",
     "sphinx-doc__sphinx-9229"
   ],
+  "excluded_instances": {
+    "psf__requests-1921": "9 full test_requests.py suite runs per trajectory; post-mirror-fix these execute for real (httpbin now installs) and under no-egress replay each takes ~30-60 min (single-threaded local server + external-host timeouts, ~90% idle-blocked, measured 2026-08-09) → hours per cell, days per matrix. Excluded from the counted matrix pending an owner decision (side-matrix with per-instance timeouts, or accept the wall).",
+    "psf__requests-6028": "same class — 9 suite runs incl. test_lowlevel.py; same measurement."
+  },
   "calibration_instance": "pytest-dev__pytest-5631",
   "shapes": ["linear", "fanout", "reset"],
   "fanout_n": 4,

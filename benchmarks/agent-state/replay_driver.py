@@ -334,9 +334,15 @@ class Driver:
             ok = proc and lines is not None and seq and bool(growing)
         else:
             ok = (not proc) and lines is None
+        # the actual values pin the failure mechanism (a duplicated tick
+        # [.., k, k] = an in-flight write applied on both sides of the
+        # restore; a gap [.., k, k+2] = the fs behind the process)
+        vals = None if lines is None else ",".join(
+            lines[:3] + (["…", lines[-1]] if len(lines) > 4 else lines[3:]))
         self._cov_emit("ticker-verify", tag, expect=expect, proc=proc,
                        file=("absent" if lines is None else
                              f"{len(lines)}L seq={seq} growing={growing}"),
+                       vals=vals,
                        ok=ok)
         return 0 if ok else 2
 

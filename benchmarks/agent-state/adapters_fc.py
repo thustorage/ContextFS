@@ -410,8 +410,17 @@ class FcAgentvfsAdapter:
                     shutil.copy2(src, self.run_dir / "run" / f)
                 except OSError:
                     pass
+        # serve logs: forensics for the memserve restore path
+        for slog in self.sandbox.rglob("serve.log"):
+            try:
+                rel = slog.parent.name
+                shutil.copy2(slog, self.run_dir / "run" / f"serve-{rel}.log")
+            except OSError:
+                pass
         from adapters_git import collect_coverage_probes
         collect_coverage_probes(self.run_dir)
+        if os.environ.get("AGENTVFS_FC_KEEP"):
+            return  # debug: keep the sandbox (stores, snaps, serve logs)
         shutil.rmtree(self.sandbox, ignore_errors=True)
 
     # ---------------------------------------------------------- verbs

@@ -3622,8 +3622,20 @@ impl FileSystem for AgentVfs {
         if fh.staged.is_none() {
             fh.staged = Some(self.derive_stage(&node, fh.fallback_blob)?);
         }
-        let start = if fh.append {
-            fh.staged.as_ref().ok_or_else(|| io_err(libc::EIO))?.len
+        // O_APPEND emulation: the guest kernel positions every write itself
+        // (O_APPEND is resolved client-side to i_size), so the request
+        // offset is authoritative EXCEPT when it points past the staged end
+        // (guest i_size ahead of the stage — collapse the gap to the end,
+        // the historical behavior). Writes inside the staged length are
+        // writeback re-flushes of already-staged content (full-page flush at
+        // offset 0) and MUST stay positional: appending them re-adds bytes
+        // the file already has (the agentvfs-fc uffd ticker-verify vals=0,0
+        // corruption), and after a checkpoint/restore the guest legitimately
+        // re-flushes completions that were in the memory image, so the flush
+        // has to be idempotent.
+        let staged_len = fh.staged.as_ref().ok_or_else(|| io_err(libc::EIO))?.len;
+        let start = if fh.append && offset > staged_len {
+            staged_len
         } else {
             offset
         };

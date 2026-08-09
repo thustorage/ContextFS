@@ -293,6 +293,13 @@ struct VhostUserFsBackend {
     server: Arc<Server<Arc<Vfs>>>,
     // handle request from slave to master
     vu_req: Option<Backend>,
+    // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
+    // The live vrings, cloned out of `handle_event`'s argument (they are
+    // `Arc<Mutex<_>>` handles, so the clones share the state) so the
+    // device-state SAVE can drain submitted-but-unprocessed requests before
+    // the fs commit. See set_device_state_fd.
+    vrings: Vec<VringMutex<AgentVfsGuestMem>>,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 impl VhostUserFsBackend {
@@ -414,6 +421,9 @@ impl VhostUserFsBackendHandler {
             mem: None,
             server: Arc::new(Server::new(vfs)),
             vu_req: None,
+            // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
+            vrings: Vec::new(),
+            // === AGENTVFS LOCAL CHANGE END ===
         };
 
         Ok(VhostUserFsBackendHandler {
@@ -544,6 +554,19 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
             return Err(Error::HandleEventNotEpollIn.into());
         }
 
+        // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
+        // Stash the live vrings once so the device-state SAVE can drain
+        // submitted-but-unprocessed requests into the checkpoint's fs
+        // commit (see set_device_state_fd). The clones share the
+        // `Arc<Mutex<_>>` state with the event loop's handles.
+        {
+            let mut backend = self.backend.lock().unwrap();
+            if backend.vrings.is_empty() {
+                backend.vrings = vrings.to_vec();
+            }
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
+
         let mut vring_state = match device_event {
             HIPRIO_QUEUE_EVENT => {
                 debug!("HIPRIO_QUEUE_EVENT");
@@ -607,7 +630,40 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
             .name("vhost_user_device_state".to_string())
             .spawn(move || {
                 let mut file = file;
-                let _drain = backend.lock().unwrap();
+                // === AGENTVFS LOCAL CHANGE BEGIN: drain in-flight requests across the save (2026-08-09) ===
+                // The backend mutex alone does NOT drain the queue: a kick
+                // consumed just before the frontend's vring disable leaves
+                // its request submitted-but-unprocessed (the worker is
+                // merely behind this lock), and its completion would land
+                // in guest RAM after the fs commit — inside the snapshot's
+                // memory image, on an fs whose commit lacks it (a lost
+                // write: completion visible post-restore, content absent
+                // from the checkpoint). Finish every submitted request
+                // here, before the commit, so at the queue-state fence
+                // {requests complete} == {completions in the image} ==
+                // {writes in the commit}. Note this is only the commit-side
+                // half of the fence: the guest may still re-flush a page
+                // that was dirty in the image (its completion unreaped at
+                // the pause) as a NEW post-restore request — made safe by
+                // the positional O_APPEND write path in agentvfs vfs.rs.
+                // Lock order matches handle_event: vring guards first, then
+                // the backend mutex.
+                let mut be = if direction == VhostTransferStateDirection::SAVE {
+                    let vrings = backend.lock().unwrap().vrings.clone();
+                    let mut guards: Vec<_> = vrings.iter().map(|v| v.get_mut()).collect();
+                    let mut be = backend.lock().unwrap();
+                    for (i, g) in guards.iter_mut().enumerate() {
+                        if let Err(e) = be.process_queue(g) {
+                            warn!("agentvfs: device-state save: drain of queue {i} failed: {e}");
+                        }
+                    }
+                    drop(guards);
+                    be
+                } else {
+                    backend.lock().unwrap()
+                };
+                let _drain = &mut be;
+                // === AGENTVFS LOCAL CHANGE END ===
                 let result = match direction {
                     VhostTransferStateDirection::SAVE => {
                         nydus::agentvfs_device_state_save(&vfs, &mut file)

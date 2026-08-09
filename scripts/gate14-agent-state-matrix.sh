@@ -3,10 +3,12 @@
 # docs/superpowers/specs/2026-08-06-agentvfs-agent-state-baselines-design.md
 # (arms A1–A7) with the frozen contract in benchmarks/agent-state/matrix.json.
 #
-# Matrix: 8 frozen instances × 3 shapes × 6 arms (null = linear only),
-# 3 consecutive counted runs + 1 independent verification run. All arms
-# sequential in v1 — FC arms must never overlap other FC/VM work, and
-# container-arm timings are findings, so nothing runs concurrently.
+# Matrix: 8 frozen instances × 3 shapes × 6 arms (null = linear only).
+# Run protocol per matrix.json (amended 2026-08-09, owner decision): 2 counted
+# runs, no verification run (originally frozen as 3+1 — the amendment is
+# stamped in matrix.json, not retconned). All arms sequential in v1 — FC arms
+# must never overlap other FC/VM work, and container-arm timings are findings,
+# so nothing runs concurrently.
 #
 # Budgets (frozen 2026-08-09, evidence: baselines-config.md §7b warmup
 # 2026-08-08 + post-optimization re-measure 2026-08-09 — Diff+incremental
@@ -17,7 +19,8 @@
 #
 # Usage: gate14-agent-state-matrix.sh            (full matrix, 3+1 runs)
 #   OUT=...                      results tree (default /mnt/disk/tmp/p14-gate; host tmp policy: never /tmp)
-#   GATE14_RUNS=N                counted runs (default 3; verification run is always +1)
+#   GATE14_RUNS=N                counted runs override (default: matrix.json runs.counted)
+#   GATE14_VERIF=0|1             verification-run override (default: matrix.json runs.verification)
 #   GATE14_INSTANCES="iid,..."   subset (default: all 8)
 #   GATE14_ARMS="arm,..."        subset (default: all 6)
 #   GATE14_SHAPES="s,..."        subset (default: linear,fanout,reset)
@@ -33,7 +36,11 @@ set -u -o pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 MATRIX="$REPO/benchmarks/agent-state/matrix.json"
 OUT="${OUT:-/mnt/disk/tmp/p14-gate}"
-RUNS="${GATE14_RUNS:-3}"
+read_matrix() { python3 -c "import json; m=json.load(open('$MATRIX')); print($1)"; }
+# run protocol comes from the frozen contract (amended 2026-08-09: 2 counted,
+# no verification run); env overrides are for debugging, not for counted runs.
+RUNS="${GATE14_RUNS:-$(read_matrix "m['runs']['counted']")}"
+VERIF="${GATE14_VERIF:-$(read_matrix "m['runs']['verification']")}"
 HARNESS="$REPO/benchmarks/agent-state/harness.py"
 mkdir -p "$OUT"
 LOG="$OUT/gate14.log"
@@ -63,12 +70,11 @@ if [ "${GATE14_SKIP_REGRESSION:-0}" != 1 ]; then
 fi
 
 # ---- phase 1: matrix runs ----------------------------------------------
-read_matrix() { python3 -c "import json,sys; m=json.load(open('$MATRIX')); print($1)"; }
 INSTANCES="${GATE14_INSTANCES:-$(read_matrix "','.join(m['instances'])")}"
 ARMS="${GATE14_ARMS:-$(read_matrix "','.join(m['arms'])")}"
 SHAPES="${GATE14_SHAPES:-$(read_matrix "','.join(m['shapes'])")}"
 CALIB=$(read_matrix "m['calibration_instance']")
-TOTAL_RUNS=$((RUNS + 1))   # counted + verification
+TOTAL_RUNS=$((RUNS + VERIF))   # counted (+ verification, if the contract has one)
 
 cell_rcs=0; cell_fails=0
 if [ "${GATE14_SKIP_RUN:-0}" != 1 ]; then
@@ -93,11 +99,12 @@ if [ "${GATE14_SKIP_RUN:-0}" != 1 ]; then
 fi
 
 # ---- phase 2: assertions + findings aggregation -------------------------
-MATRIX="$MATRIX" OUT="$OUT" RUNS="$RUNS" CALIB="$CALIB" LOG="$LOG" python3 - <<'PYEOF'
+MATRIX="$MATRIX" OUT="$OUT" RUNS="$RUNS" VERIF="$VERIF" CALIB="$CALIB" LOG="$LOG" python3 - <<'PYEOF'
 import csv, json, os, statistics as st, sys
 
 m = json.load(open(os.environ["MATRIX"]))
-OUT, RUNS, CALIB = os.environ["OUT"], int(os.environ["RUNS"]), os.environ["CALIB"]
+OUT, RUNS, VERIF = os.environ["OUT"], int(os.environ["RUNS"]), int(os.environ["VERIF"])
+CALIB = os.environ["CALIB"]
 log = open(os.environ["LOG"], "a")
 def say(s): print(f"[gate14-assert] {s}"); log.write(f"[gate14-assert] {s}\n")
 
@@ -117,7 +124,7 @@ def cell_dirs(tag):
             iid, arm, shape = d.rsplit(".", 2)
             yield iid, arm, shape, p
 
-tags = [f"run{r}" for r in range(1, RUNS + 1)] + ["verify"]
+tags = [f"run{r}" for r in range(1, RUNS + 1)] + (["verify"] if VERIF else [])
 perop_med = {}   # (iid, arm, shape, verb) -> [(med_ms, med_store, tag)]
 for tag in tags:
     for iid, arm, shape, d in cell_dirs(tag) or ():

@@ -28,7 +28,8 @@
     "agentenv-fc":   {"shapes": ["linear", "fanout", "reset"]},
     "agentvfs-fc":   {"shapes": ["linear", "fanout", "reset"]}
   },
-  "runs": {"counted": 3, "verification": 1},
+  "runs": {"counted": 2, "verification": 0,
+           "amendment": "2026-08-09 owner decision, pre-first-run: counted 3→2, verification run dropped (wall-time lever). Medians/distributions are over the 2 counted runs; the verification pass is withdrawn, not failed."},
   "execution": {
     "fc_arms": "strictly sequential; never concurrent with other FC/VM work",
     "container_arms": "sequential in v1 (timings are findings); parallelize only with a stamped re-budget",

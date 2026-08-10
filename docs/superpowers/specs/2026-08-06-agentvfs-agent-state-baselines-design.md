@@ -242,6 +242,8 @@ granularity.
    baseline, arm, claim, evidence (measured | artifact-absent |
    paper-cited), note. 3 consecutive counted runs + 1 independent
    verification; miscalibrations stamped, not retconned.
+   **Amended by owner 2026-08-09: 2 counted runs, no verification
+   run** (stamped in `matrix.json`).
 7. **Non-goals**: no SWE-bench resolve-rate grading (task success is
    not the measurement); no live LLM; no DeltaBox *kernel-module*
    reimplementation (the userspace mechanism simulation is spec'd at
@@ -278,3 +280,87 @@ empty evidence column. Regression: `cargo test -p agentvfs` + gate9d
   from warmup evidence.
 - Think-gap cap choice trades wall time vs fairness; record the cap and
   the sensitivity (one arm with cap 0 vs cap frozen) if cheap.
+
+## Issues recorded — matrix run v5 (2026-08-09 13:57 UTC → 2026-08-10 03:28 UTC)
+
+First full-matrix execution: 6 instances × 16 cells × 2 counted runs =
+192 cells, **78 ok / 114 failed (GATE14_FAIL)**. Raw:
+`/mnt/disk/tmp/p14-gate/`; measured numbers and the per-cell census:
+`benchmarks/agent-state/baselines-config.md` §8. Every failure triaged;
+classified below per this spec's honesty rules (a demonstrated
+limitation is a result; our own bugs get fix commits, not findings
+rows).
+
+### Demonstrated limitations (structural — the A-row evidence base)
+
+- **L1 — git-as-checkpointer pairing glue (A4/A5).** Checkpoint is
+  dominated by the fs scan (`git add -A` over the 1.6 GB conda env:
+  503–5033 ms checkpoints). Fork = 44.1–49.9 s + **8.4–10.1 GB**
+  by-value store per 4-child fanout. And the glue itself exceeds the
+  2 GiB workload envelope: **45 memcg OOM kills logged in the run
+  window** (git at ~2.0 GB anon RSS; the replay driver died as a
+  bystander on 3 cells). Stock-tool composition pays for pairing in
+  latency, disk, *and* memory.
+- **L2 — branchfs FUSE POSIX fidelity (A2 family).** Real agent
+  workloads break on semantics, not speed: `rmdir` tombstones non-empty
+  dirs (pip's `os.removedirs` deleted the conda env from the view →
+  `python: command not found` mid-trajectory); `rename` drops the open
+  source inode (pytest `_write_pyc` storms — 12–24 tracebacks per pylint
+  cell, zero elsewhere); create/mkdir never clear tombstones (git
+  lockfile class). Baseline patched conservatively (makes it stronger);
+  patches recorded in baselines-config.md §8b-B.
+- **L3 — branchfs at doc-build scale.** All sphinx cells time out in
+  every shape, both runs (6/6) — FUSE branching does not survive
+  doc-build file churn at this instance's scale.
+- **L4 — AgentENV restore scaling.** Reset shape times out at the 900 s
+  cell budget on the four heavier instances in both runs (8 cells);
+  passes on the two lightest. Under investigation; candidate limitation
+  (rollback-to-warm-state is the reset shape's whole pattern).
+- **L5 — fork store asymmetry (A4 headline).** Per 4-child fork:
+  agentvfs **1.0–8.1 MB** (CAS by-reference + lazy serve) vs agentenv
+  73–272 MB (block-level child uppers) vs branchfs 2.6–74 MB *visible*
+  (by-value base copies behind it, §3 caveat) vs git-criu 8.4–10.1 GB.
+- **L6 — environment reproduction is the process arms' quiet gap.** 58
+  cells failed rc-validation on environment grounds alone (missing
+  tools, differing egress behavior), with zero state-semantics
+  divergences on the VM arms beyond our own bugs below. Composing stock
+  tools does not reproduce the agent *environment*; VM-level state does.
+  (Our minimal harness image is the specific instance of the gap —
+  config bug, kept as evidence of the composition burden.)
+
+### Our bugs (agentvfs — fix commits + gate notes, per non-goal 7)
+
+- **/dev was served by agentvfs, not devtmpfs** (fixture repack
+  flattened device nodes; the initrd's devtmpfs mount failed silently —
+  stderr swallowed *into* the agentvfs `/dev/null` regular file).
+  pylint's multiprocessing POSIX-semaphore traffic (`/dev/shm/sem.*`)
+  then churned the committed store and deleted `/dev/null` mid-run
+  (pylint fanout, rc 128 git class). Fix: initrd `mount --move /dev`
+  into the real root + tmpfs `/dev/shm` + loud mount verification.
+- **Guest-env fidelity**: `HOME=/` breaks matplotlib `import` (font
+  cache) at orig 1; django orig 74 (rc 1 vs 0) same family. Fix lands
+  with the /dev fix in guest-init.
+
+### Harness bugs (fixed in the harness; not findings)
+
+- `agentstate-criu:questing` minimal image lacks curl/dvipng/… vs the
+  full SWE image the null reference runs (58 cells).
+- git-criu's driver ran under the conda py3.6 (ASCII default) →
+  `UnicodeDecodeError` on UTF-8 trajectories (django ×6); branchfs and
+  deltabox already override to `/usr/bin/python3`.
+- **Completeness blind spot**: a cell whose driver died mid-run scored
+  rc-validation 0/0 (unexecuted steps are unexamined). Fix: the gate
+  asserts `ASRUN_DONE` rc + step-count completeness per cell.
+
+### Protocol notes
+
+- Run protocol amended by owner 2026-08-09 (item 6): 2 counted runs, no
+  verification run.
+- `psf__requests-1921/-6028` excluded (stamped `excluded_instances`):
+  post-mirror-fix their trajectories run 9 full `test_requests.py`
+  suites each, ~30–60 min/step under no-egress → hours per cell.
+  Pending owner decision: overnight side-matrix vs accept the 6-instance
+  matrix.
+- Full-matrix re-run follows the fix package (image rebuild, branchfs
+  fs.rs ×3, initrd/guest-init, harness completeness assert, AgentENV
+  restore investigation); §8 numbers are preliminary until then.

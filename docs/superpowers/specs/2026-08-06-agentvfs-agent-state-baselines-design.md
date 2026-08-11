@@ -364,3 +364,76 @@ rows).
 - Full-matrix re-run follows the fix package (image rebuild, branchfs
   fs.rs ×3, initrd/guest-init, harness completeness assert, AgentENV
   restore investigation); §8 numbers are preliminary until then.
+
+## Fix package — landed 2026-08-10 (pre-v6)
+
+Owner decisions (stamped in `matrix.json`): envelope **2 GiB → 4 GiB on
+all five arms** (D1 — the aligned envelope is the fairness contract; v5
+§8 numbers are the 2 GiB era); requests pair → **overnight side-matrix**
+with per-instance timeouts (gate14 reads `side_matrix.cell_timeout_s`;
+executed as a single findings pass, no bound assertions); **reset cell
+budget 900→1200 s** (post-E-fix sympy measures ~686 s — legitimately
+slow, not stuck).
+
+Per-cause disposition (full detail: `baselines-config.md` §8b-B):
+
+- **A image (58 cells)** — `agentstate-criu:questing` rebuilt from a
+  codified recipe (`benchmarks/agent-state/criu-image/`); missing-tool
+  set mined empirically (curl ×25 steps, conda PATH ×2, python3.10 ×1,
+  texlive/gs ×1); 6-instance trajectory replay vs the null references:
+  **0 rc mismatches**. L6 stands as the finding.
+- **B branchfs fidelity** — four conservative patches (rmdir ENOTEMPTY;
+  rename keeps open inodes; create/mkdir/symlink clear tombstones;
+  unlink/rename-overwrite preserve open-fd backing via an orphan slot),
+  plus a dangling-symlink unlink companion. Suites: 31/31 + 7/7 + 11/11
+  against the release binary inside the criu image.
+- **C /dev** — initrd `mount -o move /dev` into the real root + tmpfs
+  `/dev/shm` + loud ASRUN_FATAL verification; fixtures re-pack on
+  guest-init/fc_fixture edits (the v5 staleness hole). Spot check:
+  pylint fanout green.
+- **D1** — envelope raised (owner); git-criu sweep cells green at 4 GiB,
+  fork 29.7 s median (no OOM deaths; store unchanged 8.35 GB — the A4
+  evidence stands).
+- **D2** — git-criu driver on `/usr/bin/python3`.
+- **E agentenv reset** — root cause was NOT restore scaling: post-restore
+  egress flips REJECT→blackhole, so replayed curls burned full timeouts.
+  Adapter shim `_restore_egress_fastfail` (in-guest rtnetlink; keeps
+  envd/DNS routes, drops default, self-probes) after every rollback/fork
+  resume. Validated: sympy reset 686 s PASS 81/81 (v5: timed out),
+  django reset 43 s (v5: stalled ≥880 s). Server-side fix remains the
+  proper remedy (noted for the AgentENV vendored copy).
+- **F branchfs sphinx scale** — **withdrawn as a limitation**: it was
+  bug-driven, not scale-driven. With the B-series patches the sphinx
+  cells complete with full rc parity.
+- **G guest-env** — guest-init forces `HOME=/root` (PID 1 inherits
+  `HOME=/`; `${HOME:-...}` never fired). django linear green.
+- **H completeness** — harness asserts per-cell step-count completeness
+  + clean-exit marker (steps-log.csv / `ASRUN_DONE rc=0`); gate14
+  phase 2 requires the field. Validated on old + new cell trees.
+
+Two emergent items from the v6 validation itself:
+
+- **NEW agentvfs bug — fixed.** Mutating a base-backed directory
+  synthesized a virtual WorkingTree ancestor and flipped the dir's
+  lookup identity Base→Overlay (second nodeid for a live directory);
+  the guest kernel invalidated the stale dentry and processes parked in
+  that cwd failed `getcwd()` with ENOENT — the true mechanism under v5's
+  matplotlib orig-1 (masked then by the HOME=/ font-cache failure).
+  Fix: `AgentVfs::child_identity` (vfs.rs) — plain virtual ancestors are
+  identity-transparent; regression test
+  `mutation_under_base_dir_keeps_lookup_nodeid_stable`; 303/303; gate
+  note k (§7b); gate9d r4 pin 302→303.
+- **agentenv-fc 7-vs-6 network-off expression (stamped, not fixed).**
+  The sandbox keeps DNS + fast-fail REJECT (curl rc 7); the null
+  reference's `--network none` has no DNS (rc 6). Identical fs-visible
+  effect. 25 curl steps stamped in `ACCEPTED_RC_DIVERGENCE` (key shape
+  tightened to (arm, instance, orig)); the stamp table is itself a
+  findings row on substrate expression of "network off".
+
+4 GiB warmup re-measure (calibration instance, 15/15 green): every
+frozen calibration bound holds with ≥2.7× headroom — **no re-budget
+required** (agentvfs-fc Full c1 grew 1406→2424 ms; bounds assert
+medians, where Diff rows dominate). Regression: cargo test 303/0;
+gate9d clean outside the stamped D4 flap family. v6 full-matrix re-run
++ requests side-matrix follow; §8 numbers remain the 2 GiB v5 record
+until v6 lands.

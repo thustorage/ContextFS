@@ -667,6 +667,76 @@ fn readdirplus_takes_refs_plain_readdir_does_not() {
     fs.releasedir(&c, ROOT_ID, 0, h).unwrap();
 }
 
+#[test]
+fn mutation_under_base_dir_keeps_lookup_nodeid_stable() {
+    // Regression for the agent-state agentvfs-fc getcwd failure (the
+    // matplotlib orig-1 cell): the first mutation under a base-backed
+    // directory synthesizes a virtual WorkingTree entry for it
+    // (ensure_ancestors chain completeness). A lookup afterwards must STILL
+    // return the pre-mutation nodeid — a fresh nodeid makes the guest
+    // kernel invalidate the dentry it holds on the next entry-timeout
+    // revalidation, and a process parked in the directory loses its cwd
+    // (getcwd() → ENOENT; py3.8 pkgutil.extend_path → _path_isdir('') is
+    // where the import tripped over it).
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    // /etc is a pure-base dir in the fixture; this lookup models the kernel
+    // dentry a process holds as its cwd.
+    let before = lp(&fs, "/etc").unwrap();
+    let before_node = fs.inode_table().get(before.inode).unwrap();
+    assert!(matches!(before_node.backing, Backing::Base(_)));
+    // First mutation under /etc → virtual ancestor synthesis at /etc.
+    write_file(&fs, "/etc/probe", b"x").unwrap();
+    let after = lp(&fs, "/etc").unwrap();
+    assert_eq!(
+        before.inode, after.inode,
+        "lookup of a base dir must survive ancestor synthesis with its nodeid unchanged"
+    );
+    // The synthesized entry is transparent: same base attrs, and the
+    // merged listing shows base children plus the mutation.
+    assert_eq!(before.attr.st_mode, after.attr.st_mode);
+    let mut names = entry_names(&dir_entries(&fs, "/etc").unwrap());
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b"hello-link".to_vec(),
+            b"issue".to_vec(),
+            b"motd".to_vec(),
+            b"probe".to_vec()
+        ]
+    );
+    // readdirplus must agree with lookup on the nodeid (the guest kernel
+    // serves getdents via READDIRPLUS — the second aliasing vector).
+    let (h, _) = fs.opendir(&c, ROOT_ID, 0).unwrap();
+    let h = h.unwrap();
+    let mut plus_ino = None;
+    fs.readdirplus(&c, ROOT_ID, h, 0, 0, &mut |de: DirEntry, e: Entry| {
+        if de.name == b"etc" {
+            plus_ino = Some(e.inode);
+        }
+        Ok(1)
+    })
+    .unwrap();
+    fs.releasedir(&c, ROOT_ID, 0, h).unwrap();
+    assert_eq!(
+        plus_ino,
+        Some(before.inode),
+        "readdirplus and lookup disagree on the synthesized dir's nodeid"
+    );
+    // Materialization (metadata write → copy-up flips Base → Overlay in
+    // place) must preserve the nodeid as well.
+    let st = fs.getattr(&c, before.inode, None).unwrap().0;
+    fs.setattr(&c, before.inode, st, None, SetattrValid::MODE)
+        .unwrap();
+    let materialized = lp(&fs, "/etc").unwrap();
+    assert_eq!(
+        before.inode, materialized.inode,
+        "copy-up of the synthesized dir changed its nodeid"
+    );
+    assert_eq!(read_file(&fs, "/etc/probe").unwrap(), b"x");
+}
+
 // ---------------------------------------------------------------------------
 // Mutation
 // ---------------------------------------------------------------------------

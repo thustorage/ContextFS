@@ -1332,6 +1332,69 @@ impl AgentVfs {
 
     // -- resolution --------------------------------------------------------
 
+    /// Identity (table key, rafs_path, backing) for a child resolved through
+    /// a live WorkingTree entry — shared by `resolve_node` and `dir_snapshot`
+    /// so lookup and readdirplus can never disagree about a child's nodeid.
+    ///
+    /// A plain synthesized virtual ancestor dir (`ensure_ancestors`, marked
+    /// `agentvfs.virtual`, no `base_prefix` anchor) is TRANSPARENT to
+    /// identity: while the path still resolves in the base image, the child
+    /// keeps the BASE identity — key `Base(rafs_ino)`, backing `Base` — the
+    /// same as if the WorkingTree entry did not exist. Without this rule the
+    /// first mutation under a base-backed directory flips its resolutions to
+    /// a fresh `Overlay`-keyed nodeid, and the kernel — still holding the
+    /// pre-mutation dentry — invalidates that dentry on the next
+    /// entry-timeout revalidation (a different nodeid for the same name). A
+    /// process parked in such a directory then loses its cwd:
+    /// `getcwd()` → ENOENT (the agent-state agentvfs-fc matplotlib failure:
+    /// the first `.pyc` write under /testbed synthesized the virtual entry,
+    /// and the import's later path walks dropped the process's cwd dentry).
+    ///
+    /// The transparency stops where the entry carries real overlay state: a
+    /// `base_prefix` anchor (renamed base dir — its RAFS location no longer
+    /// matches the path) or a virtual entry with no base twin (an ancestor
+    /// synthesized under a pure-overlay path).
+    fn child_identity(
+        &self,
+        child_path: &[u8],
+        child_rafs_path: &[u8],
+        e: &WtEntry,
+        block: &AttrsBlock,
+    ) -> io::Result<(NodeKey, Vec<u8>, Backing)> {
+        if e.kind == EntryKind::Tree
+            && attrs_virtual(block)
+            && attrs_base_prefix(block).is_none()
+        {
+            match self.rafs_ino_at(child_rafs_path) {
+                Ok(rafs_ino) => {
+                    return Ok((
+                        NodeKey::Base(rafs_ino),
+                        child_rafs_path.to_vec(),
+                        Backing::Base(rafs_ino),
+                    ));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => return Err(err),
+                Err(_) => {} // no base twin: a genuine overlay dir
+            }
+        }
+        let key = if e.kind == EntryKind::Tree {
+            NodeKey::Overlay(child_path.to_vec())
+        } else {
+            match block.link_group {
+                Some(g) => NodeKey::OverlayGroup(g),
+                None => NodeKey::Overlay(child_path.to_vec()),
+            }
+        };
+        // A renamed base directory anchors its RAFS-side location in the
+        // attrs block so the fallback survives node eviction.
+        let rafs_path = if e.kind == EntryKind::Tree {
+            attrs_base_prefix(block).unwrap_or_else(|| child_rafs_path.to_vec())
+        } else {
+            child_rafs_path.to_vec()
+        };
+        Ok((key, rafs_path, Backing::Overlay))
+    }
+
     /// Full resolution of `(parent nodeid, name)` to a node:
     /// WorkingTree delta/base (tombstone -> ENOENT) then RafsSuper at the
     /// parent's `rafs_path` (the base-prefix rule). `take_ref` adds one
@@ -1354,24 +1417,11 @@ impl AgentVfs {
                 return Err(io_err(libc::ENOENT));
             }
             let block = self.read_attrs_opt(&e)?;
-            let key = if e.kind == EntryKind::Tree {
-                NodeKey::Overlay(child_path.clone())
-            } else {
-                match block.link_group {
-                    Some(g) => NodeKey::OverlayGroup(g),
-                    None => NodeKey::Overlay(child_path.clone()),
-                }
-            };
-            // A renamed base directory anchors its RAFS-side location in the
-            // attrs block so the fallback survives node eviction.
-            let rafs_path = if e.kind == EntryKind::Tree {
-                attrs_base_prefix(&block).unwrap_or(child_rafs_path)
-            } else {
-                child_rafs_path
-            };
+            let (key, rafs_path, backing) =
+                self.child_identity(&child_path, &child_rafs_path, &e, &block)?;
             let (node, _) =
                 self.table
-                    .get_or_alloc(key, &child_path, &rafs_path, Backing::Overlay, take_ref)?;
+                    .get_or_alloc(key, &child_path, &rafs_path, backing, take_ref)?;
             return Ok(node);
         }
 
@@ -2471,26 +2521,11 @@ impl AgentVfs {
             let (nodeid, mode) = match &child {
                 ChildKind::Overlay(e) => {
                     let block = self.read_attrs_opt(e)?;
-                    let key = if e.kind == EntryKind::Tree {
-                        NodeKey::Overlay(child_path.clone())
-                    } else {
-                        match block.link_group {
-                            Some(g) => NodeKey::OverlayGroup(g),
-                            None => NodeKey::Overlay(child_path.clone()),
-                        }
-                    };
-                    let rafs_path = if e.kind == EntryKind::Tree {
-                        attrs_base_prefix(&block).unwrap_or(child_rafs_path)
-                    } else {
-                        child_rafs_path
-                    };
-                    let (n, _) = self.table.get_or_alloc(
-                        key,
-                        &child_path,
-                        &rafs_path,
-                        Backing::Overlay,
-                        false,
-                    )?;
+                    let (key, rafs_path, backing) =
+                        self.child_identity(&child_path, &child_rafs_path, e, &block)?;
+                    let (n, _) =
+                        self.table
+                            .get_or_alloc(key, &child_path, &rafs_path, backing, false)?;
                     (n.id, e.mode)
                 }
                 ChildKind::Base { ino, mode } => {

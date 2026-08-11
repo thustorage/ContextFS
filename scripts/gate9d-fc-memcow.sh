@@ -152,6 +152,11 @@
 #   3 -> 4 for index.snap — check logic otherwise untouched).
 #   2026-08-09: r4 pin raised 301 -> 302 (the shared-meta.log stale-extent
 #   regression test index_snap_shared_meta_log_persist_uses_true_file_end).
+#   2026-08-10: r4 pin raised 302 -> 303 (tests/vfs.rs gained
+#   mutation_under_base_dir_keeps_lookup_nodeid_stable — regression test
+#   for the v6 fix-package nodeid-switch fix: mutating a base-backed dir
+#   flipped its lookup identity Base->Overlay, disconnecting guest cwd
+#   dentries (getcwd ENOENT, the matplotlib orig-1 class)).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -2154,16 +2159,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (302 — 2026-08-09 stamp: +1 shared-meta.log stale-extent regression test; was 301)"
+log "regression r4: cargo test -p agentvfs (303 — 2026-08-10 stamp: +1 nodeid-switch getcwd regression test; was 302)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 302 ]]; then
+if [[ ${r4_total:-0} = 303 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 302 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 303 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

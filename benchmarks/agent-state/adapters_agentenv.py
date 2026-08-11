@@ -48,12 +48,78 @@ AENV = str(REPO / "thirdparty/AgentENV/target/debug/aenv")
 SERVER = "http://localhost:8000"
 API_KEY = "agentstate"
 TTL = 3600          # sandbox lifetime, seconds (generous on purpose)
-MEM_MB = 2048
+# envelope: 4 GiB on every arm (owner decision 2026-08-10, matrix.json
+# "envelope" amendment — 2048 in the v5 run)
+MEM_MB = 4096
 GRUN = "/work/run"  # in-guest run dir (file-transport mailbox)
 # host-side snapshot store (A4): the API's diskSizeMB is the 64 GiB virtual
 # disk, not the snapshot delta, so checkpoint store cost is du'd here
 SNAP_STORES = [Path("/mnt/disk/agentenv/home/snapshot-store"),
                Path("/mnt/disk/agentenv/home/snapshot-local-cache")]
+
+# Post-restore egress quirk (gate14 v5 cause E): a sandbox resumed from a
+# snapshot lands in a fresh netns whose outbound packets are silently DROPPED,
+# where the cold-created sandbox got a REJECT — replayed curl steps then burn
+# their full `timeout 60` (or curl's ~300s connect default when unwrapped) per
+# rollback, which is what blew the 900s reset cells on the heavy instances.
+# The SWE guests ship no iptables/nft/ip binaries, so fast-fail is restored
+# over rtnetlink from python: add routes for the paths that must stay alive
+# (10.12/16 = veth_cidr, envd's peer pool — verified per-restore via
+# /proc/net/tcp6; 10.11/16 = host_interaction_cidr; /32 per nameserver from
+# /etc/resolv.conf — DNS keeps working so curls fail rc=7 exactly like the
+# cold lineage, keeping lineage rc-validation clean) via the link gateway,
+# then delete the default route. Result: internet connects fail in ms (rc=7
+# ENETUNREACH) while the envd control channel, DNS, and loopback keep
+# working. Verified live 2026-08-10 (repro E): timeout-60 curl went 60.08s ->
+# 0.05s post-restore; aenv exec, envd /files, and 127.0.0.1 servers unaffected.
+EGRESS_FASTFAIL = r"""python3 - <<'PYEOF'
+import re, socket, struct
+RTM_NEWROUTE, RTM_DELROUTE = 24, 25
+REQ = 1 | 4 | 0x400          # NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE
+RTA_DST, RTA_OIF, RTA_GATEWAY = 1, 4, 5
+
+def rta(t, p):
+    l = 4 + len(p)
+    return struct.pack("HH", l, t) + p + b"\0" * ((-l) % 4)
+
+def xact(op, payload):
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+    s.bind((0, 0))
+    s.send(struct.pack("IHHII", 16 + len(payload), op, REQ, 1, 0) + payload)
+    r = s.recv(65535)
+    s.close()
+    return struct.unpack("i", r[16:20])[0]
+
+def routes():
+    return [l.split() for l in open("/proc/net/route").read().splitlines()[1:]]
+
+ns = [socket.inet_aton(m) for m in
+      re.findall(r"(?m)^\s*nameserver\s+([0-9.]+)", open("/etc/resolv.conf").read())]
+keep = [(bytes([10, 12, 0, 0]), 16), (bytes([10, 11, 0, 0]), 16)] + \
+       [(b, 32) for b in ns]
+for f in routes():
+    if f[1] != "00000000":
+        continue
+    gw = bytes.fromhex(f[2])[::-1]
+    ifi = struct.pack("I", int(open("/sys/class/net/%s/ifindex" % f[0]).read()))
+    for net, plen in keep:
+        rtm = struct.pack("BBBBBBBBI", socket.AF_INET, plen, 0, 0, 254, 4, 0, 1, 0)
+        e = xact(RTM_NEWROUTE,
+                 rtm + rta(RTA_DST, net) + rta(RTA_GATEWAY, gw) + rta(RTA_OIF, ifi))
+        assert e in (0, -17), ("addroute", e)      # -EEXIST: re-applied
+    rtm = struct.pack("BBBBBBBBI", socket.AF_INET, 0, 0, 0, 254, 3, 0, 1, 0)
+    e = xact(RTM_DELROUTE, rtm + rta(RTA_OIF, ifi) + rta(RTA_GATEWAY, gw))
+    assert e in (0, -3), ("delroute", e)           # -ESRCH: already gone
+assert all(f[1] != "00000000" for f in routes()), "default route still present"
+try:
+    socket.create_connection(("1.1.1.1", 443), 3).close()
+    raise SystemExit("probe connected — egress not closed")
+except OSError as e:
+    # ENETUNREACH expected; EHOSTUNREACH/EACCES equally fast. A blackhole
+    # raises socket.timeout (errno None) -> assertion -> nonzero exit.
+    assert e.errno in (101, 113, 13), e
+print("egress-fastfail-ok")
+PYEOF"""
 
 
 def snap_store_bytes():
@@ -148,6 +214,14 @@ class AgentenvFcAdapter:
         poll never reads a partial file."""
         self._put(f"{GRUN}/.go-{seq}.tmp", json.dumps(payload).encode(), sid=sid)
         self._exec(f"mv {GRUN}/.go-{seq}.tmp {GRUN}/go-{seq}.json", sid=sid)
+
+    def _restore_egress_fastfail(self, sid):
+        """One exec (~0.1s) restoring cold-boot fast-fail egress on a
+        resumed sandbox — see the EGRESS_FASTFAIL comment. Raises on
+        failure (caller marks the verb row failed, loud)."""
+        rc, out = self._exec(EGRESS_FASTFAIL, sid=sid, timeout=60)
+        if rc != 0 or "egress-fastfail-ok" not in out:
+            raise RuntimeError(f"egress fastfail rc={rc}: {out.strip()[:200]}")
 
     # ---------------------------------------------------------- harness API
     def prepare(self):
@@ -256,13 +330,17 @@ class AgentenvFcAdapter:
         while True:
             if time.time() - t0 > 3600:
                 raise TimeoutError("driver never finished")
+            sid = self.sid
+            if not sid:
+                time.sleep(0.4)  # mid-rollback: sandbox being replaced
+                continue
             try:
                 rc, out = self._exec(
                     f"test -f {GRUN}/steps-log.csv && echo done || "
                     # [r] anchor: a bare pattern matches this wrapper's own
                     # cmdline and "gone" would never print
                     f"{{ pgrep -f '[r]eplay_driver.py' >/dev/null || echo gone; }}",
-                    timeout=60)
+                    sid=sid, timeout=60)
             except subprocess.TimeoutExpired:
                 time.sleep(2)
                 continue
@@ -345,6 +423,13 @@ class AgentenvFcAdapter:
         t2 = time.perf_counter()
         self._wait_envd(self.sid)
         t_boot = (time.perf_counter() - t2) * 1e6
+        # the resumed sandbox's egress blackholes instead of cold-boot's
+        # REJECT — restore fast-fail before the replay re-runs recorded curls
+        egress_note = None
+        try:
+            self._restore_egress_fastfail(self.sid)
+        except Exception as e:  # noqa: BLE001 — loud via the verb row
+            egress_note = f"egress fastfail: {str(e)[:200]}"
         # the restored fs is at the checkpoint instant: its atverb-<seq_k>
         # (deleted host-side after the snapshot) is resurrected — flush it
         # before the watcher polls again, then answer the parked driver
@@ -357,8 +442,11 @@ class AgentenvFcAdapter:
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "delete_us": int(t_del), "create_us": int(t_create),
             "boot_us": int(t_boot),
-            "status": "ok", "store_bytes_delta": 0, "rss_bytes_delta": 0,
+            "status": "ok" if egress_note is None else "failed",
+            "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
+        if egress_note:
+            m["note"] = egress_note
         self.detail.append(m)
         return m
 
@@ -394,8 +482,14 @@ class AgentenvFcAdapter:
             cid = entry["sandbox"]["sandboxID"]
             bt0 = time.perf_counter()
             self._wait_envd(cid)
-            children.append({"idx": i, "sid": cid,
-                             "boot_us": int((time.perf_counter() - bt0) * 1e6)})
+            child = {"idx": i, "sid": cid,
+                     "boot_us": int((time.perf_counter() - bt0) * 1e6)}
+            try:
+                # children resume from a snapshot too — same broken egress
+                self._restore_egress_fastfail(cid)
+            except Exception as e:  # noqa: BLE001 — loud via the verb row
+                child["error"] = f"egress fastfail: {str(e)[:200]}"
+            children.append(child)
         for c in children:
             if c["sid"]:
                 self._post_go(extra["seq"],
@@ -443,7 +537,9 @@ class AgentenvFcAdapter:
             "status": "ok" if (all(c["sid"] for c in children)
                                and all(c.get("done") for c in children)
                                and all(c.get("probe_sha_match")
-                                       for c in children)) else "failed",
+                                       for c in children)
+                               and not any(c.get("error")
+                                           for c in children)) else "failed",
             "children": children, "fork_probe_sha": psha.strip(),
             "store_bytes_delta": sum(c.get("store_bytes", 0) for c in children),
             "fork_snapshot_bytes": self._snap_bytes() - pre_snap,

@@ -291,7 +291,7 @@ class FcAgentvfsAdapter:
         self.fc("PUT", "/machine-config",
                 # dirty tracking is only needed for Diff checkpoints
                 # (uffd mode); a restored VM inherits it via the vmstate
-                {"vcpu_count": 2, "mem_size_mib": 2048,
+                {"vcpu_count": 2, "mem_size_mib": 4096,
                  "track_dirty_pages": self.restore_mode != "file"})
         self.fc("PUT", "/boot-source", {
             "kernel_image_path": str(FIX / "vmlinuz"),

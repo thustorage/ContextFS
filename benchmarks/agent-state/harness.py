@@ -20,6 +20,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -132,10 +133,36 @@ ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
 
 
 # Accepted per-arm rc divergences (cross-arm check vs the null-arm
-# reference): {(arm, orig): {"rc": int, "note": root cause}}. Each entry
-# is a first-pass rc that legitimately differs on that arm — never a
-# within-arm restore inconsistency (those are always failures).
-ACCEPTED_RC_DIVERGENCE = {}
+# reference): {(arm, instance, orig): {"rc": int, "note": root cause}}.
+# Each entry is a first-pass rc that legitimately differs on that arm —
+# never a within-arm restore inconsistency (those are always failures).
+def _curl_fastfail_stamps():
+    """agentenv-fc network-off expression: the sandbox keeps DNS and
+    fast-fail REJECTs egress (curl rc 7, connection refused — cold-boot
+    policy, and the post-restore shim restores exactly it), while the
+    null reference's docker `--network none` has no DNS (curl rc 6,
+    couldn't resolve). Identical fs-visible effect: no bytes transferred,
+    `&&` chains short-circuit the same way. v5 masked the family inside
+    the E timeouts; stamped 2026-08-10 from the v6 fix-validation cells
+    (django reset: 18 rows, all first-pass 7-vs-6)."""
+    out = {}
+    for iid, origs in {
+        "django__django-11532": [17, 19, 22, 24, 26, 83, 85, 91, 97, 101,
+                                 103, 117, 119, 127, 129, 131, 135, 139],
+        "matplotlib__matplotlib-21568": [28, 53, 59, 90, 91],
+        "sympy__sympy-16597": [75, 77],
+    }.items():
+        for o in origs:
+            out[("agentenv-fc", iid, o)] = {
+                "rc": 7,
+                "note": "substrate network-off expression: AgentENV sandbox "
+                        "keeps DNS + fast-fail REJECT (curl rc 7) vs null's "
+                        "no-DNS docker --network none (rc 6); identical "
+                        "fs-visible effect (no bytes transferred)"}
+    return out
+
+
+ACCEPTED_RC_DIVERGENCE = _curl_fastfail_stamps()
 
 
 def _step_records(run_dir):
@@ -168,6 +195,49 @@ def _step_records(run_dir):
             except (ValueError, KeyError):
                 continue
     return rows
+
+
+EXEC_KINDS = ("exec", "write", "edit")
+
+
+def check_completeness(run_dir, arm):
+    """Step-count completeness + clean-exit assert (v5 harness blind spot:
+    a cell whose driver died mid-run scored rc-validation 0/0 because
+    unexecuted steps were never examined). Expected = origs of executable
+    steps in the cell's annotated.jsonl; executed = distinct origs across
+    ALL collected STEP records (any lineage — post-rollback replays and
+    fork-child suffix logs count). done = the driver's completion marker:
+    docker-arm drivers write steps-log.csv only at normal exit; the FC
+    arm's guest-init echoes ASRUN_DONE rc=N to the serial log (rc must be
+    0 — wait_done returns on the marker's presence alone)."""
+    run_dir = Path(run_dir)
+    expected = set()
+    annotated = run_dir / "annotated.jsonl"
+    if annotated.exists():
+        for line in annotated.read_text(errors="replace").splitlines():
+            try:
+                s = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if s.get("kind") in EXEC_KINDS and s.get("orig") is not None:
+                expected.add(s["orig"])
+    executed = {r["orig"] for r in _step_records(run_dir)
+                if r.get("orig") is not None and r.get("kind") in EXEC_KINDS}
+    missing = sorted(expected - executed)
+    rdir = run_dir / "run"
+    if arm == "agentvfs-fc":
+        glog = rdir / "guest.log"
+        text = glog.read_text(errors="replace") if glog.exists() else ""
+        m = re.search(r"ASRUN_DONE rc=(\d+)", text)
+        done = bool(m and m.group(1) == "0")
+        done_note = f"ASRUN_DONE rc={m.group(1) if m else 'absent'}"
+    else:
+        done = (rdir / "steps-log.csv").exists()
+        done_note = ("steps-log.csv present" if done
+                     else "steps-log.csv missing (driver never finished)")
+    return {"ok": done and not missing and bool(expected), "done": done,
+            "done_note": done_note, "expected": len(expected),
+            "executed": len(executed & expected), "missing": missing[:20]}
 
 
 def validate_rcs(run_dir, arm, instance):
@@ -211,7 +281,7 @@ def validate_rcs(run_dir, arm, instance):
             if orig in ref_rc and occ[0]["rc"] != ref_rc[orig]:
                 entry = {"orig": orig, "kind": occ[0]["kind"],
                          "arm_rc": occ[0]["rc"], "null_rc": ref_rc[orig]}
-                acc = ACCEPTED_RC_DIVERGENCE.get((arm, orig))
+                acc = ACCEPTED_RC_DIVERGENCE.get((arm, instance, orig))
                 if acc and acc["rc"] == occ[0]["rc"]:
                     entry["note"] = acc["note"]
                     accepted.append(entry)
@@ -220,7 +290,7 @@ def validate_rcs(run_dir, arm, instance):
         cross = {"mismatches": mismatches}
         unexpected.extend(mismatches)
     result = {"arm": arm, "unexpected": unexpected, "accepted": accepted,
-              "cross": cross}
+              "cross": cross, "completeness": check_completeness(run_dir, arm)}
     (Path(run_dir) / "run" / "rc-validation.json").write_text(
         json.dumps(result, indent=1) + "\n")
     return result
@@ -350,12 +420,19 @@ def main():
         cell_error = (cell_error + "; " if cell_error else "") + (
             f"rc-validation: {len(rcval['unexpected'])} unexpected mismatches "
             f"(see run/rc-validation.json)")
+    comp = rcval["completeness"]
+    if not comp["ok"]:
+        cell_error = (cell_error + "; " if cell_error else "") + (
+            f"completeness: {comp['executed']}/{comp['expected']} steps, "
+            f"{comp['done_note']}")
     summary = {
         "instance": args.instance, "adapter": adapter.name, "shape": args.shape,
         "wall_s": round(wall, 1), "verbs": len(metrics),
         "perop": perop.name,
         "rc_validation": {"unexpected": len(rcval["unexpected"]),
                           "accepted": len(rcval["accepted"])},
+        "completeness": {"ok": comp["ok"], "executed": comp["executed"],
+                         "expected": comp["expected"], "done": comp["done"]},
     }
     if cell_error:
         summary["error"] = cell_error

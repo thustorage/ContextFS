@@ -136,8 +136,9 @@ class GitCriuAdapter:
             "--init",                                 # tini as PID 1: reaps
             # zombies — a killed driver must not pin pids for criu restore
             "--privileged", "--network", "none",
-            # same envelope as the VM arms' guests (2 vCPU / 2 GiB, no swap)
-            "--memory=2g", "--memory-swap=2g", "--cpus=2",
+            # same envelope as the VM arms' guests (2 vCPU / 4 GiB, no swap;
+            # raised from 2 GiB 2026-08-10, matrix.json envelope amendment)
+            "--memory=4g", "--memory-swap=4g", "--cpus=2",
             # dumps go to host disk, like the VM arms' snapshots (was tmpfs)
             "-v", f"{cell}/criu-images:/criu-images",
             "-v", f"{cell}/testbed:/testbed",
@@ -191,8 +192,12 @@ class GitCriuAdapter:
             "docker", "exec", "-d", "-e", "AGENTSTATE_MIRROR=/mirror",
             "-e", f"AGENTSTATE_CONDA_ENV={self.env_path or ''}",
             self.cname, "sh", "-c",
+            # /usr/bin/python3 (rootfs), not bare python3: the conda env's
+            # own python can be 3.6 with an ASCII default encoding →
+            # UnicodeDecodeError on UTF-8 trajectories (v5 cause D2, django).
+            # branchfs/deltabox already override the same way.
             env_prefix + "cd /testbed && "
-            "python3 /work/replay_driver.py /work/annotated.jsonl "
+            "/usr/bin/python3 /work/replay_driver.py /work/annotated.jsonl "
             "--workspace /testbed --run-dir /work/run "
             f"--think-cap {self.cfg['think_cap']} "
             "> /work/run/driver.log 2>&1 & echo $! > /work/run/driver.pid",

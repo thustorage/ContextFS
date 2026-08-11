@@ -42,16 +42,23 @@ if [ ! -f "$OUT/rootfs/opt/agentstate/.injected" ]; then
   cp -r "$REPO/benchmarks/agent-state/mirror/wheels" "$OUT/rootfs/mirror/"
   touch "$OUT/rootfs/opt/agentstate/.injected"
 fi
+# driver/init evolve between fixture builds — refresh the injected copies so
+# the pack freshness check below picks up edits (v5 fix-package lesson:
+# editing guest-init.sh alone never triggered a re-pack)
+cp "$REPO/benchmarks/agent-state/replay_driver.py" "$OUT/rootfs/opt/agentstate/"
+cp "$REPO/benchmarks/agent-state/guest-init.sh" "$OUT/rootfs/opt/agentstate/"
 
 # --- 2. RAFS pack -------------------------------------------------------------
-if [ ! -f "$OUT/boot.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot.rafs" ]; then
+if [ ! -f "$OUT/boot.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot.rafs" ] \
+   || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot.rafs" ]; then
   echo "[fc-fixture] packing RAFS for $IID"
   mkdir -p "$OUT/blobs"
   "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot.rafs" -D "$OUT/blobs" "$OUT/rootfs"
 fi
 
 # --- 3. shared initramfs ------------------------------------------------------
-if [ ! -f "$FIX/irfs.cpio.gz" ]; then
+# rebuilt when missing or when this script (the /init heredoc) changed
+if [ ! -f "$FIX/irfs.cpio.gz" ] || [ "${BASH_SOURCE[0]}" -nt "$FIX/irfs.cpio.gz" ]; then
   echo "[fc-fixture] building initramfs"
   # the virtiofs module must match the GUEST kernel (vmlinuz), not the
   # host's uname -r — they diverge after a host kernel upgrade (latent
@@ -71,13 +78,22 @@ if [ ! -f "$FIX/irfs.cpio.gz" ]; then
 mkdir -p /proc /sys /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
+# PID 1's stdio is /dev/console even without devtmpfs — ASRUN_FATAL lines
+# reach the serial log (and the harness) regardless of mount failures.
+mount -t devtmpfs devtmpfs /dev || echo "ASRUN_FATAL: initrd devtmpfs mount failed"
 # loopback up before the real root — agent trajectories run test servers
 # on 127.0.0.1 (docker's --network none keeps lo up; a bare guest must too)
 ip link set lo up 2>/dev/null || true
 insmod /lib/modules/virtiofs.ko
 mkdir -p /newroot
-mount -t virtiofs agentvfs /newroot
+mount -t virtiofs agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+# /dev must ride into the guest as real devtmpfs, not store-served files:
+# the repacked rootfs carries flattened device nodes (regular files), and a
+# store /dev both mis-served POSIX semaphores and let a workload delete
+# /dev/null (v5 cause C). Verify loudly after the move.
+mkdir -p /newroot/dev
+mount -o move /dev /newroot/dev || echo "ASRUN_FATAL: mount -o move /dev failed"
+[ -c /newroot/dev/null ] || echo "ASRUN_FATAL: /newroot/dev/null not a char device post-move"
 exec switch_root /newroot /opt/agentstate/guest-init.sh
 EOF
   chmod +x "$FIX/irfs/init"

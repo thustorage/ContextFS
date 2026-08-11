@@ -5,7 +5,15 @@
 echo ASRUN_BOOT
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
-mount -t devtmpfs devtmpfs /dev 2>/dev/null
+# /dev must be real devtmpfs, moved into the real root by the initrd (v5
+# cause C: the repacked rootfs carries flattened device nodes; a
+# store-served /dev put pylint's POSIX-semaphore traffic into the
+# committed store and let the workload delete /dev/null mid-run). Verify
+# loudly — the old silent `mount ... 2>/dev/null` here wrote stderr into
+# the store's /dev/null regular file and hid the failure.
+[ -c /dev/null ] || echo "ASRUN_FATAL: /dev/null is not a char device (store-served /dev)"
+mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm || echo "ASRUN_FATAL: tmpfs /dev/shm mount failed"
 
 SHAPE=$(sed -n 's/.*asshape=\([a-z]*\).*/\1/p' /proc/cmdline)
 SHAPE=${SHAPE:-linear}
@@ -15,9 +23,11 @@ export AGENTSTATE_CONDA_ENV="/opt/miniconda3/envs/${ENVNAME}/bin"
 # match the container arms' environment: full conda PATH (activate/pip live
 # in miniconda3/bin, not the env dir) and git safe.directory (RAFS preserves
 # host uids; guest root would otherwise hit "dubious ownership", rc=128).
-# HOME may be unset in the init environment; git config --global needs it.
+# HOME: PID 1 inherits HOME=/ from the kernel, so ${HOME:-/root} never
+# fires — force it (v5 cause G: matplotlib's font cache and django's
+# manage.py fail with HOME=/).
 export PATH="/opt/miniconda3/bin:${AGENTSTATE_CONDA_ENV}:$PATH"
-export HOME="${HOME:-/root}"
+export HOME=/root
 git config --global --add safe.directory /testbed 2>/dev/null
 # NOTE: loopback (lo) is brought up by the initrd /init (fc_fixture.sh,
 # busybox ip) before switch_root — an in-guest ioctl here was tried and

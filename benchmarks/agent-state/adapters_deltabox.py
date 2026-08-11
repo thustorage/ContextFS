@@ -142,7 +142,7 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
             "--init",                                 # tini as PID 1: reaps
             "--privileged", "--network", "none",
             # same envelope as the VM arms' guests (2 vCPU / 2 GiB, no swap)
-            "--memory=2g", "--memory-swap=2g", "--cpus=2",
+            "--memory=4g", "--memory-swap=4g", "--cpus=2",
             # dumps go to host disk, like the VM arms' snapshots (was tmpfs)
             "-v", f"{cell}/criu-images:/criu-images",
             "-v", f"{cell}/testbed:{DSRC}/testbed:ro",

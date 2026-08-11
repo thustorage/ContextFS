@@ -11,8 +11,13 @@
     "sphinx-doc__sphinx-9229"
   ],
   "excluded_instances": {
-    "psf__requests-1921": "9 full test_requests.py suite runs per trajectory; post-mirror-fix these execute for real (httpbin now installs) and under no-egress replay each takes ~30-60 min (single-threaded local server + external-host timeouts, ~90% idle-blocked, measured 2026-08-09) → hours per cell, days per matrix. Excluded from the counted matrix pending an owner decision (side-matrix with per-instance timeouts, or accept the wall).",
-    "psf__requests-6028": "same class — 9 suite runs incl. test_lowlevel.py; same measurement."
+    "psf__requests-1921": "9 full test_requests.py suite runs per trajectory; post-mirror-fix these execute for real (httpbin now installs) and under no-egress replay each takes ~30-60 min (single-threaded local server + external-host timeouts, ~90% idle-blocked, measured 2026-08-09) → hours per cell, days per matrix. Owner decision 2026-08-10: overnight side-matrix with per-instance timeouts, run outside the counted 6-instance matrix.",
+    "psf__requests-6028": "same class — 9 suite runs incl. test_lowlevel.py; same measurement. Owner decision 2026-08-10: same side-matrix treatment."
+  },
+  "side_matrix": {
+    "instances": ["psf__requests-1921", "psf__requests-6028"],
+    "protocol": "overnight run, same arms/shapes/assertions as the counted matrix; cell timeouts sized per instance from measured step walls (owner decision 2026-08-10). Findings join the evidence base; latency bounds stay unasserted (no freeze).",
+    "cell_timeout_s": {"linear": 21600, "fanout": 21600, "reset": 21600}
   },
   "calibration_instance": "pytest-dev__pytest-5631",
   "shapes": ["linear", "fanout", "reset"],
@@ -32,16 +37,18 @@
   },
   "runs": {"counted": 2, "verification": 0,
            "amendment": "2026-08-09 owner decision, pre-first-run: counted 3→2, verification run dropped (wall-time lever). Medians/distributions are over the 2 counted runs; the verification pass is withdrawn, not failed."},
+  "envelope": {"vcpu": 2, "memory_mib": 4096, "swap": "off", "network": "off",
+               "amendment": "2026-08-10 owner decision, post-v5 triage: memory 2048→4096 MiB on ALL five arms (aligned-envelope fairness — v5 cause D1's 45 memcg OOM kills were the git-as-checkpointer glue exceeding the 2 GiB envelope, and the envelope is the fairness contract, so every arm rises together). v5 §8 numbers are the 2 GiB era; calibration latency bounds re-freeze from 4 GiB warmup evidence before the v6 run (separate reviewed commit per gate14 header). Outcome 2026-08-10: 4 GiB warmup re-measure on the calibration instance (all 15 cells green post-fix-package) — every frozen bound holds with ≥2.7× headroom (agentvfs-fc Full c1 grew 1406→2424 ms, but bounds assert medians and the Diff rows dominate: linear checkpoint median 353 ms vs bound 4500); NO re-budget required."},
   "execution": {
     "fc_arms": "strictly sequential; never concurrent with other FC/VM work",
     "container_arms": "sequential in v1 (timings are findings); parallelize only with a stamped re-budget",
-    "cell_timeout_s": {"linear": 900, "fanout": 1800, "reset": 900},
-    "timeout_note": "≈5-10× warmup cell walls (30–160 s); a timeout means stuck, not slow"
+    "cell_timeout_s": {"linear": 900, "fanout": 1800, "reset": 1200},
+    "timeout_note": "≈5-10× warmup cell walls (30–160 s); a timeout means stuck, not slow. Amended 2026-08-10: reset 900→1200 — the v5 cause-E investigation (agentenv-fc post-restore egress blackhole; adapter-side fix) measured heavy-instance reset replays at up to ~850–970 s with fast-fail egress restored: legitimately slow, not stuck."
   },
   "assertions": {
     "every_cell": [
       "all verb rows status ok (a stamped cannot-express row must carry a note)",
-      "rc_validation.unexpected == 0 (lineage-aware; ACCEPTED_RC_DIVERGENCE is empty at freeze)",
+      "rc_validation.unexpected == 0 (lineage-aware; ACCEPTED_RC_DIVERGENCE holds only the stamped agentenv-fc 7-vs-6 curl family — 2026-08-10)",
       "fs coverage probes pass BOTH directions (pre survives, post is gone)"
     ],
     "runtime_probes": {

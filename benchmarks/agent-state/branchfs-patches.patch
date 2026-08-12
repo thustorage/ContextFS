@@ -1,0 +1,997 @@
+BranchFS baseline patches for the agent-state matrix (gate14 v6 baseline definition)
+====================================================================================
+Base:    upstream multikernel/branchfs @ 531fb41 ("Bump version to 0.1.1")
+Apply:   git clone https://github.com/multikernel/branchfs && cd branchfs &&
+         git checkout 531fb41 && git apply branchfs-patches.patch
+Content: 5 conservative POSIX-fidelity patches + companions (documented in
+         benchmarks/agent-state/baselines-config.md §3):
+         (1) rmdir ENOTEMPTY on non-empty dirs
+         (2) rename keeps open inodes valid
+         (3) create/mkdir/symlink clear tombstones
+         (4) unlink/rename-overwrite preserve open-fd backing (per-branch orphan slot)
+         (5) setattr always AT_SYMLINK_NOFOLLOW (absolute-symlink self-deadlock fix)
+         plus a dangling-symlink unlink companion and the regression suites
+         (tests/test_integration.rs).
+Build:   inside branchfs-builder:questing (links the criu image's libfuse3.so.4).
+Exported 2026-08-12 from the git-ignored working copy baselines/branchfs.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 66d9c5d..8a62eb1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,3 +27,8 @@ fuser = { version = "0.16", features = ["abi-7-40", "libfuse"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ fuser = { version = "0.16", features = ["abi-7-31", "libfuse"] }
++
++# Local build note (uncommitted, baseline clone only): this copy lives inside
++# the agentvfs-public checkout, whose root Cargo.toml defines a workspace.
++# The empty table keeps this package standalone so `cargo build` works here.
++[workspace]
+diff --git a/src/branch.rs b/src/branch.rs
+index 591d199..d5b4656 100644
+--- a/src/branch.rs
++++ b/src/branch.rs
+@@ -13,6 +13,10 @@ use crate::error::{BranchError, Result};
+ use crate::inode::ROOT_INO;
+ use crate::storage;
+ 
++/// Reserved root-level name prefix for orphan backing files (unlinked but
++/// still open). `Branch::delta_path` maps these outside the merged-view tree.
++pub const ORPHAN_PREFIX: &str = "/.branchfs_orphan_";
++
+ /// Tracks storage usage across all branches and enforces an optional quota.
+ /// Only counts delta files (the actual disk cost of branching).
+ pub struct StorageQuota {
+@@ -101,6 +105,10 @@ pub struct Branch {
+     pub name: String,
+     pub parent: Option<String>,
+     pub files_dir: PathBuf,
++    /// Backing storage for unlinked-but-still-open files (see delta_path).
++    /// Lives outside `files_dir` so orphans never appear in the merged
++    /// view (readdir) and are never committed into a parent/base.
++    pub orphans_dir: PathBuf,
+     pub tombstones_file: PathBuf,
+     tombstones: RwLock<HashSet<String>>,
+     /// Number of stale (removed-from-memory-but-still-on-disk) tombstone entries.
+@@ -121,9 +129,11 @@ impl Branch {
+     ) -> Result<Self> {
+         let branch_dir = storage_path.join("branches").join(name);
+         let files_dir = branch_dir.join("files");
++        let orphans_dir = branch_dir.join("orphans");
+         let tombstones_file = branch_dir.join("tombstones");
+ 
+         fs::create_dir_all(&files_dir)?;
++        fs::create_dir_all(&orphans_dir)?;
+         if !tombstones_file.exists() {
+             File::create(&tombstones_file)?;
+         }
+@@ -134,6 +144,7 @@ impl Branch {
+             name: name.to_string(),
+             parent: parent.map(|s| s.to_string()),
+             files_dir,
++            orphans_dir,
+             tombstones_file,
+             tombstones: RwLock::new(tombstones),
+             tombstone_stale: AtomicU64::new(0),
+@@ -205,6 +216,13 @@ impl Branch {
+     }
+ 
+     pub fn delta_path(&self, rel_path: &str) -> PathBuf {
++        // `/.branchfs_orphan_<ino>` is a reserved name slot for backing
++        // storage of unlinked-but-still-open files. It maps outside
++        // `files_dir` so orphans stay invisible to readdir/commit while
++        // remaining resolvable for I/O on the open handle.
++        if let Some(name) = rel_path.strip_prefix(ORPHAN_PREFIX) {
++            return self.orphans_dir.join(name);
++        }
+         self.files_dir.join(rel_path.trim_start_matches('/'))
+     }
+ 
+diff --git a/src/fs.rs b/src/fs.rs
+index 8154607..ba4f754 100644
+--- a/src/fs.rs
++++ b/src/fs.rs
+@@ -33,7 +33,7 @@ pub(crate) const CTL_INO: u64 = u64::MAX - 1;
+ /// Eliminates per-read resolve_path() (2-3 stat syscalls on non-existent
+ /// delta paths) and File::open()/close() overhead.  Invalidated on write
+ /// (COW changes the backing path) and on epoch change (branch switch).
+-struct OpenFileCache {
++pub(crate) struct OpenFileCache {
+     ino: u64,
+     epoch: u64,
+     file: Option<File>,
+@@ -64,7 +64,7 @@ impl OpenFileCache {
+         self.file = Some(file);
+     }
+ 
+-    fn invalidate_ino(&mut self, ino: u64) {
++    pub(crate) fn invalidate_ino(&mut self, ino: u64) {
+         if self.ino == ino {
+             self.ino = 0;
+             self.file = None;
+@@ -74,7 +74,7 @@ impl OpenFileCache {
+ 
+ /// Cached open file descriptor for writes (delta files).
+ /// Same idea as OpenFileCache but opened in write mode.
+-struct WriteFileCache {
++pub(crate) struct WriteFileCache {
+     ino: u64,
+     epoch: u64,
+     file: Option<File>,
+@@ -103,7 +103,7 @@ impl WriteFileCache {
+         self.file = Some(file);
+     }
+ 
+-    fn invalidate_ino(&mut self, ino: u64) {
++    pub(crate) fn invalidate_ino(&mut self, ino: u64) {
+         if self.ino == ino {
+             self.ino = 0;
+             self.file = None;
+@@ -123,10 +123,10 @@ pub struct BranchFs {
+     pub(crate) gid: AtomicU32,
+     /// Cached open file — avoids re-resolve + re-open on consecutive reads
+     /// to the same inode.
+-    open_cache: OpenFileCache,
++    pub(crate) open_cache: OpenFileCache,
+     /// Cached write fd — avoids re-open on consecutive writes to the same
+     /// delta file (after COW).
+-    write_cache: WriteFileCache,
++    pub(crate) write_cache: WriteFileCache,
+     /// Whether FUSE passthrough mode is enabled (--passthrough flag).
+     passthrough_enabled: bool,
+     /// FUSE passthrough state (fh counter, backing_ids)
+@@ -185,17 +185,29 @@ impl BranchFs {
+         atime: Option<TimeOrNow>,
+         mtime: Option<TimeOrNow>,
+     ) {
+-        use std::os::unix::fs::PermissionsExt;
+-
++        // All three calls use AT_SYMLINK_NOFOLLOW: the client kernel resolves
++        // symlinks before issuing SETATTR, so `delta` is always the final
++        // inode's backing, and a symlink delta must be modified itself.
++        // Following a symlink here would walk the target on the daemon's own
++        // filesystem — where an absolute target can traverse this daemon's
++        // FUSE mount, deadlocking the single-threaded session (its getattr
++        // can never be answered by the blocked worker thread).
+         if let Some(m) = mode {
+-            let perm = std::fs::Permissions::from_mode(m);
+-            let _ = std::fs::set_permissions(delta, perm);
++            // chmod on a symlink is a no-op on Linux (EOPNOTSUPP, ignored).
++            let _ = nix::sys::stat::fchmodat(
++                None,
++                delta,
++                nix::sys::stat::Mode::from_bits_truncate(m),
++                nix::sys::stat::FchmodatFlags::NoFollowSymlink,
++            );
+         }
+         if uid.is_some() || gid.is_some() {
+-            let _ = nix::unistd::chown(
++            let _ = nix::unistd::fchownat(
++                None,
+                 delta,
+                 uid.map(nix::unistd::Uid::from_raw),
+                 gid.map(nix::unistd::Gid::from_raw),
++                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+             );
+         }
+         if atime.is_some() || mtime.is_some() {
+@@ -214,7 +226,7 @@ impl BranchFs {
+                 delta,
+                 &to_timespec(atime),
+                 &to_timespec(mtime),
+-                nix::sys::stat::UtimensatFlags::FollowSymlink,
++                nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+             );
+         }
+     }
+@@ -964,6 +976,9 @@ impl Filesystem for BranchFs {
+                     use std::os::unix::fs::PermissionsExt;
+                     let perm = std::fs::Permissions::from_mode(mode & !umask);
+                     let _ = std::fs::set_permissions(&delta, perm);
++                    // Recreating a previously deleted path: clear its
++                    // tombstone so the new file becomes visible.
++                    self.clear_tombstone_for_branch(&branch, &rel_path);
+                     let inode_path = format!("/@{}{}", branch, rel_path);
+                     let ino = self.inodes.get_or_create(&inode_path, false);
+                     if let Some(attr) = self.make_attr(ino, &delta) {
+@@ -998,6 +1013,9 @@ impl Filesystem for BranchFs {
+                             use std::os::unix::fs::PermissionsExt;
+                             let perm = std::fs::Permissions::from_mode(mode & !umask);
+                             let _ = std::fs::set_permissions(&delta, perm);
++                            // Recreating a previously deleted path: clear its
++                            // tombstone so the new file becomes visible.
++                            self.clear_tombstone_for_branch(&self.get_branch_name(), &path);
+                             if self.is_stale() {
+                                 let _ = std::fs::remove_file(&delta);
+                                 reply.error(libc::ESTALE);
+@@ -1055,10 +1073,16 @@ impl Filesystem for BranchFs {
+                 format!("{}/{}", parent_rel, name_str)
+             };
+ 
++            // POSIX open-unlink: if a handle may be open on this path,
++            // preserve its backing as an orphan before tombstoning.
++            self.preserve_open_backing(&branch, &rel_path, &format!("/@{}", branch));
++
+             let result = self.manager.with_branch(&branch, |b| {
+                 b.add_tombstone(&rel_path)?;
+                 let delta = b.delta_path(&rel_path);
+-                if delta.exists() {
++                // symlink_metadata (not exists()): a dangling delta symlink
++                // must still be removed.
++                if delta.symlink_metadata().is_ok() {
+                     let freed = delta.symlink_metadata().map(|m| m.len()).unwrap_or(0);
+                     std::fs::remove_file(&delta)?;
+                     self.manager.quota.sub(freed);
+@@ -1087,10 +1111,16 @@ impl Filesystem for BranchFs {
+                         format!("{}/{}", rp, name_str)
+                     };
+ 
++                    // POSIX open-unlink: if a handle may be open on this
++                    // path, preserve its backing as an orphan first.
++                    self.preserve_open_backing(&self.get_branch_name(), &path, "");
++
+                     let result = self.manager.with_branch(&self.get_branch_name(), |b| {
+                         b.add_tombstone(&path)?;
+                         let delta = b.delta_path(&path);
+-                        if delta.exists() {
++                        // symlink_metadata (not exists()): a dangling delta
++                        // symlink must still be removed.
++                        if delta.symlink_metadata().is_ok() {
+                             let freed = delta.symlink_metadata().map(|m| m.len()).unwrap_or(0);
+                             std::fs::remove_file(&delta)?;
+                             self.manager.quota.sub(freed);
+@@ -1114,7 +1144,79 @@ impl Filesystem for BranchFs {
+     }
+ 
+     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+-        self.unlink(_req, parent, name, reply);
++        let parent_path = match self.inodes.get_path(parent) {
++            Some(p) => p,
++            None => {
++                reply.error(libc::ENOENT);
++                return;
++            }
++        };
++
++        let name_str = name.to_string_lossy();
++
++        let branch_ctx = match classify_path(&parent_path) {
++            PathContext::BranchDir(b) => Some((b, "/".to_string())),
++            PathContext::BranchPath(b, rel) => Some((b, rel)),
++            _ => None,
++        };
++
++        if let Some((branch, parent_rel)) = branch_ctx {
++            // Can't rmdir @child dirs or .branchfs_ctl
++            if name_str.starts_with('@') || *name_str == *CTL_FILE {
++                reply.error(libc::EPERM);
++                return;
++            }
++
++            if !self.manager.is_branch_valid(&branch) {
++                reply.error(libc::ENOENT);
++                return;
++            }
++
++            let rel_path = if parent_rel == "/" {
++                format!("/{}", name_str)
++            } else {
++                format!("{}/{}", parent_rel, name_str)
++            };
++
++            match self.rmdir_checked(&branch, &rel_path) {
++                Ok(()) => {
++                    let inode_path = format!("/@{}{}", branch, rel_path);
++                    self.inodes.remove(&inode_path);
++                    reply.ok();
++                }
++                Err(e) => reply.error(e),
++            }
++        } else {
++            // Root-path rmdir (or EPERM for ctl files)
++            match classify_path(&parent_path) {
++                PathContext::BranchCtl(_) | PathContext::RootCtl => {
++                    reply.error(libc::EPERM);
++                }
++                PathContext::RootPath(rp) => {
++                    let path = if rp == "/" {
++                        format!("/{}", name_str)
++                    } else {
++                        format!("{}/{}", rp, name_str)
++                    };
++
++                    let branch = self.get_branch_name();
++                    match self.rmdir_checked(&branch, &path) {
++                        Ok(()) => {
++                            if self.is_stale() {
++                                reply.error(libc::ESTALE);
++                                return;
++                            }
++                            self.inodes.remove(&path);
++                            reply.ok();
++                        }
++                        Err(e) => reply.error(e),
++                    }
++                }
++                _ => {
++                    reply.error(libc::ENOENT);
++                }
++            }
++        }
+     }
+ 
+     fn rename(
+@@ -1221,6 +1323,14 @@ impl Filesystem for BranchFs {
+             return;
+         }
+ 
++        // Renaming a path onto itself is a successful no-op (POSIX).
++        // Guarding here also avoids removing the only delta copy in the
++        // dst-cleanup step below.
++        if src_rel == dst_rel {
++            reply.ok();
++            return;
++        }
++
+         // COW source into delta
+         let src_delta = match self.ensure_cow_for_branch(&branch, &src_rel) {
+             Ok(p) => p,
+@@ -1239,6 +1349,9 @@ impl Filesystem for BranchFs {
+         // If destination already exists, remove its delta so rename can overwrite
+         let dst_existed = self.resolve_for_branch(&branch, &dst_rel).is_some();
+         if dst_existed {
++            // POSIX: open handles on the overwritten destination keep the
++            // old file — preserve its backing as an orphan first.
++            self.preserve_open_backing(&branch, &dst_rel, &dst_prefix);
+             let _ = self.manager.with_branch(&branch, |b| {
+                 let d = b.delta_path(&dst_rel);
+                 if d.exists() {
+@@ -1277,12 +1390,13 @@ impl Filesystem for BranchFs {
+             return;
+         }
+ 
+-        // Update inode cache
++        // Update inode cache: migrate the source inode entry to the
++        // destination path (instead of dropping it) so that open file
++        // handles — keyed by ino — stay valid across the rename (POSIX).
+         let src_inode_path = format!("{}{}", src_prefix, src_rel);
+         let dst_inode_path = format!("{}{}", dst_prefix, dst_rel);
+         let is_dir = dst_delta.is_dir();
+-        self.inodes.remove(&src_inode_path);
+-        self.inodes.remove(&dst_inode_path);
++        self.inodes.rename_path(&src_inode_path, &dst_inode_path);
+         let new_ino = self.inodes.get_or_create(&dst_inode_path, is_dir);
+         self.open_cache.invalidate_ino(new_ino);
+         self.write_cache.invalidate_ino(new_ino);
+@@ -1664,6 +1778,9 @@ impl Filesystem for BranchFs {
+                     use std::os::unix::fs::PermissionsExt;
+                     let perm = std::fs::Permissions::from_mode(mode & !umask);
+                     let _ = std::fs::set_permissions(&delta, perm);
++                    // Recreating a previously deleted path: clear its
++                    // tombstone so the new directory becomes visible.
++                    self.clear_tombstone_for_branch(&branch, &rel_path);
+                     let inode_path = format!("/@{}{}", branch, rel_path);
+                     let ino = self.inodes.get_or_create(&inode_path, true);
+                     if let Some(attr) = self.make_attr(ino, &delta) {
+@@ -1692,6 +1809,9 @@ impl Filesystem for BranchFs {
+                             use std::os::unix::fs::PermissionsExt;
+                             let perm = std::fs::Permissions::from_mode(mode & !umask);
+                             let _ = std::fs::set_permissions(&delta, perm);
++                            // Recreating a previously deleted path: clear its
++                            // tombstone so the new directory becomes visible.
++                            self.clear_tombstone_for_branch(&self.get_branch_name(), &path);
+                             if self.is_stale() {
+                                 let _ = std::fs::remove_dir_all(&delta);
+                                 reply.error(libc::ESTALE);
+@@ -1799,6 +1919,9 @@ impl Filesystem for BranchFs {
+             }
+             match std::os::unix::fs::symlink(target, &delta) {
+                 Ok(()) => {
++                    // Recreating a previously deleted path: clear its
++                    // tombstone so the new symlink becomes visible.
++                    self.clear_tombstone_for_branch(&branch, &rel_path);
+                     let inode_path = format!("/@{}{}", branch, rel_path);
+                     let ino = self.inodes.get_or_create(&inode_path, false);
+                     match self.make_attr(ino, &delta) {
+@@ -1826,6 +1949,9 @@ impl Filesystem for BranchFs {
+                     }
+                     match std::os::unix::fs::symlink(target, &delta) {
+                         Ok(()) => {
++                            // Recreating a previously deleted path: clear its
++                            // tombstone so the new symlink becomes visible.
++                            self.clear_tombstone_for_branch(&self.get_branch_name(), &path);
+                             if self.is_stale() {
+                                 let _ = std::fs::remove_file(&delta);
+                                 reply.error(libc::ESTALE);
+diff --git a/src/fs_helpers.rs b/src/fs_helpers.rs
+index 6007c62..6ebdfdc 100644
+--- a/src/fs_helpers.rs
++++ b/src/fs_helpers.rs
+@@ -208,4 +208,144 @@ impl BranchFs {
+ 
+         entries
+     }
++
++    /// Is directory `rel_path` empty in the merged view of `branch`?
++    ///
++    /// Merged view = branch ancestor-chain delta children + base children,
++    /// minus tombstoned children (resolve_path filters those out).
++    pub(crate) fn dir_is_empty_in_branch(&self, branch: &str, rel_path: &str) -> bool {
++        match self.manager.collect_dir_names(branch, rel_path) {
++            Ok(names) => names.into_iter().all(|name| {
++                let child_rel = if rel_path == "/" {
++                    format!("/{}", name)
++                } else {
++                    format!("{}/{}", rel_path, name)
++                };
++                self.manager
++                    .resolve_path(branch, &child_rel)
++                    .ok()
++                    .flatten()
++                    .is_none()
++            }),
++            // Branch vanished mid-operation — refuse to delete.
++            Err(_) => false,
++        }
++    }
++
++    /// Remove any tombstone for `rel_path` in `branch` so that a newly
++    /// created entry (create/mkdir/symlink) at that path becomes visible.
++    pub(crate) fn clear_tombstone_for_branch(&self, branch: &str, rel_path: &str) {
++        let _ = self.manager.with_branch(branch, |b| {
++            b.remove_tombstone(rel_path);
++            Ok(())
++        });
++    }
++
++    /// Preserve backing storage for a path that is about to be unlinked or
++    /// overwritten by rename, so that open file handles on it stay valid
++    /// (POSIX): if the path has an inode entry (i.e. it was looked up or
++    /// created through FUSE, so a handle may be open), its backing is moved
++    /// (delta) or copied (base-only) to an orphan slot outside the merged
++    /// view and the inode entry is migrated to it. Otherwise this is a
++    /// no-op and the caller's normal removal applies.
++    ///
++    /// Must be called BEFORE tombstoning `rel_path` (it resolves the path).
++    /// `inode_prefix` is "" for root paths or "/@branch" for branch paths.
++    pub(crate) fn preserve_open_backing(&mut self, branch: &str, rel_path: &str, inode_prefix: &str) {
++        let inode_path = format!("{}{}", inode_prefix, rel_path);
++        let ino = match self.inodes.get_ino(&inode_path) {
++            Some(i) => i,
++            None => return, // never looked up — cannot be open
++        };
++
++        let orphan_rel = format!("{}{}", crate::branch::ORPHAN_PREFIX, ino);
++
++        // Delta case: move the branch's own backing aside (same filesystem).
++        let mut preserved = self
++            .manager
++            .with_branch(branch, |b| {
++                let delta = b.delta_path(rel_path);
++                if delta.symlink_metadata().is_ok() {
++                    let orphan = b.delta_path(&orphan_rel);
++                    return Ok(std::fs::rename(&delta, &orphan).is_ok());
++                }
++                Ok(false)
++            })
++            .unwrap_or(false);
++
++        if !preserved {
++            // Ancestor/base-backed: copy the resolved backing aside,
++            // mirroring ensure_cow's quota accounting.
++            let src = self.manager.resolve_path(branch, rel_path).ok().flatten();
++            if let Some(src) = src {
++                if let Ok(meta) = src.symlink_metadata() {
++                    if meta.file_type().is_symlink() || meta.file_type().is_file() {
++                        let size = meta.len();
++                        let copied = self
++                            .manager
++                            .with_branch(branch, |b| {
++                                let orphan = b.delta_path(&orphan_rel);
++                                self.manager
++                                    .quota
++                                    .check(size)
++                                    .map_err(std::io::Error::from_raw_os_error)?;
++                                storage::copy_entry(&src, &orphan)?;
++                                Ok(true)
++                            })
++                            .unwrap_or(false);
++                        if copied {
++                            self.manager.quota.add(size);
++                            preserved = true;
++                        }
++                    }
++                }
++            }
++        }
++
++        if preserved {
++            // Migrate the inode entry so open handles (keyed by ino) keep
++            // resolving to the preserved backing; drop fds cached under the
++            // old backing.
++            let orphan_inode_path = format!("{}{}", inode_prefix, orphan_rel);
++            self.inodes.rename_path(&inode_path, &orphan_inode_path);
++            self.open_cache.invalidate_ino(ino);
++            self.write_cache.invalidate_ino(ino);
++        }
++    }
++
++    /// Shared rmdir logic for both root-path and @branch parents.
++    ///
++    /// Verifies the directory exists in the merged view and is empty
++    /// (base + delta children minus tombstoned children), then tombstones
++    /// it and drops any delta directory. Returns a libc error code on
++    /// failure (ENOENT / ENOTDIR / ENOTEMPTY / EIO).
++    pub(crate) fn rmdir_checked(&self, branch: &str, rel_path: &str) -> Result<(), i32> {
++        // Must exist in the merged view.
++        let resolved = self
++            .manager
++            .resolve_path(branch, rel_path)
++            .map_err(|_| libc::EIO)?
++            .ok_or(libc::ENOENT)?;
++        // Must be a directory (symlink_metadata: rmdir never follows symlinks).
++        match resolved.symlink_metadata() {
++            Ok(m) if m.is_dir() => {}
++            Ok(_) => return Err(libc::ENOTDIR),
++            Err(_) => return Err(libc::ENOENT),
++        }
++        // POSIX: rmdir on a non-empty directory fails with ENOTEMPTY.
++        if !self.dir_is_empty_in_branch(branch, rel_path) {
++            return Err(libc::ENOTEMPTY);
++        }
++        self.manager
++            .with_branch(branch, |b| {
++                b.add_tombstone(rel_path)?;
++                let delta = b.delta_path(rel_path);
++                if delta.symlink_metadata().is_ok() {
++                    let _ = std::fs::remove_dir_all(&delta);
++                }
++                Ok(())
++            })
++            .map_err(|_| libc::EIO)?;
++        Ok(())
++    }
+ }
+diff --git a/src/inode.rs b/src/inode.rs
+index 97ce24a..5023934 100644
+--- a/src/inode.rs
++++ b/src/inode.rs
+@@ -90,6 +90,27 @@ impl InodeManager {
+         }
+     }
+ 
++    /// Migrate the inode entry for `old_path` to `new_path` (rename
++    /// semantics): the inode number survives, only its path changes, so
++    /// open file handles keyed by ino keep resolving to the renamed file.
++    /// Any existing entry for `new_path` (the overwritten destination)
++    /// is dropped.
++    pub fn rename_path(&self, old_path: &str, new_path: &str) {
++        let mut path_map = self.path_to_ino.write();
++        let mut info_map = self.ino_to_info.write();
++
++        if let Some(ino) = path_map.remove(new_path) {
++            info_map.remove(&ino);
++        }
++
++        if let Some(ino) = path_map.remove(old_path) {
++            if let Some(info) = info_map.get_mut(&ino) {
++                info.path = new_path.to_string();
++            }
++            path_map.insert(new_path.to_string(), ino);
++        }
++    }
++
+     pub fn all_inos(&self) -> Vec<u64> {
+         self.ino_to_info.read().keys().copied().collect()
+     }
+diff --git a/tests/test_integration.rs b/tests/test_integration.rs
+index 313db74..f0e87b7 100644
+--- a/tests/test_integration.rs
++++ b/tests/test_integration.rs
+@@ -955,3 +955,405 @@ fn test_commit_base_file_modification_visible_at_mount_root() {
+         "updated in branch\n",
+     );
+ }
++
++// ── POSIX fidelity regression tests ─────────────────────────────────
++//
++// Regression tests for three merged-view bugs that broke real agent
++// workloads (pip / pytest / git):
++//  1. rmdir must fail with ENOTEMPTY while the merged view of the
++//     directory still has children (previously it tombstoned the dir,
++//     making the whole subtree vanish — pip's os.removedirs() walked up
++//     and deleted the conda env from the view).
++//  2. rename must keep open file handles on the source valid
++//     (previously the source inode was dropped — pytest's _write_pyc
++//     pattern: write temp file, keep it open, rename over target, keep
++//     writing through the open handle).
++//  3. create/mkdir/symlink must clear a stale tombstone so a recreated
++//     path becomes visible (git lockfile pattern: create, delete,
++//     recreate).
++
++/// rmdir on a base directory that still has children must fail with
++/// ENOTEMPTY and leave the directory (and its subtree) visible.
++#[test]
++#[ignore]
++fn test_rmdir_nonempty_base_dir_fails() {
++    let fix = TestFixture::new("rmdir_base_nonempty");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    // subdir/nested.txt is seeded in base.
++    let err = fs::remove_dir(bdir.join("subdir"))
++        .expect_err("rmdir of a non-empty directory must fail");
++    assert_eq!(
++        err.raw_os_error(),
++        Some(libc::ENOTEMPTY),
++        "expected ENOTEMPTY, got: {:?}",
++        err
++    );
++
++    // Directory and its contents must still be visible.
++    assert!(bdir.join("subdir").is_dir());
++    assert_eq!(
++        fs::read_to_string(bdir.join("subdir").join("nested.txt")).unwrap(),
++        "nested content\n"
++    );
++
++    // After deleting the last child, rmdir succeeds (view-only change).
++    fs::remove_file(bdir.join("subdir").join("nested.txt")).unwrap();
++    fs::remove_dir(bdir.join("subdir")).unwrap();
++    assert!(!bdir.join("subdir").exists());
++
++    // Base must be untouched throughout.
++    assert!(fix.base.join("subdir").join("nested.txt").exists());
++}
++
++/// Same ENOTEMPTY rule for a directory that exists only in the delta.
++#[test]
++#[ignore]
++fn test_rmdir_nonempty_delta_dir_fails() {
++    let fix = TestFixture::new("rmdir_delta_nonempty");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    fs::create_dir(bdir.join("d")).unwrap();
++    fs::write(bdir.join("d").join("f.txt"), "data\n").unwrap();
++
++    let err = fs::remove_dir(bdir.join("d"))
++        .expect_err("rmdir of a non-empty delta directory must fail");
++    assert_eq!(err.raw_os_error(), Some(libc::ENOTEMPTY));
++    assert_eq!(
++        fs::read_to_string(bdir.join("d").join("f.txt")).unwrap(),
++        "data\n"
++    );
++
++    // Once empty, rmdir succeeds.
++    fs::remove_file(bdir.join("d").join("f.txt")).unwrap();
++    fs::remove_dir(bdir.join("d")).unwrap();
++    assert!(!bdir.join("d").exists());
++}
++
++/// rename(src, dst) must keep open handles on src valid: reads/writes
++/// through the pre-rename fd must operate on the renamed file.
++#[test]
++#[ignore]
++fn test_rename_keeps_open_handle_valid() {
++    use std::io::{Read, Seek, SeekFrom, Write};
++
++    let fix = TestFixture::new("rename_open_handle");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    // pytest's _write_pyc pattern: write a temp file, keep it open,
++    // rename it over the target, keep writing via the open handle.
++    let tmp = bdir.join("mod.pyc.tmp");
++    let target = bdir.join("mod.pyc");
++
++    let mut f = fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create(true)
++        .truncate(true)
++        .open(&tmp)
++        .unwrap();
++    f.write_all(b"abc").unwrap();
++
++    fs::rename(&tmp, &target).unwrap();
++
++    // The open handle must still be valid after the rename.
++    f.write_all(b"def").unwrap();
++    f.seek(SeekFrom::Start(0)).unwrap();
++    let mut buf = String::new();
++    f.read_to_string(&mut buf)
++        .expect("read through the open handle after rename");
++    assert_eq!(buf, "abcdef");
++    drop(f);
++
++    // The renamed path must show the full contents.
++    assert_eq!(fs::read_to_string(&target).unwrap(), "abcdef");
++    assert!(!tmp.exists());
++}
++
++/// Deleting a path and recreating it with create() must make the new
++/// file visible (the stale tombstone must be cleared).
++#[test]
++#[ignore]
++fn test_create_after_delete_clears_tombstone() {
++    let fix = TestFixture::new("create_clears_tombstone");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    // git lockfile pattern: create, delete, recreate.
++    let lock = bdir.join("index.lock");
++    fs::write(&lock, "v1\n").unwrap();
++    fs::remove_file(&lock).unwrap();
++    assert!(!lock.exists());
++
++    fs::write(&lock, "v2\n").unwrap();
++    assert!(lock.exists(), "recreated file must be visible");
++    assert_eq!(fs::read_to_string(&lock).unwrap(), "v2\n");
++
++    // Same for a base file deleted in the branch and then recreated.
++    fs::remove_file(bdir.join("file1.txt")).unwrap();
++    assert!(!bdir.join("file1.txt").exists());
++    fs::write(bdir.join("file1.txt"), "recreated\n").unwrap();
++    assert_eq!(
++        fs::read_to_string(bdir.join("file1.txt")).unwrap(),
++        "recreated\n"
++    );
++
++    // Base stays untouched.
++    assert_eq!(
++        fs::read_to_string(fix.base.join("file1.txt")).unwrap(),
++        "base content\n"
++    );
++}
++
++/// Deleting a directory and recreating it with mkdir() must make the
++/// new directory visible (the stale tombstone must be cleared).
++#[test]
++#[ignore]
++fn test_mkdir_after_rmdir_clears_tombstone() {
++    let fix = TestFixture::new("mkdir_clears_tombstone");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    let d = bdir.join("obj");
++    fs::create_dir(&d).unwrap();
++    fs::write(d.join("f"), "x").unwrap();
++    fs::remove_file(d.join("f")).unwrap();
++    fs::remove_dir(&d).unwrap();
++    assert!(!d.exists());
++
++    fs::create_dir(&d).unwrap();
++    assert!(d.is_dir(), "recreated directory must be visible");
++    // The recreated directory is empty: the old child stays tombstoned.
++    assert!(!d.join("f").exists());
++}
++
++/// Deleting a symlink and recreating it must make the new symlink
++/// visible (the stale tombstone must be cleared).
++#[test]
++#[ignore]
++fn test_symlink_after_delete_clears_tombstone() {
++    let fix = TestFixture::new("symlink_clears_tombstone");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    let link = bdir.join("ln");
++    unix_fs::symlink("file1.txt", &link).unwrap();
++    fs::remove_file(&link).unwrap();
++    assert!(link.symlink_metadata().is_err());
++
++    unix_fs::symlink("file2.txt", &link).unwrap();
++    assert_eq!(
++        fs::read_link(&link).unwrap().to_str().unwrap(),
++        "file2.txt",
++        "recreated symlink must be visible with its new target"
++    );
++}
++
++/// unlink on a file with an open handle must keep the handle valid
++/// (POSIX open-unlink): tempfile.TemporaryFile()'s create+unlink
++/// fallback on FUSE (no O_TMPFILE) — the pattern behind pytest's
++/// FDCapture tmpfile.
++#[test]
++#[ignore]
++fn test_unlink_keeps_open_handle_valid() {
++    use std::io::{Read, Seek, SeekFrom, Write};
++    use std::os::unix::fs::OpenOptionsExt;
++
++    let fix = TestFixture::new("unlink_open_handle");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    let tmp = bdir.join("captmp");
++    let mut f = fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(&tmp)
++        .unwrap();
++    f.write_all(b"abc").unwrap();
++
++    // tempfile.TemporaryFile fallback: unlink right after create.
++    fs::remove_file(&tmp).unwrap();
++    assert!(!tmp.exists());
++
++    // The open handle must still work.
++    f.write_all(b"def").unwrap();
++    f.seek(SeekFrom::Start(0)).unwrap();
++    let mut buf = String::new();
++    f.read_to_string(&mut buf)
++        .expect("read through open handle after unlink");
++    assert_eq!(buf, "abcdef");
++
++    // Recreating the same path must get an independent file: the old
++    // handle keeps the old (orphaned) backing.
++    fs::write(&tmp, "new\n").unwrap();
++    f.seek(SeekFrom::Start(0)).unwrap();
++    let mut old = String::new();
++    f.read_to_string(&mut old).unwrap();
++    assert_eq!(old, "abcdef", "old handle must keep its own backing");
++    assert_eq!(fs::read_to_string(&tmp).unwrap(), "new\n");
++    drop(f);
++
++    // Orphan backing must not leak into directory listings.
++    let names: Vec<String> = fs::read_dir(&bdir)
++        .unwrap()
++        .filter_map(|e| e.ok())
++        .map(|e| e.file_name().to_string_lossy().to_string())
++        .collect();
++    assert!(
++        !names.iter().any(|n| n.contains("orphan")),
++        "orphan backing must not appear in readdir; got: {:?}",
++        names
++    );
++}
++
++/// unlink on an open BASE-backed file (no delta yet) must keep the
++/// handle valid: the base content is preserved for the open fd.
++#[test]
++#[ignore]
++fn test_unlink_open_base_file_keeps_handle() {
++    use std::io::{Read, Seek, SeekFrom};
++
++    let fix = TestFixture::new("unlink_open_base");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    let mut f = fs::File::open(bdir.join("file1.txt")).unwrap();
++    fs::remove_file(bdir.join("file1.txt")).unwrap();
++    assert!(!bdir.join("file1.txt").exists());
++
++    f.seek(SeekFrom::Start(0)).unwrap();
++    let mut buf = String::new();
++    f.read_to_string(&mut buf)
++        .expect("read through open handle after unlink of base file");
++    assert_eq!(buf, "base content\n");
++
++    // The base file itself is untouched.
++    assert_eq!(
++        fs::read_to_string(fix.base.join("file1.txt")).unwrap(),
++        "base content\n"
++    );
++}
++
++/// rename(src, dst) over a dst with an open handle: the handle must
++/// keep the OLD dst backing while the path shows the new content.
++#[test]
++#[ignore]
++fn test_rename_over_open_dst_keeps_handle() {
++    use std::io::{Read, Seek, SeekFrom};
++
++    let fix = TestFixture::new("rename_over_open_dst");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    fs::write(bdir.join("dst"), "dst-old\n").unwrap();
++    let mut old_f = fs::File::open(bdir.join("dst")).unwrap();
++
++    fs::write(bdir.join("src"), "src-new\n").unwrap();
++    fs::rename(bdir.join("src"), bdir.join("dst")).unwrap();
++
++    // The overwritten handle keeps reading the old content.
++    old_f.seek(SeekFrom::Start(0)).unwrap();
++    let mut buf = String::new();
++    old_f
++        .read_to_string(&mut buf)
++        .expect("read through open handle on overwritten dst");
++    assert_eq!(buf, "dst-old\n");
++
++    // The path shows the new content.
++    assert_eq!(fs::read_to_string(bdir.join("dst")).unwrap(), "src-new\n");
++}
++
++/// chown -R (teardown-style) over a delta containing an absolute symlink
++/// whose target resolves through the SAME FUSE mount must not deadlock the
++/// daemon. Regression: apply_setattr followed the symlink's delta with
++/// chown(2); the path walk re-entered the daemon's own mount
++/// (default_permissions → fuse_permission → getattr), which the
++/// single-threaded session could never answer — wedging both the daemon
++/// and the client (matplotlib result_images *-expected.png symlinks).
++#[test]
++#[ignore]
++fn test_setattr_on_absolute_symlink_no_deadlock() {
++    let fix = TestFixture::new("setattr_abs_symlink");
++    fix.mount();
++    let ctl = fix.open_ctl();
++
++    let branch = unsafe { ioctl_create(ctl.as_raw_fd()) }.expect("CREATE");
++    let bdir = fix.branch_dir(&branch);
++
++    fs::create_dir(bdir.join("t")).unwrap();
++    fs::write(bdir.join("t").join("real.png"), "img\n").unwrap();
++    // Absolute target traversing this mount, like matplotlib's
++    // result_images/*-expected.png -> /testbed/lib/... links.
++    unix_fs::symlink(
++        bdir.join("t").join("real.png"),
++        bdir.join("t").join("expected.png"),
++    )
++    .unwrap();
++
++    // Recursive chown through the mount (lchowns symlinks during the walk).
++    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
++    let mut child = Command::new("chown")
++        .args([
++            "-R",
++            &format!("{}:{}", uid, gid),
++            bdir.join("t").to_str().unwrap(),
++        ])
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .spawn()
++        .expect("spawn chown");
++    let deadline = std::time::Instant::now() + Duration::from_secs(15);
++    let status = loop {
++        if let Some(s) = child.try_wait().expect("wait on chown") {
++            break s;
++        }
++        if std::time::Instant::now() > deadline {
++            let _ = child.kill();
++            panic!("chown -R through the mount wedged: daemon self-deadlock");
++        }
++        thread::sleep(Duration::from_millis(100));
++    };
++    assert!(status.success(), "chown -R failed: {:?}", status);
++
++    // Daemon still responsive; link and target intact after the walk.
++    assert_eq!(
++        fs::read_to_string(bdir.join("t").join("real.png")).unwrap(),
++        "img\n"
++    );
++    assert_eq!(
++        fs::read_link(bdir.join("t").join("expected.png")).unwrap(),
++        bdir.join("t").join("real.png")
++    );
++}

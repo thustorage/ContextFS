@@ -49,7 +49,7 @@ Measured: §9a. Structural limitations demonstrated (kept red in the gate): §9c
 
 Same container/CRIU half as git-criu; fs half is BranchFS (FUSE). One store per covered path (a branchfs store keys to ONE base tree) → 4 stores with group verbs; bases re-bound ro at `/base-ro/<key>`, mounts at the real paths. `--passthrough` NOT used (criu cannot re-open dumped passthrough-FUSE fds — measured). Driver runs rootfs python3: interpreter pages must not be mmap'd from a mount whose branch switches under it (measured).
 
-**Baseline definition (v6): upstream `531fb41` + 5 conservative POSIX-fidelity patches** (uncommitted working copy `baselines/branchfs`; release binary built inside `branchfs-builder:questing` so it links the image's libfuse3.so.4): (1) `rmdir` ENOTEMPTY on non-empty dirs; (2) `rename` keeps open inodes valid; (3) create/mkdir/symlink clear tombstones; (4) unlink/rename-overwrite preserve open-fd backing via a per-branch orphan slot; (5) setattr always `AT_SYMLINK_NOFOLLOW` (the absolute-symlink self-deadlock fix); plus a dangling-symlink `unlink` companion. Suites: 32/32 integration + 7/7 ioctl + 11/11 release-binary, all green inside the criu image.
+**Baseline definition (v6): upstream `531fb41` + 5 conservative POSIX-fidelity patches** (working copy `baselines/branchfs`, exported as `benchmarks/agent-state/branchfs-patches.patch`; release binary built inside `branchfs-builder:questing` so it links the image's libfuse3.so.4): (1) `rmdir` ENOTEMPTY on non-empty dirs; (2) `rename` keeps open inodes valid; (3) create/mkdir/symlink clear tombstones; (4) unlink/rename-overwrite preserve open-fd backing via a per-branch orphan slot; (5) setattr always `AT_SYMLINK_NOFOLLOW` (the absolute-symlink self-deadlock fix); plus a dangling-symlink `unlink` companion. Suites: 32/32 integration + 7/7 ioctl + 11/11 release-binary, all green inside the criu image.
 
 | verb | mechanism |
 |---|---|
@@ -111,7 +111,7 @@ Provenance: tree `1528e33` (the v5 fix package) + baseline-strengthening patches
 
 Sequence (stamped, not retconned): v6 raw result **170 ok / 22 failed → GATE14_FAIL** — every failure reproduced identically in run2 (no flakes in 384 cell executions). The 22 triaged to two fixable causes (§9b) + one structural family (§9c). Fixes landed, then v6.1 re-ran the affected cells into the same tree (git-criu fanout ×3 instances; the **whole branchfs arm** so the record rides one baseline binary): 42 cells, both counted runs, all ok. Final merged tree: **182 ok / 10 failed → GATE14_FAIL — and the 10 are all structural (§9c), kept red by owner decision.**
 
-### 9a. Measured verbs (per-instance medians over the 2 counted runs; every range below is min–max across the 6 instances)
+### 9a. Measured verbs (every range below is min–max over the 12 per-run cell medians — 6 instances × 2 counted runs; per-instance values in §9a-i)
 
 **Verb latency** (milliseconds unless marked s):
 
@@ -135,6 +135,74 @@ Sequence (stamped, not retconned): v6 raw result **170 ok / 22 failed → GATE14
 ¹ VM-arm forks block to children-completion — workload-bound, wall ≈ slowest child; the CRIU arms' fork rows are setup-only (children run their suffixes off the verb path, recorded separately as `children_done_us`).
 ² agentenv store is thermal: run1 (cold content-addressed store) 2.3–5.9 GB/checkpoint (4 GiB guest memory + sealed overlaybd upper, first population); run2 (dedup-warm) 0.65–0.93 GB. Both recorded; never equate cold and warm rows.
 ³ branchfs store is the *visible* delta — by-value base copies behind it (§3).
+
+### 9a-i. Per-instance record (the six counted SWE-bench instances)
+
+Each value is the per-instance cell record from `findings.csv` — the mean of the two per-run cell medians. The §9a summary ranges are instead min–max over the 12 per-run cell medians (6 instances × 2 counted runs), so the per-instance extrema below do not coincide exactly with the summary endpoints. Footnotes ¹–³ apply; the null arm (0/0 rc reference) is not listed.
+
+**Verb latency per instance** (ms unless marked s):
+
+| verb | instance | git-criu | branchfs-criu | deltabox-sim | agentenv-fc | agentvfs-fc |
+|---|---|---|---|---|---|---|
+| checkpoint (linear) | django | 586 | 927 | 180 | 714 | 267 |
+| checkpoint (linear) | matplotlib | 709 | 952 | 188 | 849 | 495 |
+| checkpoint (linear) | pylint | 1112 | 902 | 195 | 585 | 346 |
+| checkpoint (linear) | pytest | 616 | 954 | 181 | 697 | 447 |
+| checkpoint (linear) | sphinx | 622 | 960 | 185 | 719 | 453 |
+| checkpoint (linear) | sympy | 678 | 932 | 185 | 691 | 445 |
+| checkpoint (fanout) | django | 1080 | 1131 | 187 | 1209 | 2052 |
+| checkpoint (fanout) | matplotlib | 1180 | 974 | 189 | 798 | 1736 |
+| checkpoint (fanout) | pylint | 870 | 945 | 190 | 1259 | 1602 |
+| checkpoint (fanout) | pytest | 3216 | 940 | 198 | 779 | 1704 |
+| checkpoint (fanout) | sphinx | 707 | 1011 | 183 | 769 | 1706 |
+| checkpoint (fanout) | sympy | 1888 | 937 | 186 | 654 | 1795 |
+| checkpoint (reset) | django | 583 | 936 | 189 | 589 | 846 |
+| checkpoint (reset) | matplotlib | 802 | 1532 | 194 | 696 | 994 |
+| checkpoint (reset) | pylint | 652 | 856 | 179 | 472 | 436 |
+| checkpoint (reset) | pytest | 1141 | 901 | 174 | 588 | 453 |
+| checkpoint (reset) | sphinx | 603 | 922 | 187 | 551 | 577 |
+| checkpoint (reset) | sympy | 923 | 966 | 183 | 545 | 681 |
+| rollback (reset) | django | 1400 | 1177 | 1353 | 482 | 506 |
+| rollback (reset) | matplotlib | 1442 | 1611 | 1114 | 486 | 532 |
+| rollback (reset) | pylint | 1125 | 1450 | 1090 | 490 | 452 |
+| rollback (reset) | pytest | 1086 | 1201 | 1612 | 529 | 542 |
+| rollback (reset) | sphinx | 1142 | 1194 | 1363 | 557 | 603 |
+| rollback (reset) | sympy | 1132 | 1203 | 1294 | 451 | 465 |
+| fork N=4 (fanout) | django | 34.1 s | 7.2 s | 1.1 s | 3.0 s | 5.0 s |
+| fork N=4 (fanout) | matplotlib | 50.9 s | 4.3 s | 1.1 s | 3.0 s | 5.7 s |
+| fork N=4 (fanout) | pylint | 35.3 s | 5.3 s | 1.2 s | 10.3 s | 23.5 s |
+| fork N=4 (fanout) | pytest | 31.5 s | 5.8 s | 1.2 s | 12.4 s | 40.7 s |
+| fork N=4 (fanout) | sphinx | 30.4 s | 5.8 s | 1.1 s | 3.0 s | 6.3 s |
+| fork N=4 (fanout) | sympy | 30.1 s | 6.6 s | 1.1 s | 52.1 s | 60.7 s |
+
+**Store growth per instance** (MB unless marked KB; rollback omitted — 0 on every arm and instance):
+
+| verb | instance | git-criu | branchfs-criu | deltabox-sim | agentenv-fc | agentvfs-fc |
+|---|---|---|---|---|---|---|
+| checkpoint (linear) | django | 745 | 12 | 12 | 572 | 460 |
+| checkpoint (linear) | matplotlib | 1129 | 9.9 | 9.3 | 892 | 660 |
+| checkpoint (linear) | pylint | 678 | 8.9 | 8.8 | 646 | 349 |
+| checkpoint (linear) | pytest | 670 | 82 | 81 | 681 | 652 |
+| checkpoint (linear) | sphinx | 804 | 27 | 27 | 670 | 725 |
+| checkpoint (linear) | sympy | 697 | 47 | 47 | 792 | 562 |
+| checkpoint (fanout) | django | 708 | 12 | 11 | 601 | 350 |
+| checkpoint (fanout) | matplotlib | 1084 | 9.9 | 9.2 | 820 | 500 |
+| checkpoint (fanout) | pylint | 637 | 9.4 | 9.1 | 567 | 324 |
+| checkpoint (fanout) | pytest | 629 | 82 | 81 | 711 | 564 |
+| checkpoint (fanout) | sphinx | 662 | 27 | 27 | 741 | 620 |
+| checkpoint (fanout) | sympy | 662 | 54 | 54 | 683 | 445 |
+| checkpoint (reset) | django | 830 | 12 | 12 | 491 | 434 |
+| checkpoint (reset) | matplotlib | 1129 | 10 | 9.4 | 713 | 600 |
+| checkpoint (reset) | pylint | 678 | 8.7 | 8.6 | 467 | 335 |
+| checkpoint (reset) | pytest | 674 | 82 | 81 | 481 | 598 |
+| checkpoint (reset) | sphinx | 958 | 27 | 27 | 549 | 683 |
+| checkpoint (reset) | sympy | 697 | 16 | 16 | 568 | 396 |
+| fork N=4 (fanout) | django | 8517 | 4.0 | 3.4 | 435 KB | 1.0 |
+| fork N=4 (fanout) | matplotlib | 10376 | 1.5 | 997 KB | 286 | 959 KB |
+| fork N=4 (fanout) | pylint | 8529 | 2.4 | 1.9 | 208 | 1.5 |
+| fork N=4 (fanout) | pytest | 8354 | 79 | 75 | 220 | 8.1 |
+| fork N=4 (fanout) | sphinx | 8485 | 19 | 19 | 33 KB | 1.5 |
+| fork N=4 (fanout) | sympy | 8391 | 67 | 70 | 473 | 6.0 |
 
 ### 9b. v6 failure census → fixes landed (v6 → v6.1)
 

@@ -48,7 +48,7 @@ Dropped in the rebuild, as no criu-arm adapter references them:
 The 2026-08-09/10 full-matrix runs (run1/run2) failed 58 cells on
 rc-validation mismatches shaped (arm_rc=127, null_rc=6) ×42 and
 (127,0) ×16 — `127` = command not found in this minimal image while the
-full eval image had the tool (`baselines-config.md` §8b, class A).
+full eval image had the tool (v5 census — pre-condensation revision `0889a1f` of `baselines-config.md` §8b, class A).
 
 The raw run1/run2 cell trees were deleted (2026-08-10), so the per-step
 evidence was regenerated deterministically: each instance's frozen

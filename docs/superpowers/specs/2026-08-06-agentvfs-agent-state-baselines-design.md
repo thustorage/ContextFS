@@ -375,7 +375,8 @@ executed as a single findings pass, no bound assertions); **reset cell
 budget 900→1200 s** (post-E-fix sympy measures ~686 s — legitimately
 slow, not stuck).
 
-Per-cause disposition (full detail: `baselines-config.md` §8b-B):
+Per-cause disposition (current-arm config: `baselines-config.md` §2–§6;
+full fix-package detail: pre-condensation revision `0889a1f` §8b-B):
 
 - **A image (58 cells)** — `agentstate-criu:questing` rebuilt from a
   codified recipe (`benchmarks/agent-state/criu-image/`); missing-tool

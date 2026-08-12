@@ -1,6 +1,6 @@
 # Agent-state baselines — per-baseline & per-operation configuration (REVIEW)
 
-Status: fairness fixes + warmup sweep complete 2026-08-08 (15/15 cells on `pytest-dev__pytest-5631`, all verbs `ok`). Sources: `benchmarks/agent-state/adapters_{git,branchfs,deltabox,agentenv,fc}.py`; raw cell data in `out/`.
+Status: **gate14 v6 complete 2026-08-11 — see §9, the current record.** 182 ok / 10 structural-failed of 192 cells × 2 counted runs at the 4 GiB envelope; arm records agentvfs-fc 36/36, agentenv-fc 36/36, deltabox-sim 36/36, branchfs-criu 36/36, git-criu 26/36 (§9c structural), null 12/12. Requests side-matrix abandoned 2026-08-12 (owner decision — cost ≫ marginal evidence). Sources: `benchmarks/agent-state/adapters_{git,branchfs,deltabox,agentenv,fc}.py`; warmup cells in `out/`; matrix raw tree `/mnt/disk/tmp/p14-gate-v6/`.
 
 ## 0. Shared workload environment (identical across all five)
 
@@ -210,7 +210,7 @@ Every v5 root cause above has a landed fix, verified as noted; the v6 full-matri
 
 ## 9. Second full-matrix run — gate14 v6 (2026-08-11) + v6.1 targeted re-run
 
-Provenance: tree `1528e33` (the §8b-B fix package) + baseline-strengthening patches landed in the run window (§9b; committed as `fix(agent-state)` after the fact). Envelope: **4 GiB all arms** (matrix.json amendment 2026-08-10). 6 instances × 16 cells × 2 counted runs = 192 cells. Raw: `/mnt/disk/tmp/p14-gate-v6/` (`gate14.log`, `findings.csv` 164 rows, per-cell `perop.csv`).
+Provenance: tree `1528e33` (the §8b-B fix package) + baseline-strengthening patches landed in the run window (§9b; committed after the fact as `5e16e06` fork repair, `bde760a` deadlines). Envelope: **4 GiB all arms** (matrix.json amendment 2026-08-10). 6 instances × 16 cells × 2 counted runs = 192 cells. Raw: `/mnt/disk/tmp/p14-gate-v6/` (`gate14.log`, `findings.csv` 164 rows, per-cell `perop.csv`).
 
 Sequence (stamped, not retconned): v6 raw result **170 ok / 22 failed → GATE14_FAIL** — every failure reproduced identically in run2 (no flakes in 384 cell executions). The 22 triaged to two fixable causes (§9b) + one structural family (§9c). Fixes landed, then v6.1 re-ran the affected cells into the same tree (git-criu fanout ×3 instances; the **whole branchfs arm** so the record rides one baseline binary): 42 cells, both counted runs, all ok. Final merged tree: **182 ok / 10 failed → GATE14_FAIL — and the 10 are all structural (§9c), kept red by owner decision.**
 

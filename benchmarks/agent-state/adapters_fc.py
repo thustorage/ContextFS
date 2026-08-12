@@ -63,13 +63,18 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from adapters_git import wait_done_timeout_s
 
-FC = "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker"
-NYDUSD = "/home/zzh/agentvfs-public/target/debug/nydusd"
+FC = os.environ.get(
+    "AGENTVFS_FC_BIN",
+    "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker")
+NYDUSD = os.environ.get(
+    "AGENTVFS_NYDUSD_BIN",
+    "/home/zzh/agentvfs-public/target/debug/nydusd")
 MEMSNAP = "/home/zzh/agentvfs-public/target/debug/memsnap"
 STORE_DUMP = "/home/zzh/agentvfs-public/target/debug/store_dump"
 FIX = Path("/mnt/disk/agentstate/fc-fixture")
@@ -306,8 +311,12 @@ class FcAgentvfsAdapter:
                 {"vcpu_count": 2, "mem_size_mib": 4096,
                  "track_dirty_pages": self.restore_mode != "file"})
         self.fc("PUT", "/boot-source", {
-            "kernel_image_path": str(FIX / "vmlinuz"),
-            "initrd_path": str(FIX / "irfs.cpio.gz"),
+            # kernel override (AGENTVFS_FC_KERNEL): guest-kernel A/Bs —
+            # the stock fixture kernel is Ubuntu 6.17.0-35-generic
+            "kernel_image_path": os.environ.get(
+                "AGENTVFS_FC_KERNEL", str(FIX / "vmlinuz")),
+            "initrd_path": os.environ.get(
+                "AGENTVFS_FC_INITRD", str(FIX / "irfs.cpio.gz")),
             "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"})
         self.fc("PUT", "/fs/agentvfs",
                 {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"})
@@ -694,48 +703,73 @@ class FcAgentvfsAdapter:
                     else 12)
         t0 = time.perf_counter()
         children = []
+        for i in range(1, n + 1):
+            cdir = self.sandbox / f"{label}-c{i}"
+            cdir.mkdir(parents=True)
+            cfg = {
+                "version": 2,
+                "backend": {"type": "localfs",
+                            "localfs": {"dir": str(self.fixture / "blobs")}},
+                "cache": {"type": "blobcache", "compressed": False,
+                          "validate": False,
+                          "filecache": {"work_dir": str(cdir / "cache")}},
+                "rafs": {"mode": "direct", "validate": False,
+                         "enable_xattr": True},
+                "agentvfs": {"store": str(cdir / "store"),
+                             "branch": "main",
+                             "entry_timeout_secs": 1.0,
+                             "attr_timeout_secs": 1.0,
+                             "parent_store": str(self.sandbox / "store")},
+            }
+            (cdir / "cfg.json").write_text(json.dumps(cfg))
+            children.append({"idx": i, "dir": cdir, "fifo_fd": None,
+                             "fc": None, "nydusd": None, "serve": None,
+                             "load_us": None, "load_resp": ""})
+
+        def spawn(c):
+            cdir = c["dir"]
+            c["serve"] = (self._start_serve(manifest, self.sandbox / "store", cdir)
+                          if use_uffd else None)
+            c["nydusd"] = self._start_nydusd(cdir, cdir / "serve-backend.sock"
+                                             if use_uffd else None)
+            c["fc"], c["fifo_fd"] = self._start_fc(cdir, cdir / "guest.log")
+            tL = time.perf_counter()
+            lr = subprocess.run(
+                ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
+                 "-X", "PUT", "-H", "Content-Type: application/json",
+                 "--data-raw", json.dumps({
+                     "snapshot_path": str(vmstate),
+                     "mem_backend": {"backend_path": str(
+                                         cdir / "serve.sock" if use_uffd else mem),
+                                     "backend_type": "Uffd" if use_uffd else "File"},
+                     "resume_vm": True}),
+                 "http://localhost/snapshot/load"],
+                capture_output=True, text=True)
+            c["load_us"] = int((time.perf_counter() - tL) * 1e6)
+            c["load_resp"] = lr.stdout[:200]
+
+        # spawn+load all children in PARALLEL — the serialized daemon/FC/
+        # socket waits were ~1-2 s of the fork wall (agentenv's POST /fork
+        # spawns server-side concurrently). Errors are collected and raised
+        # after the joins so the finally below still kills partial spawns.
+        # GOs still go out only after ALL loads (the loop below) — resume
+        # order semantics unchanged.
+        errs = []
+        threads = []
+        for c in children:
+            def spawn_guarded(c=c):
+                try:
+                    spawn(c)
+                except Exception as e:  # noqa: BLE001
+                    errs.append(f"c{c['idx']}: {type(e).__name__}: {e}")
+            threads.append(threading.Thread(target=spawn_guarded))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errs:
+            raise RuntimeError(f"fork child spawn failed ({'; '.join(errs)})")
         try:
-            for i in range(1, n + 1):
-                cdir = self.sandbox / f"{label}-c{i}"
-                cdir.mkdir(parents=True)
-                cfg = {
-                    "version": 2,
-                    "backend": {"type": "localfs",
-                                "localfs": {"dir": str(self.fixture / "blobs")}},
-                    "cache": {"type": "blobcache", "compressed": False,
-                              "validate": False,
-                              "filecache": {"work_dir": str(cdir / "cache")}},
-                    "rafs": {"mode": "direct", "validate": False,
-                             "enable_xattr": True},
-                    "agentvfs": {"store": str(cdir / "store"),
-                                 "branch": "main",
-                                 "entry_timeout_secs": 1.0,
-                                 "attr_timeout_secs": 1.0,
-                                 "parent_store": str(self.sandbox / "store")},
-                }
-                (cdir / "cfg.json").write_text(json.dumps(cfg))
-                srv = (self._start_serve(manifest, self.sandbox / "store", cdir)
-                       if use_uffd else None)
-                np = self._start_nydusd(cdir, cdir / "serve-backend.sock"
-                                        if use_uffd else None)
-                fp, ffd = self._start_fc(cdir, cdir / "guest.log")
-                tL = time.perf_counter()
-                lr = subprocess.run(
-                    ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
-                     "-X", "PUT", "-H", "Content-Type: application/json",
-                     "--data-raw", json.dumps({
-                         "snapshot_path": str(vmstate),
-                         "mem_backend": {"backend_path": str(
-                                             cdir / "serve.sock" if use_uffd else mem),
-                                         "backend_type": "Uffd" if use_uffd else "File"},
-                         "resume_vm": True}),
-                     "http://localhost/snapshot/load"],
-                    capture_output=True, text=True)
-                load_us = int((time.perf_counter() - tL) * 1e6)
-                children.append({"idx": i, "dir": cdir, "fifo_fd": ffd,
-                                 "fc": fp, "nydusd": np, "serve": srv,
-                                 "load_us": load_us,
-                                 "load_resp": lr.stdout[:200]})
             for c in children:
                 # children restore from the parent CHECKPOINT's snapshot —
                 # they wait at that checkpoint's seq, and must resume AFTER
@@ -788,10 +822,11 @@ class FcAgentvfsAdapter:
                 for p in (c["fc"], c["nydusd"], c.get("serve")):
                     if p and p.poll() is None:
                         p.kill()
-                try:
-                    os.close(c["fifo_fd"])
-                except OSError:
-                    pass
+                if c["fifo_fd"] is not None:  # None if its spawn thread failed
+                    try:
+                        os.close(c["fifo_fd"])
+                    except OSError:
+                        pass
                 import shutil as _shutil
                 # preserve child logs for forensics before removing the dir
                 for lf in ("guest.log", "serve.log"):

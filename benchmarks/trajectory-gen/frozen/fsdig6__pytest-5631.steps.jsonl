@@ -1,0 +1,4 @@
+{"kind": "exec", "command": "grep -m1 flags /proc/cpuinfo", "orig_duration_s": 0.2}
+{"kind": "exec", "command": "python - <<'EOF'\nimport ctypes, time\nlibc = ctypes.CDLL('libc.so.6')\nn = 256*1024*1024\nbuf = ctypes.create_string_buffer(n)\nlibc.memset(buf, 120, n)\nt = time.time()\nfor _ in range(10):\n    libc.memset(buf, 121, n)\nprint('libc-memset-10x256MB-s', round(time.time()-t, 3))\nEOF", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nt=time.time()\nl=[]\nfor i in range(10000000): l.append(i)\nprint('append-churn-s', round(time.time()-t,3))\nEOF", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "echo pad-done", "orig_duration_s": 0.1}

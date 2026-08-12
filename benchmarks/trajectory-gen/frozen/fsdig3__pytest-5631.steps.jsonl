@@ -1,0 +1,4 @@
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nb = bytearray(400*1024*1024)\nt=time.time()\nfor o in range(0, len(b), 4096):\n    b[o] = 1\nprint('first-touch-s', round(time.time()-t, 3))\nEOF", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nb = bytearray(400*1024*1024)\nfor o in range(0, len(b), 4096):\n    b[o] = 1\nt=time.time()\nfor o in range(0, len(b), 4096):\n    b[o] = 2\nprint('retouch-s', round(time.time()-t, 3))\nEOF", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nb = bytearray(400*1024*1024)\nfor o in range(0, len(b), 4096):\n    b[o] = 1\nt=time.time()\nb[:] = b'x' * len(b)\nprint('memset-s', round(time.time()-t, 3))\nEOF", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "echo pad-done", "orig_duration_s": 0.1}

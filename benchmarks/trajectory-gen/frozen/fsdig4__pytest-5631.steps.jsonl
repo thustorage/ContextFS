@@ -1,0 +1,4 @@
+{"kind": "exec", "command": "cat /proc/mtrr 2>/dev/null; dmesg 2>/dev/null | grep -iE 'mtrr|pat:' | head -6", "orig_duration_s": 0.5}
+{"kind": "exec", "command": "lscpu | grep -iE 'model name|mhz|cache' | head -6", "orig_duration_s": 0.5}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nfor mb in (4, 16, 64, 256, 1024):\n    n = mb*1024*1024\n    buf = bytearray(n)\n    src = b'x'*n\n    buf[:] = src\n    t=time.time(); buf[:] = src; d1=time.time()-t\n    t=time.time(); buf[:] = src; d2=time.time()-t\n    print(f'{mb}MB pass1 {n/d1/1e9:.2f} GB/s pass2 {n/d2/1e9:.2f} GB/s', flush=True)\n    del buf, src\nEOF", "orig_duration_s": 10.0}
+{"kind": "exec", "command": "echo pad-done", "orig_duration_s": 0.1}

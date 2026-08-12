@@ -1,0 +1,7 @@
+{"kind": "exec", "command": "bash -c 'i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done; echo bash-loop-done'", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "dd if=/dev/zero of=/dev/null bs=1M count=2048 2>&1 | tail -1", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "python -c \"s=0; [s:=s+i*i for i in range(40000000)]; print(s)\"", "orig_duration_s": 2.5}
+{"kind": "exec", "command": "head -c 200M /dev/zero > /dev/shm/big && cat /dev/shm/big > /dev/null && echo tmpfs-rw-done", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "head -c 200M /dev/zero > /testbed/.big && sync && echo store-write-done", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "cat /testbed/.big > /dev/null && echo store-read-warm-done", "orig_duration_s": 2.0}
+{"kind": "exec", "command": "rm /testbed/.big && sync && echo cleanup-done", "orig_duration_s": 1.0}

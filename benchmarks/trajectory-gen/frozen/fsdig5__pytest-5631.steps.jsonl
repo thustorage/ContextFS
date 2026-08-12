@@ -1,0 +1,5 @@
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nt=time.time()\ns=0\nfor i in range(40000000): s+=i\nprint('noalloc-loop-s', round(time.time()-t,3))\nEOF", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nb = bytearray(320*1024*1024)\nt=time.time()\nfor o in range(0, len(b), 4096): b[o]=1\nprint('firsttouch-320MB-s', round(time.time()-t,3))\nEOF", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nt=time.time()\nl=[]\nfor i in range(10000000): l.append(i)\nprint('append-churn-10M-s', round(time.time()-t,3), len(l))\nEOF", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "python - <<'EOF'\nimport time\nt=time.time()\nfor k in range(20):\n    b = bytearray(100*1024*1024)\n    b[0]=1; b[-1]=1\n    del b\nprint('allocfree-20x100MB-s', round(time.time()-t,3))\nEOF", "orig_duration_s": 3.0}
+{"kind": "exec", "command": "echo pad-done", "orig_duration_s": 0.1}

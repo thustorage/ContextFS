@@ -111,19 +111,30 @@ Provenance: tree `1528e33` (the v5 fix package) + baseline-strengthening patches
 
 Sequence (stamped, not retconned): v6 raw result **170 ok / 22 failed → GATE14_FAIL** — every failure reproduced identically in run2 (no flakes in 384 cell executions). The 22 triaged to two fixable causes (§9b) + one structural family (§9c). Fixes landed, then v6.1 re-ran the affected cells into the same tree (git-criu fanout ×3 instances; the **whole branchfs arm** so the record rides one baseline binary): 42 cells, both counted runs, all ok. Final merged tree: **182 ok / 10 failed → GATE14_FAIL — and the 10 are all structural (§9c), kept red by owner decision.**
 
-### 9a. Measured verbs (median of per-instance medians over 2 counted runs; range across instances; store MB)
+### 9a. Measured verbs (per-instance medians over the 2 counted runs; every range below is min–max across the 6 instances)
+
+**Verb latency** (milliseconds unless marked s):
 
 | verb | git-criu | branchfs-criu | deltabox-sim | agentenv-fc | agentvfs-fc |
 |---|---|---|---|---|---|
-| checkpoint (linear) | 562–1138 ms / 744–1241 | 869–1034 / 10–102 | 170–198 / 10–102 | 557–854 / 654–5876 ¹ | 263–501 / 499–1008 |
-| checkpoint (fanout) | 705–3346 / 669–1129 | 913–1327 / 10–93 | 174–206 / 9–92 | 632–1880 / 671–933 | 1593–2294 / 377–661 |
-| checkpoint (reset) | 559–1178 / 719–1187 | 850–2135 / 10–94 | 165–198 / 10–94 | 466–714 / 508–736 | 391–1251 / 516–773 |
+| checkpoint (linear) | 562–1138 | 869–1034 | 170–198 | 557–854 | 263–501 |
+| checkpoint (fanout) | 705–3346 | 913–1327 | 174–206 | 632–1880 | 1593–2294 |
+| checkpoint (reset) | 559–1178 | 850–2135 | 165–198 | 466–714 | 391–1251 |
 | rollback (reset) | 1084–1714 | 1148–2015 | 1081–1630 | 447–619 | 419–631 |
-| fork N=4 (fanout) | **28.9–51.8 s / 8354–10377** | 4.2–9.0 s / 2–95 visible ² | 1.1–1.3 s / 1–94 | 2.9–52.2 s ³ / 0–581 | 4.9–61.3 s ³ / **1–16** |
+| fork N=4 (fanout) | 28.9–51.8 s | 4.2–9.0 s | 1.1–1.3 s | 2.9–52.2 s ¹ | 4.9–61.3 s ¹ |
 
-¹ agentenv store is thermal: run1 (cold content-addressed store) 2.3–5.9 GB/checkpoint (4 GiB guest memory + sealed overlaybd upper, first population); run2 (dedup-warm) 0.65–0.93 GB. Both recorded; never equate cold and warm rows, and never equate store across substrate families (§1 captured-state asymmetry).
-² branchfs store is the *visible* delta — by-value base copies behind it (§3).
-³ VM-arm forks block to children-completion — workload-bound, wall ≈ slowest child.
+**Store growth per verb** (MB; **not comparable across substrate families** — §1 captured-state asymmetry):
+
+| verb | git-criu | branchfs-criu | deltabox-sim | agentenv-fc | agentvfs-fc |
+|---|---|---|---|---|---|
+| checkpoint (linear) | 744–1241 | 10–102 | 10–102 | 654–5876 ² | 499–1008 |
+| checkpoint (fanout) | 669–1129 | 10–93 | 9–92 | 671–933 | 377–661 |
+| checkpoint (reset) | 719–1187 | 10–94 | 10–94 | 508–736 | 516–773 |
+| fork N=4 (fanout) | **8354–10377** | 2–95 visible ³ | 1–94 | 0–581 | **1–16** |
+
+¹ VM-arm forks block to children-completion — workload-bound, wall ≈ slowest child; the CRIU arms' fork rows are setup-only (children run their suffixes off the verb path, recorded separately as `children_done_us`).
+² agentenv store is thermal: run1 (cold content-addressed store) 2.3–5.9 GB/checkpoint (4 GiB guest memory + sealed overlaybd upper, first population); run2 (dedup-warm) 0.65–0.93 GB. Both recorded; never equate cold and warm rows.
+³ branchfs store is the *visible* delta — by-value base copies behind it (§3).
 
 ### 9b. v6 failure census → fixes landed (v6 → v6.1)
 

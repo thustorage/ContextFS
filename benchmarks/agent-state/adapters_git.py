@@ -30,6 +30,14 @@ the coverage boundary is itself a findings row). TWO repos:
                 and bind-mounts all four covered paths from the worktrees
                 (private mount ns). Full-scope worktrees are BY-VALUE
                 (conda copied per child) — the A4 fork-economics finding.
+                v6.1: the driver also re-exports the main /testbed repo
+                inside the child ns (/main-testbed) and repairs the
+                worktree .git pointer prefix (a pointer FILE holding the
+                parent's absolute gitdir path dangles in the child, where
+                /testbed IS the worktree — every child git command died
+                rc=128 in v6), and /testbed's git-ignored artifacts are
+                overlaid by value (worktrees materialize tracked bytes
+                only; matplotlib children need their in-place .so set).
 
 Store/RSS deltas: dump-dir bytes, .git bytes after commit, driver RSS.
 """
@@ -394,11 +402,48 @@ class GitCriuAdapter:
             return 0
 
     # ---------------------------------------------------------- fork
+    def _overlay_ignored(self, wt):
+        """Copy /testbed's git-IGNORED files into the worktree, by value.
+        `git worktree add` materializes tracked bytes only, but the live
+        /testbed also carries ignored build artifacts (matplotlib's
+        in-place .so set, 81 MB) that suffix steps import — without them
+        children diverge from the parent's first pass (ImportError, v6
+        matplotlib fanout orig 51). tar-to-tar preserves modes, symlinks
+        and ownership; the empty set is a no-op (tar refuses an empty
+        archive). Runs inside the fork's timed setup: the copy is part of
+        the honest by-value child materialization (~1% of the conda
+        worktree cost)."""
+        self.dexec(["sh", "-c",
+                    # list lands under /wts (excluded from the / repo):
+                    # /tmp is tracked there — a scratch file would leak
+                    # into later checkpoint commits
+                    "git -C /testbed ls-files -z -o -i --exclude-standard "
+                    "> /wts/.fork-ignored && "
+                    "if [ -s /wts/.fork-ignored ]; then "
+                    "tar --null -C /testbed -cf - -T /wts/.fork-ignored | "
+                    f"tar -C {wt} -xf -; fi"])
+
     def _fork(self, extra):
         """Driver self-forks N children; per child one worktree per repo,
         all four covered paths bind-mounted from them in a private mount
         ns. The rootfs worktree materializes the conda env BY VALUE — that
         per-child copy cost is the A4 fork-economics finding.
+
+        Child git citizenship (v6.1): the payload's child_main_binds tells
+        the driver to re-export the main /testbed repo at /main-testbed
+        inside each child's mount ns BEFORE the worktree bind hides it,
+        then rewrite the worktree's .git pointer prefix to the
+        child-visible path (repair verified against git 2.51: log/status/
+        diff/branch all work in children; the admin dir's commondir ../..
+        resolves through the re-export). No .git bytes are copied into
+        children, so the fork cost model is unchanged. REF-SHARING CAVEAT:
+        the child's repo resolves refs through the MAIN repo's shared
+        namespace — a ref-writing child step (branch/tag/stash) would be
+        visible to the parent and siblings; the current suffixes only use
+        read-only git (log/diff/status) plus per-worktree state (HEAD,
+        index), which is private. The rootfs repo needs no repair: only
+        its worktree's SUBDIRS are bound in the child, so /.git stays
+        visible and that pointer never dangles.
 
         Latency note: covers worktree materialization only (dominant cost,
         41–51 s); the children's suffix replay (~1–2 s) is measured
@@ -418,6 +463,7 @@ class GitCriuAdapter:
             self.dexec(["git", "-C", "/testbed", "-c", "user.email=a@b",
                         "-c", "user.name=traj",
                         "worktree", "add", "--detach", f"{base}/tb", sha])
+            self._overlay_ignored(f"{base}/tb")
             self.dexec(["git", "-C", "/", "-c", "user.email=a@b",
                         "-c", "user.name=traj",
                         "worktree", "add", "--detach", f"{base}/rootfs", sha_root])
@@ -432,6 +478,10 @@ class GitCriuAdapter:
             "status": "ok",
             "_respond": {"fork_children": n, "fork_len": fork_len,
                          "child_views": views, "fork_label": label,
+                         # [child-side path, parent-side repo] re-exports
+                         # for the driver's worktree-link repair (git-criu
+                         # only; other arms omit the field → no repair)
+                         "child_main_binds": [["/main-testbed", "/testbed"]],
                          "cov_tag": self.last_ckpt},
         }
         self.detail.append(m)

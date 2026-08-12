@@ -352,11 +352,16 @@ class Driver:
         exiting. go payload: {"fork_children": N, "fork_len": L,
         "child_views": [view, ...], "fork_label": ..., "cov_tag": ...}.
         A view is either a path str (bound at /testbed, legacy) or a
-        {target: source} dict bound per entry (full-fs coverage)."""
+        {target: source} dict bound per entry (full-fs coverage).
+        The git-criu arm additionally sends "child_main_binds":
+        [[child_path, parent_path], ...] — parent repos re-exported inside
+        the child ns so dangling worktree .git pointers can be repaired
+        (_repair_worktree_links). Other arms omit it → no repair."""
         n = res["fork_children"]
         views = res.get("child_views", [])
         self.fork_tag = res.get("fork_label", "")
         self.fork_cov_tag = res.get("cov_tag", "")
+        self.child_main_binds = res.get("child_main_binds") or []
         for idx in range(n):
             pid = os.fork()
             if pid == 0:
@@ -365,6 +370,49 @@ class Driver:
                                      res.get("fork_len", 12), fork_pc)
                 finally:
                     os._exit(0)
+
+    def _repair_worktree_links(self, view, main_binds, stem):
+        """git-criu fork repair: a linked worktree's .git is a pointer
+        FILE holding the PARENT's absolute gitdir path (e.g.
+        /testbed/.git/worktrees/tbN). In the child /testbed IS the
+        worktree, so the pointer resolves under the worktree's own .git
+        file and dangles — every child git command died rc=128 in v6.
+        With the main repo re-exported at main_binds' child path, rewrite
+        the pointer's prefix to the child-visible one; the admin dir's
+        commondir (../..) then resolves to the main .git through the
+        re-export (verified with git 2.51: log/status/diff/branch all OK
+        in the child). Only the per-child pointer file is rewritten — the
+        shared admin dir's gitdir file still names the parent-side
+        worktree path, so the parent's worktree list/prune are unaffected.
+        Ref caveat: children resolve refs through the main repo's SHARED
+        namespace (fine for these read-only-git suffixes; a ref-writing
+        child step would be visible to parent and siblings)."""
+        targets = list(view) if isinstance(view, dict) else ["/testbed"]
+        for target in targets:
+            gitfile = Path(target) / ".git"
+            try:
+                if not gitfile.is_file():
+                    continue  # real dir (main repo) or no repo here
+                text = gitfile.read_text().strip()
+            except OSError:
+                continue
+            if not text.startswith("gitdir: "):
+                continue
+            gitdir = text[len("gitdir: "):]
+            if os.path.isdir(gitdir):
+                continue  # resolves already (rootfs worktree via /.git)
+            for child_path, parent_path in main_binds:
+                prefix = parent_path.rstrip("/") + "/.git/"
+                if gitdir.startswith(prefix):
+                    new = child_path + "/.git/" + gitdir[len(prefix):]
+                    try:
+                        gitfile.write_text(f"gitdir: {new}\n")
+                        print(f"{stem}: repaired worktree link {target}: "
+                              f"{gitdir} -> {new}", file=sys.stderr)
+                    except OSError as e:
+                        print(f"{stem}: worktree link repair failed at "
+                              f"{target}: {e}", file=sys.stderr)
+                    break
 
     def _child_main(self, idx, view, fork_len, fork_pc):
         import ctypes
@@ -377,9 +425,20 @@ class Driver:
                 print(f"child {idx}: unshare failed errno={ctypes.get_errno()}",
                       file=sys.stderr)
             else:
+                # git-criu only (payload-gated): re-export the parent repos
+                # BEFORE the view binds hide them (/testbed is over-mounted
+                # with the child's worktree; the / repo's /.git is never
+                # hidden — only rootfs-worktree subdirs are bound)
+                main_binds = getattr(self, "child_main_binds", [])
+                for child_path, parent_path in main_binds:
+                    subprocess.run(["mkdir", "-p", child_path], check=False)
+                    subprocess.run(["mount", "--bind", parent_path, child_path],
+                                   check=False)
                 binds = view.items() if isinstance(view, dict) else [("/testbed", view)]
                 for target, src in binds:
                     subprocess.run(["mount", "--bind", src, target], check=False)
+                if main_binds:
+                    self._repair_worktree_links(view, main_binds, stem)
         done = 0
         pc = fork_pc + 1
         while done < fork_len and pc < len(self.steps):

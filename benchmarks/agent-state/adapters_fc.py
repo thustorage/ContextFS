@@ -74,7 +74,9 @@ FC = os.environ.get(
     "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker")
 NYDUSD = os.environ.get(
     "AGENTVFS_NYDUSD_BIN",
-    "/home/zzh/agentvfs-public/target/debug/nydusd")
+    "/home/zzh/agentvfs-public/target/release/nydusd"
+    if Path("/home/zzh/agentvfs-public/target/release/nydusd").exists()
+    else "/home/zzh/agentvfs-public/target/debug/nydusd")
 MEMSNAP = "/home/zzh/agentvfs-public/target/debug/memsnap"
 STORE_DUMP = "/home/zzh/agentvfs-public/target/debug/store_dump"
 FIX = Path("/mnt/disk/agentstate/fc-fixture")
@@ -121,6 +123,15 @@ class FcAgentvfsAdapter:
         # → first checkpoint is Full; Diff checkpoints inherit against
         # it. Updated at every checkpoint and at every rollback claim.
         self.mem_base = None
+
+    @staticmethod
+    def _track_dirty():
+        # default OFF (see the machine-config comment); AGENTVFS_FC_TRACK=1
+        # re-enables KVM dirty tracking for A/Bs
+        v = os.environ.get("AGENTVFS_FC_TRACK")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return False
 
     # ---------------------------------------------------------- helpers
     def fc(self, method, path, body):
@@ -306,10 +317,16 @@ class FcAgentvfsAdapter:
         self.nydusd_proc = self._start_nydusd(self.sandbox)
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
         self.fc("PUT", "/machine-config",
-                # dirty tracking is only needed for Diff checkpoints
-                # (uffd mode); a restored VM inherits it via the vmstate
+                # track_dirty_pages OFF (the §10 root cause): on AMD (no
+                # PML) KVM dirty logging write-protects guest pages, so
+                # every first write per page per snapshot epoch is an NPF
+                # exit — measured 1.59M NPFs per cell, the 2.2-2.9x guest
+                # exec tax. Without tracking, FC's Diff falls back to
+                # mincore (all resident pages — the agentenv design point:
+                # fatter snaps, no write-protect exits). Override with
+                # AGENTVFS_FC_TRACK=1. file mode keeps its legacy chain.
                 {"vcpu_count": 2, "mem_size_mib": 4096,
-                 "track_dirty_pages": self.restore_mode != "file"})
+                 "track_dirty_pages": self._track_dirty()})
         self.fc("PUT", "/boot-source", {
             # kernel override (AGENTVFS_FC_KERNEL): guest-kernel A/Bs —
             # the stock fixture kernel is Ubuntu 6.17.0-35-generic

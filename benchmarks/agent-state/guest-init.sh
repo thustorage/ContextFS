@@ -15,6 +15,21 @@ mount -t sysfs sysfs /sys 2>/dev/null
 mkdir -p /dev/shm
 mount -t tmpfs tmpfs /dev/shm || echo "ASRUN_FATAL: tmpfs /dev/shm mount failed"
 
+# Pre-fault guest RAM (the §10 fix): FC demand-maps guest memory, so every
+# first touch of a guest page is an NPF exit to KVM (~2-4 us/page) — a
+# footprint-growing workload pays ~1 s per fresh GiB, mid-run. Touch every
+# page once HERE, off the verb path: ~2.8 GiB leaves headroom under the
+# 4 GiB envelope and costs ~3 s at boot; all later guest-physical reuse is
+# NPT-warm. (2M hugetlbfs backing would be 512x cheaper but is incompatible
+# with the serve's 4K-granule uffd restore ops — measured, §10.)
+python3 - <<'EOF' || echo "ASRUN_WARN: RAM pre-fault failed (continuing)"
+b = bytearray(2800*1024*1024)
+for o in range(0, len(b), 4096):
+    b[o] = 1
+del b
+print("PREFAULT_DONE")
+EOF
+
 SHAPE=$(sed -n 's/.*asshape=\([a-z]*\).*/\1/p' /proc/cmdline)
 SHAPE=${SHAPE:-linear}
 ENVNAME=$(cat /opt/agentstate/conda-env-name 2>/dev/null || echo testbed)

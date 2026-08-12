@@ -11,10 +11,11 @@
     "sphinx-doc__sphinx-9229"
   ],
   "excluded_instances": {
-    "psf__requests-1921": "9 full test_requests.py suite runs per trajectory; post-mirror-fix these execute for real (httpbin now installs) and under no-egress replay each takes ~30-60 min (single-threaded local server + external-host timeouts, ~90% idle-blocked, measured 2026-08-09) → hours per cell, days per matrix. Owner decision 2026-08-10: overnight side-matrix with per-instance timeouts, run outside the counted 6-instance matrix.",
-    "psf__requests-6028": "same class — 9 suite runs incl. test_lowlevel.py; same measurement. Owner decision 2026-08-10: same side-matrix treatment."
+    "psf__requests-1921": "9 full test_requests.py suite runs per trajectory; post-mirror-fix these execute for real (httpbin now installs) and under no-egress replay each takes ~30-60 min (single-threaded local server + external-host timeouts, ~90% idle-blocked, measured 2026-08-09) → hours per cell, days per matrix. Owner decision 2026-08-10: overnight side-matrix with per-instance timeouts, run outside the counted 6-instance matrix. Side-matrix then abandoned 2026-08-12 (see side_matrix.status).",
+    "psf__requests-6028": "same class — 9 suite runs incl. test_lowlevel.py; same measurement. Owner decision 2026-08-10: same side-matrix treatment; side-matrix then abandoned 2026-08-12 (see side_matrix.status)."
   },
   "side_matrix": {
+    "status": "ABANDONED 2026-08-12 (owner decision): two start attempts proved the wall-time estimate — ~90% idle-blocked suite steps give multi-hour cells, so a 32-cell pass is days, not 'overnight'; the marginal evidence (environment-reproduction coverage on the most network-heavy instances) did not pay for the host time. The requests pair stays excluded; the 6-instance matrix is the counted matrix. The attempt did expose one harness bug, fixed in bde760a: the internal wait_done/deadline caps (3600/300/600 s) fired before the 6 h cell budget.",
     "instances": ["psf__requests-1921", "psf__requests-6028"],
     "protocol": "overnight run, same arms/shapes/assertions as the counted matrix; cell timeouts sized per instance from measured step walls (owner decision 2026-08-10). Findings join the evidence base; latency bounds stay unasserted (no freeze).",
     "cell_timeout_s": {"linear": 21600, "fanout": 21600, "reset": 21600}

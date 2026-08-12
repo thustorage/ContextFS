@@ -453,5 +453,8 @@ those 10 cells** — behavior-class divergences are the demonstration; no
 comparator stamps for them (the agentenv 7-vs-6 expression-class stamps
 stand). Arm records: agentvfs-fc 36/36, agentenv-fc 36/36, deltabox-sim
 36/36, branchfs-criu 36/36, git-criu 26/36, null 12/12. Measured verbs and
-the A4 headline: baselines-config.md §9a/§9d. Requests side-matrix in
-flight at record time.
+the A4 headline: baselines-config.md §9a/§9d. Requests side-matrix:
+**abandoned 2026-08-12 (owner decision)** — two start attempts proved the
+multi-hour cell walls (a 32-cell pass is days, not "overnight"); cost ≫
+marginal evidence. The requests pair stays excluded; the 6-instance matrix
+is the counted matrix.

@@ -43,6 +43,8 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
+from adapters_git import wait_done_timeout_s
+
 REPO = Path(__file__).resolve().parents[2]
 AENV = str(REPO / "thirdparty/AgentENV/target/debug/aenv")
 SERVER = "http://localhost:8000"
@@ -328,7 +330,7 @@ class AgentenvFcAdapter:
         t0 = time.time()
         gone_since = None
         while True:
-            if time.time() - t0 > 3600:
+            if time.time() - t0 > wait_done_timeout_s(3600):
                 raise TimeoutError("driver never finished")
             sid = self.sid
             if not sid:
@@ -497,7 +499,7 @@ class AgentenvFcAdapter:
                                "fork_len": fork_len}, sid=c["sid"])
         self.children.extend(c for c in children if c["sid"])
         # wait for every child's steps-log (suffix replayed to completion)
-        deadline = time.time() + 600
+        deadline = time.time() + wait_done_timeout_s(600)
         for c in children:
             if not c["sid"]:
                 continue

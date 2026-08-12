@@ -96,7 +96,9 @@ if [ "${GATE14_SKIP_RUN:-0}" != 1 ]; then
       # timeouts — owner decision 2026-08-10, matrix.json side_matrix block
       to=$(python3 -c "import json; m=json.load(open('$MATRIX')); sm=m.get('side_matrix',{}); tos=sm['cell_timeout_s'] if '$iid' in sm.get('instances',[]) else m['execution']['cell_timeout_s']; print(tos['$shape'])")
       say "cell [$tag] $iid $arm $shape (timeout ${to}s)"
-      if timeout "$to" python3 "$HARNESS" --adapter "$arm" --instance "$iid" --shape "$shape" \
+      # the harness's internal workload-completion deadlines follow the
+      # cell budget (multi-hour trajectories — the requests side-matrix)
+      if AGENTSTATE_WAIT_DONE_TIMEOUT_S="$to" timeout "$to" python3 "$HARNESS" --adapter "$arm" --instance "$iid" --shape "$shape" \
            --out-dir "$OUT/$tag" >>"$LOG" 2>&1; then
         cell_rcs=$((cell_rcs+1))
       else

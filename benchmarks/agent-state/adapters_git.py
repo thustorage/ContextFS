@@ -51,6 +51,15 @@ from pathlib import Path
 CRIU_IMAGE = "agentstate-criu:questing"
 
 
+def wait_done_timeout_s(default):
+    """Workload-completion deadline (the gate wraps the whole cell in its
+    own external timeout). Defaults preserve the counted-matrix
+    calibration; the requests side-matrix's multi-hour trajectories need
+    AGENTSTATE_WAIT_DONE_TIMEOUT_S set to the cell budget — gate14
+    exports it per cell."""
+    return int(os.environ.get("AGENTSTATE_WAIT_DONE_TIMEOUT_S", str(default)))
+
+
 def sh(cmd, check=True, **kw):
     return subprocess.run(cmd, check=check, **kw)
 
@@ -227,7 +236,7 @@ class GitCriuAdapter:
         t0 = time.time()
         gone_since = None
         while not (self.run_dir / "run" / "steps-log.csv").exists():
-            if time.time() - t0 > 3600:
+            if time.time() - t0 > wait_done_timeout_s(3600):
                 raise TimeoutError("driver never finished")
             r = subprocess.run(
                 ["docker", "exec", self.cname, "pgrep", "-f", "replay_driver.py"],
@@ -497,7 +506,7 @@ class GitCriuAdapter:
         import json as _json
         n = m["n"]
         t0 = time.perf_counter()
-        deadline = time.time() + 300
+        deadline = time.time() + wait_done_timeout_s(300)
         markers = []
         last_done = None
         for i in range(1, n + 1):

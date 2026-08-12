@@ -34,7 +34,7 @@ DRIVER = HERE / "replay_driver.py"
 MIRROR = REPO / "benchmarks/agent-state/mirror"
 
 sys.path.insert(0, str(HERE))
-from adapters_git import GitCriuAdapter  # noqa: E402
+from adapters_git import GitCriuAdapter, wait_done_timeout_s  # noqa: E402
 from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
 from adapters_fc import FcAgentvfsAdapter  # noqa: E402
 from adapters_agentenv import AgentenvFcAdapter  # noqa: E402
@@ -100,7 +100,7 @@ class NullAdapter:
         t0 = time.time()
         gone_since = None
         while not (self.run_dir / "run" / "steps-log.csv").exists():
-            if time.time() - t0 > 3600:
+            if time.time() - t0 > wait_done_timeout_s(3600):
                 raise TimeoutError("driver never finished")
             r = subprocess.run(
                 ["docker", "exec", self.cname, "pgrep", "-f", "replay_driver.py"],

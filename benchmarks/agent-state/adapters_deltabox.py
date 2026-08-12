@@ -75,7 +75,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from adapters_git import CRIU_IMAGE
+from adapters_git import CRIU_IMAGE, wait_done_timeout_s
 from adapters_branchfs import BranchfsCriuAdapter
 
 HERE = Path(__file__).resolve().parent
@@ -293,7 +293,7 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         import json as _json
         n = m["n"]
         t0 = time.perf_counter()
-        deadline = time.time() + 300
+        deadline = time.time() + wait_done_timeout_s(300)
         markers = []
         last_done = None
         for i in range(1, n + 1):

@@ -57,6 +57,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from adapters_git import wait_done_timeout_s
+
 FC = "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker"
 NYDUSD = "/home/zzh/agentvfs-public/target/debug/nydusd"
 MEMSNAP = "/home/zzh/agentvfs-public/target/debug/memsnap"
@@ -361,7 +363,7 @@ class FcAgentvfsAdapter:
     def wait_done(self):
         t0 = time.time()
         while True:
-            if time.time() - t0 > 3600:
+            if time.time() - t0 > wait_done_timeout_s(3600):
                 raise TimeoutError("guest never finished")
             try:
                 text = (self.sandbox / "guest.log").read_text(errors="replace")
@@ -683,7 +685,7 @@ class FcAgentvfsAdapter:
                 seq_k = self.ckpt_seq[parent_ckpt]
                 os.write(c["fifo_fd"],
                          f"GO {seq_k} {extra['pc'] + 1} fork:{fork_len}\n".encode())
-            done_deadline = time.time() + 600
+            done_deadline = time.time() + wait_done_timeout_s(600)
             per_child = []
             for c in children:
                 text = ""

@@ -46,7 +46,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from adapters_git import GitCriuAdapter
+from adapters_git import GitCriuAdapter, wait_done_timeout_s
 
 BRANCHFS_BIN = Path(
     "/home/zzh/agentvfs-public/baselines/branchfs/target/release/branchfs"
@@ -213,7 +213,7 @@ class BranchfsCriuAdapter(GitCriuAdapter):
         import json as _json
         n = m["n"]
         t0 = time.perf_counter()
-        deadline = time.time() + 300
+        deadline = time.time() + wait_done_timeout_s(300)
         markers = []
         last_done = None
         for i in range(1, n + 1):

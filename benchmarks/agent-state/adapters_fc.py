@@ -7,18 +7,27 @@ the serial transport (ATVERB/GO lines on the console FIFO).
 
   checkpoint k: PATCH /vm Paused → PUT /snapshot/create → PATCH /vm
                 Resumed + GO → memsnap split → the raw snap-k.mem is
-                DELETED (opt 3). The first checkpoint on a given VM
-                process is Full + a parentless split; later ones are
-                Diff (track_dirty_pages, fresh mem path each — FC merges
+                DELETED (opt 3). Every verb-path checkpoint is a Diff
+                (track_dirty_pages, fresh mem path each — FC merges
                 a Diff into an existing file) + `split --incremental
                 --parent-manifest <mem_base>` (opt 1): only dirty extents
                 are hashed, holes inherit the parent's chunk hash, the
-                emitted manifest is complete. mem_base = the manifest the
-                current VM process started from (updated per checkpoint
-                and per rollback claim; fork children restore from the
-                fork checkpoint's complete manifest, unchanged by opt 1).
-                DEVICE_STATE save still commits the fs at the VMM stop —
-                the memory/fs pairing stays structural.
+                emitted manifest is complete. The one-time Full a Diff
+                chain needs as its root is taken at PREPARE (uffd mode),
+                off the verb path — the agentenv-fc alignment, whose diff
+                baseline is sandbox creation — and side-recorded to
+                run/prepare-baseline.json; its chunks live in the store,
+                so c1's cumulative-du store reading still accounts for
+                them. mem_base = the manifest the current VM process
+                started from (set by the prepare baseline, updated per
+                checkpoint and per rollback claim; fork children restore
+                from the fork checkpoint's complete manifest, unchanged
+                by opt 1). DEVICE_STATE save still commits the fs at the
+                VMM stop — the memory/fs pairing stays structural.
+                AGENTVFS_FC_RESTORE=file keeps the legacy chain: no
+                prepare baseline, the first checkpoint on a given VM
+                process is Full + a parentless split, raw mem kept (a
+                Diff mem file cannot be File-loaded).
                 Metric fields: latency_us = the FC snapshot create call;
                 dump_us = the split (O(dirty) when incremental);
                 fs_us = the pause; snap_type + diff_pages (SEEK_DATA
@@ -102,9 +111,10 @@ class FcAgentvfsAdapter:
         self.pool_size = (int(os.environ.get("AGENTVFS_FC_POOL", "1"))
                           if self.restore_mode != "file" else 0)
         # opt 1: the manifest of the memory state the CURRENT VM process
-        # started from (None after a fresh boot → first checkpoint is
-        # Full; Diff checkpoints inherit against it). Updated at every
-        # checkpoint and at every rollback claim.
+        # started from. uffd mode sets it at prepare (the baseline Full,
+        # off the verb path); file mode leaves it None after a fresh boot
+        # → first checkpoint is Full; Diff checkpoints inherit against
+        # it. Updated at every checkpoint and at every rollback claim.
         self.mem_base = None
 
     # ---------------------------------------------------------- helpers
@@ -305,6 +315,52 @@ class FcAgentvfsAdapter:
         self._glog_tail("ASRUN_BOOT", timeout=180)
         if self.pool_size:
             self._pool_spawn()  # first warm FC; FC-only pool has no fs state
+        if self.restore_mode != "file":
+            self._baseline_full()
+
+    def _baseline_full(self):
+        """The one-time Full snapshot every Diff chain needs as its root,
+        taken at prepare — off the verb path (the agentenv-fc alignment:
+        its diff baseline is sandbox creation). After this, EVERY verb-
+        path checkpoint of the fresh-booted VM is a Diff; the ~3 s Full
+        no longer lands on c1 (the fanout shape's 2-checkpoint median had
+        kept it visible — the v6 "checkpoint (fanout)" row). uffd chain
+        only: file mode keeps Full-on-verb-path (a Diff mem file cannot
+        be File-loaded). Mid-step pause is content-safe: FC dirty
+        tracking is a superset of truly-dirty, so c1's Diff carries every
+        page written since this baseline. Side-recorded to
+        run/prepare-baseline.json (the §5 fork_snapshot_bytes precedent);
+        the chunks live in the store, so c1's cumulative-du store reading
+        still accounts for them. Rollback never targets the baseline —
+        only its manifest anchors the chain (mem_base)."""
+        t0 = time.perf_counter()
+        self.fc("PATCH", "/vm", {"state": "Paused"})
+        self.fc("PUT", "/snapshot/create", {
+            "snapshot_path": str(self.sandbox / "snap-baseline.vmstate"),
+            "mem_file_path": str(self.sandbox / "snap-baseline.mem"),
+            "snapshot_type": "Full"})
+        t_snap = (time.perf_counter() - t0) * 1e6
+        self.fc("PATCH", "/vm", {"state": "Resumed"})
+        # the VMM stop committed the fs (DEVICE_STATE save) — pair the root
+        fs_root = sh_out([STORE_DUMP, str(self.sandbox / "store"), "--list"])
+        fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
+        t2 = time.perf_counter()
+        manifest = sh_out([MEMSNAP, "split", "--firecracker",
+                           "--mem-file", str(self.sandbox / "snap-baseline.mem"),
+                           "--vmstate", str(self.sandbox / "snap-baseline.vmstate"),
+                           "--store", str(self.sandbox / "store"),
+                           "--fs-root", fs_root])
+        t_split = (time.perf_counter() - t2) * 1e6
+        if not manifest.strip():
+            raise RuntimeError("baseline memsnap split produced no manifest")
+        (self.sandbox / "snap-baseline.mem").unlink()   # opt 3, as on the verb path
+        self.mem_base = manifest.strip()
+        rec = {"snap_us": int(t_snap), "split_us": int(t_split),
+               "manifest": self.mem_base, "fs_root": fs_root,
+               "store_bytes": int(sh_out(
+                   ["du", "-sb", str(self.sandbox / "store")]).split()[0])}
+        (self.run_dir / "run" / "prepare-baseline.json").write_text(
+            json.dumps(rec, indent=1) + "\n")
 
     def verb_events(self, stop):
         """Tail guest.log for ATVERB lines (serial transport)."""
@@ -454,11 +510,13 @@ class FcAgentvfsAdapter:
 
     def _checkpoint(self, label, seq):
         uffd = self.restore_mode != "file"
-        # opt 1: first checkpoint on THIS VM process is Full (a parentless
-        # split); every later one on the same process is a Diff into a
-        # FRESH mem path (FC merges a Diff into an existing same-size file
-        # — reuse would corrupt) + an incremental split against the newest
-        # memory manifest this process started from (self.mem_base).
+        # opt 1: in uffd mode mem_base is never None here (the prepare-time
+        # baseline Full roots the chain), so every verb-path checkpoint is
+        # a Diff into a FRESH mem path (FC merges a Diff into an existing
+        # same-size file — reuse would corrupt) + an incremental split
+        # against the newest memory manifest this process started from
+        # (self.mem_base). File mode takes no baseline: the first
+        # checkpoint on THIS VM process is Full (a parentless split).
         # Invariant: post-uffd-restore memory content == the parent
         # manifest exactly — untouched pages are holes and inherit the
         # parent's chunk hash; guest-written pages are dirty-tracked and

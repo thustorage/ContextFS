@@ -1,6 +1,6 @@
 # Agent-state baselines — per-baseline & per-operation configuration (REVIEW)
 
-Status: **gate14 v6 complete 2026-08-11 — see §9, the current record.** 182 ok / 10 structural-failed of 192 cells × 2 counted runs at the 4 GiB envelope; arm records agentvfs-fc 36/36, agentenv-fc 36/36, deltabox-sim 36/36, branchfs-criu 36/36, git-criu 26/36 (§9c structural), null 12/12. Requests side-matrix abandoned 2026-08-12 (owner decision — cost ≫ marginal evidence). Sources: `benchmarks/agent-state/adapters_{git,branchfs,deltabox,agentenv,fc}.py`; warmup cells in `out/`; matrix raw tree `/mnt/disk/tmp/p14-gate-v6/`.
+Status: **gate14 v7 2026-08-12 — agentvfs-fc arm re-run with the fix package, 48/48 PASS — §11 is the current agentvfs-fc record.** gate14 v6 complete 2026-08-11 — see §9 for the other arms' record: 182 ok / 10 structural-failed of 192 cells × 2 counted runs at the 4 GiB envelope; arm records agentvfs-fc 36/36 (v6 era), agentenv-fc 36/36, deltabox-sim 36/36, branchfs-criu 36/36, git-criu 26/36 (§9c structural), null 12/12. Requests side-matrix abandoned 2026-08-12 (owner decision — cost ≫ marginal evidence). Sources: `benchmarks/agent-state/adapters_{git,branchfs,deltabox,agentenv,fc}.py`; warmup cells in `out/`; matrix raw trees `/mnt/disk/tmp/p14-gate-v6/` (v6) and `/mnt/disk/tmp/p14-gate-v7/` (v7).
 
 Condensed 2026-08-12: warmup-era tables (2 GiB) and the v5 full-matrix detail were removed; full text of every removed section: `git show 0889a1f:benchmarks/agent-state/baselines-config.md`.
 
@@ -254,3 +254,29 @@ FC-generic: identical penalty on our FC debug/release AND agentenv's pinned FC 1
 
 **Residual — OPEN.** A ~3.3× gap on fs+mm-mixed suite steps survives every knob above; agentenv's production stack (ublk block rootfs + balloon/DAMON + their kernel build) runs the same bytes at null parity, so ~1× is achievable. Remaining suspect territory: the virtiofs vhost-user serving path itself (per-request guest→nydusd round trips vs their kernel-cached block reads) and any FC fork device-layer overhead. Next tools: in-guest `perf record` (add perf to the fixture) to split the residual between exits and guest-mm cycles; a block-rootfs fixture variant; the 2 MiB-granule serve change.
 
+
+## 11. gate14 v7 — agentvfs-fc arm re-run with the fix package (2026-08-12, current agentvfs-fc record)
+
+Driver: the three same-day fix commits (`36ba58a` baseline Full at prepare, `fc03de5` parallel fork spawn, `b7d158e` NPF-storm package: track_dirty_pages OFF + guest-RAM pre-fault) needed a record refresh. Run: `GATE14_ARMS="null,agentvfs-fc"`, 6 instances × 3 shapes (+null linear) × 2 counted runs = 48 cells, `OUT=/mnt/disk/tmp/p14-gate-v7/`, phase-0 skipped (Python-adapter-only changes; gate9d's stamped kernel-7.0 D4 flaps). Sequence (stamped, not retconned): initial run **42 ok / 6 failed → GATE14_FAIL** — all 6 sphinx agentvfs-fc (orig 227/267 `git stash && pytest; git stash pop` divergences, deterministic in both runs; §11a). Root-caused to the release nydusd the same day, default reverted to debug, and v7.1 re-ran the 6 cells into the same tree (v6.1 pattern): all green. **Final merged tree: 48/48 ok → GATE14_PASS.** Other arms not re-run; their rows remain the v6 record (§9).
+
+### 11a. The v7 failure cluster → release-nydusd regression
+
+sphinx orig 227/267 (`git stash && pytest …; git stash pop`) diverged 2/2 runs with the release nydusd and pass 6/6 with debug (everything else of the package present in both). Failure mode: with release, the pytest modifies `tests/roots/test-ext-autodoc/target/classes.py` while the stash is held, so `git stash pop` merge-conflicts (rc 1 vs null 0); in the reset cell the behavior flips across restore lineages. No debug-assert gate in the serving path — the difference is timing-level write visibility (release is faster); root untraced, flagged for SUT investigation before release can be the default. The adapter comment at `NYDUSD` carries the pointer.
+
+### 11b. Measured verbs — v7 agentvfs-fc (min–max over the 12 per-run cell medians; per-instance in parentheses)
+
+| verb | latency v7 (per-instance) | store v7 | v6 for contrast |
+|---|---|---|---|
+| checkpoint (linear) | 1144–1423 ms (django 1172, matplotlib 1212, pylint 1144, pytest 1225, sphinx 1423, sympy 1235) | 481–852 MB | 263–501 ms / 499–1008 MB |
+| checkpoint (fanout) | 1134–1362 ms (django 1171, matplotlib 1246, pylint 1134, pytest 1174, sphinx 1362, sympy 1144) | 432–704 MB | 1593–2294 ms / 377–661 MB |
+| checkpoint (reset) | 338–781 ms (django 756, matplotlib 781, pylint 345, pytest 356, sphinx 714, sympy 338) | 421–751 MB | 391–1251 ms / 516–773 MB |
+| rollback (reset) | 348–702 ms (django 364, matplotlib 407, pylint 348, pytest 416, sphinx 702, sympy 354) | 0 | 419–631 ms |
+| fork N=4 (fanout) | 2.4–54.3 s (django 2.6, matplotlib 2.9, pylint 19.4, pytest 27.4, sphinx 3.9, sympy 54.2) | **1.0–7.9 MB** | 4.9–61.3 s / 1–16 MB |
+
+### 11c. Headline readings (v7)
+
+- **The checkpoint (fanout) anomaly is closed**: 1593–2294 ms (v6) → **1134–1362 ms** — every verb-path checkpoint is now a Diff against the prepare-time baseline root (§6 amendment), matching agentenv's flat row shape (their v6: 632–1880 ms).
+- **The track-off trade is explicit**: Diffs are mincore-resident (no KVM write-protect NPFs), so checkpoints are fatter (linear 1144–1423 vs v6's tracked-Diff 263–501) and linear cell walls pay +17–27 s — while fanout/reset walls improve up to −70 s (pytest reset 189→120, sphinx fanout 309→260) and the NPF-storm workload tax is gone. `AGENTVFS_FC_TRACK=1` restores the v6 checkpoint profile at the price of the storms.
+- **A4 fork economics strengthen**: 1.0–7.9 MB per 4-child fork (v6: 1–16 MB) with fork latency 2.4–54.3 s (v6: 4.9–61.3) — the light forks now run ~2.5–3.9 s (parallel spawn + warmer execution); the heavy suffixes (sympy 54.2, pytest 27.4, pylint 19.4) remain workload-bound (§10 residual).
+- **Rollback holds sub-second everywhere**: 348–702 ms, all 6 instances, both runs.
+- v6 (§9) stays the historical full-matrix record; §11 supersedes it for the agentvfs-fc arm only.

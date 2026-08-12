@@ -437,3 +437,21 @@ medians, where Diff rows dominate). Regression: cargo test 303/0;
 gate9d clean outside the stamped D4 flap family. v6 full-matrix re-run
 + requests side-matrix follow; §8 numbers remain the 2 GiB v5 record
 until v6 lands.
+
+## v6 outcome (2026-08-11/12; supersedes the v5 issue log's "re-run follows" note)
+
+v6: 170 ok / 22 failed, deterministic across both counted runs. The 22
+triaged to two fixable causes — a latent branchfs setattr-follows-symlink
+deadlock (patch #5) and our git-criu fork glue (worktree pointer repair +
+ignored-artifact overlay) — plus one structural family. v6.1 re-ran the
+affected cells (both runs, same tree): **final merged tree 182 ok / 10
+failed**, the 10 all structural git-criu divergences (§9c in
+baselines-config.md): gitignored-file state is uncapturable by commit-based
+capture, and the checkpointer's commits are workload-visible (the
+stash-drain family). Owner decision 2026-08-12: **the gate stays red on
+those 10 cells** — behavior-class divergences are the demonstration; no
+comparator stamps for them (the agentenv 7-vs-6 expression-class stamps
+stand). Arm records: agentvfs-fc 36/36, agentenv-fc 36/36, deltabox-sim
+36/36, branchfs-criu 36/36, git-criu 26/36, null 12/12. Measured verbs and
+the A4 headline: baselines-config.md §9a/§9d. Requests side-matrix in
+flight at record time.

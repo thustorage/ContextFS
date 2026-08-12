@@ -155,7 +155,7 @@ k. **FIXED 2026-08-10 — guest getcwd() ENOENT for a process parked in a base-b
 
 Provenance: tree `44d6086` + stamped `matrix.json` amendments of 2026-08-09 — run protocol amended by owner: **2 counted runs, no verification run** (was 3+1); requests pair (`psf__requests-1921/-6028`) excluded via `excluded_instances` (post-mirror-fix their trajectories execute 9 full `test_requests.py` suites each, ~30–60 min/step under no-egress → hours per cell; pending owner decision: overnight side-matrix vs accept the 6-instance matrix). 6 instances × 16 cells × 2 runs = **192 cells: 78 ok / 114 failed → GATE14_FAIL**. Raw: `/mnt/disk/tmp/p14-gate/` (`gate14.log`, `findings.csv` 146 rows, per-cell `perop.csv`).
 
-**All §8 numbers are PRELIMINARY.** rc-invalid cells still executed their state verbs and contribute timings; dead/timed-out cells contribute nothing (gaps marked —). A full-matrix re-run follows the §8b fix package.
+**All §8 numbers are PRELIMINARY — superseded by §9 (v6, 2026-08-11).** rc-invalid cells still executed their state verbs and contribute timings; dead/timed-out cells contribute nothing (gaps marked —). A full-matrix re-run follows the §8b fix package.
 
 ### 8a. Measured verbs (median over 2 counted runs, range across instances; store MB)
 
@@ -207,3 +207,50 @@ Every v5 root cause above has a landed fix, verified as noted; the v6 full-matri
 - **Store per checkpoint**: agentvfs 271–658 MB vs agentenv 406–780 MB vs git-criu 669–1127 MB vs branchfs/deltabox 9–81 MB (fs-delta only — §7b note c: never equate store across substrate families).
 - **Environment reproduction is the process-arms' quiet gap**: 58 cells failed rc-validation on tool/egress grounds (A), zero state-semantics divergences on VM arms beyond C/G — composing stock tools does not reproduce the agent *environment*; VM arms do.
 - agentvfs-fc arm record: 28/36 cells clean; its 8 failures are all C/G (guest-env fidelity), none are state-op correctness.
+
+## 9. Second full-matrix run — gate14 v6 (2026-08-11) + v6.1 targeted re-run
+
+Provenance: tree `1528e33` (the §8b-B fix package) + baseline-strengthening patches landed in the run window (§9b; committed as `fix(agent-state)` after the fact). Envelope: **4 GiB all arms** (matrix.json amendment 2026-08-10). 6 instances × 16 cells × 2 counted runs = 192 cells. Raw: `/mnt/disk/tmp/p14-gate-v6/` (`gate14.log`, `findings.csv` 164 rows, per-cell `perop.csv`).
+
+Sequence (stamped, not retconned): v6 raw result **170 ok / 22 failed → GATE14_FAIL** — every failure reproduced identically in run2 (no flakes in 384 cell executions). The 22 triaged to two fixable causes (§9b) + one structural family (§9c). Fixes landed, then v6.1 re-ran the affected cells into the same tree (git-criu fanout ×3 instances; the **whole branchfs arm** so the record rides one baseline binary): 42 cells, both counted runs, all ok. Final merged tree: **182 ok / 10 failed → GATE14_FAIL — and the 10 are all structural (§9c), kept red by owner decision.**
+
+### 9a. Measured verbs (median of per-instance medians over 2 counted runs; range across instances; store MB)
+
+| verb | git-criu | branchfs-criu | deltabox-sim | agentenv-fc | agentvfs-fc |
+|---|---|---|---|---|---|
+| checkpoint (linear) | 562–1138 ms / 744–1241 | 869–1034 / 10–102 | 170–198 / 10–102 | 557–854 / 654–5876 ¹ | 263–501 / 499–1008 |
+| checkpoint (fanout) | 705–3346 / 669–1129 | 913–1327 / 10–93 | 174–206 / 9–92 | 632–1880 / 671–933 | 1593–2294 / 377–661 |
+| checkpoint (reset) | 559–1178 / 719–1187 | 850–2135 / 10–94 | 165–198 / 10–94 | 466–714 / 508–736 | 391–1251 / 516–773 |
+| rollback (reset) | 1084–1714 | 1148–2015 | 1081–1630 | 447–619 | 419–631 |
+| fork N=4 (fanout) | **28.9–51.8 s / 8354–10377** | 4.2–9.0 s / 2–95 visible ² | 1.1–1.3 s / 1–94 | 2.9–52.2 s ³ / 0–581 | 4.9–61.3 s ³ / **1–16** |
+
+¹ agentenv store is thermal: run1 (cold content-addressed store) 2.3–5.9 GB/checkpoint (4 GiB guest memory + sealed overlaybd upper, first population); run2 (dedup-warm) 0.65–0.93 GB. Both recorded; never equate cold and warm rows, and never equate store across substrate families (§7b note c).
+² branchfs store is the *visible* delta — by-value base copies behind it (§3).
+³ VM-arm forks block to children-completion — workload-bound, wall ≈ slowest child.
+
+### 9b. v6 failure census → fixes landed (v6 → v6.1)
+
+| cluster | cells | root cause | disposition |
+|---|---|---|---|
+| branchfs-criu × matplotlib timeouts | 6 | latent upstream deadlock: `apply_setattr` followed symlinks — teardown `chown -R` hit a matplotlib `result_images` absolute symlink pointing into the daemon's own mount → single-threaded FUSE self-deadlock. Pre-existing (A/B-proven vs the pre-patch binary); exposed because the fixed image lets the workload *reach* its symlink-creating suite (v5 fast-failed at 127 first) | branchfs patch #5: `AT_SYMLINK_NOFOLLOW` on all setattr paths + regression test. mpl linear **159 s** post-fix (was 900 s timeout); arm now 36/36 |
+| git-criu fanout children rc 128 | 6 (38 mismatches) | our pairing glue: worktree `.git` pointer dangles in the child's private mount ns (`fatal: not a git repository`); second defect: worktrees carry only tracked bytes — gitignored built `.so`s never reached children (ImportError) | `adapters_git`/`replay_driver`: `child_main_binds` re-export + pointer repair; `_overlay_ignored` copies the git-ignored set per child (by value, inside the timed window — +326 MB worst fork ≈ 3% of the by-value materialization; the A4 finding stands). Fanout now 6/6 clean; ref-sharing caveat documented (children share the main repo's ref namespace) |
+| structural git-criu divergences | 10 | §9c | kept red — owner decision; documented below |
+
+### 9c. The structural residual — 10 cells, all git-criu (owner decision 2026-08-12: gate stays red; no stamps for behavior-class divergences)
+
+Both families are structural to git-as-checkpointer — unfixable without turning the baseline into a different tool:
+
+1. **Gitignored-file state is uncapturable** (matplotlib reset: 5 within-arm entries origs 51/61/65/71/73 first 0→rerun 1, 5 cross entries origs 76/80/117/129/144 arm 1 vs null 0). The checkpoint versions only git-tracked content; rollback's `git clean -fdxq` then deletes the gitignored in-place-built C extensions the workload imports — post-rollback imports fail. The A2 coverage finding demonstrated end-to-end: untracked/ignored artifacts do not survive checkpoint → rollback.
+2. **The checkpointer's commits are workload-visible** (sphinx 267/273, matplotlib 144: `git stash && pytest …; git stash pop` — after the checkpointer's commit the stash finds nothing, pop rc 1 vs null 0. sympy 85 inverted, arm 0 vs null 1: the arm restores /tmp from the commit — *more* faithful than the null's accumulating /tmp).
+
+Contrast rule with the one stamped family: agentenv-fc curl rc 7 vs null 6 (in `ACCEPTED_RC_DIVERGENCE`) is an *expression* difference with identical fs-visible effect; the git-criu families are *behavior* divergences (imports/stash genuinely fail vs succeed) — behavior-class divergence is exactly what the gate must keep red to demonstrate. The 10 cells are the A1/A2/A3 evidence base, at full completeness with every state verb `ok`.
+
+### 9d. Headline readings (v6, 4 GiB era — final)
+
+- **Arm records: agentvfs-fc 36/36, agentenv-fc 36/36, deltabox-sim 36/36, branchfs-criu 36/36, git-criu 26/36, null 12/12.** Both VM arms clean on every instance, every shape, both runs.
+- **A4 fork economics holds at 4 GiB**: agentvfs store per 4-child fork **1–16 MB** (CAS by-reference + lazy serve) vs agentenv 0–581 MB (dedup-thermal) vs branchfs 2–95 MB visible (by-value behind) vs deltabox 1–94 MB vs git-criu **8.35–10.38 GB** — three orders of magnitude agentvfs↔git-criu, sustained after the baseline's fork children were repaired to full fidelity.
+- **Checkpoint steady state**: agentvfs 263–501 ms linear (Diff + incremental split; Full c1 ~2.4 s at 4 GiB) vs agentenv 557–854 vs git-criu 562–1138 vs branchfs 869–1034 vs deltabox 170–198 (latency floor, semantics reference).
+- **Rollback**: agentvfs 419–631 ms and agentenv 447–619 ms — both VM arms sub-second **on all 6 instances** (v5: agentenv reached only 2/6 before its egress blackhole; the shim closed that).
+- **Environment reproduction is still the process arms' quiet gap — now priced**: getting git-criu/branchfs to reproduce the reference environment cost a codified image rebuild, 5 branchfs patches, and worktree-glue repair; the VM arms needed none of it (L6).
+- agentvfs-fc's v5-era bugs (C/G) stayed closed; one NEW SUT bug was found by the v6 spot checks and fixed pre-matrix (nodeid-switch getcwd ENOENT, commit `96b1e6a`).
+- Requests side-matrix (`psf__requests-1921/-6028`, owner decision: single findings pass, 6 h cell timeouts): in flight at record time; findings land as their own record.

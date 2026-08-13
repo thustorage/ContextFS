@@ -157,6 +157,17 @@ class FcAgentvfsAdapter:
         return v, v
 
     @staticmethod
+    def _rafs_prefetch():
+        # RAFS fs-level blob prefetch (warms the blobcache off the guest
+        # access path — one candidate reducer of the §12d per-op FUSE
+        # serving residual; localfs backend makes it a bulk local copy at
+        # mount). Default OFF pending the A/B; AGENTVFS_FC_PREFETCH=1.
+        if os.environ.get("AGENTVFS_FC_PREFETCH") != "1":
+            return {}
+        return {"prefetch": {"enable": True, "prefetch_all": True,
+                             "threads": 8, "batch_size": 1048576}}
+
+    @staticmethod
     def _hugepages():
         # opt-in for now (the memserve granule path's gate evidence comes
         # first); AGENTVFS_FC_HUGEPAGES=1
@@ -214,7 +225,7 @@ class FcAgentvfsAdapter:
                       "validate": False,
                       "filecache": {"work_dir": str(dir / "cache")}},
             "rafs": {"mode": "direct", "validate": False,
-                     "enable_xattr": True},
+                     "enable_xattr": True, **self._rafs_prefetch()},
             "agentvfs": {"store": str(store or (self.sandbox / "store")),
                          "branch": "main",
                          "entry_timeout_secs": self._fuse_timeouts()[0],
@@ -797,7 +808,7 @@ class FcAgentvfsAdapter:
                           "validate": False,
                           "filecache": {"work_dir": str(cdir / "cache")}},
                 "rafs": {"mode": "direct", "validate": False,
-                         "enable_xattr": True},
+                         "enable_xattr": True, **self._rafs_prefetch()},
                 "agentvfs": {"store": str(cdir / "store"),
                              "branch": "main",
                              "entry_timeout_secs": self._fuse_timeouts()[0],

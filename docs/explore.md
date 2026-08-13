@@ -572,11 +572,47 @@ parse path; the control channel authenticates and enforces branch isolation.
   patch.
 - **Kata as a deployment target** (QEMU or Cloud Hypervisor only) — the one
   named progression item not done; orchestration work, not research.
-- **DAX** — unwired on both VMMs, both measured at page-cache speed warm (Gate
-  7 C2); no gate calls for it. Candidate for a stamped "not adopted" like EROFS
-  (not adopted 2026-08-02: custom guest kernel + guest-resident cachefiles
-  daemon with no VMM channel + delta-only layer rewrite, for a cold-path-only
-  win).
+- **DAX — re-ranked 2026-08-13: the top structural reducer, no longer a
+  "not adopted" candidate.** Previously: unwired on both VMMs, both measured
+  at page-cache speed warm (Gate 7 C2); no gate called for it. The re-rank
+  follows the §4b residual attribution (baselines-config.md: the surviving
+  ~3.3× on fs+mm-mixed steps is the per-op FUSE/vhost-user round-trip path)
+  plus the FlacIO factor analysis (FAST'25 liu-yubo: trace-accurate prefetch
+  alone buys 8.6–22.8%; adding the in-place page cache buys 24.2–50% — the
+  I/O-stack shortcut is the bigger half, matching §4e's ~7% blobcache-prefetch
+  ceiling). Design: a shared-memory BAR window on the FC virtio-fs device —
+  the 9c fork owns both ends, QEMU has virtio-fs DAX upstream, the guest
+  kernel fixture is ours. Guest data reads + mmaps of DAX-flagged files map
+  the host page cache directly: zero FUSE requests, zero copies, and the
+  double cache disappears (today a page lives in blobcache AND guest page
+  cache). Side benefit: DAX-backed file pages are host memory, so the guest
+  page cache leaves the RAM image for free — the Phase 11/12-deferred
+  elision lever on the ~855 ms capture below — while the memory↔fs pairing
+  stays sound (clean file pages are covered by the fs checkpoint). Does NOT
+  fix metadata round-trips: that path's reducers are multi-queue serving
+  (blocked on the rename-stable overlay identity step above) and the Phase
+  7.5 readdirplus batching (landed). Dependency order: rename-stable identity
+  → raise vhost queue counts → DAX window. An in-VMM backend would kill the
+  IPC hop but breaks the threat model (backend = security boundary);
+  busy-poll on a pinned sidecar core needs no VMM change.
+- **Block-hybrid (parked; the shape if §4b's "block-backing variant" ever
+  unparks).** Block-backing = expose a virtual block device (virtio-blk/ublk)
+  served host-side from the store; the guest mounts ext4/EROFS and does its
+  own page cache + readahead — agentenv's null-parity trick (§4b: 7.41 vs
+  8.05 s). CAS survives unchanged: pack store, blake3 dedup, and O(1)
+  branch/fork/rollback head records are storage layout, not interface; only
+  the index changes (block-extent→chunk vs path→blob). In-tree precedent:
+  vendored nydus `block_device.rs`/`block_uffd.rs` (Phase 0); overlaybd LSMT
+  proves COW-over-CAS blobs. Full block-backing stays parked: the guest owns
+  fs metadata, so file-granular rollback/branch — the load-bearing claim vs
+  AgentENV — would require parsing guest ext4 out of the COW stream (the
+  "complexity" in §4b). Hybrid shape: the immutable base ships as a block
+  device (EROFS image stored as CAS chunks — bulk reads get guest-native
+  caching), the writable delta stays virtio-fs agentvfs (mutations are
+  low-traffic), guest overlayfs unions them; the runtime-boundary quiesce
+  protocol extends to two backends. Ordering vs DAX: DAX first (keeps the
+  claim, fixes data+mm, shrinks capture); block-hybrid only if DAX's numbers
+  don't close the 3.3×.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855

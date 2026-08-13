@@ -514,21 +514,22 @@ fn forget_accounting_after_restore() {
     fs2.restore_state(&blob).expect("restore_state");
 
     // Refcounts restored verbatim: forgetting exactly the restored count
-    // drains the node cleanly (no underflow, eviction at zero).
+    // drains the counters — but the node is LIVE, so it lingers (st_ino
+    // stability: only deleted nodes evict on drain).
     let node = fs2.inode_table().get(e.inode).expect("restored node");
     assert_eq!(node.nlookup, 1);
     fs2.forget(&ctx(), e.inode, 1);
     assert!(
-        fs2.inode_table().get(e.inode).is_none(),
-        "evicted at zero post-restore"
+        fs2.inode_table().get(e.inode).is_some(),
+        "live node lingers at zero refs post-restore"
     );
     // A forget for an unknown nodeid is log-only, never a panic.
     fs2.forget(&ctx(), 999_999, 1);
-    // The path re-allocates fresh on the next lookup (retired nodeids are
-    // never reused — the restored `next` counter keeps advancing).
+    // The re-lookup reuses the SAME nodeid — the whole point of the
+    // live-node-lingers rule (a fresh id here is the gate14 v8rel git
+    // stash/pop failure: st_ino churn reads as a phantom local change).
     let e2 = lp(&fs2, "/etc/issue").unwrap();
-    assert_ne!(e2.inode, e.inode);
-    assert!(fs2.inode_table().next_id() > fs.inode_table().snapshot_all().len() as u64);
+    assert_eq!(e2.inode, e.inode);
     fs2.forget(&ctx(), e2.inode, 1);
 }
 

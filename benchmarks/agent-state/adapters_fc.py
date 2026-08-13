@@ -74,12 +74,11 @@ FC = os.environ.get(
     "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker")
 NYDUSD = os.environ.get(
     "AGENTVFS_NYDUSD_BIN",
-    # DEBUG is the record binary: the release build changes workload-
-    # observable fs behavior (gate14 v7, 2026-08-12: sphinx 227/267
-    # stash/pop rc diverges 2/2 runs with release nydusd, passes with
-    # debug — timing-level difference in write visibility, root untraced;
-    # flagged for SUT investigation before release becomes the default)
-    "/home/zzh/agentvfs-public/target/debug/nydusd")
+    # RELEASE is the record binary since 2026-08-13: the v8rel stash/pop
+    # divergence that kept debug the default was rooted and fixed (the
+    # st_ino eviction + guest-mtime clobber pair — baselines-config.md §4d;
+    # gate14 v13final sphinx subset 8/8 PASS on this binary).
+    "/home/zzh/agentvfs-public/target/release/nydusd")
 MEMSNAP = "/home/zzh/agentvfs-public/target/debug/memsnap"
 STORE_DUMP = "/home/zzh/agentvfs-public/target/debug/store_dump"
 FIX = Path("/mnt/disk/agentstate/fc-fixture")

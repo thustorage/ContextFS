@@ -161,6 +161,16 @@
 #   memserve tests: 3 kernel-backed in memserve_fc.rs (skip-clean with no
 #   hugepages reserved — skip counts as pass) + 2 parse/resolve in
 #   tests/memserve_fc.rs; no existing check touched).
+#   2026-08-13: r4 pin raised 308 -> 310 (the two gate14 v8rel race-fix
+#   regression tests: inode_table.rs forget_relookup_returns_same_nodeid_
+#   for_live_path (drain-evicting a LIVE node recycled its nodeid, changing
+#   st_ino on an untouched file — git's merge cleanliness check read it as
+#   a local change; eviction is now deleted-nodes-only and the eviction-era
+#   assertions in inode_table.rs / tests/vfs.rs / tests/fork.rs moved to
+#   the linger rule) and tests/vfs.rs staged_commit_keeps_guest_owned_mtime
+#   (a staged commit must not re-stamp a guest-pushed mtime — the guest
+#   caches and records that exact value, so a daemon re-stamp reads as a
+#   phantom modification after a TTL-expired revalidation).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -2163,16 +2173,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (308 — 2026-08-13 stamp: +5 §12a hugetlbfs granule memserve tests; was 303)"
+log "regression r4: cargo test -p agentvfs (310 — 2026-08-13 stamp: +2 gate14 race-fix regression tests; was 308)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 308 ]]; then
+if [[ ${r4_total:-0} = 310 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 308 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 310 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

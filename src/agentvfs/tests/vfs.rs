@@ -616,11 +616,20 @@ fn readdirplus_pagination_never_drops_boundary_entries() {
         "paged readdirplus must not drop boundary entries"
     );
     // Kernel protocol: one forget per consumed plus entry; releasedir drops
-    // the snapshot pins. Everything but the root must drain out of the table.
+    // the snapshot pins. Live nodes linger at zero refs (st_ino stability) —
+    // the leak check is that every non-root counter drains to zero (the
+    // harness's own path lookups leave residual refs on the root).
     fs.batch_forget(&c, plus_refs);
     fs.releasedir(&c, ROOT_ID, 0, h).unwrap();
     for n in fs.inode_table().snapshot_all() {
-        assert_eq!(n.id, ROOT_ID, "snapshot pins leak past releasedir: {n:?}");
+        if n.id == ROOT_ID {
+            continue;
+        }
+        assert_eq!(
+            (n.nlookup, n.open_handles),
+            (0, 0),
+            "snapshot pins leak past releasedir: {n:?}"
+        );
     }
 }
 
@@ -948,7 +957,16 @@ fn rename_base_populated_dir_prefix_rule() {
         let n = fs.inode_table().get(id).unwrap();
         fs.forget(&c, id, n.nlookup);
     }
-    assert_eq!(fs.inode_table().len(), 1, "only the root survives");
+    // Live nodes linger at zero refs (st_ino stability) — table hygiene is
+    // now "every non-root counter drained" (the harness's own lookups leave
+    // residual refs on the root), not "every node evicted".
+    assert!(
+        fs.inode_table()
+            .snapshot_all()
+            .iter()
+            .all(|n| n.id == ROOT_ID || (n.nlookup == 0 && n.open_handles == 0)),
+        "every non-root counter drained"
+    );
     assert_eq!(read_file(&fs, "/etc2/motd").unwrap(), MOTD_CONTENT);
     assert_eq!(read_file(&fs, "/etc2/issue").unwrap(), b"shadowed\n");
     // Mutation under the renamed dir materializes at the NEW path.
@@ -1198,6 +1216,50 @@ fn open_trunc_is_atomic() {
 }
 
 #[test]
+fn staged_commit_keeps_guest_owned_mtime() {
+    // gate14 stash/pop regression (release-nydusd race, mtime mechanism):
+    // the guest's file_update_time writeback SETATTRs the mtime between a
+    // write and its flush; a staged commit must keep that guest value — a
+    // daemon re-stamp reads as a phantom modification after a TTL-expired
+    // revalidation (and after a snapshot/restore the guest clock lags the
+    // host, so the skew is seconds, not nanoseconds).
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/m.txt", b"one").unwrap();
+    let e = lp(&fs, "/m.txt").unwrap();
+    // The guest push: an explicit mtime set (utimens / writeback).
+    let mut st = zeroed_stat();
+    st.st_mtime = 1_234_567_890;
+    st.st_mtime_nsec = 42;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::MTIME).unwrap();
+    // A staged write + flush after the push must keep the guest's mtime.
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    let mut r = SliceReader::new(b"two!");
+    fs.write(&c, e.inode, h, &mut r, 4, 0, None, false, 0, 0).unwrap();
+    fs.flush(&c, e.inode, h, 0).unwrap();
+    let (st2, _) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(
+        (st2.st_mtime, st2.st_mtime_nsec),
+        (1_234_567_890, 42),
+        "staged commit re-stamped a guest-owned mtime"
+    );
+    fs.release(&c, e.inode, 0, h, false, false, None).unwrap();
+    // Control: a staged write with no guest push still advances the mtime.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 5;
+    write_file(&fs, "/n.txt", b"abc").unwrap();
+    let e2 = lp(&fs, "/n.txt").unwrap();
+    let (st3, _) = fs.getattr(&c, e2.inode, None).unwrap();
+    assert!(st3.st_mtime >= before, "unpushed write must stamp mtime");
+    fs.forget(&c, e.inode, 1);
+    fs.forget(&c, e2.inode, 1);
+}
+
+#[test]
 fn mknod_special_files() {
     let (_t, fs) = mount("main");
     let c = ctx();
@@ -1338,7 +1400,7 @@ fn stress_lookup(
 }
 
 #[test]
-fn forget_stress_never_underflows_never_reuses_and_drains() {
+fn forget_stress_never_underflows_never_reuses_and_keeps_live_nodes() {
     let (_t, fs) = mount("main");
     let c = ctx();
     write_file(&fs, "/s0", b"0").unwrap();
@@ -1355,7 +1417,9 @@ fn forget_stress_never_underflows_never_reuses_and_drains() {
     ];
 
     let mut mirror: HashMap<u64, Mirror> = HashMap::new();
-    let mut dead: BTreeSet<u64> = BTreeSet::new();
+    // Stays empty under the live-node-lingers rule (nothing here deletes);
+    // kept so stress_lookup's no-reuse guard still has a set to check.
+    let dead: BTreeSet<u64> = BTreeSet::new();
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     mirror.insert(
         ROOT_ID,
@@ -1367,6 +1431,7 @@ fn forget_stress_never_underflows_never_reuses_and_drains() {
     seen.insert(ROOT_ID);
     let mut handles: Vec<(u64, u64)> = Vec::new(); // (handle, nodeid)
     let initial_alloc = fs.inode_table().allocated_count();
+    let first_new = fs.inode_table().next_id();
 
     let mut rng = XorShift(0x5eed_5eed_5eed_5eed);
     for step in 0..6000u64 {
@@ -1465,8 +1530,9 @@ fn forget_stress_never_underflows_never_reuses_and_drains() {
             }
         }
 
-        // Invariants after every op: the table mirrors our ref accounting;
-        // drained nodes are evicted.
+        // Invariants after every op: the table mirrors our ref accounting,
+        // and every live node LINGERS at zero refs — only deleted nodes
+        // evict on drain (st_ino stability), and this mix never deletes.
         for n in fs.inode_table().snapshot_all() {
             let m = mirror.get(&n.id).copied().unwrap_or_default();
             assert_eq!(
@@ -1477,24 +1543,18 @@ fn forget_stress_never_underflows_never_reuses_and_drains() {
             );
         }
         for (id, m) in mirror.iter() {
-            if m.nlookup == 0 && m.open == 0 {
-                assert!(
-                    fs.inode_table().get(*id).is_none(),
-                    "step {step}: drained nodeid {id} still in table"
-                );
-            }
+            assert!(
+                fs.inode_table().get(*id).is_some(),
+                "step {step}: live nodeid {id} evicted (nlookup={}, open={})",
+                m.nlookup,
+                m.open
+            );
         }
-        mirror.retain(|id, m| {
-            if *id != ROOT_ID && m.nlookup == 0 && m.open == 0 {
-                dead.insert(*id);
-                false
-            } else {
-                true
-            }
-        });
     }
 
     // Drain everything: release all handles, forget every remaining ref.
+    // Every node in this test is live, so nothing evicts — the table holds
+    // exactly the mirrored set, all at zero refs.
     for (h, ino) in handles.drain(..) {
         fs.release(&c, ino, 0, h, false, false, None).unwrap();
         mirror.get_mut(&ino).unwrap().open -= 1;
@@ -1503,16 +1563,22 @@ fn forget_stress_never_underflows_never_reuses_and_drains() {
     fs.batch_forget(&c, reqs);
     assert_eq!(
         fs.inode_table().len(),
-        0,
-        "the table drains to empty after full forget"
+        mirror.len(),
+        "live nodes linger at zero refs after full forget"
     );
-    // No nodeid was ever reused: every allocation during the stress was
-    // handed out exactly once. (Baseline is taken after the setup files are
-    // created, since their create/evict cycles also advanced the counter.)
+    for n in fs.inode_table().snapshot_all() {
+        assert_eq!((n.nlookup, n.open_handles), (0, 0));
+    }
+    // No nodeid was ever reused: every post-baseline allocation was handed
+    // out exactly once. Nodeids are monotonic, so the new ids observed are
+    // exactly those >= first_new. (The baseline is taken after the setup
+    // files are created; their nodes linger under the live-node rule and
+    // re-appear in `seen`, so the audit filters them out by id.)
+    let new_seen = seen.iter().filter(|id| **id >= first_new).count() as u64;
     assert_eq!(
         fs.inode_table().allocated_count() - initial_alloc,
-        (seen.len() - 1) as u64,
-        "allocated nodeids == distinct nodeids observed (no reuse)"
+        new_seen,
+        "allocated nodeids == distinct new nodeids observed (no reuse)"
     );
 }
 

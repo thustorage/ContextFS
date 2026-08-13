@@ -3,9 +3,10 @@
 //! (docs/superpowers/specs/2026-07-29-agentvfs-phase3-filesystem-design.md).
 //!
 //! Nodeids are u64 allocated from a monotonic counter starting at 2;
-//! [`ROOT_ID`] = 1 is the mount root. Nodeids are never reused in v1: evicted
-//! entries retire their nodeid. u64 does not wrap in practice; on exhaustion
-//! the table returns EMFILE rather than wrapping.
+//! [`ROOT_ID`] = 1 is the mount root. Nodeids are never reused: a nodeid is
+//! retired only when its node is deleted (unlink/rename-over) and its
+//! counters drain. u64 does not wrap in practice; on exhaustion the table
+//! returns EMFILE rather than wrapping.
 //!
 //! Identity keys (one node per *file*, not per *path*):
 //!   - base-backed node            -> [`NodeKey::Base`] (RAFS hardlinks share
@@ -16,9 +17,14 @@
 //! Refcount discipline: a positive lookup and the create-family replies take
 //! one ref; readdirplus takes one ref per returned child; plain readdir takes
 //! none. `forget` subtracts saturating — a mismatch is logged, never a panic
-//! (the count is guest-controlled). A node is evicted only when
+//! (the count is guest-controlled). A DELETED node is evicted when
 //! `nlookup == 0 && open_handles == 0`; a forget landing while handles are
-//! open leaves a zombie that the last `release` re-checks.
+//! open leaves a zombie that the last `release` re-checks. A LIVE node is
+//! never evicted: the nodeid is the guest-visible st_ino, and inode-number
+//! stability for a live path is required POSIX behavior (git's merge
+//! cleanliness check compares st_ino against the index record — a recycled
+//! nodeid reads as a phantom local modification; gate14 v8rel). The table is
+//! therefore bounded by the live tree plus not-yet-drained deleted zombies.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -94,6 +100,17 @@ pub struct Node {
     /// (their WorkingTree path is tombstoned). `None` for base-backed nodes,
     /// which read from the immutable image instead.
     pub deleted_entry: Option<WtEntry>,
+    /// The entry's mtime was set by a guest SETATTR (file_update_time
+    /// writeback or an explicit utimens): the commit path must keep the
+    /// guest's value instead of stamping host-now — the guest's cached stat
+    /// (and anything it recorded, e.g. git's index) holds exactly that
+    /// value, and a daemon re-stamp reads as a phantom modification after a
+    /// TTL-expired revalidation (the gate14 stash/pop race; the guest clock
+    /// lags the host after a snapshot/restore, so the skew is seconds, not
+    /// nanoseconds). Runtime-semantics flag; rides the fork state blob like
+    /// the generation counter (defaults false for pre-field blobs).
+    #[serde(default)]
+    pub mtime_from_guest: bool,
 }
 
 #[derive(Default)]
@@ -131,6 +148,7 @@ impl InodeTable {
             open_handles: 0,
             deleted: false,
             deleted_entry: None,
+            mtime_from_guest: false,
         };
         let mut inner = Inner {
             next: ROOT_ID + 1,
@@ -211,6 +229,7 @@ impl InodeTable {
             open_handles: 0,
             deleted: false,
             deleted_entry: None,
+            mtime_from_guest: false,
         };
         inner.by_key.insert(key, id);
         inner.by_id.insert(id, node.clone());
@@ -376,6 +395,21 @@ impl InodeTable {
         }
     }
 
+    /// Mark the node's mtime as guest-owned (a SETATTR applied it): staged
+    /// commits then keep the entry's mtime instead of re-stamping (see the
+    /// field doc on Node).
+    pub fn set_mtime_from_guest(&self, id: u64) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.mtime_from_guest = true;
+        }
+    }
+
+    /// Is the node's mtime guest-owned?
+    pub fn mtime_from_guest(&self, id: u64) -> bool {
+        self.lock().by_id.get(&id).map(|n| n.mtime_from_guest).unwrap_or(false)
+    }
+
     /// Phase 5 hook: bump the generation of every node matching `pred`
     /// (rollback/branch operations invalidate exactly the entries whose
     /// content or attributes changed between tree revisions).
@@ -459,17 +493,26 @@ impl InodeTable {
     }
 
     fn evict_if_drained(inner: &mut Inner, id: u64) {
+        // Drain eviction applies to DELETED nodes only. A live node whose
+        // counters drain stays in both maps: the nodeid is the guest-visible
+        // st_ino, and POSIX inode-number stability requires that a
+        // forget/re-lookup cycle on a live, unmodified path return the same
+        // nodeid. Without this, a guest that drops a TTL-expired dentry and
+        // re-looks-up sees a fresh st_ino for an untouched file, and git's
+        // merge cleanliness check (st_ino vs the index record) reads it as a
+        // local modification — the gate14 v8rel release-only stash/pop
+        // divergence ("Your local changes would be overwritten" on a file no
+        // one wrote). Nodeids are still never reused: a lingering live node
+        // retires only via mark_deleted (unlink/rename-over), which is where
+        // a path's identity genuinely changes.
         let drained = inner
             .by_id
             .get(&id)
-            .map(|n| n.nlookup == 0 && n.open_handles == 0)
+            .map(|n| n.nlookup == 0 && n.open_handles == 0 && n.deleted)
             .unwrap_or(false);
         if drained {
-            if let Some(node) = inner.by_id.remove(&id) {
-                if !node.deleted {
-                    inner.by_key.remove(&node.key);
-                }
-            }
+            // The identity key was already retired by mark_deleted.
+            inner.by_id.remove(&id);
         }
     }
 }
@@ -493,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn alloc_hit_and_forget_eviction() {
+    fn alloc_hit_and_forget_drain_keeps_live_node() {
         let t = InodeTable::new(1);
         let (a, created) = t
             .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
@@ -508,13 +551,54 @@ mod tests {
         t.forget(a.id, 1);
         assert_eq!(t.get(a.id).unwrap().nlookup, 1);
         t.forget(a.id, 1);
-        assert!(t.get(a.id).is_none(), "drained node must be evicted");
-        // nodeid retired: next allocation is a fresh id
-        let (c, _) = t
+        // st_ino stability: a drained LIVE node lingers, and a re-lookup of
+        // the same path returns the same nodeid.
+        assert!(t.get(a.id).is_some(), "drained live node must linger");
+        let (c, created) = t
             .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
             .unwrap();
-        assert_ne!(c.id, a.id);
-        assert_eq!(t.allocated_count(), 3); // root + a + c (b was a hit)
+        assert!(!created);
+        assert_eq!(c.id, a.id);
+        // Deletion retires the identity: the drained zombie evicts and the
+        // next alloc for the path gets a fresh nodeid.
+        t.mark_deleted(a.id, None);
+        assert!(t.get(a.id).is_some(), "deleted zombie with a live ref stays");
+        t.forget(a.id, 1);
+        assert!(t.get(a.id).is_none(), "drained deleted node evicts");
+        let (d, created) = t
+            .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
+            .unwrap();
+        assert!(created);
+        assert_ne!(d.id, a.id);
+        assert_eq!(t.allocated_count(), 3); // root + a + d (b/c were hits)
+    }
+
+    #[test]
+    fn forget_relookup_returns_same_nodeid_for_live_path() {
+        // gate14 v8rel regression (release-nydusd stash/pop race): a forget
+        // that drains a LIVE node, followed by a re-lookup of the same path,
+        // must return the SAME nodeid (st_ino stability); a fresh nodeid is
+        // read by git's merge cleanliness check as a phantom local change.
+        let t = InodeTable::new(1);
+        let (a, _) = t
+            .get_or_alloc(overlay_key(b"/f"), b"/f", b"/f", Backing::Overlay, true)
+            .unwrap();
+        t.forget(a.id, 1);
+        let (b, created) = t
+            .get_or_alloc(overlay_key(b"/f"), b"/f", b"/f", Backing::Overlay, true)
+            .unwrap();
+        assert!(!created, "live path must resolve to the same node");
+        assert_eq!(b.id, a.id, "st_ino changed across forget/re-lookup");
+
+        // Same stability for a base-backed node.
+        let (x, _) = t
+            .get_or_alloc(NodeKey::Base(9), b"/g", b"/g", Backing::Base(9), true)
+            .unwrap();
+        t.forget(x.id, 1);
+        let (y, created) = t
+            .get_or_alloc(NodeKey::Base(9), b"/g", b"/g", Backing::Base(9), true)
+            .unwrap();
+        assert!(!created && y.id == x.id);
     }
 
     #[test]
@@ -524,10 +608,14 @@ mod tests {
             .get_or_alloc(overlay_key(b"/z"), b"/z", b"/z", Backing::Overlay, true)
             .unwrap();
         t.open_handle(n.id);
+        t.mark_deleted(n.id, None);
         t.forget(n.id, 1);
-        assert!(t.get(n.id).is_some(), "forget with open handle keeps zombie");
+        assert!(
+            t.get(n.id).is_some(),
+            "forget with open handle keeps the deleted zombie"
+        );
         t.close_handle(n.id);
-        assert!(t.get(n.id).is_none(), "last close drains the zombie");
+        assert!(t.get(n.id).is_none(), "last close drains the deleted zombie");
     }
 
     #[test]
@@ -580,7 +668,11 @@ mod tests {
         let (n, _) = t
             .get_or_alloc(overlay_key(b"/u"), b"/u", b"/u", Backing::Overlay, true)
             .unwrap();
-        t.forget(n.id, 100); // must not panic
+        t.forget(n.id, 100); // must not panic: saturates to zero...
+        assert_eq!(t.get(n.id).unwrap().nlookup, 0);
+        // ...and the node LINGERS (live: st_ino stability); a deleted node
+        // would evict here.
+        t.mark_deleted(n.id, None);
         assert!(t.get(n.id).is_none());
         t.forget(9999, 1); // unknown nodeid: log only, no panic
     }

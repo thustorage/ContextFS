@@ -2222,14 +2222,30 @@ impl AgentVfs {
     /// is in a hardlink group), generation bump (all group nodes included).
     fn write_content(&self, node: &Node, data: &[u8]) -> io::Result<()> {
         let new_hash = self.store.write_blob(data).map_err(map_cas)?;
-        self.commit_content_hash(node, new_hash)
+        self.commit_content_hash(node, new_hash, false)
     }
 
     /// The hash half of `write_content` (Phase 8.5): persist already-stored
     /// content by its blob hash — killpriv clearing, mtime stamp,
     /// WorkingTree upsert (or `update_link_group` propagation when the file
     /// is in a hardlink group), generation bump (all group nodes included).
-    fn commit_content_hash(&self, node: &Node, new_hash: Hash) -> io::Result<()> {
+    ///
+    /// Mtime rule: whole-content writes (`from_stage = false`: O_TRUNC-in-
+    /// open, create) stamp host-now. Staged-write commits (`from_stage =
+    /// true`: flush/fsync/release of a dirty series) stamp host-now UNLESS
+    /// the node's mtime is guest-owned (a SETATTR landed — the guest's
+    /// file_update_time writeback arrives between the write and the flush):
+    /// the guest cached exactly that value and recorded it (git's index), so
+    /// a daemon re-stamp would surface as a phantom modification at the next
+    /// TTL-expired revalidation — the gate14 stash/pop divergence. The guest
+    /// clock lags the host after a snapshot/restore, so the skew reaches
+    /// seconds there.
+    fn commit_content_hash(
+        &self,
+        node: &Node,
+        new_hash: Hash,
+        from_stage: bool,
+    ) -> io::Result<()> {
         let Some(mut e) = self.wt.lookup(&node.path) else {
             // The path vanished between the caller's resolution and this
             // persist. With node.deleted == false that means a rollback
@@ -2246,8 +2262,11 @@ impl AgentVfs {
         let mut block = self.read_attrs_opt(&e)?;
         let (mode, _) = killpriv(e.mode, &mut block);
         e.mode = mode;
-        let (sec, nsec) = now_secs();
-        set_attrs_mtime(&mut block, sec, nsec);
+        let guest_mtime = from_stage && self.table.mtime_from_guest(node.id);
+        if !guest_mtime {
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+        }
         e.attrs = self.write_attrs_opt(&block)?;
         match block.link_group {
             Some(g) => {
@@ -2301,7 +2320,7 @@ impl AgentVfs {
             }
             stage.source = None;
             stage.source_len = 0;
-            return self.commit_content_hash(node, new_hash);
+            return self.commit_content_hash(node, new_hash, true);
         }
         let count = stage.chunk_count();
         // Every chunk pack-resident. Invariant (write/resize maintain it):
@@ -2362,7 +2381,7 @@ impl AgentVfs {
         self.store
             .write_manifest(stage.len, &hashes, &blob_hash)
             .map_err(map_cas)?;
-        self.commit_content_hash(node, blob_hash)
+        self.commit_content_hash(node, blob_hash, true)
     }
 
     /// Tier 2 — Durable bytes: fsync everything appended to the pack files
@@ -2995,6 +3014,7 @@ impl FileSystem for AgentVfs {
             .ok_or_else(|| io_err(libc::ESTALE))?;
         let mut block = self.read_attrs_opt(&e)?;
         let mut changed = false;
+        let mut guest_mtime = false;
 
         if valid.contains(SetattrValid::MODE) {
             e.mode = (e.mode & libc::S_IFMT) | (attr.st_mode & !libc::S_IFMT);
@@ -3016,11 +3036,15 @@ impl FileSystem for AgentVfs {
         if valid.contains(SetattrValid::MTIME) {
             set_attrs_mtime(&mut block, attr.st_mtime, attr.st_mtime_nsec.max(0) as u32);
             changed = true;
+            guest_mtime = true;
         }
         if valid.contains(SetattrValid::MTIME_NOW) {
             let (sec, nsec) = now_secs();
             set_attrs_mtime(&mut block, sec, nsec);
             changed = true;
+            // The reply carries the value, so the guest caches it: it counts
+            // as guest-owned for the commit mtime rule.
+            guest_mtime = true;
         }
         if valid.contains(SetattrValid::KILL_SUIDGID) {
             let (mode, _) = killpriv(e.mode, &mut block);
@@ -3036,6 +3060,9 @@ impl FileSystem for AgentVfs {
             }
             e.attrs = self.write_attrs_opt(&block)?;
             self.wt.upsert(&node.path, e);
+            if guest_mtime {
+                self.table.set_mtime_from_guest(node.id);
+            }
             self.table.bump_generation(node.id);
         }
         let st = self.attr_for(&node)?;

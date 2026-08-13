@@ -552,6 +552,24 @@ parse path; the control channel authenticates and enforces branch isolation.
 
 ## What Remains Open
 
+- **Rename-stable overlay identity — the next design step.**
+  `NodeKey::Overlay` is keyed by path, so rename is two separate atomic steps
+  (the WorkingTree move, then the inode-table `rewrite_prefix` rekey); a
+  lookup racing the window resolves the moved entry, misses the
+  not-yet-rekeyed reverse map, and mints a duplicate nodeid for the same
+  file — st_ino/attr aliasing, the incoherence class the release-nydusd race
+  fix (baselines-config.md §4d) eliminated. Latent only under multi-worker
+  serving (unreachable in the single-queue vhost-user configs gated to date);
+  close it before anyone raises vhost queue counts. Fix: mint a stable birth
+  id per overlay entry at creation, stored in the attrs side-table —
+  i.e. generalize `OverlayGroup` so every entry has one — making rename a
+  pure WorkingTree move with zero table work; deletes `rewrite_prefix` /
+  `update_path` / `rekey` wholesale. Also the fastest option at runtime: the
+  attrs block is already read at resolve time (zero hot-path cost) and rename
+  loses its O(live-subtree) rekey. The cost is format, not speed: attrs
+  layout + snapshot compat + hardlink-semantics merge (plain files become
+  single-member groups) + existing-store migration — a design cycle, not a
+  patch.
 - **Kata as a deployment target** (QEMU or Cloud Hypervisor only) — the one
   named progression item not done; orchestration work, not research.
 - **DAX** — unwired on both VMMs, both measured at page-cache speed warm (Gate

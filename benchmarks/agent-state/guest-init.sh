@@ -20,8 +20,11 @@ mount -t tmpfs tmpfs /dev/shm || echo "ASRUN_FATAL: tmpfs /dev/shm mount failed"
 # footprint-growing workload pays ~1 s per fresh GiB, mid-run. Touch every
 # page once HERE, off the verb path: ~2.8 GiB leaves headroom under the
 # 4 GiB envelope and costs ~3 s at boot; all later guest-physical reuse is
-# NPT-warm. (2M hugetlbfs backing would be 512x cheaper but is incompatible
-# with the serve's 4K-granule uffd restore ops — measured, §10.)
+# NPT-warm. Skippable via asprefault=0 on the cmdline: with 2M hugetlbfs
+# backing (the memserve granule path, §11) the first-touch tax drops 512x
+# (~1.4k faults per GiB) and the pre-fault's only effect left is forcing
+# the whole working set resident — which fattens every mincore Diff.
+if ! grep -q "asprefault=0" /proc/cmdline; then
 python3 - <<'EOF' || echo "ASRUN_WARN: RAM pre-fault failed (continuing)"
 b = bytearray(2800*1024*1024)
 for o in range(0, len(b), 4096):
@@ -29,6 +32,7 @@ for o in range(0, len(b), 4096):
 del b
 print("PREFAULT_DONE")
 EOF
+fi
 
 SHAPE=$(sed -n 's/.*asshape=\([a-z]*\).*/\1/p' /proc/cmdline)
 SHAPE=${SHAPE:-linear}

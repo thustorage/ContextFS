@@ -136,6 +136,55 @@ class FcAgentvfsAdapter:
             return v not in ("0", "false", "off")
         return False
 
+    @staticmethod
+    def _prefault():
+        # guest-RAM pre-fault (the §10 fix) — default ON; AGENTVFS_FC_PREFAULT=0
+        # passes asprefault=0 to the guest (the hugepage A/B: with 2M backing
+        # the first-touch NPF tax drops 512x and the pre-fault only fattens
+        # the mincore Diffs)
+        v = os.environ.get("AGENTVFS_FC_PREFAULT")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return True
+
+    @staticmethod
+    def _fuse_timeouts():
+        # FUSE entry/attr cache seconds (default 1.0 — the v6/v7 record's
+        # value). AGENTVFS_FC_FUSE_TIMEOUT=<secs> raises both for the fs-
+        # serving A/B (item: the 3.3x pytest-step residual vs agentenv's
+        # block-backed in-guest cache).
+        v = float(os.environ.get("AGENTVFS_FC_FUSE_TIMEOUT", "1.0"))
+        return v, v
+
+    @staticmethod
+    def _hugepages():
+        # opt-in for now (the memserve granule path's gate evidence comes
+        # first); AGENTVFS_FC_HUGEPAGES=1
+        v = os.environ.get("AGENTVFS_FC_HUGEPAGES")
+        return v is not None and v not in ("0", "false", "off")
+
+    def _machine_cfg(self):
+        cfg = {"vcpu_count": 2, "mem_size_mib": 4096,
+               "track_dirty_pages": self._track_dirty()}
+        if self._hugepages():
+            # fail loud at prepare, not at the first FC boot: a 4 GiB VM
+            # needs 2048 free 2 MiB pages (pool + fork children add more
+            # concurrently — fork N=4 peaks at ~5 live VMs)
+            free = 0
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("HugePages_Free:"):
+                        free = int(line.split()[1])
+                        break
+            need = 2048 * (2 + self.pool_size)   # boot VM + restore(s)
+            if free < need:
+                raise RuntimeError(
+                    f"AGENTVFS_FC_HUGEPAGES: {free} free 2M hugepages, "
+                    f"need >= {need}; run: sudo sysctl -w "
+                    f"vm.nr_hugepages={need * 2}")
+            cfg["huge_pages"] = "2M"
+        return cfg
+
     # ---------------------------------------------------------- helpers
     def fc(self, method, path, body):
         r = subprocess.run(
@@ -168,8 +217,8 @@ class FcAgentvfsAdapter:
                      "enable_xattr": True},
             "agentvfs": {"store": str(store or (self.sandbox / "store")),
                          "branch": "main",
-                         "entry_timeout_secs": 1.0,
-                         "attr_timeout_secs": 1.0},
+                         "entry_timeout_secs": self._fuse_timeouts()[0],
+                         "attr_timeout_secs": self._fuse_timeouts()[1]},
         }
         (dir / "cfg.json").write_text(json.dumps(cfg))
 
@@ -316,6 +365,9 @@ class FcAgentvfsAdapter:
             raise RuntimeError("/dev/userfaultfd not accessible; "
                                "run: sudo chmod 0666 /dev/userfaultfd")
         self.sandbox.mkdir(parents=True, exist_ok=True)
+        if self.restore_mode == "file" and self._hugepages():
+            raise RuntimeError("AGENTVFS_FC_HUGEPAGES needs uffd mode: FC cannot "
+                               "File-load a hugetlbfs-backed snapshot")
         self._write_cfg(self.sandbox)
         self.nydusd_proc = self._start_nydusd(self.sandbox)
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
@@ -328,8 +380,18 @@ class FcAgentvfsAdapter:
                 # mincore (all resident pages — the agentenv design point:
                 # fatter snaps, no write-protect exits). Override with
                 # AGENTVFS_FC_TRACK=1. file mode keeps its legacy chain.
-                {"vcpu_count": 2, "mem_size_mib": 4096,
-                 "track_dirty_pages": self._track_dirty()})
+                # huge_pages "2M" (AGENTVFS_FC_HUGEPAGES=1): hugetlbfs
+                # guest RAM — 2 MiB NPT entries kill the demand-map NPF
+                # storm at its root (bare-probe qemu parity, §10). The
+                # vmstate carries the flag, so restores/fork children
+                # inherit it; the memsnap serve fills whole 2 MiB granules
+                # through uffd (memserve_fc granule path). Diff snapshots
+                # ride FC's mincore fallback (hugetlbfs-aware: a resident
+                # hugepage reports as 512 4K markers — fatter Diffs,
+                # correct). Needs reserved hugepages on the host
+                # (sudo sysctl -w vm.nr_hugepages=<N>; 4 GiB = 2048 per
+                # live VM — boot + pool + fork children overlap).
+                self._machine_cfg())
         self.fc("PUT", "/boot-source", {
             # kernel override (AGENTVFS_FC_KERNEL): guest-kernel A/Bs —
             # the stock fixture kernel is Ubuntu 6.17.0-35-generic
@@ -337,7 +399,8 @@ class FcAgentvfsAdapter:
                 "AGENTVFS_FC_KERNEL", str(FIX / "vmlinuz")),
             "initrd_path": os.environ.get(
                 "AGENTVFS_FC_INITRD", str(FIX / "irfs.cpio.gz")),
-            "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"})
+            "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"
+                         + ("" if self._prefault() else " asprefault=0")})
         self.fc("PUT", "/fs/agentvfs",
                 {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"})
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
@@ -737,8 +800,8 @@ class FcAgentvfsAdapter:
                          "enable_xattr": True},
                 "agentvfs": {"store": str(cdir / "store"),
                              "branch": "main",
-                             "entry_timeout_secs": 1.0,
-                             "attr_timeout_secs": 1.0,
+                             "entry_timeout_secs": self._fuse_timeouts()[0],
+                             "attr_timeout_secs": self._fuse_timeouts()[1],
                              "parent_store": str(self.sandbox / "store")},
             }
             (cdir / "cfg.json").write_text(json.dumps(cfg))

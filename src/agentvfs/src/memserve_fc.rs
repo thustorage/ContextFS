@@ -106,12 +106,19 @@ fn err(what: impl Into<String>) -> CasError {
 /// `GuestRegionUffdMapping` shape, reused verbatim for the nydusd
 /// mem-table handoff. `offset` is the region's base offset inside the
 /// guest-RAM memfd — the same cumulative arithmetic the 9d manifest's
-/// page space uses (slot p == memfd offset p*4096).
+/// page space uses (slot p == memfd offset p*4096). `granule` is the
+/// backing's fill granule (the handshake's page_size): PAGE_SIZE for
+/// anon/shmem guest RAM, 2 MiB when Firecracker runs `huge_pages: "2M"`
+/// (hugetlbfs memfd). Hugetlbfs ranges accept only WHOLE-granule
+/// UFFDIO_COPYs — smaller fills EINVAL and ZEROPAGE is not offered at
+/// all — so the serve routes granule>PAGE_SIZE streams to the
+/// whole-granule path (resolve_fault_granule/fill_granule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionMapping {
     pub base: u64,
     pub size: u64,
     pub offset: u64,
+    pub granule: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -119,11 +126,12 @@ struct WireRegion {
     base_host_virt_addr: u64,
     size: u64,
     offset: u64,
-    // Firecracker sends page_size/page_size_kib; the serve always works in
-    // 4 KiB pages (the manifest's chunk size), so both are parsed-then-
-    // ignored like the vendored block_uffd's VmaRegion does.
+    // Firecracker reports the region's page size (4 KiB, or 2 MiB for
+    // huge_pages:"2M"); the vendored nydusd reports its mem-table
+    // backing's. Absent/0 means the 4 KiB default (the pre-hugetlbfs
+    // handshakes). The manifest's slot arithmetic stays 4 KiB either
+    // way — the granule only sizes the FILL unit.
     #[serde(default)]
-    #[allow(dead_code)]
     page_size: u64,
     #[serde(default)]
     #[allow(dead_code)]
@@ -156,10 +164,30 @@ pub fn parse_regions(json: &[u8]) -> Result<Vec<RegionMapping>> {
         if r.base_host_virt_addr.checked_add(r.size).is_none() {
             return Err(err("region base+size overflows"));
         }
+        // The fill granule: absent/0 is the pre-hugetlbfs handshake (4 KiB
+        // path). A granule must be a power-of-two multiple of PAGE_SIZE —
+        // granule arithmetic below masks with !(granule-1). Whole-granule
+        // regions are a Firecracker hugetlbfs guarantee (mem_size_mib is a
+        // 2 MiB multiple there); a violating region could never be filled
+        // exactly, so reject it at the handshake, not at the first fault.
+        let granule = if r.page_size == 0 { PAGE_SIZE } else { r.page_size };
+        if granule % PAGE_SIZE != 0 || !granule.is_power_of_two() {
+            return Err(err(format!(
+                "region {:#x}: page_size {granule:#x} is not a power-of-two page multiple",
+                r.base_host_virt_addr
+            )));
+        }
+        if r.size % granule != 0 || r.offset % granule != 0 {
+            return Err(err(format!(
+                "region {:#x}+({:#x} off {:#x}): not whole granules ({granule:#x})",
+                r.base_host_virt_addr, r.size, r.offset
+            )));
+        }
         out.push(RegionMapping {
             base: r.base_host_virt_addr,
             size: r.size,
             offset: r.offset,
+            granule,
         });
     }
     Ok(out)
@@ -177,8 +205,8 @@ pub fn regions_to_json(regions: &[RegionMapping]) -> Vec<u8> {
                 "base_host_virt_addr": r.base,
                 "size": r.size,
                 "offset": r.offset,
-                "page_size": PAGE_SIZE,
-                "page_size_kib": PAGE_SIZE / 1024,
+                "page_size": r.granule,
+                "page_size_kib": r.granule / 1024,
             })
         })
         .collect();
@@ -449,6 +477,122 @@ pub fn resolve_fault_extent(
     }
 }
 
+// -- hugetlbfs whole-granule fills --------------------------------------------------
+//
+// Firecracker `huge_pages: "2M"` backs guest RAM with a hugetlbfs memfd,
+// whose uffd semantics differ from shmem/anon in three ways that shape the
+// serve (all pinned empirically on the 7.0 gate host and by the
+// kernel-backed tests at the bottom of this file):
+//   1. fills are whole-granule only: UFFDIO_COPY must be 2 MiB-aligned in
+//      dst and len (smaller EINVALs) and UFFDIO_ZEROPAGE is not offered
+//      at all — zero granules ride the same COPY from a zero buffer;
+//   2. a missing fault's event address is the GRANULE base, and once the
+//      granule is populated no further faults fire inside it;
+//   3. UFFDIO_COPY does NOT wake the parked faulting thread (the anon/
+//      shmem auto-wake does not transfer): the explicit UFFDIO_WAKE after
+//      every granule COPY — success or EEXIST — is the only thing that
+//      un-parks the faulting vCPU/backend thread.
+
+/// One hugetlbfs granule's fill: every slot of the granule assembled and
+/// pushed in ONE UFFDIO_COPY. `slot` is the granule's first slot in the
+/// manifest's linear page space; `pages` is slots-per-granule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GranuleFill {
+    pub addr: u64,
+    pub slot: u64,
+    pub pages: u64,
+}
+
+/// The granule analog of `resolve_fault`: map the fault to its containing
+/// granule in memfd space (granule arithmetic on the offset, so region
+/// base alignment is irrelevant), then back to the reporting stream's
+/// host-virt base. The whole granule must be inside the manifest — with
+/// Firecracker's hugetlbfs mem sizes (2 MiB multiples) it always is; a
+/// short granule could never be filled exactly, so it is fatal, never
+/// fabricated around.
+pub fn resolve_fault_granule(
+    regions: &[RegionMapping],
+    m: &Manifest,
+    addr: u64,
+) -> Result<GranuleFill> {
+    let addr = addr & !(PAGE_SIZE - 1);
+    let Some(region) = regions
+        .iter()
+        .find(|r| addr >= r.base && addr < r.base + r.size)
+    else {
+        return Err(err(format!(
+            "fault at {addr:#x} outside every registered region"
+        )));
+    };
+    let granule = region.granule;
+    let memfd_off = region.offset + (addr - region.base);
+    let goff = memfd_off & !(granule - 1);
+    let slot = goff / PAGE_SIZE;
+    let pages = granule / PAGE_SIZE;
+    if fc_slot_hash(m, slot + pages - 1).is_none() {
+        return Err(err(format!("granule at slot {slot} past the manifest")));
+    }
+    Ok(GranuleFill {
+        addr: region.base + (goff - region.offset),
+        slot,
+        pages,
+    })
+}
+
+/// Fill one granule through the reporting uffd: assemble ALL slots (zero
+/// slots as zeros — hugetlbfs has no ZEROPAGE), ONE UFFDIO_COPY, then the
+/// mandatory UFFDIO_WAKE (point 3 above — also on the EEXIST skip, the
+/// two-uffd cross-wake wake_range documents). Returns the (pages, bytes)
+/// filled, or None on EEXIST (the other mapper's path populated the
+/// granule first; nothing served, nothing counted).
+fn fill_granule(
+    uffd: RawFd,
+    fill: &GranuleFill,
+    m: &Manifest,
+    chunks: &SharedChunks,
+) -> Result<Option<(u64, u64)>> {
+    let zero = zero_chunk_hash();
+    let len = fill.pages * PAGE_SIZE;
+    let mut payload = Vec::with_capacity(len as usize);
+    for s in fill.slot..fill.slot + fill.pages {
+        let Some(h) = fc_slot_hash(m, s) else {
+            return Err(err(format!("granule slot {s} past the manifest")));
+        };
+        if *h == zero {
+            payload.resize(payload.len() + PAGE_SIZE as usize, 0);
+        } else {
+            let body = chunks.chunk(h)?;
+            if body.len() != 8 + PAGE_SIZE as usize
+                || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
+            {
+                return Err(err(format!(
+                    "chunk {h}: stored length is not one page"
+                )));
+            }
+            payload.extend_from_slice(&body[8..]);
+        }
+    }
+    let mut req = UffdioCopy {
+        dst: fill.addr,
+        src: payload.as_ptr() as u64,
+        len,
+        mode: 0,
+        copy: 0,
+    };
+    let done = fill_extent_ioctl(fill.pages as usize, || {
+        let r = unsafe { libc::ioctl(uffd, UFFDIO_COPY, &mut req) };
+        let r = if r == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(r as i64)
+        };
+        (r, req.copy)
+    })
+    .map_err(|e| err(format!("UFFDIO_COPY {:#x} (granule): {e}", fill.addr)))?;
+    wake_range(uffd, fill.addr, len)?;
+    Ok(done.map(|p| (p, p * PAGE_SIZE)))
+}
+
 /// Fill one resolved extent through the reporting uffd: ONE UFFDIO_COPY /
 /// UFFDIO_ZEROPAGE for the whole run, each slot's hash resolved through the
 /// ChunkSource (the first miss's coalesced fetch already covers much of the
@@ -677,7 +821,38 @@ fn fc_prefault(
         }
         base += blk.page_hashes.len() as u64;
     }
-    prefault_copy_slots(uffd, &slots, chunks, log);
+    if regions.iter().all(|r| r.granule <= PAGE_SIZE) {
+        prefault_copy_slots(uffd, &slots, chunks, log);
+    } else {
+        // Hugetlbfs: hinted slots fill their whole granules (the granule
+        // carries every slot's manifest content, hinted or not — the same
+        // fill the fault path would push, just early).
+        let mut granules: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        for (addr, _) in &slots {
+            let fill = match resolve_fault_granule(regions, m, *addr) {
+                Ok(f) => f,
+                Err(e) => {
+                    log(&format!("prefault: resolve {addr:#x}: {e}"));
+                    continue;
+                }
+            };
+            if !granules.insert(fill.addr) {
+                continue; // a hinted neighbour already filled this granule
+            }
+            match fill_granule(uffd, &fill, m, chunks) {
+                Ok(_) => {}
+                Err(e) => {
+                    log(&format!("prefault: {e}"));
+                    break;
+                }
+            }
+        }
+        log(&format!(
+            "prefault: copied {} hinted granules ({} hinted slots)",
+            granules.len(),
+            slots.len()
+        ));
+    }
     unsafe { libc::close(uffd) };
 }
 
@@ -1029,6 +1204,37 @@ pub fn serve_fc_listeners(
                     continue;
                 }
                 let addr = u64::from_ne_bytes(msg[16..24].try_into().expect("8 bytes"));
+                // Hugetlbfs streams fill whole granules (the handshake's
+                // page_size, carried on the region); the 4 KiB extent path
+                // below is unchanged for anon/shmem guest RAM.
+                let granule = streams[i]
+                    .regions
+                    .iter()
+                    .find(|r| addr >= r.base && addr < r.base + r.size)
+                    .map(|r| r.granule)
+                    .unwrap_or(PAGE_SIZE);
+                if granule > PAGE_SIZE {
+                    let fill = resolve_fault_granule(&streams[i].regions, manifest, addr)?;
+                    total_faults += 1;
+                    streams[i].stats.faults += 1;
+                    // Every slot of the granule is populated now — mark
+                    // them all (zero-hash slots included; fc_prefault
+                    // filters those back out).
+                    if let Some(t) = &opts.touched {
+                        let mut t = t.lock().unwrap();
+                        for s in fill.slot..fill.slot + fill.pages {
+                            t.mark_linear(s);
+                        }
+                    }
+                    if let Some((pages, bytes)) =
+                        fill_granule(streams[i].uffd, &fill, manifest, &chunks)?
+                    {
+                        streams[i].stats.pages_served += pages;
+                        streams[i].stats.bytes_served += bytes;
+                        streams[i].stats.extents_served += 1;
+                    }
+                    continue;
+                }
                 let fill = resolve_fault_extent(&streams[i].regions, manifest, addr, opts.readahead)?;
                 total_faults += 1;
                 streams[i].stats.faults += 1;
@@ -1303,5 +1509,210 @@ mod tests {
     #[test]
     fn eexist_skip_wakes_the_cross_uffd_waiter_zero() {
         eexist_skip_wakes_the_cross_uffd_waiter(|addr| FillExtent::Zero { addr, pages: 1 });
+    }
+
+    // -- hugetlbfs whole-granule fills (kernel-backed) ----------------------
+    //
+    // The 2 MiB twin of the TwoUffd topology: one hugetlbfs memfd (one
+    // 2 MiB granule), two MAP_SHARED mappers, one uffd each. Pins the
+    // hugetlbfs uffd semantics the granule path is built on (all observed
+    // on the 7.0 gate host): fills are whole-granule COPYs only, the
+    // fault event address is the granule base, COPY does NOT wake the
+    // parked faulting thread (fill_granule's explicit wake_range does),
+    // and the cross-uffd duplicate reports EEXIST. Skips (passes with a
+    // note) when no hugepages are reserved on the host — the same
+    // convention as the /dev/userfaultfd-less skips.
+    const GRANULE: u64 = 2 * 1024 * 1024;
+    const SLOTS_PER_GRANULE: u64 = GRANULE / PAGE_SIZE; // 512
+
+    struct HugeTwoUffd {
+        memfd: RawFd,
+        vma_a: u64,
+        vma_b: u64,
+        uffd_a: RawFd,
+        uffd_b: RawFd,
+    }
+
+    impl HugeTwoUffd {
+        fn new() -> Option<Self> {
+            let memfd = unsafe {
+                libc::syscall(
+                    libc::SYS_memfd_create,
+                    c"hflk".as_ptr(),
+                    (libc::MFD_HUGETLB | libc::MFD_HUGE_2MB) as libc::c_uint,
+                ) as i32
+            };
+            if memfd < 0 {
+                eprintln!(
+                    "skip: hugetlbfs memfd_create: {}",
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+            let r = unsafe { libc::ftruncate(memfd, GRANULE as i64) };
+            if r != 0 {
+                eprintln!(
+                    "skip: hugetlbfs ftruncate (no hugepages reserved?): {}",
+                    std::io::Error::last_os_error()
+                );
+                unsafe { libc::close(memfd) };
+                return None;
+            }
+            let map = || unsafe {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    GRANULE as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    memfd,
+                    0,
+                );
+                if p == libc::MAP_FAILED {
+                    // The reservation happens at mmap: with the pool drained
+                    // (nr_hugepages=0) memfd_create/ftruncate still succeed.
+                    eprintln!(
+                        "skip: hugetlbfs mmap (no hugepages reserved?): {}",
+                        std::io::Error::last_os_error()
+                    );
+                    return None;
+                }
+                Some(p as u64)
+            };
+            let (Some(vma_a), Some(vma_b)) = (map(), map()) else {
+                unsafe { libc::close(memfd) };
+                return None;
+            };
+            // TwoUffd::register, minus the ZEROPAGE assert: hugetlbfs
+            // ranges offer COPY only.
+            let register = |vma: u64| {
+                let devfd = unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+                assert!(devfd >= 0, "open(/dev/userfaultfd): {}", std::io::Error::last_os_error());
+                let uffd = unsafe { libc::ioctl(devfd, USERFAULTFD_IOC_NEW, libc::O_CLOEXEC) };
+                unsafe { libc::close(devfd) };
+                assert!(uffd >= 0, "USERFAULTFD_IOC_NEW: {}", std::io::Error::last_os_error());
+                let mut api = UffdioApi { api: 0xAA, features: 0, ioctls: 0 };
+                let r = unsafe { libc::ioctl(uffd, UFFDIO_API, &mut api) };
+                assert_eq!(r, 0, "UFFDIO_API: {}", std::io::Error::last_os_error());
+                let mut reg = UffdioRegister {
+                    range_start: vma,
+                    range_len: GRANULE,
+                    mode: UFFDIO_MODE_MISSING,
+                    ioctls: 0,
+                };
+                let r = unsafe { libc::ioctl(uffd, UFFDIO_REGISTER, &mut reg) };
+                assert_eq!(r, 0, "UFFDIO_REGISTER: {}", std::io::Error::last_os_error());
+                assert_ne!(reg.ioctls & 0b1000, 0, "COPY unavailable on a hugetlbfs range");
+                uffd
+            };
+            let (uffd_a, uffd_b) = (register(vma_a), register(vma_b));
+            Some(HugeTwoUffd { memfd, vma_a, vma_b, uffd_a, uffd_b })
+        }
+    }
+
+    impl Drop for HugeTwoUffd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.vma_a as *mut libc::c_void, GRANULE as usize);
+                libc::munmap(self.vma_b as *mut libc::c_void, GRANULE as usize);
+                libc::close(self.uffd_a);
+                libc::close(self.uffd_b);
+                libc::close(self.memfd);
+            }
+        }
+    }
+
+    /// One 2 MiB granule of manifest: slots 0 and 255 copy-class (0x5A via
+    /// OnePageChunks), the rest zero — the fill must assemble zeros around
+    /// the chunks into one whole-granule COPY.
+    fn granule_manifest() -> Manifest {
+        let mut page_hashes = vec![zero_chunk_hash(); SLOTS_PER_GRANULE as usize];
+        page_hashes[0] = Hash([7u8; 32]);
+        page_hashes[255] = Hash([9u8; 32]);
+        Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"ram0".to_vec(),
+                used_length: GRANULE,
+                page_hashes,
+            }],
+            tail_hash: zero_chunk_hash(),
+            branch: "main".into(),
+            fs_root: zero_chunk_hash(),
+        }
+    }
+
+    #[test]
+    fn fill_granule_serves_and_wakes_the_waiter() {
+        let Some(t) = HugeTwoUffd::new() else { return };
+        let rx = fault_reader(t.vma_b, 255 * PAGE_SIZE); // a copy-class slot
+        let addr = read_event_addr(t.uffd_b);
+        assert_eq!(addr, t.vma_b, "hugetlbfs faults report the granule base");
+        let m = granule_manifest();
+        let chunks = shared_chunks(OnePageChunks);
+        let fill = GranuleFill { addr: t.vma_b, slot: 0, pages: SLOTS_PER_GRANULE };
+        let done = fill_granule(t.uffd_b, &fill, &m, &chunks).expect("fill_granule");
+        assert_eq!(done, Some((SLOTS_PER_GRANULE, GRANULE)));
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("COPY alone did not wake the hugetlbfs waiter (wake_range missing?)");
+        assert_eq!(got, 0x5A, "the copy-class slot got its chunk content");
+        // a zero slot of the same granule was populated by the same COPY
+        let z = unsafe { ((t.vma_b + 100 * PAGE_SIZE) as *const u8).read_volatile() };
+        assert_eq!(z, 0, "zero slots ride the granule COPY as zeros");
+    }
+
+    #[test]
+    fn fill_granule_eexist_skip_wakes_the_cross_uffd_waiter() {
+        let Some(t) = HugeTwoUffd::new() else { return };
+        let rx = fault_reader(t.vma_b, 0); // slot 0: copy-class
+        let addr = read_event_addr(t.uffd_b);
+        assert_eq!(addr, t.vma_b);
+        let m = granule_manifest();
+        let chunks = shared_chunks(OnePageChunks);
+        // The other mapper's path populates the granule first.
+        let fill_a = GranuleFill { addr: t.vma_a, slot: 0, pages: SLOTS_PER_GRANULE };
+        fill_granule(t.uffd_a, &fill_a, &m, &chunks).expect("fill_granule A");
+        let fill_b = GranuleFill { addr: t.vma_b, slot: 0, pages: SLOTS_PER_GRANULE };
+        let done = fill_granule(t.uffd_b, &fill_b, &m, &chunks).expect("fill_granule B");
+        assert_eq!(done, None, "EEXIST: the granule reached the shared cache via the other uffd");
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("EEXIST skip left the hugetlbfs waiter parked");
+        assert_eq!(got, 0x5A, "the re-woken thread maps the shared-cache granule");
+    }
+
+    #[test]
+    fn fc_prefault_fills_whole_granules_on_hugetlbfs() {
+        let Some(t) = HugeTwoUffd::new() else { return };
+        // Hint slots 0 and 255 (both copy-class): the granule they share
+        // lands whole — no fault events involved.
+        let mut bitmap = vec![0u8; (SLOTS_PER_GRANULE / 8) as usize];
+        bitmap[0] |= 1;
+        bitmap[255 / 8] |= 1 << (255 % 8);
+        let m = granule_manifest();
+        let chunks = shared_chunks(OnePageChunks);
+        let regions = vec![RegionMapping {
+            base: t.vma_a,
+            size: GRANULE,
+            offset: 0,
+            granule: GRANULE,
+        }];
+        let dup = unsafe { libc::dup(t.uffd_a) };
+        assert!(dup >= 0, "dup: {}", std::io::Error::last_os_error());
+        let mut log = |line: &str| eprintln!("prefault-test: {line}");
+        fc_prefault(dup, &regions, &m, &[(0, bitmap)], &chunks, &mut log);
+        let at = |off: u64| unsafe { ((t.vma_a + off) as *const u8).read_volatile() };
+        assert_eq!(at(0), 0x5A, "hinted copy-class slot 0 landed");
+        assert_eq!(at(255 * PAGE_SIZE), 0x5A, "hinted copy-class slot 255 landed");
+        assert_eq!(at(100 * PAGE_SIZE), 0, "a zero slot rode the granule as zeros");
+        // (Population is proven by the reads returning at all: on the
+        // MISSING-registered VMA an unpopulated granule would park this
+        // thread — nobody is serving. A poll-readiness assert was tried
+        // and dropped: hugetlbfs uffds can report spurious readiness
+        // (POLLERR) after the prefault COPY closes its dup fd.)
     }
 }

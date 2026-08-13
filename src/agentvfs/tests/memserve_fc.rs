@@ -18,8 +18,9 @@ use agentvfs::memsnap::{
 };
 use agentvfs::memserve::{shared_chunks, FetchingChunks, LocalChunks, ServeFetchStats};
 use agentvfs::memserve_fc::{
-    fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake, resolve_fault, send_handshake,
-    serve_fc, FaultFill, RegionMapping, ROLE_BACKEND, ROLE_FIRECRACKER,
+    fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake, resolve_fault,
+    resolve_fault_granule, send_handshake, serve_fc, FaultFill, GranuleFill, RegionMapping,
+    ROLE_BACKEND, ROLE_FIRECRACKER,
 };
 use agentvfs::pack_store::MemStore;
 
@@ -139,6 +140,7 @@ fn parse_regions_accepts_the_firecracker_shape() {
             base: 140286445121536,
             size: 536870912,
             offset: 0,
+            granule: PAGE_SIZE,
         }]
     );
 
@@ -149,8 +151,8 @@ fn parse_regions_accepts_the_firecracker_shape() {
     assert_eq!(
         regions,
         vec![
-            RegionMapping { base: 4096, size: 8192, offset: 0 },
-            RegionMapping { base: 16384, size: 4096, offset: 8192 },
+            RegionMapping { base: 4096, size: 8192, offset: 0, granule: PAGE_SIZE },
+            RegionMapping { base: 16384, size: 4096, offset: 8192, granule: PAGE_SIZE },
         ]
     );
 }
@@ -187,11 +189,108 @@ fn parse_regions_rejects_bad_shapes() {
 }
 
 #[test]
+fn parse_regions_plumbs_the_fill_granule() {
+    // Firecracker huge_pages:"2M" (hugetlbfs guest RAM): the handshake's
+    // page_size becomes the region's fill granule.
+    let json = br#"[{"base_host_virt_addr":140286554324992,"size":4294967296,"offset":0,"page_size":2097152,"page_size_kib":2048}]"#;
+    let regions = parse_regions(json).expect("parse");
+    assert_eq!(regions[0].granule, 2 * 1024 * 1024);
+    // page_size absent (the pre-hugetlbfs nydusd handoff) / zero: the 4 KiB
+    // default.
+    let json = br#"[{"base_host_virt_addr":4096,"size":8192,"offset":0}]"#;
+    assert_eq!(parse_regions(json).expect("parse")[0].granule, PAGE_SIZE);
+    let json = br#"[{"base_host_virt_addr":4096,"size":8192,"offset":0,"page_size":0,"page_size_kib":0}]"#;
+    assert_eq!(parse_regions(json).expect("parse")[0].granule, PAGE_SIZE);
+    // Junk granules are rejected loudly: not a page multiple, not a power
+    // of two.
+    assert!(
+        parse_regions(br#"[{"base_host_virt_addr":4096,"size":8192,"offset":0,"page_size":1000}]"#).is_err()
+    );
+    assert!(
+        parse_regions(br#"[{"base_host_virt_addr":4096,"size":12288,"offset":0,"page_size":12288}]"#).is_err()
+    );
+    // Whole-granule regions only: size / offset must be granule-aligned.
+    assert!(
+        parse_regions(br#"[{"base_host_virt_addr":4096,"size":3145728,"offset":0,"page_size":2097152}]"#).is_err()
+    );
+    assert!(
+        parse_regions(br#"[{"base_host_virt_addr":2097152,"size":2097152,"offset":4096,"page_size":2097152}]"#).is_err()
+    );
+    // The serializer round-trips the granule (regions_to_json is what the
+    // vendored nydusd's handoff shape mirrors).
+    let regions = vec![RegionMapping {
+        base: 0x20_0000,
+        size: 0x20_0000,
+        offset: 0,
+        granule: 0x20_0000,
+    }];
+    let json = agentvfs::memserve_fc::regions_to_json(&regions);
+    assert_eq!(parse_regions(&json).expect("re-parse"), regions);
+}
+
+#[test]
+fn resolve_fault_granule_maps_whole_granules() {
+    // Two granules (1024 slots), all zero-hash — resolution never inspects
+    // content, only slot existence.
+    let m = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"ram0".to_vec(),
+            used_length: 2 * 0x20_0000,
+            page_hashes: vec![zero_chunk_hash(); 1024],
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    };
+    let regions = vec![RegionMapping {
+        base: 0x100_0000_0000,
+        size: 2 * 0x20_0000,
+        offset: 0,
+        granule: 0x20_0000,
+    }];
+    // A fault anywhere in granule 0 resolves to granule 0 (slot 0).
+    let f = resolve_fault_granule(&regions, &m, 0x100_0000_0000 + 0x1234).expect("resolve");
+    assert_eq!(
+        f,
+        GranuleFill { addr: 0x100_0000_0000, slot: 0, pages: 512 }
+    );
+    // ... and granule 1 to its base at slot 512.
+    let f = resolve_fault_granule(&regions, &m, 0x100_0020_0000 + 0x1000).expect("resolve");
+    assert_eq!(
+        f,
+        GranuleFill { addr: 0x100_0020_0000, slot: 512, pages: 512 }
+    );
+    // The region's offset is honored: granule arithmetic happens in memfd
+    // space and maps back to host-virt.
+    let regions = vec![RegionMapping {
+        base: 0x100_0000_0000,
+        size: 2 * 0x20_0000,
+        offset: 4 * 0x20_0000, // slots 2048..3071 — past this manifest
+        granule: 0x20_0000,
+    }];
+    assert!(resolve_fault_granule(&regions, &m, 0x100_0000_0000).is_err());
+    // Outside every region / past the manifest: fatal, never fabricated.
+    let regions = vec![RegionMapping {
+        base: 0x100_0000_0000,
+        size: 2 * 0x20_0000,
+        offset: 0,
+        granule: 0x20_0000,
+    }];
+    assert!(resolve_fault_granule(&regions, &m, 0x100_0040_0000).is_err());
+    assert!(resolve_fault_granule(&regions, &m, 0x200_0000_0000).is_err());
+}
+
+#[test]
 fn handshake_round_trips_over_a_socket() {
     let (a, b) = UnixStream::pair().expect("pair");
     let regions = vec![
-        RegionMapping { base: 0x1000, size: 0x2000, offset: 0 },
-        RegionMapping { base: 0x4000, size: 0x1000, offset: 0x2000 },
+        RegionMapping { base: 0x1000, size: 0x2000, offset: 0, granule: PAGE_SIZE },
+        RegionMapping { base: 0x4000, size: 0x1000, offset: 0x2000, granule: PAGE_SIZE },
     ];
     // Any fd rides SCM_RIGHTS; a pipe stands in for the uffd.
     let mut pipefd = [0i32; 2];
@@ -233,10 +332,10 @@ fn resolve_fault_maps_slots_zero_vs_copy() {
         m.blocks[0].page_hashes[3],
     );
     let regions = vec![
-        RegionMapping { base: 0x1000_0000, size: 3 * PAGE as u64, offset: 0 },
+        RegionMapping { base: 0x1000_0000, size: 3 * PAGE as u64, offset: 0, granule: PAGE_SIZE },
         // A second region mapping memfd page 3 elsewhere in the address
         // space (the backend's own VMA shape).
-        RegionMapping { base: 0x2000_0000, size: PAGE as u64, offset: 3 * PAGE as u64 },
+        RegionMapping { base: 0x2000_0000, size: PAGE as u64, offset: 3 * PAGE as u64, granule: PAGE_SIZE },
     ];
     assert_eq!(
         resolve_fault(&regions, &m, 0x1000_0000).expect("slot 0"),
@@ -259,7 +358,7 @@ fn resolve_fault_maps_slots_zero_vs_copy() {
     // Outside every region: fatal.
     assert!(resolve_fault(&regions, &m, 0x3000_0000).is_err());
     // Inside a region but past the manifest's page space: fatal.
-    let too_big = vec![RegionMapping { base: 0x1000_0000, size: 8 * PAGE as u64, offset: 0 }];
+    let too_big = vec![RegionMapping { base: 0x1000_0000, size: 8 * PAGE as u64, offset: 0, granule: PAGE_SIZE }];
     assert!(resolve_fault(&too_big, &m, 0x1000_0000 + 4 * PAGE as u64).is_err());
 }
 
@@ -361,7 +460,7 @@ fn dead_peer_ends_only_its_stream() {
     let fc = UnixStream::connect(&front_path).expect("fc connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: 0x1000, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: 0x1000, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         pipefd[0],
     )
     .expect("fc handshake");
@@ -373,7 +472,7 @@ fn dead_peer_ends_only_its_stream() {
     let be = UnixStream::connect(&back_path).expect("backend connect");
     send_handshake(
         &be,
-        &[RegionMapping { base: 0x8000, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: 0x8000, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         pipefd2[0],
     )
     .expect("backend handshake");
@@ -440,14 +539,14 @@ fn two_uffd_serve_from_store() {
     let fc = UnixStream::connect(&front_path).expect("fc connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: map_fc as u64, size: (npages * PAGE) as u64, offset: 0 }],
+        &[RegionMapping { base: map_fc as u64, size: (npages * PAGE) as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_fc,
     )
     .expect("fc handshake");
     let be = UnixStream::connect(&back_path).expect("backend connect");
     send_handshake(
         &be,
-        &[RegionMapping { base: map_be as u64, size: (npages * PAGE) as u64, offset: 0 }],
+        &[RegionMapping { base: map_be as u64, size: (npages * PAGE) as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_be,
     )
     .expect("backend handshake");
@@ -529,7 +628,7 @@ fn max_faults_bounds_the_serve() {
     let fc = UnixStream::connect(&front_path).expect("connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_fc,
     )
     .expect("handshake");
@@ -686,14 +785,14 @@ fn serve_fc_fetches_on_miss_and_adopts() {
     let fc = UnixStream::connect(&front_path).expect("fc connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_fc,
     )
     .expect("fc handshake");
     let be = UnixStream::connect(&back_path).expect("backend connect");
     send_handshake(
         &be,
-        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_be,
     )
     .expect("backend handshake");
@@ -815,7 +914,7 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
     let fc = UnixStream::connect(&front_path).expect("fc connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_fc,
     )
     .expect("fc handshake");
@@ -909,7 +1008,8 @@ fn fc_slot_run_bounds_and_breaks() {
         base: 0x1000_0000,
         size: 6 * PAGE as u64,
         offset: 0,
-    };
+        granule: PAGE_SIZE,
+        };
     // contiguous non-zero, broken by the zero slot at 2
     assert_eq!(fc_slot_run(&m, &region, 0, 32), 2);
     // the zero class coalesces, broken by the non-zero slot at 4
@@ -924,7 +1024,8 @@ fn fc_slot_run_bounds_and_breaks() {
         base: 0x1000_0000,
         size: 5 * PAGE as u64,
         offset: 0,
-    };
+        granule: PAGE_SIZE,
+        };
     assert_eq!(fc_slot_run(&m, &short, 4, 32), 1);
     // Never cross a block boundary: [AA, BB, zero, zero, CC] + [DD] — the
     // run from linear slot 4 stops at block b0's end even though the linear
@@ -992,6 +1093,7 @@ fn serve_fc_readahead_coalesces_extents_and_zero_runs() {
             base: map_fc as u64,
             size: 6 * PAGE as u64,
             offset: 0,
+            granule: PAGE_SIZE,
         }],
         uffd_fc,
     )
@@ -1081,6 +1183,7 @@ fn serve_fc_thint_record_on_count_termination() {
             base: map_fc as u64,
             size: 4 * PAGE as u64,
             offset: 0,
+            granule: PAGE_SIZE,
         }],
         uffd_fc,
     )
@@ -1287,14 +1390,14 @@ fn drive_two_uffd(
     let fc = UnixStream::connect(front).expect("fc connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_fc,
     )
     .expect("fc handshake");
     let be = UnixStream::connect(back).expect("backend connect");
     send_handshake(
         &be,
-        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_be,
     )
     .expect("backend handshake");
@@ -1566,7 +1669,7 @@ fn deferred_slot_serves_a_handshake_that_beat_the_assign() {
     let fc = UnixStream::connect(d.join("serve.sock")).expect("fc connect");
     send_handshake(
         &fc,
-        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_fc as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_fc,
     )
     .expect("fc handshake");
@@ -1584,7 +1687,7 @@ fn deferred_slot_serves_a_handshake_that_beat_the_assign() {
     let be = UnixStream::connect(d.join("backend.sock")).expect("backend connect");
     send_handshake(
         &be,
-        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0 }],
+        &[RegionMapping { base: map_be as u64, size: 4 * PAGE as u64, offset: 0, granule: PAGE_SIZE }],
         uffd_be,
     )
     .expect("backend handshake");

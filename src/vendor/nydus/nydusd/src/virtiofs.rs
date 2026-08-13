@@ -171,10 +171,24 @@ fn agentvfs_memserve_register(
     for region in guard.iter() {
         let base = region.as_ptr() as u64;
         let size = region.len();
-        let offset = region
+        let file_offset = region
             .file_offset()
-            .ok_or_else(|| std::io::Error::other("mem-table region without a file offset"))?
-            .start();
+            .ok_or_else(|| std::io::Error::other("mem-table region without a file offset"))?;
+        let offset = file_offset.start();
+        // The backing's page size: fstatfs the region's memfd — hugetlbfs
+        // (Firecracker huge_pages:"2M") reports its hugepage size in
+        // f_bsize. The handler fills whole granules through COPY there;
+        // reporting 4096 would make its per-page COPYs EINVAL.
+        let page_size: u64 = {
+            const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            let fd = file_offset.file().as_raw_fd();
+            if unsafe { libc::fstatfs(fd, &mut st) } == 0 && st.f_type == HUGETLBFS_MAGIC {
+                st.f_bsize as u64
+            } else {
+                4096
+            }
+        };
         let mut reg = UffdioRegister {
             range_start: base,
             range_len: size,
@@ -184,10 +198,12 @@ fn agentvfs_memserve_register(
         if unsafe { libc::ioctl(uffd.as_raw_fd(), AGENTVFS_UFFDIO_REGISTER, &mut reg) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // Bit positions of _UFFDIO_COPY(3) and _UFFDIO_ZEROPAGE(4).
-        if reg.ioctls & 0b11000 != 0b11000 {
+        // Bit position of _UFFDIO_COPY(3). ZEROPAGE(4) is NOT required:
+        // hugetlbfs ranges don't offer it (the handler's granule fills
+        // push zeros through COPY); shmem/anon offers both anyway.
+        if reg.ioctls & 0b1000 == 0 {
             return Err(std::io::Error::other(format!(
-                "uffd range {base:#x}+{size:#x} lacks COPY+ZEROPAGE (ioctls {:#x})",
+                "uffd range {base:#x}+{size:#x} lacks COPY (ioctls {:#x})",
                 reg.ioctls
             )));
         }
@@ -197,7 +213,8 @@ fn agentvfs_memserve_register(
         // The Firecracker GuestRegionUffdMapping field names — the shape
         // the handler parses for both peers.
         json.push_str(&format!(
-            "{{\"base_host_virt_addr\":{base},\"size\":{size},\"offset\":{offset},\"page_size\":4096,\"page_size_kib\":4}}"
+            "{{\"base_host_virt_addr\":{base},\"size\":{size},\"offset\":{offset},\"page_size\":{page_size},\"page_size_kib\":{}}}",
+            page_size / 1024
         ));
         nregions += 1;
     }

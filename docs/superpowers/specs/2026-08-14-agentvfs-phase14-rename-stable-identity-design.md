@@ -87,18 +87,25 @@ docs/explore.md; plain files become single-member groups.
 
 ```rust
 pub enum NodeKey {
-    Base(u64),        // RAFS inode number (rename-proof already)
-    Overlay(Hash),    // the entry's inode id (birth id or group-propagated)
+    Base(u64),           // RAFS inode number (rename-proof already)
+    Overlay(Hash),       // the entry's inode id (birth id)
+    OverlayShared(Hash), // same id, carried by ≥2 live entries (hardlink group)
 }
 ```
 
-`Overlay(Vec<u8>)` (path-keyed) and `OverlayGroup(Hash)` are both deleted;
-group members are plain `Overlay(id)` sharing one id. Sites that today
-branch on `OverlayGroup` (`sever_node` survivor handling, `create`-over-
-member truncate propagation, generation bumps after group writes) match on
-the shared id instead — semantics unchanged. `rename_entry_with_store`'s
-sibling-rename no-op (POSIX: renaming a hardlink over its own group sibling
-succeeds without removing either path) now compares tag-4 ids.
+`Overlay(Vec<u8>)` (path-keyed) and `OverlayGroup(Hash)` are deleted; group
+members share one id by `link()` propagation. `OverlayShared` is an
+implementation refinement beyond the spec sketch: since every entry now
+carries an id, the block alone no longer discriminates groups from plain
+files — and `sever_node`'s survivor handling plus `overlay_stat`'s nlink
+early-return both need that discrimination without an O(tree) scan. The
+`agentvfs.shared` reserved xattr mirrors membership in the block (set at
+`link()` on every member, cleared from the last survivor), and the key
+variant mirrors it in the table; both flip only inside the identity-lock
+section, and the id VALUE never changes. Sites that branched on
+`OverlayGroup` (sever survivor scan, create-over-member truncate,
+generation bumps) match `OverlayShared` instead — semantics unchanged.
+`rename_entry_with_store`'s sibling-rename no-op compares tag-4 ids.
 
 ### 3. Concurrency protocol (the actual race fix)
 
@@ -154,19 +161,23 @@ here is unchanged by it.
   like every prior format step).
 - **AVT2 tree bodies**: UNCHANGED — entries carry attrs by hash; the id
   rides the side-table, not the tree body.
-- **Fork StateBlob**: `STATE_BLOB_VERSION` → 3. Pre-v3 blobs fail decode or
-  the version check (both `InvalidData`, loud). All gated fork/restore flows
-  are same-binary; cross-version fork blobs were never a supported surface.
-- **v2 store migration**: first v3 mount of a v2 root walks the rebuilt
-  live tree once, before serving: entries with a tag-3 `link_group` keep
-  the gid AS their inode id (it is already a unique opaque group id — group
-  migration is free); entries without mint `blake3(domain || entry.hash ||
-  path)`; entries with no attrs block gain one carrying just the id.
-  Rewritten blocks land in the delta and persist at the first commit.
-  Deterministic, O(tree) once per old store. Post-migration invariant:
-  every overlay entry carries a block with an id — `child_identity` fails
-  LOUDLY (EIO, corruption class) on a missing id rather than falling back to
-  path keys.
+- **Fork StateBlob**: `STATE_BLOB_VERSION` 1 → 2. Pre-v2 blobs fail decode
+  or the version check (both `InvalidData`, loud — a 32-byte path key could
+  otherwise deserialize as a Hash). All gated fork/restore flows are
+  same-binary; cross-version fork blobs were never a supported surface.
+- **v2 store migration**: first v3 mount of a store lacking the `format`
+  marker walks the rebuilt live tree once, before serving: entries with a
+  tag-3 `link_group` keep the gid AS their inode id (it is already a unique
+  opaque group id — group migration is free); entries without mint
+  `blake3(domain || entry.hash || path)`; ids shared by ≥2 live entries
+  gain the `agentvfs.shared` marker; entries with no attrs block gain one
+  carrying just the id. Rewritten blocks land in the delta and persist at
+  the first commit; the marker (`format` = "3\n") is written after a clean
+  walk so later mounts skip the pass. Deterministic, O(tree) once per old
+  store. Post-migration invariant: every overlay entry carries a block with
+  an id — `child_identity` fails LOUDLY (EIO, corruption class) on a
+  missing id rather than falling back to path keys. Rolling back to a
+  pre-migration root is unsupported (same loud failure).
 - **C++ desktop stack**: shares none of this code; its own inode/attr
   coherence is the separate, recorded audit (§4d residual hazards).
 

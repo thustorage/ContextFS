@@ -198,10 +198,14 @@ pub fn ingest_v1(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
 ///   entry's attrs block.
 /// - **Hardlinks**: track every non-directory inode by `(dev,ino)`. When the key
 ///   repeats, the first path's complete entry (kind/hash/mode/uid/gid/attrs) is
-///   cloned and content/metadata is not re-read. AFTER the walk, every group
-///   with >1 member and the first lstat's `st_nlink > 1` receives a deterministic
-///   `link_group`, merged into the canonical attrs block and shared by all
-///   members. No member pathname is re-statted during finalization.
+///   cloned and content/metadata is not re-read. Phase 14: every entry's attrs
+///   block carries a minted inode id (deterministic: content hash + creation
+///   path), so the cloned members share the canonical path's id from the
+///   start. AFTER the walk, every group with >1 member and the first lstat's
+///   `st_nlink > 1` has the `agentvfs.shared` marker merged into the canonical
+///   attrs block and re-published for all members — that's all the runtime
+///   group scans discriminate on. No member pathname is re-statted during
+///   finalization.
 /// - **Symlinks**: target → blob, plus uid/gid.
 /// - **Directories**: `{Tree, ZERO_HASH, mode, uid, gid, attrs-from-xattrs}`.
 /// - **Device nodes** (`S_IFCHR`/`S_IFBLK`): kind `Device`, hash `ZERO_HASH`,
@@ -241,19 +245,29 @@ fn finalize_hardlink_groups(
             continue;
         }
 
-        let gid = crate::attrs::derive_link_group_id(&inode.entry.hash, &inode.members);
-        // Merge link_group into the canonical first entry's attrs once, then
-        // publish the exact same metadata for every member. This preserves
-        // xattrs/device numbers and makes the group inode-consistent.
+        // Phase 14: the canonical entry already carries the group's inode id
+        // (minted at ingest from content + first path, cloned to every
+        // member). Finalization adds only the `agentvfs.shared` marker so the
+        // runtime group scans can discriminate members from plain files.
         let mut block = match inode.entry.attrs {
             Some(h) => crate::attrs::read_attrs_block(store, &h)?,
             None => AttrsBlock {
                 xattrs: vec![],
                 device: None,
-                link_group: None,
+                inode_id: None,
             },
         };
-        block.link_group = Some(gid);
+        if block.inode_id.is_none() {
+            block.inode_id =
+                Some(crate::attrs::derive_inode_id(&inode.entry.hash, &inode.members[0]));
+        }
+        if !block
+            .xattrs
+            .iter()
+            .any(|(n, _)| n.as_slice() == crate::attrs::XATTR_SHARED)
+        {
+            block.xattrs.push((crate::attrs::XATTR_SHARED.to_vec(), vec![]));
+        }
         let new_attrs = write_attrs_block(store, &block)?;
         let linked_entry = Entry {
             attrs: Some(new_attrs),
@@ -311,7 +325,7 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
             };
 
             if type_bits == 0o040000 {
-                let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v))?;
+                let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v)?;
                 wt.insert_source(&child_v, entry_for(EntryKind::Tree, ZERO_HASH, attrs));
                 queue.push_back(child_v);
                 continue;
@@ -329,7 +343,7 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
                     // paths to this inode clone the complete entry above.
                     let data = std::fs::read(entry.path())?;
                     let h = store.write_blob(&data)?;
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v))?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &h, &child_v)?;
                     entry_for(EntryKind::Blob, h, attrs)
                 }
                 0o120000 => {
@@ -337,7 +351,7 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
                     // it for hardlinked symlink paths.
                     let target = std::fs::read_link(entry.path())?;
                     let h = store.write_blob(target.as_os_str().as_bytes())?;
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v))?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &h, &child_v)?;
                     entry_for(EntryKind::Symlink, h, attrs)
                 }
                 0o020000 | 0o060000 => {
@@ -347,17 +361,18 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
                     let minor = dev_minor(st.rdev());
                     let mut xb = build_attrs_block_only(&abspath_of_child(source_root, &child_v))?;
                     xb.device = Some((major, minor));
+                    xb.inode_id = Some(crate::attrs::derive_inode_id(&ZERO_HASH, &child_v));
                     let attrs = Some(write_attrs_block(store, &xb)?);
                     entry_for(EntryKind::Device, ZERO_HASH, attrs)
                 }
                 0o010000 => {
                     // FIFO: kind Fifo, ZERO_HASH, no device record (xattrs only).
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v))?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v)?;
                     entry_for(EntryKind::Fifo, ZERO_HASH, attrs)
                 }
                 0o140000 => {
                     // socket: kind Socket, ZERO_HASH, no device record.
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v))?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v)?;
                     entry_for(EntryKind::Socket, ZERO_HASH, attrs)
                 }
                 _ => {
@@ -421,15 +436,13 @@ fn build_child_vpath(vpath: &[u8], name_b: &[u8]) -> Vec<u8> {
 }
 
 /// Reads xattrs of `path` (raw libc `llistxattr` + `lgetxattr`, NOT following
-/// symlinks) into an `AttrsBlock` carrying ONLY the xattrs (no device, no
-/// link_group). Returns `None` when the path has no xattrs (so no empty block is
-/// written for xattr-less entries — directories and FIFOs stay attrs-free unless
-/// they actually carry xattrs).
-fn build_attrs(store: &ObjectStore, path: &Path) -> Result<Option<Hash>> {
-    let block = build_attrs_block_only(path)?;
-    if block.xattrs.is_empty() {
-        return Ok(None);
-    }
+/// symlinks) into an `AttrsBlock` and mints the entry's Phase 14 inode id
+/// (frozen derivation inputs: content hash + creation path — deterministic
+/// across identical ingests, invariant under later renames). Every ingested
+/// entry carries a block, so this always returns `Some`.
+fn build_attrs(store: &ObjectStore, path: &Path, content_hash: &Hash, vpath: &[u8]) -> Result<Option<Hash>> {
+    let mut block = build_attrs_block_only(path)?;
+    block.inode_id = Some(crate::attrs::derive_inode_id(content_hash, vpath));
     Ok(Some(write_attrs_block(store, &block)?))
 }
 
@@ -438,7 +451,7 @@ fn build_attrs_block_only(path: &Path) -> Result<AttrsBlock> {
     Ok(AttrsBlock {
         xattrs: read_xattrs(path)?,
         device: None,
-        link_group: None,
+        inode_id: None,
     })
 }
 
@@ -732,33 +745,41 @@ mod tests {
         assert_eq!(git.hash, grp.hash);
         assert_eq!(git.attrs, grp.attrs);
         assert_eq!(git, gup);
-        let gid = crate::attrs::read_link_group(&s, &git)
+        let gid = crate::attrs::read_inode_id(&s, &git)
             .unwrap()
             .expect("group id");
-        assert_eq!(crate::attrs::read_link_group(&s, &grp).unwrap(), Some(gid));
+        assert_eq!(crate::attrs::read_inode_id(&s, &grp).unwrap(), Some(gid));
         assert_eq!(
             crate::working_tree::link_count(&wt, &s, b"/usr/bin/git").unwrap(),
             3
         );
-        // group id is the derived one (deterministic across ingests)
-        let expect = crate::attrs::derive_link_group_id(
-            &git.hash,
-            &[
-                b"/usr/bin/git".to_vec(),
-                b"/usr/bin/git-receive-pack".to_vec(),
-                b"/usr/bin/git-upload-pack".to_vec(),
-            ],
+        // Phase 14: the group id is the canonical (first-walked) member's
+        // minted inode id — one of the member paths' derivations
+        let members: &[&[u8]] = &[b"/usr/bin/git", b"/usr/bin/git-receive-pack", b"/usr/bin/git-upload-pack"];
+        assert!(
+            members
+                .iter()
+                .any(|m| crate::attrs::derive_inode_id(&git.hash, m) == gid),
+            "group id must be a member's minted inode id"
         );
-        assert_eq!(gid, expect);
-        // xattr survived into the same attrs block
+        // the block carries the shared marker (group scan discrimination)
         let ab = crate::attrs::read_attrs_block(&s, &git.attrs.unwrap()).unwrap();
+        assert!(crate::attrs::attrs_shared(&ab));
+        // xattr survived into the same attrs block
         assert!(ab
             .xattrs
             .iter()
             .any(|(n, v)| n == b"user.test" && v == b"v"));
-        // solo file has no group
+        // solo file carries an id but NO shared marker (never scans)
+        let solo_block = crate::attrs::read_attrs_block(
+            &s,
+            &wt.lookup(b"/solo").unwrap().attrs.unwrap(),
+        )
+        .unwrap();
+        assert!(solo_block.inode_id.is_some());
+        assert!(!crate::attrs::attrs_shared(&solo_block));
         assert!(
-            crate::attrs::read_link_group(&s, &wt.lookup(b"/solo").unwrap())
+            crate::attrs::read_shared_id(&s, &wt.lookup(b"/solo").unwrap())
                 .unwrap()
                 .is_none()
         );
@@ -804,10 +825,10 @@ mod tests {
                 ea, eb,
                 "all inode metadata must be cloned from the first path"
             );
-            let gid = crate::attrs::read_link_group(&s, &ea)
+            let gid = crate::attrs::read_inode_id(&s, &ea)
                 .unwrap()
                 .expect("non-directory hardlink group");
-            assert_eq!(crate::attrs::read_link_group(&s, &eb).unwrap(), Some(gid));
+            assert_eq!(crate::attrs::read_inode_id(&s, &eb).unwrap(), Some(gid));
             assert_eq!(crate::working_tree::link_count(&wt, &s, a).unwrap(), 2);
         }
         let symlink = wt.lookup(b"/syma").unwrap();
@@ -822,7 +843,7 @@ mod tests {
             &AttrsBlock {
                 xattrs: vec![(b"user.test".to_vec(), b"v".to_vec())],
                 device: Some((1, 3)),
-                link_group: None,
+                inode_id: None,
             },
         )
         .unwrap();
@@ -860,8 +881,14 @@ mod tests {
         assert_eq!((a.mode, a.uid, a.gid), (0o020600, 123, 456));
         let block = crate::attrs::read_attrs_block(&s, &a.attrs.unwrap()).unwrap();
         assert_eq!(block.device, Some((1, 3)));
-        assert_eq!(block.xattrs, vec![(b"user.test".to_vec(), b"v".to_vec())]);
-        assert!(block.link_group.is_some());
+        assert!(block
+            .xattrs
+            .iter()
+            .any(|(n, v)| n == b"user.test" && v == b"v"));
+        // Phase 14: an id was minted (from the canonical member) and the
+        // shared marker added — that's what finalization writes now
+        assert!(block.inode_id.is_some());
+        assert!(crate::attrs::attrs_shared(&block));
     }
 
     #[test]

@@ -72,7 +72,7 @@ use nydus_storage::device::{BlobChunkInfo, BlobDevice, BlobPrefetchRequest};
 use nydus_utils::{round_down, round_up};
 use serde::{Deserialize, Serialize};
 
-use crate::attrs::{read_attrs_block, read_link_group, write_attrs_block, AttrsBlock};
+use crate::attrs::{attrs_shared, read_attrs_block, read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED};
 use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, InodeTable, Node, NodeKey};
@@ -190,6 +190,7 @@ fn is_reserved_xattr(name: &[u8]) -> bool {
         || name == XATTR_MTIME
         || name == XATTR_OPAQUE
         || name == XATTR_VIRTUAL
+        || name == XATTR_SHARED
 }
 
 // ---------------------------------------------------------------------------
@@ -289,15 +290,7 @@ fn empty_attrs() -> AttrsBlock {
     AttrsBlock {
         xattrs: vec![],
         device: None,
-        link_group: None,
-    }
-}
-
-fn clone_attrs(block: &AttrsBlock) -> AttrsBlock {
-    AttrsBlock {
-        xattrs: block.xattrs.clone(),
-        device: block.device,
-        link_group: block.link_group,
+        inode_id: None,
     }
 }
 
@@ -587,7 +580,7 @@ impl HandleTable {
 /// Magic prefix of the `AgentVfs::save_state` blob.
 const STATE_BLOB_MAGIC: &[u8; 8] = b"AVFSST01";
 /// The only blob layout version so far.
-const STATE_BLOB_VERSION: u32 = 1;
+const STATE_BLOB_VERSION: u32 = 2;
 
 /// The minimal faithful AgentVfs state (Phase 6 spec): the mounted branch
 /// and its committed root, the inode table VERBATIM (generations restored
@@ -876,6 +869,15 @@ pub struct AgentVfs {
     /// backend-req channel (whichever arrives last triggers the re-map —
     /// see `restore_dax_mappings`).
     pending_dax_restore: Mutex<Vec<DaxMapRec>>,
+    /// Phase 14 identity lock: serializes mutation critical sections
+    /// (WorkingTree publish + identity-table transitions) against the
+    /// revalidation pass of every resolve, so no interleaving mints a
+    /// duplicate nodeid for one file (the multi-worker race; single-queue
+    /// configs were serialized anyway). Lock order: identity → table →
+    /// WorkingTree → ObjectStore. The control mutex (Phase 5/6) never nests
+    /// with it: control-plane tree swaps are absorbed by the resolve
+    /// revalidation like any other divergence.
+    identity: Mutex<()>,
 }
 
 enum ChildKind {
@@ -884,6 +886,136 @@ enum ChildKind {
     // loaded, so `dir_snapshot` does not re-load it per base child.
     Base { ino: u64, mode: u32 },
     Hidden,
+}
+
+/// Phase 14 store migration: a pre-v3 store (no `format` marker at the store
+/// root) gets its inode ids minted wholesale at mount, before serving.
+/// Entries with a legacy tag-3 link-group id keep it (the decoder aliases it
+/// into `inode_id`); entries without an id mint
+/// `derive_inode_id(content_hash, path)`; ids shared by ≥2 live entries (a
+/// hardlink group) gain the `agentvfs.shared` marker. Rewritten blocks land
+/// in the WorkingTree delta and persist at the first commit. The marker
+/// (`format` = "3\n") is written after a clean walk, so later mounts skip
+/// the pass. Rolling back to a PRE-migration root afterwards is unsupported
+/// (id-less entries fail resolution loudly, EIO) — rollback targets in all
+/// gated flows are recorded after the mount, hence post-migration.
+fn migrate_store_v3(
+    store: &Arc<ObjectStore>,
+    wt: &WorkingTree,
+    store_root: &Path,
+) -> io::Result<()> {
+    let marker = store_root.join("format");
+    if marker.exists() {
+        return Ok(());
+    }
+    // Collect the live entries first (for_each holds the tree lock for the
+    // whole walk; upserts happen in the second pass).
+    let mut entries: Vec<(Vec<u8>, WtEntry, Option<Hash>)> = Vec::new();
+    let mut id_counts: std::collections::HashMap<Hash, usize> = std::collections::HashMap::new();
+    let mut walk_err = None;
+    wt.for_each(&mut |p, e| {
+        if walk_err.is_some() {
+            return;
+        }
+        match read_inode_id(store, e) {
+            Ok(id) => {
+                if let Some(id) = id {
+                    *id_counts.entry(id).or_insert(0) += 1;
+                }
+                entries.push((p.to_vec(), *e, id));
+            }
+            Err(e) => walk_err = Some(e),
+        }
+    });
+    if let Some(e) = walk_err {
+        return Err(map_cas(e));
+    }
+    let mut migrated = 0usize;
+    for (path, e, id) in entries {
+        let id = match id {
+            Some(id) => id,
+            None => crate::attrs::derive_inode_id(&e.hash, &path),
+        };
+        let shared = id_counts.get(&id).copied().unwrap_or(0) > 1;
+        let mut block = match e.attrs {
+            Some(h) => read_attrs_block(store, &h).map_err(map_cas)?,
+            None => empty_attrs(),
+        };
+        let needs_id = block.inode_id != Some(id);
+        let needs_marker = shared && !attrs_shared(&block);
+        if !needs_id && !needs_marker {
+            continue;
+        }
+        block.inode_id = Some(id);
+        if needs_marker {
+            block.xattrs.push((XATTR_SHARED.to_vec(), vec![]));
+        }
+        let new_attrs = write_attrs_block(store, &block).map_err(map_cas)?;
+        wt.upsert(
+            &path,
+            WtEntry {
+                attrs: Some(new_attrs),
+                ..e
+            },
+        );
+        migrated += 1;
+    }
+    if migrated > 0 {
+        eprintln!("agentvfs: store migration to format v3: {migrated} entries received inode ids");
+    }
+    std::fs::write(&marker, b"3\n")?;
+    Ok(())
+}
+
+/// Outcome of one `dir_snapshot` probe child (Phase 14): the identity data
+/// derived unlocked (attrs blocks already read), so the locked pass only
+/// re-walks map entries and allocates.
+enum DirProbe {
+    Overlay {
+        e: WtEntry,
+        key: NodeKey,
+        rafs_path: Vec<u8>,
+        backing: Backing,
+        mode: u32,
+    },
+    Base {
+        ino: u64,
+        mode: u32,
+    },
+    /// A tombstone in the WorkingTree child set (shadows a base namesake).
+    Hidden,
+}
+
+/// Outcome of an unlocked resolution probe (Phase 14 protocol): the
+/// identity-relevant facts plus the WorkingTree entry they were derived
+/// from, so the locked revalidation can confirm nothing moved (Entry
+/// equality covers kind/content/attrs-hash — a setattr, copy-up, or
+/// link-marker flip all diverge and force a re-probe).
+enum ResolveProbe {
+    /// Live WorkingTree entry: key/rafs_path/backing derived from its attrs
+    /// block at probe time (already read — no IO in the locked section).
+    Overlay {
+        e: WtEntry,
+        key: NodeKey,
+        rafs_path: Vec<u8>,
+        backing: Backing,
+    },
+    /// Base image child (no WorkingTree entry, non-opaque parent).
+    Base { ino: u64 },
+    /// Tombstone, opaque parent, or no such child anywhere.
+    Absent,
+}
+
+/// Outcome of an identity-section revalidation (`recheck_node`): does
+/// `path` still name the file the op resolved?
+enum Recheck {
+    /// Yes — still base-backed (no WorkingTree entry, image still resolves).
+    Base,
+    /// Yes — the live overlay entry (returned for sever snapshots).
+    Overlay(WtEntry),
+    /// No — a rename, delete, recreate, or sever landed since the probe;
+    /// the op linearizes after it and fails ENOENT.
+    Gone,
 }
 
 impl AgentVfs {
@@ -924,6 +1056,7 @@ impl AgentVfs {
             Some(root) => rebuild_working_tree(&root, &store, &wt).map_err(map_cas)?,
             None => wt.set_base(BTreeMap::new()),
         }
+        migrate_store_v3(&store, &wt, Path::new(&cfg.store))?;
 
         rafs_cfg.internal.set_blob_accessible(true);
         let (sb, _reader) =
@@ -985,6 +1118,7 @@ impl AgentVfs {
             blobcache_work_dir,
             dax_maps: Mutex::new(BTreeMap::new()),
             pending_dax_restore: Mutex::new(Vec::new()),
+            identity: Mutex::new(()),
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
         Ok(fs)
@@ -1437,6 +1571,54 @@ impl AgentVfs {
         self.handles.lock().expect("HandleTable mutex poisoned")
     }
 
+    fn identity_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.identity.lock().expect("identity mutex poisoned")
+    }
+
+    /// Identity-section revalidation (Phase 14): does `path` still name the
+    /// file `node` resolved as? Publishers call this inside the identity
+    /// lock before severing or moving, so an op racing a rename linearizes
+    /// after it (ENOENT) instead of severing a file that moved away — the
+    /// rename-vs-op aliasing the multi-worker protocol forbids.
+    fn recheck_node(&self, node: &Node, path: &[u8], rafs_path: &[u8]) -> io::Result<Recheck> {
+        let fresh = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
+        if fresh.deleted {
+            return Ok(Recheck::Gone);
+        }
+        let cur = self.wt.lookup_raw(path);
+        match (&fresh.key, cur) {
+            (NodeKey::Base(_), cur) => {
+                // Still base-backed iff no REAL entry shadows the path. A
+                // synthesized virtual ancestor dir (ensure_ancestors) is
+                // transparent to identity — the child_identity rule — so the
+                // base twin keeps resolving beneath it; anything else (real
+                // entry, tombstone) means the path moved on.
+                let transparent = match cur {
+                    None => true,
+                    Some(e) if e.kind == EntryKind::Tree => {
+                        let block = self.read_attrs_opt(&e)?;
+                        attrs_virtual(&block) && attrs_base_prefix(&block).is_none()
+                    }
+                    _ => false,
+                };
+                if transparent && self.rafs_has(rafs_path) {
+                    Ok(Recheck::Base)
+                } else {
+                    Ok(Recheck::Gone)
+                }
+            }
+            (NodeKey::Overlay(id) | NodeKey::OverlayShared(id), Some(e))
+                if e.kind != EntryKind::Deleted =>
+            {
+                match read_inode_id(&self.store, &e).map_err(map_cas)? {
+                    Some(eid) if eid == *id => Ok(Recheck::Overlay(e)),
+                    _ => Ok(Recheck::Gone),
+                }
+            }
+            _ => Ok(Recheck::Gone),
+        }
+    }
+
     // -- resolution --------------------------------------------------------
 
     /// Identity (table key, rafs_path, backing) for a child resolved through
@@ -1484,13 +1666,23 @@ impl AgentVfs {
                 Err(_) => {} // no base twin: a genuine overlay dir
             }
         }
-        let key = if e.kind == EntryKind::Tree {
-            NodeKey::Overlay(child_path.to_vec())
+        // Phase 14: identity comes from the entry's inode id (attrs tag 4) —
+        // invariant under rename. A missing id is store corruption (every
+        // non-transparent overlay entry carries one post-migration); fail
+        // loudly, never fall back to path keys.
+        let id = block.inode_id.ok_or_else(|| {
+            eprintln!(
+                "agentvfs: overlay entry without inode id: {} (unmigrated v2 store?)",
+                String::from_utf8_lossy(child_path)
+            );
+            io_err(libc::EIO)
+        })?;
+        // The shared marker (agentvfs.shared) mirrors hardlink membership so
+        // sever/nlink can discriminate groups without a tree scan.
+        let key = if attrs_shared(block) {
+            NodeKey::OverlayShared(id)
         } else {
-            match block.link_group {
-                Some(g) => NodeKey::OverlayGroup(g),
-                None => NodeKey::Overlay(child_path.to_vec()),
-            }
+            NodeKey::Overlay(id)
         };
         // A renamed base directory anchors its RAFS-side location in the
         // attrs block so the fallback survives node eviction.
@@ -1501,51 +1693,136 @@ impl AgentVfs {
         };
         Ok((key, rafs_path, Backing::Overlay))
     }
-
-    /// Full resolution of `(parent nodeid, name)` to a node:
-    /// WorkingTree delta/base (tombstone -> ENOENT) then RafsSuper at the
-    /// parent's `rafs_path` (the base-prefix rule). `take_ref` adds one
-    /// kernel lookup ref to the returned node.
-    fn resolve_node(&self, parent: u64, name: &[u8], take_ref: bool) -> io::Result<Node> {
-        check_name(name)?;
+    /// Unlocked resolution probe (Phase 14): WorkingTree delta/base
+    /// (tombstone -> Absent) then RafsSuper at the parent's `rafs_path` (the
+    /// base-prefix rule). All IO happens here; the locked revalidation in
+    /// `resolve_node` only re-runs map lookups and compares.
+    fn probe_child(&self, parent: u64, name: &[u8]) -> io::Result<ResolveProbe> {
         let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
         if pnode.deleted {
-            return Err(io_err(libc::ENOENT));
+            return Ok(ResolveProbe::Absent); // the locked pass returns ENOENT
         }
         if !self.is_dir_node(&pnode)? {
             return Err(io_err(libc::ENOTDIR));
         }
         let child_path = join_path(&pnode.path, name);
         let child_rafs_path = join_path(&pnode.rafs_path, name);
-
         // 1+2. WorkingTree delta -> base map (lookup_raw keeps whiteouts).
         if let Some(e) = self.wt.lookup_raw(&child_path) {
             if e.kind == EntryKind::Deleted {
-                return Err(io_err(libc::ENOENT));
+                return Ok(ResolveProbe::Absent);
             }
             let block = self.read_attrs_opt(&e)?;
             let (key, rafs_path, backing) =
                 self.child_identity(&child_path, &child_rafs_path, &e, &block)?;
-            let (node, _) =
-                self.table
-                    .get_or_alloc(key, &child_path, &rafs_path, backing, take_ref)?;
-            return Ok(node);
+            return Ok(ResolveProbe::Overlay {
+                e,
+                key,
+                rafs_path,
+                backing,
+            });
         }
-
         // 3. RafsSuper at the base path. Opaque dirs (mkdir over a base dir)
         // suppress the fallback entirely.
         if self.node_is_opaque(&pnode)? {
-            return Err(io_err(libc::ENOENT));
+            return Ok(ResolveProbe::Absent);
         }
-        let rafs_ino = self.rafs_ino_at(&child_rafs_path)?;
-        let (node, _) = self.table.get_or_alloc(
-            NodeKey::Base(rafs_ino),
-            &child_path,
-            &child_rafs_path,
-            Backing::Base(rafs_ino),
-            take_ref,
-        )?;
-        Ok(node)
+        match self.rafs_ino_at(&child_rafs_path) {
+            Ok(ino) => Ok(ResolveProbe::Base { ino }),
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => Err(e),
+            Err(_) => Ok(ResolveProbe::Absent),
+        }
+    }
+
+    /// Locked-section absence check (Phase 14): is `path` still unresolvable
+    /// — tombstone, opaque parent, or no base child? Used by `resolve_node`'s
+    /// Absent revalidation and by create-family probes.
+    fn absent_still(&self, pnode: &Node, path: &[u8], rafs_path: &[u8]) -> io::Result<bool> {
+        match self.wt.lookup_raw(path) {
+            Some(cur) => Ok(cur.kind == EntryKind::Deleted),
+            None => {
+                if self.node_is_opaque(pnode)? {
+                    return Ok(true);
+                }
+                match self.rafs_ino_at(rafs_path) {
+                    Ok(_) => Ok(false), // base child present
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => Err(e),
+                    Err(_) => Ok(true),
+                }
+            }
+        }
+    }
+
+    /// Full resolution of `(parent nodeid, name)` to a node (Phase 14
+    /// probe/revalidation protocol): the probe runs unlocked (all IO); the
+    /// identity-lock section then re-validates that the tree still matches
+    /// the probe and get-or-allocates. Publishers hold the same lock across
+    /// their WorkingTree publish + identity-table transitions, so every
+    /// resolve linearizes wholly before or after any mutation — no
+    /// interleaving mints a duplicate nodeid for one file. `take_ref` adds
+    /// one kernel lookup ref to the returned node.
+    fn resolve_node(&self, parent: u64, name: &[u8], take_ref: bool) -> io::Result<Node> {
+        check_name(name)?;
+        let mut probe = self.probe_child(parent, name)?;
+        loop {
+            let pnode;
+            {
+                let _g = self.identity_lock();
+                // Re-fetch the parent under the lock: a rename re-points
+                // paths inside its own critical section, and the
+                // revalidation must compare against the post-rename tree.
+                pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+                if pnode.deleted {
+                    return Err(io_err(libc::ENOENT));
+                }
+                let child_path = join_path(&pnode.path, name);
+                let child_rafs_path = join_path(&pnode.rafs_path, name);
+                match &probe {
+                    ResolveProbe::Overlay {
+                        e,
+                        key,
+                        rafs_path,
+                        backing,
+                    } => {
+                        if let Some(cur) = self.wt.lookup_raw(&child_path) {
+                            if cur == *e {
+                                let (node, _) = self.table.get_or_alloc(
+                                    key.clone(),
+                                    &child_path,
+                                    rafs_path,
+                                    *backing,
+                                    take_ref,
+                                )?;
+                                return Ok(node);
+                            }
+                        }
+                    }
+                    ResolveProbe::Base { ino } => {
+                        if self.wt.lookup_raw(&child_path).is_none()
+                            && !self.node_is_opaque(&pnode)?
+                            && self.rafs_ino_at(&child_rafs_path).ok() == Some(*ino)
+                        {
+                            let (node, _) = self.table.get_or_alloc(
+                                NodeKey::Base(*ino),
+                                &child_path,
+                                &child_rafs_path,
+                                Backing::Base(*ino),
+                                take_ref,
+                            )?;
+                            return Ok(node);
+                        }
+                    }
+                    ResolveProbe::Absent => {
+                        if self.absent_still(&pnode, &child_path, &child_rafs_path)? {
+                            return Err(io_err(libc::ENOENT));
+                        }
+                    }
+                }
+            }
+            // Diverged between probe and lock (a publisher's section landed):
+            // re-probe with fresh state and retry.
+            probe = self.probe_child(parent, name)?;
+        }
     }
 
     /// RAFS inode number at a base path, or ENOENT. `ino_from_path` reports
@@ -1629,6 +1906,12 @@ impl AgentVfs {
             };
             let mut block = empty_attrs();
             set_reserved(&mut block, XATTR_VIRTUAL, b"");
+            // Phase 14: synthesized dirs carry a minted inode id too — a
+            // genuine overlay ancestor (no base twin) resolves by it, and
+            // re-synthesis after a rollback re-derives the SAME id (the
+            // inputs are frozen: ZERO_HASH + path), so the surviving node
+            // is reused and st_ino stays stable across the swap.
+            block.inode_id = Some(crate::attrs::derive_inode_id(&ZERO_HASH, &anc));
             let attrs = self.write_attrs_opt(&block)?;
             self.wt.upsert(
                 &anc,
@@ -1700,9 +1983,10 @@ impl AgentVfs {
     }
 
     /// Write an attrs block, or return `None` when it carries nothing (the
-    /// v1-compatible "no side-table" state).
+    /// v1-compatible "no side-table" state). Post-Phase-14 every overlay
+    /// entry carries an inode id, so overlay blocks always write.
     fn write_attrs_opt(&self, block: &AttrsBlock) -> io::Result<Option<Hash>> {
-        if block.xattrs.is_empty() && block.device.is_none() && block.link_group.is_none() {
+        if block.xattrs.is_empty() && block.device.is_none() && block.inode_id.is_none() {
             return Ok(None);
         }
         write_attrs_block(&self.store, block)
@@ -1746,7 +2030,7 @@ impl AgentVfs {
         let nlink = if e.kind == EntryKind::Tree {
             2u64
         } else if node.deleted {
-            match block.link_group {
+            match block.inode_id.filter(|_| attrs_shared(&block)) {
                 Some(g) => self.group_member_paths(g)?.len().max(1) as u64,
                 None => 1,
             }
@@ -2031,24 +2315,51 @@ impl AgentVfs {
             block.device = Some((gnu_dev_major(rdev), gnu_dev_minor(rdev)));
         }
         set_attrs_mtime(&mut block, attr.mtime as i64, attr.mtimensec);
+        // Phase 14: mint the inode id BEFORE publishing — the derivation
+        // inputs (copied content + the entry's current path) are frozen at
+        // mint time, so the id is invariant under later renames.
+        let id = crate::attrs::derive_inode_id(&hash, &node.path);
+        block.inode_id = Some(id);
         let attrs = self.write_attrs_opt(&block)?;
-        self.wt.upsert(
-            &node.path,
-            WtEntry {
-                kind,
-                hash,
-                mode: attr.mode,
-                uid: attr.uid,
-                gid: attr.gid,
-                attrs,
-            },
-        );
+        let entry = WtEntry {
+            kind,
+            hash,
+            mode: attr.mode,
+            uid: attr.uid,
+            gid: attr.gid,
+            attrs,
+        };
+        {
+            // Identity critical section (Phase 14): WorkingTree publish +
+            // backing flip + re-key under the identity lock, so a racing
+            // resolve linearizes wholly before (Base hit) or after
+            // (Overlay(id) hit) — never a duplicate nodeid.
+            let _g = self.identity_lock();
+            // Re-check occupancy inside the section (the probe's verdict
+            // may be stale): a real entry at the path must not be
+            // recreated/overwritten through a stale nodeid. A virtual dir
+            // entry is fair game: replacing it IS the materialization.
+            if let Some(existing) = self.wt.lookup_raw(&node.path) {
+                let virtual_dir = existing.kind == EntryKind::Tree
+                    && attrs_virtual(&self.read_attrs_opt(&existing)?);
+                if !virtual_dir {
+                    return Ok(());
+                }
+            }
+            // The node itself may have been severed since the probe.
+            if self.table.get(node.id).map(|n| n.deleted).unwrap_or(true) {
+                return Ok(());
+            }
+            self.wt.upsert(&node.path, entry);
+            self.table.set_backing(node.id, Backing::Overlay);
+            self.table.rekey(node.id, NodeKey::Overlay(id));
+        }
         // Chain-completeness: the copied-up entry must be reachable from
         // the root at commit time even when its ancestors are base dirs
-        // with no WorkingTree entries yet.
+        // with no WorkingTree entries yet. Outside the identity section: a
+        // racing resolve of a not-yet-synthesized ancestor is a freshness
+        // artifact (ENOENT or base fallback), never an aliasing hazard.
         self.ensure_ancestors(&node.path)?;
-        self.table.set_backing(node.id, Backing::Overlay);
-        self.table.rekey(node.id, NodeKey::Overlay(node.path.clone()));
         Ok(())
     }
 
@@ -2431,22 +2742,22 @@ impl AgentVfs {
             set_attrs_mtime(&mut block, sec, nsec);
         }
         e.attrs = self.write_attrs_opt(&block)?;
-        match block.link_group {
-            Some(g) => {
-                // Upsert the path first so the group write preserves the
-                // freshly stamped attrs; the group write then propagates the
-                // new content hash to every member.
-                self.wt.upsert(&node.path, e);
-                update_link_group(&self.wt, &self.store, &node.path, new_hash)
-                    .map_err(map_cas)?;
-                self.table
-                    .bump_generations(&|n| n.key == NodeKey::OverlayGroup(g));
-            }
-            None => {
-                e.hash = new_hash;
-                self.wt.upsert(&node.path, e);
-                self.table.bump_generation(node.id);
-            }
+        if attrs_shared(&block) {
+            let g = block.inode_id.ok_or_else(|| io_err(libc::EIO))?;
+            // Upsert the path first so the group write preserves the
+            // freshly stamped attrs; the group write then propagates the
+            // new content hash to every member. (Identity-preserving: the
+            // id rides the untouched attrs record, so resolves revalidate
+            // or re-probe without this path taking the identity lock.)
+            self.wt.upsert(&node.path, e);
+            update_link_group(&self.wt, &self.store, &node.path, new_hash)
+                .map_err(map_cas)?;
+            self.table
+                .bump_generations(&|n| n.key == NodeKey::OverlayShared(g));
+        } else {
+            e.hash = new_hash;
+            self.wt.upsert(&node.path, e);
+            self.table.bump_generation(node.id);
         }
         Ok(())
     }
@@ -2576,17 +2887,38 @@ impl AgentVfs {
     }
 
     /// Sever a node's path identity after the path was removed or replaced:
-    /// group nodes survive until the last member goes (generation bumped on
-    /// the link-count change; path re-pointed to a surviving member); every
-    /// other node is marked deleted and retires its key. `snapshot` is the
-    /// path's live WorkingTree entry from before the removal.
+    /// group nodes (key `OverlayShared`) survive until the last member goes
+    /// (generation bumped on the link-count change; path re-pointed to a
+    /// surviving member; when exactly one member survives, its block loses
+    /// the shared marker and the node demotes back to plain `Overlay` —
+    /// later resolves and severs see a plain file again); every other node
+    /// is marked deleted and retires its key. `snapshot` is the path's live
+    /// WorkingTree entry from before the removal. Runs inside the caller's
+    /// identity-lock section.
     fn sever_node(&self, node: &Node, snapshot: Option<WtEntry>) -> io::Result<()> {
-        if let NodeKey::OverlayGroup(g) = &node.key {
+        if let NodeKey::OverlayShared(g) = &node.key {
             let survivors = self.group_member_paths(*g)?;
             if !survivors.is_empty() {
                 self.table.bump_generation(node.id);
                 if !survivors.contains(&node.path) {
                     self.table.update_path(node.id, &survivors[0]);
+                }
+                if survivors.len() == 1 {
+                    let se = self
+                        .wt
+                        .lookup(&survivors[0])
+                        .ok_or_else(|| io_err(libc::ESTALE))?;
+                    let mut sb = self.read_attrs_opt(&se)?;
+                    sb.xattrs.retain(|(n, _)| n.as_slice() != XATTR_SHARED);
+                    let new_attrs = self.write_attrs_opt(&sb)?;
+                    self.wt.upsert(
+                        &survivors[0],
+                        WtEntry {
+                            attrs: new_attrs,
+                            ..se
+                        },
+                    );
+                    self.table.rekey(node.id, NodeKey::Overlay(*g));
                 }
                 return Ok(());
             }
@@ -2595,8 +2927,9 @@ impl AgentVfs {
         Ok(())
     }
 
-    /// All live WorkingTree paths in a link group (O(tree), acceptable for
-    /// Phase 3; a group index is a later optimization).
+    /// All live WorkingTree paths carrying an inode id (O(tree), acceptable
+    /// for Phase 3; a group index is a later optimization). Called only for
+    /// `OverlayShared`-keyed nodes, so the id always names a group.
     fn group_member_paths(&self, group: Hash) -> io::Result<Vec<Vec<u8>>> {
         let mut members = Vec::new();
         let mut err = None;
@@ -2604,7 +2937,7 @@ impl AgentVfs {
             if err.is_some() {
                 return;
             }
-            match read_link_group(&self.store, e) {
+            match read_inode_id(&self.store, e) {
                 Ok(Some(g)) if g == group => members.push(p.to_vec()),
                 Ok(_) => {}
                 Err(e) => err = Some(e),
@@ -2693,95 +3026,174 @@ impl AgentVfs {
 
     /// `opendir` snapshot: merged children with nodeids get-or-allocated
     /// WITHOUT taking refs (plain readdir takes no refs; dirent nodeids are
-    /// informational).
+    /// informational). Phase 14 probe/revalidation: the merge and the
+    /// per-child attrs reads happen unlocked; the identity-lock pass then
+    /// re-walks the WorkingTree child set at the (possibly re-pointed)
+    /// parent path and allocates only if it still matches the probe —
+    /// readdirplus and lookup can never disagree about a child's nodeid.
     fn dir_snapshot(&self, node: &Node) -> io::Result<Vec<DirSnapEntry>> {
-        let merged = self.merged_children(node)?;
-        let mut out = Vec::with_capacity(merged.len());
-        for (name, child) in merged {
-            let child_path = join_path(&node.path, &name);
-            let child_rafs_path = join_path(&node.rafs_path, &name);
-            let (nodeid, mode) = match &child {
-                ChildKind::Overlay(e) => {
-                    let block = self.read_attrs_opt(e)?;
-                    let (key, rafs_path, backing) =
-                        self.child_identity(&child_path, &child_rafs_path, e, &block)?;
-                    let (n, _) =
-                        self.table
-                            .get_or_alloc(key, &child_path, &rafs_path, backing, false)?;
-                    (n.id, e.mode)
+        loop {
+            // Re-fetch the node each attempt: a rename re-points it, and the
+            // probe must read the current view.
+            let node = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
+            // Probe (unlocked): merged children + per-child identity data
+            // (all IO here — attrs blocks, the RAFS child walk).
+            let merged = self.merged_children(&node)?;
+            let mut probe: Vec<(Vec<u8>, DirProbe)> = Vec::with_capacity(merged.len());
+            for (name, child) in &merged {
+                match child {
+                    ChildKind::Overlay(e) => {
+                        let child_path = join_path(&node.path, name);
+                        let child_rafs_path = join_path(&node.rafs_path, name);
+                        let block = self.read_attrs_opt(e)?;
+                        let (key, rafs_path, backing) =
+                            self.child_identity(&child_path, &child_rafs_path, e, &block)?;
+                        probe.push((
+                            name.clone(),
+                            DirProbe::Overlay {
+                                e: *e,
+                                key,
+                                rafs_path,
+                                backing,
+                                mode: e.mode,
+                            },
+                        ));
+                    }
+                    ChildKind::Base { ino, mode } => {
+                        probe.push((name.clone(), DirProbe::Base { ino: *ino, mode: *mode }));
+                    }
+                    ChildKind::Hidden => {
+                        probe.push((name.clone(), DirProbe::Hidden));
+                    }
                 }
-                ChildKind::Base { ino, mode } => {
-                    let (n, _) = self.table.get_or_alloc(
-                        NodeKey::Base(*ino),
-                        &child_path,
-                        &child_rafs_path,
-                        Backing::Base(*ino),
-                        false,
-                    )?;
-                    (n.id, *mode)
+            }
+            let maybe: Option<Vec<DirSnapEntry>> = {
+                let _g = self.identity_lock();
+                let fresh = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
+                // Revalidate the WorkingTree child set at the fresh parent
+                // path: identical names AND entries (tombstones included).
+                let mut cur: BTreeMap<Vec<u8>, WtEntry> = BTreeMap::new();
+                self.wt.for_each_child_including_deleted(&fresh.path, &mut |p, e| {
+                    if let Some(name) = direct_child_name(&fresh.path, p) {
+                        cur.insert(name.to_vec(), *e);
+                    }
+                });
+                let probe_wt: Vec<(&[u8], &WtEntry)> = probe
+                    .iter()
+                    .filter_map(|(n, s)| match s {
+                        DirProbe::Overlay { e, .. } => Some((n.as_slice(), e)),
+                        _ => None,
+                    })
+                    .collect();
+                // Revalidate the probe's OVERLAY child set against the fresh
+                // walk: every probed overlay entry must still be present and
+                // identical (a rename/unlink/copy-up of a child diverges and
+                // forces a re-probe). Tombstones are EXCLUDED on purpose:
+                // `merged_children` filters them from the probe, and their
+                // churn is freshness, not aliasing — a Deleted-vs-Overlay
+                // mismatch still fails the per-entry compare.
+                let same = probe_wt.iter().all(|(pn, pe)| {
+                    cur.get(*pn).map(|ce| *pe == ce).unwrap_or(false)
+                });
+                if !same {
+                    None
+                } else {
+                    let mut out = Vec::with_capacity(probe.len());
+                    for (name, snap) in &probe {
+                        match snap {
+                            DirProbe::Overlay {
+                                key,
+                                rafs_path,
+                                backing,
+                                mode,
+                                ..
+                            } => {
+                                let child_path = join_path(&fresh.path, name);
+                                let (n, _) = self.table.get_or_alloc(
+                                    key.clone(),
+                                    &child_path,
+                                    rafs_path,
+                                    *backing,
+                                    false,
+                                )?;
+                                out.push(DirSnapEntry {
+                                    name: name.clone(),
+                                    nodeid: n.id,
+                                    type_: dt_from_mode(*mode),
+                                });
+                            }
+                            DirProbe::Base { ino, mode } => {
+                                let child_path = join_path(&fresh.path, name);
+                                let child_rafs_path = join_path(&fresh.rafs_path, name);
+                                let (n, _) = self.table.get_or_alloc(
+                                    NodeKey::Base(*ino),
+                                    &child_path,
+                                    &child_rafs_path,
+                                    Backing::Base(*ino),
+                                    false,
+                                )?;
+                                out.push(DirSnapEntry {
+                                    name: name.clone(),
+                                    nodeid: n.id,
+                                    type_: dt_from_mode(*mode),
+                                });
+                            }
+                            DirProbe::Hidden => {}
+                        }
+                    }
+                    Some(out)
                 }
-                ChildKind::Hidden => continue, // filtered in merged_children
             };
-            out.push(DirSnapEntry {
-                name,
-                nodeid,
-                type_: dt_from_mode(mode),
-            });
+            if let Some(out) = maybe {
+                return Ok(out);
+            }
+            // Diverged between probe and lock: loop and re-probe.
         }
-        Ok(out)
     }
 
     // -- link groups -------------------------------------------------------
 
-    /// `link()` group maintenance: after copy-up, establish or extend the
-    /// source's link group to include `new_path`. The deterministic group id
-    /// (`derive_link_group_id`) is a function of content AND membership, so
-    /// adding a member re-derives the id and rewrites every member's attrs
-    /// block. The source node is re-keyed to the (new) group; all group
-    /// nodes are generation-bumped (link-count change).
-    /// Returns the new group id and the entry written at `new_path`, so the
-    /// caller can build its reply without a racy fresh tree lookup (see
-    /// `reply_entry`).
+    /// `link()` group maintenance (Phase 14 propagation): after copy-up, the
+    /// new member INHERITS the source's inode id (the derivation happened
+    /// once, at the source's creation/copy-up). Both blocks gain the
+    /// `agentvfs.shared` marker — existing members already carry it — so
+    /// group join is O(1) attrs writes (the v2 content+membership
+    /// re-derivation and its O(members) rewrite are gone). The source node
+    /// re-keys `Overlay` -> `OverlayShared` (same id value); group nodes are
+    /// generation-bumped (link-count change). Runs inside the caller's
+    /// identity-lock section. Returns the group id and the entry written at
+    /// `new_path`, so the caller can build its reply without a racy fresh
+    /// tree lookup (see `reply_entry`).
     fn link_establish_group(&self, src: &Node, new_path: &[u8]) -> io::Result<(Hash, WtEntry)> {
         let e = self
             .wt
             .lookup(&src.path)
             .ok_or_else(|| io_err(libc::ESTALE))?;
-        let block = self.read_attrs_opt(&e)?;
-        let mut members = match block.link_group {
-            Some(g) => self.group_member_paths(g)?,
-            None => vec![src.path.clone()],
+        let mut block = self.read_attrs_opt(&e)?;
+        let gid = block.inode_id.ok_or_else(|| {
+            eprintln!("agentvfs: link source without inode id: {}", String::from_utf8_lossy(&src.path));
+            io_err(libc::EIO)
+        })?;
+        set_reserved(&mut block, XATTR_SHARED, b"");
+        let shared_attrs = self.write_attrs_opt(&block)?;
+        // Re-mark the source entry itself (idempotent on later link()s),
+        // then write the new member with the same content and marked block.
+        self.wt.upsert(
+            &src.path,
+            WtEntry {
+                attrs: shared_attrs,
+                ..e
+            },
+        );
+        let member = WtEntry {
+            attrs: shared_attrs,
+            ..e
         };
-        if !members.iter().any(|m| m.as_slice() == new_path) {
-            members.push(new_path.to_vec());
-        }
-        let new_gid = crate::attrs::derive_link_group_id(&e.hash, &members);
-        let mut new_member = None;
-        for member in &members {
-            let (mut me, mut mb) = if member.as_slice() == new_path {
-                (e, clone_attrs(&block))
-            } else {
-                let me = self
-                    .wt
-                    .lookup(member)
-                    .ok_or_else(|| io_err(libc::ESTALE))?;
-                let mb = self.read_attrs_opt(&me)?;
-                (me, mb)
-            };
-            mb.link_group = Some(new_gid);
-            me.attrs = self.write_attrs_opt(&mb)?;
-            self.wt.upsert(member, me);
-            if member.as_slice() == new_path {
-                new_member = Some(me);
-            }
-        }
-        self.table.rekey(src.id, NodeKey::OverlayGroup(new_gid));
+        self.wt.upsert(new_path, member);
+        self.table.rekey(src.id, NodeKey::OverlayShared(gid));
         self.table
-            .bump_generations(&|n| n.key == NodeKey::OverlayGroup(new_gid));
-        // `members` always contains new_path (pushed above when absent), so
-        // the loop always wrote it.
-        let entry = new_member.ok_or_else(|| io_err(libc::EIO))?;
-        Ok((new_gid, entry))
+            .bump_generations(&|n| n.key == NodeKey::OverlayShared(gid));
+        Ok((gid, member))
     }
 
     // -- read paths --------------------------------------------------------
@@ -2869,33 +3281,59 @@ impl AgentVfs {
     /// Rename does not bump generations.
     fn rename_file(
         &self,
-        from_rafs: &[u8],
-        to_rafs: &[u8],
-        from: &[u8],
-        to: &[u8],
+        olddir: u64,
+        oldname: &[u8],
+        newdir: u64,
+        newname: &[u8],
         src: &Node,
         dst: Option<&Node>,
     ) -> io::Result<()> {
+        // copy_up first (its own identity section; content IO stays off the
+        // lock): the source becomes an overlay entry carrying a minted id.
         self.copy_up(src)?;
-        if let Some(d) = dst {
-            let d_entry = self.wt.lookup(to);
-            self.hide_path(to, self.rafs_has(to_rafs));
-            self.sever_node(d, d_entry)?;
-        }
-        self.wt
-            .rename_entry_with_store(&self.store, from, to)
-            .map_err(map_cas)?;
-        // rename_entry_with_store is RAFS-unaware: if the base still
-        // resolves the source path it would reappear — whiteout it.
-        if self.rafs_has(from_rafs) {
-            self.wt.upsert(from, tombstone_entry());
+        let to;
+        {
+            // Identity critical section: parent paths refreshed, src/dst
+            // revalidated, then the move + table path scan — atomically
+            // w.r.t. all resolves.
+            let _g = self.identity_lock();
+            let oparent = self.table.get(olddir).ok_or_else(|| io_err(libc::ESTALE))?;
+            let nparent = self.table.get(newdir).ok_or_else(|| io_err(libc::ESTALE))?;
+            if oparent.deleted || nparent.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            let from = join_path(&oparent.path, oldname);
+            to = join_path(&nparent.path, newname);
+            let from_rafs = join_path(&oparent.rafs_path, oldname);
+            let to_rafs = join_path(&nparent.rafs_path, newname);
+            // The name must still name the resolved source — a rename
+            // landing since the probe linearizes before this op (ENOENT).
+            match self.recheck_node(src, &from, &from_rafs)? {
+                Recheck::Overlay(_) => {}
+                Recheck::Base | Recheck::Gone => return Err(io_err(libc::ENOENT)),
+            }
+            if let Some(d) = dst {
+                if !matches!(self.recheck_node(d, &to, &to_rafs)?, Recheck::Gone) {
+                    let d_entry = self.wt.lookup(&to);
+                    self.hide_path(&to, self.rafs_has(&to_rafs));
+                    self.sever_node(d, d_entry)?;
+                }
+            }
+            self.wt
+                .rename_entry_with_store(&self.store, &from, &to)
+                .map_err(map_cas)?;
+            // rename_entry_with_store is RAFS-unaware: if the base still
+            // resolves the source path it would reappear — whiteout it.
+            if self.rafs_has(&from_rafs) {
+                self.wt.upsert(&from, tombstone_entry());
+            }
+            self.table.rewrite_prefix(&from, &to);
         }
         // Chain-completeness for the destination: `to` may live under base
         // dirs with no WorkingTree entries yet. (`from`'s chain was already
         // completed by the copy-up above, or by the mutation that first
         // brought the entry into the tree.)
-        self.ensure_ancestors(to)?;
-        self.table.rewrite_prefix(from, to);
+        self.ensure_ancestors(&to)?;
         Ok(())
     }
 
@@ -2904,121 +3342,158 @@ impl AgentVfs {
     /// renamed overlay dir records `base_prefix = source rafs_path` in its
     /// attrs block, and resolution under it falls back to RafsSuper at
     /// `base_prefix + rest`. This keeps rename O(shadow set), not O(subtree).
+    /// Phase 14: the whole move — scan, anchor build, publish, table path
+    /// rewrite — runs inside the identity-lock section (all metadata; the
+    /// collected data is current by construction), and identity keys are
+    /// never touched (inode ids are rename-invariant).
     fn rename_dir(
         &self,
-        to_rafs: &[u8],
-        from: &[u8],
-        to: &[u8],
+        olddir: u64,
+        oldname: &[u8],
+        newdir: u64,
+        newname: &[u8],
         src: &Node,
         dst: Option<&Node>,
     ) -> io::Result<()> {
-        if let Some(d) = dst {
-            let d_entry = self.wt.lookup(to);
-            self.hide_path(to, self.rafs_has(to_rafs));
-            self.sever_node(d, d_entry)?;
-        }
-        // The base->base mapping: children of the renamed dir keep resolving
-        // at the source's RAFS location.
-        let base_prefix = if self.rafs_has(&src.rafs_path) {
-            Some(src.rafs_path.clone())
-        } else {
-            None
-        };
-        // Collect whiteouts under `from` BEFORE the move: they hide RAFS
-        // base entries, and WorkingTree hygiene (which knows only the CAS
-        // base map, not the RAFS image) would erase them when rename_dir
-        // "moves a whiteout" to a path that has no CAS-base entry. They are
-        // re-materialized explicitly below wherever the base actually has
-        // the namesake entry. Visibility is checked at each whiteout's
-        // RAFS-side location, which follows the DEEPEST base_prefix anchor
-        // above it (nested renamed dirs keep their own prefixes).
-        let mut whiteouts: Vec<Vec<u8>> = Vec::new();
-        let mut prefixes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        self.wt.for_each_including_deleted(&mut |p, e| {
-            let under = p.len() > from.len()
-                && p.starts_with(from)
-                && p.get(from.len()) == Some(&b'/');
-            if e.kind == EntryKind::Deleted && under {
-                whiteouts.push(p.to_vec());
-            } else if e.kind == EntryKind::Tree && (under || p == from) {
-                if let Some(h) = e.attrs {
-                    if let Ok(block) = read_attrs_block(&self.store, &h) {
-                        if let Some(bp) = attrs_base_prefix(&block) {
-                            prefixes.push((p.to_vec(), bp));
+        let to;
+        let from;
+        {
+            let _g = self.identity_lock();
+            let oparent = self.table.get(olddir).ok_or_else(|| io_err(libc::ESTALE))?;
+            let nparent = self.table.get(newdir).ok_or_else(|| io_err(libc::ESTALE))?;
+            if oparent.deleted || nparent.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            from = join_path(&oparent.path, oldname);
+            to = join_path(&nparent.path, newname);
+            let from_rafs = join_path(&oparent.rafs_path, oldname);
+            let to_rafs = join_path(&nparent.rafs_path, newname);
+            // src must still be named by `from` (else this op linearizes
+            // after the rename that took it — ENOENT).
+            if matches!(self.recheck_node(src, &from, &from_rafs)?, Recheck::Gone) {
+                return Err(io_err(libc::ENOENT));
+            }
+            if let Some(d) = dst {
+                if !matches!(self.recheck_node(d, &to, &to_rafs)?, Recheck::Gone) {
+                    let d_entry = self.wt.lookup(&to);
+                    self.hide_path(&to, self.rafs_has(&to_rafs));
+                    self.sever_node(d, d_entry)?;
+                }
+            }
+            // The base->base mapping: children of the renamed dir keep
+            // resolving at the source's RAFS location.
+            let base_prefix = if self.rafs_has(&src.rafs_path) {
+                Some(src.rafs_path.clone())
+            } else {
+                None
+            };
+            // Collect whiteouts under `from` BEFORE the move: they hide RAFS
+            // base entries, and WorkingTree hygiene (which knows only the CAS
+            // base map, not the RAFS image) would erase them when rename_dir
+            // "moves a whiteout" to a path that has no CAS-base entry. They are
+            // re-materialized explicitly below wherever the base actually has
+            // the namesake entry. Visibility is checked at each whiteout's
+            // RAFS-side location, which follows the DEEPEST base_prefix anchor
+            // above it (nested renamed dirs keep their own prefixes).
+            let mut whiteouts: Vec<Vec<u8>> = Vec::new();
+            let mut prefixes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            self.wt.for_each_including_deleted(&mut |p, e| {
+                let under = p.len() > from.len()
+                    && p.starts_with(from.as_slice())
+                    && p.get(from.len()) == Some(&b'/');
+                if e.kind == EntryKind::Deleted && under {
+                    whiteouts.push(p.to_vec());
+                } else if e.kind == EntryKind::Tree && (under || p == from.as_slice()) {
+                    if let Some(h) = e.attrs {
+                        if let Ok(block) = read_attrs_block(&self.store, &h) {
+                            if let Some(bp) = attrs_base_prefix(&block) {
+                                prefixes.push((p.to_vec(), bp));
+                            }
                         }
                     }
                 }
-            }
-        });
-        // The top-level anchor: the source's own RAFS-side location.
-        prefixes.push((from.to_vec(), src.rafs_path.clone()));
-        // Longest path first, so the deepest anchor wins.
-        prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let rafs_side = |p: &[u8]| -> Vec<u8> {
-            for (q, bp) in &prefixes {
-                let at_or_under = p == q
-                    || (p.len() > q.len() && p.starts_with(q.as_slice()) && p.get(q.len()) == Some(&b'/'));
-                if at_or_under {
-                    let mut out = bp.clone();
-                    out.extend_from_slice(&p[q.len()..]);
-                    return out;
+            });
+            // The top-level anchor: the source's own RAFS-side location.
+            prefixes.push((from.clone(), src.rafs_path.clone()));
+            // Longest path first, so the deepest anchor wins.
+            prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            let rafs_side = |p: &[u8]| -> Vec<u8> {
+                for (q, bp) in &prefixes {
+                    let at_or_under = p == q
+                        || (p.len() > q.len() && p.starts_with(q.as_slice()) && p.get(q.len()) == Some(&b'/'));
+                    if at_or_under {
+                        let mut out = bp.clone();
+                        out.extend_from_slice(&p[q.len()..]);
+                        return out;
+                    }
+                }
+                p.to_vec()
+            };
+            self.wt.rename_dir(&from, &to);
+            for p in &whiteouts {
+                let rest = &p[from.len()..]; // leading '/' included
+                let mut np = to.clone();
+                np.extend_from_slice(rest);
+                if self.rafs_has(&rafs_side(p)) {
+                    self.wt.upsert(&np, tombstone_entry());
                 }
             }
-            p.to_vec()
-        };
-        self.wt.rename_dir(from, to);
-        for p in &whiteouts {
-            let rest = &p[from.len()..]; // leading '/' included
-            let mut np = to.to_vec();
-            np.extend_from_slice(rest);
-            if self.rafs_has(&rafs_side(p)) {
-                self.wt.upsert(&np, tombstone_entry());
-            }
-        }
-        // Ensure the overlay dir entry at `to` (a pure-base source dir has
-        // no WorkingTree entry to move: build it from the image), then
-        // anchor base_prefix in its attrs block.
-        let mut e = match self.wt.lookup(to) {
-            Some(e) if e.kind == EntryKind::Tree => e,
-            _ => {
-                let rafs_ino = self.rafs_ino_at(&src.rafs_path)?;
-                let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
-                let attr = inode.get_attr();
-                WtEntry {
-                    kind: EntryKind::Tree,
-                    hash: ZERO_HASH,
-                    mode: attr.mode,
-                    uid: attr.uid,
-                    gid: attr.gid,
-                    attrs: None,
+            // Ensure the overlay dir entry at `to` (a pure-base source dir has
+            // no WorkingTree entry to move: build it from the image), then
+            // anchor base_prefix in its attrs block.
+            let mut e = match self.wt.lookup(&to) {
+                Some(e) if e.kind == EntryKind::Tree => e,
+                _ => {
+                    let rafs_ino = self.rafs_ino_at(&src.rafs_path)?;
+                    let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
+                    let attr = inode.get_attr();
+                    WtEntry {
+                        kind: EntryKind::Tree,
+                        hash: ZERO_HASH,
+                        mode: attr.mode,
+                        uid: attr.uid,
+                        gid: attr.gid,
+                        attrs: None,
+                    }
                 }
+            };
+            let mut block = self.read_attrs_opt(&e)?;
+            if let Some(bp) = &base_prefix {
+                set_reserved(&mut block, XATTR_BASE_PREFIX, bp);
             }
-        };
-        let mut block = self.read_attrs_opt(&e)?;
-        if let Some(bp) = &base_prefix {
-            set_reserved(&mut block, XATTR_BASE_PREFIX, bp);
-        }
-        let (sec, nsec) = now_secs();
-        set_attrs_mtime(&mut block, sec, nsec);
-        e.attrs = self.write_attrs_opt(&block)?;
-        self.wt.upsert(to, e);
-        // Whiteout the source if the image still resolves it.
-        if self.rafs_has(&src.rafs_path) {
-            self.wt.upsert(from, tombstone_entry());
+            // Phase 14: the anchor entry needs an inode id — a moved entry
+            // keeps its own (rename-invariant); a fresh anchor built from the
+            // image mints one with `to` as its creation path.
+            let anchor_id = match block.inode_id {
+                Some(id) => id,
+                None => {
+                    let id = crate::attrs::derive_inode_id(&e.hash, &to);
+                    block.inode_id = Some(id);
+                    id
+                }
+            };
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+            e.attrs = self.write_attrs_opt(&block)?;
+            self.wt.upsert(&to, e);
+            // Whiteout the source if the image still resolves it.
+            if self.rafs_has(&src.rafs_path) {
+                self.wt.upsert(&from, tombstone_entry());
+            }
+            // Node state: a pure-base source node flips to overlay keyed by
+            // the anchor's id; its rafs_path stays — it IS the base_prefix.
+            // Rename does not bump generations.
+            if matches!(src.backing, Backing::Base(_)) {
+                self.table.set_backing(src.id, Backing::Overlay);
+                self.table.rekey(src.id, NodeKey::Overlay(anchor_id));
+            }
+            self.table.rewrite_prefix(&from, &to);
         }
         // Chain-completeness on both ends: the destination subtree and the
         // source whiteout must each be reachable from the root at commit
         // time, even under base dirs with no WorkingTree entries yet.
-        self.ensure_ancestors(to)?;
-        self.ensure_ancestors(from)?;
-        // Node state: a pure-base source node flips to overlay at its old
-        // path (rewrite_prefix then moves it); its rafs_path stays — it IS
-        // the base_prefix. Rename does not bump generations.
-        if matches!(src.backing, Backing::Base(_)) {
-            self.table.set_backing(src.id, Backing::Overlay);
-            self.table.rekey(src.id, NodeKey::Overlay(from.to_vec()));
-        }
-        self.table.rewrite_prefix(from, to);
+        self.ensure_ancestors(&to)?;
+        self.ensure_ancestors(&from)?;
         Ok(())
     }
 }
@@ -3509,42 +3984,62 @@ impl FileSystem for AgentVfs {
         parent: Self::Inode,
         name: &CStr,
     ) -> io::Result<Entry> {
-        let pnode = self
-            .table
-            .get(parent)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
         let name_b = name.to_bytes();
         check_name(name_b)?;
         if self.resolve_node(parent, name_b, false).is_ok() {
             return Err(io_err(libc::EEXIST));
         }
-        let path = join_path(&pnode.path, name_b);
-        // v2 symlink storage: the target is a blob (ingest convention).
-        let hash = self
-            .store
-            .write_blob(linkname.to_bytes())
-            .map_err(map_cas)?;
-        let mut block = empty_attrs();
-        let (sec, nsec) = now_secs();
-        set_attrs_mtime(&mut block, sec, nsec);
-        let attrs = self.write_attrs_opt(&block)?;
-        let entry = WtEntry {
-            kind: EntryKind::Symlink,
-            hash,
-            mode: libc::S_IFLNK | 0o777,
-            uid: ctx.uid,
-            gid: ctx.gid,
-            attrs,
-        };
-        self.wt.upsert(&path, entry);
+        let path;
+        let (node, entry);
+        {
+            // Identity critical section: refresh the parent path, re-check
+            // occupancy, then mint + publish + allocate atomically.
+            let _g = self.identity_lock();
+            let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+            if pnode.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            path = join_path(&pnode.path, name_b);
+            let rafs_path = join_path(&pnode.rafs_path, name_b);
+            if self
+                .wt
+                .lookup_raw(&path)
+                .map(|e| e.kind != EntryKind::Deleted)
+                .unwrap_or(false)
+            {
+                return Err(io_err(libc::EEXIST));
+            }
+            // v2 symlink storage: the target is a blob (ingest convention).
+            let hash = self
+                .store
+                .write_blob(linkname.to_bytes())
+                .map_err(map_cas)?;
+            let id = crate::attrs::derive_inode_id(&hash, &path);
+            let mut block = empty_attrs();
+            block.inode_id = Some(id);
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+            let attrs = self.write_attrs_opt(&block)?;
+            let e = WtEntry {
+                kind: EntryKind::Symlink,
+                hash,
+                mode: libc::S_IFLNK | 0o777,
+                uid: ctx.uid,
+                gid: ctx.gid,
+                attrs,
+            };
+            self.wt.upsert(&path, e);
+            let (n, _) = self.table.get_or_alloc(
+                NodeKey::Overlay(id),
+                &path,
+                &rafs_path,
+                Backing::Overlay,
+                true,
+            )?;
+            node = n;
+            entry = e;
+        }
         self.ensure_ancestors(&path)?;
-        let (node, _) = self.table.get_or_alloc(
-            NodeKey::Overlay(path.clone()),
-            &path,
-            &join_path(&pnode.rafs_path, name_b),
-            Backing::Overlay,
-            true,
-        )?;
         self.reply_entry(&node, &entry)
     }
 
@@ -3557,47 +4052,69 @@ impl FileSystem for AgentVfs {
         rdev: u32,
         umask: u32,
     ) -> io::Result<Entry> {
-        let pnode = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         let name_b = name.to_bytes();
         check_name(name_b)?;
         if self.resolve_node(inode, name_b, false).is_ok() {
             return Err(io_err(libc::EEXIST));
         }
-        let path = join_path(&pnode.path, name_b);
-        let mut block = empty_attrs();
-        let (kind, hash) = match mode & libc::S_IFMT {
-            libc::S_IFREG => (
-                EntryKind::Blob,
-                self.store.write_blob(b"").map_err(map_cas)?,
-            ),
-            libc::S_IFCHR | libc::S_IFBLK => {
-                block.device = Some((gnu_dev_major(rdev as u64), gnu_dev_minor(rdev as u64)));
-                (EntryKind::Device, ZERO_HASH)
+        let path;
+        let (node, entry);
+        {
+            // Identity critical section (same shape as symlink).
+            let _g = self.identity_lock();
+            let pnode = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+            if pnode.deleted {
+                return Err(io_err(libc::ENOENT));
             }
-            libc::S_IFIFO => (EntryKind::Fifo, ZERO_HASH),
-            libc::S_IFSOCK => (EntryKind::Socket, ZERO_HASH),
-            _ => return Err(io_err(libc::EINVAL)),
-        };
-        let (sec, nsec) = now_secs();
-        set_attrs_mtime(&mut block, sec, nsec);
-        let attrs = self.write_attrs_opt(&block)?;
-        let entry = WtEntry {
-            kind,
-            hash,
-            mode: (mode & libc::S_IFMT) | (mode & !umask & 0o7777),
-            uid: ctx.uid,
-            gid: ctx.gid,
-            attrs,
-        };
-        self.wt.upsert(&path, entry);
+            path = join_path(&pnode.path, name_b);
+            let rafs_path = join_path(&pnode.rafs_path, name_b);
+            if self
+                .wt
+                .lookup_raw(&path)
+                .map(|e| e.kind != EntryKind::Deleted)
+                .unwrap_or(false)
+            {
+                return Err(io_err(libc::EEXIST));
+            }
+            let mut block = empty_attrs();
+            let (kind, hash) = match mode & libc::S_IFMT {
+                libc::S_IFREG => (
+                    EntryKind::Blob,
+                    self.store.write_blob(b"").map_err(map_cas)?,
+                ),
+                libc::S_IFCHR | libc::S_IFBLK => {
+                    block.device = Some((gnu_dev_major(rdev as u64), gnu_dev_minor(rdev as u64)));
+                    (EntryKind::Device, ZERO_HASH)
+                }
+                libc::S_IFIFO => (EntryKind::Fifo, ZERO_HASH),
+                libc::S_IFSOCK => (EntryKind::Socket, ZERO_HASH),
+                _ => return Err(io_err(libc::EINVAL)),
+            };
+            let id = crate::attrs::derive_inode_id(&hash, &path);
+            block.inode_id = Some(id);
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+            let attrs = self.write_attrs_opt(&block)?;
+            let e = WtEntry {
+                kind,
+                hash,
+                mode: (mode & libc::S_IFMT) | (mode & !umask & 0o7777),
+                uid: ctx.uid,
+                gid: ctx.gid,
+                attrs,
+            };
+            self.wt.upsert(&path, e);
+            let (n, _) = self.table.get_or_alloc(
+                NodeKey::Overlay(id),
+                &path,
+                &rafs_path,
+                Backing::Overlay,
+                true,
+            )?;
+            node = n;
+            entry = e;
+        }
         self.ensure_ancestors(&path)?;
-        let (node, _) = self.table.get_or_alloc(
-            NodeKey::Overlay(path.clone()),
-            &path,
-            &join_path(&pnode.rafs_path, name_b),
-            Backing::Overlay,
-            true,
-        )?;
         self.reply_entry(&node, &entry)
     }
 
@@ -3609,75 +4126,103 @@ impl FileSystem for AgentVfs {
         mode: u32,
         umask: u32,
     ) -> io::Result<Entry> {
-        let pnode = self
-            .table
-            .get(parent)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
         let name_b = name.to_bytes();
         check_name(name_b)?;
         if self.resolve_node(parent, name_b, false).is_ok() {
             return Err(io_err(libc::EEXIST));
         }
-        let path = join_path(&pnode.path, name_b);
-        let rafs_path = join_path(&pnode.rafs_path, name_b);
-        let mut block = empty_attrs();
-        // Opaque-dir rule: mkdir over a base-visible path (a tombstoned base
-        // dir, or a path still visible in the image) must not merge the
-        // image's children into the new empty dir.
-        if self.rafs_has(&rafs_path) {
-            set_reserved(&mut block, XATTR_OPAQUE, b"");
+        let path;
+        let (node, entry);
+        {
+            // Identity critical section (same shape as symlink/mknod).
+            let _g = self.identity_lock();
+            let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+            if pnode.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            path = join_path(&pnode.path, name_b);
+            let rafs_path = join_path(&pnode.rafs_path, name_b);
+            if self
+                .wt
+                .lookup_raw(&path)
+                .map(|e| e.kind != EntryKind::Deleted)
+                .unwrap_or(false)
+            {
+                return Err(io_err(libc::EEXIST));
+            }
+            let mut block = empty_attrs();
+            // Opaque-dir rule: mkdir over a base-visible path (a tombstoned
+            // base dir, or a path still visible in the image) must not merge
+            // the image's children into the new empty dir.
+            if self.rafs_has(&rafs_path) {
+                set_reserved(&mut block, XATTR_OPAQUE, b"");
+            }
+            let id = crate::attrs::derive_inode_id(&ZERO_HASH, &path);
+            block.inode_id = Some(id);
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+            let attrs = self.write_attrs_opt(&block)?;
+            let e = WtEntry {
+                kind: EntryKind::Tree,
+                hash: ZERO_HASH,
+                mode: libc::S_IFDIR | (mode & !umask & 0o7777),
+                uid: ctx.uid,
+                gid: ctx.gid,
+                attrs,
+            };
+            self.wt.upsert(&path, e);
+            let (n, _) = self.table.get_or_alloc(
+                NodeKey::Overlay(id),
+                &path,
+                &rafs_path,
+                Backing::Overlay,
+                true,
+            )?;
+            node = n;
+            entry = e;
         }
-        let (sec, nsec) = now_secs();
-        set_attrs_mtime(&mut block, sec, nsec);
-        let attrs = self.write_attrs_opt(&block)?;
-        let entry = WtEntry {
-            kind: EntryKind::Tree,
-            hash: ZERO_HASH,
-            mode: libc::S_IFDIR | (mode & !umask & 0o7777),
-            uid: ctx.uid,
-            gid: ctx.gid,
-            attrs,
-        };
-        self.wt.upsert(&path, entry);
         self.ensure_ancestors(&path)?;
-        let (node, _) = self.table.get_or_alloc(
-            NodeKey::Overlay(path.clone()),
-            &path,
-            &rafs_path,
-            Backing::Overlay,
-            true,
-        )?;
         self.reply_entry(&node, &entry)
     }
 
     fn unlink(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
         let name_b = name.to_bytes();
         check_name(name_b)?;
-        let pnode = self
-            .table
-            .get(parent)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
         let node = self.resolve_node(parent, name_b, false)?;
         if self.is_dir_node(&node)? {
             return Err(io_err(libc::EISDIR));
         }
-        let path = join_path(&pnode.path, name_b);
-        let wt_entry = self.wt.lookup(&path);
-        let rafs_visible = self.rafs_has(&join_path(&pnode.rafs_path, name_b));
-        self.hide_path(&path, rafs_visible);
+        let path;
+        {
+            // Identity critical section: refresh the parent path under the
+            // lock (a parent rename re-points it), revalidate the resolution
+            // (a rename of the child since the probe means the name no
+            // longer names this file — the op linearizes after it, ENOENT),
+            // then hide + sever atomically w.r.t. all resolves.
+            let _g = self.identity_lock();
+            let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+            if pnode.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            path = join_path(&pnode.path, name_b);
+            let rafs_path = join_path(&pnode.rafs_path, name_b);
+            let snapshot = match self.recheck_node(&node, &path, &rafs_path)? {
+                Recheck::Base => None,
+                Recheck::Overlay(e) => Some(e),
+                Recheck::Gone => return Err(io_err(libc::ENOENT)),
+            };
+            self.hide_path(&path, self.rafs_has(&rafs_path));
+            self.sever_node(&node, snapshot)?;
+        }
         // A whiteout under a base dir must be reachable from the root at
         // commit time, or the unlinked file would reappear on restart.
         self.ensure_ancestors(&path)?;
-        self.sever_node(&node, wt_entry)
+        Ok(())
     }
 
     fn rmdir(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
         let name_b = name.to_bytes();
         check_name(name_b)?;
-        let pnode = self
-            .table
-            .get(parent)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
         let node = self.resolve_node(parent, name_b, false)?;
         if !self.is_dir_node(&node)? {
             return Err(io_err(libc::ENOTDIR));
@@ -3688,13 +4233,29 @@ impl FileSystem for AgentVfs {
         if !self.merged_children(&node)?.is_empty() {
             return Err(io_err(libc::ENOTEMPTY));
         }
-        let path = join_path(&pnode.path, name_b);
-        let wt_entry = self.wt.lookup(&path);
-        let rafs_visible = self.rafs_has(&join_path(&pnode.rafs_path, name_b));
-        self.hide_path(&path, rafs_visible);
+        let path;
+        {
+            // Identity critical section (same shape as unlink): refresh the
+            // parent path, revalidate the resolution, then hide + sever
+            // atomically w.r.t. all resolves.
+            let _g = self.identity_lock();
+            let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+            if pnode.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            path = join_path(&pnode.path, name_b);
+            let rafs_path = join_path(&pnode.rafs_path, name_b);
+            let snapshot = match self.recheck_node(&node, &path, &rafs_path)? {
+                Recheck::Base => None,
+                Recheck::Overlay(e) => Some(e),
+                Recheck::Gone => return Err(io_err(libc::ENOENT)),
+            };
+            self.hide_path(&path, self.rafs_has(&rafs_path));
+            self.sever_node(&node, snapshot)?;
+        }
         // Same whiteout chain-completeness rule as unlink.
         self.ensure_ancestors(&path)?;
-        self.sever_node(&node, wt_entry)
+        Ok(())
     }
 
     fn rename(
@@ -3724,8 +4285,6 @@ impl FileSystem for AgentVfs {
         if to.len() > from.len() && to.starts_with(&from) && to.get(from.len()) == Some(&b'/') {
             return Err(io_err(libc::EINVAL));
         }
-        let from_rafs = join_path(&oparent.rafs_path, old_b);
-        let to_rafs = join_path(&nparent.rafs_path, new_b);
         let src = self.resolve_node(olddir, old_b, false)?;
         let src_is_dir = self.is_dir_node(&src)?;
         let dst = self.resolve_node(newdir, new_b, false).ok();
@@ -3746,9 +4305,9 @@ impl FileSystem for AgentVfs {
         }
 
         if src_is_dir {
-            self.rename_dir(&to_rafs, &from, &to, &src, dst.as_ref())?;
+            self.rename_dir(olddir, old_b, newdir, new_b, &src, dst.as_ref())?;
         } else {
-            self.rename_file(&from_rafs, &to_rafs, &from, &to, &src, dst.as_ref())?;
+            self.rename_file(olddir, old_b, newdir, new_b, &src, dst.as_ref())?;
         }
         Ok(())
     }
@@ -3769,28 +4328,56 @@ impl FileSystem for AgentVfs {
         if self.is_dir_node(&src)? {
             return Err(io_err(libc::EPERM));
         }
-        let nparent = self
-            .table
-            .get(newparent)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
         if self.resolve_node(newparent, name_b, false).is_ok() {
             return Err(io_err(libc::EEXIST));
         }
-        let new_path = join_path(&nparent.path, name_b);
         // Copy-up first: link() of a base node materializes it (the image
         // hardlink group is NOT inherited).
         self.copy_up(&src)?;
-        let (gid, entry) = self.link_establish_group(&src, &new_path)?;
+        let new_path;
+        let (entry, node);
+        {
+            // Identity critical section: refresh both paths, re-check
+            // occupancy at the destination (a create landing since the probe
+            // wins — EEXIST), then propagate the id and re-key atomically.
+            let _g = self.identity_lock();
+            let src = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+            if src.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            let nparent = self
+                .table
+                .get(newparent)
+                .ok_or_else(|| io_err(libc::ESTALE))?;
+            if nparent.deleted {
+                return Err(io_err(libc::ENOENT));
+            }
+            new_path = join_path(&nparent.path, name_b);
+            let new_rafs = join_path(&nparent.rafs_path, name_b);
+            if self
+                .wt
+                .lookup_raw(&new_path)
+                .map(|e| e.kind != EntryKind::Deleted)
+                .unwrap_or(false)
+                || self.rafs_has(&new_rafs)
+            {
+                return Err(io_err(libc::EEXIST));
+            }
+            let (g, e) = self.link_establish_group(&src, &new_path)?;
+            // The reply node is the group node: get-or-allocate by the shared
+            // key returns the (re-keyed) source node — hardlink aliasing by
+            // nodeid.
+            let (n, _) = self.table.get_or_alloc(
+                NodeKey::OverlayShared(g),
+                &new_path,
+                &new_rafs,
+                Backing::Overlay,
+                true,
+            )?;
+            entry = e;
+            node = n;
+        }
         self.ensure_ancestors(&new_path)?;
-        // The reply node is the group node: get-or-allocate by group key
-        // returns the (re-keyed) source node — hardlink aliasing by nodeid.
-        let (node, _) = self.table.get_or_alloc(
-            NodeKey::OverlayGroup(gid),
-            &new_path,
-            &join_path(&nparent.rafs_path, name_b),
-            Backing::Overlay,
-            true,
-        )?;
         // The new member's attrs are identical to the source member's
         // post-update block (same content, same hash), so this stats the
         // same values entry_for would have.
@@ -3892,88 +4479,131 @@ impl FileSystem for AgentVfs {
     ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
         let name_b = name.to_bytes();
         check_name(name_b)?;
-        let pnode = self
-            .table
-            .get(parent)
-            .ok_or_else(|| io_err(libc::ESTALE))?;
-        let existing = self.resolve_node(parent, name_b, false).ok();
-        if args.flags as i32 & libc::O_EXCL != 0 && existing.is_some() {
-            return Err(io_err(libc::EEXIST));
-        }
-        if let Some(ex) = &existing {
-            if self.is_dir_node(ex)? {
-                return Err(io_err(libc::EISDIR));
+        // Probe/retry loop (Phase 14): occupancy resolution and entry
+        // construction happen unlocked; the publish runs inside the identity
+        // section after revalidating the verdict (a create/unlink/rename
+        // landing between probe and lock forces a re-probe).
+        let (node, entry, path) = loop {
+            let existing = self.resolve_node(parent, name_b, false).ok();
+            if args.flags as i32 & libc::O_EXCL != 0 && existing.is_some() {
+                return Err(io_err(libc::EEXIST));
             }
-        }
-        let path = join_path(&pnode.path, name_b);
-        let rafs_path = join_path(&pnode.rafs_path, name_b);
-        let hash = self.store.write_blob(b"").map_err(map_cas)?;
-        // Create over an existing group member must preserve the link group
-        // and truncate every member (hardlink semantics).
-        let existing_block = match self.wt.lookup(&path) {
-            Some(e0) => Some(self.read_attrs_opt(&e0)?),
-            None => None,
-        };
-        let mut block = empty_attrs();
-        if let Some(eb) = &existing_block {
-            block.link_group = eb.link_group;
-        }
-        let (sec, nsec) = now_secs();
-        set_attrs_mtime(&mut block, sec, nsec);
-        let attrs = self.write_attrs_opt(&block)?;
-        let entry = WtEntry {
-            kind: EntryKind::Blob,
-            hash,
-            mode: libc::S_IFREG | (args.mode & !args.umask & 0o7777),
-            uid: ctx.uid,
-            gid: ctx.gid,
-            attrs,
-        };
-        self.wt.upsert(&path, entry);
-        if let Some(g) = block.link_group {
-            update_link_group(&self.wt, &self.store, &path, hash).map_err(map_cas)?;
-            self.table
-                .bump_generations(&|n| n.key == NodeKey::OverlayGroup(g));
-        }
-        self.ensure_ancestors(&path)?;
-
-        // Create over an existing node (O_TRUNC semantics): an overlay
-        // occupant keeps its identity with a generation bump (content
-        // change); a base occupant's identity is retired (image content is
-        // immutable — the path now names a different file).
-        let node = match &existing {
-            Some(ex) if matches!(ex.backing, Backing::Overlay) => {
-                if block.link_group.is_none() {
-                    self.table.bump_generation(ex.id);
+            if let Some(ex) = &existing {
+                if self.is_dir_node(ex)? {
+                    return Err(io_err(libc::EISDIR));
                 }
-                self.table
-                    .get_or_alloc(ex.key.clone(), &path, &rafs_path, Backing::Overlay, true)?
-                    .0
             }
-            Some(ex) => {
-                self.sever_node(ex, self.wt.lookup(&path))?;
-                self.table
-                    .get_or_alloc(
-                        NodeKey::Overlay(path.clone()),
-                        &path,
-                        &rafs_path,
-                        Backing::Overlay,
-                        true,
-                    )?
-                    .0
+            let hash = self.store.write_blob(b"").map_err(map_cas)?;
+            // Create over an existing group member must preserve the group
+            // (inode id + shared marker) and truncate every member
+            // (hardlink semantics).
+            let existing_block = match &existing {
+                Some(ex) if matches!(ex.backing, Backing::Overlay) => {
+                    match self.wt.lookup(&ex.path) {
+                        Some(e0) => Some(self.read_attrs_opt(&e0)?),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            let mut block = empty_attrs();
+            if let Some(eb) = &existing_block {
+                block.inode_id = eb.inode_id;
+                if attrs_shared(eb) {
+                    set_reserved(&mut block, XATTR_SHARED, b"");
+                }
             }
-            None => {
-                self.table
-                    .get_or_alloc(
-                        NodeKey::Overlay(path.clone()),
-                        &path,
-                        &rafs_path,
-                        Backing::Overlay,
-                        true,
-                    )?
-                    .0
-            }
+            let (sec, nsec) = now_secs();
+            set_attrs_mtime(&mut block, sec, nsec);
+            let (node, entry, path) = {
+                let _g = self.identity_lock();
+                let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
+                if pnode.deleted {
+                    return Err(io_err(libc::ENOENT));
+                }
+                let path = join_path(&pnode.path, name_b);
+                let rafs_path = join_path(&pnode.rafs_path, name_b);
+                // Revalidate the probe's occupancy verdict.
+                let diverged = match &existing {
+                    None => !self.absent_still(&pnode, &path, &rafs_path)?,
+                    Some(ex) => matches!(self.recheck_node(ex, &path, &rafs_path)?, Recheck::Gone),
+                };
+                if diverged {
+                    continue;
+                }
+                // A genuinely new file (or a base occupant's replacement —
+                // image content is immutable, so the path now names a
+                // different file) mints a fresh id; a create over an overlay
+                // occupant keeps the occupant's id (O_TRUNC semantics).
+                let id = match &existing {
+                    Some(ex) if matches!(ex.backing, Backing::Overlay) => block
+                        .inode_id
+                        .ok_or_else(|| io_err(libc::EIO))?,
+                    _ => {
+                        let id = crate::attrs::derive_inode_id(&hash, &path);
+                        block.inode_id = Some(id);
+                        id
+                    }
+                };
+                let attrs = self.write_attrs_opt(&block)?;
+                let entry = WtEntry {
+                    kind: EntryKind::Blob,
+                    hash,
+                    mode: libc::S_IFREG | (args.mode & !args.umask & 0o7777),
+                    uid: ctx.uid,
+                    gid: ctx.gid,
+                    attrs,
+                };
+                self.wt.upsert(&path, entry);
+                if attrs_shared(&block) {
+                    if let Some(g) = block.inode_id {
+                        update_link_group(&self.wt, &self.store, &path, hash)
+                            .map_err(map_cas)?;
+                        self.table
+                            .bump_generations(&|n| n.key == NodeKey::OverlayShared(g));
+                    }
+                }
+                // Identity transitions: an overlay occupant keeps its
+                // identity with a generation bump (content change); a base
+                // occupant's identity is retired.
+                let node = match &existing {
+                    Some(ex) if matches!(ex.backing, Backing::Overlay) => {
+                        if !attrs_shared(&block) {
+                            self.table.bump_generation(ex.id);
+                        }
+                        self.table
+                            .get_or_alloc(ex.key.clone(), &path, &rafs_path, Backing::Overlay, true)?
+                            .0
+                    }
+                    Some(ex) => {
+                        self.sever_node(ex, Some(entry))?;
+                        self.table
+                            .get_or_alloc(
+                                NodeKey::Overlay(id),
+                                &path,
+                                &rafs_path,
+                                Backing::Overlay,
+                                true,
+                            )?
+                            .0
+                    }
+                    None => {
+                        self.table
+                            .get_or_alloc(
+                                NodeKey::Overlay(id),
+                                &path,
+                                &rafs_path,
+                                Backing::Overlay,
+                                true,
+                            )?
+                            .0
+                    }
+                };
+                (node, entry, path)
+            };
+            break (node, entry, path);
         };
+        self.ensure_ancestors(&path)?;
 
         let hid = {
             let mut handles = self.handles_lock();
@@ -3993,7 +4623,7 @@ impl FileSystem for AgentVfs {
                     sync: flags_are_sync(args.flags),
                     staged: Some(ChunkedStage::empty()),
                     dirty: false,
-                    fallback_blob: Some(hash),
+                    fallback_blob: Some(entry.hash),
                 },
             );
             hid
@@ -4681,5 +5311,82 @@ impl fuse_backend_rs::api::BackendFileSystem for AgentVfs {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 14 tests: v3 store migration
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod phase14_migration_tests {
+    use super::*;
+
+    /// Minting + group marking + marker file + idempotent re-run, over a
+    /// tree carrying every pre-v3 shape: attrs-less v1 entries and a legacy
+    /// hand-crafted tag-3 link-group block.
+    #[test]
+    fn migrate_mints_ids_and_marks_groups() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Arc::new(ObjectStore::new_pack(d.path()));
+        store.init_layout().unwrap();
+        let wt = WorkingTree::new();
+        let h = store.write_blob(b"content").unwrap();
+        // /a: v1-style entry, no attrs block at all.
+        wt.upsert(
+            b"/a",
+            WtEntry {
+                kind: EntryKind::Blob,
+                hash: h,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
+        // /b + /c: legacy tag-3 link group (hand-crafted body; the v3
+        // encoder never emits tag 3, so build it by hand).
+        let gid = crate::hash::object_hash(b"linkgroup", b"g");
+        let mut body = b"AVAT".to_vec();
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.push(3);
+        body.extend_from_slice(&32u32.to_le_bytes());
+        body.extend_from_slice(&gid.0);
+        let legacy_attrs = store.write_attrs(&body).unwrap();
+        for p in [b"/b", b"/c"] {
+            wt.upsert(
+                p,
+                WtEntry {
+                    kind: EntryKind::Blob,
+                    hash: h,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: Some(legacy_attrs),
+                },
+            );
+        }
+
+        migrate_store_v3(&store, &wt, d.path()).unwrap();
+
+        // /a minted the deterministic id (content + creation path).
+        let ea = wt.lookup(b"/a").unwrap();
+        let id_a = read_inode_id(&store, &ea).unwrap().expect("id minted");
+        assert_eq!(id_a, crate::attrs::derive_inode_id(&h, b"/a"));
+        let block_a = read_attrs_block(&store, &ea.attrs.unwrap()).unwrap();
+        assert!(!attrs_shared(&block_a), "plain file must stay unmarked");
+        // /b,/c keep the legacy gid (decode aliases tag 3 into inode_id) and
+        // gain the shared marker.
+        for p in [b"/b", b"/c"] {
+            let e = wt.lookup(p).unwrap();
+            let block = read_attrs_block(&store, &e.attrs.unwrap()).unwrap();
+            assert_eq!(block.inode_id, Some(gid));
+            assert!(attrs_shared(&block));
+        }
+        // Marker file written; a re-run is a no-op (no block rewrites).
+        assert!(d.path().join("format").exists());
+        let attrs_a = wt.lookup(b"/a").unwrap().attrs;
+        migrate_store_v3(&store, &wt, d.path()).unwrap();
+        assert_eq!(wt.lookup(b"/a").unwrap().attrs, attrs_a);
     }
 }

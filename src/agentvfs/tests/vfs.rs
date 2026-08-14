@@ -808,10 +808,15 @@ fn copy_up_write_base_file() {
     expect.extend_from_slice(&HELLO_CONTENT[5..]);
     assert_eq!(w.0, expect);
     assert_eq!(read_file(&fs, "/hello.txt").unwrap(), expect);
-    // The node is now overlay-backed.
+    // The node is now overlay-backed, keyed by the entry's minted inode id
+    // (Phase 14: the id is the identity, not the path).
     let node = fs.inode_table().get(e.inode).unwrap();
     assert_eq!(node.backing, Backing::Overlay);
-    assert_eq!(node.key, NodeKey::Overlay(b"/hello.txt".to_vec()));
+    let entry = fs.working_tree().lookup(b"/hello.txt").unwrap();
+    let id = agentvfs::read_inode_id(fs.object_store(), &entry)
+        .unwrap()
+        .expect("copy-up mints an inode id");
+    assert_eq!(node.key, NodeKey::Overlay(id));
     // Generation bumped on the staged-write flush.
     assert!(node.generation > 1);
     fs.forget(&c, e.inode, 1);
@@ -2262,4 +2267,132 @@ fn write_through_deleted_open_base_handle_reads_back() {
     fs.forget(&c, e.inode, 1);
     // POSIX-unlinked semantics: the content is discarded at release
     assert!(lp(&fs, "/big.bin").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Phase 14: multi-worker identity protocol — the races the phase closes
+// ---------------------------------------------------------------------------
+
+/// The copy-up window: a first write flips `Base` -> `Overlay` inside the
+/// identity-lock section. Every concurrent lookup of the same path must
+/// return the SAME nodeid (the one minted at first resolve) — never a
+/// duplicate minted from the not-yet-rekeyed reverse map.
+#[test]
+fn copyup_lookup_storm_returns_one_nodeid() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_t, fs) = mount("main");
+    let fs = Arc::new(fs);
+    let etc = lp(&fs, "/etc").unwrap().inode;
+    let seen = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = vec![];
+    for _ in 0..4 {
+        let fs = fs.clone();
+        let seen = seen.clone();
+        let stop = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let c = ctx();
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(e) = fs.lookup(&c, etc, &cstr("issue")) {
+                    seen.lock().unwrap().insert(e.inode);
+                    fs.forget(&c, e.inode, 1);
+                }
+            }
+        }));
+    }
+    // Let the lookups spin, then copy up (first write flips the backing).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write_file(&fs, "/etc/issue", b"storm\n").unwrap();
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        t.join().unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "copy-up minted duplicate nodeids: {seen:?}");
+    // ...and the surviving node is keyed by the entry's minted inode id.
+    let node = fs
+        .inode_table()
+        .get(*seen.iter().next().unwrap())
+        .unwrap();
+    let entry = fs.working_tree().lookup(b"/etc/issue").unwrap();
+    let id = agentvfs::read_inode_id(fs.object_store(), &entry)
+        .unwrap()
+        .expect("copy-up mints an inode id");
+    assert_eq!(node.key, NodeKey::Overlay(id));
+}
+
+/// The rename window: a directory moves back and forth while lookups hit
+/// its children through the dir's stable nodeid. At quiesce the table must
+/// hold exactly one live node per identity key, and every created file must
+/// still resolve to its pre-storm nodeid (st_ino stability across renames).
+#[test]
+fn rename_lookup_storm_one_node_per_id() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("d"), 0o755, 0).unwrap();
+    let mut before = BTreeMap::new();
+    for i in 0..8 {
+        write_file(&fs, &format!("/d/f{i}"), b"x").unwrap();
+        before.insert(format!("f{i}"), lp(&fs, &format!("/d/f{i}")).unwrap().inode);
+    }
+    let d_ino = lp(&fs, "/d").unwrap().inode;
+    let fs = Arc::new(fs);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = vec![];
+    for _ in 0..2 {
+        let fs = fs.clone();
+        let stop = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let c = ctx();
+            let mut flip = false;
+            while !stop.load(Ordering::Relaxed) {
+                let (a, b) = if flip { ("d2", "d") } else { ("d", "d2") };
+                // Races with the other renamer: a missing source is fine.
+                let _ = fs.rename(&c, ROOT_ID, &cstr(a), ROOT_ID, &cstr(b), 0);
+                flip = !flip;
+            }
+        }));
+    }
+    for _ in 0..4 {
+        let fs = fs.clone();
+        let stop = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let c = ctx();
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let name = format!("f{}", n % 8);
+                if let Ok(e) = fs.lookup(&c, d_ino, &cstr(&name)) {
+                    fs.forget(&c, e.inode, 1);
+                }
+                n += 1;
+            }
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        t.join().unwrap();
+    }
+    // Restore the canonical name for the quiesce assertions.
+    let _ = fs.rename(&c, ROOT_ID, &cstr("d2"), ROOT_ID, &cstr("d"), 0);
+    // One live node per identity key.
+    let mut keys = std::collections::HashSet::new();
+    for node in fs.inode_table().snapshot_all() {
+        if node.deleted {
+            continue;
+        }
+        assert!(
+            keys.insert(node.key.clone()),
+            "duplicate live node for key {:?}",
+            node.key
+        );
+    }
+    // Every file still resolves to its pre-storm nodeid.
+    for (name, ino) in before {
+        let e = lp(&fs, &format!("/d/{name}")).unwrap();
+        assert_eq!(e.inode, ino, "st_ino changed across the rename storm: /d/{name}");
+    }
 }

@@ -368,7 +368,7 @@ fn compact_drops_unreachable_and_preserves_reachable() {
         &AttrsBlock {
             xattrs: vec![(b"user.k".to_vec(), b"v".to_vec())],
             device: None,
-            link_group: None,
+            inode_id: None,
         },
     )
     .unwrap();

@@ -9,10 +9,15 @@
 //! returns EMFILE rather than wrapping.
 //!
 //! Identity keys (one node per *file*, not per *path*):
-//!   - base-backed node            -> [`NodeKey::Base`] (RAFS hardlinks share
-//!     one ino, so image hardlinks alias to one node);
-//!   - overlay node in a link group -> [`NodeKey::OverlayGroup`];
-//!   - other overlay nodes         -> [`NodeKey::Overlay`].
+//!   - base-backed node -> [`NodeKey::Base`] (RAFS hardlinks share one ino,
+//!     so image hardlinks alias to one node);
+//!   - overlay node     -> [`NodeKey::Overlay`] keyed by the entry's Phase 14
+//!     inode id (minted at creation, stored in the attrs side-table, and
+//!     propagated to hardlink members at `link()`, so group members alias to
+//!     one node). The id is invariant under rename — a rename therefore does
+//!     ZERO identity-table work (Phase 14, the multi-worker race fix: a
+//!     resolve racing a rename computes the same key from the moved entry's
+//!     attrs before and after the move).
 //!
 //! Refcount discipline: a positive lookup and the create-family replies take
 //! one ref; readdirplus takes one ref per returned child; plain readdir takes
@@ -42,11 +47,17 @@ pub const ROOT_ID: u64 = 1;
 pub enum NodeKey {
     /// Base-backed node, keyed by RAFS inode number.
     Base(u64),
-    /// Overlay node belonging to a hardlink group, keyed by the v2
-    /// link-group id from the attrs side-table.
-    OverlayGroup(Hash),
-    /// Overlay node without a group, keyed by its current path.
-    Overlay(Vec<u8>),
+    /// Overlay node, keyed by the entry's inode id (attrs side-table tag 4).
+    /// Invariant under rename — the id rides the entry, not the path.
+    Overlay(Hash),
+    /// Overlay node whose id is SHARED by ≥2 live entries (a hardlink
+    /// group). Same id space as `Overlay` — the variant only mirrors the
+    /// entry's `agentvfs.shared` marker so `sever_node` (survivor scan) and
+    /// `overlay_stat` (nlink) can discriminate groups without a tree scan.
+    /// Flips `Overlay` → `OverlayShared` at `link()` and back when the
+    /// group shrinks to one member, always inside the identity-lock
+    /// section; the id VALUE never changes.
+    OverlayShared(Hash),
 }
 
 /// Where a node's content and attributes are read from. Flips from `Base` to
@@ -304,9 +315,13 @@ impl InodeTable {
         Self::evict_if_drained(&mut inner, id);
     }
 
-    /// Re-key a live node (copy-up flips `Base` -> `Overlay`; the first
-    /// `link()` moves `Overlay` -> `OverlayGroup`): reverse map updated,
-    /// nodeid and lookup state unchanged.
+    /// Re-key a live node. The only surviving re-key transitions are the
+    /// copy-up flip (`Base` -> `Overlay`) and the group-membership flips
+    /// (`Overlay` <-> `OverlayShared`, same id — `link()` marks the entry
+    /// shared; the last-but-one unlink unmarks it). Identity is otherwise
+    /// rename-invariant. Reverse map updated, nodeid and lookup state
+    /// unchanged; runs inside the caller's identity-lock section (Phase 14
+    /// protocol).
     pub fn rekey(&self, id: u64, new_key: NodeKey) {
         let mut inner = self.lock();
         if let Some(node) = inner.by_id.get_mut(&id) {
@@ -329,6 +344,8 @@ impl InodeTable {
     }
 
     /// Re-point a live node's path (group-member re-pointing after unlink).
+    /// Path-only: identity keys are rename-invariant (Phase 14), so no key
+    /// work happens here.
     pub fn update_path(&self, id: u64, new_path: &[u8]) {
         let mut inner = self.lock();
         if let Some(node) = inner.by_id.get_mut(&id) {
@@ -336,20 +353,17 @@ impl InodeTable {
                 return;
             }
             node.path = new_path.to_vec();
-            if let NodeKey::Overlay(_) = node.key {
-                let new_key = NodeKey::Overlay(new_path.to_vec());
-                let old = std::mem::replace(&mut node.key, new_key.clone());
-                inner.by_key.remove(&old);
-                inner.by_key.insert(new_key, id);
-            }
         }
     }
 
     /// Rename: rewrite the path prefix of every live node at or under `from`.
-    /// Identity keys keyed by path are re-keyed; `rafs_path` is deliberately
-    /// NOT rewritten — base content stays at the pre-rename location (the
-    /// base-prefix rule). Generation is not bumped (identity and content are
-    /// unchanged). Returns the number of nodes rewritten.
+    /// Path-only (Phase 14): identity keys are keyed by inode id, which is
+    /// rename-invariant, so this is a pure path-cache refresh — no reverse-
+    /// map work. `rafs_path` is deliberately NOT rewritten — base content
+    /// stays at the pre-rename location (the base-prefix rule). Generation
+    /// is not bumped (identity and content are unchanged). Runs inside the
+    /// rename's identity-lock section, so resolvers cannot observe a
+    /// half-rewritten path set. Returns the number of nodes rewritten.
     pub fn rewrite_prefix(&self, from: &[u8], to: &[u8]) -> usize {
         let mut inner = self.lock();
         let mut moved: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -375,13 +389,7 @@ impl InodeTable {
         let count = moved.len();
         for (id, new_path) in moved {
             if let Some(node) = inner.by_id.get_mut(&id) {
-                node.path = new_path.clone();
-                if let NodeKey::Overlay(_) = node.key {
-                    let new_key = NodeKey::Overlay(new_path);
-                    let old = std::mem::replace(&mut node.key, new_key.clone());
-                    inner.by_key.remove(&old);
-                    inner.by_key.insert(new_key, id);
-                }
+                node.path = new_path;
             }
         }
         count
@@ -522,7 +530,9 @@ mod tests {
     use super::*;
 
     fn overlay_key(p: &[u8]) -> NodeKey {
-        NodeKey::Overlay(p.to_vec())
+        // Phase 14: overlay keys are inode ids (32-byte hashes), not paths.
+        // Tests derive a deterministic stand-in from the path bytes.
+        NodeKey::Overlay(crate::hash::object_hash(b"inode", p))
     }
 
     #[test]
@@ -636,7 +646,10 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_prefix_moves_live_nodes_only() {
+    fn rewrite_prefix_moves_paths_but_never_keys() {
+        // Phase 14: identity keys are rename-invariant — the rewrite is a
+        // pure path-cache refresh (Base keys and Overlay(id) keys both
+        // untouched); rafs_path is NOT rewritten either (base-prefix rule).
         let t = InodeTable::new(1);
         let (a, _) = t
             .get_or_alloc(overlay_key(b"/old/f"), b"/old/f", b"/old/f", Backing::Overlay, true)
@@ -652,14 +665,15 @@ mod tests {
             .unwrap();
         let n = t.rewrite_prefix(b"/old", b"/new");
         assert_eq!(n, 2);
-        let a = t.get(a.id).unwrap();
-        assert_eq!(a.path, b"/new/f");
-        assert_eq!(a.key, overlay_key(b"/new/f"));
-        let b = t.get(b.id).unwrap();
-        assert_eq!(b.path, b"/new/base");
-        // rafs_path is NOT rewritten: base content stays at the old location
-        assert_eq!(b.rafs_path, b"/old/base");
-        assert_eq!(b.key, NodeKey::Base(9));
+        let a2 = t.get(a.id).unwrap();
+        assert_eq!(a2.path, b"/new/f");
+        assert_eq!(a2.key, overlay_key(b"/old/f"), "overlay key must not move");
+        // the reverse map still resolves the unmoved key to the same node
+        assert_eq!(t.get_by_key(&overlay_key(b"/old/f")).unwrap().id, a.id);
+        let b2 = t.get(b.id).unwrap();
+        assert_eq!(b2.path, b"/new/base");
+        assert_eq!(b2.rafs_path, b"/old/base");
+        assert_eq!(b2.key, NodeKey::Base(9));
     }
 
     #[test]

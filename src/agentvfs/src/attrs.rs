@@ -1,20 +1,27 @@
 //! v2 attrs side-table. Independent object type (tag `"attrs"`) carrying the
 //! per-path metadata that the v1 tree body has no room for: xattrs, device
-//! numbers (major/minor), and link-group id (a 32-byte Hash).
+//! numbers (major/minor), and the inode id (a 32-byte Hash).
 //!
 //! Format (normative; magic is LITERAL BYTES, never an integer):
 //! ```text
 //! magic[4] = b"AVAT"
 //! count_u32_le
 //! repeated record:
-//!   tag_u8                    # 1=xattr 2=device 3=link_group
+//!   tag_u8                    # 1=xattr 2=device 3=link_group(legacy) 4=inode_id
 //!   len_u32_le
 //!   payload[len]
 //! xattr payload:      name_len_u16_le || name || value_len_u32_le || value
 //!                     (records sorted by xattr name for hash stability)
 //! device payload:     major_u32_le || minor_u32_le
-//! link_group payload: group_id_32
+//! link_group payload: group_id_32   (LEGACY, decode-only: aliases to inode_id)
+//! inode_id payload:   inode_id_32
 //! ```
+//!
+//! Phase 14 (rename-stable identity): every overlay entry carries a minted
+//! inode id; it is the NodeKey identity (invariant under rename). Tag 3
+//! (`link_group`, the v2 content+membership-derived group id) is accepted by
+//! the decoder as an alias for a missing tag 4 so pre-Phase-14 blocks stay
+//! readable during migration; the encoder never writes tag 3.
 #![deny(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use crate::error::{CasError, Result};
@@ -25,14 +32,34 @@ use crate::working_tree::Entry;
 /// Record tag discriminants (spec).
 const TAG_XATTR: u8 = 1;
 const TAG_DEVICE: u8 = 2;
-const TAG_LINK_GROUP: u8 = 3;
+const TAG_LINK_GROUP: u8 = 3; // legacy, decode-only
+const TAG_INODE_ID: u8 = 4;
 
-/// Side-table for v2 tree entries: extended attributes, a device number, and a
-/// link-group identifier. All fields optional; a path may carry any subset.
+/// Reserved xattr name marking a hardlink-group member (Phase 14): present
+/// in the block IFF the entry's inode id is carried by ≥2 live entries.
+/// Mirrors live only at quiesce points — `link()` sets it on every member's
+/// block and the last-but-one unlink clears it from the survivor, all inside
+/// the identity-lock section. Lets `link_count`/`update_link_group` skip the
+/// O(tree) group scan for plain files (the v2 `link_group`-presence
+/// discrimination, carried forward). Hidden from guest xattr verbs like the
+/// other `agentvfs.*` names.
+pub const XATTR_SHARED: &[u8] = b"agentvfs.shared";
+
+/// Whether the block carries the hardlink-group shared marker.
+pub fn attrs_shared(b: &AttrsBlock) -> bool {
+    b.xattrs.iter().any(|(n, _)| n.as_slice() == XATTR_SHARED)
+}
+
+/// Side-table for v2 tree entries: extended attributes, a device number, and
+/// the Phase 14 inode id. All fields optional; a path may carry any subset.
 pub struct AttrsBlock {
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     pub device: Option<(u32, u32)>,
-    pub link_group: Option<Hash>,
+    /// The entry's identity: minted at creation (see [`derive_inode_id`]),
+    /// propagated to hardlink members at `link()`, invariant under rename.
+    /// Decoded from tag 4, or from the legacy tag 3 (v2 link_group id) when
+    /// no tag 4 record is present.
+    pub inode_id: Option<Hash>,
 }
 
 /// Encodes `b` to its on-disk body: `b"AVAT"` magic, record count, then one
@@ -55,8 +82,8 @@ pub fn encode_attrs_block(b: &AttrsBlock) -> Result<Vec<u8>> {
         }
     }
 
-    // Record count = xattrs + device + link_group.
-    let count = b.xattrs.len() + b.device.is_some() as usize + b.link_group.is_some() as usize;
+    // Record count = xattrs + device + inode_id.
+    let count = b.xattrs.len() + b.device.is_some() as usize + b.inode_id.is_some() as usize;
 
     let mut buf = Vec::with_capacity(8);
     // Magic is LITERAL BYTES, never an integer.
@@ -90,9 +117,10 @@ pub fn encode_attrs_block(b: &AttrsBlock) -> Result<Vec<u8>> {
         buf.extend_from_slice(&payload);
     }
 
-    if let Some(h) = b.link_group {
-        // link_group payload is the 32-byte group id verbatim.
-        buf.push(TAG_LINK_GROUP);
+    if let Some(h) = b.inode_id {
+        // inode_id payload is the 32-byte id verbatim. The encoder never
+        // emits the legacy tag 3: the id IS the identity now (Phase 14).
+        buf.push(TAG_INODE_ID);
         buf.extend_from_slice(&(32u32).to_le_bytes());
         buf.extend_from_slice(&h.0);
     }
@@ -129,7 +157,7 @@ pub fn decode_attrs_block(body: &[u8]) -> Result<AttrsBlock> {
 
     let mut xattrs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut device: Option<(u32, u32)> = None;
-    let mut link_group: Option<Hash> = None;
+    let mut inode_id: Option<Hash> = None;
 
     for _ in 0..count {
         let tag = match take(&mut pos, 1)?.first() {
@@ -201,6 +229,9 @@ pub fn decode_attrs_block(body: &[u8]) -> Result<AttrsBlock> {
                 device = Some((major, minor));
             }
             TAG_LINK_GROUP => {
+                // Legacy v2 group id (content+membership-derived). Decodes
+                // as an alias for a missing tag 4 so pre-Phase-14 blocks
+                // stay readable through migration; a real tag 4 wins.
                 if len != 32 {
                     return Err(CasError::Corrupt(
                         "attrs block: link_group payload must be 32 bytes".into(),
@@ -208,7 +239,19 @@ pub fn decode_attrs_block(body: &[u8]) -> Result<AttrsBlock> {
                 }
                 let mut h = [0u8; 32];
                 h.copy_from_slice(payload);
-                link_group = Some(Hash(h));
+                if inode_id.is_none() {
+                    inode_id = Some(Hash(h));
+                }
+            }
+            TAG_INODE_ID => {
+                if len != 32 {
+                    return Err(CasError::Corrupt(
+                        "attrs block: inode_id payload must be 32 bytes".into(),
+                    ));
+                }
+                let mut h = [0u8; 32];
+                h.copy_from_slice(payload);
+                inode_id = Some(Hash(h));
             }
             other => {
                 return Err(CasError::Corrupt(format!(
@@ -232,7 +275,7 @@ pub fn decode_attrs_block(body: &[u8]) -> Result<AttrsBlock> {
     Ok(AttrsBlock {
         xattrs,
         device,
-        link_group,
+        inode_id,
     })
 }
 
@@ -248,42 +291,55 @@ pub fn read_attrs_block(store: &ObjectStore, h: &Hash) -> Result<AttrsBlock> {
     decode_attrs_block(&body)
 }
 
-/// Deterministic link-group id (deviation 4, resolves the spec open question):
-/// `group_id = blake3("linkgroup" || content_hash || for each member path in
-/// BYTE-SORTED order: len_u32_le || path)`.
+/// Mint an inode id (Phase 14): deterministic over
+/// `blake3("agentvfs-inode" || content_hash_at_creation || len_u32_le ||
+/// creation_path)`.
 ///
-/// Properties pinned by the tests: deterministic across identical ingestions;
-/// stable under unrelated tree changes; changes exactly when membership
-/// changes; two groups with identical content but DISJOINT path sets get
-/// DISTINCT ids (avoids a false merge that would corrupt st_nlink and write
-/// propagation); order-independent in input (we sort before hashing).
-///
-/// Caller's slice is never mutated — we clone the paths into a scratch Vec
-/// and sort the clones bytewise.
-pub fn derive_link_group_id(content_hash: &Hash, member_paths: &[Vec<u8>]) -> Hash {
-    // Copy + sort bytewise so we never mutate the caller's slice (which may be
-    // borrowed / shared). Order-independent input → canonical byte order.
-    let mut sorted: Vec<&Vec<u8>> = member_paths.iter().collect();
-    sorted.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
-
+/// Properties pinned by the tests: deterministic across identical creation
+/// streams (identical ingest + identical op stream ⇒ identical ids ⇒
+/// identical tree hashes); unique per live tree — the creation path is in
+/// the derivation, so two same-content files at different paths differ;
+/// stable for the entry's whole life — renames never re-derive (the id
+/// rides the entry's attrs block, and the path input is frozen at mint
+/// time). A delete-then-recreate at one path with identical content
+/// re-derives the same id, which is safe: `mark_deleted` retires the old
+/// key from the reverse map, so the new incarnation mints a fresh nodeid
+/// and the old zombie stays reachable by nodeid only.
+pub fn derive_inode_id(content_hash: &Hash, creation_path: &[u8]) -> Hash {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"linkgroup");
+    hasher.update(b"agentvfs-inode");
     hasher.update(&content_hash.0);
-    for path in &sorted {
-        hasher.update(&(path.len() as u32).to_le_bytes());
-        hasher.update(path);
-    }
+    hasher.update(&(creation_path.len() as u32).to_le_bytes());
+    hasher.update(creation_path);
     Hash(*hasher.finalize().as_bytes())
 }
 
-/// Resolves `entry.attrs` → attrs block → `link_group`. Returns `Ok(None)`
-/// when `entry.attrs` is `None` OR the block carries no link_group record.
-pub fn read_link_group(store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>> {
+/// Resolves `entry.attrs` → attrs block → `inode_id`. Returns `Ok(None)`
+/// when `entry.attrs` is `None` OR the block carries no inode id (a
+/// pre-Phase-14 entry not yet migrated — a corruption class post-migration,
+/// which the resolution path fails loudly).
+pub fn read_inode_id(store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>> {
     let Some(attrs_h) = entry.attrs else {
         return Ok(None);
     };
     let block = read_attrs_block(store, &attrs_h)?;
-    Ok(block.link_group)
+    Ok(block.inode_id)
+}
+
+/// Group-discriminating resolver: `Some(id)` only when the entry is a
+/// marked hardlink-group member (the `agentvfs.shared` xattr), `None` for
+/// plain files — so `link_count`/`update_link_group` keep their plain-file
+/// early return and only marked groups pay the O(tree) member scan.
+pub fn read_shared_id(store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>> {
+    let Some(attrs_h) = entry.attrs else {
+        return Ok(None);
+    };
+    let block = read_attrs_block(store, &attrs_h)?;
+    if attrs_shared(&block) {
+        Ok(block.inode_id)
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -299,7 +355,7 @@ mod tests {
                 (b"security.capability".to_vec(), vec![0x01, 0x00, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
             ],
             device: Some((1, 3)), // /dev/null
-            link_group: None,
+            inode_id: None,
         };
         let body = encode_attrs_block(&b).unwrap();
         assert_eq!(&body[0..4], b"AVAT");
@@ -308,7 +364,46 @@ mod tests {
         let names: Vec<&[u8]> = back.xattrs.iter().map(|(n, _)| n.as_slice()).collect();
         assert_eq!(names, vec![b"security.capability".as_slice(), b"user.alpha".as_slice(), b"user.zeta".as_slice()]);
         assert_eq!(back.device, Some((1, 3)));
-        assert_eq!(back.link_group, None);
+        assert_eq!(back.inode_id, None);
+    }
+
+    #[test]
+    fn inode_id_roundtrip_and_legacy_link_group_alias() {
+        let id = crate::hash::object_hash(b"inode", b"id");
+        let b = AttrsBlock { xattrs: vec![], device: None, inode_id: Some(id) };
+        let body = encode_attrs_block(&b).unwrap();
+        // the encoder emits tag 4, never the legacy tag 3
+        assert_eq!(body[8], 4);
+        assert_eq!(decode_attrs_block(&body).unwrap().inode_id, Some(id));
+        // a hand-crafted legacy tag-3 record decodes into inode_id
+        let mut legacy = b"AVAT".to_vec();
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.push(3);
+        legacy.extend_from_slice(&32u32.to_le_bytes());
+        legacy.extend_from_slice(&id.0);
+        assert_eq!(decode_attrs_block(&legacy).unwrap().inode_id, Some(id));
+        // tag 4 wins when both are present
+        let mut both = b"AVAT".to_vec();
+        both.extend_from_slice(&2u32.to_le_bytes());
+        both.push(3);
+        both.extend_from_slice(&32u32.to_le_bytes());
+        both.extend_from_slice(&[0xAA; 32]);
+        both.push(4);
+        both.extend_from_slice(&32u32.to_le_bytes());
+        both.extend_from_slice(&id.0);
+        assert_eq!(decode_attrs_block(&both).unwrap().inode_id, Some(id));
+    }
+
+    #[test]
+    fn derive_inode_id_deterministic_and_path_unique() {
+        let c = crate::hash::object_hash(b"blob", b"data");
+        assert_eq!(derive_inode_id(&c, b"/a"), derive_inode_id(&c, b"/a"));
+        // two same-content files at different paths get distinct ids
+        assert_ne!(derive_inode_id(&c, b"/a"), derive_inode_id(&c, b"/b"));
+        // the path input is frozen at mint time: renames never re-derive,
+        // so identity is invariant under moves by construction
+        let other = crate::hash::object_hash(b"blob", b"other");
+        assert_ne!(derive_inode_id(&c, b"/a"), derive_inode_id(&other, b"/a"));
     }
 
     #[test]
@@ -316,7 +411,7 @@ mod tests {
         let mk = || AttrsBlock {
             xattrs: vec![(b"b".to_vec(), vec![1]), (b"a".to_vec(), vec![2])],
             device: None,
-            link_group: Some(crate::hash::object_hash(b"linkgroup", b"id")),
+            inode_id: Some(crate::hash::object_hash(b"inode", b"id")),
         };
         assert_eq!(encode_attrs_block(&mk()).unwrap(), encode_attrs_block(&mk()).unwrap());
     }
@@ -325,18 +420,24 @@ mod tests {
     fn attrs_block_rejects_garbage() {
         assert!(decode_attrs_block(b"").is_err());
         assert!(decode_attrs_block(b"AVAT\xff\xff\xff\xff").is_err());
-        let mut b = encode_attrs_block(&AttrsBlock { xattrs: vec![], device: None, link_group: None }).unwrap();
+        let mut b = encode_attrs_block(&AttrsBlock { xattrs: vec![], device: None, inode_id: None }).unwrap();
         b[0] = b'X'; // wrong magic
         assert!(decode_attrs_block(&b).is_err());
-        let mut t = encode_attrs_block(&AttrsBlock { xattrs: vec![(b"k".to_vec(), b"v".to_vec())], device: None, link_group: None }).unwrap();
+        let mut t = encode_attrs_block(&AttrsBlock { xattrs: vec![(b"k".to_vec(), b"v".to_vec())], device: None, inode_id: None }).unwrap();
         t.truncate(t.len() - 1);
         assert!(decode_attrs_block(&t).is_err());
+        // unknown tags still reject loudly (the pre-v3 daemon failure mode)
+        let mut u = b"AVAT".to_vec();
+        u.extend_from_slice(&1u32.to_le_bytes());
+        u.push(99);
+        u.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_attrs_block(&u).is_err());
     }
 
     #[test]
     fn xattr_value_at_64kib_boundary() {
         let big = vec![0xABu8; 65536];
-        let b = AttrsBlock { xattrs: vec![(b"user.big".to_vec(), big.clone())], device: None, link_group: None };
+        let b = AttrsBlock { xattrs: vec![(b"user.big".to_vec(), big.clone())], device: None, inode_id: None };
         let back = decode_attrs_block(&encode_attrs_block(&b).unwrap()).unwrap();
         assert_eq!(back.xattrs[0].1, big);
     }

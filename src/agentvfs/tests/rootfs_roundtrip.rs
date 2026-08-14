@@ -7,7 +7,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use agentvfs::attrs::{read_attrs_block, read_link_group};
+use agentvfs::attrs::{read_attrs_block, read_inode_id, read_shared_id};
 use agentvfs::hash::Hash;
 use agentvfs::ingest::ingest_v2;
 use agentvfs::object_store::ObjectStore;
@@ -158,9 +158,9 @@ fn rootfs_roundtrip_preserves_everything() {
                             .or_default()
                             .push(vpath.clone());
                     }
-                    let link_group = read_link_group(&store, &e).unwrap();
+                    let shared_id = read_shared_id(&store, &e).unwrap();
                     if md.nlink() > 1 {
-                        let gid = link_group.expect("multi-link file missing link group");
+                        let gid = shared_id.expect("multi-link file missing shared group id");
                         if let Some(previous) = group_inodes.insert(gid, (md.dev(), md.ino())) {
                             assert_eq!(
                                 previous,
@@ -170,9 +170,11 @@ fn rootfs_roundtrip_preserves_everything() {
                         }
                     } else {
                         assert!(
-                            link_group.is_none(),
-                            "single-link file unexpectedly belongs to a link group"
+                            shared_id.is_none(),
+                            "single-link file unexpectedly marked shared"
                         );
+                        // Phase 14: every entry still carries its minted id
+                        assert!(read_inode_id(&store, &e).unwrap().is_some());
                     }
                 }
                 0o040000 => {
@@ -218,10 +220,17 @@ fn rootfs_roundtrip_preserves_everything() {
             // Xattrs must match in both directions. An attrs block may exist
             // only for a device/link group, so compare its xattr subset even
             // when the source has none; this catches both dropped and invented
-            // xattrs.
+            // xattrs. Reserved `agentvfs.*` records (the Phase 14 shared
+            // marker, mtime, anchors) are daemon-internal — the guest never
+            // sees them — so they are excluded from the comparison.
             let expect_x = list_xattrs(&host_path);
-            let mut got_x = match e.attrs {
-                Some(attrs) => read_attrs_block(&store, &attrs).unwrap().xattrs,
+            let mut got_x: Vec<(Vec<u8>, Vec<u8>)> = match e.attrs {
+                Some(attrs) => read_attrs_block(&store, &attrs)
+                    .unwrap()
+                    .xattrs
+                    .into_iter()
+                    .filter(|(n, _)| !n.starts_with(b"agentvfs."))
+                    .collect(),
                 None => Vec::new(),
             };
             got_x.sort();
@@ -257,12 +266,12 @@ fn rootfs_roundtrip_preserves_everything() {
         if paths.len() < 2 {
             continue;
         }
-        let gid = read_link_group(&store, &rebuilt.lookup(&paths[0]).unwrap())
+        let gid = read_inode_id(&store, &rebuilt.lookup(&paths[0]).unwrap())
             .unwrap()
             .expect("link group");
         for p in &paths[1..] {
             assert_eq!(
-                read_link_group(&store, &rebuilt.lookup(p).unwrap()).unwrap(),
+                read_inode_id(&store, &rebuilt.lookup(p).unwrap()).unwrap(),
                 Some(gid)
             );
         }

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::attrs::read_link_group;
+use crate::attrs::{read_inode_id, read_shared_id};
 use crate::error::{CasError, Result};
 use crate::hash::{Hash, ZERO_HASH};
 use crate::object_store::ObjectStore;
@@ -222,8 +222,8 @@ impl WorkingTree {
         if source.kind != EntryKind::Deleted {
             if let Some(destination) = Self::lookup_raw_locked(&inner, to) {
                 if destination.kind != EntryKind::Deleted {
-                    if let Some(source_group) = read_link_group(store, &source)? {
-                        if read_link_group(store, &destination)? == Some(source_group) {
+                    if let Some(source_id) = read_inode_id(store, &source)? {
+                        if read_inode_id(store, &destination)? == Some(source_id) {
                             return Ok(());
                         }
                     }
@@ -591,27 +591,30 @@ where
 /// Write-through-any-path-updates-all (deviation 7: `WorkingTree` holds no
 /// `ObjectStore` reference, so the store is threaded in as a parameter).
 ///
-/// Resolves the entry's link group via `read_link_group`. If the path has no
-/// group, upsert just that path with the new hash and return 1. Otherwise
-/// collect every LIVE (non-Deleted) working-tree path whose resolved group id
-/// equals the target, and upsert each with `hash = new_hash` while preserving
-/// its own `mode`/`uid`/`gid`/`attrs`. Returns the number of updated entries.
+/// Resolves the entry's group identity via `read_shared_id` — `Some(id)`
+/// only for marked hardlink-group members (the `agentvfs.shared` xattr), so
+/// plain files upsert just their own path. Otherwise collect every LIVE
+/// (non-Deleted) working-tree path whose resolved shared id equals the
+/// target, and upsert each with `hash = new_hash` while preserving its own
+/// `mode`/`uid`/`gid`/`attrs` (the id and the shared marker ride the attrs
+/// block, so group identity is stable across the content change). Returns
+/// the number of updated entries.
 ///
 /// O(tree) per group write is acceptable for Phase 2 — a group index (path →
-/// group-id) is a Phase 3+ optimization that collapses this to O(members).
+/// id) is a Phase 3+ optimization that collapses this to O(members).
 pub fn update_link_group(
     wt: &WorkingTree,
     store: &ObjectStore,
     path: &[u8],
     new_hash: Hash,
 ) -> Result<usize> {
-    update_link_group_with_resolver(wt, path, new_hash, |entry| read_link_group(store, entry))
+    update_link_group_with_resolver(wt, path, new_hash, |entry| read_shared_id(store, entry))
 }
 
 /// `st_nlink`: the group's LIVE (non-Deleted) path count. A path with no
-/// group reports 1 (itself).
+/// shared marker reports 1 (itself) — plain files never pay the scan.
 pub fn link_count(wt: &WorkingTree, store: &ObjectStore, path: &[u8]) -> Result<usize> {
-    link_count_with_resolver(wt, path, |entry| read_link_group(store, entry))
+    link_count_with_resolver(wt, path, |entry| read_shared_id(store, entry))
 }
 
 #[cfg(test)]
@@ -973,7 +976,7 @@ mod tests {
 #[cfg(test)]
 mod link_tests {
     use super::update_link_group_with_resolver;
-    use crate::attrs::{derive_link_group_id, read_link_group, AttrsBlock};
+    use crate::attrs::{read_inode_id, AttrsBlock};
     use crate::hash::{object_hash, Hash};
     use crate::object_store::ObjectStore;
     use crate::working_tree::{Entry, EntryKind, WorkingTree};
@@ -989,18 +992,65 @@ mod link_tests {
         (d, s)
     }
 
+    /// An attrs block carrying a group id AND the `agentvfs.shared` marker —
+    /// the group scan discriminates on the marker (plain entries carry a
+    /// bare id and never scan).
+    fn shared_block(s: &ObjectStore, id: Hash) -> Hash {
+        crate::attrs::write_attrs_block(
+            s,
+            &AttrsBlock {
+                xattrs: vec![(crate::attrs::XATTR_SHARED.to_vec(), vec![])],
+                device: None,
+                inode_id: Some(id),
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn group_id_is_deterministic_and_membership_scoped() {
+    fn shared_inode_id_defines_the_group() {
+        // Phase 14 semantics: a hardlink group IS the set of live entries
+        // carrying the same inode id. The id is an opaque minted value —
+        // stable for the group's whole life (membership changes never
+        // re-derive it); two independent files with identical content carry
+        // distinct ids because their creation paths differ (attrs.rs
+        // derive_inode_id tests pin that side).
+        let (_d, s) = tmp();
         let content = object_hash(b"blob", b"data");
-        let g1 = derive_link_group_id(&content, &[b"/a".to_vec(), b"/b".to_vec()]);
-        let g2 = derive_link_group_id(&content, &[b"/b".to_vec(), b"/a".to_vec()]); // order-indep
-        assert_eq!(g1, g2);
-        // adding a member changes the id (membership IS the identity)
-        let g3 = derive_link_group_id(&content, &[b"/a".to_vec(), b"/b".to_vec(), b"/0".to_vec()]);
-        assert_ne!(g1, g3);
-        // same content, disjoint path sets -> distinct ids (no false merge)
-        let g4 = derive_link_group_id(&content, &[b"/x".to_vec(), b"/y".to_vec()]);
-        assert_ne!(g1, g4);
+        let gid = Hash([7; 32]);
+        let attrs = shared_block(&s, gid);
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        for m in [b"/a".to_vec(), b"/b".to_vec()] {
+            wt.upsert(
+                &m,
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: content,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: Some(attrs),
+                },
+            );
+        }
+        assert_eq!(crate::working_tree::link_count(&wt, &s, b"/a").unwrap(), 2);
+        // an entry with a different id — same content, marked shared too —
+        // is NOT a member
+        let other = shared_block(&s, Hash([8; 32]));
+        wt.upsert(
+            b"/c",
+            Entry {
+                kind: EntryKind::Blob,
+                hash: content,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                attrs: Some(other),
+            },
+        );
+        assert_eq!(crate::working_tree::link_count(&wt, &s, b"/a").unwrap(), 2);
+        assert_eq!(crate::working_tree::link_count(&wt, &s, b"/c").unwrap(), 1);
     }
 
     #[test]
@@ -1008,16 +1058,8 @@ mod link_tests {
         let (_d, s) = tmp();
         let content = object_hash(b"blob", b"shared");
         let members = [b"/a".to_vec(), b"/usr/bin/b".to_vec(), b"/c".to_vec()];
-        let gid = derive_link_group_id(&content, &members);
-        let attrs = crate::attrs::write_attrs_block(
-            &s,
-            &AttrsBlock {
-                xattrs: vec![],
-                device: None,
-                link_group: Some(gid),
-            },
-        )
-        .unwrap();
+        let gid = Hash([7; 32]);
+        let attrs = shared_block(&s, gid);
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         for m in &members {
@@ -1052,16 +1094,8 @@ mod link_tests {
         let (_d, s) = tmp();
         let content = object_hash(b"blob", b"shared");
         let members = [b"/a".to_vec(), b"/b".to_vec(), b"/c".to_vec()];
-        let gid = derive_link_group_id(&content, &members);
-        let attrs = crate::attrs::write_attrs_block(
-            &s,
-            &AttrsBlock {
-                xattrs: vec![],
-                device: None,
-                link_group: Some(gid),
-            },
-        )
-        .unwrap();
+        let gid = Hash([7; 32]);
+        let attrs = shared_block(&s, gid);
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         for m in &members {
@@ -1109,7 +1143,7 @@ mod link_tests {
             crate::working_tree::update_link_group(&wt, &s, b"/solo", object_hash(b"blob", b"y"))
                 .unwrap();
         assert_eq!(n, 1);
-        assert!(read_link_group(&s, &wt.lookup(b"/solo").unwrap())
+        assert!(read_inode_id(&s, &wt.lookup(b"/solo").unwrap())
             .unwrap()
             .is_none());
     }
@@ -1180,22 +1214,28 @@ mod link_tests {
         let content = object_hash(b"blob", b"shared");
         let new_content = object_hash(b"blob", b"edited");
         let members = [b"/a".to_vec(), b"/b".to_vec()];
-        let gid = derive_link_group_id(&content, &members);
+        let gid = Hash([7; 32]);
         let attrs_a = crate::attrs::write_attrs_block(
             &s,
             &AttrsBlock {
-                xattrs: vec![(b"user.a".to_vec(), b"1".to_vec())],
+                xattrs: vec![
+                    (b"user.a".to_vec(), b"1".to_vec()),
+                    (crate::attrs::XATTR_SHARED.to_vec(), vec![]),
+                ],
                 device: None,
-                link_group: Some(gid),
+                inode_id: Some(gid),
             },
         )
         .unwrap();
         let attrs_b = crate::attrs::write_attrs_block(
             &s,
             &AttrsBlock {
-                xattrs: vec![(b"user.b".to_vec(), b"2".to_vec())],
+                xattrs: vec![
+                    (b"user.b".to_vec(), b"2".to_vec()),
+                    (crate::attrs::XATTR_SHARED.to_vec(), vec![]),
+                ],
                 device: None,
-                link_group: Some(gid),
+                inode_id: Some(gid),
             },
         )
         .unwrap();
@@ -1226,22 +1266,28 @@ mod link_tests {
         let (_d, s) = tmp();
         let content = object_hash(b"blob", b"same bytes");
         let members = [b"/a".to_vec(), b"/b".to_vec()];
-        let gid = derive_link_group_id(&content, &members);
+        let gid = Hash([7; 32]);
         let attrs_a = crate::attrs::write_attrs_block(
             &s,
             &AttrsBlock {
-                xattrs: vec![(b"user.a".to_vec(), b"1".to_vec())],
+                xattrs: vec![
+                    (b"user.a".to_vec(), b"1".to_vec()),
+                    (crate::attrs::XATTR_SHARED.to_vec(), vec![]),
+                ],
                 device: None,
-                link_group: Some(gid),
+                inode_id: Some(gid),
             },
         )
         .unwrap();
         let attrs_b = crate::attrs::write_attrs_block(
             &s,
             &AttrsBlock {
-                xattrs: vec![(b"user.b".to_vec(), b"2".to_vec())],
+                xattrs: vec![
+                    (b"user.b".to_vec(), b"2".to_vec()),
+                    (crate::attrs::XATTR_SHARED.to_vec(), vec![]),
+                ],
                 device: None,
-                link_group: Some(gid),
+                inode_id: Some(gid),
             },
         )
         .unwrap();
@@ -1268,13 +1314,13 @@ mod link_tests {
         );
 
         // Same content and the same attrs object are insufficient evidence of
-        // inode identity when the attrs block has no link_group record.
+        // inode identity when the attrs block has no inode id record.
         let plain_attrs = crate::attrs::write_attrs_block(
             &s,
             &AttrsBlock {
                 xattrs: vec![(b"user.same".to_vec(), b"value".to_vec())],
                 device: None,
-                link_group: None,
+                inode_id: None,
             },
         )
         .unwrap();

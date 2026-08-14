@@ -552,27 +552,33 @@ parse path; the control channel authenticates and enforces branch isolation.
 
 ## What Remains Open
 
-- **Rename-stable overlay identity — the next design step.**
-  `NodeKey::Overlay` is keyed by path, so rename is two separate atomic steps
-  (the WorkingTree move, then the inode-table `rewrite_prefix` rekey); a
-  lookup racing the window resolves the moved entry, misses the
-  not-yet-rekeyed reverse map, and mints a duplicate nodeid for the same
-  file — st_ino/attr aliasing, the incoherence class the release-nydusd race
-  fix (baselines-config.md §4d) eliminated. Latent only under multi-worker
-  serving (unreachable in the single-queue vhost-user configs gated to date);
-  close it before anyone raises vhost queue counts. Fix: mint a stable birth
-  id per overlay entry at creation, stored in the attrs side-table —
-  i.e. generalize `OverlayGroup` so every entry has one — making rename a
-  pure WorkingTree move with zero table work; deletes `rewrite_prefix` /
-  `update_path` / `rekey` wholesale. Also the fastest option at runtime: the
-  attrs block is already read at resolve time (zero hot-path cost) and rename
-  loses its O(live-subtree) rekey. The cost is format, not speed: attrs
-  layout + snapshot compat + hardlink-semantics merge (plain files become
-  single-member groups) + existing-store migration — a design cycle, not a
-  patch. **Spec: docs/superpowers/specs/2026-08-14-agentvfs-phase14-rename-stable-identity-design.md**
-  (birth ids in AVAT tag 4, NodeKey::Overlay(Hash), publisher critical
-  sections + resolver revalidation, V-A locked path scan with V-B dentry
-  chains deferred).
+- **Rename-stable overlay identity — LANDED Phase 14 (2026-08-14).**
+  The recorded multi-queue blocker is closed. Overlay identity is a minted
+  inode id (AVAT tag 4, `derive_inode_id(content, creation_path)` —
+  deterministic, rename-invariant) instead of the path; NodeKey =
+  `Base(ino) | Overlay(id) | OverlayShared(id)` (the shared variant mirrors
+  the `agentvfs.shared` block marker so sever/nlink discriminate groups
+  without a tree scan). Rename does ZERO identity-table work — V-A keeps a
+  locked paths-only `rewrite_prefix` for dispatch freshness (sub-ms at
+  table sizes; V-B dentry chains deferred until it measures hot). The race
+  fix proper: publishers run WT-publish + identity-table transitions in one
+  identity-lock section; resolvers probe unlocked and revalidate under the
+  lock, so no interleaving mints a duplicate nodeid. `link()` propagates
+  the source id (group join O(members)→O(1); `derive_link_group_id`
+  deleted). Format: AVT2 tree bodies untouched; AVAT tag 3 decode-aliases
+  legacy group ids; mount-time migration mints wholesale (`format` marker;
+  rollback to a pre-migration root unsupported); fork StateBlob v1→v2.
+  Spec: docs/superpowers/specs/2026-08-14-agentvfs-phase14-rename-stable-identity-design.md.
+  Evidence: cargo 325/325 (incl. copy-up/rename-vs-lookup storm tests —
+  one nodeid per id — and a v3 migration test; the proptest pinned the
+  virtual-transparency rename regression), clippy clean, gate2 11/11,
+  gate4 11/11 + 6/6, gate9d 42/43 (sole miss = the documented 7.0-kernel
+  d4_qemu_unset_hazard_detected miscalibration, loud since 2026-08-08 and
+  flaky across runs; r4 pin re-stamped to 325), gate14 sphinx linear
+  spot cell green. Two bugs the suite caught: a dir_snapshot revalidation
+  counting tombstones its probe never sees (deterministic re-probe
+  livelock), and recheck_node's blind spot for base nodes under
+  synthesized virtual dirs (rename of such a dir → ENOENT).
 - **Kata as a deployment target** (QEMU or Cloud Hypervisor only) — the one
   named progression item not done; orchestration work, not research.
 - **DAX — LANDED v1 (2026-08-14, gate13 14/14 ×2, A/B recorded).** The
@@ -627,8 +633,8 @@ parse path; the control channel authenticates and enforces branch isolation.
   trace-accurate prefetch alone buys 8.6–22.8%; adding the in-place
   page cache buys 24.2–50% — the I/O-stack shortcut is the bigger half,
   matching §4e's ~7% blobcache-prefetch ceiling). Does NOT fix metadata
-  round-trips: that path's reducers are multi-queue serving (blocked on
-  the rename-stable overlay identity step above) and the Phase 7.5
+  round-trips: that path's reducers are multi-queue serving (unblocked by
+  Phase 14's rename-stable identity, above) and the Phase 7.5
   readdirplus batching (landed).
 - **Block-hybrid (parked; the shape if §4b's "block-backing variant" ever
   unparks).** Block-backing = expose a virtual block device (virtio-blk/ublk)
@@ -723,7 +729,10 @@ spike (boot / staleness envelope)                [done]
 -> speculative-chess VM fork (10)                [done — 67/67]
 -> memsnap latency (11)                          [done — 16/16 ×3]
 -> fork-window latency (12)                      [done — 16/16 ×3]
--> optional: kata / DAX
+-> virtio-fs DAX window (13)                     [done — gate13 14/14; §4g recorded, matrix stays non-DAX]
+-> rename-stable identity (14)                   [done — 325/325, gates 2/4/9d]
+-> multi-queue serving (metadata round-trips)    [next — unblocked by 14]
+-> optional: kata
 ```
 
 ## References

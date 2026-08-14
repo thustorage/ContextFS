@@ -487,9 +487,10 @@ fn restore_rejects_bad_blob() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "corrupt json");
     assert_untouched(&fs2);
 
-    // Right magic, valid JSON, wrong version.
+    // Right magic, valid JSON, wrong version (a version this build does not
+    // know — the current version must restore cleanly, checked below).
     let mut doc: serde_json::Value = serde_json::from_slice(&blob[8..]).unwrap();
-    doc["version"] = 2u32.into();
+    doc["version"] = 99u32.into();
     let mut bad_version = b"AVFSST01".to_vec();
     bad_version.extend_from_slice(&serde_json::to_vec(&doc).unwrap());
     let err = fs2.restore_state(&bad_version).unwrap_err();

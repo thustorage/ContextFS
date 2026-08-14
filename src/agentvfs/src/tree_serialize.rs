@@ -929,7 +929,7 @@ mod tests {
                     (b"security.capability".to_vec(), vec![1, 0, 0, 2, 0, 0x20]),
                 ],
                 device: None,
-                link_group: None,
+                inode_id: None,
             },
         )
         .unwrap();
@@ -946,7 +946,7 @@ mod tests {
             &crate::attrs::AttrsBlock {
                 xattrs: vec![],
                 device: Some((1, 3)),
-                link_group: None,
+                inode_id: None,
             },
         )
         .unwrap();
@@ -975,7 +975,7 @@ mod tests {
                         &crate::attrs::AttrsBlock {
                             xattrs: vec![],
                             device: Some((7, 0)),
-                            link_group: None,
+                            inode_id: None,
                         },
                     )
                     .unwrap(),
@@ -1118,7 +1118,7 @@ mod tests {
             &crate::attrs::AttrsBlock {
                 xattrs: vec![(b"user.x".to_vec(), b"y".to_vec())],
                 device: None,
-                link_group: None,
+                inode_id: None,
             },
         )
         .unwrap();

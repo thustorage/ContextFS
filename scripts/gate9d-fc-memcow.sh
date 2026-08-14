@@ -179,6 +179,10 @@
 #   2026-08-14: r4 pin raised 317 -> 320 (+3 DAX v1.1 tests: base-file
 #   mutation guard serving reads past a declined copy-up; dax_prefixes mark
 #   scope; dax_exclude_prefixes deny-wins).
+#   2026-08-14: r4 pin raised 320 -> 325 (Phase 14 rename-stable identity:
+#   +2 attrs inode-id/legacy-alias + derive tests, +2 multi-worker storm
+#   tests (copy-up/rename vs lookup — one nodeid per id), +1 v3 store
+#   migration test; link-group tests re-pinned same-count).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -2181,16 +2185,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (320 — 2026-08-14 stamp: +3 DAX mutation-guard/prefix/exclude tests; was 317)"
+log "regression r4: cargo test -p agentvfs (325 — 2026-08-14 Phase 14 stamp: +5 identity/storm/migration tests; was 320)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 320 ]]; then
+if [[ ${r4_total:-0} = 325 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 320 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 325 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

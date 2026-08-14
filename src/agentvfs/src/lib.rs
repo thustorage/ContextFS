@@ -23,8 +23,9 @@ pub mod vfs;
 pub mod working_tree;
 
 pub use attrs::{
-    decode_attrs_block, derive_link_group_id, encode_attrs_block, read_attrs_block,
-    read_link_group, write_attrs_block, AttrsBlock,
+    attrs_shared, decode_attrs_block, derive_inode_id, encode_attrs_block,
+    read_attrs_block, read_inode_id, read_shared_id, write_attrs_block, AttrsBlock,
+    XATTR_SHARED,
 };
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};

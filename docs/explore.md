@@ -572,29 +572,51 @@ parse path; the control channel authenticates and enforces branch isolation.
   patch.
 - **Kata as a deployment target** (QEMU or Cloud Hypervisor only) — the one
   named progression item not done; orchestration work, not research.
-- **DAX — re-ranked 2026-08-13: the top structural reducer, no longer a
-  "not adopted" candidate.** Previously: unwired on both VMMs, both measured
-  at page-cache speed warm (Gate 7 C2); no gate called for it. The re-rank
-  follows the §4b residual attribution (baselines-config.md: the surviving
-  ~3.3× on fs+mm-mixed steps is the per-op FUSE/vhost-user round-trip path)
-  plus the FlacIO factor analysis (FAST'25 liu-yubo: trace-accurate prefetch
-  alone buys 8.6–22.8%; adding the in-place page cache buys 24.2–50% — the
-  I/O-stack shortcut is the bigger half, matching §4e's ~7% blobcache-prefetch
-  ceiling). Design: a shared-memory BAR window on the FC virtio-fs device —
-  the 9c fork owns both ends, QEMU has virtio-fs DAX upstream, the guest
-  kernel fixture is ours. Guest data reads + mmaps of DAX-flagged files map
-  the host page cache directly: zero FUSE requests, zero copies, and the
-  double cache disappears (today a page lives in blobcache AND guest page
-  cache). Side benefit: DAX-backed file pages are host memory, so the guest
-  page cache leaves the RAM image for free — the Phase 11/12-deferred
-  elision lever on the ~855 ms capture below — while the memory↔fs pairing
-  stays sound (clean file pages are covered by the fs checkpoint). Does NOT
-  fix metadata round-trips: that path's reducers are multi-queue serving
-  (blocked on the rename-stable overlay identity step above) and the Phase
-  7.5 readdirplus batching (landed). Dependency order: rename-stable identity
-  → raise vhost queue counts → DAX window. An in-VMM backend would kill the
-  IPC hop but breaks the threat model (backend = security boundary);
-  busy-poll on a pinned sidecar core needs no VMM change.
+- **DAX — LANDED v1 (2026-08-14, gate13 14/14 ×2, A/B recorded).** The
+  re-rank (2026-08-13, below) held: the per-op FUSE/vhost-user round-trip
+  path was the §4b residual, and FlacIO's factor analysis said the
+  in-place page cache is the bigger half of the win. What shipped: a
+  shared-memory DAX window on the FC fork's virtio-fs device (memfd +
+  own KVM memslot, outside the RAM image), generic vhost-user
+  SHMEM_MAP/UNMAP on the backend-req channel, per-inode DAX
+  (`-o dax=inode` + FUSE_ATTR_DAX on base regular files), daemon-side
+  chunk→blob-offset map pipeline with content oracle, and a
+  mapping-registry re-map at restore (REPLY_ACK-fenced before resume).
+  Spec: docs/superpowers/specs/2026-08-13-agentvfs-phase13-dax-design.md.
+  Three findings the sketch did not foresee: (1) upstream fuse_dax
+  deadlocks when an inode is evicted inside the virtio-fs completion
+  worker (synchronous REMOVEMAPPING waits for a reply only that worker
+  can deliver — captured live; unfixed upstream) → we ship
+  `kernel-dax/` (6.17.13 + async-removemapping patch, virtiofs built
+  in) and DAX runs default to it; (2) a copy-up flipping a marked file
+  under a guest-cached S_DAX inode ENOSYSes all later reads → `copy_up`
+  declines mutations of marked files (the v1 write hole, fail-fast
+  EACCES), and `dax_prefixes`/`dax_exclude_prefixes` scope the mark to
+  read-hot trees (`/opt/miniconda3`, `/usr`, minus `conda-meta`) so
+  agent edits in /testbed keep the plain copy-up path; (3) restore
+  needed the GPA re-allocation skip + the backend-req thread
+  spawn-before-send fix (circular wait). A/B (fsdig7 3+3 interleaved,
+  baselines-config §4g): 3310/3310/3296 SHMEM_MAPs per on-cell, 0
+  mutation declines, steps neutral on the warm dig (both arms ride
+  memory-speed caches — the off-arm's page cache arrives warm inside
+  the snapshot), interpreter-startup step ~11% (0.236→0.209 s median),
+  baseline store ~13.7% smaller (168.7→145.6 MB median — guest page
+  cache for marked files never enters the RAM image). Cold-touch and
+  memory-pressure re-fault wins are mechanism-proven by gate13 B2 but
+  not matrix-measured (dig starts warm) — a cold-boot A/B is the
+  follow-up.
+  Writable DAX (copy-up + dirty tracking at checkpoint) stays a
+  separate phase. Previously: unwired on both VMMs, both measured at
+  page-cache speed warm (Gate 7 C2); no gate called for it. The re-rank
+  followed the §4b residual attribution (baselines-config.md: the
+  surviving ~3.3× on fs+mm-mixed steps is the per-op FUSE/vhost-user
+  round-trip path) plus the FlacIO factor analysis (FAST'25 liu-yubo:
+  trace-accurate prefetch alone buys 8.6–22.8%; adding the in-place
+  page cache buys 24.2–50% — the I/O-stack shortcut is the bigger half,
+  matching §4e's ~7% blobcache-prefetch ceiling). Does NOT fix metadata
+  round-trips: that path's reducers are multi-queue serving (blocked on
+  the rename-stable overlay identity step above) and the Phase 7.5
+  readdirplus batching (landed).
 - **Block-hybrid (parked; the shape if §4b's "block-backing variant" ever
   unparks).** Block-backing = expose a virtual block device (virtio-blk/ublk)
   served host-side from the store; the guest mounts ext4/EROFS and does its

@@ -569,7 +569,10 @@ parse path; the control channel authenticates and enforces branch isolation.
   loses its O(live-subtree) rekey. The cost is format, not speed: attrs
   layout + snapshot compat + hardlink-semantics merge (plain files become
   single-member groups) + existing-store migration — a design cycle, not a
-  patch.
+  patch. **Spec: docs/superpowers/specs/2026-08-14-agentvfs-phase14-rename-stable-identity-design.md**
+  (birth ids in AVAT tag 4, NodeKey::Overlay(Hash), publisher critical
+  sections + resolver revalidation, V-A locked path scan with V-B dentry
+  chains deferred).
 - **Kata as a deployment target** (QEMU or Cloud Hypervisor only) — the one
   named progression item not done; orchestration work, not research.
 - **DAX — LANDED v1 (2026-08-14, gate13 14/14 ×2, A/B recorded).** The

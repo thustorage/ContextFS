@@ -51,21 +51,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuse_backend_rs::abi::fuse_abi::{
-    stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid,
+    stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid, FUSE_ATTR_DAX,
 };
+use fuse_backend_rs::abi::virtio_fs::{RemovemappingOne, SetupmappingFlags};
 use fuse_backend_rs::api::filesystem::{
     Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, ZeroCopyReader,
     ZeroCopyWriter,
 };
 use nydus_api::ConfigV2;
-use nydus_rafs::metadata::{RafsInode, RafsInodeWalkAction, RafsSuper};
-use nydus_storage::device::BlobDevice;
+use nydus_rafs::metadata::{RafsInode, RafsInodeExt, RafsInodeWalkAction, RafsSuper};
+use nydus_storage::device::{BlobChunkInfo, BlobDevice, BlobPrefetchRequest};
+use nydus_utils::{round_down, round_up};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{read_attrs_block, read_link_group, write_attrs_block, AttrsBlock};
@@ -119,6 +123,18 @@ pub struct AgentVfsMountConfig {
     /// thread commits every N seconds until `destroy()`/drop.
     #[serde(default)]
     pub checkpoint_interval_secs: u64,
+    /// Enable virtio-fs DAX for read-only mappings of RAFS base files.
+    /// Default false: the non-DAX path is byte-identical to previous builds.
+    #[serde(default)]
+    pub dax: bool,
+    /// Restrict the per-inode DAX mark to base files under these path
+    /// prefixes (mount-root absolute, e.g. ["/opt/miniconda3", "/usr"]).
+    /// Empty = mark every base regular file (gate default). Base files
+    /// outside the mark set stay mutable: the guest never caches S_DAX for
+    /// them, so the base→overlay copy-up flip is safe there. The copy_up
+    /// mutation guard fires only for marked files.
+    #[serde(default)]
+    pub dax_prefixes: Vec<String>,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
@@ -588,6 +604,23 @@ struct StateBlob {
     mount_time: u64,
     table: TableState,
     handles: HandlesState,
+    /// Active DAX mappings at capture (Phase 13; empty when DAX is off).
+    /// Serde-default keeps v1 blobs without the field loadable.
+    #[serde(default)]
+    dax_mappings: Vec<DaxMapRec>,
+}
+
+/// One guest-window DAX mapping, keyed by the guest-chosen window offset
+/// (`moffset`). Everything needed to re-establish the mapping after a
+/// restore: re-resolve the node (the table is restored verbatim), recompute
+/// the blob offsets, re-materialize, and re-map at the same `moffset` —
+/// the restored guest's mapping table names exactly these window offsets.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+struct DaxMapRec {
+    node: u64,
+    foffset: u64,
+    len: u64,
+    moffset: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -815,6 +848,25 @@ pub struct AgentVfs {
     i_uid: u32,
     i_gid: u32,
     checkpoint_thread: Mutex<Option<CheckpointThread>>,
+    /// True when virtio-fs DAX is enabled for this mount.
+    dax_enabled: bool,
+    /// Path prefixes that receive the per-inode DAX mark (empty = all base
+    /// regular files). See `AgentVfsMountConfig::dax_prefixes`.
+    dax_prefixes: Vec<String>,
+    /// Filecache work_dir, used to open `<work_dir>/<blob_id>.blob.data` fds
+    /// for DAX mappings.
+    blobcache_work_dir: std::path::PathBuf,
+    /// Active DAX mappings, keyed by guest window offset (one record per
+    /// guest SETUPMAPPING; the 2 MiB unit split is internal). Serialized
+    /// into the device-state blob so a restored daemon can re-establish the
+    /// window content before the guest resumes — the DAX window is not part
+    /// of the RAM image, and the guest's mapping table IS, so without the
+    /// re-map a restored guest would read zeros from a fresh window.
+    dax_maps: Mutex<BTreeMap<u64, DaxMapRec>>,
+    /// DAX mappings installed by `restore_state`, awaiting the vhost-user
+    /// backend-req channel (whichever arrives last triggers the re-map —
+    /// see `restore_dax_mappings`).
+    pending_dax_restore: Mutex<Vec<DaxMapRec>>,
 }
 
 enum ChildKind {
@@ -871,6 +923,30 @@ impl AgentVfs {
         let blob_infos = sb.superblock.get_blob_infos();
         let device = BlobDevice::new(&rafs_cfg, &blob_infos, "/")?;
         let root_rafs_ino = sb.superblock.root_ino();
+        let blobcache_work_dir = rafs_cfg
+            .get_cache_working_directory()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+
+        if cfg.dax {
+            if blobcache_work_dir.as_os_str().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: DAX requires a blobcache work_dir",
+                ));
+            }
+            let cache_compressed = rafs_cfg
+                .cache
+                .as_ref()
+                .map(|c| c.cache_compressed)
+                .unwrap_or(false);
+            if cache_compressed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: DAX requires an uncompressed blobcache (cache.compressed=false)",
+                ));
+            }
+        }
 
         let (sec, _) = now_secs();
         let fs = Self {
@@ -894,9 +970,19 @@ impl AgentVfs {
             i_uid: unsafe { libc::geteuid() },
             i_gid: unsafe { libc::getegid() },
             checkpoint_thread: Mutex::new(None),
+            dax_enabled: cfg.dax,
+            dax_prefixes: cfg.dax_prefixes.clone(),
+            blobcache_work_dir,
+            dax_maps: Mutex::new(BTreeMap::new()),
+            pending_dax_restore: Mutex::new(Vec::new()),
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
         Ok(fs)
+    }
+
+    /// Whether virtio-fs DAX is enabled for this mount.
+    pub fn dax_enabled(&self) -> bool {
+        self.dax_enabled
     }
 
     /// The mounted WorkingTree (host-side assertions and Phase 5 verbs).
@@ -1185,6 +1271,13 @@ impl AgentVfs {
                 nodes: self.table.snapshot_all(),
             },
             handles,
+            dax_mappings: self
+                .dax_maps
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect(),
         };
         let mut out = STATE_BLOB_MAGIC.to_vec();
         serde_json::to_writer(&mut out, &blob).map_err(io::Error::from)?;
@@ -1245,6 +1338,10 @@ impl AgentVfs {
         ));
         control.branch = state.branch;
         self.mount_time.store(state.mount_time, Ordering::Relaxed);
+        // DAX mappings ride the blob but are re-established only once the
+        // backend-req channel exists — the daemon calls
+        // `restore_dax_mappings` when both halves are present.
+        *self.pending_dax_restore.lock().unwrap() = state.dax_mappings;
         Ok(())
     }
 
@@ -1708,13 +1805,41 @@ impl AgentVfs {
         }
     }
 
+    /// Whether a base-backed node carries the per-inode DAX mark: regular
+    /// files whose rafs path lands under `dax_prefixes` (empty = all). The
+    /// `copy_up` mutation guard keys on the same predicate — only a marked
+    /// file can have S_DAX cached in the guest, so only its backing flip
+    /// is unsafe.
+    fn dax_marks_node(&self, rafs_path: &[u8]) -> bool {
+        if self.dax_prefixes.is_empty() {
+            return true;
+        }
+        self.dax_prefixes.iter().any(|p| {
+            let p = p.as_bytes();
+            rafs_path == p || (rafs_path.starts_with(p) && rafs_path.get(p.len()) == Some(&b'/'))
+        })
+    }
+
     fn entry_for(&self, node: &Node) -> io::Result<Entry> {
         let attr = self.attr_for(node)?;
+        // Per-inode DAX mark (honored on `-o dax=inode` mounts): base-backed
+        // regular files only, path-scoped by `dax_prefixes`. Overlay files
+        // stay on the plain FUSE read/write/mmap path — that is what keeps
+        // copy-up and mutation safe under a DAX mount.
+        let attr_flags = if self.dax_enabled
+            && matches!(node.backing, Backing::Base(_))
+            && (attr.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && self.dax_marks_node(&node.rafs_path)
+        {
+            FUSE_ATTR_DAX
+        } else {
+            0
+        };
         Ok(Entry {
             inode: node.id,
             generation: node.generation,
             attr,
-            attr_flags: 0,
+            attr_flags,
             attr_timeout: self.attr_timeout,
             entry_timeout: self.entry_timeout,
         })
@@ -1788,6 +1913,25 @@ impl AgentVfs {
             }
         }
         let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
+        // DAX v1 write hole, fail-fast form: under dax=inode a DAX-marked
+        // base regular file may carry S_DAX in the guest (marked at lookup,
+        // and the guest cannot un-mark a live inode). Flipping it to Overlay
+        // here would leave the guest issuing SETUPMAPPINGs we must refuse
+        // (ENOSYS) for reads it can no longer serve — there is no fallback
+        // from a live S_DAX inode. Decline the mutation instead: marked
+        // base files are immutable under a DAX mount (open(O_WRONLY),
+        // truncate, setattr, link, xattr, rename all fail EACCES loudly),
+        // reads keep the window. Base files OUTSIDE the mark set
+        // (`dax_prefixes`) and directories copy up as usual — the guest
+        // never caches S_DAX for them. The gate greps for this line.
+        if self.dax_enabled && inode.is_reg() && self.dax_marks_node(&node.rafs_path) {
+            warn!(
+                "agentvfs: DAX base-file mutation declined (EACCES): {:?} — \
+                 mutation of a DAX-marked base file under dax=inode (v1 write hole)",
+                node.path
+            );
+            return Err(io_err(libc::EACCES));
+        }
         let mut attr = inode.get_attr();
         if !self.sb.meta.explicit_uidgid() {
             attr.uid = self.i_uid;
@@ -2861,6 +3005,229 @@ impl AgentVfs {
 }
 
 // ---------------------------------------------------------------------------
+// DAX helpers
+// ---------------------------------------------------------------------------
+
+impl AgentVfs {
+    /// Resolve a `RafsInodeExt` by walking `rafs_path` from the RAFS root.
+    ///
+    /// RAFS v6 direct mode's `get_extended_inode(ino)` only supports
+    /// directories; regular files must be reached via `get_child_by_name` from
+    /// their parent directory. This helper works for all RAFS versions/modes
+    /// because it mirrors `RafsSuper::ino_from_path` but keeps the extended
+    /// inode object instead of discarding it.
+    fn rafs_ext_inode_by_path(&self, rafs_path: &[u8]) -> io::Result<Arc<dyn RafsInodeExt>> {
+        let p = Path::new(std::ffi::OsStr::from_bytes(rafs_path));
+        let root_ino = self.sb.superblock.root_ino();
+        let mut parent = map_rafs!(self.sb.get_extended_inode(root_ino, false))?;
+        for comp in p.components().skip(1) {
+            match comp {
+                std::path::Component::Normal(name) => {
+                    parent = map_rafs!(parent.get_child_by_name(name))?;
+                }
+                _ => return Err(io_err(libc::EINVAL)),
+            }
+        }
+        Ok(parent)
+    }
+
+    /// Gather the RAFS chunks covering the FILE-relative range
+    /// `[start, start + len)` for a base regular file, each paired with its
+    /// file-relative start offset (accumulated from uncompressed sizes — the
+    /// `BlobChunkInfo` trait exposes no file offset for v6 chunks). Verifies
+    /// that all chunks belong to the same blob and are contiguous in
+    /// uncompressed (blob-offset) space — the precondition for a flat DAX
+    /// mapping of the blobcache file. Returns the chunks in file order.
+    fn dax_chunks_for_range(
+        &self,
+        inode: &dyn RafsInodeExt,
+        start: u64,
+        len: u64,
+) -> io::Result<Vec<(u64, Arc<dyn BlobChunkInfo>)>> {
+        let end = start + len;
+        let chunk_count = inode.get_chunk_count();
+        let mut chunks = Vec::new();
+        let mut prev_end: Option<u64> = None;
+        let mut blob_idx: Option<u32> = None;
+        let mut file_pos: u64 = 0;
+
+        for i in 0..chunk_count {
+            let chunk = map_rafs!(inode.get_chunk_info(i))?;
+            // Range filtering is in FILE-offset space — chunk
+            // uncompressed_offset() is blob-absolute and the two coincide
+            // only for the file that happens to start the blob.
+            let fstart = file_pos;
+            let fend = fstart + chunk.uncompressed_size() as u64;
+            file_pos = fend;
+            // Skip chunks wholly before the range.
+            if fend <= start {
+                continue;
+            }
+            // Stop once past the range.
+            if fstart >= end {
+                break;
+            }
+            // Same-blob check.
+            match blob_idx {
+                None => blob_idx = Some(chunk.blob_index()),
+                Some(idx) if idx != chunk.blob_index() => {
+                    return Err(io_err(libc::ENOSYS));
+                }
+                _ => {}
+            }
+            // Contiguity in blob (uncompressed-offset) space.
+            let cstart = chunk.uncompressed_offset();
+            let cend = cstart + chunk.uncompressed_size() as u64;
+            if let Some(pe) = prev_end {
+                if cstart != pe {
+                    return Err(io_err(libc::ENOSYS));
+                }
+            }
+            prev_end = Some(cend);
+            chunks.push((fstart, chunk));
+        }
+        Ok(chunks)
+    }
+
+    /// Shared DAX map pipeline behind `setupmapping` and the restore-time
+    /// re-map: resolve the base file's chunks for the rounded range,
+    /// materialize them in the blobcache, then SHMEM_MAP the range at the
+    /// guest-chosen window offset.
+    fn dax_map_node_range(
+        &self,
+        node: &Node,
+        foffset: u64,
+        len: u64,
+        flags: u64,
+        moffset: u64,
+        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
+    ) -> io::Result<()> {
+        // Only base-backed regular files are DAX-mappable in v1. Overlay
+        // files are never FUSE_ATTR_DAX-marked (entry_for), so the guest
+        // keeps them on the plain FUSE path and this ENOSYS is defensive.
+        if matches!(node.backing, Backing::Overlay) {
+            return Err(io_err(libc::ENOSYS));
+        }
+        let rafs_inode = self.rafs_ext_inode_by_path(&node.rafs_path)?;
+        if !rafs_inode.is_reg() {
+            return Err(io_err(libc::ENOSYS));
+        }
+
+        let file_size = rafs_inode.size();
+        if foffset >= file_size {
+            return Err(io_err(libc::EINVAL));
+        }
+        // The kernel rounds setupmapping ranges out to the 2 MiB mapping
+        // unit, so foffset+len commonly overshoots EOF — clamp, don't
+        // reject (the tail clamps below keep the map inside the materialized
+        // chunk bytes).
+        let len = std::cmp::min(len, file_size - foffset);
+        if len == 0 {
+            return Ok(());
+        }
+
+        const MAPPING_UNIT_SIZE: u64 = 0x200000;
+        let map_start = round_down(foffset, MAPPING_UNIT_SIZE);
+        let map_end = round_up(foffset + len, MAPPING_UNIT_SIZE);
+        let map_len = map_end - map_start;
+
+        // Resolve the chunks covering the rounded range (file-offset space)
+        // and verify they are contiguous in uncompressed-offset space.
+        let chunks = self.dax_chunks_for_range(&*rafs_inode, map_start, map_len)?;
+        if chunks.is_empty() {
+            return Err(io_err(libc::EINVAL));
+        }
+        let blob_index = chunks[0].1.blob_index();
+        let blob_infos = self.sb.superblock.get_blob_infos();
+        let blob_info = blob_infos
+            .get(blob_index as usize)
+            .ok_or_else(|| io_err(libc::EIO))?;
+        let blob_id = blob_info.blob_id();
+
+        // Blob-absolute offset of file byte `map_start`: chunks[0].0 is the
+        // file-relative start of the first chunk covering the range.
+        let fd_offset = chunks[0].1.uncompressed_offset() + (map_start - chunks[0].0);
+        let last = chunks.last().expect("chunks non-empty");
+        let fetch_end = last.1.uncompressed_offset() + last.1.uncompressed_size() as u64;
+
+        // CRITICAL: materialize every chunk in the range before any SHMEM_MAP
+        // call. A hole in the cache file would silently serve zeros through
+        // DAX. fetch_range_synchronous blocks until the bytes are persisted.
+        // The range is clamped to the covering chunks — the rounded map range
+        // can run past the file's last chunk.
+        let prefetch = BlobPrefetchRequest {
+            blob_id: blob_id.to_string(),
+            offset: fd_offset,
+            len: fetch_end - fd_offset,
+        };
+        self.device
+            .fetch_range_synchronous(&[prefetch])
+            .map_err(|_| io_err(libc::EIO))?;
+
+        // Open the blobcache data file to obtain an fd for the VMM mapping.
+        let data_path = self
+            .blobcache_work_dir
+            .join(format!("{}{}", blob_id, nydus_storage::cache::BLOB_DATA_FILE_SUFFIX));
+        let data_file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&data_path)
+            .map_err(|e| {
+                warn!("agentvfs: cannot open blobcache data file {:?}: {}", data_path, e);
+                io_err(libc::EIO)
+            })?;
+
+        // The blobcache stores raw bytes at their uncompressed blob offsets.
+        // The guest memory offset corresponding to map_start is moffset
+        // adjusted by the same delta.
+        let mem_offset = moffset
+            .checked_sub(foffset - map_start)
+            .ok_or_else(|| io_err(libc::EINVAL))?;
+
+        // Never map pages wholly beyond the materialized range: for a file at
+        // the end of the blob those pages would lie past the cache file's
+        // end, and a guest touch would SIGBUS the VMM. The kernel zero-fills
+        // the final partial page of an mmap'd file, so rounding the end UP to
+        // the next page is safe. Coverage of the guest-requested
+        // [foffset, foffset+len) is unaffected — it is chunk-backed.
+        let page_end = round_up(fetch_end, 4096);
+        let map_len = std::cmp::min(map_len, page_end.saturating_sub(fd_offset));
+
+        // One SHMEM_MAP covers the whole range (page granularity is the only
+        // host-side constraint; the guest's own 2 MiB dmapping units are
+        // guest-internal).
+        vu_req.map(fd_offset, mem_offset, map_len, flags, data_file.as_raw_fd())?;
+        Ok(())
+    }
+
+    /// Re-establish DAX mappings after a state restore (Phase 13): the
+    /// daemon calls this once both the state blob and the backend-req
+    /// channel have arrived (either order). Every record re-runs the full
+    /// map pipeline — re-resolve, re-materialize, re-map at the recorded
+    /// window offset — and any failure is loud: a missed re-map would serve
+    /// the restored guest zero pages. Returns the number re-mapped.
+    pub fn restore_dax_mappings(
+        &self,
+        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
+    ) -> io::Result<usize> {
+        let pending = std::mem::take(&mut *self.pending_dax_restore.lock().unwrap());
+        let mut done = 0usize;
+        for rec in pending {
+            let node = self
+                .table
+                .get(rec.node)
+                .ok_or_else(|| io_err(libc::ESTALE))?;
+            self.dax_map_node_range(&node, rec.foffset, rec.len, 0, rec.moffset, vu_req)?;
+            self.dax_maps.lock().unwrap().insert(rec.moffset, rec);
+            done += 1;
+        }
+        if done > 0 {
+            log::info!("agentvfs: re-established {done} DAX mappings post-restore");
+        }
+        Ok(done)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FileSystem implementation
 // ---------------------------------------------------------------------------
 
@@ -2879,13 +3246,34 @@ impl FileSystem for AgentVfs {
     fn init(&self, _capable: FsOptions) -> io::Result<FsOptions> {
         // Advertised per spec; explicitly NOT: WRITEBACK_CACHE (Phase 4),
         // ZERO_MESSAGE_OPEN/OPENDIR (optimization), EXPORT_SUPPORT (no NFS).
-        Ok(FsOptions::ASYNC_READ
+        let mut opts = FsOptions::ASYNC_READ
             | FsOptions::PARALLEL_DIROPS
             | FsOptions::BIG_WRITES
             | FsOptions::ATOMIC_O_TRUNC
             | FsOptions::HANDLE_KILLPRIV
-            | FsOptions::CACHE_SYMLINKS)
+            | FsOptions::CACHE_SYMLINKS;
+        if self.dax_enabled {
+            opts |= FsOptions::MAP_ALIGNMENT;
+            // Per-inode DAX negotiation: INIT_EXT so the kernel parses
+            // flags2 (PERFILE_DAX is bit 33), PERFILE_DAX so the guest
+            // honors FUSE_ATTR_DAX on lookup/getattr when mounted
+            // `-o dax=inode`. Only base-backed regular files carry the
+            // mark (see entry_for); overlay files stay on the FUSE path.
+            opts |= FsOptions::INIT_EXT | FsOptions::PERFILE_DAX;
+        }
+        Ok(opts)
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX map_alignment ===
+    fn map_alignment(&self) -> io::Result<u16> {
+        if self.dax_enabled {
+            // 2 MiB alignment: log2(2 * 1024 * 1024) == 21.
+            Ok(21)
+        } else {
+            Ok(0)
+        }
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 
     fn destroy(&self) {
         self.stop_checkpoint_thread();
@@ -3765,6 +4153,109 @@ impl FileSystem for AgentVfs {
         self.flush(ctx, inode, handle, 0)?;
         self.tier2_fsync()
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX backend mappings ===
+    #[allow(clippy::too_many_arguments)]
+    fn setupmapping(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        _handle: Self::Handle,
+        foffset: u64,
+        len: u64,
+        flags: u64,
+        moffset: u64,
+        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
+    ) -> io::Result<()> {
+        if !self.dax_enabled {
+            return Err(io_err(libc::ENOSYS));
+        }
+
+        // Reject write mappings up front (v1 scope is read-only). Loudly:
+        // on a DAX-marked (base) inode, a non-extending buffered write or a
+        // MAP_SHARED|PROT_WRITE mmap lands here and the guest sees EACCES —
+        // the known v1 write hole. The gate greps for this line.
+        if (flags & SetupmappingFlags::WRITE.bits()) != 0 {
+            warn!(
+                "agentvfs: DAX write mapping declined (EACCES): inode {} foffset {} len {} — \
+                 in-place write to a base file under dax=inode (v1 write hole)",
+                inode, foffset, len
+            );
+            return Err(io_err(libc::EACCES));
+        }
+
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        self.dax_map_node_range(&node, foffset, len, flags, moffset, vu_req)?;
+        if len > 0 {
+            // Record for the device-state blob — the window is not part of
+            // the RAM image, so a restored daemon must re-establish every
+            // live mapping before the guest resumes.
+            self.dax_maps.lock().unwrap().insert(
+                moffset,
+                DaxMapRec {
+                    node: inode,
+                    foffset,
+                    len,
+                    moffset,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn removemapping(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        requests: Vec<RemovemappingOne>,
+        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
+    ) -> io::Result<()> {
+        if !self.dax_enabled {
+            return Err(io_err(libc::ENOSYS));
+        }
+        let result = vu_req.unmap(requests.clone());
+        // The guest has dropped these dmappings regardless of forwarding
+        // success — keep the registry mirroring the guest's table (a stale
+        // record would re-map a reused window offset at restore).
+        let mut maps = self.dax_maps.lock().unwrap();
+        for r in &requests {
+            let doomed: Vec<u64> = maps
+                .range(r.moffset..r.moffset.saturating_add(r.len))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in doomed {
+                maps.remove(&k);
+            }
+        }
+        drop(maps);
+        result
+    }
+
+    /// The per-inode DAX mark for GETATTR/SETATTR replies. Must agree with
+    /// `entry_for` on every attr-bearing reply: the guest kernel's
+    /// fuse_dax_dontcache flips the dentry when an attr reply lacks the
+    /// flag on an S_DAX inode, and the resulting eviction can fire inside a
+    /// request-completion worker — deadlocking the fuse_dax removemapping
+    /// path (guest-side, structural).
+    fn attr_reply_flags(&self, _ctx: &Context, inode: Self::Inode) -> u32 {
+        if !self.dax_enabled {
+            return 0;
+        }
+        let Some(node) = self.table.get(inode) else {
+            return 0;
+        };
+        if !matches!(node.backing, Backing::Base(_)) {
+            return 0;
+        }
+        if !self.dax_marks_node(&node.rafs_path) {
+            return 0;
+        }
+        match self.rafs_ext_inode_by_path(&node.rafs_path) {
+            Ok(ri) if ri.is_reg() => FUSE_ATTR_DAX,
+            _ => 0,
+        }
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 
     #[allow(clippy::too_many_arguments)]
     fn release(

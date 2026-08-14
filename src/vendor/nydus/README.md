@@ -202,3 +202,19 @@ see nydus-files.txt in this directory.
   `VhostUserFsBackendHandler.memserve_reg` field and its initializer, and
   the `update_memory` hook.
 
+
+### virtio-fs DAX backend (Phase 13, 2026-08-13)
+
+- `nydusd/src/virtiofs.rs`: DAX enablement for the AgentVfs backend
+  (marked blocks). `AgentVfsFsCacheReqHandler` implements fuse-backend-rs's
+  `FsCacheReqHandler` by forwarding map/unmap as vhost-user SHMEM_MAP /
+  SHMEM_UNMAP backend requests (vendored `vhost` 0.15.0 patch, see
+  `src/vendor/rust-vmm/`); `VhostUserFsBackend.vu_req` became
+  `Arc<Mutex<Option<Backend>>>` so the per-request handler can clone the
+  channel; `protocol_features()` advertises `SHMEM` only when the mounted
+  AgentVfs has DAX enabled (detected by downcasting the rootfs);
+  `handle_message` receives the handler instead of `None` on the DAX path.
+  One `info!` per map/unmap + atomic counters exist so the gate can prove
+  lifecycle and assert zero live mappings at checkpoint time.
+- `storage/src/cache/mod.rs`: re-export `filecache::BLOB_DATA_FILE_SUFFIX`
+  so the AgentVfs DAX path can name blobcache data files (marked block).

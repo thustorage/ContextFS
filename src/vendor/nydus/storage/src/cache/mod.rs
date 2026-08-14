@@ -48,6 +48,9 @@ pub mod state;
 
 pub use dummycache::DummyCacheMgr;
 pub use filecache::FileCacheMgr;
+// === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX blobcache path ===
+pub use filecache::BLOB_DATA_FILE_SUFFIX;
+// === AGENTVFS LOCAL CHANGE END ===
 #[cfg(target_os = "linux")]
 pub use fscache::FsCacheMgr;
 

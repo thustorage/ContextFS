@@ -23,10 +23,12 @@ blake3 = "1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-fuse-backend-rs = { workspace = true }
+fuse-backend-rs = { workspace = true, features = ["virtiofs"] }
+log = "0.4"
 nydus-api = { path = "../vendor/nydus/api" }
 nydus-rafs = { path = "../vendor/nydus/rafs" }
 nydus-storage = { path = "../vendor/nydus/storage" }
+nydus-utils = { path = "../vendor/nydus/utils" }
 
 [dev-dependencies]
 tempfile = "3"

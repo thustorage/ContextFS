@@ -5,11 +5,14 @@
 // SPDX-License-Identifier: (Apache-2.0 AND BSD-3-Clause)
 
 use std::any::Any;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::ops::Deref;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 
+use fuse_backend_rs::abi::virtio_fs;
 use fuse_backend_rs::api::{server::Server, Vfs};
 use fuse_backend_rs::transport::{FsCacheReqHandler, Reader, VirtioFsWriter};
 use vhost::vhost_user::{message::*, Backend, Listener};
@@ -299,6 +302,126 @@ mod agentvfs_memserve_tests {
     }
 }
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX FsCacheReqHandler ===
+/// Forwards fuse-backend-rs SETUPMAPPING/REMOVEMAPPING callbacks to the
+/// vhost-user frontend as SHMEM_MAP / SHMEM_UNMAP backend requests. Keeps
+/// atomic map/unmap counters so the spike gate can prove lifecycle and assert
+/// zero mappings at checkpoint time.
+struct AgentVfsFsCacheReqHandler {
+    backend: Backend,
+    map_count: AtomicU64,
+    unmap_count: AtomicU64,
+}
+
+impl AgentVfsFsCacheReqHandler {
+    fn new(backend: Backend) -> Self {
+        Self {
+            backend,
+            map_count: AtomicU64::new(0),
+            unmap_count: AtomicU64::new(0),
+        }
+    }
+
+    // These counters are exposed for the spike gate to assert lifecycle and
+    // zero mappings at checkpoint time.
+    #[allow(dead_code)]
+    fn map_count(&self) -> u64 {
+        self.map_count.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    fn unmap_count(&self) -> u64 {
+        self.unmap_count.load(Ordering::Relaxed)
+    }
+}
+
+impl FsCacheReqHandler for AgentVfsFsCacheReqHandler {
+    fn map(&mut self, foffset: u64, moffset: u64, len: u64, flags: u64, fd: RawFd) -> std::io::Result<()> {
+        // The wire flags are vhost-user VhostUserMMapFlags (only WRITABLE=1
+        // is defined — 0.17's validator rejects any other bit), NOT the FUSE
+        // setupmapping flags that arrive here (WRITE=1/READ=2). Bit 0 is
+        // write on both, so this is a passthrough of just that bit.
+        let wire_flags = flags & 0x1;
+        let req = VhostUserMMap {
+            shmid: 0,
+            padding: [0; 7],
+            fd_offset: foffset,
+            shm_offset: moffset,
+            len,
+            flags: wire_flags,
+        };
+        match self.backend.shmem_map(&req, fd) {
+            Ok(_) => {
+                self.map_count.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    "agentvfs: DAX SHMEM_MAP fd_offset=0x{:x} shm_offset=0x{:x} len=0x{:x} flags=0x{:x}",
+                    foffset, moffset, len, wire_flags
+                );
+                Ok(())
+            }
+            Err(e) => {
+                warn!(
+                    "agentvfs: DAX SHMEM_MAP failed: {} (fd_offset=0x{:x} shm_offset=0x{:x} len=0x{:x} flags=0x{:x})",
+                    e, foffset, moffset, len, wire_flags
+                );
+                Err(e)
+            }
+        }
+    }
+
+    fn unmap(&mut self, requests: Vec<virtio_fs::RemovemappingOne>) -> std::io::Result<()> {
+        let mut err = None;
+        for r in requests {
+            let req = VhostUserMMap {
+                shmid: 0,
+                padding: [0; 7],
+                fd_offset: 0,
+                shm_offset: r.moffset,
+                len: r.len,
+                flags: 0,
+            };
+            match self.backend.shmem_unmap(&req) {
+                Ok(_) => {
+                    self.unmap_count.fetch_add(1, Ordering::Relaxed);
+                    info!(
+                        "agentvfs: DAX SHMEM_UNMAP shm_offset=0x{:x} len=0x{:x}",
+                        r.moffset, r.len
+                    );
+                }
+                Err(e) => {
+                    warn!("agentvfs: DAX SHMEM_UNMAP failed: {}", e);
+                    err = Some(e);
+                }
+            }
+        }
+        err.map_or(Ok(()), Err)
+    }
+}
+
+/// Re-establish the state blob's DAX mappings once BOTH halves are present:
+/// the blob (stashed by `AgentVfs::restore_state`) and the backend-req
+/// channel (`set_backend_req_fd`). Either order triggers exactly one
+/// re-map — the pending list drains on success. No-op when DAX is off, the
+/// channel is not up yet, or the blob carried no mappings.
+fn maybe_restore_dax_mappings(
+    vu_req: &Arc<Mutex<Option<Backend>>>,
+    vfs: &Arc<Vfs>,
+) -> std::io::Result<()> {
+    let backend = vu_req.lock().unwrap().clone();
+    let Some(backend) = backend else { return Ok(()) };
+    let Some(fs) = vfs.first_mounted_backend() else {
+        return Ok(());
+    };
+    let Some(avfs) = fs.deref().as_any().downcast_ref::<agentvfs::AgentVfs>() else {
+        return Ok(());
+    };
+    if !avfs.dax_enabled() {
+        return Ok(());
+    }
+    let mut handler = AgentVfsFsCacheReqHandler::new(backend);
+    avfs.restore_dax_mappings(&mut handler).map(|_| ())
+}
+// === AGENTVFS LOCAL CHANGE END ===
 struct VhostUserFsBackend {
     event_idx: bool,
     kill_evt: (EventConsumer, EventNotifier),
@@ -309,7 +432,18 @@ struct VhostUserFsBackend {
     // === AGENTVFS LOCAL CHANGE END ===
     server: Arc<Server<Arc<Vfs>>>,
     // handle request from slave to master
-    vu_req: Option<Backend>,
+    // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX SHMEM backend request channel ===
+    // Shared so the per-request FsCacheReqHandler can hold a clone of the
+    // backend socket while the message loop keeps the original. `Arc<Mutex<_>>`
+    // because process_queue runs under the backend mutex but the handler
+    // closure needs its own reference.
+    vu_req: Arc<Mutex<Option<Backend>>>,
+    // Lazy DAX detection: this backend is constructed BEFORE the root fs is
+    // mounted, so the flag is probed on first use and then cached (a mount
+    // never loses DAX mid-flight).
+    dax_enabled: AtomicBool,
+    vfs: Arc<Vfs>,
+    // === AGENTVFS LOCAL CHANGE END ===
     // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
     // The live vrings, cloned out of `handle_event`'s argument (they are
     // `Arc<Mutex<_>>` handles, so the clones share the state) so the
@@ -320,6 +454,28 @@ struct VhostUserFsBackend {
 }
 
 impl VhostUserFsBackend {
+    /// Probe-and-cache DAX enablement (see the field note): true when the
+    /// mounted root fs is an AgentVfs with `dax` on.
+    fn dax_on(&self) -> bool {
+        if !self.dax_enabled.load(Ordering::Relaxed) {
+            let on = self
+                .vfs
+                .first_mounted_backend()
+                .and_then(|fs| {
+                    fs.deref()
+                        .as_any()
+                        .downcast_ref::<agentvfs::AgentVfs>()
+                        .map(|av| av.dax_enabled())
+                })
+                .unwrap_or(false);
+            if on {
+                self.dax_enabled.store(true, Ordering::Relaxed);
+                info!("agentvfs: vhost-user backend DAX enabled");
+            }
+        }
+        self.dax_enabled.load(Ordering::Relaxed)
+    }
+
     // There's no way to recover if error happens during processing a virtq, let the caller
     // to handle it.
     // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
@@ -356,11 +512,29 @@ impl VhostUserFsBackend {
                 .map(|w| w.into())
                 .map_err(Error::InvalidDescriptorChain)?;
 
+            // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX FsCacheReqHandler ===
+            // When DAX is enabled and the frontend has provided a backend-req
+            // channel, hand the server a handler that forwards SETUPMAPPING /
+            // REMOVEMAPPING as vhost-user SHMEM_MAP / SHMEM_UNMAP requests.
+            let mut handler = if self.dax_on() {
+                self.vu_req
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|b| AgentVfsFsCacheReqHandler::new(b.clone()))
+            } else {
+                None
+            };
+            let vu_req_ref: Option<&mut dyn FsCacheReqHandler> = handler
+                .as_mut()
+                .map(|h| h as &mut dyn FsCacheReqHandler);
+            // === AGENTVFS LOCAL CHANGE END ===
+
             self.server
                 .handle_message(
                     reader,
                     writer,
-                    None as Option<&mut dyn FsCacheReqHandler>,
+                    vu_req_ref,
                     None,
                 )
                 .map_err(Error::ProcessQueue)?;
@@ -436,8 +610,14 @@ impl VhostUserFsBackendHandler {
             )
             .map_err(Error::Epoll)?,
             mem: None,
-            server: Arc::new(Server::new(vfs)),
-            vu_req: None,
+            server: Arc::new(Server::new(vfs.clone())),
+            // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX SHMEM backend request channel ===
+            // Lazy detection (the mount lands after this constructor):
+            // probed on first use via dax_on().
+            vu_req: Arc::new(Mutex::new(None)),
+            dax_enabled: AtomicBool::new(false),
+            vfs,
+            // === AGENTVFS LOCAL CHANGE END ===
             // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
             vrings: Vec::new(),
             // === AGENTVFS LOCAL CHANGE END ===
@@ -494,15 +674,26 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
     }
 
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
-        // === AGENTVFS LOCAL CHANGE BEGIN: advertise DEVICE_STATE + LOG_SHMFD (Phase 6) ===
+        // === AGENTVFS LOCAL CHANGE BEGIN: advertise DEVICE_STATE + LOG_SHMFD + SHMEM (Phase 6/10) ===
         // QEMU's `vuf_check_migration_support` fails the save unless the
         // backend advertises DEVICE_STATE, and `vhost_dev_init` refuses any
         // migration unless it advertises LOG_SHMFD (upstream: MQ |
-        // BACKEND_REQ only).
-        VhostUserProtocolFeatures::MQ
+        // BACKEND_REQ only). SHMEM is advertised only when the mounted
+        // AgentVfs backend has DAX enabled.
+        let be = self.backend.lock().unwrap();
+        let mut feats = VhostUserProtocolFeatures::MQ
             | VhostUserProtocolFeatures::BACKEND_REQ
             | VhostUserProtocolFeatures::DEVICE_STATE
-            | VhostUserProtocolFeatures::LOG_SHMFD
+            | VhostUserProtocolFeatures::LOG_SHMFD;
+        if be.dax_on() {
+            // SHMEM: the map/unmap channel. REPLY_ACK: forces the
+            // SHMEM_MAP sender to wait for the VMM's ack — the fence that
+            // makes the restore-time re-map complete before the guest can
+            // resume and touch the window.
+            feats |= VhostUserProtocolFeatures::SHMEM
+                | VhostUserProtocolFeatures::REPLY_ACK;
+        }
+        feats
         // === AGENTVFS LOCAL CHANGE END ===
     }
 
@@ -546,7 +737,23 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
     }
 
     fn set_backend_req_fd(&mut self, vu_req: Backend) {
-        self.backend.lock().unwrap().vu_req = Some(vu_req);
+        // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX SHMEM backend request channel ===
+        let be = self.backend.lock().unwrap();
+        *be.vu_req.lock().unwrap() = Some(vu_req);
+        info!(
+            "agentvfs: backend-req channel up (dax_enabled={})",
+            be.dax_on()
+        );
+        // Channel-after-blob order: a state blob carrying DAX mappings is
+        // still pending — re-establish them now (no-op otherwise).
+        if be.dax_on() {
+            if let Err(e) =
+                maybe_restore_dax_mappings(&be.vu_req, &self.device_state.vfs)
+            {
+                eprintln!("agentvfs: DAX mapping restore at channel setup failed: {e}");
+            }
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
     }
 
     fn exit_event(&self, _thread_index: usize) -> Option<(EventConsumer, EventNotifier)> {
@@ -686,7 +893,25 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
                         nydus::agentvfs_device_state_save(&vfs, &mut file)
                     }
                     VhostTransferStateDirection::LOAD => {
-                        nydus::agentvfs_device_state_load(&vfs, &mut file)
+                        let r = nydus::agentvfs_device_state_load(&vfs, &mut file);
+                        // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX restore re-map ===
+                        // Blob-after-channel order: re-establish the blob's
+                        // DAX mappings while the guest is still stopped. A
+                        // failure must fail the LOAD loudly — a missed
+                        // re-map serves the restored guest zero pages.
+                        // (Channel-after-blob order is handled in
+                        // set_backend_req_fd.)
+                        if r.is_ok() && be.dax_on() {
+                            if let Err(e) =
+                                maybe_restore_dax_mappings(&be.vu_req, &vfs)
+                            {
+                                return Err(std::io::Error::other(format!(
+                                    "agentvfs: DAX mapping restore failed: {e}"
+                                )));
+                            }
+                        }
+                        // === AGENTVFS LOCAL CHANGE END ===
+                        r
                     }
                 };
                 if let Err(e) = &result {

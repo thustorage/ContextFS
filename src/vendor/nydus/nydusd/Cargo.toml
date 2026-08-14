@@ -45,6 +45,9 @@ rlimit = "=0.9.1"
 serde_json = "1.0.137"
 
 fuse-backend-rs = { workspace = true }
+# === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX wiring needs AgentVfs downcast ===
+agentvfs = { path = "../../../agentvfs" }
+# === AGENTVFS LOCAL CHANGE END ===
 nydus-api = { version = "0.4.1", path = "../api", features = [
     "error-backtrace",
     "handler",

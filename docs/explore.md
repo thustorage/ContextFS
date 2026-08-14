@@ -601,10 +601,20 @@ parse path; the control channel authenticates and enforces branch isolation.
   memory-speed caches — the off-arm's page cache arrives warm inside
   the snapshot), interpreter-startup step ~11% (0.236→0.209 s median),
   baseline store ~13.7% smaller (168.7→145.6 MB median — guest page
-  cache for marked files never enters the RAM image). Cold-touch and
-  memory-pressure re-fault wins are mechanism-proven by gate13 B2 but
-  not matrix-measured (dig starts warm) — a cold-boot A/B is the
-  follow-up.
+  cache for marked files never enters the RAM image). The cold-boot
+  follow-up (2026-08-14, §4g, out/p13-dax-cold-ab: fsdig8, guest
+  drop_caches before each fs-heavy step, 3+3 interleaved) **refuted the
+  latency premise for a local backend**: the off arm's cold steps match
+  its own warm medians (run 20.66 cold vs 21.05 warm) — per-op FUSE
+  round trips to a warm host blobcache cost ~nothing at this
+  working-set scale, so DAX's matrix-delivered value is the store
+  elision (reproduced: 138.7 vs 160.7 MB) plus interpreter-start gains
+  (0.20 vs 0.25 s, tight), NOT step latency; the record matrix stays
+  non-DAX. Scoped by v1's mark set: /testbed traffic rode FUSE on both
+  arms, so what is refuted is the marked bulk-byte trees' data-path
+  tax — the §4b fs+mm residual is not marked-tree data round trips;
+  suspects narrow to /testbed small-file + metadata round trips
+  (multi-queue serving) and the mm side.
   Writable DAX (copy-up + dirty tracking at checkpoint) stays a
   separate phase. Previously: unwired on both VMMs, both measured at
   page-cache speed warm (Gate 7 C2); no gate called for it. The re-rank
@@ -634,7 +644,15 @@ parse path; the control channel authenticates and enforces branch isolation.
   low-traffic), guest overlayfs unions them; the runtime-boundary quiesce
   protocol extends to two backends. Ordering vs DAX: DAX first (keeps the
   claim, fixes data+mm, shrinks capture); block-hybrid only if DAX's numbers
-  don't close the 3.3×.
+  don't close the 3.3×. 2026-08-14 cold-A/B coda: DAX shrank capture
+  (13.7%, twice-reproduced) but did not close the latency residual —
+  and in doing so proved the residual is NOT data-plane round trips
+  (cold ≈ warm through local vhost-user). That undercuts block-hybrid's
+  data-plane mechanism (the in-guest block page cache), but redirects
+  its justification: an in-guest ext4/EROFS also removes METADATA
+  round trips, now a prime residual suspect alongside /testbed
+  small-file traffic. Still parked — multi-queue serving attacks the
+  same metadata path without giving up file-granular rollback.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855

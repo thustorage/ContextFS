@@ -1,0 +1,6 @@
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -c \"print('PROBE_WARM')\"", "orig_duration_s": 1}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -c \"s=0; [s:=s+i*i for i in range(40000000)]; print('PROBE_MM', s)\"", "orig_duration_s": 5}
+{"kind": "exec", "command": "sync; (echo 3 > /proc/sys/vm/drop_caches) 2>/dev/null || echo COLD_DROP_SKIP; echo COLD_DROP_OK", "orig_duration_s": 1}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/ -q --co 2>&1 | tail -2", "orig_duration_s": 10}
+{"kind": "exec", "command": "sync; (echo 3 > /proc/sys/vm/drop_caches) 2>/dev/null || echo COLD_DROP_SKIP; echo COLD_DROP_OK", "orig_duration_s": 1}
+{"kind": "exec", "command": "source activate testbed; cd /testbed && python -m pytest testing/python/ -q --ignore=testing/python/metafunc.py 2>&1 | tail -5", "orig_duration_s": 30}

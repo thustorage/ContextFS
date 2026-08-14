@@ -636,6 +636,39 @@ parse path; the control channel authenticates and enforces branch isolation.
   round-trips: that path's reducers are multi-queue serving (unblocked by
   Phase 14's rename-stable identity, above) and the Phase 7.5
   readdirplus batching (landed).
+- **Multi-queue serving (metadata round-trips) — SCOPED 2026-08-14, Phase
+  15 next.** Knob map, guest→daemon: (1) guest kernel needs nothing —
+  the virtio-fs driver reads `num_request_queues` from the config space
+  and hashes FUSE requests across request queues per-CPU natively.
+  (2) FC fork frontend already plumbed: `num_request_queues` config
+  field (default 1) → config space `{tag, u16 le}` + queue geometry at
+  construction (`fs/device.rs`); Phase 9c flagged it "untested device
+  surface". Gates set it in the `PUT /fs/agentvfs` JSON next to
+  `dax_window_size_mib` (gate13 pattern); no FC code change expected.
+  (3) vhost-user-backend 0.21 (crates.io, unpatched): one `vring_worker`
+  thread per `queues_per_thread()` entry; default `vec![0xffff_ffff]` =
+  1 thread, all queues — an override in the daemon suffices, no crate
+  patch. (4) nydusd daemon = the real work, all in vendored
+  `nydusd/src/virtiofs.rs`: `NUM_QUEUES=2` hardcoded (hiprio+1) → make
+  `1+N` from a new `--request-queues` arg on the virtiofs subcommand;
+  `queues_per_thread()` unoverridden → pin hiprio to thread 0, spread
+  request queues across workers; and the true serializer — `handle_event`
+  holds `backend: Arc<Mutex<VhostUserFsBackend>>` across the whole
+  `process_queue`, which runs `Server::handle_message` end to end, so N
+  workers would still serialize on the mutex. Split connection state
+  (mem/event_idx/vrings stash/kill_evt) from request processing.
+  Coupling to respect: Phase 6's save drain (`set_device_state_fd`)
+  holds that same mutex across the device-state transfer BECAUSE workers
+  hold it while processing — that IS the in-flight-request drain before
+  the fs commit. The split must replace it with an explicit in-flight
+  counter + quiesce flag + condvar (std RwLock write-starves under a
+  steady request flow). Below the daemon nothing to build:
+  `Server::handle_message(&self)` is designed for concurrent callers
+  (nydus's own `--fuse-threads` FUSE mode), and the agentvfs Vfs is
+  internally locked + rename-storm-tested since Phase 14. Acceptance
+  shape: A/B on a metadata-heavy dig at 1 vs N queues; in-guest
+  concurrent rename/stat storm green at N>1; gates 2/4/9d/14 stay green
+  (9d is the drain-semantics tripwire).
 - **Block-hybrid (parked; the shape if §4b's "block-backing variant" ever
   unparks).** Block-backing = expose a virtual block device (virtio-blk/ublk)
   served host-side from the store; the guest mounts ext4/EROFS and does its
@@ -731,7 +764,7 @@ spike (boot / staleness envelope)                [done]
 -> fork-window latency (12)                      [done — 16/16 ×3]
 -> virtio-fs DAX window (13)                     [done — gate13 14/14; §4g recorded, matrix stays non-DAX]
 -> rename-stable identity (14)                   [done — 325/325, gates 2/4/9d]
--> multi-queue serving (metadata round-trips)    [next — unblocked by 14]
+-> multi-queue serving (metadata round-trips)    [next — scoped 2026-08-14, see What Remains Open]
 -> optional: kata
 ```
 

@@ -26,3 +26,14 @@ vhost-user-backend = "0.21.0"
 virtio-queue = "0.17.0"
 virtio-bindings = "0.2.7"
 vmm-sys-util = "0.15.0"
+
+# === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX backend protocol patches ===
+# The pinned vhost 0.15.0 crate lacks SHMEM_MAP/SHMEM_UNMAP backend requests and
+# the VHOST_USER_PROTOCOL_F_SHMEM feature bit. fuse-backend-rs 0.14.0 has no
+# hook to set init_out.map_alignment for FUSE_MAP_ALIGNMENT. Use vendored copies
+# with local additions that match the rust-vmm vhost 0.17.0 layout the
+# Firecracker fork parses.
+[patch.crates-io]
+vhost = { path = "src/vendor/rust-vmm/vhost" }
+fuse-backend-rs = { path = "src/vendor/rust-vmm/fuse-backend-rs" }
+# === AGENTVFS LOCAL CHANGE END ===

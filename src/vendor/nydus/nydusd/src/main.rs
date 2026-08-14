@@ -162,6 +162,15 @@ fn append_virtiofs_options(cmd: Command) -> Command {
             .help("Path to the vhost-user API socket")
             .required(true),
     )
+    // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+    .arg(
+        Arg::new("request-queues")
+            .long("request-queues")
+            .default_value("1")
+            .help("Number of virtio-fs request queues (one worker thread each, hiprio folded into worker 0); 1 reproduces the single-worker shape")
+            .value_parser(thread_validator),
+    )
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 #[cfg(feature = "virtiofs")]
@@ -563,9 +572,28 @@ fn process_fs_service(
             let vu_sock = args.value_of("sock").ok_or_else(|| {
                 NydusError::InvalidArguments("vhost socket must be provided!".to_string())
             })?;
+            // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+            let request_queues: usize = args
+                .value_of("request-queues")
+                .map(|n| n.parse().unwrap_or(1))
+                .unwrap_or(1);
+            if !(1..=virtiofs::MAX_REQUEST_QUEUES).contains(&request_queues) {
+                return Err(NydusError::InvalidArguments(format!(
+                    "--request-queues must be within 1..={}",
+                    virtiofs::MAX_REQUEST_QUEUES
+                ))
+                .into());
+            }
+            // === AGENTVFS LOCAL CHANGE END ===
             let _ = apisock.as_ref();
             DAEMON_CONTROLLER.set_daemon(virtiofs::create_virtiofs_daemon(
-                daemon_id, supervisor, vu_sock, vfs, mount_cmd, bti,
+                daemon_id,
+                supervisor,
+                vu_sock,
+                vfs,
+                mount_cmd,
+                bti,
+                request_queues,
             )?);
         }
     }

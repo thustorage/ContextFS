@@ -192,6 +192,15 @@ class FcAgentvfsAdapter:
     def _dax_window_mib():
         return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "512"))
 
+    @staticmethod
+    def _request_queues():
+        # virtio-fs multi-queue serving (Phase 15): N request queues + N
+        # daemon worker threads (hiprio folded into worker 0). Default 1 —
+        # the single-worker shape. AGENTVFS_FC_REQUEST_QUEUES=N. With the
+        # matrix's 2 vCPUs the guest's per-CPU queue pick uses min(2, N)
+        # queues.
+        return int(os.environ.get("AGENTVFS_FC_REQUEST_QUEUES", "1"))
+
     def _fixture_bootstrap(self):
         return self.fixture / ("boot-dax.rafs" if self._dax() else "boot.rafs")
 
@@ -276,14 +285,17 @@ class FcAgentvfsAdapter:
         if memserve_bsock:
             # the vendored daemon's cooperative-registration marked block
             env["AGENTVFS_MEMSERVE_SOCK"] = str(memserve_bsock)
+        argv = [NYDUSD, "virtiofs",
+                "--sock", str(dir / "vhost.sock"),
+                "--rlimit-nofile", "0",
+                "--apisock", str(dir / "api.sock"),
+                "--log-file", str(dir / "nydusd.log"),
+                "--config", str(dir / "cfg.json"),
+                "--bootstrap", str(self._fixture_bootstrap())]
+        if self._request_queues() != 1:
+            argv += ["--request-queues", str(self._request_queues())]
         proc = subprocess.Popen(
-            [NYDUSD, "virtiofs",
-             "--sock", str(dir / "vhost.sock"),
-             "--rlimit-nofile", "0",
-             "--apisock", str(dir / "api.sock"),
-             "--log-file", str(dir / "nydusd.log"),
-             "--config", str(dir / "cfg.json"),
-             "--bootstrap", str(self._fixture_bootstrap())],
+            argv,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, env=env)
         deadline = time.time() + 30
@@ -466,6 +478,10 @@ class FcAgentvfsAdapter:
             # the FC fork's DAX window: a shared-memory BAR carved into the
             # guest GPA space, filled on demand via SHMEM_MAP requests
             fs_body["dax_window_size_mib"] = self._dax_window_mib()
+        if self._request_queues() != 1:
+            # Phase 15 multi-queue serving: N request queues in the config
+            # space; the daemon side rides --request-queues (same value).
+            fs_body["num_request_queues"] = self._request_queues()
         self.fc("PUT", "/fs/agentvfs", fs_body)
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
         self._glog_tail("ASRUN_BOOT", timeout=180)

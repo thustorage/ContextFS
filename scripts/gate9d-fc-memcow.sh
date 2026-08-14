@@ -183,6 +183,17 @@
 #   +2 attrs inode-id/legacy-alias + derive tests, +2 multi-worker storm
 #   tests (copy-up/rename vs lookup — one nodeid per id), +1 v3 store
 #   migration test; link-group tests re-pinned same-count).
+#   2026-08-14: d4_fc_unset_hazard_detected joined the 7.0 flaky family —
+#   Phase 15 regression r1 missed it (init_done=1 want 0, i.e. the guest
+#   reached D4_INIT_DONE instead of wedging, WITH the corruption markers
+#   present: D4A_FILE_CORRUPT/D4B_HEAP_CORRUPT/D4_WB_CORRUPT — the hazard
+#   was still loudly detected, only the stall-vs-proceed calibration
+#   moved) while the stamped d4_qemu_unset passed; the immediate r2 rerun
+#   was 43/43 clean. Same kernel-7.0 hazard-calibration class as the
+#   2026-08-08 stamps: timing-dependent, code-unrelated (the Phase 15
+#   daemon changes touch the request path, not the unset arm's
+#   no-registration shape). Check logic NOT retconned; needs the same
+#   D4 re-budget for 7.0 as its siblings.
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)

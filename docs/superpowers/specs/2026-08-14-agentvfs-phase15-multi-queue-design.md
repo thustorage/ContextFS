@@ -100,49 +100,55 @@ Phase 14.
   (new parameter). Default 1; cap 32 (FC config-space field is u16;
   32 keeps worker count sane for our fixtures).
 - `num_queues() = 1 + N` (hiprio + N request). `NUM_QUEUES` const and
-  `REQ_QUEUE_EVENT` go away; `handle_event` maps `device_event == 0` →
-  `vrings[0]` (hiprio), `1..=N` → `vrings[e as usize]`.
+  `REQ_QUEUE_EVENT` go away. **Event-token subtlety (found in
+  implementation):** the crate registers each vring's kick with the
+  ring's *position in the worker's slice* as the epoll token
+  (`handler.rs: initialize_vring`), so `handle_event`'s `device_event`
+  is the slice position, not the global queue index — the global index
+  (needed for the per-queue stash slot) is the (slice_pos + 1)-th set
+  bit of the worker's mask (`queue_index_of`).
 - `queues_per_thread()` returns N entries (one worker per request
   queue), hiprio folded into worker 0: `mask[0] = 0b11`,
   `mask[i] = 1 << (i+1)`. At `N = 1` this is `vec![0b11]` — one worker,
   hiprio + request queue, exactly today's shape.
 - `QUEUE_SIZE = 1024` unchanged.
 
-### 3. In-flight drain protocol (replaces mutex-as-drain)
+### 3. Quiesce + guard-rendezvous drain (replaces mutex-as-drain)
 
-Worker fast path, per kick — all under the vring guard unless noted:
+Worker fast path, per kick — lock-free until the vring guard:
 
-1. Take the vring guard. If `quiesce` is set: return, leaving avail
+1. Publish the queue's vring into its per-queue `OnceLock` stash slot
+   (only the owning worker ever writes its slot; steady state is a
+   lock-free read).
+2. Take the vring guard. If `quiesce` is set: return, leaving avail
    chains in the ring for the transfer's drain.
-2. `inflight += 1` (this is the ordering point: quiesce-check and
-   increment are atomic with respect to the transfer because the
-   transfer must acquire this same vring guard before it can commit —
-   see below).
 3. Pop avail chains, run `handle_message`/`add_used`/`signal` exactly as
    today (the per-vring guard is per-queue — holding it across
    processing serializes nothing cross-queue).
-4. `inflight -= 1`; notify the condvar at 0. Drop the guard.
 
 Transfer thread (`set_device_state_fd`, SAVE and LOAD alike):
 
 1. Set `quiesce`.
-2. Wait `inflight == 0` on the condvar.
-3. Take each stashed vring's guard in index order and `process_queue` it
-   — ring leftovers from kicks consumed just before the frontend's vring
+2. Wait (bounded, 100 ms) for every queue's stash slot, then take each
+   stashed vring's guard in index order and `process_queue` it — ring
+   leftovers from kicks consumed just before the frontend's vring
    disable. (Workers hold only their own vring guard, so index order is
-   deadlock-free.)
-4. Run the save/load (+ DAX re-map on LOAD) with quiesce still set.
-5. Clear `quiesce`.
+   deadlock-free.) The bounded wait covers a request queue whose FIRST
+   kick is still sitting in its worker's epoll at stop time: the worker
+   consumes it promptly (stashes, then bails on quiesce). A slot that
+   never appears belongs to a queue that never carried a request.
+3. Run the save/load (+ DAX re-map on LOAD) with quiesce still set.
+4. Clear `quiesce`.
 
-The race that matters: a worker preempted between step 1's quiesce-check
-(false) and step 2's increment still holds its vring guard; the transfer
-sets quiesce, sees `inflight == 0`, and then **blocks on that vring
-guard** until the worker finishes processing and releases it — the
-worker's completions (guest-RAM used entries and store writes) land
-strictly before the commit. The fence equality from the 2026-08-09 drain
-(`{requests complete} == {completions in image} == {writes in commit}`)
-is preserved. A condvar, not `RwLock`: std RwLock write-preference is
-unspecified and a steady request flow could starve the transfer.
+The guard rendezvous IS the in-flight drain — no counter: every
+processing section runs under its vring guard after passing the quiesce
+check, and the transfer must acquire every guard before it can commit,
+so a worker that passed the check before the flag landed still blocks
+the transfer until its section ends. (An earlier draft carried an
+in-flight counter + condvar; it was deleted as redundant — and
+undesirable, being a shared mutex on the per-kick path.) The fence
+equality from the 2026-08-09 drain (`{requests complete} ==
+{completions in image} == {writes in commit}`) is preserved.
 
 `handle_event`'s vrings stash (Phase 6) moves under the small
 `vrings` mutex; everything else in the kick path is lock-free reads.
@@ -207,17 +213,21 @@ pushed with it.
 
 New `gate15-multi-queue.sh`:
 
-- **A/B latency**: the §4g metadata-heavy dig (fsdig /testbed small-file
-  variant), 1 vs 4 queues, 3+3 interleaved on-cells; primary metric step
-  latency on the fs-heavy steps. Expectation: metadata-dominated steps
-  move toward the page-cache parity line; bulk-data steps neutral.
+- **A/B latency (record-only)**: the §4g-style metadata dig at 1 vs 4
+  queues, 3+3 interleaved on-cells. 2026-08-14 verdict: **mq4 ~1.2–1.3×
+  SLOWER than mq1** (245→305 cs medians, tight across reps) — the single
+  worker batches kicks and is never saturated by this workload, so
+  spreading requests across workers only adds wake overhead. The latency
+  premise is refuted for this dig shape; the gate records the numbers
+  and asserts the functional oracles only (gate13's no-perf-budget
+  convention). The real-workload arbiter is `mq-ab.sh` (fsdig8, N=2).
 - **Concurrency storm**: in-guest parallel rename/stat/link/create across
-  directories at N=4 with host-side content oracles (the Phase 14 race
-  class, end-to-end).
-- **Drain under load**: device-state SAVE while the dig is mid-flight on
-  N=4; post-restore oracle checks (the gate9d fence pattern, now with
-  concurrency actually present).
-- **Clean shutdown**: daemon stop at N=4 joins all workers (§4).
+  directories at N=4 with single-inode + content oracles (the Phase 14
+  race class, end-to-end) — PASSED.
+- **Drain under load**: QEMU migrate mid-dig at N=4, restore on a child
+  store, all pre/post-migration files verified — PASSED.
+- **Clean shutdown**: daemon stop at N=4 joins all workers (per-worker
+  exit eventfds; no bounded-teardown force-exit) — PASSED.
 
 Regression: gates 2 (11/11), 4 (mutate 11/11 + durability 6/6), 9d
 (42/43, sole known env cell), 14 spot cell — all stay green. Cargo suite

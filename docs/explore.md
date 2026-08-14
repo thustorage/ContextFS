@@ -633,42 +633,32 @@ parse path; the control channel authenticates and enforces branch isolation.
   trace-accurate prefetch alone buys 8.6–22.8%; adding the in-place
   page cache buys 24.2–50% — the I/O-stack shortcut is the bigger half,
   matching §4e's ~7% blobcache-prefetch ceiling). Does NOT fix metadata
-  round-trips: that path's reducers are multi-queue serving (unblocked by
-  Phase 14's rename-stable identity, above) and the Phase 7.5
-  readdirplus batching (landed).
-- **Multi-queue serving (metadata round-trips) — SCOPED 2026-08-14, Phase
-  15 next.** Knob map, guest→daemon: (1) guest kernel needs nothing —
-  the virtio-fs driver reads `num_request_queues` from the config space
-  and hashes FUSE requests across request queues per-CPU natively.
-  (2) FC fork frontend already plumbed: `num_request_queues` config
-  field (default 1) → config space `{tag, u16 le}` + queue geometry at
-  construction (`fs/device.rs`); Phase 9c flagged it "untested device
-  surface". Gates set it in the `PUT /fs/agentvfs` JSON next to
-  `dax_window_size_mib` (gate13 pattern); no FC code change expected.
-  (3) vhost-user-backend 0.21 (crates.io, unpatched): one `vring_worker`
-  thread per `queues_per_thread()` entry; default `vec![0xffff_ffff]` =
-  1 thread, all queues — an override in the daemon suffices, no crate
-  patch. (4) nydusd daemon = the real work, all in vendored
-  `nydusd/src/virtiofs.rs`: `NUM_QUEUES=2` hardcoded (hiprio+1) → make
-  `1+N` from a new `--request-queues` arg on the virtiofs subcommand;
-  `queues_per_thread()` unoverridden → pin hiprio to thread 0, spread
-  request queues across workers; and the true serializer — `handle_event`
-  holds `backend: Arc<Mutex<VhostUserFsBackend>>` across the whole
-  `process_queue`, which runs `Server::handle_message` end to end, so N
-  workers would still serialize on the mutex. Split connection state
-  (mem/event_idx/vrings stash/kill_evt) from request processing.
-  Coupling to respect: Phase 6's save drain (`set_device_state_fd`)
-  holds that same mutex across the device-state transfer BECAUSE workers
-  hold it while processing — that IS the in-flight-request drain before
-  the fs commit. The split must replace it with an explicit in-flight
-  counter + quiesce flag + condvar (std RwLock write-starves under a
-  steady request flow). Below the daemon nothing to build:
-  `Server::handle_message(&self)` is designed for concurrent callers
-  (nydus's own `--fuse-threads` FUSE mode), and the agentvfs Vfs is
-  internally locked + rename-storm-tested since Phase 14. Acceptance
-  shape: A/B on a metadata-heavy dig at 1 vs N queues; in-guest
-  concurrent rename/stat storm green at N>1; gates 2/4/9d/14 stay green
-  (9d is the drain-semantics tripwire).
+  round-trips: that path's reducers are multi-queue serving (Phase 15 —
+  landed, then refuted as a latency reducer by measurement, §4h) and
+  the Phase 7.5 readdirplus batching (landed).
+- **Multi-queue serving (metadata round-trips) — LANDED Phase 15
+  (2026-08-14); perf premise REFUTED, default stays 1.** Knobs: nydusd
+  `--request-queues N` + FC `num_request_queues` (9c's surface, first
+  exercised) → N request queues, N daemon worker threads (hiprio on
+  worker 0). The daemon serve path was rebuilt to make concurrency real:
+  direct `VhostUserBackend` impl (the crate's RwLock-Mut shim
+  write-locks `handle_event` — a hidden second serializer beyond the
+  backend mutex), the Phase 6 drain re-based on a quiesce flag +
+  vring-guard rendezvous (no per-kick shared state; the guard
+  acquisition IS the in-flight wait), per-queue OnceLock vring stash,
+  per-worker exit eventfds. Correctness all green (gate15): N=4
+  functional dig, rename-exchange storm with single-ino oracles (Phase
+  14's race class end-to-end), SIGTERM clean join, QEMU migrate-mid-dig
+  at N=4 with post-restore oracle. **But the latency claim failed
+  measurement twice** (baselines-config §4h): synthetic parallel
+  metadata dig is 1.25× SLOWER at N=4 (245→305 cs; the single worker
+  batches kicks and is never saturated), and the real fsdig8 dig is
+  neutral at N=2 (wall 74.2 = 74.2, pytest step 18.99 vs 19.39 inside
+  §4f noise, checkpoints identical). The §4b per-op suspect narrows from
+  queue serialization to per-op path LENGTH: reducers that cut op count
+  (readdirplus, landed) or remove round trips wholesale (block-hybrid,
+  parked), plus the mm side. The knob stays for saturated-worker shapes
+  (many-vCPU guests, bulk non-DAX copy).
 - **Block-hybrid (parked; the shape if §4b's "block-backing variant" ever
   unparks).** Block-backing = expose a virtual block device (virtio-blk/ublk)
   served host-side from the store; the guest mounts ext4/EROFS and does its
@@ -693,8 +683,11 @@ parse path; the control channel authenticates and enforces branch isolation.
   data-plane mechanism (the in-guest block page cache), but redirects
   its justification: an in-guest ext4/EROFS also removes METADATA
   round trips, now a prime residual suspect alongside /testbed
-  small-file traffic. Still parked — multi-queue serving attacks the
-  same metadata path without giving up file-granular rollback.
+  small-file traffic. Still parked — multi-queue serving attacked the
+  same metadata path without giving up file-granular rollback and was
+  MEASURED (Phase 15, §4h): neutral-to-slower on both dig shapes, so the
+  in-guest-page-cache removal of metadata round trips is now the ONLY
+  untried structural reducer of that suspect.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -764,7 +757,7 @@ spike (boot / staleness envelope)                [done]
 -> fork-window latency (12)                      [done — 16/16 ×3]
 -> virtio-fs DAX window (13)                     [done — gate13 14/14; §4g recorded, matrix stays non-DAX]
 -> rename-stable identity (14)                   [done — 325/325, gates 2/4/9d]
--> multi-queue serving (metadata round-trips)    [next — scoped 2026-08-14, see What Remains Open]
+-> multi-queue serving (metadata round-trips)    [done — gate15 8/8 + QEMU drain; perf refuted, §4h; default 1]
 -> optional: kata
 ```
 

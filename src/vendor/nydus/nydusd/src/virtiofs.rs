@@ -9,7 +9,7 @@ use std::ops::Deref;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use fuse_backend_rs::abi::virtio_fs;
@@ -22,9 +22,7 @@ use vhost_user_backend::bitmap::BitmapReplace;
 // installs when QEMU sends SET_LOG_BASE (LOG_SHMFD).
 use vhost_user_backend::bitmap::BitmapMmapRegion;
 // === AGENTVFS LOCAL CHANGE END ===
-use vhost_user_backend::{
-    VhostUserBackend, VhostUserBackendMut, VhostUserDaemon, VringMutex, VringState, VringT,
-};
+use vhost_user_backend::{VhostUserBackend, VhostUserDaemon, VringMutex, VringState, VringT};
 use virtio_bindings::bindings::virtio_ring::{
     VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
 };
@@ -51,12 +49,45 @@ const VIRTIO_F_VERSION_1: u32 = 32;
 const VHOST_F_LOG_ALL: u32 = 26;
 // === AGENTVFS LOCAL CHANGE END ===
 const QUEUE_SIZE: usize = 1024;
-const NUM_QUEUES: usize = 2;
+// === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+// Queue geometry is runtime: 1 hiprio queue + `--request-queues N` request
+// queues (upstream: hardcoded `NUM_QUEUES = 2`, i.e. N = 1). One vring
+// worker thread per request queue, hiprio folded into worker 0; the cap
+// keeps that thread count sane (the FC config-space field is u16 anyway).
+// Spec: docs/superpowers/specs/2026-08-14-agentvfs-phase15-multi-queue-design.md
+pub(crate) const MAX_REQUEST_QUEUES: usize = 32;
+
+/// The crate's queue→worker bitmask: one worker thread per request queue,
+/// hiprio (queue 0) folded into worker 0 alongside request queue 0 —
+/// hiprio traffic is init/destroy/interrupt, far too rare to spend a
+/// thread on. N = 1 yields the upstream shape: one worker, both queues.
+fn queue_worker_map(num_request_queues: usize) -> Vec<u64> {
+    let mut map = vec![0u64; num_request_queues];
+    map[0] = 0b11;
+    for (i, m) in map.iter_mut().enumerate().skip(1) {
+        *m = 1u64 << (i + 1);
+    }
+    map
+}
+
+/// A worker's vring slice holds only its own queues (its mask bits,
+/// ascending), and the crate registers each vring's kick with the ring's
+/// POSITION IN THE SLICE as the event token (initialize_vring) — so
+/// `handle_event`'s device_event is the slice position, not the global
+/// queue index. Recover the queue index (the stash slot) as the position
+/// of the (slice_pos + 1)-th set mask bit.
+fn queue_index_of(worker_mask: u64, slice_pos: usize) -> usize {
+    let mut bits = worker_mask;
+    for _ in 0..slice_pos {
+        bits &= bits - 1;
+    }
+    bits.trailing_zeros() as usize
+}
+// === AGENTVFS LOCAL CHANGE END ===
 
 // The guest queued an available buffer for the high priority queue.
 const HIPRIO_QUEUE_EVENT: u16 = 0;
-// The guest queued an available buffer for the request queue.
-const REQ_QUEUE_EVENT: u16 = 1;
+// Request-queue kicks carry their queue index (1..=N) as the device event.
 // The device has been dropped.
 // const KILL_EVENT: u16 = 2;
 
@@ -422,21 +453,36 @@ fn maybe_restore_dax_mappings(
     avfs.restore_dax_mappings(&mut handler).map(|_| ())
 }
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+// Field-level synchronization replaces the outer `Mutex<VhostUserFsBackend>`
+// (upstream shape): N vring worker threads — one per request queue, hiprio
+// folded into worker 0 — run `process_queue` CONCURRENTLY, so every field a
+// kick touches is synchronized on its own. The Phase 6 save drain no longer
+// rides that mutex; it is the explicit quiesce/inflight protocol below (see
+// set_device_state_fd).
+// === AGENTVFS LOCAL CHANGE END ===
 struct VhostUserFsBackend {
-    event_idx: bool,
-    kill_evt: (EventConsumer, EventNotifier),
+    // Phase 15: bool → AtomicBool (set once at feature-negotiation time,
+    // read per chain).
+    event_idx: AtomicBool,
+    // === AGENTVFS LOCAL CHANGE BEGIN: per-worker exit eventfds (Phase 15) ===
+    // One eventfd pair per worker thread (upstream: a single shared pair):
+    // the crate consults `exit_event(thread_index)` per worker and signals
+    // each thread's notifier on stop, so one shared pair would wake only
+    // the first reader and strand the other workers.
+    kill_evts: Vec<(EventConsumer, EventNotifier)>,
+    // === AGENTVFS LOCAL CHANGE END ===
     // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
     // Guest memory carries the replaceable dirty bitmap (upstream: the
     // default unit bitmap) so SET_LOG_BASE can install the mmap'd log.
-    mem: Option<AgentVfsGuestMem>,
+    // Phase 15: set once at SET_MEM_TABLE, cloned out per kick.
+    mem: Mutex<Option<AgentVfsGuestMem>>,
     // === AGENTVFS LOCAL CHANGE END ===
     server: Arc<Server<Arc<Vfs>>>,
     // handle request from slave to master
     // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX SHMEM backend request channel ===
     // Shared so the per-request FsCacheReqHandler can hold a clone of the
-    // backend socket while the message loop keeps the original. `Arc<Mutex<_>>`
-    // because process_queue runs under the backend mutex but the handler
-    // closure needs its own reference.
+    // backend socket while the message loop keeps the original.
     vu_req: Arc<Mutex<Option<Backend>>>,
     // Lazy DAX detection: this backend is constructed BEFORE the root fs is
     // mounted, so the flag is probed on first use and then cached (a mount
@@ -444,12 +490,34 @@ struct VhostUserFsBackend {
     dax_enabled: AtomicBool,
     vfs: Arc<Vfs>,
     // === AGENTVFS LOCAL CHANGE END ===
-    // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
-    // The live vrings, cloned out of `handle_event`'s argument (they are
-    // `Arc<Mutex<_>>` handles, so the clones share the state) so the
-    // device-state SAVE can drain submitted-but-unprocessed requests before
-    // the fs commit. See set_device_state_fd.
-    vrings: Vec<VringMutex<AgentVfsGuestMem>>,
+    // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09; per-queue OnceLock slots in Phase 15) ===
+    // The live vrings, cloned out of `handle_event`'s argument (the clones
+    // share the underlying ring state) so the device-state SAVE can drain
+    // submitted-but-unprocessed requests before the fs commit. One
+    // OnceLock slot per queue index: with multi-queue serving each
+    // worker's `vrings` slice covers only its own queues, and only the
+    // owning worker ever initializes its slot — so the steady-state stash
+    // touch is a lock-free read, not a shared mutex. See
+    // set_device_state_fd.
+    vrings: Box<[std::sync::OnceLock<VringMutex<AgentVfsGuestMem>>]>,
+    // === AGENTVFS LOCAL CHANGE END ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: quiesce drain flag (Phase 15) ===
+    // The device-state transfer's quiescence flag: workers check it UNDER
+    // their vring guard and leave avail chains in the ring when it is
+    // set; the transfer sets it and then acquires every stashed vring
+    // guard before committing. That guard rendezvous IS the in-flight
+    // drain — a worker that passed the check before the flag landed still
+    // holds its guard, and the transfer cannot acquire it until the
+    // section ends — so no separate in-flight counter is needed (and none
+    // is wanted: it would be a shared mutex across all workers on the
+    // per-kick path).
+    quiesce: AtomicBool,
+    // Total queue count (hiprio + request queues): the SAVE drain waits
+    // for that many stash slots — a queue whose first kick is still
+    // sitting in its worker's epoll publishes its slot within moments
+    // (the worker stashes, then bails on quiesce), and a slot that never
+    // appears belongs to a queue that never carried a request.
+    num_queues: usize,
     // === AGENTVFS LOCAL CHANGE END ===
 }
 
@@ -481,16 +549,21 @@ impl VhostUserFsBackend {
     // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
     // Signature re-wrapped so the vring state can carry the
     // bitmap-carrying guest memory (upstream: `MutexGuard<VringState>`).
+    // Phase 15: `&self` — every field touched here is synchronized on its
+    // own, and N workers run this concurrently on disjoint vrings.
     fn process_queue(
-        &mut self,
+        &self,
         vring_state: &mut MutexGuard<VringState<AgentVfsGuestMem>>,
     ) -> std::io::Result<bool> {
     // === AGENTVFS LOCAL CHANGE END ===
         let mut used_any = false;
-        let guest_mem = match &self.mem {
+        // Phase 15: set once at SET_MEM_TABLE; clone the atomic memory
+        // handle out from under its per-field mutex.
+        let guest_mem = match self.mem.lock().unwrap().clone() {
             Some(m) => m,
             None => return Err(Error::QueueMemoryUnset.into()),
         };
+        let event_idx = self.event_idx.load(Ordering::Acquire);
 
         // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
         let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>> = vring_state
@@ -539,7 +612,7 @@ impl VhostUserFsBackend {
                 )
                 .map_err(Error::ProcessQueue)?;
 
-            if self.event_idx {
+            if event_idx {
                 if vring_state.add_used(head_index, 0).is_err() {
                     warn!("Couldn't return used descriptors to the ring");
                 }
@@ -578,12 +651,19 @@ struct DeviceStateTransfer {
 }
 // === AGENTVFS LOCAL CHANGE END ===
 struct VhostUserFsBackendHandler {
-    // === AGENTVFS LOCAL CHANGE BEGIN: share the drain mutex with the transfer thread (Phase 6) ===
-    // Arc (upstream: bare Mutex) so the spawned device-state transfer
-    // thread can hold the same in-flight-FUSE drain mutex across the
-    // save/load. `Arc<Mutex<_>>` derefs to `Mutex<_>`, so every other use
-    // site (`self.backend.lock().unwrap()`) is unchanged.
-    backend: Arc<Mutex<VhostUserFsBackend>>,
+    // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+    // Bare Arc (Phase 6 had Arc<Mutex<_>> so the transfer thread could hold
+    // the in-flight drain mutex): the crate now calls `handle_event` from N
+    // worker threads and the backend's fields are each synchronized, so an
+    // outer mutex would be the single serializer the extra queues were
+    // added to remove. The drain is the quiesce/inflight protocol on the
+    // backend; see set_device_state_fd.
+    backend: Arc<VhostUserFsBackend>,
+    // Request-queue count (hiprio excluded) and the crate's queue→worker
+    // bitmask: one worker thread per request queue, hiprio folded into
+    // worker 0. See `queues_per_thread`.
+    num_request_queues: usize,
+    queues_per_thread: Vec<u64>,
     // === AGENTVFS LOCAL CHANGE END ===
     // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
     device_state: DeviceStateTransfer,
@@ -591,25 +671,36 @@ struct VhostUserFsBackendHandler {
     // === AGENTVFS LOCAL CHANGE BEGIN: cooperative uffd registration (Phase 9d) ===
     // Set when AGENTVFS_MEMSERVE_SOCK named a handler at SET_MEM_TABLE
     // time; keeps the uffd and the handshake socket alive until the
-    // daemon exits.
-    memserve_reg: Option<AgentVfsMemserveReg>,
+    // daemon exits. Mutex because `update_memory` is `&self` (Phase 15).
+    memserve_reg: Mutex<Option<AgentVfsMemserveReg>>,
     // === AGENTVFS LOCAL CHANGE END ===
 }
 
 impl VhostUserFsBackendHandler {
-    fn new(vfs: Arc<Vfs>) -> std::io::Result<Self> {
+    fn new(vfs: Arc<Vfs>, num_request_queues: usize) -> std::io::Result<Self> {
         // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
         // Stash a clone for the device-state transfer thread before `vfs`
         // moves into `Server::new` below.
         let device_state_vfs = vfs.clone();
         // === AGENTVFS LOCAL CHANGE END ===
+        // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+        let queues_per_thread = queue_worker_map(num_request_queues);
+        // One exit eventfd pair per worker thread (see the field note on
+        // the backend); `exit_event(thread_index)` hands out clones.
+        let mut kill_evts = Vec::with_capacity(num_request_queues);
+        for _ in 0..num_request_queues {
+            kill_evts.push(
+                vmm_sys_util::event::new_event_consumer_and_notifier(
+                    vmm_sys_util::event::EventFlag::NONBLOCK,
+                )
+                .map_err(Error::Epoll)?,
+            );
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
         let backend = VhostUserFsBackend {
-            event_idx: false,
-            kill_evt: vmm_sys_util::event::new_event_consumer_and_notifier(
-                vmm_sys_util::event::EventFlag::NONBLOCK,
-            )
-            .map_err(Error::Epoll)?,
-            mem: None,
+            event_idx: AtomicBool::new(false),
+            kill_evts,
+            mem: Mutex::new(None),
             server: Arc::new(Server::new(vfs.clone())),
             // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX SHMEM backend request channel ===
             // Lazy detection (the mount lands after this constructor):
@@ -618,14 +709,22 @@ impl VhostUserFsBackendHandler {
             dax_enabled: AtomicBool::new(false),
             vfs,
             // === AGENTVFS LOCAL CHANGE END ===
-            // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
-            vrings: Vec::new(),
+            // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09; per-queue OnceLock slots in Phase 15) ===
+            vrings: (0..1 + num_request_queues)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+            // === AGENTVFS LOCAL CHANGE END ===
+            // === AGENTVFS LOCAL CHANGE BEGIN: quiesce drain flag (Phase 15) ===
+            quiesce: AtomicBool::new(false),
+            num_queues: 1 + num_request_queues,
             // === AGENTVFS LOCAL CHANGE END ===
         };
 
         Ok(VhostUserFsBackendHandler {
-            // === AGENTVFS LOCAL CHANGE BEGIN: share the drain mutex with the transfer thread (Phase 6) ===
-            backend: Arc::new(Mutex::new(backend)),
+            // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+            backend: Arc::new(backend),
+            num_request_queues,
+            queues_per_thread,
             // === AGENTVFS LOCAL CHANGE END ===
             // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
             device_state: DeviceStateTransfer {
@@ -634,13 +733,47 @@ impl VhostUserFsBackendHandler {
             },
             // === AGENTVFS LOCAL CHANGE END ===
             // === AGENTVFS LOCAL CHANGE BEGIN: cooperative uffd registration (Phase 9d) ===
-            memserve_reg: None,
+            memserve_reg: Mutex::new(None),
             // === AGENTVFS LOCAL CHANGE END ===
         })
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+    /// One kick's processing section — runs under the vring guard and the
+    /// in-flight accounting of `handle_event` (the section boundaries are
+    /// the drain protocol's unit of quiescence).
+    fn process_kick(
+        &self,
+        vring_state: &mut MutexGuard<VringState<AgentVfsGuestMem>>,
+    ) -> VhostUserBackendResult<()> {
+        if self.backend.event_idx.load(Ordering::Acquire) {
+            // vm-virtio's Queue implementation only checks avail_index
+            // once, so to properly support EVENT_IDX we need to keep
+            // calling process_queue() until it stops finding new
+            // requests on the queue.
+            loop {
+                vring_state.disable_notification().unwrap();
+                self.backend.process_queue(vring_state)?;
+                if !vring_state.enable_notification().unwrap() {
+                    break;
+                }
+            }
+        } else {
+            // Without EVENT_IDX, a single call is enough.
+            self.backend.process_queue(vring_state)?;
+        }
+        Ok(())
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
-impl VhostUserBackendMut for VhostUserFsBackendHandler {
+// === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+// The direct (non-Mut) trait: every method takes `&self`. The crate's
+// blanket `impl VhostUserBackend for RwLock<T: VhostUserBackendMut>` takes
+// a WRITE guard around `handle_event`, which would serialize the N vring
+// workers this phase adds; field-level interior mutability sidesteps it.
+// === AGENTVFS LOCAL CHANGE END ===
+impl VhostUserBackend for VhostUserFsBackendHandler {
     // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
     // The replaceable mmap'd dirty bitmap installed by SET_LOG_BASE
     // (upstream: `()` — its replace() panics once LOG_SHMFD is set).
@@ -654,12 +787,23 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
     // === AGENTVFS LOCAL CHANGE END ===
 
     fn num_queues(&self) -> usize {
-        NUM_QUEUES
+        // === AGENTVFS LOCAL CHANGE === (Phase 15): 1 hiprio + N request
+        // queues (upstream: the NUM_QUEUES = 2 constant).
+        1 + self.num_request_queues
     }
 
     fn max_queue_size(&self) -> usize {
         QUEUE_SIZE
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+    // One worker thread per request queue, hiprio folded into worker 0
+    // (crate default: a single worker for all queues). The crate spawns
+    // one `vring_worker` per entry and hands each its masked vrings.
+    fn queues_per_thread(&self) -> Vec<u64> {
+        self.queues_per_thread.clone()
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 
     fn features(&self) -> u64 {
         // === AGENTVFS LOCAL CHANGE BEGIN: advertise VHOST_F_LOG_ALL (Phase 6) ===
@@ -680,12 +824,11 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         // migration unless it advertises LOG_SHMFD (upstream: MQ |
         // BACKEND_REQ only). SHMEM is advertised only when the mounted
         // AgentVfs backend has DAX enabled.
-        let be = self.backend.lock().unwrap();
         let mut feats = VhostUserProtocolFeatures::MQ
             | VhostUserProtocolFeatures::BACKEND_REQ
             | VhostUserProtocolFeatures::DEVICE_STATE
             | VhostUserProtocolFeatures::LOG_SHMFD;
-        if be.dax_on() {
+        if self.backend.dax_on() {
             // SHMEM: the map/unmap channel. REPLY_ACK: forces the
             // SHMEM_MAP sender to wait for the VMM's ack — the fence that
             // makes the restore-time re-map complete before the guest can
@@ -697,12 +840,14 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         // === AGENTVFS LOCAL CHANGE END ===
     }
 
-    fn set_event_idx(&mut self, _enabled: bool) {
-        self.backend.lock().unwrap().event_idx = true
+    fn set_event_idx(&self, _enabled: bool) {
+        // Upstream behavior preserved: the flag is only ever driven to
+        // `true` here (frontends that negotiate EVENT_IDX set it once).
+        self.backend.event_idx.store(true, Ordering::Release);
     }
 
     fn update_memory(
-        &mut self,
+        &self,
         // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
         mem: AgentVfsGuestMem,
         // === AGENTVFS LOCAL CHANGE END ===
@@ -716,12 +861,13 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         // unregistered-mapper hazard (zero-instantiated pages / zero reads
         // over real snapshot content).
         if std::env::var_os(AGENTVFS_MEMSERVE_SOCK_ENV).is_some() {
-            if self.memserve_reg.is_some() {
+            let mut memserve_reg = self.memserve_reg.lock().unwrap();
+            if memserve_reg.is_some() {
                 warn!("agentvfs: second SET_MEM_TABLE with {AGENTVFS_MEMSERVE_SOCK_ENV} set; keeping the first uffd registration");
             } else {
                 match agentvfs_memserve_register(&mem) {
                     Ok(reg) => {
-                        self.memserve_reg = reg;
+                        *memserve_reg = reg;
                         info!("agentvfs: mem-table VMAs registered with memsnap serve ({AGENTVFS_MEMSERVE_SOCK_ENV})");
                     }
                     Err(e) => {
@@ -732,13 +878,13 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
             }
         }
         // === AGENTVFS LOCAL CHANGE END ===
-        self.backend.lock().unwrap().mem = Some(mem);
+        *self.backend.mem.lock().unwrap() = Some(mem);
         Ok(())
     }
 
-    fn set_backend_req_fd(&mut self, vu_req: Backend) {
+    fn set_backend_req_fd(&self, vu_req: Backend) {
         // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX SHMEM backend request channel ===
-        let be = self.backend.lock().unwrap();
+        let be = &self.backend;
         *be.vu_req.lock().unwrap() = Some(vu_req);
         info!(
             "agentvfs: backend-req channel up (dax_enabled={})",
@@ -756,88 +902,87 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
         // === AGENTVFS LOCAL CHANGE END ===
     }
 
-    fn exit_event(&self, _thread_index: usize) -> Option<(EventConsumer, EventNotifier)> {
+    fn exit_event(&self, thread_index: usize) -> Option<(EventConsumer, EventNotifier)> {
         // FIXME: need to patch vhost-user-backend to return KILL_EVENT
         // so that daemon stop event gets popped up.
-        let backend = self.backend.lock().unwrap();
-        let consumer = backend.kill_evt.0.try_clone().unwrap();
-        let notifier = backend.kill_evt.1.try_clone().unwrap();
-        Some((consumer, notifier))
+        // === AGENTVFS LOCAL CHANGE BEGIN: per-worker exit eventfds (Phase 15) ===
+        // One pair per worker thread — the crate consults this per worker
+        // and signals each thread's own notifier on stop; a single shared
+        // eventfd would be drained by the first reader and strand the rest.
+        let (consumer, notifier) = &self.backend.kill_evts[thread_index];
+        Some((consumer.try_clone().unwrap(), notifier.try_clone().unwrap()))
+        // === AGENTVFS LOCAL CHANGE END ===
     }
 
     fn handle_event(
-        &mut self,
+        &self,
         device_event: u16,
         evset: EventSet,
         // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
         vrings: &[VringMutex<AgentVfsGuestMem>],
         // === AGENTVFS LOCAL CHANGE END ===
-        _thread_id: usize,
+        thread_id: usize,
     ) -> VhostUserBackendResult<()> {
         if evset != EventSet::IN {
             return Err(Error::HandleEventNotEpollIn.into());
         }
 
-        // === AGENTVFS LOCAL CHANGE BEGIN: vring stash for the save drain (2026-08-09) ===
-        // Stash the live vrings once so the device-state SAVE can drain
-        // submitted-but-unprocessed requests into the checkpoint's fs
-        // commit (see set_device_state_fd). The clones share the
-        // `Arc<Mutex<_>>` state with the event loop's handles.
-        {
-            let mut backend = self.backend.lock().unwrap();
-            if backend.vrings.is_empty() {
-                backend.vrings = vrings.to_vec();
-            }
+        // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+        // The crate pins each vring to exactly one worker via the
+        // `queues_per_thread` bitmask, so no two workers race a ring; the
+        // device-state transfer thread is the only other contender.
+        // device_event is the ring's position in THIS worker's slice (the
+        // crate registers the kick with the slice position as the event
+        // token); the global queue index — the stash slot — is the
+        // (slice_pos + 1)-th set bit of the worker's mask.
+        let worker_mask = self.queues_per_thread[thread_id];
+        let slice_pos = device_event as usize;
+        if slice_pos >= worker_mask.count_ones() as usize {
+            return Err(Error::HandleEventUnknownEvent.into());
         }
+        let vring_index = queue_index_of(worker_mask, slice_pos);
+        if vring_index == HIPRIO_QUEUE_EVENT as usize {
+            debug!("HIPRIO_QUEUE_EVENT");
+        }
+
+        // Per-queue vring stash for the save drain (2026-08-09; OnceLock
+        // slots in Phase 15 — each slot is initialized only by the owning
+        // worker, so the steady-state touch here is a lock-free read). The
+        // clones share the underlying ring state with the event loop's
+        // handles. Stash BEFORE the quiesce check: a kick consumed while
+        // the transfer waits still publishes its vring slot.
+        let _ = self.backend.vrings[vring_index].get_or_init(|| vrings[slice_pos].clone());
         // === AGENTVFS LOCAL CHANGE END ===
 
-        let mut vring_state = match device_event {
-            HIPRIO_QUEUE_EVENT => {
-                debug!("HIPRIO_QUEUE_EVENT");
-                vrings[0].get_mut()
-            }
-            REQ_QUEUE_EVENT => {
-                debug!("QUEUE_EVENT");
-                vrings[1].get_mut()
-            }
-            _ => return Err(Error::HandleEventUnknownEvent.into()),
-        };
+        let mut vring_state = vrings[slice_pos].get_mut();
 
-        if self.backend.lock().unwrap().event_idx {
-            // vm-virtio's Queue implementation only checks avail_index
-            // once, so to properly support EVENT_IDX we need to keep
-            // calling process_queue() until it stops finding new
-            // requests on the queue.
-            loop {
-                vring_state.disable_notification().unwrap();
-                self.backend
-                    .lock()
-                    .unwrap()
-                    .process_queue(&mut vring_state)?;
-                if !vring_state.enable_notification().unwrap() {
-                    break;
-                }
-            }
-        } else {
-            // Without EVENT_IDX, a single call is enough.
-            self.backend
-                .lock()
-                .unwrap()
-                .process_queue(&mut vring_state)?;
+        // === AGENTVFS LOCAL CHANGE BEGIN: quiesce drain flag (Phase 15) ===
+        // The quiesce check is UNDER this vring's guard and every
+        // processing section runs to completion holding it; the transfer
+        // thread sets quiesce and must then acquire every stashed vring
+        // guard before it can commit — so a worker that passed the check
+        // before the flag landed still holds this guard, and the transfer
+        // blocks on it until the section ends. The guard rendezvous is the
+        // whole in-flight drain; no counter rides the per-kick path.
+        if self.backend.quiesce.load(Ordering::Acquire) {
+            // Leave avail chains in the ring; the transfer's drain
+            // process_queue picks them up before the fs commit.
+            return Ok(());
         }
-
-        Ok(())
+        self.process_kick(&mut vring_state)
+        // === AGENTVFS LOCAL CHANGE END ===
     }
-    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6) ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6; Phase 15 drain) ===
     /// Phase 6 (Track A) `VHOST_USER_SET_DEVICE_STATE_FD`: validate the
     /// phase, then spawn the transfer thread and reply `Ok(None)`
     /// immediately — QEMU does not touch the pipe until the reply lands,
-    /// so transfer I/O on this request thread would deadlock. The thread
-    /// takes the backend mutex (the in-flight FUSE drain; QEMU already
-    /// stopped the vrings) and holds it across the transfer; the outcome
-    /// is recorded in the slot for `check_device_state`.
+    /// so transfer I/O on this request thread would deadlock. Phase 15:
+    /// the thread drains via the backend's quiesce flag + vring-guard
+    /// rendezvous (QEMU already stopped the vrings) instead of holding a
+    /// backend-wide mutex across the transfer; the outcome is recorded
+    /// in the slot for `check_device_state`.
     fn set_device_state_fd(
-        &mut self,
+        &self,
         direction: VhostTransferStateDirection,
         phase: VhostTransferStatePhase,
         file: std::fs::File,
@@ -854,39 +999,64 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
             .name("vhost_user_device_state".to_string())
             .spawn(move || {
                 let mut file = file;
-                // === AGENTVFS LOCAL CHANGE BEGIN: drain in-flight requests across the save (2026-08-09) ===
-                // The backend mutex alone does NOT drain the queue: a kick
-                // consumed just before the frontend's vring disable leaves
-                // its request submitted-but-unprocessed (the worker is
-                // merely behind this lock), and its completion would land
-                // in guest RAM after the fs commit — inside the snapshot's
-                // memory image, on an fs whose commit lacks it (a lost
-                // write: completion visible post-restore, content absent
-                // from the checkpoint). Finish every submitted request
-                // here, before the commit, so at the queue-state fence
+                // === AGENTVFS LOCAL CHANGE BEGIN: drain in-flight requests across the save (2026-08-09; quiesce/inflight protocol, Phase 15) ===
+                // The fence is unchanged: finish every submitted request
+                // before the commit, so at the queue-state fence
                 // {requests complete} == {completions in the image} ==
-                // {writes in the commit}. Note this is only the commit-side
-                // half of the fence: the guest may still re-flush a page
-                // that was dirty in the image (its completion unreaped at
-                // the pause) as a NEW post-restore request — made safe by
-                // the positional O_APPEND write path in agentvfs vfs.rs.
-                // Lock order matches handle_event: vring guards first, then
-                // the backend mutex.
-                let mut be = if direction == VhostTransferStateDirection::SAVE {
-                    let vrings = backend.lock().unwrap().vrings.clone();
-                    let mut guards: Vec<_> = vrings.iter().map(|v| v.get_mut()).collect();
-                    let mut be = backend.lock().unwrap();
+                // {writes in the commit} — a completion landing in guest
+                // RAM after the fs commit would be a lost write (visible
+                // post-restore, absent from the checkpoint). Phase 15
+                // replaces the backend-wide mutex (which would serialize
+                // the N workers this phase adds) with an explicit
+                // protocol: `quiesce` blocks NEW processing sections (the
+                // workers check it under their vring guard), and the
+                // per-vring guard rendezvous below waits out sections
+                // already inside — a worker that passed the check before
+                // the flag landed still holds its vring guard, which this
+                // thread must acquire — and picks up chains
+                // submitted-but-unprocessed (kick consumed just before
+                // the frontend's vring disable). Commit-side half only: a
+                // guest page dirty in the image may be re-flushed
+                // post-restore as a NEW request — made safe by the
+                // positional O_APPEND write path in agentvfs vfs.rs.
+                backend.quiesce.store(true, Ordering::Release);
+                if direction == VhostTransferStateDirection::SAVE {
+                    // Wait (bounded) for every queue's vring slot: a
+                    // request queue's FIRST kick can still be sitting in
+                    // its worker's epoll when the guest stops; the worker
+                    // consumes it promptly (stashes, then bails on
+                    // quiesce). A slot that never appears belongs to a
+                    // queue that never carried a request — safe to skip.
+                    let want = backend.num_queues;
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(100);
+                    loop {
+                        let have = backend.vrings.iter().filter(|c| c.get().is_some()).count();
+                        if have >= want {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            warn!("agentvfs: device-state save: {have}/{want} vrings stashed after 100ms; draining what arrived (never-kicked queues carry no requests)");
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    // Guards in queue-index order (slot order); each worker
+                    // holds at most its own vring's guard, so this cannot
+                    // deadlock — it only waits out live sections.
+                    let mut guards: Vec<_> = backend
+                        .vrings
+                        .iter()
+                        .filter_map(|c| c.get())
+                        .map(|v| v.get_mut())
+                        .collect();
                     for (i, g) in guards.iter_mut().enumerate() {
-                        if let Err(e) = be.process_queue(g) {
+                        if let Err(e) = backend.process_queue(g) {
                             warn!("agentvfs: device-state save: drain of queue {i} failed: {e}");
                         }
                     }
                     drop(guards);
-                    be
-                } else {
-                    backend.lock().unwrap()
-                };
-                let _drain = &mut be;
+                }
                 // === AGENTVFS LOCAL CHANGE END ===
                 let result = match direction {
                     VhostTransferStateDirection::SAVE => {
@@ -901,10 +1071,11 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
                         // re-map serves the restored guest zero pages.
                         // (Channel-after-blob order is handled in
                         // set_backend_req_fd.)
-                        if r.is_ok() && be.dax_on() {
+                        if r.is_ok() && backend.dax_on() {
                             if let Err(e) =
-                                maybe_restore_dax_mappings(&be.vu_req, &vfs)
+                                maybe_restore_dax_mappings(&backend.vu_req, &vfs)
                             {
+                                backend.quiesce.store(false, Ordering::Release);
                                 return Err(std::io::Error::other(format!(
                                     "agentvfs: DAX mapping restore failed: {e}"
                                 )));
@@ -914,6 +1085,8 @@ impl VhostUserBackendMut for VhostUserFsBackendHandler {
                         r
                     }
                 };
+                // Phase 15: transfer done — workers may resume sections.
+                backend.quiesce.store(false, Ordering::Release);
                 if let Err(e) = &result {
                     eprintln!("agentvfs: device-state {direction:?} transfer failed: {e}");
                 }
@@ -1092,10 +1265,19 @@ pub fn create_virtiofs_daemon(
     vfs: Arc<Vfs>,
     mount_cmd: Option<FsBackendMountCmd>,
     bti: BuildTimeInfo,
+    // === AGENTVFS LOCAL CHANGE === (Phase 15): request-queue count
+    // (hiprio excluded); 1 reproduces the upstream single-worker shape.
+    num_request_queues: usize,
 ) -> std::io::Result<Arc<dyn NydusDaemon>> {
     let vu_daemon = VhostUserDaemon::new(
         String::from("vhost-user-fs-backend"),
-        Arc::new(RwLock::new(VhostUserFsBackendHandler::new(vfs.clone())?)),
+        // === AGENTVFS LOCAL CHANGE === (Phase 15): bare Arc, not
+        // Arc<RwLock<_>> — the crate's RwLock shim write-locks
+        // `handle_event`, which would serialize the N vring workers.
+        Arc::new(VhostUserFsBackendHandler::new(
+            vfs.clone(),
+            num_request_queues,
+        )?),
         GuestMemoryAtomic::new(GuestMemoryMmap::new()),
     )
     .map_err(|e| Error::VhostUser(format!("{:?}", e)))?;
@@ -1129,3 +1311,62 @@ pub fn create_virtiofs_daemon(
 
     Ok(daemon)
 }
+
+
+// === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_worker_map_shape() {
+        // N = 1: the upstream single-worker shape — hiprio + request queue
+        // on one worker thread.
+        assert_eq!(queue_worker_map(1), vec![0b11]);
+        // N = 2: hiprio + req0 on worker 0, req1 on worker 1.
+        assert_eq!(queue_worker_map(2), vec![0b11, 0b100]);
+        // N = 4: one worker per request queue, hiprio folded into worker 0.
+        assert_eq!(
+            queue_worker_map(4),
+            vec![0b11, 0b100, 0b1000, 0b10000]
+        );
+        // Every queue covered exactly once across the map.
+        for n in 1..=MAX_REQUEST_QUEUES {
+            let map = queue_worker_map(n);
+            assert_eq!(map.len(), n);
+            let mut covered = 0u64;
+            for m in &map {
+                assert_eq!(covered & m, 0, "queue served by two workers");
+                covered |= m;
+            }
+            assert_eq!(covered, (1u64 << (n + 1)) - 1, "queue left unserved");
+        }
+    }
+
+    #[test]
+    fn queue_index_math() {
+        // Worker 0 (hiprio + req0, mask 0b11): slice pos 0 → queue 0
+        // (hiprio), slice pos 1 → queue 1.
+        assert_eq!(queue_index_of(0b11, 0), 0);
+        assert_eq!(queue_index_of(0b11, 1), 1);
+        // Single-queue workers: slice pos 0 → their request queue.
+        assert_eq!(queue_index_of(0b100, 0), 2);
+        assert_eq!(queue_index_of(0b10000, 0), 4);
+        // Round-trip: for every worker of every geometry, the slice
+        // positions enumerate exactly the mask's set bits, ascending.
+        for n in 1..=MAX_REQUEST_QUEUES {
+            for (t, mask) in queue_worker_map(n).iter().enumerate() {
+                let queues: Vec<usize> = (0..mask.count_ones() as usize)
+                    .map(|pos| queue_index_of(*mask, pos))
+                    .collect();
+                let expect: Vec<usize> = if t == 0 {
+                    vec![0, 1]
+                } else {
+                    vec![t + 1]
+                };
+                assert_eq!(queues, expect);
+            }
+        }
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===

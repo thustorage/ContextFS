@@ -1,0 +1,197 @@
+--- a/fs/fuse/dax.c
++++ b/fs/fuse/dax.c
+@@ -248,42 +248,6 @@
+ 	return fuse_simple_request(fm, &args);
+ }
+ 
+-static int dmap_removemapping_list(struct inode *inode, unsigned int num,
+-				   struct list_head *to_remove)
+-{
+-	struct fuse_removemapping_one *remove_one, *ptr;
+-	struct fuse_removemapping_in inarg;
+-	struct fuse_dax_mapping *dmap;
+-	int ret, i = 0, nr_alloc;
+-
+-	nr_alloc = min_t(unsigned int, num, FUSE_REMOVEMAPPING_MAX_ENTRY);
+-	remove_one = kmalloc_array(nr_alloc, sizeof(*remove_one), GFP_NOFS);
+-	if (!remove_one)
+-		return -ENOMEM;
+-
+-	ptr = remove_one;
+-	list_for_each_entry(dmap, to_remove, list) {
+-		ptr->moffset = dmap->window_offset;
+-		ptr->len = dmap->length;
+-		ptr++;
+-		i++;
+-		num--;
+-		if (i >= nr_alloc || num == 0) {
+-			memset(&inarg, 0, sizeof(inarg));
+-			inarg.count = i;
+-			ret = fuse_send_removemapping(inode, &inarg,
+-						      remove_one);
+-			if (ret)
+-				goto out;
+-			ptr = remove_one;
+-			i = 0;
+-		}
+-	}
+-out:
+-	kfree(remove_one);
+-	return ret;
+-}
+-
+ /*
+  * Cleanup dmap entry and add back to free list. This should be called with
+  * fcd->lock held.
+@@ -301,6 +265,119 @@
+ }
+ 
+ /*
++ * Asynchronous REMOVEMAPPING for the evict path.
++ *
++ * fuse_dax_inode_cleanup() can run in the virtio-fs request completion
++ * worker (e.g. fuse_release_end() -> iput() -> evict()).  A synchronous
++ * removemapping there self-deadlocks: the reply can only be processed by
++ * the very same worker that is blocked waiting for it.  Once that worker
++ * wedges, every later FUSE request from any context blocks forever.
++ *
++ * Instead, queue REMOVEMAPPING as a forced background request (no blocking
++ * on fc->blocked_waitq, no creds) and return the ranges to the free pool
++ * from the request end callback.  Ranges stay out of the free pool until
++ * the daemon has acked the unmap, so a window offset can never be reused
++ * before the host has torn the old mapping down.  fuse_abort_conn() +
++ * fuse_wait_aborted() during connection teardown run before
++ * fuse_mount_destroy(), so the end callback is always invoked (possibly
++ * with an error) while fm/fc/fcd are still valid; no extra refs needed.
++ */
++struct fuse_dax_rm_args {
++	struct fuse_args args;
++	struct fuse_removemapping_in inarg;
++	struct list_head to_remove;
++	int num;
++	struct fuse_removemapping_one one[];
++};
++
++static void fuse_dax_rm_end(struct fuse_mount *fm, struct fuse_args *args,
++			    int error)
++{
++	struct fuse_dax_rm_args *rm = container_of(args, typeof(*rm), args);
++	struct fuse_conn_dax *fcd = fm->fc->dax;
++	struct fuse_dax_mapping *dmap, *n;
++
++	if (error && error != -ENOTCONN)
++		pr_warn("fuse: async removemapping failed: %d\n", error);
++
++	spin_lock(&fcd->lock);
++	list_for_each_entry_safe(dmap, n, &rm->to_remove, list) {
++		list_del_init(&dmap->list);
++		dmap_reinit_add_to_free_pool(fcd, dmap);
++	}
++	spin_unlock(&fcd->lock);
++	kfree(rm);
++}
++
++/*
++ * Queue REMOVEMAPPING for all entries on @to_remove without blocking.
++ * Always consumes the list: on success (or -ENOTCONN) entries return to
++ * the free pool from fuse_dax_rm_end(); on allocation failure the unmap
++ * is dropped and entries return to the pool immediately (the stale host
++ * window slot is simply overwritten by the next setupmapping or torn
++ * down at unmount -- it can never be unmapped under a new mapping,
++ * because no removemapping is ever sent for it).
++ */
++static int dmap_send_removemapping_async(struct inode *inode,
++					 struct list_head *to_remove)
++{
++	struct fuse_mount *fm = get_fuse_mount(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_conn_dax *fcd = get_fuse_conn(inode)->dax;
++	struct fuse_dax_mapping *dmap, *n;
++	struct fuse_dax_rm_args *rm;
++	LIST_HEAD(batch);
++	int i, ret = 0;
++
++	while (!list_empty(to_remove)) {
++		i = 0;
++		list_for_each_entry_safe(dmap, n, to_remove, list) {
++			list_move_tail(&dmap->list, &batch);
++			if (++i >= FUSE_REMOVEMAPPING_MAX_ENTRY)
++				break;
++		}
++		rm = kzalloc(struct_size(rm, one, i), GFP_NOFS);
++		if (!rm) {
++			spin_lock(&fcd->lock);
++			list_for_each_entry_safe(dmap, n, &batch, list) {
++				list_del_init(&dmap->list);
++				dmap_reinit_add_to_free_pool(fcd, dmap);
++			}
++			spin_unlock(&fcd->lock);
++			ret = -ENOMEM;
++			continue;
++		}
++		INIT_LIST_HEAD(&rm->to_remove);
++		list_splice_tail_init(&batch, &rm->to_remove);
++		rm->num = i;
++		rm->inarg.count = i;
++		i = 0;
++		list_for_each_entry(dmap, &rm->to_remove, list) {
++			rm->one[i].moffset = dmap->window_offset;
++			rm->one[i].len = dmap->length;
++			i++;
++		}
++
++		rm->args.opcode = FUSE_REMOVEMAPPING;
++		rm->args.nodeid = fi->nodeid;
++		rm->args.in_numargs = 3;
++		fuse_set_zero_arg0(&rm->args);
++		rm->args.in_args[1].size = sizeof(rm->inarg);
++		rm->args.in_args[1].value = &rm->inarg;
++		rm->args.in_args[2].size = rm->num * sizeof(rm->one[0]);
++		rm->args.in_args[2].value = rm->one;
++		rm->args.force = true;
++		rm->args.nocreds = true;
++		rm->args.end = fuse_dax_rm_end;
++
++		ret = fuse_simple_background(fm, &rm->args, GFP_NOFS);
++		if (ret)
++			fuse_dax_rm_end(fm, &rm->args, ret);
++	}
++	return ret;
++}
++
++/*
+  * Free inode dmap entries whose range falls inside [start, end].
+  * Does not take any locks. At this point of time it should only be
+  * called from evict_inode() path where we know all dmap entries can be
+@@ -311,7 +388,7 @@
+ 				     loff_t start, loff_t end)
+ {
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+-	struct fuse_dax_mapping *dmap, *n;
++	struct fuse_dax_mapping *dmap;
+ 	int err, num = 0;
+ 	LIST_HEAD(to_remove);
+ 	unsigned long start_idx = start >> FUSE_DAX_SHIFT;
+@@ -337,17 +414,15 @@
+ 
+ 	WARN_ON(fi->dax->nr < num);
+ 	fi->dax->nr -= num;
+-	err = dmap_removemapping_list(inode, num, &to_remove);
++	/*
++	 * Queue the unmap without blocking; entries return to the free pool
++	 * from the request end callback (see dmap_send_removemapping_async).
++	 */
++	err = dmap_send_removemapping_async(inode, &to_remove);
+ 	if (err && err != -ENOTCONN) {
+ 		pr_warn("Failed to removemappings. start=0x%llx end=0x%llx\n",
+ 			start, end);
+ 	}
+-	spin_lock(&fcd->lock);
+-	list_for_each_entry_safe(dmap, n, &to_remove, list) {
+-		list_del_init(&dmap->list);
+-		dmap_reinit_add_to_free_pool(fcd, dmap);
+-	}
+-	spin_unlock(&fcd->lock);
+ }
+ 
+ static int dmap_removemapping_one(struct inode *inode,

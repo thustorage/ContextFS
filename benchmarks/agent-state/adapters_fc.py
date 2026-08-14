@@ -173,6 +173,31 @@ class FcAgentvfsAdapter:
         v = os.environ.get("AGENTVFS_FC_HUGEPAGES")
         return v is not None and v not in ("0", "false", "off")
 
+    @staticmethod
+    def _dax():
+        # virtio-fs DAX window (Phase 13): guest reads/mmaps of RAFS-base
+        # files map host blobcache pages straight into the guest — zero
+        # FUSE/vhost-user round trips per access. Per-inode marking
+        # (dax=inode mount): only base regular files ride DAX; overlay files
+        # stay on the FUSE path. Default OFF; AGENTVFS_FC_DAX=1. Window size
+        # MiB: AGENTVFS_FC_DAX_WINDOW (default 512). Known v1 narrowing: an
+        # in-place non-extending write to a DAX-marked base file fails
+        # EACCES in the guest (the daemon logs "DAX write mapping
+        # declined") — never observed in the gated workloads; the spike
+        # asserts zero hits.
+        v = os.environ.get("AGENTVFS_FC_DAX")
+        return v is not None and v not in ("0", "false", "off")
+
+    @staticmethod
+    def _dax_window_mib():
+        return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "512"))
+
+    def _fixture_bootstrap(self):
+        return self.fixture / ("boot-dax.rafs" if self._dax() else "boot.rafs")
+
+    def _fixture_blobs(self):
+        return self.fixture / ("blobs-dax" if self._dax() else "blobs")
+
     def _machine_cfg(self):
         cfg = {"vcpu_count": 2, "mem_size_mib": 4096,
                "track_dirty_pages": self._track_dirty()}
@@ -219,7 +244,7 @@ class FcAgentvfsAdapter:
         cfg = {
             "version": 2,
             "backend": {"type": "localfs",
-                        "localfs": {"dir": str(self.fixture / "blobs")}},
+                        "localfs": {"dir": str(self._fixture_blobs())}},
             "cache": {"type": "blobcache", "compressed": False,
                       "validate": False,
                       "filecache": {"work_dir": str(dir / "cache")}},
@@ -227,6 +252,16 @@ class FcAgentvfsAdapter:
                      "enable_xattr": True, **self._rafs_prefetch()},
             "agentvfs": {"store": str(store or (self.sandbox / "store")),
                          "branch": "main",
+                         "dax": self._dax(),
+                         # Mark scope: the read-hot trees (conda env +
+                         # system libs). The repo (/testbed) and everything
+                         # else stay unmarked → agent edits copy up on the
+                         # plain FUSE path; only marked files are immutable
+                         # under DAX (v1 write hole). AGENTVFS_FC_DAX_PREFIXES
+                         # overrides (JSON list); [] marks everything.
+                         "dax_prefixes": json.loads(os.environ.get(
+                             "AGENTVFS_FC_DAX_PREFIXES",
+                             '["/opt/miniconda3", "/usr"]')),
                          "entry_timeout_secs": self._fuse_timeouts()[0],
                          "attr_timeout_secs": self._fuse_timeouts()[1]},
         }
@@ -244,7 +279,7 @@ class FcAgentvfsAdapter:
              "--apisock", str(dir / "api.sock"),
              "--log-file", str(dir / "nydusd.log"),
              "--config", str(dir / "cfg.json"),
-             "--bootstrap", str(self.fixture / "boot.rafs")],
+             "--bootstrap", str(self._fixture_bootstrap())],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, env=env)
         deadline = time.time() + 30
@@ -370,6 +405,10 @@ class FcAgentvfsAdapter:
         self.fixture = FIX / self.iid
         if not (self.fixture / "boot.rafs").exists():
             sh(["bash", str(Path(__file__).parent / "fc_fixture.sh"), self.iid])
+        if self._dax() and not self._fixture_bootstrap().exists():
+            # DAX pack variant (uncompressed blob); the record fixture stays
+            # untouched — separate boot-dax.rafs / blobs-dax / irfs-dax files
+            sh(["bash", str(Path(__file__).parent / "fc_fixture.sh"), self.iid, "--dax"])
         if self.restore_mode != "file" and \
                 not os.access("/dev/userfaultfd", os.R_OK | os.W_OK):
             raise RuntimeError("/dev/userfaultfd not accessible; "
@@ -404,15 +443,26 @@ class FcAgentvfsAdapter:
                 self._machine_cfg())
         self.fc("PUT", "/boot-source", {
             # kernel override (AGENTVFS_FC_KERNEL): guest-kernel A/Bs —
-            # the stock fixture kernel is Ubuntu 6.17.0-35-generic
+            # the stock fixture kernel is Ubuntu 6.17.0-35-generic. DAX runs
+            # default to vmlinuz-dax (6.17.13 + async-removemapping patch,
+            # virtiofs built in) — the stock kernel deadlocks when a DAX
+            # inode is evicted inside the virtio-fs completion worker (see
+            # benchmarks/agent-state/kernel-dax/). AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
-                "AGENTVFS_FC_KERNEL", str(FIX / "vmlinuz")),
+                "AGENTVFS_FC_KERNEL",
+                str(FIX / "vmlinuz-dax") if self._dax() and (FIX / "vmlinuz-dax").exists()
+                else str(FIX / "vmlinuz")),
             "initrd_path": os.environ.get(
-                "AGENTVFS_FC_INITRD", str(FIX / "irfs.cpio.gz")),
+                "AGENTVFS_FC_INITRD",
+                str(FIX / ("irfs-dax.cpio.gz" if self._dax() else "irfs.cpio.gz"))),
             "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"
                          + ("" if self._prefault() else " asprefault=0")})
-        self.fc("PUT", "/fs/agentvfs",
-                {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"})
+        fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
+        if self._dax():
+            # the FC fork's DAX window: a shared-memory BAR carved into the
+            # guest GPA space, filled on demand via SHMEM_MAP requests
+            fs_body["dax_window_size_mib"] = self._dax_window_mib()
+        self.fc("PUT", "/fs/agentvfs", fs_body)
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
         self._glog_tail("ASRUN_BOOT", timeout=180)
         if self.pool_size:

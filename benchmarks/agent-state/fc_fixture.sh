@@ -16,6 +16,11 @@ FIX=/mnt/disk/agentstate/fc-fixture
 SRC=/mnt/disk/agentstate/rootfs/$IID
 OUT=$FIX/$IID
 NYDUS_IMAGE=$REPO/thirdparty/nydus/target/debug/nydus-image
+# Phase 13: --dax (or AGENTVFS_FC_DAX=1) additionally builds the DAX variant:
+# an uncompressed pack (DAX maps raw bytes) plus a dax=inode initramfs.
+DAX=0
+[ "${2:-}" = "--dax" ] && DAX=1
+[ "${AGENTVFS_FC_DAX:-}" = "1" ] && DAX=1
 
 [ -d "$SRC" ] || { echo "canonical rootfs missing: $SRC" >&2; exit 1; }
 
@@ -56,23 +61,37 @@ if [ ! -f "$OUT/boot.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" 
   "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot.rafs" -D "$OUT/blobs" "$OUT/rootfs"
 fi
 
+# --- 2b. DAX pack variant -----------------------------------------------------
+# --compressor none: DAX maps the blobcache file pages straight into the
+# guest, so the blob must hold raw content. (Chunk uncompressed offsets are
+# inherently 4 KiB-aligned in v6 — nydus-image forces aligned_chunk for v6.)
+if [ "$DAX" = "1" ]; then
+  if [ ! -f "$OUT/boot-dax.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot-dax.rafs" ] \
+     || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot-dax.rafs" ]; then
+    echo "[fc-fixture] packing DAX RAFS (uncompressed) for $IID"
+    mkdir -p "$OUT/blobs-dax"
+    "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot-dax.rafs" -D "$OUT/blobs-dax" \
+      --compressor none "$OUT/rootfs"
+  fi
+fi
+
 # --- 3. shared initramfs ------------------------------------------------------
 # rebuilt when missing or when this script (the /init heredoc) changed
-if [ ! -f "$FIX/irfs.cpio.gz" ] || [ "${BASH_SOURCE[0]}" -nt "$FIX/irfs.cpio.gz" ]; then
-  echo "[fc-fixture] building initramfs"
+build_irfs() {
+  local mopts="$1" out="$2"
   # the virtiofs module must match the GUEST kernel (vmlinuz), not the
   # host's uname -r — they diverge after a host kernel upgrade (latent
   # until a 6.17-host -> 7.0-host rebuild produced an unloadable module)
   [ -f "$FIX/vmlinuz" ] || { echo "[fc-fixture] vmlinuz missing — run the kernel download first" >&2; exit 1; }
   GUEST_KVER=$(file "$FIX/vmlinuz" | grep -oE 'version [0-9][0-9.]*-[0-9]+-generic' | awk '{print $2}')
   [ -n "$GUEST_KVER" ] || { echo "[fc-fixture] cannot read guest kernel version from $FIX/vmlinuz" >&2; exit 1; }
-  echo "[fc-fixture] guest kernel: $GUEST_KVER"
+  echo "[fc-fixture] guest kernel: $GUEST_KVER (initramfs $out, mount opts '${mopts:-none}')"
   rm -rf "$FIX/irfs" && mkdir -p "$FIX/irfs/bin" "$FIX/irfs/lib/modules"
   cp "$(command -v busybox)" "$FIX/irfs/bin/busybox"
   zstd -d -c "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko.zst" \
     > "$FIX/irfs/lib/modules/virtiofs.ko" 2>/dev/null \
     || cp "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko" "$FIX/irfs/lib/modules/"
-  cat > "$FIX/irfs/init" <<'EOF'
+  sed "s/@MOUNT_OPTS@/$mopts/" > "$FIX/irfs/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mkdir -p /proc /sys /dev
@@ -84,9 +103,11 @@ mount -t devtmpfs devtmpfs /dev || echo "ASRUN_FATAL: initrd devtmpfs mount fail
 # loopback up before the real root — agent trajectories run test servers
 # on 127.0.0.1 (docker's --network none keeps lo up; a bare guest must too)
 ip link set lo up 2>/dev/null || true
-insmod /lib/modules/virtiofs.ko
+# present only when the guest kernel needs the module (a -dax kernel with
+# virtiofs built in simply skips this; the mount below still succeeds)
+[ -e /lib/modules/virtiofs.ko ] && insmod /lib/modules/virtiofs.ko || true
 mkdir -p /newroot
-mount -t virtiofs agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+mount -t virtiofs @MOUNT_OPTS@ agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
 # /dev must ride into the guest as real devtmpfs, not store-served files:
 # the repacked rootfs carries flattened device nodes (regular files), and a
 # store /dev both mis-served POSIX semaphores and let a workload delete
@@ -97,7 +118,21 @@ mount -o move /dev /newroot/dev || echo "ASRUN_FATAL: mount -o move /dev failed"
 exec switch_root /newroot /opt/agentstate/guest-init.sh
 EOF
   chmod +x "$FIX/irfs/init"
-  (cd "$FIX/irfs" && find . | cpio -o -H newc --quiet | gzip) > "$FIX/irfs.cpio.gz"
+  (cd "$FIX/irfs" && find . | cpio -o -H newc --quiet | gzip) > "$out"
+}
+
+if [ ! -f "$FIX/irfs.cpio.gz" ] || [ "${BASH_SOURCE[0]}" -nt "$FIX/irfs.cpio.gz" ]; then
+  echo "[fc-fixture] building initramfs"
+  build_irfs "" "$FIX/irfs.cpio.gz"
+fi
+# DAX variant: dax=inode — per-inode DAX driven by the daemon's FUSE_ATTR_DAX
+# attr marks (base regular files only); plain `-o dax` (always mode) would
+# route overlay files into the DAX fault path, which v1 declines.
+if [ "$DAX" = "1" ]; then
+  if [ ! -f "$FIX/irfs-dax.cpio.gz" ] || [ "${BASH_SOURCE[0]}" -nt "$FIX/irfs-dax.cpio.gz" ]; then
+    echo "[fc-fixture] building DAX initramfs"
+    build_irfs "-o dax=inode" "$FIX/irfs-dax.cpio.gz"
+  fi
 fi
 
 [ -f "$FIX/vmlinuz" ] || { echo "[fc-fixture] vmlinuz missing — run the kernel download first" >&2; exit 1; }

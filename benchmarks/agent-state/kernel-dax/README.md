@@ -1,0 +1,53 @@
+# DAX guest kernel (vmlinuz-dax)
+
+The agentvfs-fc DAX window needs a patched guest kernel. The stock Ubuntu
+kernel deadlocks under real DAX load; this directory carries the fix.
+
+## The deadlock (upstream, unfixed as of 6.17/7.x)
+
+`fuse_dax_inode_cleanup()` sends `REMOVEMAPPING` **synchronously**
+(`fuse_simple_request` → `request_wait_answer`). Eviction can run inside the
+virtio-fs completion worker (`virtio_fs_requests_done_work → fuse_request_end
+→ fuse_release_end → iput → evict`), and the removemapping reply can only be
+processed by that same worker → self-deadlock. Once the worker wedges, every
+later FUSE request from any context (e.g. `drop_caches`) blocks forever.
+Captured live in gate13 (sysrq-t): both the wedged kworker and a second task
+blocked in `fuse_send_removemapping`; the host daemon had already received
+and answered the unmaps — the guest simply never ran the completion.
+
+## The patch: async removemapping (fuse-dax-async-removemapping.patch)
+
+`fs/fuse/dax.c` only, ~100 lines, contained to the evict path:
+
+- `inode_reclaim_dmap_range()` now queues REMOVEMAPPING as a **forced
+  background request** (`fuse_simple_background` + `args.force` +
+  `args.nocreds`), so it never blocks — neither on the reply nor on
+  `fc->blocked_waitq` congestion. This is the same fire-and-forget idiom
+  upstream already uses for `FUSE_RELEASE` (`fuse_file_put`).
+- Ranges return to the guest free pool from the request **end callback**
+  (`fuse_dax_rm_end`), i.e. only after the daemon has acked the unmap — so
+  a window offset can never be reused before the host tore the old mapping
+  down (the reuse race a naive deferral would open).
+- `fuse_abort_conn()` + `fuse_wait_aborted()` run before
+  `fuse_mount_destroy()` at unmount, so the end callback always runs
+  (possibly with an error) while `fm`/`fc`/`fc->dax` are still valid — no
+  extra references, no UAF. On `-ENOTCONN`/OOM the unmap is dropped and the
+  ranges recycle immediately; the stale host window slot is overwritten by
+  the next setupmapping or torn down at unmount.
+- The reclaim path (`dmap_removemapping_one`, fault context) stays
+  synchronous — blocking there is safe and required.
+
+## Build / install
+
+`build-guest-kernel.sh` (vanilla 6.17.13 + patch, config from the stock
+Ubuntu guest config with `CONFIG_VIRTIO_FS=y`, no debug info):
+
+    bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-dax
+
+gate13 (`scripts/gate13-dax-window.sh`) and the FC adapter
+(`benchmarks/agent-state/adapters_fc.py`) pick `vmlinuz-dax` automatically
+for DAX runs when present; `G13_KERNEL` / `AGENTVFS_FC_KERNEL` override.
+The `-dax` kernel has virtiofs built in, so the initramfs skips the
+`virtiofs.ko` copy/insmod (both scripts detect this via the kver regex not
+matching).

@@ -135,6 +135,12 @@ pub struct AgentVfsMountConfig {
     /// mutation guard fires only for marked files.
     #[serde(default)]
     pub dax_prefixes: Vec<String>,
+    /// Exclusions inside `dax_prefixes` trees (deny wins): directories the
+    /// runtime itself mutates, e.g. ["/opt/miniconda3/conda-meta"] — conda
+    /// appends to its history db on env operations, and an EACCES there is
+    /// fatal to the install flow rather than a loud no-op.
+    #[serde(default)]
+    pub dax_exclude_prefixes: Vec<String>,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
@@ -853,6 +859,9 @@ pub struct AgentVfs {
     /// Path prefixes that receive the per-inode DAX mark (empty = all base
     /// regular files). See `AgentVfsMountConfig::dax_prefixes`.
     dax_prefixes: Vec<String>,
+    /// Exclusions inside the mark trees (deny wins). See
+    /// `AgentVfsMountConfig::dax_exclude_prefixes`.
+    dax_exclude_prefixes: Vec<String>,
     /// Filecache work_dir, used to open `<work_dir>/<blob_id>.blob.data` fds
     /// for DAX mappings.
     blobcache_work_dir: std::path::PathBuf,
@@ -972,6 +981,7 @@ impl AgentVfs {
             checkpoint_thread: Mutex::new(None),
             dax_enabled: cfg.dax,
             dax_prefixes: cfg.dax_prefixes.clone(),
+            dax_exclude_prefixes: cfg.dax_exclude_prefixes.clone(),
             blobcache_work_dir,
             dax_maps: Mutex::new(BTreeMap::new()),
             pending_dax_restore: Mutex::new(Vec::new()),
@@ -1806,18 +1816,27 @@ impl AgentVfs {
     }
 
     /// Whether a base-backed node carries the per-inode DAX mark: regular
-    /// files whose rafs path lands under `dax_prefixes` (empty = all). The
-    /// `copy_up` mutation guard keys on the same predicate — only a marked
-    /// file can have S_DAX cached in the guest, so only its backing flip
-    /// is unsafe.
+    /// files whose rafs path lands under `dax_prefixes` (empty = all) and
+    /// not under `dax_exclude_prefixes` (deny wins). The `copy_up` mutation
+    /// guard keys on the same predicate — only a marked file can have
+    /// S_DAX cached in the guest, so only its backing flip is unsafe.
     fn dax_marks_node(&self, rafs_path: &[u8]) -> bool {
-        if self.dax_prefixes.is_empty() {
-            return true;
+        let under = |prefixes: &[String]| {
+            prefixes.iter().any(|p| {
+                let p = p.as_bytes();
+                if p.last() == Some(&b'/') {
+                    // Trailing-slash form ("/", "/etc/"): children append
+                    // directly, no extra separator to check.
+                    rafs_path.starts_with(p)
+                } else {
+                    rafs_path == p || (rafs_path.starts_with(p) && rafs_path.get(p.len()) == Some(&b'/'))
+                }
+            })
+        };
+        if !self.dax_prefixes.is_empty() && !under(&self.dax_prefixes) {
+            return false;
         }
-        self.dax_prefixes.iter().any(|p| {
-            let p = p.as_bytes();
-            rafs_path == p || (rafs_path.starts_with(p) && rafs_path.get(p.len()) == Some(&b'/'))
-        })
+        !under(&self.dax_exclude_prefixes)
     }
 
     fn entry_for(&self, node: &Node) -> io::Result<Entry> {
@@ -1926,9 +1945,9 @@ impl AgentVfs {
         // never caches S_DAX for them. The gate greps for this line.
         if self.dax_enabled && inode.is_reg() && self.dax_marks_node(&node.rafs_path) {
             warn!(
-                "agentvfs: DAX base-file mutation declined (EACCES): {:?} — \
+                "agentvfs: DAX base-file mutation declined (EACCES): {} — \
                  mutation of a DAX-marked base file under dax=inode (v1 write hole)",
-                node.path
+                String::from_utf8_lossy(&node.path)
             );
             return Err(io_err(libc::EACCES));
         }

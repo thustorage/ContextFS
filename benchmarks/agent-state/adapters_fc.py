@@ -262,6 +262,10 @@ class FcAgentvfsAdapter:
                          "dax_prefixes": json.loads(os.environ.get(
                              "AGENTVFS_FC_DAX_PREFIXES",
                              '["/opt/miniconda3", "/usr"]')),
+                         # deny wins: conda's own mutation area (history db)
+                         "dax_exclude_prefixes": json.loads(os.environ.get(
+                             "AGENTVFS_FC_DAX_EXCLUDES",
+                             '["/opt/miniconda3/conda-meta"]')),
                          "entry_timeout_secs": self._fuse_timeouts()[0],
                          "attr_timeout_secs": self._fuse_timeouts()[1]},
         }

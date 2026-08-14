@@ -96,10 +96,11 @@ fn mount_agentvfs(dax: bool, bootstrap: &Path, blobs: &Path, cache: &Path) -> ag
 }
 
 /// Variant with a `dax_prefixes` mark scope (empty slice = mark all, the
-/// `mount_agentvfs` default).
+/// `mount_agentvfs` default) and `dax_exclude_prefixes` (deny wins).
 fn mount_agentvfs_prefixed(
     dax: bool,
     prefixes: &[&str],
+    excludes: &[&str],
     bootstrap: &Path,
     blobs: &Path,
     cache: &Path,
@@ -108,10 +109,11 @@ fn mount_agentvfs_prefixed(
     let cfg: ConfigV2 = serde_json::from_str(&write_config(blobs, cache)).expect("parse config");
     let cfg = Arc::new(cfg);
     let doc = serde_json::from_str::<agentvfs::AgentVfsConfigDoc>(&format!(
-        r#"{{"agentvfs": {{"store": "{}", "dax": {}, "dax_prefixes": {:?}}}}}"#,
+        r#"{{"agentvfs": {{"store": "{}", "dax": {}, "dax_prefixes": {:?}, "dax_exclude_prefixes": {:?}}}}}"#,
         store.display(),
         dax,
-        prefixes
+        prefixes,
+        excludes
     ))
     .expect("parse agentvfs config");
     agentvfs::AgentVfs::new(&doc.agentvfs, cfg, bootstrap).expect("mount agentvfs")
@@ -264,7 +266,7 @@ fn dax_prefix_scope_marks_only_under_prefix() {
     // everything else) mutable. Fixture: /etc/issue under the prefix,
     // /hello.txt outside it.
     let (_tmp, bootstrap, blobs, cache) = build_fixture();
-    let fs = mount_agentvfs_prefixed(true, &["/etc"], &bootstrap, &blobs, &cache);
+    let fs = mount_agentvfs_prefixed(true, &["/etc"], &[], &bootstrap, &blobs, &cache);
     let ctx = Context::default();
 
     let etc = fs
@@ -293,6 +295,35 @@ fn dax_prefix_scope_marks_only_under_prefix() {
     // the mark predicate through a fresh lookup of /etc itself: a directory
     // under the prefix is not marked either, dirs are never REG.)
     assert_eq!(etc.attr_flags & FUSE_ATTR_DAX, 0, "dirs are never DAX-marked");
+}
+
+#[test]
+fn dax_exclude_prefixes_deny_wins() {
+    // The conda-meta lesson: an allowlisted tree can hold directories the
+    // runtime itself mutates; the exclude list keeps them copy-up-able.
+    // Fixture: prefixes ["/"] marks everything, excludes ["/etc"] unmarks it.
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let fs = mount_agentvfs_prefixed(true, &["/"], &["/etc"], &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+
+    let hello = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"hello.txt\0").unwrap())
+        .expect("lookup /hello.txt");
+    assert_ne!(hello.attr_flags & FUSE_ATTR_DAX, 0, "under [/] and not excluded: marked");
+    let err = fs
+        .open(&ctx, hello.inode, libc::O_WRONLY as u32, 0)
+        .expect_err("mutation of a marked file must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+
+    let etc = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"etc\0").unwrap())
+        .expect("lookup /etc");
+    let issue = fs
+        .lookup(&ctx, etc.inode, std::ffi::CStr::from_bytes_with_nul(b"issue\0").unwrap())
+        .expect("lookup /etc/issue");
+    assert_eq!(issue.attr_flags & FUSE_ATTR_DAX, 0, "excluded tree must not be marked");
+    fs.open(&ctx, issue.inode, libc::O_WRONLY as u32, 0)
+        .expect("mutation under an excluded prefix copies up as usual");
 }
 
 #[test]

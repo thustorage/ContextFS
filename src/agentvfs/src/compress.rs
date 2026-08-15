@@ -11,15 +11,16 @@
 //!   (unit_count+1) × le32 c_offsets ‖ compressed units concatenated
 //!
 //! Units compress independently (the ZFile property): a ranged read
-//! decompresses only the covering units. algo: 2 = zstd level 3 (the only
-//! codec v1 encodes); 1 = lz4 is reserved for a later latency fallback and
-//! decodes as Unsupported.
+//! decompresses only the covering units. Codec policy (P20-F1): the fs half
+//! encodes zstd level 3 (algo 2, the 20-S0 ratio pick); the mem half encodes
+//! lz4 (algo 1 — 3.7× faster on 4 KiB pages for −7 pts of ratio, the
+//! baseline-dump latency pick). Decode supports both.
 
 use crate::error::{CasError, Result};
 
 pub const UNIT_SHIFT: u8 = 17; // 128 KiB units (20-S0: 64 KiB buys nothing)
-pub const ALGO_LZ4: u8 = 1; // reserved, not implemented
-pub const ALGO_ZSTD: u8 = 2;
+pub const ALGO_LZ4: u8 = 1; // the mem-half codec (P20-F1)
+pub const ALGO_ZSTD: u8 = 2; // the fs-half codec (20-S0 ratio pick)
 pub const ZSTD_LEVEL: i32 = 3;
 /// Below this body size framing overhead cannot pay: store plain.
 const MIN_COMPRESS: usize = 64;
@@ -46,6 +47,7 @@ pub fn plain_tag(tag: &[u8]) -> Option<&'static [u8]> {
 
 struct Header {
     plain_len: u64,
+    algo: u8,
     unit_shift: u8,
     offsets: Vec<u32>, // unit_count+1 entries into the units blob
     units_off: usize,  // where the compressed units start in the body
@@ -57,7 +59,7 @@ fn parse_header(body: &[u8]) -> Result<Header> {
     }
     let plain_len = u64::from_le_bytes(body[..8].try_into().unwrap());
     let algo = body[8];
-    if algo != ALGO_ZSTD {
+    if algo != ALGO_ZSTD && algo != ALGO_LZ4 {
         return Err(CasError::InvalidInput(format!(
             "c-record: unsupported compression algo {algo}"
         )));
@@ -96,17 +98,18 @@ fn parse_header(body: &[u8]) -> Result<Header> {
     }
     Ok(Header {
         plain_len,
+        algo,
         unit_shift,
         offsets,
         units_off,
     })
 }
 
-/// Try to encode `body` as a c-record. Returns the c-record body only on a
-/// strict size win; `None` means the caller stores plain (the incompressible
-/// fallback).
-pub fn encode(body: &[u8]) -> Option<Vec<u8>> {
-    if body.len() < MIN_COMPRESS {
+/// Try to encode `body` as a c-record with the given codec. Returns the
+/// c-record body only on a strict size win; `None` means the caller stores
+/// plain (the incompressible fallback).
+pub fn encode_with(body: &[u8], algo: u8) -> Option<Vec<u8>> {
+    if body.len() < MIN_COMPRESS || (algo != ALGO_ZSTD && algo != ALGO_LZ4) {
         return None;
     }
     let unit = 1usize << UNIT_SHIFT;
@@ -117,8 +120,11 @@ pub fn encode(body: &[u8]) -> Option<Vec<u8>> {
     let mut units = Vec::with_capacity(count);
     let mut cbytes = 0usize;
     for i in 0..count {
-        let c = zstd::bulk::compress(&body[i * unit..(i * unit + unit).min(body.len())], ZSTD_LEVEL)
-            .ok()?;
+        let plain = &body[i * unit..(i * unit + unit).min(body.len())];
+        let c = match algo {
+            ALGO_ZSTD => zstd::bulk::compress(plain, ZSTD_LEVEL).ok()?,
+            _ => lz4::block::compress(plain, None, false).ok()?,
+        };
         cbytes += c.len();
         units.push(c);
     }
@@ -128,7 +134,7 @@ pub fn encode(body: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    out.push(ALGO_ZSTD);
+    out.push(algo);
     out.push(UNIT_SHIFT);
     out.extend_from_slice(&(count as u16).to_le_bytes());
     let mut off = 0u32;
@@ -143,12 +149,23 @@ pub fn encode(body: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `encode_with` at the fs-half codec (zstd-3; 20-S0's ratio pick).
+pub fn encode(body: &[u8]) -> Option<Vec<u8>> {
+    encode_with(body, ALGO_ZSTD)
+}
+
 /// If `tag` is compressible and compression wins, the c-tag + c-record body
-/// to store instead of (`tag`, `body`).
-pub fn maybe_encode(tag: &[u8], body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+/// to store instead of (`tag`, `body`). Codec policy: fs half zstd-3
+/// (`encode`), mem half lz4 (the P20-F1 latency pick).
+pub fn maybe_encode_with(tag: &[u8], body: &[u8], algo: u8) -> Option<(Vec<u8>, Vec<u8>)> {
     let ctag = c_tag(tag)?;
-    let cbody = encode(body)?;
+    let cbody = encode_with(body, algo)?;
     Some((ctag, cbody))
+}
+
+/// `maybe_encode_with` at the fs-half codec.
+pub fn maybe_encode(tag: &[u8], body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    maybe_encode_with(tag, body, ALGO_ZSTD)
 }
 
 fn decompress_unit(h: &Header, body: &[u8], i: usize) -> Result<Vec<u8>> {
@@ -156,8 +173,11 @@ fn decompress_unit(h: &Header, body: &[u8], i: usize) -> Result<Vec<u8>> {
     let end = h.units_off + h.offsets[i + 1] as usize;
     let done_before = (i as u64) << h.unit_shift;
     let unit_plain = ((1u64 << h.unit_shift).min(h.plain_len - done_before)) as usize;
-    zstd::bulk::decompress(&body[start..end], unit_plain)
-        .map_err(|e| CasError::Corrupt(format!("c-record: unit {i} decompress: {e}")))
+    match h.algo {
+        ALGO_ZSTD => zstd::bulk::decompress(&body[start..end], unit_plain),
+        _ => lz4::block::decompress(&body[start..end], Some(unit_plain as i32)),
+    }
+    .map_err(|e| CasError::Corrupt(format!("c-record: unit {i} decompress: {e}")))
 }
 
 /// Decode a whole c-record body to its plaintext body.
@@ -225,6 +245,25 @@ mod tests {
             assert_eq!(plain_len, data.len() as u64);
             assert_eq!(&buf[..], &data[off as usize..want_end]);
         }
+    }
+
+    #[test]
+    fn lz4_roundtrip_and_cross_algo() {
+        let data = compressible_like(900_000);
+        let c = encode_with(&data, ALGO_LZ4).expect("compressible");
+        assert_eq!(c[8], ALGO_LZ4);
+        assert_eq!(decode(&c).unwrap(), data);
+        let mut buf = vec![0u8; 100_000];
+        assert_eq!(decode_range(&c, 131_072, &mut buf).unwrap(), 900_000);
+        assert_eq!(&buf[..], &data[131_072..231_072]);
+        // zstd stays the fs default
+        let z = encode(&data).expect("compressible");
+        assert_eq!(z[8], ALGO_ZSTD);
+        assert_eq!(decode(&z).unwrap(), data);
+    }
+
+    fn compressible_like(len: usize) -> Vec<u8> {
+        (0..len).map(|i| b'a' + ((i / 61) % 26) as u8).collect()
     }
 
     #[test]

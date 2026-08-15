@@ -751,7 +751,7 @@ fn serve_fc_fetches_on_miss_and_adopts() {
     };
     // Pre-warm (the CLI's --fetch flow): manifest + tail through the source.
     let mut tstore = MemStore::open(target.path()).expect("target open");
-    let (m, header_len, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
+    let (m, area, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
     assert_eq!(m.version, MANIFEST_VERSION_FC);
     assert_eq!(pre.records_fetched, 2, "mman + mtail");
     let calls_prefix = calls.load(std::sync::atomic::Ordering::Relaxed);
@@ -763,7 +763,7 @@ fn serve_fc_fetches_on_miss_and_adopts() {
         src,
         art.clone(),
         &m,
-        header_len,
+        area,
         32,
         std::sync::Arc::clone(&stats),
         Box::new(|_| {}),
@@ -845,7 +845,11 @@ fn serve_fc_fetches_on_miss_and_adopts() {
     };
     let (_m2, _h2, pre2) = fetch_prefix(&mh, &art, &src2, &mut tstore2).expect("warm pre-warm");
     assert_eq!(pre2.already_present, 2);
-    assert_eq!(src2.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        src2.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the fast path's only GET is the 8-byte layout-version probe"
+    );
 
     unsafe {
         libc::close(uffd_fc);
@@ -884,7 +888,7 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
         calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let mut tstore = MemStore::open(target.path()).expect("target open");
-    let (m, header_len, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
+    let (m, area, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
     assert_eq!(pre.records_fetched, 2, "the intact prefix still pre-warms");
 
     let stats = std::sync::Arc::new(ServeFetchStats::default());
@@ -893,7 +897,7 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
         src,
         art.clone(),
         &m,
-        header_len,
+        area,
         32,
         std::sync::Arc::clone(&stats),
         Box::new(|_| {}),
@@ -1231,7 +1235,7 @@ fn prefetch_hints_warms_the_fc_store_under_fetch() {
         calls: std::sync::Arc::clone(&calls),
     };
     let mut tstore = MemStore::open(target.path()).expect("target open");
-    let (m, header_len, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
+    let (m, area, pre) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("pre-warm");
     assert_eq!(pre.records_fetched, 2, "mman + mtail");
     let calls_prefix = calls.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -1241,7 +1245,7 @@ fn prefetch_hints_warms_the_fc_store_under_fetch() {
         src,
         art.clone(),
         &m,
-        header_len,
+        area,
         32,
         std::sync::Arc::clone(&stats),
         Box::new(|_| {}),

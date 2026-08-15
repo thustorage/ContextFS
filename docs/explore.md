@@ -891,8 +891,40 @@ parse path; the control channel authenticates and enforces branch isolation.
     lz4-for-mem); verb latencies + c2–c4 neutral. 20-S2 RE-SCOPED: FS
     bundle carries compressed bytes free; the mem fetch artifact
     re-serializes plaintext (fixed-length CHUNK_RECORD_LEN offset
-    arithmetic) — the mem wire win needs an artifact-v2, unfunded.
-    gate9d r4 re-pinned 348 → 361 (edit in; stamped commit is owner's).
+    arithmetic) — the mem wire win needs an artifact-v2 (landed as F2
+    below).
+    **20-F1 LANDED 2026-08-15: the c1-dump caveat closed and flipped to a
+    net win** — hashers lz4-encode page records off the writer thread
+    (mem codec lz4 via the algo byte; fs stays zstd-3): c1 baseline dump
+    5.4 vs 10.4 s (2× faster than uncompressed), verb walls −16 s/run;
+    store delta −61%/checkpoint at lz4 (vs −74% zstd — the ratio/latency
+    tradeoff). 363/363.
+    **20-F2 LANDED 2026-08-15 (artifact-v2):** compressed stores export
+    verbatim c-records + a lengths table ("avsnp2\0\0" magic; v1
+    byte-identical on plain stores); ChunkArea prefix-sum offsets replace
+    all six fixed-stride sites; fetch auto-detects; adopt re-encodes at
+    the target's own encode point (mixed plain-target adoption tested).
+    The mem wire win now rides the store ratio (−61%/−74%); gate9.5/9e
+    fabric re-run pending (Docker, unfunded).
+    **20-F3 LANDED 2026-08-15 (write-heavy dig, fsdig8wr instance):**
+    content oracle PASS (one WR_READBACK hash across 6 cells); pytest
+    step firmed +1.9% (no regression beyond §4f); WR copy +8.4% (zstd
+    write cost, expected); **WR readback +14.8% — first measured decode-
+    path cost** (per-128 KiB-read record re-read + re-decompress) → the
+    pre-registered decoded-chunk-cache decision fires (20-F4).
+    Fixture gotcha recorded in §5: the FC trajectory is baked into the
+    image; new trajectories are new instances.
+    **20-F4 LANDED 2026-08-15 (decoded-chunk cache, 32-entry FIFO):** WR
+    readback +14.8% → +8.0% (+1.4 s per 538 MB cold compressed read —
+    real but small; further levers recorded: cache sharding, guest
+    readahead). Oracle PASS; c1 dump 5.16 vs 10.05 s, verbs 25.9 vs
+    41.0 s, store −58%/checkpoint with the payload in-store. **Phase-20
+    verdict: no regression surviving §4f against −61%/−74% store bytes
+    and −15 s/run verb walls.** Pytest step across three clean runs:
+    +2.2% / +1.9% / +5.1% (the F1-run +11.5% was its one serve-noise
+    outlier, §4f).
+    gate9d r4 re-pinned 348 → 366 across the phase (edits in; stamped
+    commits are owner's).
   - **fs-path touched-set prefetch (candidate, bounded).** Hint machinery
     exists on the memory path (memserve `prefetch_hints` / thint / Phase 12
     big-run prefetch); the fs analog warms the cache with the touched-file
@@ -973,7 +1005,7 @@ spike (boot / staleness envelope)                [done]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
 -> block-hybrid comparison arm (19)            [done — §4m: S2 SHIPS (pytest step 7.01 vs 17.33 s, −60%, at the agentenv/null frame); S0/S1 passed; arm PARKED by owner decision — the comparison point is the record; 19-D revisit on product need]
--> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem), S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint on real RAM; c1 dump +22 s caveat); S2 re-scoped to artifact-v2, unfunded]
+-> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem); S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint); F1 hasher-thread lz4 (c1 dump 5.4 vs 10.4 s — 2× faster than uncompressed); F2 artifact-v2 (wire inherits the store ratio); F3 write-heavy dig (content oracle PASS; pytest firmed +1.9%); F4 decoded-chunk cache (readback +14.8%→+8.0%). Verdict: no regression surviving §4f against −61%/−74% store bytes and −15 s/run verb walls; 366/366]
 -> optional: kata
 ```
 

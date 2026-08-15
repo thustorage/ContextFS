@@ -352,3 +352,104 @@ identical (~153.5k/step) — semantics unchanged.
   needs artifact-v2).
 - gate9d r4 re-pinned 348 → 361 (stamped-commit convention: the file
   edit is in, the commit is the owner's).
+
+## Outcome — 20-F1 follow-on (landed 2026-08-15; §4n)
+
+**The c1-dump caveat is closed — and flips to a net win.** Hashers now
+lz4-encode page records off the writer thread (`hasher_loop` pre-encodes,
+`write_record_pre_encoded` appends verbatim; mem codec = lz4, fs stays
+zstd-3 via the algo byte). Dig re-run (`out/p20-compress-ab-f1`, same
+compress-ab.sh shape):
+
+- **c1 baseline dump 5.27–5.49 s vs 10.4 s off-arm — 2× FASTER than
+  uncompressed** (parallel lz4 at ~2.6 GB/s/core + halved write bytes in
+  the dump window beat the uncompressed append+writeback path). Verb
+  walls 25.6 vs 41.7 s median (−16 s/run); whole-run ~46 vs ~71 s.
+- Store delta 1,024–1,130 MB/checkpoint at lz4 (vs 643–737 zstd, vs
+  ~2.7 GB off) — real-RAM ratio −61% (lz4) vs −74% (zstd): the recorded
+  tradeoff for killing the dump regression.
+- Pytest step: 17.46/18.31/23.30 on vs 16.14–16.69 off (median +11.5%).
+  The on-arm carries a serve-side noise signature (on-2 8.2 s Σserve on
+  create/mkdir — metadata classes that never touch a codec; the §4f
+  single-cell rule) while the identical fs code path read +2.2% in the
+  zstd run. Call: indeterminate this run — firmed by the write-heavy dig
+  and one quiet-host rep (both recorded below/§4n as they land).
+- Tests 361 → 363 (lz4 cross-codec unit; hash-pool compression cell).
+  gate9d r4 re-pinned accordingly.
+
+## Outcome — 20-F3 write-heavy dig (landed 2026-08-15; §4n)
+
+`compress-wr-ab.sh` on the new `fsdig8wr__pytest-5631` instance (the FC
+trajectory is baked into the fixture image — the harness `--frozen` flag
+feeds only the completeness reference; the fixture gotcha is recorded in
+§5): the fsdig8 trajectory + 3 steps (cp -a /usr/lib → /testbed/wrload,
+538 MB into the overlay; drop_caches + sha256 walk back; rm + drop).
+3+3, §4k config both arms (`out/p20-compress-wr-ab`).
+
+- **Content oracle: PASS** — one WR_READBACK hash across all 6 cells;
+  the compressed arm serves bit-identical content through
+  write → checkpoint → cold-read. rc clean 6/6, completeness 9/9.
+- **Pytest step firmed: 17.86 vs 17.53 s median (+1.9%)** — with the
+  zstd run's +2.2% and against the F1 run's outlier-driven +11.5%, the
+  reading is "no regression beyond §4f"; the kill bar holds.
+- **WR copy (write path): 18.36 vs 16.94 s median (+8.4%)** — zstd on
+  538 MB of fs writes, the expected small real cost.
+- **WR readback (cold compressed reads): 19.66 vs 17.12 s median
+  (+14.8%, +2.5 s)** — the FIRST measured cost on the decode path.
+  Attribution (the S1 pre-registered suspect, now measured): every
+  128 KiB FUSE read of a chunked file re-reads the whole ~0.3 MB
+  compressed record from the pack and decompresses its covering unit
+  (op counts identical across arms, 126k; guest rd 2.05 GB both arms).
+  **The decoded-chunk cache decision FIRES** (capacity-bounded,
+  keyed by content hash — immutable records need no invalidation).
+- Verb walls 25.7–29.0 vs 41.3–42.4 s — the F1 dump win holds under
+  the write load.
+
+## 20-F4 (from the F3 measurement): decoded-chunk cache
+
+PackStore gains a capacity-bounded decoded-chunk cache on the cchunk
+read path (content-hash keyed, no invalidation — records are
+immutable). Bar: WR-readback median back within the §4f band of the
+off-arm; no regression elsewhere. (Outcome lands with its re-run.)
+
+### F4 outcome (landed 2026-08-15; `out/p20-compress-wr-ab-f4`)
+
+**PARTIAL PASS — most of the F3 cost recovered, a small real residual
+recorded.** The cache (32-entry FIFO, content-hash keyed) cut the WR
+readback regression from +14.8% to **+8.0%** (18.45 vs 17.08 s median;
++1.4 s per 538 MB cold compressed read; tight non-overlapping spreads
+say the residual is real, not noise). Oracle PASS again (one WR_READBACK
+hash × 6 cells), rc clean. Elsewhere no regressions: c1 dump 5.16 vs
+10.05 s, verb walls 25.9 vs 41.0 s, store delta −58%/checkpoint with the
+538 MB payload in-store (1.66/1.71 GB vs 4.03/4.10 GB). Residual
+attribution: per-FUSE-op cache-hit path (lock + hash + 128 KiB memcpy)
+plus first-touch full-chunk decode; further levers recorded, unfunded —
+cache sharding, guest readahead window (cuts op count at the source).
+Pytest step across the three clean interleaved runs: +2.2% / +1.9% /
++5.1% — the Phase-20 verdict stands: **no regression that survives the
+§4f discipline, against −61%/−74% store bytes and −15 s/run verb walls**.
+
+## Outcome — 20-F2 artifact-v2 (landed 2026-08-15; §4n)
+
+The S2 re-scope's artifact-v2 is built: when (and only when) the source
+store is compressed, `export_artifact` emits `"avsnp2\0\0" ‖ verbatim
+stored mman/mtail/chunk records ‖ le32 count ‖ count × le32 lens` —
+compressed records travel verbatim, so the wire inherits the store's
+−61%/−74% mem ratio. Fetch auto-detects the magic; v1 stays
+byte-identical on plain stores (the existing gates' byte/GET-count
+oracles hold). The fixed-stride `CHUNK_RECORD_LEN` arithmetic is gone
+from all six sites: a `ChunkArea` (base + lengths, cached prefix sums)
+drives fetch_snapshot's run coalescing and FetchingChunks' index (now
+hash→position) — offsets stay cumulative-sum arithmetic in both
+layouts. adopt() is unchanged: a c-record decodes, verifies the
+plaintext hash, and the TARGET store's own encode point re-stores it
+(so a v2 artifact fetched into a plain store lands as plaintext —
+tested). One deliberate behavior change: the pre-warm fast path now
+spends one tiny probe GET to learn the artifact version (recorded in
+the code comments). Tests: artifact_v2_round_trip_on_a_v3_store (layout
+assertions, compressed fetch stats, FetchingChunks miss + prefetch
+content-checked per page) and artifact_v2_fetches_into_a_plain_store_
+as_plaintext; 365 → 366 with F4's cache test. Still pending: a
+gate9.5/9e fabric re-run against a compressed store (needs the Docker
+Dragonfly fabric — unfunded; the unit/integration cells carry the v2
+logic).

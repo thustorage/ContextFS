@@ -925,8 +925,10 @@ impl PageSink for InlineSink<'_> {
 // Three-stage pipeline over std::thread + mpsc (no new crates; spec Design
 // item 2). The parse thread (unchanged cursor logic) hands each non-zero
 // page's chunk body to N hasher threads through a bounded sync_channel; the
-// hashers compute blake3(tag ‖ body) — the only pure work — and forward
-// (seq, hash, body) to a single writer thread; the writer alone touches the
+// hashers compute blake3(tag ‖ body) — and, on a compressed store, encode
+// the record (P20-F1: lz4, the mem policy codec) — the only pure work — and
+// forward (seq, hash, body, record?) to a single writer thread; the writer
+// alone touches the
 // store (append order is unconstrained: every read is by-hash positional)
 // and applies slot assignments through a seq-keyed BTreeMap, draining the
 // contiguous in-order prefix so duplicate slots stay last-writer-wins in
@@ -954,7 +956,7 @@ struct WorkMsg {
 /// A completion with body None is a zero slot assignment.
 enum DoneMsg {
     Declare { pages: usize },
-    Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>> },
+    Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>>, record: Option<Vec<u8>> },
 }
 
 /// The parse thread's handle to the pool: one seq per slot-assigning record
@@ -986,18 +988,22 @@ impl PageSink for PoolSink {
         let seq = self.seq;
         self.seq += 1;
         self.done
-            .send(DoneMsg::Completion { seq, block, slot, hash: self.zero, body: None })
+            .send(DoneMsg::Completion { seq, block, slot, hash: self.zero, body: None, record: None })
             .map_err(|_| corrupt("hash pool: writer thread gone"))
     }
 }
 
 /// A hasher: pull bodies, compute their chunk hash, forward to the writer.
-/// The single work queue is shared under a mutex (std mpsc receivers are
-/// single-consumer); the lock is held only for the dequeue, never across
-/// the hash. Shutdown is channel close; a peer's panic poisons the lock and
-/// breaks the loop, and the lost completion turns the writer's final drain
-/// into a loud error.
-fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender<DoneMsg>) {
+/// P20-F1: on a compressed store the hasher also encodes the record (lz4,
+/// the mem policy codec) — compression rides the pool like blake3 did in
+/// Phase 11, off the single writer thread. An encode failure degrades to
+/// `record: None`; the writer's own encode point then retries and latches
+/// any error properly. The single work queue is shared under a mutex (std
+/// mpsc receivers are single-consumer); the lock is held only for the
+/// dequeue, never across the hash. Shutdown is channel close; a peer's
+/// panic poisons the lock and breaks the loop, and the lost completion
+/// turns the writer's final drain into a loud error.
+fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender<DoneMsg>, compress: bool) {
     loop {
         let msg = {
             let guard = match work.lock() {
@@ -1010,8 +1016,14 @@ fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender
             break;
         };
         let hash = object_hash(CHUNK_TAG, &body);
+        let record = if compress {
+            crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+        } else {
+            None
+        };
         if done
-            .send(DoneMsg::Completion { seq, block, slot, hash, body: Some(body) })
+            .send(DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record })
             .is_err()
         {
             break; // the writer is gone; its join surfaces the failure
@@ -1034,12 +1046,17 @@ fn writer_loop(store: &mut MemStore, done: mpsc::Receiver<DoneMsg>, zero: Hash) 
     while let Ok(msg) = done.recv() {
         match msg {
             DoneMsg::Declare { pages } => page_hashes.push(vec![zero; pages]),
-            DoneMsg::Completion { seq, block, slot, hash, body } => {
-                if let Some(body) = body {
-                    if first_err.is_none() {
-                        if let Err(e) = store.write_record_hashed(CHUNK_TAG, &body, hash) {
-                            first_err = Some(e);
-                        }
+            DoneMsg::Completion { seq, block, slot, hash, body, record } => {
+                if first_err.is_none() {
+                    // P20-F1: a pre-encoded record appends verbatim; the
+                    // writer never re-compresses the pool's work.
+                    let appended = match (record, body) {
+                        (Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
+                        (None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
+                        (None, None) => Ok(hash), // zero slot: nothing to append
+                    };
+                    if let Err(e) = appended {
+                        first_err = Some(e);
                     }
                 }
                 pending.insert(seq, (block, slot, hash));
@@ -1081,6 +1098,9 @@ pub(crate) fn hash_pool<T>(
     feed: impl FnOnce(&mut PoolSink) -> Result<T>,
 ) -> Result<(T, Vec<Vec<Hash>>)> {
     let zero = zero_chunk_hash();
+    // P20-F1: the store's compression property is read once, before the
+    // scope borrows the store for the writer thread alone.
+    let compress = store.compressed();
     // Bounded queues: back-pressure caps in-flight page bodies at 4×N per
     // direction (~128 KiB each at the default width).
     let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
@@ -1093,7 +1113,7 @@ pub(crate) fn hash_pool<T>(
         for _ in 0..workers {
             let rx = Arc::clone(&shared_work);
             let tx = done_tx.clone();
-            hashers.push(s.spawn(move || hasher_loop(rx, tx)));
+            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress)));
         }
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
@@ -1311,12 +1331,76 @@ pub struct FetchStats {
 /// + 4096 payload).
 pub const CHUNK_RECORD_LEN: u64 = 4126;
 
-/// Export a snapshot's record set as the immutable fetch artifact (spec:
+/// Artifact-v2 magic (Phase 20, spec §20-S2): the leading 8 bytes that
+/// distinguish the compressed-store artifact layout (verbatim stored
+/// records + lengths table) from v1 (re-encoded plaintext records,
+/// fixed-length chunk arithmetic).
+pub const ARTIFACT_V2_MAGIC: &[u8; 8] = b"avsnp2\0\0";
+
+/// The artifact's chunk-area geometry shared by every fetch path: record
+/// `i` sits at `base + Σ lens[..i]` — offsets are dense prefix-sum
+/// arithmetic in BOTH layouts (v1: uniform `CHUNK_RECORD_LEN` lens; v2:
+/// the artifact's per-record lengths table). The prefix sums are cached
+/// at construction so run offsets are O(1).
+#[derive(Clone, Debug)]
+pub struct ChunkArea {
+    /// The chunk area's base offset in the artifact (record 0's offset).
+    pub base: u64,
+    /// Per-record wire lengths in artifact order.
+    pub lens: Vec<u64>,
+    /// Cached prefix sums of `lens`: `sums[i] = Σ lens[..i]`.
+    sums: Vec<u64>,
+}
+
+impl ChunkArea {
+    pub fn new(base: u64, lens: Vec<u64>) -> Self {
+        let mut sums = Vec::with_capacity(lens.len() + 1);
+        sums.push(0u64);
+        for l in &lens {
+            sums.push(sums.last().copied().unwrap_or(0) + l);
+        }
+        Self { base, lens, sums }
+    }
+
+    /// Record `i`'s byte offset in the artifact.
+    pub fn offset(&self, i: usize) -> u64 {
+        self.base + self.sums[i]
+    }
+
+    /// Record `i`'s wire length.
+    pub fn record_len(&self, i: usize) -> u64 {
+        self.lens[i]
+    }
+
+    /// The byte range covering records `[start, start+n)`: (offset, len).
+    pub fn run(&self, start: usize, n: usize) -> (u64, u64) {
+        (self.offset(start), self.sums[start + n] - self.sums[start])
+    }
+
+    /// The record count.
+    pub fn len(&self) -> usize {
+        self.lens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lens.is_empty()
+    }
+}
+
+/// Export a snapshot's record set as the immutable fetch artifact, in the
+/// layout the store's version selects. v1 (an uncompressed store; spec:
 /// `snap-<manifest-hex> = mman ‖ mtail ‖ non-zero chunk records,
 /// distinct in first-appearance order, every record in its self-framing
-/// wire form`). Exported at fork time, served statically, cached
-/// piece-wise by the fabric. Returns bytes written.
+/// wire form`). v2 (a compressed store, Phase 20 §20-S2): `ARTIFACT_V2_MAGIC ‖
+/// mman ‖ mtail ‖ le32 count ‖ count × le32 record_len ‖ chunk records` —
+/// the VERBATIM stored records (c-records ride the wire compressed — the
+/// wire saving) plus the lengths table the fetch side needs, since
+/// records are variable-length. Exported at fork time, served statically,
+/// cached piece-wise by the fabric. Returns bytes written.
 pub fn export_artifact<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Result<u64> {
+    if store.compressed() {
+        return export_artifact_v2(store, manifest, w);
+    }
     let mbody = store.read_record(MMAN_TAG, manifest)?;
     let m = decode_manifest(&mbody)?;
     let mut total = 0u64;
@@ -1331,6 +1415,38 @@ pub fn export_artifact<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -
     for h in distinct_chunk_order(&m) {
         let cbody = store.read_record(CHUNK_TAG, &h)?;
         put(CHUNK_TAG, &cbody)?;
+    }
+    w.flush().map_err(CasError::Io)?;
+    Ok(total)
+}
+
+/// The v2 writer: verbatim stored records + lengths table (see
+/// `export_artifact`). mman/mtail are never compressed, so their verbatim
+/// bytes ARE the plain records; chunk records may carry c-records — the
+/// fetch side verifies identity by plaintext re-hash (`adopt`).
+fn export_artifact_v2<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Result<u64> {
+    let mbody = store.read_record(MMAN_TAG, manifest)?;
+    let m = decode_manifest(&mbody)?;
+    store.read_record(MTAIL_TAG, &m.tail_hash)?; // tag check; bytes ship verbatim
+    let order = distinct_chunk_order(&m);
+    let chunk_recs: Vec<Vec<u8>> = order
+        .iter()
+        .map(|h| store.read_record_raw(h))
+        .collect::<Result<_>>()?;
+    let mut total = 0u64;
+    let mut put = |bytes: &[u8]| -> Result<()> {
+        total += bytes.len() as u64;
+        w.write_all(bytes).map_err(CasError::Io)
+    };
+    put(ARTIFACT_V2_MAGIC)?;
+    put(&store.read_record_raw(manifest)?)?;
+    put(&store.read_record_raw(&m.tail_hash)?)?;
+    put(&(order.len() as u32).to_le_bytes())?;
+    for rec in &chunk_recs {
+        put(&(rec.len() as u32).to_le_bytes())?;
+    }
+    for rec in &chunk_recs {
+        put(rec)?;
     }
     w.flush().map_err(CasError::Io)?;
     Ok(total)
@@ -1365,27 +1481,51 @@ fn record_len_from_header(hdr: &[u8]) -> Result<u64> {
 
 /// Fetch the artifact's prefix records (mman + mtail) into the store,
 /// each verified against its expected hash before adoption. Returns the
-/// decoded manifest, the artifact header length (mman + mtail record
-/// bytes — the chunk area's base offset), and the prefix stats. Shared by
+/// decoded manifest, the artifact's chunk area (record layout — v1
+/// uniform or v2 lengths table), and the prefix stats. Shared by
 /// `fetch_snapshot` (eager whole-snapshot fetch, 9.5) and Phase 9.7's
-/// pre-warm (manifest + tail eagerly, chunks lazily). Fast path: both
-/// records already local → zero network.
+/// pre-warm (manifest + tail eagerly, chunks lazily). Layout detection
+/// reads the artifact's first 8 bytes: `ARTIFACT_V2_MAGIC` selects the v2
+/// flow, anything else must frame as the v1 mman record header. Fast
+/// path: both records already local — the mman/mtail record lengths come
+/// from re-encoding (valid for both layouts: mman/mtail are never
+/// compressed), but the artifact's layout version is only the artifact's
+/// to tell, so ONE tiny 8-byte probe GET still rides even on the fast
+/// path, and a v2 artifact's lengths table is fetched too; a failure
+/// there propagates (the caller needs the area).
 pub fn fetch_prefix<S: RangeSource>(
     manifest: &Hash,
     artifact_path: &str,
     source: &S,
     store: &mut MemStore,
-) -> Result<(Manifest, u64, FetchStats)> {
+) -> Result<(Manifest, ChunkArea, FetchStats)> {
     if store.contains(manifest) {
         let mbody = store.read_record(MMAN_TAG, manifest)?;
         let m = decode_manifest(&mbody)?;
         if store.contains(&m.tail_hash) {
             let tbody = store.read_record(MTAIL_TAG, &m.tail_hash)?;
-            let header_len = crate::pack_store::encode_mem_record(MMAN_TAG, &mbody)?.len() as u64
+            let prefix_len = crate::pack_store::encode_mem_record(MMAN_TAG, &mbody)?.len() as u64
                 + crate::pack_store::encode_mem_record(MTAIL_TAG, &tbody)?.len() as u64;
+            let count = distinct_chunk_order(&m).len();
+            let probe = source.get_range(artifact_path, 0, 8)?;
+            if is_v2_probe(&probe) {
+                // v2: the lengths table sits right past the prefix records.
+                let table_len = 4 + 4 * count as u64;
+                let table = source.get_range(artifact_path, 8 + prefix_len, table_len)?;
+                let lens = parse_lengths_table(&table, count)?;
+                return Ok((
+                    m,
+                    ChunkArea::new(8 + prefix_len + table_len, lens),
+                    FetchStats {
+                        already_present: 2,
+                        bytes_fetched: 8 + table_len,
+                        ..FetchStats::default()
+                    },
+                ));
+            }
             return Ok((
                 m,
-                header_len,
+                ChunkArea::new(prefix_len, vec![CHUNK_RECORD_LEN; count]),
                 FetchStats {
                     already_present: 2,
                     ..FetchStats::default()
@@ -1396,11 +1536,18 @@ pub fn fetch_prefix<S: RangeSource>(
 
     let mut stats = FetchStats::default();
 
-    // --- prefix: mman then mtail (two tiny header probes + two reads).
-    let hdr = source.get_range(artifact_path, 0, 8)?;
-    let mman_len = record_len_from_header(&hdr)?;
+    // --- layout probe: the first 8 bytes name the artifact version. In v1
+    //     they ARE the mman record header, so the probe doubles below.
+    let probe = source.get_range(artifact_path, 0, 8)?;
+    stats.bytes_fetched += 8;
+    if is_v2_probe(&probe) {
+        return fetch_prefix_v2(manifest, artifact_path, source, store, stats);
+    }
+
+    // --- v1 prefix: mman then mtail (two tiny header probes + two reads).
+    let mman_len = record_len_from_header(&probe)?;
     let mrec = source.get_range(artifact_path, 0, mman_len)?;
-    stats.bytes_fetched += 8 + mman_len;
+    stats.bytes_fetched += mman_len;
     let (tag, mbody) = crate::pack_store::parse_mem_record(&mrec)?;
     adopt_check(&tag, &mbody, manifest, MMAN_TAG)?;
     let m = decode_manifest(&mbody)?;
@@ -1411,7 +1558,8 @@ pub fn fetch_prefix<S: RangeSource>(
     stats.bytes_fetched += 8 + mtail_len;
     let (ttag, tbody) = crate::pack_store::parse_mem_record(&trec)?;
     adopt_check(&ttag, &tbody, &m.tail_hash, MTAIL_TAG)?;
-    let header_len = mman_len + mtail_len;
+    let count = distinct_chunk_order(&m).len();
+    let area = ChunkArea::new(mman_len + mtail_len, vec![CHUNK_RECORD_LEN; count]);
 
     // --- adopt the prefix records (dedup-safe).
     if store.contains(manifest) {
@@ -1426,15 +1574,96 @@ pub fn fetch_prefix<S: RangeSource>(
         store.write_record(MTAIL_TAG, &tbody)?;
         stats.records_fetched += 1;
     }
-    Ok((m, header_len, stats))
+    Ok((m, area, stats))
+}
+
+/// The first-8-bytes artifact-version test.
+fn is_v2_probe(probe: &[u8]) -> bool {
+    probe.len() == 8 && probe == ARTIFACT_V2_MAGIC
+}
+
+/// The v2 prefix flow (`fetch_prefix` ran the magic probe already): mman
+/// header probe at offset 8, then the mman record; the mman decodes
+/// BEFORE the mtail GET, so the chunk count is known and the mtail record
+/// + lengths table ride ONE combined GET.
+fn fetch_prefix_v2<S: RangeSource>(
+    manifest: &Hash,
+    artifact_path: &str,
+    source: &S,
+    store: &mut MemStore,
+    mut stats: FetchStats,
+) -> Result<(Manifest, ChunkArea, FetchStats)> {
+    let hdr = source.get_range(artifact_path, 8, 8)?;
+    let mman_len = record_len_from_header(&hdr)?;
+    let mrec = source.get_range(artifact_path, 8, mman_len)?;
+    stats.bytes_fetched += 8 + mman_len;
+    let (tag, mbody) = crate::pack_store::parse_mem_record(&mrec)?;
+    adopt_check(&tag, &mbody, manifest, MMAN_TAG)?;
+    let m = decode_manifest(&mbody)?;
+    let count = distinct_chunk_order(&m).len();
+
+    let thdr = source.get_range(artifact_path, 8 + mman_len, 8)?;
+    let mtail_len = record_len_from_header(&thdr)?;
+    let table_len = 4 + 4 * count as u64;
+    let combined = source.get_range(artifact_path, 8 + mman_len, mtail_len + table_len)?;
+    stats.bytes_fetched += 8 + mtail_len + table_len;
+    let mtail_len = mtail_len as usize;
+    let (ttag, tbody) =
+        crate::pack_store::parse_mem_record(combined.get(..mtail_len).ok_or_else(|| {
+            corrupt("artifact v2: short mtail record in combined GET")
+        })?)?;
+    adopt_check(&ttag, &tbody, &m.tail_hash, MTAIL_TAG)?;
+    let lens = parse_lengths_table(&combined[mtail_len..], count)?;
+
+    // --- adopt the prefix records (dedup-safe).
+    if store.contains(manifest) {
+        stats.already_present += 1;
+    } else {
+        store.write_record(MMAN_TAG, &mbody)?;
+        stats.records_fetched += 1;
+    }
+    if store.contains(&m.tail_hash) {
+        stats.already_present += 1;
+    } else {
+        store.write_record(MTAIL_TAG, &tbody)?;
+        stats.records_fetched += 1;
+    }
+    let area = ChunkArea::new(8 + mman_len as u64 + mtail_len as u64 + table_len, lens);
+    Ok((m, area, stats))
+}
+
+/// The v2 lengths table: `le32 count ‖ count × le32 record_len`. The
+/// count must equal the manifest's distinct chunk order — the table is
+/// per-artifact, the manifest is the only other witness.
+fn parse_lengths_table(bytes: &[u8], expected: usize) -> Result<Vec<u64>> {
+    if bytes.len() != 4 + 4 * expected {
+        return Err(corrupt(format!(
+            "artifact v2: lengths table is {} bytes, want {}",
+            bytes.len(),
+            4 + 4 * expected
+        )));
+    }
+    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if count != expected {
+        return Err(corrupt(format!(
+            "artifact v2: lengths table names {count} records, manifest names {expected}"
+        )));
+    }
+    let mut lens = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = 4 + i * 4;
+        lens.push(u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as u64);
+    }
+    Ok(lens)
 }
 
 /// Fetch a snapshot's missing records from an immutable export artifact
 /// (spec: docs/superpowers/specs/
 /// 2026-07-31-agentvfs-phase9-5-cross-host-memory-fetch-design.md).
 /// mman/mtail come from the artifact's prefix (`fetch_prefix`); missing
-/// chunks are coalesced into contiguous runs (offsets are arithmetic in
-/// the artifact layout) and adopted after frame + checksum + re-hash
+/// chunks are coalesced over CONSECUTIVE RECORD INDICES into runs (the
+/// chunk area is dense in both artifact layouts, so consecutive indices
+/// are contiguous bytes) and adopted after frame + checksum + re-hash
 /// verification. Records the target already holds are skipped.
 pub fn fetch_snapshot<S: RangeSource>(
     manifest: &Hash,
@@ -1442,35 +1671,31 @@ pub fn fetch_snapshot<S: RangeSource>(
     source: &S,
     store: &mut MemStore,
 ) -> Result<FetchStats> {
-    let (m, header_len, mut stats) = fetch_prefix(manifest, artifact_path, source, store)?;
+    let (m, area, mut stats) = fetch_prefix(manifest, artifact_path, source, store)?;
 
-    // --- missing chunks: artifact offsets are arithmetic in the layout.
+    // --- missing chunks: coalesce consecutive record indices into runs.
     let order = distinct_chunk_order(&m);
-    let mut missing: Vec<(Hash, u64)> = Vec::new(); // (hash, artifact offset)
+    let mut runs: Vec<(usize, usize, Vec<Hash>)> = Vec::new(); // start, count, hashes
     for (i, h) in order.iter().enumerate() {
         if store.contains(h) {
             stats.already_present += 1;
             continue;
         }
-        missing.push((*h, header_len + (i as u64) * CHUNK_RECORD_LEN));
-    }
-    missing.sort_by_key(|(_, off)| *off);
-    let mut runs: Vec<(u64, u64, Vec<Hash>)> = Vec::new(); // start, total, hashes
-    for (h, off) in missing {
         match runs.last_mut() {
-            Some((start, total, hs)) if *start + *total == off => {
-                *total += CHUNK_RECORD_LEN;
-                hs.push(h);
+            Some((start, count, hs)) if *start + *count == i => {
+                *count += 1;
+                hs.push(*h);
             }
-            _ => runs.push((off, CHUNK_RECORD_LEN, vec![h])),
+            _ => runs.push((i, 1, vec![*h])),
         }
     }
-    for (start, total, hashes) in runs {
-        let bytes = source.get_range(artifact_path, start, total)?;
+    for (start, count, hashes) in runs {
+        let (off, total) = area.run(start, count);
+        let bytes = source.get_range(artifact_path, off, total)?;
         stats.bytes_fetched += total;
         let mut pos = 0usize;
-        for h in &hashes {
-            let end = pos + CHUNK_RECORD_LEN as usize;
+        for (j, h) in hashes.iter().enumerate() {
+            let end = pos + area.record_len(start + j) as usize;
             let slice = bytes.get(pos..end).ok_or_else(|| {
                 corrupt("coalesced fetch: short body for declared records")
             })?;
@@ -1574,5 +1799,60 @@ impl RangeSource for CurlSource {
 
     fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.curl(path, Some((offset, len)))
+    }
+}
+
+#[cfg(test)]
+mod pool_compress_tests {
+    //! P20-F1: on a compressed (version "3\n") store the hash pool's hasher
+    //! threads lz4-encode page records off the writer thread; the writer
+    //! appends the pre-encoded record verbatim.
+    use super::*;
+
+    #[test]
+    fn hashers_compress_off_the_writer_thread_on_v3_stores() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Pre-seed a v3 store root (no env — lib tests share one process).
+        std::fs::write(tmp.path().join("version"), b"3\n").unwrap();
+        let mut mem = MemStore::open(tmp.path()).unwrap();
+        assert!(mem.compressed());
+        let ((), slots) = hash_pool(4, &mut mem, |sink| {
+            let mut blocks = vec![BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: 4 * PAGE_SIZE,
+                page_hashes: vec![],
+            }];
+            sink.declare(&mut blocks[0])?;
+            for i in 0..4u64 {
+                let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                body.extend_from_slice(&vec![i as u8 + 1; PAGE_SIZE as usize]);
+                sink.page(&mut blocks, 0, i as usize, body)?;
+            }
+            Ok(())
+        })
+        .expect("hash_pool");
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].iter().all(|h| *h != zero_chunk_hash()));
+        // The records landed as lz4 cchunks: find one and check the algo byte.
+        let pack = std::fs::read(tmp.path().join("mem.pack")).unwrap();
+        let pos = pack
+            .windows(6)
+            .position(|w| w == b"cchunk")
+            .expect("a cchunk record in mem.pack");
+        assert_eq!(pack[pos + 6 + 8], crate::compress::ALGO_LZ4, "mem policy codec");
+        // Reads decode to the plaintext chunk bodies.
+        for (i, h) in slots[0].iter().enumerate() {
+            let body = mem.read_record(CHUNK_TAG, h).unwrap();
+            assert_eq!(body.len(), 8 + PAGE_SIZE as usize);
+            assert_eq!(&body[..8], &PAGE_SIZE.to_le_bytes());
+            assert_eq!(body[8], i as u8 + 1);
+            assert!(body[8..].iter().all(|&b| b == i as u8 + 1));
+        }
+        mem.commit().unwrap();
+        // Reopen: recovery scans the c-records, reads still decode.
+        drop(mem);
+        let mem = MemStore::open(tmp.path()).unwrap();
+        let body = mem.read_record(CHUNK_TAG, &slots[0][2]).unwrap();
+        assert_eq!(body[8], 3);
     }
 }

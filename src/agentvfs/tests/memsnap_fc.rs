@@ -624,6 +624,197 @@ fn export_fetch_join_round_trip_on_an_fc_manifest() {
     assert_eq!(stats2.already_present, 6);
 }
 
+// -- Phase 20 §20-S2: artifact-v2 (verbatim c-records + lengths table) --------
+
+use agentvfs::memsnap::{fetch_prefix, ARTIFACT_V2_MAGIC};
+use agentvfs::memserve::{ChunkSource, FetchingChunks, ServeFetchStats};
+
+/// A v3 (compressed) store root: the version file is pre-seeded — the
+/// `AGENTVFS_STORE_ZSTD` env is NOT set (lib tests share one process; the
+/// env would race). The v3 version is what makes `MemStore::compressed()`
+/// true.
+fn v3_store_root() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"3\n").expect("version");
+    dir
+}
+
+/// Origin: a v3 store holding a small FC snapshot, its v2 artifact built
+/// and published as a file. Returns (origin dir, source mem file,
+/// manifest, artifact bytes).
+fn v2_artifact_fixture() -> (tempfile::TempDir, std::path::PathBuf, Hash, Vec<u8>) {
+    let origin = v3_store_root();
+    let root = fs_root();
+    // 32 pages: 4 distinct non-zero chunks + one written-zero page
+    // (collapses) + holes.
+    let path = mem_file(
+        origin.path(),
+        "mem-v2",
+        32,
+        &[(0, 0x11), (3, 0x33), (5, 0x00), (17, 0x77), (31, 0xEE)],
+    );
+    let m1 = fc_split(origin.path(), &path, root);
+    let mem = MemStore::open(origin.path()).expect("origin reopen");
+    let mut bytes = Vec::new();
+    export_artifact(&mem, &m1, &mut bytes).expect("v2 export");
+    std::fs::write(origin.path().join(artifact_name(&m1)), &bytes).expect("publish artifact");
+    (origin, path, m1, bytes)
+}
+
+/// A record's total wire length from its "AVD1" header at `off`.
+fn rec_len_at(bytes: &[u8], off: usize) -> usize {
+    assert_eq!(&bytes[off..off + 4], b"AVD1");
+    16 + u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize
+}
+
+#[test]
+fn artifact_v2_round_trip_on_a_v3_store() {
+    let (origin, path, m1, v2_bytes) = v2_artifact_fixture();
+
+    // --- layout: magic ‖ mman ‖ mtail ‖ le32 count ‖ lens ‖ chunk records.
+    assert_eq!(&v2_bytes[..8], ARTIFACT_V2_MAGIC, "v2 artifacts lead with the magic");
+    let mman_len = rec_len_at(&v2_bytes, 8);
+    let mtail_len = rec_len_at(&v2_bytes, 8 + mman_len);
+    let table_off = 8 + mman_len + mtail_len;
+    let count = u32::from_le_bytes(v2_bytes[table_off..table_off + 4].try_into().unwrap());
+    assert_eq!(count, 4, "four distinct non-zero chunks");
+    let mut lens = Vec::new();
+    for i in 0..count as usize {
+        let o = table_off + 4 + i * 4;
+        lens.push(u32::from_le_bytes(v2_bytes[o..o + 4].try_into().unwrap()) as usize);
+    }
+    assert!(
+        lens.iter().all(|&l| l < CHUNK_RECORD_LEN as usize),
+        "every c-record beats its 4 KiB plaintext record: {lens:?}"
+    );
+    let area_off = table_off + 4 + 4 * count as usize;
+    assert_eq!(v2_bytes.len(), area_off + lens.iter().sum::<usize>());
+    let (tag, _) =
+        agentvfs::pack_store::parse_mem_record(&v2_bytes[area_off..area_off + lens[0]])
+            .expect("first chunk record");
+    assert_eq!(tag, b"cchunk", "chunk records ship verbatim (compressed)");
+
+    // --- v1 is unchanged: the same manifest exported from a plain store
+    //     stays today's byte shape (no magic; first record frames "AVD1"),
+    //     and the v2 artifact is the smaller one.
+    let (plain_dir, _fs) = store();
+    let m1_plain = fc_split(plain_dir.path(), &path, fs_root());
+    assert_eq!(m1_plain, m1, "content identity is store-encoding-independent");
+    let plain_mem = MemStore::open(plain_dir.path()).expect("plain reopen");
+    let mut v1_bytes = Vec::new();
+    export_artifact(&plain_mem, &m1, &mut v1_bytes).expect("v1 export");
+    assert_eq!(&v1_bytes[..4], b"AVD1", "v1 leads with the mman record frame");
+    assert_ne!(&v1_bytes[..8], ARTIFACT_V2_MAGIC, "no v2 magic");
+    assert!(
+        v2_bytes.len() < v1_bytes.len(),
+        "the wire bytes move: v2 {} < v1 {}",
+        v2_bytes.len(),
+        v1_bytes.len()
+    );
+
+    // --- fetch_snapshot into a fresh v3 target: stats reflect the
+    //     compressed wire bytes.
+    let art = artifact_name(&m1);
+    let target = v3_store_root();
+    let mut tmem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: std::cell::Cell::new(0),
+    };
+    let stats = fetch_snapshot(&m1, &art, &src, &mut tmem).expect("cold v2 fetch");
+    assert_eq!(stats.records_fetched, 6, "mman + mtail + 4 chunks");
+    assert_eq!(stats.already_present, 0);
+    // magic probe, mman hdr, mman, mtail hdr, (mtail + table), chunk area.
+    assert_eq!(src.range_calls.get(), 6, "v2 prefix + ONE coalesced chunk run");
+    assert_eq!(
+        stats.bytes_fetched,
+        v2_bytes.len() as u64 + 16,
+        "the artifact's compressed bytes + 3 tiny header probes"
+    );
+
+    // join_firecracker from the fetched store reproduces the source pages.
+    let out = target.path().join("mem-v2.regen");
+    fc_join(target.path(), &m1, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("regen bytes"),
+        std::fs::read(&path).expect("original bytes"),
+        "fetched v2 snapshot joins byte-equivalently"
+    );
+
+    // --- serve via FetchingChunks: the miss path faults the first record
+    //     in, prefetch_runs warms the rest, every chunk then resolves.
+    let target2 = v3_store_root();
+    let mut tmem2 = MemStore::open(target2.path()).expect("target2 open");
+    let src2 = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: std::cell::Cell::new(0),
+    };
+    let (m2, area, pre) = fetch_prefix(&m1, &art, &src2, &mut tmem2).expect("pre-warm");
+    assert_eq!(pre.records_fetched, 2, "mman + mtail");
+    assert_eq!(area.len(), 4, "the lengths table names the chunk sequence");
+    let stats2 = std::sync::Arc::new(ServeFetchStats::default());
+    let fc = FetchingChunks::new(
+        tmem2,
+        src2,
+        art,
+        &m2,
+        area,
+        1,
+        std::sync::Arc::clone(&stats2),
+        Box::new(|_| {}),
+    );
+    let h0 = m2.blocks[0].page_hashes[0];
+    let body = fc.chunk(&h0).expect("miss-path chunk");
+    assert_eq!(&body[..8], &PAGE_SIZE.to_le_bytes());
+    assert_eq!(body[8], 0x11);
+    loop {
+        let step = fc.prefetch_runs(1, None).expect("prefetch").expect("a fetching resolver");
+        if step.spans == 0 {
+            break;
+        }
+    }
+    let (rec, _byt, bat, _ret) = stats2.snapshot();
+    assert_eq!((rec, bat), (4, 2), "one miss-path batch + one prefetch span");
+    for (slot, fill) in [(0usize, 0x11u8), (3, 0x33), (17, 0x77), (31, 0xEE)] {
+        let h = m2.blocks[0].page_hashes[slot];
+        let body = fc.chunk(&h).expect("every chunk resolves");
+        assert_eq!(body[8], fill, "slot {slot} content");
+        assert!(body[8..].iter().all(|&b| b == fill), "slot {slot} page bytes");
+    }
+}
+
+/// Mixed adoption: a v2 artifact fetched into a PLAIN target store lands
+/// as plaintext records — adopt decodes the c-records, verifies the
+/// plaintext hash, and the plain target's encode point re-stores plain.
+#[test]
+fn artifact_v2_fetches_into_a_plain_store_as_plaintext() {
+    let (origin, path, m1, _v2_bytes) = v2_artifact_fixture();
+    let art = artifact_name(&m1);
+    let target = target_store();
+    let mut tmem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: std::cell::Cell::new(0),
+    };
+    let stats = fetch_snapshot(&m1, &art, &src, &mut tmem).expect("mixed fetch");
+    assert_eq!(stats.records_fetched, 6, "mman + mtail + 4 chunks");
+
+    // The target stored plaintext records — no cchunk anywhere in mem.pack.
+    drop(tmem);
+    let pack = std::fs::read(target.path().join("mem.pack")).expect("mem.pack");
+    assert!(
+        !pack.windows(6).any(|w| w == b"cchunk"),
+        "a plain target re-stores decoded plaintext, never c-records"
+    );
+    // Reads + join work off the plaintext records.
+    let out = target.path().join("mem-v2.regen");
+    fc_join(target.path(), &m1, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("regen bytes"),
+        std::fs::read(&path).expect("original bytes"),
+    );
+}
+
 // -- the QEMU side's minimal stream builders (8.2.2 framing) -------------------
 
 /// The real 8.2.2 stream prefix: magic ‖ version ‖ config section (the

@@ -144,6 +144,39 @@ struct ReadState {
     data: Option<std::fs::File>,
 }
 
+/// Phase 20-F4: decoded c-record bodies, content-hash keyed (records are
+/// immutable — no invalidation, compaction-safe), FIFO-bounded. Absorbs the
+/// sequential 128 KiB FUSE reads through one 1 MiB chunk: without it each
+/// FUSE read re-reads the whole compressed record and re-decodes (the 20-F3
+/// readback finding, +14.8% on a cold bulk read).
+struct DecodeCache {
+    map: HashMap<Hash, std::sync::Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<Hash>,
+    cap: usize,
+}
+
+impl DecodeCache {
+    fn get(&mut self, h: &Hash) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.map.get(h).cloned()
+    }
+
+    fn insert(&mut self, h: Hash, body: Vec<u8>) {
+        if self.map.contains_key(&h) {
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(victim) = self.order.pop_front() else { break };
+            self.map.remove(&victim);
+        }
+        self.order.push_back(h);
+        self.map.insert(h, std::sync::Arc::new(body));
+    }
+}
+
+/// The 20-F4 cache bound: 32 decoded chunks ≈ 32 MiB per store — generous
+/// for the sequential-read pattern it exists for (1–2 hot entries).
+const DECODE_CACHE_CAP: usize = 32;
+
 pub struct PackStore {
     root: PathBuf,
     /// None until init_layout completes.
@@ -153,6 +186,8 @@ pub struct PackStore {
     /// (version "3\n"); set from the version file at open, from the
     /// AGENTVFS_STORE_ZSTD env at creation.
     compress: std::sync::atomic::AtomicBool,
+    /// Phase 20-F4: decoded c-chunk bodies (bounded; see DecodeCache).
+    decode_cache: Mutex<DecodeCache>,
 }
 
 fn lock_poisoned(name: &str) -> CasError {
@@ -183,7 +218,7 @@ fn version_compress(content: &[u8]) -> Option<bool> {
     }
 }
 
-fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     if tag.len() > u8::MAX as usize {
         return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
     }
@@ -840,6 +875,11 @@ impl PackStore {
                 data: None,
             }),
             compress: std::sync::atomic::AtomicBool::new(false),
+            decode_cache: Mutex::new(DecodeCache {
+                map: HashMap::new(),
+                order: std::collections::VecDeque::new(),
+                cap: DECODE_CACHE_CAP,
+            }),
         }
     }
 
@@ -1249,19 +1289,38 @@ impl PackStore {
         let file = rd.data.as_ref().ok_or_else(not_initialized)?;
         let (payload_len, tag) = read_record_header(file, &entry)?;
         if tag == b"cchunk" {
-            // Phase 20: read the (small, compressed) record body and decode
-            // only the covering units. The c-record encodes the chunk BODY
-            // (le64(len) ‖ bytes), so content offsets shift by 8 and the
-            // returned length excludes the prefix — the plain path's
-            // contract.
-            let body_len = payload_len - 1 - tag.len() as u64;
-            let body_offset = entry.offset + 9 + tag.len() as u64;
-            let mut cbody = vec![0u8; body_len as usize];
-            file.read_exact_at(&mut cbody, body_offset).map_err(|e| {
-                CasError::Corrupt(format!("pread cchunk {hex}: short record: {e}"))
-            })?;
-            return crate::compress::decode_range(&cbody, offset + 8, buf)
-                .map(|body_plain_len| body_plain_len - 8);
+            // Phase 20-F4: the decoded body is cached by content hash —
+            // a hit is a memcpy, a miss decodes once. Content offsets shift
+            // by 8 (the c-record encodes the chunk BODY: le64(len) ‖ bytes)
+            // and the returned length excludes the prefix — the plain
+            // path's contract.
+            let body = {
+                let mut cache = self.decode_cache.lock().map_err(|_| lock_poisoned("decode cache"))?;
+                match cache.get(hash) {
+                    Some(b) => b,
+                    None => {
+                        let body_len = payload_len - 1 - tag.len() as u64;
+                        let body_offset = entry.offset + 9 + tag.len() as u64;
+                        let mut cbody = vec![0u8; body_len as usize];
+                        file.read_exact_at(&mut cbody, body_offset).map_err(|e| {
+                            CasError::Corrupt(format!("pread cchunk {hex}: short record: {e}"))
+                        })?;
+                        let decoded = crate::compress::decode(&cbody)?;
+                        cache.insert(*hash, decoded);
+                        cache.get(hash).expect("just inserted")
+                    }
+                }
+            };
+            let content_len = body.len() as u64 - 8; // decode() guarantees ≥ header
+            if offset + buf.len() as u64 > content_len {
+                return Err(CasError::Corrupt(format!(
+                    "pread chunk {hex}: range [{offset}, +{}) past stored length {content_len}",
+                    buf.len()
+                )));
+            }
+            let from = (offset + 8) as usize;
+            buf.copy_from_slice(&body[from..from + buf.len()]);
+            return Ok(content_len);
         }
         if tag != b"chunk" {
             return Err(CasError::Corrupt(format!(
@@ -1973,17 +2032,39 @@ impl MemStore {
         }
         // Phase 20: same encode point as the FS half — dedup first, then
         // the encoding choice; identity is the plaintext hash either way.
+        // P20-F1: the mem policy codec is lz4 (baseline-dump latency pick).
         let record = if self.compress {
-            match crate::compress::maybe_encode(tag, body) {
+            match crate::compress::maybe_encode_with(tag, body, crate::compress::ALGO_LZ4) {
                 Some((ctag, cbody)) => encode_data_record(&ctag, &cbody)?,
                 None => encode_data_record(tag, body)?,
             }
         } else {
             encode_data_record(tag, body)?
         };
+        self.append_record_bytes(hash, &record)
+    }
+
+    /// Phase 20 (P20-F1): append a record whose wire bytes were encoded by
+    /// the caller — the hash pool's hasher threads compress off the writer
+    /// thread. Same dedup + index-envelope discipline as
+    /// `write_record_hashed`.
+    pub fn write_record_pre_encoded(&mut self, hash: Hash, record: &[u8]) -> Result<Hash> {
+        if self.index.contains_key(&hash) {
+            return Ok(hash);
+        }
+        self.append_record_bytes(hash, record)
+    }
+
+    /// Whether this store encodes compressed records (the version-file
+    /// property). The hash pool reads it once before spawning hashers.
+    pub(crate) fn compressed(&self) -> bool {
+        self.compress
+    }
+
+    fn append_record_bytes(&mut self, hash: Hash, record: &[u8]) -> Result<Hash> {
         let record_len = record.len() as u64;
         let offset = self.mem_len;
-        if let Err(e) = self.mem.write_all(&record) {
+        if let Err(e) = self.mem.write_all(record) {
             let _ = self.mem.set_len(offset); // roll back a partial append
             return Err(CasError::Io(e));
         }
@@ -2007,6 +2088,31 @@ impl MemStore {
             }
         };
         read_object_from(&self.mem, &entry, tag, hash)
+    }
+
+    /// The record's VERBATIM stored bytes (mem.pack `[offset,
+    /// offset+record_len)` — framing, tag, and encoding exactly as
+    /// appended, a c-record included). Phase 20's artifact-v2 export ships
+    /// stored records as-is; the fetch side re-verifies identity. Missing
+    /// error matches `read_record`'s; checksums were verified at scan time.
+    pub fn read_record_raw(&self, hash: &Hash) -> Result<Vec<u8>> {
+        let entry = match self.index.get(hash) {
+            Some(e) => *e,
+            None => {
+                return Err(CasError::Missing(format!(
+                    "mem record missing: {}",
+                    hash_to_hex(hash)
+                )))
+            }
+        };
+        let mut buf = vec![0u8; entry.record_len as usize];
+        self.mem
+            .read_exact_at(&mut buf, entry.offset)
+            .map_err(|e| CasError::Corrupt(format!(
+                "read record {}: short record: {e}",
+                hash_to_hex(hash)
+            )))?;
+        Ok(buf)
     }
 
     /// Durability: fsync mem.pack, flush buffered IndexMem envelopes

@@ -219,6 +219,14 @@
 #   reopen/read-only/layered-fork decode, MemStore round-trip + reopen,
 #   kill-during-append recovery on both halves; no existing check
 #   touched).
+#   2026-08-15: r4 pin raised 361 -> 363 (Phase 20 F1 follow-on —
+#   hasher-thread compression + lz4-for-mem: +1 compress.rs lz4
+#   cross-codec unit test, +1 memsnap.rs hash-pool compression cell;
+#   no existing check touched).
+#   2026-08-15: r4 pin raised 363 -> 366 (Phase 20 F2+F4 — artifact-v2:
+#   +2 tests/memsnap_fc.rs cells (v2 round-trip, mixed plain-target
+#   adoption); decoded-chunk cache: +1 tests/compressed_store.rs
+#   sequential-reread/eviction cell; no existing check touched).
 #   2026-08-15: d4_fc_unset_hazard_detected failed 4/5 full runs today on
 #   this host — 3/3 WITH the Phase 14-followup tree, 1/2 WITHOUT it, so
 #   tree-independent — always the recorded 7.0 signature (stalled=1,
@@ -2286,16 +2294,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (361 — 2026-08-15 Phase 20 stamp: +13 compression codec/integration tests; was 348)"
+log "regression r4: cargo test -p agentvfs (366 — 2026-08-15 Phase 20 F2+F4 stamp: +2 artifact-v2 cells, +1 decode-cache cell; was 363)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 361 ]]; then
+if [[ ${r4_total:-0} = 366 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 361 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 366 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

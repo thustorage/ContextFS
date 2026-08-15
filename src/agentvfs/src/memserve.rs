@@ -56,7 +56,7 @@ use crate::error::{CasError, Result};
 use crate::hash::Hash;
 use crate::memsnap::{
     adopt, decode_manifest, distinct_chunk_order, encode_thint, zero_chunk_hash, BlockManifest,
-    Manifest, RangeSource, Thint, CHUNK_RECORD_LEN, CHUNK_TAG, MMAN_TAG, PAGE_SIZE, THINT_TAG,
+    ChunkArea, Manifest, RangeSource, Thint, CHUNK_TAG, MMAN_TAG, PAGE_SIZE, THINT_TAG,
 };
 use crate::pack_store::MemStore;
 
@@ -575,10 +575,11 @@ pub struct FetchingChunks<S: RangeSource> {
     source: S,
     artifact: String,
     /// Artifact layout (immutable after construction): record i sits at
-    /// header_len + i × CHUNK_RECORD_LEN; index maps hash → artifact offset.
+    /// the chunk area's base + Σ lens[..i] (dense in both the v1 and v2
+    /// artifact layouts); index maps hash → record position.
     order: Vec<Hash>,
-    index: HashMap<Hash, u64>,
-    header_len: u64,
+    index: HashMap<Hash, usize>,
+    area: ChunkArea,
     window: usize,
     stats: Arc<ServeFetchStats>,
     /// Mutex only because the sink is FnMut; held for one line at a time.
@@ -642,25 +643,22 @@ struct PrefetchWalk {
 
 impl<S: RangeSource> FetchingChunks<S> {
     /// `store` must already hold the manifest + tail (pre-warm via
-    /// `memsnap::fetch_prefix`); `header_len` is that call's second return
-    /// (the artifact chunk area's base offset). `window` is clamped to ≥ 1.
+    /// `memsnap::fetch_prefix`); `area` is that call's chunk area (the
+    /// artifact's record layout, v1 or v2). `window` is clamped to ≥ 1.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: MemStore,
         source: S,
         artifact: String,
         m: &Manifest,
-        header_len: u64,
+        area: ChunkArea,
         window: usize,
         stats: Arc<ServeFetchStats>,
         log: Box<dyn FnMut(&str) + Send>,
     ) -> Self {
         let order = distinct_chunk_order(m);
-        let index = order
-            .iter()
-            .enumerate()
-            .map(|(i, h)| (*h, header_len + (i as u64) * CHUNK_RECORD_LEN))
-            .collect();
+        debug_assert_eq!(area.len(), order.len(), "chunk area / manifest mismatch");
+        let index = order.iter().enumerate().map(|(i, h)| (*h, i)).collect();
         Self {
             inner: Arc::new((
                 Mutex::new(FetchState {
@@ -674,7 +672,7 @@ impl<S: RangeSource> FetchingChunks<S> {
             artifact,
             order,
             index,
-            header_len,
+            area,
             window: window.max(1),
             stats,
             log: Mutex::new(log),
@@ -805,10 +803,9 @@ impl<S: RangeSource> FetchingChunks<S> {
             inner: Arc::clone(&self.inner),
             range: Some((start, end)),
         };
-        // Artifact offsets are arithmetic in the layout (spec 9.5), as in
-        // the miss path: record i sits at header_len + i × CHUNK_RECORD_LEN.
-        let off = self.header_len + start as u64 * CHUNK_RECORD_LEN;
-        let len = (end - start) as u64 * CHUNK_RECORD_LEN;
+        // Artifact offsets are dense prefix sums in both layouts (spec
+        // 9.5 / Phase 20 §20-S2), as in the miss path.
+        let (off, len) = self.area.run(start, end - start);
         // The network half runs unlocked — concurrent fault fills and
         // non-overlapping fetches proceed against the state lock meanwhile.
         let bytes = self.get_range_retry(off, len)?;
@@ -825,14 +822,16 @@ impl<S: RangeSource> FetchingChunks<S> {
         {
             let mut g = self.lock();
             let mut newly = 0u64;
+            let mut pos = 0usize;
             for (rec, h) in self.order[start..end].iter().enumerate() {
                 let present = g.store.contains(h);
-                let pos = rec * CHUNK_RECORD_LEN as usize;
-                adopt(&bytes[pos..pos + CHUNK_RECORD_LEN as usize], h, CHUNK_TAG, &mut g.store)?;
+                let rlen = self.area.record_len(start + rec) as usize;
+                adopt(&bytes[pos..pos + rlen], h, CHUNK_TAG, &mut g.store)?;
                 if !present {
                     newly += 1;
-                    stats.bytes_adopted += CHUNK_RECORD_LEN;
+                    stats.bytes_adopted += rlen as u64;
                 }
+                pos += rlen;
             }
             g.store.commit()?;
             g.prefetch_walk.as_mut().expect("built above").pos = next_pos;
@@ -869,14 +868,11 @@ impl<S: RangeSource> FetchingChunks<S> {
                 if g.store.contains(h) {
                     return g.store.read_record(CHUNK_TAG, h);
                 }
-                let Some(&off) = self.index.get(h) else {
+                let Some(&start) = self.index.get(h) else {
                     return Err(err(format!(
                         "chunk {h}: not in the artifact's chunk sequence"
                     )));
                 };
-                // Artifact offsets are arithmetic in the layout (spec 9.5):
-                // index i sits at header_len + i × CHUNK_RECORD_LEN.
-                let start = ((off - self.header_len) / CHUNK_RECORD_LEN) as usize;
                 let mut n = 0usize;
                 while n < self.window {
                     match self.order.get(start + n) {
@@ -898,8 +894,7 @@ impl<S: RangeSource> FetchingChunks<S> {
             inner: Arc::clone(&self.inner),
             range: Some((start, start + n)),
         };
-        let off = self.header_len + start as u64 * CHUNK_RECORD_LEN;
-        let len = n as u64 * CHUNK_RECORD_LEN;
+        let (off, len) = self.area.run(start, n);
         // The network half runs unlocked.
         let bytes = self.get_range_retry(off, len)?;
         if bytes.len() as u64 != len {
@@ -913,20 +908,23 @@ impl<S: RangeSource> FetchingChunks<S> {
         // IndexMem flush → fsync meta.log (P3) under the one writer.
         {
             let mut g = self.lock();
+            let mut pos = 0usize;
             for (i, h2) in self.order[start..start + n].iter().enumerate() {
-                let pos = i * CHUNK_RECORD_LEN as usize;
+                let rlen = self.area.record_len(start + i) as usize;
                 if g.store.contains(h2) {
                     // A concurrent fetch adopted it while this GET was on
                     // the wire — the dedup win, not a double store.
+                    pos += rlen;
                     continue;
                 }
                 adopt(
-                    &bytes[pos..pos + CHUNK_RECORD_LEN as usize],
+                    &bytes[pos..pos + rlen],
                     h2,
                     CHUNK_TAG,
                     &mut g.store,
                 )?;
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
+                pos += rlen;
             }
             g.store.commit()?;
         }
@@ -968,11 +966,7 @@ impl<S: RangeSource> ChunkSource for FetchingChunks<S> {
             };
             if stale {
                 let mut candidates: Vec<usize> = match hints {
-                    Some(hs) => hs
-                        .iter()
-                        .filter_map(|h| self.index.get(h))
-                        .map(|&off| ((off - self.header_len) / CHUNK_RECORD_LEN) as usize)
-                        .collect(),
+                    Some(hs) => hs.iter().filter_map(|h| self.index.get(h).copied()).collect(),
                     None => (0..self.order.len()).collect(),
                 };
                 candidates.sort_unstable();

@@ -94,6 +94,41 @@ fn chunked_blob_roundtrip_across_chunk_boundary() {
     assert_eq!(store.read_blob(&blob_hash).unwrap(), data);
 }
 
+/// 20-F4: sequential windowed re-reads across a chunked blob ride the
+/// decoded-chunk cache; crossing the 32-entry eviction bound mid-pass must
+/// stay correct (miss → re-decode).
+#[test]
+fn decode_cache_serves_sequential_rereads_across_eviction() {
+    let (_tmp, store) = v3_store();
+    let data = compressible(40 * CHUNK_SIZE); // 40 chunks > cap of 32
+    let hashes: Vec<_> = data
+        .chunks(CHUNK_SIZE)
+        .map(|c| store.write_chunk(c).unwrap())
+        .collect();
+    let blob_hash = store
+        .blob_hash_from_chunks(data.len() as u64, &hashes)
+        .unwrap();
+    store
+        .write_manifest(data.len() as u64, &hashes, &blob_hash)
+        .unwrap();
+    let view = store.open_blob(&blob_hash).unwrap();
+    let window = 128 * 1024;
+    for pass in 0..2 {
+        let mut off = 0u64;
+        let mut buf = vec![0u8; window];
+        while off < data.len() as u64 {
+            let n = window.min(data.len() - off as usize);
+            store.pread_blob(&view, off, &mut buf[..n]).unwrap();
+            assert_eq!(
+                &buf[..n],
+                &data[off as usize..off as usize + n],
+                "pass {pass} offset {off}"
+            );
+            off += n as u64;
+        }
+    }
+}
+
 #[test]
 fn incompressible_content_falls_back_to_plain_records() {
     let (tmp, store) = v3_store();

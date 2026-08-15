@@ -36,6 +36,7 @@ dependencies = [
  "fuse-backend-rs",
  "libc",
  "log",
+ "lz4",
  "nydus-api",
  "nydus-rafs",
  "nydus-storage",

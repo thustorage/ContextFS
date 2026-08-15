@@ -422,7 +422,7 @@ fn fc_resolve(
         };
         // Pre-warm: manifest + tail eagerly (the serve cannot map one
         // fault without the manifest); chunks lazily, on fault.
-        let (m, header_len, pre) = fetch_prefix(mhash, name, &src, &mut store)?;
+        let (m, area, pre) = fetch_prefix(mhash, name, &src, &mut store)?;
         if m.version != agentvfs::memsnap::MANIFEST_VERSION_FC {
             return Err(fc_bad_usage(
                 "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
@@ -439,7 +439,7 @@ fn fc_resolve(
             src,
             name.to_string(),
             &m,
-            header_len,
+            area,
             window,
             std::sync::Arc::clone(&stats),
             Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
@@ -1006,7 +1006,7 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         };
         // Pre-warm: manifest + tail eagerly (the serve cannot map one
         // fault without the manifest); chunks lazily, on fault.
-        let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
+        let (m, area, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
         let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
         log(&format!(
             "pre-warm: manifest+tail (fetched {} present {} bytes {})",
@@ -1018,7 +1018,7 @@ fn serve_cmd(args: &[String]) -> Result<()> {
             src,
             name.to_string(),
             &m,
-            header_len,
+            area,
             window,
             std::sync::Arc::clone(&stats),
             Box::new(|line: &str| eprintln!("memsnap serve: {line}")),
@@ -1269,7 +1269,7 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
             };
             // Pre-warm: manifest + tail eagerly (the serve cannot map one
             // fault without the manifest); chunks lazily, on fault.
-            let (m, header_len, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
+            let (m, area, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
             let hints =
                 load_serve_hints(&mut store, assign.hints.as_deref(), assign.hints_file.as_deref(), &mhash, &m)?;
             log(&format!(
@@ -1282,7 +1282,7 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
                 src,
                 name.to_string(),
                 &m,
-                header_len,
+                area,
                 window,
                 std::sync::Arc::clone(&stats),
                 Box::new(|line: &str| eprintln!("memsnap serve: {line}")),

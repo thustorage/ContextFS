@@ -403,7 +403,7 @@ fn child_helper_main() {
 
 use agentvfs::hash::hash_to_hex;
 use agentvfs::memsnap::{
-    export_artifact, fetch_prefix, RangeSource, CHUNK_RECORD_LEN, CHUNK_TAG,
+    export_artifact, fetch_prefix, ChunkArea, RangeSource, CHUNK_RECORD_LEN, CHUNK_TAG,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -573,17 +573,17 @@ impl RangeSource for FlakySource {
     }
 }
 
-/// Pre-warm a target store against `src`; returns (manifest, header_len).
+/// Pre-warm a target store against `src`; returns (manifest, chunk area).
 fn prewarm(
     mh: &Hash,
     art: &str,
     src: &FsSource,
     target: &tempfile::TempDir,
-) -> (Manifest, u64, MemStore) {
+) -> (Manifest, ChunkArea, MemStore) {
     let mut tstore = MemStore::open(target.path()).expect("target open");
-    let (m, header_len, pre) = fetch_prefix(mh, art, src, &mut tstore).expect("pre-warm");
+    let (m, area, pre) = fetch_prefix(mh, art, src, &mut tstore).expect("pre-warm");
     assert_eq!(pre.records_fetched, 2, "mman + mtail over the source");
-    (m, header_len, tstore)
+    (m, area, tstore)
 }
 
 fn fetching<S: RangeSource + Send + 'static>(
@@ -591,7 +591,7 @@ fn fetching<S: RangeSource + Send + 'static>(
     src: S,
     art: &str,
     m: &Manifest,
-    header_len: u64,
+    area: &ChunkArea,
     window: usize,
 ) -> (FetchingChunks<S>, Arc<ServeFetchStats>) {
     let stats = Arc::new(ServeFetchStats::default());
@@ -600,7 +600,7 @@ fn fetching<S: RangeSource + Send + 'static>(
         src,
         art.to_string(),
         m,
-        header_len,
+        area.clone(),
         window,
         Arc::clone(&stats),
         Box::new(|_| {}),
@@ -614,18 +614,20 @@ fn fetching_chunks_miss_fetches_coalesced_batch_and_adopts() {
     let art = artifact_name(&mh);
     let (src, calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
     assert_eq!(m.blocks[0].page_hashes, m0.blocks[0].page_hashes);
     let calls_prefix = calls.load(Ordering::Relaxed);
     assert_eq!(calls_prefix, 4, "prefix: hdr + mman + hdr + mtail");
 
-    // fast path: a second pre-warm on the warm store is zero-network
+    // fast path: a second pre-warm on the warm store moves nothing but the
+    // 8-byte layout-version probe (the chunk area still depends on it)
     let (_, _, pre2) = fetch_prefix(&mh, &art, &src, &mut tstore).expect("fast path");
     assert_eq!(pre2.already_present, 2);
-    assert_eq!(calls.load(Ordering::Relaxed), calls_prefix);
+    assert_eq!(calls.load(Ordering::Relaxed), calls_prefix + 1);
+    let calls_prefix = calls.load(Ordering::Relaxed); // past the probe
 
     let (ha, hb, hc) = chunk_hashes(&m);
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     // miss at index 1 (BB): coalesces the missing run [BB, CC] in one GET
     let body = fc.chunk(&hb).expect("chunk BB");
     assert_eq!(&body[..8], &(PAGE as u64).to_le_bytes());
@@ -651,7 +653,7 @@ fn fetching_chunks_miss_fetches_coalesced_batch_and_adopts() {
     // warm resolver over the same store: zero fetches (the adoption claim)
     let (src2, calls2) = FsSource::new(origin.path());
     let tstore2 = MemStore::open(target.path()).unwrap();
-    let (fc2, stats2) = fetching(tstore2, src2, &art, &m, header_len, 8);
+    let (fc2, stats2) = fetching(tstore2, src2, &art, &m, &area, 8);
     for h in [ha, hb, hc] {
         fc2.chunk(&h).expect("warm chunk");
     }
@@ -665,7 +667,7 @@ fn fetching_chunks_breaks_the_run_at_a_present_record() {
     let art = artifact_name(&mh);
     let (src, calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
     let (ha, hb, hc) = chunk_hashes(&m);
     // BB lands in the target by direct record copy (a prior serve's
     // adoption); AA's coalescing run must break at it.
@@ -675,7 +677,7 @@ fn fetching_chunks_breaks_the_run_at_a_present_record() {
     tstore.commit().expect("commit");
     let calls0 = calls.load(Ordering::Relaxed);
 
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     fc.chunk(&ha).expect("chunk AA");
     let (rec, byt, bat, _) = stats.snapshot();
     assert_eq!((rec, bat), (1, 1), "run [AA | BB present] = one record");
@@ -692,7 +694,8 @@ fn fetching_chunks_rejects_corrupt_content_and_adopts_nothing() {
     let art = artifact_name(&mh);
     let (src, _calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     let (ha, _hb, _hc) = chunk_hashes(&m);
 
     let (csrc, _) = FsSource::new(origin.path());
@@ -700,7 +703,7 @@ fn fetching_chunks_rejects_corrupt_content_and_adopts_nothing() {
         inner: csrc,
         from: header_len,
     };
-    let (fc, _stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
+    let (fc, _stats) = fetching(tstore, csrc, &art, &m, &area, 8);
     assert!(fc.chunk(&ha).is_err(), "corrupt batch must fail");
     drop(fc);
     let check = MemStore::open(target.path()).unwrap();
@@ -713,7 +716,7 @@ fn fetching_chunks_retries_then_succeeds() {
     let art = artifact_name(&mh);
     let (src, _calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let (ha, _hb, _hc) = chunk_hashes(&m);
 
     let (fsrc, _) = FsSource::new(origin.path());
@@ -721,7 +724,7 @@ fn fetching_chunks_retries_then_succeeds() {
         inner: fsrc,
         fail_left: Cell::new(2),
     };
-    let (fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, fsrc, &art, &m, &area, 8);
     let body = fc.chunk(&ha).expect("chunk AA after retries");
     assert_eq!(&body[8..], &page(0xAA)[..]);
     let (_, _, bat, ret) = stats.snapshot();
@@ -734,7 +737,7 @@ fn fetching_chunks_gives_up_after_bounded_retries() {
     let art = artifact_name(&mh);
     let (src, _calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let (ha, _hb, _hc) = chunk_hashes(&m);
 
     let (fsrc, _) = FsSource::new(origin.path());
@@ -742,7 +745,7 @@ fn fetching_chunks_gives_up_after_bounded_retries() {
         inner: fsrc,
         fail_left: Cell::new(u32::MAX),
     };
-    let (fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, fsrc, &art, &m, &area, 8);
     let t0 = std::time::Instant::now();
     assert!(fc.chunk(&ha).is_err(), "permanent failure is fatal, not fabricated");
     let (rec, _, bat, ret) = stats.snapshot();
@@ -764,7 +767,7 @@ fn serve_loop_fetches_on_fault() {
     let art = artifact_name(&mh);
     let (src, _calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
 
     let stats = Arc::new(ServeFetchStats::default());
     let fc = FetchingChunks::new(
@@ -772,7 +775,7 @@ fn serve_loop_fetches_on_fault() {
         src,
         art,
         &m,
-        header_len,
+        area,
         32,
         Arc::clone(&stats),
         Box::new(|_| {}),
@@ -1341,10 +1344,10 @@ fn prefetch_hints_warms_the_store_in_bulk() {
     let art = artifact_name(&mh);
     let (src, calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let calls_prefix = calls.load(Ordering::Relaxed);
     let (ha, hb, hc) = chunk_hashes(&m);
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
     // The recording serve's touched-set: pc.ram slots 0 and 300.
     let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
@@ -1540,11 +1543,12 @@ fn prefetch_runs_pads_and_merges_sub_floor_runs() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     // Present records 3 and 6 break the missing runs: [0,3) | [4,6) | [7,12).
     preplace(&origin, &mut tstore, &[hs[3], hs[6]]);
     let (src, ranges) = RecSource::new(origin.path());
-    let (mut fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (mut fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let pf = drive_runs(&mut fc, 4, None);
     // Span 1: run [0,3) is short of the floor; the pad to 4 lands inside
     // the [4,6) run and completes it → [0,6). Span 2: [7,12) stands alone.
@@ -1589,12 +1593,13 @@ fn prefetch_runs_floors_at_1019_and_fetches_the_tail_as_is() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     // 1018 and 1019 present: the [0,1018) run pads to exactly 1019 records
     // and must NOT merge into the [1020,1070) tail.
     preplace(&origin, &mut tstore, &[hs[1018], hs[1019]]);
     let (src, ranges) = RecSource::new(origin.path());
-    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     let pf = drive_runs(&mut fc, PREFETCH_MIN_RUN_DEFAULT, None);
     assert_eq!(
         *ranges.lock().unwrap(),
@@ -1620,10 +1625,11 @@ fn prefetch_runs_run_at_the_floor_is_not_padded() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     preplace(&origin, &mut tstore, &[hs[1019]]);
     let (src, ranges) = RecSource::new(origin.path());
-    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     let pf = drive_runs(&mut fc, PREFETCH_MIN_RUN_DEFAULT, None);
     assert_eq!(
         *ranges.lock().unwrap(),
@@ -1645,9 +1651,10 @@ fn prefetch_runs_sub_floor_tail_is_fetched_as_is() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     let (src, ranges) = RecSource::new(origin.path());
-    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     let pf = drive_runs(&mut fc, PREFETCH_MIN_RUN_DEFAULT, None);
     assert_eq!(
         *ranges.lock().unwrap(),
@@ -1673,8 +1680,8 @@ fn prefetch_runs_matches_the_per_slot_walk_content() {
     // (the 3-record artifact is itself a sub-threshold tail).
     let (src_a, _c) = FsSource::new(origin.path());
     let target_a = target_store();
-    let (m_a, hlen_a, tstore_a) = prewarm(&mh, &art, &src_a, &target_a);
-    let (fc_a, _stats_a) = fetching(tstore_a, src_a, &art, &m_a, hlen_a, 8);
+    let (m_a, area_a, tstore_a) = prewarm(&mh, &art, &src_a, &target_a);
+    let (fc_a, _stats_a) = fetching(tstore_a, src_a, &art, &m_a, &area_a, 8);
     let chunks_a = shared_chunks(fc_a);
     let pf = prefetch_drive(&chunks_a, PREFETCH_MIN_RUN_DEFAULT, None, &mut |_| {})
         .expect("drive")
@@ -1684,8 +1691,8 @@ fn prefetch_runs_matches_the_per_slot_walk_content() {
     // B: the Phase-11 per-slot walk over the same three chunks.
     let (src_b, _c) = FsSource::new(origin.path());
     let target_b = target_store();
-    let (m_b, hlen_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
-    let (fc_b, _stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
+    let (m_b, area_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
+    let (fc_b, _stats_b) = fetching(tstore_b, src_b, &art, &m_b, &area_b, 8);
     for h in [ha, hb, hc] {
         fc_b.chunk(&h).expect("walk");
     }
@@ -1712,11 +1719,12 @@ fn prefetch_runs_present_records_inside_a_span_dedup_hit() {
     let (ha, hb, hc) = chunk_hashes(&m0);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     preplace(&origin, &mut tstore, &[hb]);
     let warm_len = tstore.mem_len();
     let (src, ranges) = RecSource::new(origin.path());
-    let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (mut fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     // hints {AA} with floor 3: the [AA] run pads over BB (present) and the
     // pad completes into CC → one span covering all three.
     let pf = drive_runs(&mut fc, 3, Some(&[ha]));
@@ -1747,9 +1755,9 @@ fn prefetch_runs_hints_map_to_sorted_artifact_indices() {
     for hints in [None, Some(vec![hc, ha, hb])] {
         let (src, _c) = FsSource::new(origin.path());
         let target = target_store();
-        let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+        let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
         let (src, ranges) = RecSource::new(origin.path());
-        let (mut fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+        let (mut fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
         let pf = drive_runs(&mut fc, 2, hints.as_deref());
         drives.push((ranges.lock().unwrap().clone(), pf));
     }
@@ -1766,13 +1774,14 @@ fn prefetch_runs_corrupt_record_dies_loud_and_adopts_nothing_of_the_span() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     let (csrc, _) = FsSource::new(origin.path());
     let csrc = CorruptSource {
         inner: csrc,
         from: header_len,
     };
-    let (fc, stats) = fetching(tstore, csrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, csrc, &art, &m, &area, 8);
     // The floor-2 walk's first span is the whole [0,6) run; the corrupt
     // byte lands in its last record.
     assert!(fc.prefetch_runs(2, None).is_err(), "corrupt content is fatal");
@@ -1794,13 +1803,13 @@ fn prefetch_runs_permanent_failure_dies_after_bounded_retries() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let (fsrc, _) = FsSource::new(origin.path());
     let fsrc = FlakySource {
         inner: fsrc,
         fail_left: Cell::new(u32::MAX),
     };
-    let (fc, stats) = fetching(tstore, fsrc, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, fsrc, &art, &m, &area, 8);
     assert!(
         fc.prefetch_runs(2, None).is_err(),
         "permanent failure is fatal, not fabricated"
@@ -1824,9 +1833,9 @@ fn prefetch_min_run_one_equals_phase11_per_slot_behavior() {
     // A: prefetch_hints at min-run 1 (the --prefetch-min-run 1 path).
     let (src_a, _c) = FsSource::new(origin.path());
     let target_a = target_store();
-    let (m_a, hlen_a, tstore_a) = prewarm(&mh, &art, &src_a, &target_a);
+    let (m_a, area_a, tstore_a) = prewarm(&mh, &art, &src_a, &target_a);
     let (src_a, ranges_a) = RecSource::new(origin.path());
-    let (fc_a, stats_a) = fetching(tstore_a, src_a, &art, &m_a, hlen_a, 8);
+    let (fc_a, stats_a) = fetching(tstore_a, src_a, &art, &m_a, &area_a, 8);
     let chunks_a = shared_chunks(fc_a);
     let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
     bitmap[0] |= 1;
@@ -1837,15 +1846,15 @@ fn prefetch_min_run_one_equals_phase11_per_slot_behavior() {
     // B: the Phase-11 per-slot walk, verbatim.
     let (src_b, _c) = FsSource::new(origin.path());
     let target_b = target_store();
-    let (m_b, hlen_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
+    let (m_b, area_b, tstore_b) = prewarm(&mh, &art, &src_b, &target_b);
     let (src_b, ranges_b) = RecSource::new(origin.path());
-    let (fc_b, stats_b) = fetching(tstore_b, src_b, &art, &m_b, hlen_b, 8);
+    let (fc_b, stats_b) = fetching(tstore_b, src_b, &art, &m_b, &area_b, 8);
     fc_b.chunk(&ha).expect("walk AA");
     fc_b.chunk(&hb).expect("walk BB");
 
     assert_eq!(
         *ranges_a.lock().unwrap(),
-        vec![(hlen_a, 3 * CHUNK_RECORD_LEN)],
+        vec![(area_a.base, 3 * CHUNK_RECORD_LEN)],
         "the floor-1 drive coalesces the run exactly like the walk"
     );
     assert_eq!(*ranges_a.lock().unwrap(), *ranges_b.lock().unwrap(), "same GETs");
@@ -2378,9 +2387,9 @@ fn prefetch_spawn_is_off_without_hints_or_prefetch_all() {
     let art = artifact_name(&mh);
     let (src, calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let calls_prefix = calls.load(Ordering::Relaxed);
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
     let opts = gate_opts(None, false);
     // No channel and no thread (prefault is unarmed either way).
@@ -2404,9 +2413,9 @@ fn prefetch_spawn_all_drives_the_unconditional_warm() {
     let (ha, hb, hc) = chunk_hashes(&m0);
     let (src, calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let calls_prefix = calls.load(Ordering::Relaxed);
-    let (fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
     let opts = gate_opts(None, true);
     // Prefault unarmed → no channel; the thread is running the drive.
@@ -2430,9 +2439,9 @@ fn prefetch_spawn_with_hints_is_default_on() {
     let (ha, hb, hc) = chunk_hashes(&m0);
     let (src, calls) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let calls_prefix = calls.load(Ordering::Relaxed);
-    let (fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
     // The recording serve's touched-set: pc.ram slots 0 and 300.
     let mut bitmap = vec![0u8; 512usize.div_ceil(8)];
@@ -2574,7 +2583,8 @@ fn split_mutex_prefetch_get_never_blocks_an_independent_fault() {
     let art = artifact_name(&mh);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     // Records 2 and 4 present: the drive's first span is [0,2); record 3's
     // miss run is [3,4) — disjoint from the span.
     preplace(&origin, &mut tstore, &[hs[2], hs[4]]);
@@ -2587,7 +2597,7 @@ fn split_mutex_prefetch_get_never_blocks_an_independent_fault() {
             release2.wait(); // hold it until the fault's fill has landed
         }
     });
-    let (fc, _stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, _stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
 
     let drive_chunks = Arc::clone(&chunks);
@@ -2659,7 +2669,7 @@ fn split_mutex_duplicate_missers_share_one_get() {
     let (ha, _hb, _hc) = chunk_hashes(&m0);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let in_get = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let duplicate = Arc::new(Barrier::new(2)); // never fully arrived
@@ -2679,7 +2689,7 @@ fn split_mutex_duplicate_missers_share_one_get() {
             }
         }
     });
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2735,7 +2745,7 @@ fn split_mutex_failed_fetch_wakes_the_waiter_to_its_own_fetch() {
     let (ha, _hb, _hc) = chunk_hashes(&m0);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let fail = Arc::new(AtomicBool::new(true));
     let first_attempt = Arc::new(Barrier::new(2));
     let waiter_get = Arc::new(Barrier::new(2));
@@ -2749,7 +2759,7 @@ fn split_mutex_failed_fetch_wakes_the_waiter_to_its_own_fetch() {
                 waiter_get2.wait(); // the woken waiter's first GET: held for the flip
             }
         });
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
 
     let fetcher_chunks = Arc::clone(&chunks);
@@ -2801,7 +2811,7 @@ fn split_mutex_permanent_failure_dies_loud_for_fetcher_and_waiter() {
     let (ha, _hb, _hc) = chunk_hashes(&m0);
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, tstore) = prewarm(&mh, &art, &src, &target);
     let fail = Arc::new(AtomicBool::new(true)); // never flips
     let first_attempt = Arc::new(Barrier::new(2));
     let first_attempt2 = Arc::clone(&first_attempt);
@@ -2810,7 +2820,7 @@ fn split_mutex_permanent_failure_dies_loud_for_fetcher_and_waiter() {
             first_attempt2.wait();
         }
     });
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
 
     let fetcher_chunks = Arc::clone(&chunks);
@@ -2863,8 +2873,8 @@ fn split_mutex_concurrent_fills_match_the_sequential_store() {
     // (the 12-record artifact is a single sub-threshold span).
     let (src, _c) = FsSource::new(origin.path());
     let seq_target = target_store();
-    let (m_seq, hlen_seq, tstore_seq) = prewarm(&mh, &art, &src, &seq_target);
-    let (fc_seq, _s) = fetching(tstore_seq, src, &art, &m_seq, hlen_seq, 8);
+    let (m_seq, area_seq, tstore_seq) = prewarm(&mh, &art, &src, &seq_target);
+    let (fc_seq, _s) = fetching(tstore_seq, src, &art, &m_seq, &area_seq, 8);
     let chunks_seq = shared_chunks(fc_seq);
     prefetch_drive(&chunks_seq, PREFETCH_MIN_RUN_DEFAULT, None, &mut |_| {})
         .expect("sequential drive");
@@ -2874,7 +2884,8 @@ fn split_mutex_concurrent_fills_match_the_sequential_store() {
     // [0,3); fault fetches take [4,6), [7,9), [10,12).
     let (src, _c) = FsSource::new(origin.path());
     let target = target_store();
-    let (m, header_len, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let (m, area, mut tstore) = prewarm(&mh, &art, &src, &target);
+    let header_len = area.base;
     preplace(&origin, &mut tstore, &[hs[3], hs[6], hs[9]]);
     let started = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -2885,7 +2896,7 @@ fn split_mutex_concurrent_fills_match_the_sequential_store() {
             release2.wait(); // hold it until every concurrent fill has landed
         }
     });
-    let (fc, stats) = fetching(tstore, src, &art, &m, header_len, 8);
+    let (fc, stats) = fetching(tstore, src, &art, &m, &area, 8);
     let chunks = shared_chunks(fc);
 
     let drive_chunks = Arc::clone(&chunks);

@@ -25,7 +25,7 @@
 #![deny(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use crate::error::{CasError, Result};
-use crate::hash::Hash;
+use crate::hash::{Hash, ZERO_HASH};
 use crate::object_store::ObjectStore;
 use crate::working_tree::Entry;
 
@@ -52,6 +52,8 @@ pub fn attrs_shared(b: &AttrsBlock) -> bool {
 
 /// Side-table for v2 tree entries: extended attributes, a device number, and
 /// the Phase 14 inode id. All fields optional; a path may carry any subset.
+/// Clone (17-A): the attrs memo hands out copies of its immutable Arc blocks.
+#[derive(Clone, Debug)]
 pub struct AttrsBlock {
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     pub device: Option<(u32, u32)>,
@@ -312,6 +314,45 @@ pub fn derive_inode_id(content_hash: &Hash, creation_path: &[u8]) -> Hash {
     hasher.update(&(creation_path.len() as u32).to_le_bytes());
     hasher.update(creation_path);
     Hash(*hasher.finalize().as_bytes())
+}
+
+/// Kind-tagged variant for entries whose content hash is ZERO_HASH
+/// (directories, fifos/devices/sockets): the tag enters the derivation so
+/// two ZERO-content entries of DIFFERENT kinds minted at one path can no
+/// longer collide into one identity key (the Phase 14 hole the proptest
+/// seed exposed: `mknod fifo /d; rename /d /c; mkdir /d` aliased the fifo
+/// node as the dir — same `derive(ZERO_HASH, "/d")` on both mints). The
+/// dir tag is used at every dir-minting site (mkdir, ensure_ancestors
+/// synthesis, rename_dir anchors, ingest), so rollback re-synthesis still
+/// re-derives the same id and reuses the surviving node.
+///
+/// Known remainder (recorded, not fixed here): two SAME-kind ZERO-content
+/// creations at one path with the first renamed away in between still
+/// collide (same deterministic inputs). Closing that needs a non-reverting
+/// mint input (counter/uuid) with its own rollback/re-synthesis trade-offs
+/// — a Phase 14-followup design decision, not a drive-by.
+fn derive_inode_id_kind(kind_tag: &[u8], content_hash: &Hash, creation_path: &[u8]) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"agentvfs-inode");
+    hasher.update(kind_tag);
+    hasher.update(&content_hash.0);
+    hasher.update(&(creation_path.len() as u32).to_le_bytes());
+    hasher.update(creation_path);
+    Hash(*hasher.finalize().as_bytes())
+}
+
+/// Directory mint: every site that creates a Tree entry's inode id
+/// (mkdir, ensure_ancestors, rename_dir anchor, ingest, migration) must
+/// use this one formula — re-synthesis reproducibility depends on it.
+pub fn derive_dir_inode_id(creation_path: &[u8]) -> Hash {
+    derive_inode_id_kind(b"dir", &ZERO_HASH, creation_path)
+}
+
+/// Special-file mint (fifo/chr/blk/socket): tagged by the S_IFMT bits so
+/// same-path specials of different types also differ.
+pub fn derive_special_inode_id(sifmt: u32, creation_path: &[u8]) -> Hash {
+    let tag_hash = Hash(*blake3::hash(&sifmt.to_le_bytes()).as_bytes());
+    derive_inode_id_kind(b"special", &tag_hash, creation_path)
 }
 
 /// Resolves `entry.attrs` → attrs block → `inode_id`. Returns `Ok(None)`

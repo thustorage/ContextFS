@@ -95,7 +95,7 @@ Records are length-prefixed and checksummed, with an in-memory hash → (offset,
 ### 4.2 The durability contract
 
 - **Tier 1 — Visible.** A write is appended to the pack and upserted into the working tree. Volatile.
-- **Tier 2 — Durable bytes.** A guest `fsync` (or `O_SYNC` write) fsyncs the pack files; the bytes survive a daemon crash but appear in no tree. As in git, `fsync` orders bytes; only a checkpoint makes the filesystem durable.
+- **Tier 2 — Durable bytes.** A guest `fsync` (or `O_SYNC` write) fsyncs the pack files; the bytes survive a daemon crash but appear in no tree. As in git, `fsync` orders bytes; only a checkpoint makes the filesystem durable. *(2026-08-15, Phase 17-F2 opt-in: `AGENTVFS_DEFER_FSYNC_MS=N` defers this tier — the op returns after the Tier-1 persist and a flusher thread fsyncs the pack within ≤N ms; the crash window widens by exactly that bound, Tier 3 is unaffected (`write_ref` self-syncs), and `destroy()` closes the window with a final synchronous fsync. Default 0 = the synchronous semantics above, bit-for-bit. Measured motive in baselines-config.md §4j: the fsync serve time is host durability I/O end-to-end — 388 ops × 2 fdatasync on ext4/NVMe = 2.3–5.5 s/step vs 5 ms on tmpfs.)*
 - **Tier 3 — Committed.** A checkpoint serializes the working tree under one lock acquisition (the atomicity boundary against concurrent mutation) and appends the Head record. Triggers: control verb, `SIGUSR1`, `SIGTERM`, pre-fork, or an optional interval.
 
 The crash promise follows from P3: `kill -9` at any point restarts at the last checkpoint, with everything since absent rather than partial — including the Tier-2≠Tier-3 case, where a fsync'd-but-uncheckpointed file is absent after restart, its bytes listed as orphans.

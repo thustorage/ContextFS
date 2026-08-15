@@ -75,7 +75,7 @@ use serde::{Deserialize, Serialize};
 use crate::attrs::{attrs_shared, read_attrs_block, read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED};
 use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
-use crate::inode_table::{Backing, InodeTable, Node, NodeKey};
+use crate::inode_table::{Backing, DirSnapEntry, InodeTable, Node, NodeKey};
 use crate::object_store::{ObjectStore, CHUNK_SIZE};
 use crate::tree_serialize::{rebuild_working_tree, rebuild_working_tree_locked, serialize_working_tree_v2};
 use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
@@ -184,6 +184,32 @@ const XATTR_MTIME: &[u8] = b"agentvfs.mtime";
 const XATTR_OPAQUE: &[u8] = b"agentvfs.opaque";
 const XATTR_VIRTUAL: &[u8] = b"agentvfs.virtual";
 const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
+
+/// Phase 17 opendir snapshot cache arming (opt-in): "1" enables the
+/// per-dir snapshot cache (spec:
+/// docs/superpowers/specs/2026-08-15-agentvfs-phase17-fsync-opendir-reducers-design.md).
+/// Unset/anything else = bit-for-bit the uncached path.
+const ENV_OPENDIR_CACHE: &str = "AGENTVFS_OPENDIR_CACHE";
+
+/// Phase 17-F2 deferred Tier 2 group commit (opt-in): a positive integer N
+/// defers fsync-class durability — fsync/fsyncdir/O_SYNC-write return after
+/// the Tier-1 persist and a flusher thread fsyncs the pack every <=N ms.
+/// Unset/0 = today's synchronous semantics, bit-for-bit. The crash window
+/// widens by <=N ms of acknowledged appends (recovery-truncate bounds torn
+/// tails); Tier-3 checkpoints are unaffected (`write_ref` self-syncs).
+const ENV_DEFER_FSYNC_MS: &str = "AGENTVFS_DEFER_FSYNC_MS";
+
+/// Phase 17-A attrs memo (opt-in): "1" enables a bounded memo of attrs
+/// blocks keyed by content hash. Attrs blocks are content-addressed and
+/// never mutated in place (every mutation mints a new block), so the memo
+/// needs NO invalidation — it only ever serves identical bytes for an
+/// identical hash. Unset/anything else = today's read-through path.
+const ENV_ATTRS_MEMO: &str = "AGENTVFS_ATTRS_MEMO";
+
+/// 17-A memo bound (blocks average ~150 B; 4096 entries ~= 600 KB).
+/// Clear-on-full: blunt, but the memo is a pure read cache of immutable
+/// records, so eviction policy carries no correctness weight.
+const ATTRS_MEMO_CAP: usize = 4096;
 
 fn is_reserved_xattr(name: &[u8]) -> bool {
     name == XATTR_BASE_PREFIX
@@ -551,13 +577,6 @@ struct DirHandle {
     entries: Vec<DirSnapEntry>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct DirSnapEntry {
-    name: Vec<u8>,
-    nodeid: u64,
-    type_: u32,
-}
-
 #[derive(Default)]
 struct HandleTable {
     next: u64,
@@ -790,10 +809,37 @@ impl CheckpointHandle {
 }
 
 /// The auto-checkpoint thread handle (checkpoint_interval_secs > 0 only).
-/// Stopped — idempotently — by `destroy()` and by Drop.
+/// Stopped — idempotently — by `destroy()` and by Drop. Also the 17-F2
+/// flusher's handle shape (same stop/join pair).
 struct CheckpointThread {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 17-F2 flusher loop: fsync the pack every `interval` while anything is
+/// pending (the pending-empty fast path keeps an idle interval free). The
+/// flusher appends no records — it cannot perturb the Phase 6 save drain —
+/// and Tier-3 commits never wait on it (`write_ref` self-syncs). A failed
+/// flush logs and retries next interval; the ops it covers already
+/// returned (that is the deferred contract, not an error path).
+fn defer_flush_loop(store: Arc<ObjectStore>, interval: Duration, stop: Arc<AtomicBool>) {
+    loop {
+        let mut waited = Duration::ZERO;
+        while waited < interval {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let slice = (interval - waited).min(Duration::from_millis(20));
+            std::thread::sleep(slice);
+            waited += slice;
+        }
+        let pending: Vec<Hash> = store.pending_snapshot().into_iter().collect();
+        if !pending.is_empty() {
+            if let Err(e) = store.fsync_pending(&pending) {
+                eprintln!("agentvfs: deferred tier-2 flush failed: {e}");
+            }
+        }
+    }
 }
 
 /// Auto-checkpoint loop: commit once per `interval`, sleeping in ≤100 ms
@@ -878,6 +924,27 @@ pub struct AgentVfs {
     /// with it: control-plane tree swaps are absorbed by the resolve
     /// revalidation like any other divergence.
     identity: Mutex<()>,
+    /// Phase 17 opendir cache: tree epoch — bumped by `swap_tree` and
+    /// `restore_state` (the wholesale tree/table swaps). A cached opendir
+    /// snapshot is served only while its build-time epoch still matches.
+    tree_epoch: AtomicU64,
+    /// Phase 17 opendir cache: armed by `AGENTVFS_OPENDIR_CACHE=1` (opt-in;
+    /// unset = bit-for-bit the uncached path, the spec's landing mode).
+    opendir_cache: bool,
+    /// Phase 17-F2 deferred Tier 2: 0 = synchronous (the Phase 4 contract,
+    /// bit-for-bit); >0 = fsync-class ops return after the Tier-1 persist
+    /// and the flusher thread covers them within <=N ms (see
+    /// ENV_DEFER_FSYNC_MS).
+    defer_fsync_ms: u64,
+    /// The 17-F2 flusher thread (Some iff defer_fsync_ms > 0). Same
+    /// stop/join shape as the checkpoint thread; stopped by destroy/drop.
+    defer_flusher: Mutex<Option<CheckpointThread>>,
+    /// Phase 17-A: armed by `AGENTVFS_ATTRS_MEMO=1` (opt-in).
+    attrs_memo_on: bool,
+    /// Phase 17-A: hash-keyed memo of attrs blocks (content-addressed,
+    /// immutable — no invalidation). Bounded by ATTRS_MEMO_CAP,
+    /// clear-on-full. Not serialized anywhere (runtime-only).
+    attrs_memo: Mutex<std::collections::HashMap<Hash, std::sync::Arc<AttrsBlock>>>,
 }
 
 enum ChildKind {
@@ -934,7 +1001,16 @@ fn migrate_store_v3(
     for (path, e, id) in entries {
         let id = match id {
             Some(id) => id,
-            None => crate::attrs::derive_inode_id(&e.hash, &path),
+            // Kind-tagged derivations for the ZERO_HASH kinds (a legacy tree
+            // may hold a dir and a special file at one path — the untagged
+            // formula would alias them into one identity key).
+            None => match e.kind {
+                EntryKind::Tree => crate::attrs::derive_dir_inode_id(&path),
+                EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+                    crate::attrs::derive_special_inode_id(e.mode & libc::S_IFMT, &path)
+                }
+                _ => crate::attrs::derive_inode_id(&e.hash, &path),
+            },
         };
         let shared = id_counts.get(&id).copied().unwrap_or(0) > 1;
         let mut block = match e.attrs {
@@ -1093,6 +1169,19 @@ impl AgentVfs {
             }
         }
 
+        // Phase 17-F2: parse + validate the deferred Tier 2 window up front
+        // (a malformed durability knob must fail loudly, never silently
+        // degrade to synchronous — the operator asked for a contract).
+        let defer_fsync_ms = match std::env::var(ENV_DEFER_FSYNC_MS) {
+            Err(_) => 0,
+            Ok(v) => v.parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("agentvfs: {ENV_DEFER_FSYNC_MS} must be a non-negative integer (ms), got {v:?}"),
+                )
+            })?,
+        };
+
         let (sec, _) = now_secs();
         let fs = Self {
             store,
@@ -1122,14 +1211,62 @@ impl AgentVfs {
             dax_maps: Mutex::new(BTreeMap::new()),
             pending_dax_restore: Mutex::new(Vec::new()),
             identity: Mutex::new(()),
+            tree_epoch: AtomicU64::new(0),
+            opendir_cache: std::env::var(ENV_OPENDIR_CACHE).as_deref() == Ok("1"),
+            defer_fsync_ms,
+            defer_flusher: Mutex::new(None),
+            attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
+            attrs_memo: Mutex::new(std::collections::HashMap::new()),
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
+        fs.start_defer_flusher();
         Ok(fs)
     }
 
     /// Whether virtio-fs DAX is enabled for this mount.
     pub fn dax_enabled(&self) -> bool {
         self.dax_enabled
+    }
+
+    /// Phase 17 opendir cache: test-only arm/disarm. Production arming is the
+    /// `AGENTVFS_OPENDIR_CACHE` env read at `new`; integration tests link the
+    /// normal build (no cfg(test) items) and share one process, so env
+    /// arming would race across parallel tests — this setter is per-mount.
+    #[doc(hidden)]
+    pub fn set_opendir_cache(&mut self, on: bool) {
+        self.opendir_cache = on;
+    }
+
+    /// 17-F2 deferred Tier 2: test-only arm (same env-race rationale as
+    /// `set_opendir_cache`; production arming is `AGENTVFS_DEFER_FSYNC_MS`
+    /// at `new`). Starts the flusher on first arm.
+    #[doc(hidden)]
+    pub fn set_defer_fsync_ms_for_test(&mut self, ms: u64) {
+        self.defer_fsync_ms = ms;
+        if ms > 0
+            && self
+                .defer_flusher
+                .lock()
+                .expect("defer flusher mutex poisoned")
+                .is_none()
+        {
+            self.start_defer_flusher();
+        }
+    }
+
+    /// 17-A attrs memo: test-only arm + occupancy probe (same env-race
+    /// rationale; production arming is `AGENTVFS_ATTRS_MEMO` at `new`).
+    #[doc(hidden)]
+    pub fn set_attrs_memo_for_test(&mut self, on: bool) {
+        self.attrs_memo_on = on;
+    }
+
+    #[doc(hidden)]
+    pub fn attrs_memo_len_for_test(&self) -> usize {
+        self.attrs_memo
+            .lock()
+            .expect("attrs memo mutex poisoned")
+            .len()
     }
 
     /// The mounted WorkingTree (host-side assertions and Phase 5 verbs).
@@ -1485,6 +1622,10 @@ impl AgentVfs {
         ));
         control.branch = state.branch;
         self.mount_time.store(state.mount_time, Ordering::Relaxed);
+        // Phase 17: the wholesale table/tree install invalidates every
+        // opendir snapshot cache (the restored nodes carry empty caches;
+        // the epoch bump covers any node still held by id).
+        self.tree_epoch.fetch_add(1, Ordering::Relaxed);
         // DAX mappings ride the blob but are re-established only once the
         // backend-req channel exists — the daemon calls
         // `restore_dax_mappings` when both halves are present.
@@ -1523,6 +1664,10 @@ impl AgentVfs {
         // change is a correctness bug. A precise tree-diff predicate is a
         // documented later refinement (Phase 5 spec, risks).
         self.table.bump_generations(&|n: &Node| !n.deleted);
+        // Phase 17: the tree swap invalidates every opendir snapshot cache
+        // (per-node dir_versions are untouched; the epoch mismatch forces
+        // rebuild on next opendir).
+        self.tree_epoch.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1561,6 +1706,46 @@ impl AgentVfs {
             .checkpoint_thread
             .lock()
             .expect("checkpoint thread mutex poisoned")
+            .take();
+        if let Some(t) = taken {
+            t.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = t.join {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// 17-F2: spawn the deferred Tier-2 flusher when armed (no-op at 0).
+    fn start_defer_flusher(&self) {
+        if self.defer_fsync_ms == 0 {
+            return;
+        }
+        let interval = Duration::from_millis(self.defer_fsync_ms.max(1));
+        let store = self.store.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let join = std::thread::Builder::new()
+            .name("agentvfs-tier2-flusher".to_string())
+            .spawn(move || defer_flush_loop(store, interval, stop_flag))
+            .expect("spawn tier-2 flusher");
+        let mut slot = self
+            .defer_flusher
+            .lock()
+            .expect("defer flusher mutex poisoned");
+        *slot = Some(CheckpointThread {
+            stop,
+            join: Some(join),
+        });
+    }
+
+    /// Stop the 17-F2 flusher, if any. Idempotent; called by `destroy()`.
+    /// The caller follows with a synchronous `tier2_fsync` (clean-unmount
+    /// flush), so the deferred window closes at destroy.
+    fn stop_defer_flusher(&self) {
+        let taken = self
+            .defer_flusher
+            .lock()
+            .expect("defer flusher mutex poisoned")
             .take();
         if let Some(t) = taken {
             t.stop.store(true, Ordering::Relaxed);
@@ -1912,9 +2097,10 @@ impl AgentVfs {
             // Phase 14: synthesized dirs carry a minted inode id too — a
             // genuine overlay ancestor (no base twin) resolves by it, and
             // re-synthesis after a rollback re-derives the SAME id (the
-            // inputs are frozen: ZERO_HASH + path), so the surviving node
-            // is reused and st_ino stays stable across the swap.
-            block.inode_id = Some(crate::attrs::derive_inode_id(&ZERO_HASH, &anc));
+            // inputs are frozen: the dir-tagged derivation of the path), so
+            // the surviving node is reused and st_ino stays stable across
+            // the swap.
+            block.inode_id = Some(crate::attrs::derive_dir_inode_id(&anc));
             let attrs = self.write_attrs_opt(&block)?;
             self.wt.upsert(
                 &anc,
@@ -1979,10 +2165,31 @@ impl AgentVfs {
     // -- attributes --------------------------------------------------------
 
     fn read_attrs_opt(&self, e: &WtEntry) -> io::Result<AttrsBlock> {
-        match e.attrs {
-            Some(h) => read_attrs_block(&self.store, &h).map_err(map_cas),
-            None => Ok(empty_attrs()),
+        let Some(h) = e.attrs else {
+            return Ok(empty_attrs());
+        };
+        if !self.attrs_memo_on {
+            return read_attrs_block(&self.store, &h).map_err(map_cas);
         }
+        // 17-A memo: blocks are content-addressed and immutable, so a hit
+        // can never be stale; misses populate (bounded, clear-on-full).
+        if let Some(b) = self
+            .attrs_memo
+            .lock()
+            .expect("attrs memo mutex poisoned")
+            .get(&h)
+        {
+            crate::census::stage_gauge(crate::census::Stage::AttrsMemoHit, 0);
+            return Ok((**b).clone());
+        }
+        crate::census::stage_gauge(crate::census::Stage::AttrsMemoMiss, 0);
+        let b = read_attrs_block(&self.store, &h).map_err(map_cas)?;
+        let mut m = self.attrs_memo.lock().expect("attrs memo mutex poisoned");
+        if m.len() >= ATTRS_MEMO_CAP {
+            m.clear();
+        }
+        m.insert(h, std::sync::Arc::new(b.clone()));
+        Ok(b)
     }
 
     /// Write an attrs block, or return `None` when it carries nothing (the
@@ -2321,7 +2528,14 @@ impl AgentVfs {
         // Phase 14: mint the inode id BEFORE publishing — the derivation
         // inputs (copied content + the entry's current path) are frozen at
         // mint time, so the id is invariant under later renames.
-        let id = crate::attrs::derive_inode_id(&hash, &node.path);
+        // ZERO_HASH kinds use the type-tagged special formula (the same one
+        // mknod and ingest use — one derivation per logical creation).
+        let id = match kind {
+            EntryKind::Fifo | EntryKind::Socket | EntryKind::Device => {
+                crate::attrs::derive_special_inode_id(attr.mode & libc::S_IFMT, &node.path)
+            }
+            _ => crate::attrs::derive_inode_id(&hash, &node.path),
+        };
         block.inode_id = Some(id);
         let attrs = self.write_attrs_opt(&block)?;
         let entry = WtEntry {
@@ -2775,6 +2989,8 @@ impl AgentVfs {
     /// unlinked-while-open content is discarded (POSIX-unlinked semantics)
     /// while still reporting success.
     fn persist_stage(&self, node: &Node, stage: &mut ChunkedStage) -> io::Result<()> {
+        // Phase 17 census stage: payload = staged length (record-only).
+        let _st = crate::census::stage_sized(crate::census::Stage::StorePersist, stage.len);
         if node.deleted {
             return Ok(());
         }
@@ -2861,13 +3077,33 @@ impl AgentVfs {
         self.commit_content_hash(node, blob_hash, true)
     }
 
+    /// Tier-2 entry point for the fsync-class ops: synchronous (the Phase 4
+    /// contract) unless 17-F2 deferred mode is armed — then the op returns
+    /// after the Tier-1 persist and the flusher thread covers the pack sync
+    /// within <= defer_fsync_ms. The crash window widens by exactly that
+    /// bound; Tier-3 commits are unaffected (`write_ref` self-syncs), and
+    /// `destroy()` closes the window with a final synchronous fsync.
+    fn maybe_tier2_fsync(&self) -> io::Result<()> {
+        if self.defer_fsync_ms == 0 {
+            return self.tier2_fsync();
+        }
+        Ok(())
+    }
+
     /// Tier 2 — Durable bytes: fsync everything appended to the pack files
     /// so far (data before metadata, the pack ordering rule). Whole-pending
     /// by design: the pack fsync is whole-file anyway, so subset precision
     /// would save nothing (spec open question 2). Tier 2 orders bytes into
-    /// the store; only a Tier 3 checkpoint makes the tree durable.
+    /// the store; only a Tier 3 checkpoint makes the tree durable. Reached
+    /// directly by the 17-F2 flusher; fsync-class ops go through
+    /// `maybe_tier2_fsync`.
     fn tier2_fsync(&self) -> io::Result<()> {
+        let _st = crate::census::stage(crate::census::Stage::StoreTier2);
         let pending: Vec<Hash> = self.store.pending_snapshot().into_iter().collect();
+        crate::census::stage_gauge(
+            crate::census::Stage::Tier2PendingObjs,
+            pending.len() as u64,
+        );
         if pending.is_empty() {
             // Nothing written since the last fsync/checkpoint: already durable.
             return Ok(());
@@ -3034,6 +3270,23 @@ impl AgentVfs {
     /// re-walks the WorkingTree child set at the (possibly re-pointed)
     /// parent path and allocates only if it still matches the probe —
     /// readdirplus and lookup can never disagree about a child's nodeid.
+    /// Phase 17 opendir cache read side: the node's cached snapshot when the
+    /// cache is armed AND the (dir_version, tree epoch) pair still matches.
+    /// The entries are cloned out of the shared Arc — the handle owns its
+    /// Vec, so the Phase 6 fork state blob shape is unchanged.
+    fn opendir_cache_entries(&self, node: &Node) -> Option<Vec<DirSnapEntry>> {
+        if !self.opendir_cache {
+            return None;
+        }
+        let slot = node.dir_cache.as_ref()?;
+        if slot.version != node.dir_version
+            || slot.epoch != self.tree_epoch.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some((*slot.entries).clone())
+    }
+
     fn dir_snapshot(&self, node: &Node) -> io::Result<Vec<DirSnapEntry>> {
         loop {
             // Re-fetch the node each attempt: a rename re-points it, and the
@@ -3041,7 +3294,11 @@ impl AgentVfs {
             let node = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
             // Probe (unlocked): merged children + per-child identity data
             // (all IO here — attrs blocks, the RAFS child walk).
-            let merged = self.merged_children(&node)?;
+            let merged = {
+                let _st = crate::census::stage(crate::census::Stage::OpendirMerged);
+                self.merged_children(&node)?
+            };
+            let _st_probe = crate::census::stage(crate::census::Stage::OpendirProbe);
             let mut probe: Vec<(Vec<u8>, DirProbe)> = Vec::with_capacity(merged.len());
             for (name, child) in &merged {
                 match child {
@@ -3070,7 +3327,9 @@ impl AgentVfs {
                     }
                 }
             }
+            drop(_st_probe);
             let maybe: Option<Vec<DirSnapEntry>> = {
+                let _st = crate::census::stage(crate::census::Stage::OpendirAlloc);
                 let _g = self.identity_lock();
                 let fresh = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
                 // Revalidate the WorkingTree child set at the fresh parent
@@ -3470,7 +3729,14 @@ impl AgentVfs {
             let anchor_id = match block.inode_id {
                 Some(id) => id,
                 None => {
-                    let id = crate::attrs::derive_inode_id(&e.hash, &to);
+                    // Tree entries carry ZERO_HASH by construction: mint by
+                    // the dir-tagged derivation (same formula mkdir and
+                    // ensure_ancestors use, so re-synthesis agrees).
+                    let id = if e.hash == ZERO_HASH {
+                        crate::attrs::derive_dir_inode_id(&to)
+                    } else {
+                        crate::attrs::derive_inode_id(&e.hash, &to)
+                    };
                     block.inode_id = Some(id);
                     id
                 }
@@ -3774,6 +4040,10 @@ impl FileSystem for AgentVfs {
 
     fn destroy(&self) {
         self.stop_checkpoint_thread();
+        // 17-F2: stop the flusher, then close the deferred window with one
+        // final synchronous pack fsync (clean-unmount durability).
+        self.stop_defer_flusher();
+        let _ = self.tier2_fsync();
         let mut handles = self.handles_lock();
         handles.files.clear();
         handles.dirs.clear();
@@ -4039,6 +4309,8 @@ impl FileSystem for AgentVfs {
                 attrs,
             };
             self.wt.upsert(&path, e);
+            // Phase 17 opendir cache: the parent's child set changed.
+            self.table.bump_dir_version(pnode.id);
             let (n, _) = self.table.get_or_alloc(
                 NodeKey::Overlay(id),
                 &path,
@@ -4101,7 +4373,14 @@ impl FileSystem for AgentVfs {
                 libc::S_IFSOCK => (EntryKind::Socket, ZERO_HASH),
                 _ => return Err(io_err(libc::EINVAL)),
             };
-            let id = crate::attrs::derive_inode_id(&hash, &path);
+            let id = match kind {
+                EntryKind::Blob => crate::attrs::derive_inode_id(&hash, &path),
+                // Specials carry ZERO_HASH: the type-tagged derivation keeps
+                // a same-path dir/special (or special/special-of-other-type)
+                // mint from aliasing one identity key (the proptest-found
+                // Phase 14 hole, fixed here).
+                _ => crate::attrs::derive_special_inode_id(mode & libc::S_IFMT, &path),
+            };
             block.inode_id = Some(id);
             let (sec, nsec) = now_secs();
             set_attrs_mtime(&mut block, sec, nsec);
@@ -4115,6 +4394,8 @@ impl FileSystem for AgentVfs {
                 attrs,
             };
             self.wt.upsert(&path, e);
+            // Phase 17 opendir cache: the parent's child set changed.
+            self.table.bump_dir_version(pnode.id);
             let (n, _) = self.table.get_or_alloc(
                 NodeKey::Overlay(id),
                 &path,
@@ -4169,7 +4450,7 @@ impl FileSystem for AgentVfs {
             if self.rafs_has(&rafs_path) {
                 set_reserved(&mut block, XATTR_OPAQUE, b"");
             }
-            let id = crate::attrs::derive_inode_id(&ZERO_HASH, &path);
+            let id = crate::attrs::derive_dir_inode_id(&path);
             block.inode_id = Some(id);
             let (sec, nsec) = now_secs();
             set_attrs_mtime(&mut block, sec, nsec);
@@ -4183,6 +4464,8 @@ impl FileSystem for AgentVfs {
                 attrs,
             };
             self.wt.upsert(&path, e);
+            // Phase 17 opendir cache: the parent's child set changed.
+            self.table.bump_dir_version(pnode.id);
             let (n, _) = self.table.get_or_alloc(
                 NodeKey::Overlay(id),
                 &path,
@@ -4225,6 +4508,8 @@ impl FileSystem for AgentVfs {
                 Recheck::Gone => return Err(io_err(libc::ENOENT)),
             };
             self.hide_path(&path, self.rafs_has(&rafs_path));
+            // Phase 17 opendir cache: the parent's child set changed.
+            self.table.bump_dir_version(pnode.id);
             self.sever_node(&node, snapshot)?;
         }
         // A whiteout under a base dir must be reachable from the root at
@@ -4265,6 +4550,8 @@ impl FileSystem for AgentVfs {
                 Recheck::Gone => return Err(io_err(libc::ENOENT)),
             };
             self.hide_path(&path, self.rafs_has(&rafs_path));
+            // Phase 17 opendir cache: the parent's child set changed.
+            self.table.bump_dir_version(pnode.id);
             self.sever_node(&node, snapshot)?;
         }
         // Same whiteout chain-completeness rule as unlink.
@@ -4324,6 +4611,12 @@ impl FileSystem for AgentVfs {
         } else {
             self.rename_file(olddir, old_b, newdir, new_b, &src, dst.as_ref())?;
         }
+        // Phase 17 opendir cache: a rename changes the child sets of BOTH
+        // parents (a rename-over also retires the dst child). The renamed
+        // dir's own listing rides along unchanged (its node and subtree
+        // re-point, rename-stable), so it needs no bump.
+        self.table.bump_dir_version(oparent.id);
+        self.table.bump_dir_version(nparent.id);
         Ok(())
     }
 
@@ -4380,6 +4673,9 @@ impl FileSystem for AgentVfs {
                 return Err(io_err(libc::EEXIST));
             }
             let (g, e) = self.link_establish_group(&src, &new_path)?;
+            // Phase 17 opendir cache: the destination parent's child set
+            // changed (the source parent's did not — link adds no name).
+            self.table.bump_dir_version(nparent.id);
             // The reply node is the group node: get-or-allocate by the shared
             // key returns the (re-keyed) source node — hardlink aliasing by
             // nodeid.
@@ -4573,6 +4869,10 @@ impl FileSystem for AgentVfs {
                     attrs,
                 };
                 self.wt.upsert(&path, entry);
+                // Phase 17 opendir cache: the parent's child set changed (a
+                // create over a base occupant also retires its identity —
+                // the bump covers both).
+                self.table.bump_dir_version(pnode.id);
                 if attrs_shared(&block) {
                     if let Some(g) = block.inode_id {
                         update_link_group(&self.wt, &self.store, &path, hash)
@@ -4773,9 +5073,11 @@ impl FileSystem for AgentVfs {
         // O_SYNC/O_DSYNC (Tier 2 on every write): persist the stage and
         // fsync the pack files before replying (same documented
         // last-flush-wins narrowing for concurrent writers on one handle).
+        // 17-F2: deferred mode returns after the persist; the flusher
+        // covers the pack sync within the armed window.
         let stage = fh.staged.as_mut().ok_or_else(|| io_err(libc::EIO))?;
         self.persist_stage(&node, stage)?;
-        self.tier2_fsync()?;
+        self.maybe_tier2_fsync()?;
         fh.dirty = false;
         Ok(size as usize)
     }
@@ -4820,9 +5122,10 @@ impl FileSystem for AgentVfs {
         // (Tier 1 mechanics), then fsync the pack files. The bytes are
         // durable as pack records; the file joins the tree only at the next
         // Tier 3 checkpoint — fsync orders bytes into the store, only a
-        // checkpoint makes the filesystem durable.
+        // checkpoint makes the filesystem durable. 17-F2: deferred mode
+        // returns after the persist (the flusher covers the pack sync).
         self.flush(ctx, inode, handle, 0)?;
-        self.tier2_fsync()
+        self.maybe_tier2_fsync()
     }
 
     // === AGENTVFS LOCAL CHANGE BEGIN: virtio-fs DAX backend mappings ===
@@ -5179,7 +5482,35 @@ impl FileSystem for AgentVfs {
         // cookies are indices into this snapshot. A snapshot that outlives a
         // mutation serves stale directory contents — standard FUSE directory
         // semantics, bounded by revalidation on the next opendir.
-        let entries = self.dir_snapshot(&node)?;
+        // Phase 17: optional per-dir snapshot cache (AGENTVFS_OPENDIR_CACHE=1).
+        // Hit = the node's cached (dir_version, tree epoch) pair still
+        // matches; miss builds via dir_snapshot and conditionally installs
+        // (cache_dir_snapshot re-checks the version under the table lock —
+        // a raced mutation discards the build, fail-closed). The cache holds
+        // no pins: live nodes are never evicted (evict_if_drained), so a
+        // cached nodeid always resolves; the per-handle pins below are
+        // unchanged. Staleness is the sanctioned class above, extended
+        // across opendirs but bounded by the version check at every reuse —
+        // a mutation between opendirs always bumps (the funnel rule).
+        let entries: Vec<DirSnapEntry> = match self.opendir_cache_entries(&node) {
+            Some(cached) => {
+                crate::census::stage_gauge(crate::census::Stage::OpendirCacheHit, 0);
+                cached
+            }
+            None => {
+                crate::census::stage_gauge(crate::census::Stage::OpendirCacheMiss, 0);
+                let built = self.dir_snapshot(&node)?;
+                if self.opendir_cache {
+                    self.table.cache_dir_snapshot(
+                        node.id,
+                        node.dir_version,
+                        self.tree_epoch.load(Ordering::Relaxed),
+                        std::sync::Arc::new(built.clone()),
+                    );
+                }
+                built
+            }
+        };
         // Pin every snapshot nodeid for the handle's lifetime. The snapshot
         // is consulted across arbitrarily many paginated readdir/readdirplus
         // calls, and readdirplus's buffer-full path forgets the transient
@@ -5190,8 +5521,11 @@ impl FileSystem for AgentVfs {
         // refs, so the kernel's forget accounting is untouched; releasedir
         // drops them. Duplicate nodeids (hardlinks in one dir) pin once per
         // entry and unpin once per entry — balanced.
-        for e in &entries {
-            self.table.open_handle(e.nodeid);
+        {
+            let _st = crate::census::stage(crate::census::Stage::OpendirPin);
+            for e in &entries {
+                self.table.open_handle(e.nodeid);
+            }
         }
         let id = {
             let mut handles = self.handles_lock();
@@ -5305,8 +5639,9 @@ impl FileSystem for AgentVfs {
         let _op_t = crate::census::time(crate::census::Op::Fsyncdir);
         // WorkingTree mutations are immediate, so directory metadata is
         // already persisted; Tier 2 makes the bytes durable (attrs blocks,
-        // blobs) by fsyncing the pack files.
-        self.tier2_fsync()
+        // blobs) by fsyncing the pack files. 17-F2: deferred mode returns
+        // immediately (the flusher covers the pack sync).
+        self.maybe_tier2_fsync()
     }
 
     fn releasedir(

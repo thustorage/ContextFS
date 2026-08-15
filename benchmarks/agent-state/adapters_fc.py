@@ -104,6 +104,11 @@ class FcAgentvfsAdapter:
         # scripts use /tmp for the same reason
         self.sandbox = Path(f"/mnt/disk/asfc/{os.getpid()}")
         self.act = self.sandbox       # active FC+daemon dir (pool claim moves it)
+        # Phase 17-F1 decision cell: AGENTVFS_FC_STORE_BASE relocates the
+        # pack store (default <sandbox>/store) — e.g. a /dev/shm base to
+        # take host durability I/O off the fsync serve path. Fork children
+        # keep layering on the (relocated) parent store.
+        self._store_base = os.environ.get("AGENTVFS_FC_STORE_BASE")
         self.ckpt_root = {}
         self.ckpt_snap = {}
         self.ckpt_manifest = {}
@@ -125,6 +130,14 @@ class FcAgentvfsAdapter:
         # → first checkpoint is Full; Diff checkpoints inherit against
         # it. Updated at every checkpoint and at every rollback claim.
         self.mem_base = None
+
+    def _store(self):
+        """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
+        if self._store_base:
+            p = Path(self._store_base) / str(os.getpid()) / "store"
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        return Path(self.sandbox) / "store"
 
     @staticmethod
     def _track_dirty():
@@ -270,7 +283,7 @@ class FcAgentvfsAdapter:
                       "filecache": {"work_dir": str(dir / "cache")}},
             "rafs": {"mode": "direct", "validate": False,
                      "enable_xattr": True, **self._rafs_prefetch()},
-            "agentvfs": {"store": str(store or (self.sandbox / "store")),
+            "agentvfs": {"store": str(store or (self._store())),
                          "branch": "main",
                          "dax": self._dax(),
                          # Mark scope: the read-hot trees (conda env +
@@ -399,7 +412,7 @@ class FcAgentvfsAdapter:
         self._serve_seq += 1
         sdir = self.sandbox / f"servepool-{self._serve_seq}"
         sdir.mkdir(parents=True)
-        proc = self._start_serve(manifest, self.sandbox / "store", sdir)
+        proc = self._start_serve(manifest, self._store(), sdir)
         self.pooled_serve = {"manifest": manifest, "dir": sdir, "proc": proc}
 
     def _serve_claim(self, manifest):
@@ -412,7 +425,7 @@ class FcAgentvfsAdapter:
             return ps["dir"], ps["proc"], True
         if ps and ps["proc"].poll() is None:
             ps["proc"].kill()
-        proc = self._start_serve(manifest, self.sandbox / "store", self.act)
+        proc = self._start_serve(manifest, self._store(), self.act)
         return self.act, proc, False
 
     def _glog_tail(self, marker, timeout=600):
@@ -537,13 +550,13 @@ class FcAgentvfsAdapter:
         t_snap = (time.perf_counter() - t0) * 1e6
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         # the VMM stop committed the fs (DEVICE_STATE save) — pair the root
-        fs_root = sh_out([STORE_DUMP, str(self.sandbox / "store"), "--list"])
+        fs_root = sh_out([STORE_DUMP, str(self._store()), "--list"])
         fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
         t2 = time.perf_counter()
         manifest = sh_out([MEMSNAP, "split", "--firecracker",
                            "--mem-file", str(self.sandbox / "snap-baseline.mem"),
                            "--vmstate", str(self.sandbox / "snap-baseline.vmstate"),
-                           "--store", str(self.sandbox / "store"),
+                           "--store", str(self._store()),
                            "--fs-root", fs_root])
         t_split = (time.perf_counter() - t2) * 1e6
         if not manifest.strip():
@@ -553,7 +566,7 @@ class FcAgentvfsAdapter:
         rec = {"snap_us": int(t_snap), "split_us": int(t_split),
                "manifest": self.mem_base, "fs_root": fs_root,
                "store_bytes": int(sh_out(
-                   ["du", "-sb", str(self.sandbox / "store")]).split()[0])}
+                   ["du", "-sb", str(self._store())]).split()[0])}
         (self.run_dir / "run" / "prepare-baseline.json").write_text(
             json.dumps(rec, indent=1) + "\n")
 
@@ -683,6 +696,11 @@ class FcAgentvfsAdapter:
         if os.environ.get("AGENTVFS_FC_KEEP"):
             return  # debug: keep the sandbox (stores, snaps, serve logs)
         shutil.rmtree(self.sandbox, ignore_errors=True)
+        if self._store_base:
+            # 17-F1: the relocated store lives outside the sandbox — take
+            # its per-cell dir down with it (tmpfs bytes are RAM).
+            shutil.rmtree(Path(self._store_base) / str(os.getpid()),
+                          ignore_errors=True)
 
     # ---------------------------------------------------------- verbs
     @staticmethod
@@ -739,7 +757,7 @@ class FcAgentvfsAdapter:
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
         # fs root comes from the committed store (DEVICE_STATE save commits)
-        fs_root = sh_out([STORE_DUMP, str(self.sandbox / "store"), "--list"])
+        fs_root = sh_out([STORE_DUMP, str(self._store()), "--list"])
         fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
         mem = self.sandbox / f"snap-{label}.mem"
         diff_pages = self._sparse_pages(mem) if not full else None
@@ -747,7 +765,7 @@ class FcAgentvfsAdapter:
         split_cmd = [MEMSNAP, "split", "--firecracker",
                      "--mem-file", str(mem),
                      "--vmstate", str(self.sandbox / f"snap-{label}.vmstate"),
-                     "--store", str(self.sandbox / "store"),
+                     "--store", str(self._store()),
                      "--fs-root", fs_root]
         if not full:
             split_cmd += ["--incremental", "--parent-manifest", self.mem_base]
@@ -761,7 +779,7 @@ class FcAgentvfsAdapter:
             # opt 3: the raw mem file is redundant once the split lands
             # (rollback/fork ride the memserve path); kept in file mode
             mem.unlink()
-        store_bytes = int(sh_out(["du", "-sb", str(self.sandbox / "store")]).split()[0])
+        store_bytes = int(sh_out(["du", "-sb", str(self._store())]).split()[0])
         m = {
             "verb": "checkpoint", "label": label,
             "latency_us": int(t_snap),
@@ -913,7 +931,7 @@ class FcAgentvfsAdapter:
                              "branch": "main",
                              "entry_timeout_secs": self._fuse_timeouts()[0],
                              "attr_timeout_secs": self._fuse_timeouts()[1],
-                             "parent_store": str(self.sandbox / "store")},
+                             "parent_store": str(self._store())},
             }
             (cdir / "cfg.json").write_text(json.dumps(cfg))
             children.append({"idx": i, "dir": cdir, "fifo_fd": None,
@@ -922,7 +940,7 @@ class FcAgentvfsAdapter:
 
         def spawn(c):
             cdir = c["dir"]
-            c["serve"] = (self._start_serve(manifest, self.sandbox / "store", cdir)
+            c["serve"] = (self._start_serve(manifest, self._store(), cdir)
                           if use_uffd else None)
             c["nydusd"] = self._start_nydusd(cdir, cdir / "serve-backend.sock"
                                              if use_uffd else None)

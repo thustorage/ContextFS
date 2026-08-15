@@ -122,6 +122,52 @@ pub struct Node {
     /// the generation counter (defaults false for pre-field blobs).
     #[serde(default)]
     pub mtime_from_guest: bool,
+    /// Phase 17 opendir cache: child-set mutation version, bumped by the
+    /// create/unlink/rename-class ops on the resolved parent node (never by
+    /// content/attr writes — the snapshot's `type_` reads only immutable
+    /// file-type bits). Rides the fork state blob (the mtime_from_guest
+    /// precedent: defaults 0 for pre-field blobs) so a forked child's
+    /// versions continue from the parent's exactly.
+    #[serde(default)]
+    pub dir_version: u64,
+    /// Phase 17 opendir snapshot cache: the last opendir-built merged child
+    /// list plus the (dir_version, tree epoch) it was built under. Served
+    /// across opendirs while both counters match. Lifecycle is the node's:
+    /// eviction (deleted+drained), `install`, and `clear` drop it with the
+    /// node — exactly the invalidation boundary; `bump_dir_version` clears
+    /// it eagerly. Live nodes are never evicted (`evict_if_drained`), so a
+    /// cached nodeid always resolves — no cache-held pins are needed.
+    /// Runtime-only: skipped from the fork state blob (a restored daemon
+    /// rebuilds lazily; `restore_state`'s epoch bump stale-checks anything
+    /// the install kept). Fork tests never arm the cache, so the Phase 6
+    /// byte-exact state oracle is unaffected.
+    #[serde(skip)]
+    pub dir_cache: Option<DirCacheSlot>,
+}
+
+/// Phase 17 opendir cache payload (see `Node::dir_cache`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirCacheSlot {
+    /// `Node::dir_version` at build time.
+    pub version: u64,
+    /// AgentVfs tree epoch at build time (rollback/restore boundary).
+    pub epoch: u64,
+    /// The merged child list (name, nodeid, dtype triples).
+    pub entries: std::sync::Arc<Vec<DirSnapEntry>>,
+}
+
+/// One opendir-snapshot entry: merged child list record — name, nodeid,
+/// dirent type. Lives in vfs.rs's `DirHandle` (serialized into the Phase 6
+/// fork state blob — the kernel holds readdir cookies indexing it) and in
+/// the Phase 17 `DirCacheSlot` (runtime-only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirSnapEntry {
+    /// Child name (single path component).
+    pub name: Vec<u8>,
+    /// Child nodeid (pinned per open dir handle; never reused — monotone).
+    pub nodeid: u64,
+    /// `libc::DT_*` dirent type (from the mode's immutable file-type bits).
+    pub type_: u32,
 }
 
 #[derive(Default)]
@@ -160,6 +206,8 @@ impl InodeTable {
             deleted: false,
             deleted_entry: None,
             mtime_from_guest: false,
+            dir_version: 0,
+            dir_cache: None,
         };
         let mut inner = Inner {
             next: ROOT_ID + 1,
@@ -241,6 +289,8 @@ impl InodeTable {
             deleted: false,
             deleted_entry: None,
             mtime_from_guest: false,
+            dir_version: 0,
+            dir_cache: None,
         };
         inner.by_key.insert(key, id);
         inner.by_id.insert(id, node.clone());
@@ -426,6 +476,42 @@ impl InodeTable {
         for node in inner.by_id.values_mut() {
             if pred(node) {
                 node.generation = node.generation.saturating_add(1);
+            }
+        }
+    }
+
+    /// Phase 17 opendir cache: bump a dir's child-set version and drop its
+    /// cached snapshot. Called by the create/unlink/rename-class ops on the
+    /// resolved parent node (rename: both parents). Content/attr writes never
+    /// bump — the snapshot carries only name/nodeid/dtype triples, and dtype
+    /// reads the mode's immutable file-type bits.
+    pub fn bump_dir_version(&self, id: u64) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.dir_version = node.dir_version.saturating_add(1);
+            node.dir_cache = None;
+        }
+    }
+
+    /// Phase 17 opendir cache: conditionally install a freshly built snapshot
+    /// — only when the dir's version still equals `expect_version` and the
+    /// node is live (fail-closed: a raced mutation discards the build instead
+    /// of caching a stale list; the next opendir rebuilds).
+    pub fn cache_dir_snapshot(
+        &self,
+        id: u64,
+        expect_version: u64,
+        epoch: u64,
+        entries: std::sync::Arc<Vec<DirSnapEntry>>,
+    ) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            if !node.deleted && node.dir_version == expect_version {
+                node.dir_cache = Some(DirCacheSlot {
+                    version: expect_version,
+                    epoch,
+                    entries,
+                });
             }
         }
     }
@@ -626,6 +712,50 @@ mod tests {
         );
         t.close_handle(n.id);
         assert!(t.get(n.id).is_none(), "last close drains the deleted zombie");
+    }
+
+    #[test]
+    fn dir_cache_install_bump_and_fail_closed() {
+        // Phase 17 opendir cache (gate17 C2): conditional install, eager
+        // clear on bump, fail-closed on version mismatch / deleted node,
+        // and the serde-skip format claim.
+        let t = InodeTable::new(42);
+        let snap = std::sync::Arc::new(vec![DirSnapEntry {
+            name: b"a".to_vec(),
+            nodeid: 7,
+            type_: libc::DT_REG as u32,
+        }]);
+        t.cache_dir_snapshot(ROOT_ID, 0, 0, snap.clone());
+        let n = t.get(ROOT_ID).unwrap();
+        let slot = n.dir_cache.as_ref().expect("installed");
+        assert_eq!(slot.version, 0);
+        assert_eq!(slot.epoch, 0);
+        assert!(std::sync::Arc::ptr_eq(&slot.entries, &snap));
+
+        // Stale expect_version: discarded (fail-closed), the live slot stays.
+        let stale = std::sync::Arc::new(Vec::new());
+        t.cache_dir_snapshot(ROOT_ID, 99, 0, stale);
+        assert_eq!(t.get(ROOT_ID).unwrap().dir_cache.as_ref().unwrap().entries.len(), 1);
+
+        // Bump: version +1 and the slot cleared eagerly.
+        t.bump_dir_version(ROOT_ID);
+        let n = t.get(ROOT_ID).unwrap();
+        assert_eq!(n.dir_version, 1);
+        assert!(n.dir_cache.is_none());
+
+        // Deleted node: install refused.
+        let (d, _) = t
+            .get_or_alloc(overlay_key(b"/d"), b"/d", b"/d", Backing::Overlay, true)
+            .unwrap();
+        t.mark_deleted(d.id, None);
+        t.cache_dir_snapshot(d.id, d.dir_version, 0, snap.clone());
+        assert!(t.get(d.id).unwrap().dir_cache.is_none());
+
+        // Format claim: dir_cache is serde-skip (runtime-only); dir_version
+        // rides the blob additively (the mtime_from_guest precedent).
+        let v = serde_json::to_value(t.get(ROOT_ID).unwrap()).unwrap();
+        assert!(v.get("dir_cache").is_none());
+        assert_eq!(v.get("dir_version").unwrap(), 1);
     }
 
     #[test]

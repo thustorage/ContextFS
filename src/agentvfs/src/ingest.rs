@@ -325,7 +325,7 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
             };
 
             if type_bits == 0o040000 {
-                let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v)?;
+                let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v, &EntryKind::Tree, type_bits)?;
                 wt.insert_source(&child_v, entry_for(EntryKind::Tree, ZERO_HASH, attrs));
                 queue.push_back(child_v);
                 continue;
@@ -343,7 +343,7 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
                     // paths to this inode clone the complete entry above.
                     let data = std::fs::read(entry.path())?;
                     let h = store.write_blob(&data)?;
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &h, &child_v)?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &h, &child_v, &EntryKind::Blob, type_bits)?;
                     entry_for(EntryKind::Blob, h, attrs)
                 }
                 0o120000 => {
@@ -351,7 +351,7 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
                     // it for hardlinked symlink paths.
                     let target = std::fs::read_link(entry.path())?;
                     let h = store.write_blob(target.as_os_str().as_bytes())?;
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &h, &child_v)?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &h, &child_v, &EntryKind::Symlink, type_bits)?;
                     entry_for(EntryKind::Symlink, h, attrs)
                 }
                 0o020000 | 0o060000 => {
@@ -361,18 +361,18 @@ pub fn ingest_v2(source_root: &Path, store: &ObjectStore, wt: &WorkingTree) -> R
                     let minor = dev_minor(st.rdev());
                     let mut xb = build_attrs_block_only(&abspath_of_child(source_root, &child_v))?;
                     xb.device = Some((major, minor));
-                    xb.inode_id = Some(crate::attrs::derive_inode_id(&ZERO_HASH, &child_v));
+                    xb.inode_id = Some(crate::attrs::derive_special_inode_id(type_bits, &child_v));
                     let attrs = Some(write_attrs_block(store, &xb)?);
                     entry_for(EntryKind::Device, ZERO_HASH, attrs)
                 }
                 0o010000 => {
                     // FIFO: kind Fifo, ZERO_HASH, no device record (xattrs only).
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v)?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v, &EntryKind::Fifo, type_bits)?;
                     entry_for(EntryKind::Fifo, ZERO_HASH, attrs)
                 }
                 0o140000 => {
                     // socket: kind Socket, ZERO_HASH, no device record.
-                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v)?;
+                    let attrs = build_attrs(store, &abspath_of_child(source_root, &child_v), &ZERO_HASH, &child_v, &EntryKind::Socket, type_bits)?;
                     entry_for(EntryKind::Socket, ZERO_HASH, attrs)
                 }
                 _ => {
@@ -437,12 +437,27 @@ fn build_child_vpath(vpath: &[u8], name_b: &[u8]) -> Vec<u8> {
 
 /// Reads xattrs of `path` (raw libc `llistxattr` + `lgetxattr`, NOT following
 /// symlinks) into an `AttrsBlock` and mints the entry's Phase 14 inode id
-/// (frozen derivation inputs: content hash + creation path — deterministic
-/// across identical ingests, invariant under later renames). Every ingested
-/// entry carries a block, so this always returns `Some`.
-fn build_attrs(store: &ObjectStore, path: &Path, content_hash: &Hash, vpath: &[u8]) -> Result<Option<Hash>> {
+/// (frozen derivation inputs: kind tag + content hash + creation path —
+/// deterministic across identical ingests, invariant under later renames;
+/// the kind tag keeps ZERO_HASH kinds — dirs and special files — from
+/// aliasing one identity key at a shared path). Every ingested entry
+/// carries a block, so this always returns `Some`.
+fn build_attrs(
+    store: &ObjectStore,
+    path: &Path,
+    content_hash: &Hash,
+    vpath: &[u8],
+    kind: &EntryKind,
+    type_bits: u32,
+) -> Result<Option<Hash>> {
     let mut block = build_attrs_block_only(path)?;
-    block.inode_id = Some(crate::attrs::derive_inode_id(content_hash, vpath));
+    block.inode_id = Some(match kind {
+        EntryKind::Tree => crate::attrs::derive_dir_inode_id(vpath),
+        EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+            crate::attrs::derive_special_inode_id(type_bits, vpath)
+        }
+        _ => crate::attrs::derive_inode_id(content_hash, vpath),
+    });
     Ok(Some(write_attrs_block(store, &block)?))
 }
 

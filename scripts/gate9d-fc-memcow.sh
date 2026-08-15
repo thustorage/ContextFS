@@ -194,6 +194,18 @@
 #   daemon changes touch the request path, not the unset arm's
 #   no-registration shape). Check logic NOT retconned; needs the same
 #   D4 re-budget for 7.0 as its siblings.
+#   2026-08-14: r4 pin raised 325 -> 330 (Phase 16 attribution census:
+#   +5 census.rs unit tests — record/snapshot, marker round-trip, mm
+#   counters, xattr name, disarmed fast path; no existing check touched).
+#   2026-08-15: r4 pin raised 330 -> 344 (Phase 17 targeted reducers:
+#   +1 census stage-counters, +1 inode_table dir-cache slot semantics,
+#   +7 tests/vfs.rs opendir_cache integration cells, +1 tests/vfs.rs
+#   rename_special_dir_no_identity_alias — the regression for the
+#   pre-existing ZERO_HASH inode-id collision (dir vs special file at one
+#   path aliased one identity key) that the phase's new proptest seed
+#   exposed; fixed by the kind-tagged derivation, not by us — +2
+#   tests/durability.rs deferred-Tier-2 (17-F2) cells, +2 tests/vfs.rs
+#   attrs-memo (17-A) cells).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -2196,16 +2208,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (325 — 2026-08-14 Phase 14 stamp: +5 identity/storm/migration tests; was 320)"
+log "regression r4: cargo test -p agentvfs (344 — 2026-08-15 Phase 17 stamp: +14 stage/cache/id-collision/defer/memo tests; was 330)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 325 ]]; then
+if [[ ${r4_total:-0} = 344 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 325 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 344 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

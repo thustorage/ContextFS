@@ -95,6 +95,53 @@ const OP_NAMES: [&str; 32] = [
     "readdir", "readdirplus", "fsyncdir", "releasedir", "setupmapping", "removemapping",
 ];
 
+/// Phase 17 stage timers (spec:
+/// docs/superpowers/specs/2026-08-15-agentvfs-phase17-fsync-opendir-reducers-design.md):
+/// mechanism-named sub-timers nested under the op timers, sharpening the two
+/// §4i targets. `store.*` stages time the persist/tier2 mechanics inside
+/// `persist_stage`/`tier2_fsync` (every caller covered uniformly — flush,
+/// fsync, fsyncdir, O_SYNC write); `opendir.*` stages split the dir_snapshot
+/// build and count the Phase 17 cache's hits/misses.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum Stage {
+    /// `persist_stage` — bytes = staged length persisted (the payload gauge).
+    StorePersist = 0,
+    /// `tier2_fsync` total (the two pack `sync_data` calls when non-empty).
+    StoreTier2,
+    /// Gauge: pending-set size observed at `tier2_fsync` entry (count =
+    /// observations, bytes = set length; ns unused).
+    Tier2PendingObjs,
+    /// `dir_snapshot`: merged_children (wt range seek + RAFS walk).
+    OpendirMerged,
+    /// `dir_snapshot`: per-child probe (read_attrs_opt + child_identity).
+    OpendirProbe,
+    /// `dir_snapshot`: identity-lock revalidation + get_or_alloc pass.
+    OpendirAlloc,
+    /// `opendir`: per-entry open_handle pin loop.
+    OpendirPin,
+    /// Phase 17 opendir cache: count-only hit/miss markers (ns unused).
+    OpendirCacheHit,
+    OpendirCacheMiss,
+    /// Phase 17-A attrs memo: count-only hit/miss markers (ns unused).
+    AttrsMemoHit,
+    AttrsMemoMiss,
+}
+
+const STAGE_NAMES: [&str; 11] = [
+    "store.persist",
+    "store.tier2_fsync",
+    "store.tier2_pending_objs",
+    "opendir.merged",
+    "opendir.probe_attrs",
+    "opendir.alloc",
+    "opendir.pin",
+    "opendir.cache_hit",
+    "opendir.cache_miss",
+    "attrs.memo_hit",
+    "attrs.memo_miss",
+];
+
 #[derive(Default)]
 struct OpEntry {
     count: AtomicU64,
@@ -138,6 +185,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 32],
+    stages: [OpEntry; 11],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -150,6 +198,7 @@ impl Census {
         let f = std::fs::File::create(path)?;
         let c = Census {
             ops: Default::default(),
+            stages: Default::default(),
             mm: Default::default(),
             marker_seq: AtomicU64::new(0),
             out: Mutex::new(BufWriter::new(f)),
@@ -179,6 +228,16 @@ impl Census {
 
     fn record(&self, op: Op, ns: u64, bytes: u64) {
         let e = &self.ops[op as usize];
+        e.count.fetch_add(1, Ordering::Relaxed);
+        e.total_ns.fetch_add(ns, Ordering::Relaxed);
+        e.max_ns.fetch_max(ns, Ordering::Relaxed);
+        if bytes > 0 {
+            e.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn record_stage(&self, stage: Stage, ns: u64, bytes: u64) {
+        let e = &self.stages[stage as usize];
         e.count.fetch_add(1, Ordering::Relaxed);
         e.total_ns.fetch_add(ns, Ordering::Relaxed);
         e.max_ns.fetch_max(ns, Ordering::Relaxed);
@@ -241,12 +300,32 @@ impl Census {
             self.mm.fill_ns.load(Ordering::Relaxed),
             self.mm.fill_max_ns.load(Ordering::Relaxed)
         );
+        let mut stages = String::new();
+        for (i, name) in STAGE_NAMES.iter().enumerate() {
+            let e = &self.stages[i];
+            let count = e.count.load(Ordering::Relaxed);
+            if count == 0 {
+                continue;
+            }
+            if !stages.is_empty() {
+                stages.push(',');
+            }
+            stages.push_str(&format!(
+                "\"{}\":[{},{},{},{}]",
+                name,
+                count,
+                e.total_ns.load(Ordering::Relaxed),
+                e.max_ns.load(Ordering::Relaxed),
+                e.bytes.load(Ordering::Relaxed)
+            ));
+        }
         format!(
-            "{{\"type\":\"snap\",\"mono_ms\":{},\"wall_ms\":{},\"fs\":{{{}}},\"mm\":{}}}",
+            "{{\"type\":\"snap\",\"mono_ms\":{},\"wall_ms\":{},\"fs\":{{{}}},\"mm\":{},\"stages\":{{{}}}}}",
             self.mono_ms(),
             wall_ms(),
             fs,
-            mm
+            mm,
+            stages
         )
     }
 
@@ -311,6 +390,35 @@ impl Drop for OpTimer {
     fn drop(&mut self) {
         if let Some((c, op, bytes, t0)) = self.0.take() {
             c.record(op, t0.elapsed().as_nanos() as u64, bytes);
+        }
+    }
+}
+
+/// Stage-scope timer (Phase 17): `let _st = census::stage(Stage::StoreTier2);`
+/// records count+latency on drop. Disarmed = one load + branch, no clock read.
+pub struct StageTimer(Option<(&'static Census, Stage, u64, Instant)>);
+
+pub fn stage(stage: Stage) -> StageTimer {
+    StageTimer(get().map(|c| (c, stage, 0, Instant::now())))
+}
+
+/// Stage variant that also records a payload size (persist staged length).
+pub fn stage_sized(stage: Stage, bytes: u64) -> StageTimer {
+    StageTimer(get().map(|c| (c, stage, bytes, Instant::now())))
+}
+
+/// Gauge record without a clock read (pending-set size, cache hit/miss):
+/// count = observations, bytes = value.
+pub fn stage_gauge(stage: Stage, value: u64) {
+    if let Some(c) = get() {
+        c.record_stage(stage, 0, value);
+    }
+}
+
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        if let Some((c, stage, bytes, t0)) = self.0.take() {
+            c.record_stage(stage, t0.elapsed().as_nanos() as u64, bytes);
         }
     }
 }
@@ -422,5 +530,25 @@ mod tests {
         // arrive with the user. prefix (reserved names are stored without
         // it only because the daemon sets them internally).
         assert!(MARKER_XATTR.starts_with(b"user."));
+    }
+
+    #[test]
+    fn stage_counters_in_snapshot() {
+        let dir = std::env::temp_dir().join(format!("census-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t4.jsonl");
+        let c = Census::create(&path, "fs").unwrap();
+        c.record_stage(Stage::StoreTier2, 5000, 0);
+        c.record_stage(Stage::StoreTier2, 3000, 0);
+        c.record_stage(Stage::StorePersist, 900, 4096);
+        c.record_stage(Stage::Tier2PendingObjs, 0, 17);
+        c.record_stage(Stage::OpendirCacheHit, 0, 0);
+        let line = c.snapshot_line();
+        assert!(line.contains("\"store.tier2_fsync\":[2,8000,5000,0]"), "{line}");
+        assert!(line.contains("\"store.persist\":[1,900,900,4096]"), "{line}");
+        assert!(line.contains("\"store.tier2_pending_objs\":[1,0,0,17]"), "{line}");
+        assert!(line.contains("\"opendir.cache_hit\":[1,0,0,0]"), "{line}");
+        assert!(!line.contains("opendir.merged"), "{line}");
+        let _ = std::fs::remove_file(&path);
     }
 }

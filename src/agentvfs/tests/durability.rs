@@ -727,3 +727,69 @@ fn pure_overlay_deep_path_survives_commit() {
     let e = lp(&fs2, "/x/y").unwrap();
     assert_eq!(e.attr.st_mode & libc::S_IFMT, libc::S_IFDIR);
 }
+
+// ---------------------------------------------------------------------------
+// Phase 17-F2: deferred Tier 2 (AGENTVFS_DEFER_FSYNC_MS mechanics)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deferred_fsync_returns_before_sync_and_destroy_closes_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let (h_d, h_s) = {
+        let mut fs = mount_at(&store, &tmp.path().join("cache"), "main");
+        // A 60 s window: the flusher cannot fire in-test, so anything still
+        // pending after an fsync-class op PROVES the op returned early.
+        fs.set_defer_fsync_ms_for_test(60_000);
+        write_file_opts(&fs, "/d.txt", b"defer", 0, true).unwrap();
+        assert!(
+            !fs.object_store().pending_snapshot().is_empty(),
+            "deferred fsync returned only after the pack sync"
+        );
+        // O_SYNC writes take the same deferred path.
+        write_file_opts(&fs, "/s.txt", b"osync", libc::O_SYNC, false).unwrap();
+        assert!(
+            !fs.object_store().pending_snapshot().is_empty(),
+            "deferred O_SYNC write still fsynced inline"
+        );
+        let h_d = fs.working_tree().lookup(b"/d.txt").unwrap().hash;
+        let h_s = fs.working_tree().lookup(b"/s.txt").unwrap().hash;
+        (h_d, h_s)
+        // drop => destroy: flusher stop + one final synchronous tier2_fsync.
+    };
+    // The destroy-time sync made the acknowledged bytes durable pack records
+    // (uncommitted — they join no tree, the Tier-2-at-destroy shape).
+    let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
+    assert!(fs2.object_store().object_exists(&h_d));
+    assert!(fs2.object_store().object_exists(&h_s));
+    assert!(lp(&fs2, "/d.txt").is_err());
+}
+
+#[test]
+fn deferred_flusher_drains_within_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let mut fs = mount_at(&store, &tmp.path().join("cache"), "main");
+    fs.set_defer_fsync_ms_for_test(20);
+    write_file_opts(&fs, "/w.txt", b"flushme", 0, true).unwrap();
+    // The flusher drains the pending set within ~one window; poll generously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !fs.object_store().pending_snapshot().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flusher never drained the pending set"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let e = fs.working_tree().lookup(b"/w.txt").unwrap();
+    assert!(fs.object_store().object_exists(&e.hash));
+    // A Tier-3 commit stays synchronously durable in deferred mode: after
+    // restart the tree is exactly the checkpoint.
+    let root = fs.commit().unwrap();
+    drop(fs);
+    let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
+    let e2 = lp(&fs2, "/w.txt").expect("committed file present after restart");
+    assert_eq!(e2.generation, 1);
+    let head = fs2.object_store().read_ref("main").unwrap();
+    assert_eq!(head, Some(root));
+}

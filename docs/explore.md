@@ -735,6 +735,22 @@ parse path; the control channel authenticates and enforces branch isolation.
   ~1.4 s/step, pytest step → ~16–16.5 s, residual 3.3× → ~2.2×, the
   remainder being block-hybrid's measured ~7 s/step territory.
   Spec: docs/superpowers/specs/2026-08-15-agentvfs-phase17-fsync-opendir-reducers-design.md.
+  **LANDED 2026-08-15 (gate17 22/22; §4j):** F1 was decisive — the
+  fsync share is host durability I/O end-to-end (tmpfs: 388 ops →
+  5 ms vs 2.3–5.5 s; step wall → 16.6 s). 17-F2 deferred Tier 2
+  landed opt-in (`AGENTVFS_DEFER_FSYNC_MS`, owner-approved contract
+  edit): fsync serve 2.6–3.2 s → 4–10 ms/step on a DISK store,
+  pytest step medians 20.1 → 17.1 s, checkpoints unaffected.
+  17-O opendir cache: −90% on the synthetic sweep dig but 65% hit
+  rate on the real one → −8…−18% serve, fails the pre-registered
+  −70% ship bar — stays opt-in, default off (the Phase 15 outcome
+  class). 17-A attrs memo (the 17-M stage tables' redirect:
+  probe_attrs was 47% of opendir serve): −67% probe_attrs, −32%
+  opendir serve, unconditional. Residual now ≈ 2.3× vs agentenv —
+  the transport + guest-kernel half, block-hybrid's measured ~7
+  s/step ceiling. Companion: the phase's proptest seed exposed a
+  pre-existing ZERO_HASH inode-id collision (dir/special aliasing);
+  fixed via kind-tagged derivations, regression pinned.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -806,7 +822,7 @@ spike (boot / staleness envelope)                [done]
 -> rename-stable identity (14)                   [done — 325/325, gates 2/4/9d]
 -> multi-queue serving (metadata round-trips)    [done — gate15 8/8 + QEMU drain; perf refuted, §4h; default 1]
 -> residual attribution dig (16)                 [done — gate16 17/17; §4i: mm refuted, op-count confirmed, split measured]
--> targeted reducers: fsync path + opendir cache (17) [scoped — spec 2026-08-15; F1 tmpfs decision cell → F2 deferred-Tier-2 (owner sign-off) / O-cache]
+-> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig]
 -> optional: kata
 ```
 

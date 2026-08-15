@@ -175,6 +175,10 @@ decision with final numbers.
   preserves (nodeid, type_) — the Phase 14 re-point — the cached
   entry stays valid and copy_up does not bump; verify in the
   inode-table re-point code, bump if not.
+  **Resolved at build (2026-08-15): copy_up flips `Backing` in place —
+  nodeid and type_ are preserved (inode_table.rs `Backing` doc), so
+  copy_up does NOT bump. Pinned by
+  `opendir_cache_content_churn_and_copy_up_keep_valid`.**
 - Pins: the *cache* holds one `open_handle` pin per entry (the same
   non-lookup ref opendir takes today — kernel forget accounting
   untouched), released on invalidation/eviction; each opendir handle
@@ -227,6 +231,13 @@ decision with final numbers.
   (`find | sort | sha256sum`) byte-identical armed vs unarmed;
   gate16's op-count oracles stay valid unchanged (the cache cuts
   per-op cost, never op count).
+  **Landed note (gate17, 2026-08-15): the op-count EQUALITY clause did
+  not survive contact — the guest kernel's readdir-vs-readdirplus pick
+  and opendir issue rate vary run-to-run (121 vs 127 opendirs across
+  two UNCACHED cells of the identical dig). gate17's C3 asserts the
+  in-guest recursive-listing hash identical across arms plus a
+  cache-engagement gauge (hits ≥ 100); op counts are printed
+  record-only — the gate16 ">=, never ==" rule.**
 - C4 (F2 only): unit cells — fsync returns before sync, flusher
   covers within N, checkpoint flushes synchronously first; crash
   cell — SIGKILL the daemon mid-window, store recovery-truncates
@@ -281,6 +292,54 @@ decision with final numbers.
 
 - copy_up identity preservation for cached snapshot entries —
   resolved at build time from the inode-table re-point code (bump on
-  doubt).
+  doubt). **Resolved: preserved; no bump (see §"Design" 4).**
 - The 388-fsync guest source (optional strace cell) — record-only;
   informs how far 17-F2's win generalizes past this suite.
+
+## Landed companion fix (2026-08-15, not in the original scope)
+The phase's new proptest seed exposed a **pre-existing Phase 14
+identity collision**: `derive_inode_id(ZERO_HASH, path)` was shared by
+every ZERO-content mint, so `mknod fifo /d; rename /d /c; mkdir /d`
+aliased the fifo's live node as the new dir's node (the second rename
+then moved the fifo to `/c/b` and synthesized a phantom `/c` Tree —
+caught by the model readdir oracle; reproduced on the pre-Phase-17
+tree, so not a Phase 17 regression). Fix: kind-tagged derivations —
+`derive_dir_inode_id` / `derive_special_inode_id` (attrs.rs) — wired
+through mkdir, mknod, ensure_ancestors, rename_dir anchors, copy_up,
+ingest, and the v3 migration; content-carrying entries keep the
+untagged formula bit-for-bit (derive_inode_id is untouched).
+Regression pinned in tests/vfs.rs
+(`rename_special_dir_no_identity_alias`) + the persisted proptest
+seed. Remainder (recorded in attrs.rs, Phase 14-followup design
+decision): two SAME-kind ZERO-content creations at one path with the
+first renamed away in between still collide — closing that needs a
+non-reverting mint input with its own rollback/re-synthesis trade-offs.
+
+## Outcome (landed 2026-08-15; gate17 22/22; baselines-config.md §4j)
+
+- **17-M**: stage sub-timers landed (census `stages` object;
+  `census_join.py --stages`). First product: the opendir split
+  (probe_attrs 47% / alloc 30% / merged 20% / pin 1% of the real
+  dig's opendir serve) — which redirected the opendir reducer from
+  17-O to 17-A mid-phase.
+- **17-F1 (decision cell)**: durability-bound, confirmed end-to-end.
+  tmpfs store: 388 fsyncs → 5 ms (13.8 µs/op) vs 2.3–5.5 s on disk;
+  pytest step wall 19.4–22.9 → 16.5–16.7 s; Σserve → 2.3–2.4 s.
+- **17-F2 (owner-approved 2026-08-15)**: landed opt-in
+  (`AGENTVFS_DEFER_FSYNC_MS`; contract rider in
+  docs/design/agent-state-as-a-file.md §4.2). Disk store: fsync serve
+  2.6–3.2 s → 4–10 ms/step; pytest step medians 20.1 → 17.1 s;
+  checkpoints 1.27–1.37 s both arms. gate17 C4: early-return 21 µs,
+  commit intact, mid-window SIGKILL recovery-open.
+- **17-O**: −90% on the synthetic sweep dig, but a 65% hit rate on
+  the real one (4.6k creates+mkdirs/step keep bumping the hot dirs)
+  → −8…−18% opendir serve. Fails the pre-registered −70% ship bar;
+  stays opt-in, default off (the Phase 15 outcome class).
+- **17-A (added on the 17-M evidence)**: hash-keyed memo of immutable
+  attrs blocks. Real dig: 98% hit rate, probe_attrs −67%, opendir
+  serve −32% unconditional.
+- Net: Σserve 4.8–7.9 → 2.7–2.9 s measured (17-F2 alone), ~2.4–2.6 s
+  stacked with 17-A (extrapolated, not dug together). Residual vs
+  agentenv's 7.41 s ≈ 2.3× — the transport + guest-kernel per-op
+  half: block-hybrid's measured ~7 s/step ceiling. The §4i decision
+  point now reads against final numbers.

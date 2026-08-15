@@ -2396,3 +2396,221 @@ fn rename_lookup_storm_one_node_per_id() {
         assert_eq!(e.inode, ino, "st_ino changed across the rename storm: /d/{name}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 17: opendir snapshot cache (gate17 C2)
+// ---------------------------------------------------------------------------
+
+/// (dir_version, cache present, cached entry count, entries Arc pointer)
+/// for a dir nodeid.
+fn dir_cache_state(fs: &AgentVfs, ino: u64) -> (u64, bool, usize, usize) {
+    let n = fs.inode_table().get(ino).unwrap();
+    match &n.dir_cache {
+        Some(slot) => (
+            n.dir_version,
+            true,
+            slot.entries.len(),
+            std::sync::Arc::as_ptr(&slot.entries) as usize,
+        ),
+        None => (n.dir_version, false, 0, 0),
+    }
+}
+
+#[test]
+fn opendir_cache_default_off() {
+    let (_t, fs) = mount("main");
+    let _ = dir_entries(&fs, "/").unwrap();
+    let (_, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    assert!(!present, "unset AGENTVFS_OPENDIR_CACHE must never populate the cache");
+}
+
+#[test]
+fn opendir_cache_hit_reuses_snapshot_and_pins_balance() {
+    let (_t, mut fs) = mount("main");
+    fs.set_opendir_cache(true);
+    let e1 = dir_entries(&fs, "/").unwrap();
+    let (v0, present, count, p1) = dir_cache_state(&fs, ROOT_ID);
+    assert!(present && count == e1.len(), "first opendir builds the cache");
+    let e2 = dir_entries(&fs, "/").unwrap();
+    assert_eq!(e1, e2, "cached serve returns the identical listing");
+    let (v1, present, _, p2) = dir_cache_state(&fs, ROOT_ID);
+    assert!(present && v1 == v0, "a hit must not bump the dir version");
+    assert_eq!(p1, p2, "a hit does not re-install the snapshot Arc");
+    // Pin balance: every per-handle pin dropped at releasedir (both
+    // opendirs), so no child carries leftover open-handle refs.
+    for (name, ino, _) in &e2 {
+        let n = fs.inode_table().get(*ino).unwrap();
+        assert_eq!(
+            n.open_handles, 0,
+            "leftover dir-handle pin on {:?}",
+            String::from_utf8_lossy(name)
+        );
+    }
+}
+
+#[test]
+fn opendir_cache_create_invalidates() {
+    let (_t, mut fs) = mount("main");
+    fs.set_opendir_cache(true);
+    let _ = dir_entries(&fs, "/").unwrap();
+    let (v0, _, _, _) = dir_cache_state(&fs, ROOT_ID);
+    write_file(&fs, "/newfile", b"x").unwrap();
+    let (v1, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    assert_eq!(v1, v0 + 1, "create bumps the parent's dir version");
+    assert!(!present, "the bump clears the stale snapshot eagerly");
+    let names = entry_names(&dir_entries(&fs, "/").unwrap());
+    assert!(names.contains(&b"newfile".to_vec()), "rebuild sees the create");
+}
+
+#[test]
+fn opendir_cache_unlink_invalidates() {
+    let (_t, mut fs) = mount("main");
+    fs.set_opendir_cache(true);
+    write_file(&fs, "/victim", b"x").unwrap();
+    let _ = dir_entries(&fs, "/").unwrap();
+    let (v0, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    assert!(present);
+    fs.unlink(&ctx(), ROOT_ID, &cstr("victim")).unwrap();
+    let (v1, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    assert_eq!(v1, v0 + 1, "unlink bumps the parent's dir version");
+    assert!(!present);
+    let names = entry_names(&dir_entries(&fs, "/").unwrap());
+    assert!(!names.contains(&b"victim".to_vec()), "rebuild sees the unlink");
+}
+
+#[test]
+fn opendir_cache_rename_invalidates_both_parents() {
+    let (_t, mut fs) = mount("main");
+    fs.set_opendir_cache(true);
+    write_file(&fs, "/moveme", b"x").unwrap();
+    let etc = lp(&fs, "/etc").unwrap();
+    let _ = dir_entries(&fs, "/").unwrap();
+    let _ = dir_entries(&fs, "/etc").unwrap();
+    let (vr, _, _, _) = dir_cache_state(&fs, ROOT_ID);
+    let (ve, _, _, _) = dir_cache_state(&fs, etc.inode);
+    fs.rename(&ctx(), ROOT_ID, &cstr("moveme"), etc.inode, &cstr("moveme"), 0)
+        .unwrap();
+    let (vr2, present_r, _, _) = dir_cache_state(&fs, ROOT_ID);
+    let (ve2, present_e, _, _) = dir_cache_state(&fs, etc.inode);
+    assert_eq!(vr2, vr + 1, "rename bumps the source parent");
+    assert_eq!(ve2, ve + 1, "rename bumps the destination parent");
+    assert!(!present_r && !present_e);
+    assert!(!entry_names(&dir_entries(&fs, "/").unwrap()).contains(&b"moveme".to_vec()));
+    assert!(entry_names(&dir_entries(&fs, "/etc").unwrap()).contains(&b"moveme".to_vec()));
+    fs.forget(&ctx(), etc.inode, 1);
+}
+
+#[test]
+fn opendir_cache_content_churn_and_copy_up_keep_valid() {
+    let (_t, mut fs) = mount("main");
+    fs.set_opendir_cache(true);
+    let e1 = dir_entries(&fs, "/").unwrap();
+    let hello_ino = e1.iter().find(|(n, _, _)| n == b"hello.txt").unwrap().1;
+    let (v0, _, _, p1) = dir_cache_state(&fs, ROOT_ID);
+    // copy_up (base -> overlay in-place flip) + content write + chmod: none
+    // of them change the child set, so the cache must survive all three.
+    write_file(&fs, "/hello.txt", b"changed\n").unwrap();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    assert_eq!(e.inode, hello_ino, "copy_up preserves the nodeid (in-place flip)");
+    let mut st = zeroed_stat();
+    st.st_mode = 0o600;
+    fs.setattr(&ctx(), e.inode, st, None, SetattrValid::MODE).unwrap();
+    fs.forget(&ctx(), e.inode, 1);
+    let (v1, present, _, p2) = dir_cache_state(&fs, ROOT_ID);
+    assert_eq!(v1, v0, "content/attr churn must not invalidate the listing cache");
+    assert!(present && p1 == p2, "the cached snapshot is still the live one");
+    let e2 = dir_entries(&fs, "/").unwrap();
+    assert_eq!(e1, e2, "served listing unchanged by copy_up");
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"changed\n");
+}
+
+#[test]
+fn opendir_cache_rollback_epoch_invalidates() {
+    let (_t, mut fs) = mount("main");
+    fs.set_opendir_cache(true);
+    write_file(&fs, "/committed.txt", b"c").unwrap();
+    let head = fs.commit().unwrap();
+    let _ = dir_entries(&fs, "/").unwrap();
+    let epoch0 = fs
+        .inode_table()
+        .get(ROOT_ID)
+        .unwrap()
+        .dir_cache
+        .unwrap()
+        .epoch;
+    write_file(&fs, "/eph.txt", b"e").unwrap();
+    let _ = dir_entries(&fs, "/").unwrap(); // rebuilt cache, still epoch0
+    fs.rollback(&head).unwrap(); // discards /eph.txt
+    let names = entry_names(&dir_entries(&fs, "/").unwrap());
+    assert!(!names.contains(&b"eph.txt".to_vec()), "rollback restores the listing");
+    assert!(names.contains(&b"committed.txt".to_vec()));
+    let slot = fs.inode_table().get(ROOT_ID).unwrap().dir_cache.unwrap();
+    assert_eq!(slot.epoch, epoch0 + 1, "the rebuilt cache rides the new epoch");
+}
+
+#[test]
+/// Regression test (pinned proptest seed, pre-Phase-17 hole): a special
+/// file and a dir minted at one path must NOT alias one identity key.
+/// `derive(ZERO_HASH, "/d")` was shared by mknod-fifo and mkdir, so the
+/// renamed-away fifo's node became the new dir's node, and the second
+/// rename moved the fifo to /c/b while synthesizing a phantom /c Tree.
+fn rename_special_dir_no_identity_alias() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mknod(&c, ROOT_ID, &cstr("d"), libc::S_IFIFO | 0o644, 0, 0).unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("d"), ROOT_ID, &cstr("c"), 0).unwrap();
+    fs.mkdir(&c, ROOT_ID, &cstr("d"), 0o755, 0).unwrap();
+    let d = lp(&fs, "/d").unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("c"), d.inode, &cstr("b"), 0).unwrap();
+    fs.forget(&c, d.inode, 1);
+    let root = entry_names(&dir_entries(&fs, "/").unwrap());
+    let dents = entry_names(&dir_entries(&fs, "/d").unwrap());
+    assert!(!root.contains(&b"c".to_vec()), "c must leave / after the rename");
+    assert!(dents.contains(&b"b".to_vec()), "b must arrive in /d");
+    // And the two identities are distinct nodes.
+    let e_c = lp(&fs, "/d/b").unwrap();
+    let e_d = lp(&fs, "/d").unwrap();
+    assert_ne!(e_c.inode, e_d.inode, "fifo and dir must not alias one node");
+    fs.forget(&c, e_c.inode, 1);
+    fs.forget(&c, e_d.inode, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 17-A: attrs memo (gate17 C1 cells)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attrs_memo_default_off_and_engagement() {
+    let (_t, fs) = mount("main");
+    // Unarmed: reads never populate the memo.
+    let _ = read_file(&fs, "/hello.txt").unwrap();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    fs.getattr(&ctx(), e.inode, None).unwrap();
+    fs.forget(&ctx(), e.inode, 1);
+    assert_eq!(fs.attrs_memo_len_for_test(), 0, "unset AGENTVFS_ATTRS_MEMO must not memo");
+}
+
+#[test]
+fn attrs_memo_serves_immutable_and_never_stale() {
+    let (_t, mut fs) = mount("main");
+    fs.set_attrs_memo_for_test(true);
+    write_file(&fs, "/memo.txt", b"v1").unwrap();
+    let e = lp(&fs, "/memo.txt").unwrap();
+    // First getattr populates (attrs block read); repeats hit the memo.
+    fs.getattr(&ctx(), e.inode, None).unwrap();
+    let n1 = fs.attrs_memo_len_for_test();
+    assert!(n1 >= 1, "first attrs read populates the memo");
+    for _ in 0..5 {
+        fs.getattr(&ctx(), e.inode, None).unwrap();
+    }
+    assert_eq!(fs.attrs_memo_len_for_test(), n1, "repeat reads hit, no growth");
+    // A chmod mints a NEW block (content-addressed): the memo can never
+    // serve the old one for the new hash — staleness is impossible by
+    // construction, and this must be visible immediately.
+    let mut st = zeroed_stat();
+    st.st_mode = 0o640;
+    fs.setattr(&ctx(), e.inode, st, None, SetattrValid::MODE).unwrap();
+    let (st2, _) = fs.getattr(&ctx(), e.inode, None).unwrap();
+    assert_eq!(st2.st_mode & 0o777, 0o640, "mutation mints a new block — memo never stale");
+    fs.forget(&ctx(), e.inode, 1);
+}

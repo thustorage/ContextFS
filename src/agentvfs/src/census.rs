@@ -1,0 +1,426 @@
+//! Phase 16 attribution census — per-op timing + step-marker channel.
+//!
+//! The §4b fs+mm residual dig (spec:
+//! docs/superpowers/specs/2026-08-14-agentvfs-phase16-residual-attribution-design.md)
+//! needs a per-step budget: FUSE op count × in-daemon serve time on the fs
+//! path, fault count × fill time on the uffd memserve path. This module is
+//! the shared core: per-opcode counters, a sampler thread writing JSONL
+//! snapshots, and the in-band step-marker log the offline join uses to cut
+//! the counter stream into step windows (guest-clock timestamps are useless
+//! for this — restored lineages lag the host by minutes, the §4d lesson).
+//!
+//! Armed by the `AGENTVFS_CENSUS_DIR` env var (presence = on; the value is
+//! the output directory). Disarmed = no sampler, no marker interception,
+//! one atomic load + branch on the op path. Output file:
+//! `<dir>/census-<role>-<pid>.jsonl`, one JSON object per line, fsync-free
+//! (a dig artifact, not part of the store's durability contract; ≤250 ms of
+//! tail is lost on a hard kill — accepted).
+//!
+//! Line shapes:
+//!   {"type":"hello","role":"fs","pid":N,"wall_ms":W}
+//!   {"type":"snap","mono_ms":M,"wall_ms":W,"fs":{"lookup":[n,ns,max],...},
+//!    "mm":{"faults":N,"fills":N,"pages":N,"bytes":N,"fill_ns":N,"fill_max_ns":N}}
+//!   {"type":"marker","mono_ms":M,"wall_ms":W,"seq":N,"payload":"begin 17"}
+//!
+//! `mono_ms` is CLOCK_MONOTONIC — system-wide, so the fs stream (nydusd) and
+//! the mm stream (memsnap serve) correlate directly. Marker payloads escape
+//! JSON minimally and are capped at 256 bytes.
+//!
+//! Ops the crate serves by default impl (access/ioctl/poll/lseek — ENOSYS)
+//! never reach AgentVfs and are invisible here; every op AgentVfs implements
+//! is counted.
+
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Presence of this env var arms the census; the value is the output dir.
+pub const ENV_DIR: &str = "AGENTVFS_CENSUS_DIR";
+/// The step-marker channel: a setxattr on the mount root with this name
+/// (guest: `os.setxattr("/", "user.agentvfs.census", b"begin 17")`). Armed
+/// mode logs the payload as a marker event and replies success without the
+/// xattr entering the tree; disarmed falls through to a plain (harmless)
+/// xattr set.
+pub const MARKER_XATTR: &[u8] = b"user.agentvfs.census";
+
+const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(250);
+const MAX_PAYLOAD: usize = 256;
+
+/// FUSE ops AgentVfs implements (vfs.rs `impl FileSystem`). Lifecycle
+/// methods (init/destroy/map_alignment) and the attr_reply_flags helper are
+/// not ops and are not counted.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum Op {
+    Lookup = 0,
+    Forget,
+    BatchForget,
+    Getattr,
+    Setattr,
+    Readlink,
+    Symlink,
+    Mknod,
+    Mkdir,
+    Unlink,
+    Rmdir,
+    Rename,
+    Link,
+    Open,
+    Create,
+    Read,
+    Write,
+    Flush,
+    Fsync,
+    Release,
+    Statfs,
+    Setxattr,
+    Getxattr,
+    Listxattr,
+    Removexattr,
+    Opendir,
+    Readdir,
+    Readdirplus,
+    Fsyncdir,
+    Releasedir,
+    Setupmapping,
+    Removemapping,
+}
+
+const OP_NAMES: [&str; 32] = [
+    "lookup", "forget", "batch_forget", "getattr", "setattr", "readlink", "symlink", "mknod",
+    "mkdir", "unlink", "rmdir", "rename", "link", "open", "create", "read", "write", "flush",
+    "fsync", "release", "statfs", "setxattr", "getxattr", "listxattr", "removexattr", "opendir",
+    "readdir", "readdirplus", "fsyncdir", "releasedir", "setupmapping", "removemapping",
+];
+
+#[derive(Default)]
+struct OpEntry {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+    /// Requested bytes (read/write only; 0 elsewhere).
+    bytes: AtomicU64,
+}
+
+#[derive(Default)]
+struct MmEntry {
+    faults: AtomicU64,
+    fills: AtomicU64,
+    pages: AtomicU64,
+    bytes: AtomicU64,
+    fill_ns: AtomicU64,
+    fill_max_ns: AtomicU64,
+}
+
+fn wall_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The census state. Created by `create` (unit-testable) or `init` (the
+/// process-global, env-armed path).
+pub struct Census {
+    ops: [OpEntry; 32],
+    mm: MmEntry,
+    marker_seq: AtomicU64,
+    out: Mutex<BufWriter<std::fs::File>>,
+    t0: Instant,
+}
+
+impl Census {
+    /// Create a census writing to `path`, emitting the hello line.
+    pub fn create(path: &Path, role: &str) -> std::io::Result<Census> {
+        let f = std::fs::File::create(path)?;
+        let c = Census {
+            ops: Default::default(),
+            mm: Default::default(),
+            marker_seq: AtomicU64::new(0),
+            out: Mutex::new(BufWriter::new(f)),
+            t0: Instant::now(),
+        };
+        c.write_line(&format!(
+            "{{\"type\":\"hello\",\"role\":\"{}\",\"pid\":{},\"wall_ms\":{}}}",
+            json_escape(role),
+            std::process::id(),
+            wall_ms()
+        ));
+        Ok(c)
+    }
+
+    fn mono_ms(&self) -> u128 {
+        self.t0.elapsed().as_millis()
+    }
+
+    fn write_line(&self, line: &str) {
+        let mut out = self.out.lock().unwrap();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.write_all(b"\n");
+        // Per-line flush: the daemon dies by SIGTERM and there is no drop
+        // path to rely on.
+        let _ = out.flush();
+    }
+
+    fn record(&self, op: Op, ns: u64, bytes: u64) {
+        let e = &self.ops[op as usize];
+        e.count.fetch_add(1, Ordering::Relaxed);
+        e.total_ns.fetch_add(ns, Ordering::Relaxed);
+        e.max_ns.fetch_max(ns, Ordering::Relaxed);
+        if bytes > 0 {
+            e.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn mm_fault(&self) {
+        self.mm.faults.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn mm_fill(&self, ns: u64, pages: u64, bytes: u64) {
+        self.mm.fills.fetch_add(1, Ordering::Relaxed);
+        self.mm.pages.fetch_add(pages, Ordering::Relaxed);
+        self.mm.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.mm.fill_ns.fetch_add(ns, Ordering::Relaxed);
+        self.mm.fill_max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    fn log_marker(&self, payload: &[u8]) {
+        let seq = self.marker_seq.fetch_add(1, Ordering::Relaxed);
+        let text = String::from_utf8_lossy(payload);
+        let text = &text[..text.len().min(MAX_PAYLOAD)];
+        self.write_line(&format!(
+            "{{\"type\":\"marker\",\"mono_ms\":{},\"wall_ms\":{},\"seq\":{},\"payload\":\"{}\"}}",
+            self.mono_ms(),
+            wall_ms(),
+            seq,
+            json_escape(text)
+        ));
+    }
+
+    fn snapshot_line(&self) -> String {
+        let mut fs = String::new();
+        for (i, name) in OP_NAMES.iter().enumerate() {
+            let e = &self.ops[i];
+            let count = e.count.load(Ordering::Relaxed);
+            if count == 0 {
+                continue;
+            }
+            if !fs.is_empty() {
+                fs.push(',');
+            }
+            fs.push_str(&format!(
+                "\"{}\":[{},{},{},{}]",
+                name,
+                count,
+                e.total_ns.load(Ordering::Relaxed),
+                e.max_ns.load(Ordering::Relaxed),
+                e.bytes.load(Ordering::Relaxed)
+            ));
+        }
+        let mm = format!(
+            "{{\"faults\":{},\"fills\":{},\"pages\":{},\"bytes\":{},\"fill_ns\":{},\"fill_max_ns\":{}}}",
+            self.mm.faults.load(Ordering::Relaxed),
+            self.mm.fills.load(Ordering::Relaxed),
+            self.mm.pages.load(Ordering::Relaxed),
+            self.mm.bytes.load(Ordering::Relaxed),
+            self.mm.fill_ns.load(Ordering::Relaxed),
+            self.mm.fill_max_ns.load(Ordering::Relaxed)
+        );
+        format!(
+            "{{\"type\":\"snap\",\"mono_ms\":{},\"wall_ms\":{},\"fs\":{{{}}},\"mm\":{}}}",
+            self.mono_ms(),
+            wall_ms(),
+            fs,
+            mm
+        )
+    }
+
+    /// Spawn the sampler thread (detached; dies with the process).
+    pub fn spawn_sampler(&'static self) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(SAMPLE_PERIOD);
+            self.write_line(&self.snapshot_line());
+        });
+    }
+}
+
+static CENSUS: OnceLock<Option<Census>> = OnceLock::new();
+static SAMPLED: OnceLock<()> = OnceLock::new();
+
+/// Arm the process-global census from `AGENTVFS_CENSUS_DIR` (idempotent;
+/// the first call's `role` names the output file). Called from
+/// `AgentVfs::new` ("fs") and the memsnap serve entry points ("mm").
+pub fn init(role: &str) {
+    let armed = CENSUS
+        .get_or_init(|| {
+            let dir = std::env::var_os(ENV_DIR)?;
+            let path = Path::new(&dir).join(format!("census-{role}-{}.jsonl", std::process::id()));
+            match Census::create(&path, role) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("agentvfs census: create {}: {e} (census off)", path.display());
+                    None
+                }
+            }
+        })
+        .is_some();
+    if armed {
+        SAMPLED.get_or_init(|| {
+            if let Some(c) = get() {
+                c.spawn_sampler();
+            }
+        });
+    }
+}
+
+/// The armed census, or None (disarmed fast path everywhere below).
+pub fn get() -> Option<&'static Census> {
+    CENSUS.get().and_then(|c| c.as_ref())
+}
+
+/// Op-scope timer: `let _op_t = census::time(Op::Lookup);` records
+/// count+latency on drop. Disarmed = one load + branch, no clock read.
+pub struct OpTimer(Option<(&'static Census, Op, u64, Instant)>);
+
+pub fn time(op: Op) -> OpTimer {
+    OpTimer(get().map(|c| (c, op, 0, Instant::now())))
+}
+
+/// Read/write variant that also records the requested byte count (the
+/// /testbed small-file question is count × size as much as count).
+pub fn time_sized(op: Op, bytes: u64) -> OpTimer {
+    OpTimer(get().map(|c| (c, op, bytes, Instant::now())))
+}
+
+impl Drop for OpTimer {
+    fn drop(&mut self) {
+        if let Some((c, op, bytes, t0)) = self.0.take() {
+            c.record(op, t0.elapsed().as_nanos() as u64, bytes);
+        }
+    }
+}
+
+/// Step-marker channel (called from AgentVfs::setxattr on the root inode).
+/// Returns true when the census is armed AND the name is the marker xattr —
+/// the payload is logged and the caller replies success without touching
+/// the tree. Disarmed or wrong name: false, the caller runs the plain
+/// setxattr path.
+pub fn marker(name: &[u8], value: &[u8]) -> bool {
+    match get() {
+        Some(c) if name == MARKER_XATTR => {
+            c.log_marker(value);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// uffd fill timer (memserve path): `let t = census::mm_timer();` around a
+/// fill, then `t.done(pages, bytes)`.
+pub struct FillTimer(Option<(&'static Census, Instant)>);
+
+pub fn mm_timer() -> FillTimer {
+    FillTimer(get().map(|c| (c, Instant::now())))
+}
+
+impl FillTimer {
+    pub fn done(self, pages: u64, bytes: u64) {
+        if let Some((c, t0)) = self.0 {
+            c.mm_fill(t0.elapsed().as_nanos() as u64, pages, bytes);
+        }
+    }
+}
+
+/// One uffd page-fault event (regardless of fill outcome).
+pub fn mm_fault() {
+    if let Some(c) = get() {
+        c.mm_fault();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disarmed_get_is_none() {
+        // No test sets AGENTVFS_CENSUS_DIR, so the global never arms — the
+        // disarmed fast path is the only one the timer constructors take.
+        assert!(get().is_none());
+    }
+
+    #[test]
+    fn record_and_snapshot() {
+        let dir = std::env::temp_dir().join(format!("census-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t1.jsonl");
+        let c = Census::create(&path, "fs").unwrap();
+        c.record(Op::Lookup, 100, 0);
+        c.record(Op::Lookup, 200, 0);
+        c.record(Op::Read, 50, 4096);
+        let line = c.snapshot_line();
+        assert!(line.contains("\"lookup\":[2,300,200,0]"), "{line}");
+        assert!(line.contains("\"read\":[1,50,50,4096]"), "{line}");
+        assert!(!line.contains("write"), "{line}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marker_line_round_trip() {
+        let dir = std::env::temp_dir().join(format!("census-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t2.jsonl");
+        let c = Census::create(&path, "fs").unwrap();
+        c.log_marker(b"begin 17");
+        c.log_marker(b"end 17");
+        drop(c); // flush via per-line flush already; close the file
+        let text = std::fs::read_to_string(&path).unwrap();
+        let markers: Vec<&str> = text.lines().filter(|l| l.contains("\"marker\"")).collect();
+        assert_eq!(markers.len(), 2, "{text}");
+        assert!(markers[0].contains("\"seq\":0") && markers[0].contains("begin 17"));
+        assert!(markers[1].contains("\"seq\":1") && markers[1].contains("end 17"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mm_counters_in_snapshot() {
+        let dir = std::env::temp_dir().join(format!("census-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t3.jsonl");
+        let c = Census::create(&path, "mm").unwrap();
+        c.mm_fault();
+        c.mm_fault();
+        c.mm_fill(1000, 512, 512 * 4096);
+        let line = c.snapshot_line();
+        assert!(
+            line.contains("\"faults\":2") && line.contains("\"fills\":1")
+                && line.contains("\"pages\":512") && line.contains("\"bytes\":2097152")
+                && line.contains("\"fill_ns\":1000"),
+            "{line}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marker_xattr_name_is_user_namespaced() {
+        // The guest driver sets user.agentvfs.census; daemon xattr names
+        // arrive with the user. prefix (reserved names are stored without
+        // it only because the daemon sets them internally).
+        assert!(MARKER_XATTR.starts_with(b"user."));
+    }
+}

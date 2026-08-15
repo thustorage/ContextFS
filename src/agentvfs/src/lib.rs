@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 pub mod attrs;
+pub mod census;
 pub mod error;
 pub mod hash;
 pub mod ingest;

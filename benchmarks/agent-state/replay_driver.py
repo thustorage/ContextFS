@@ -61,6 +61,9 @@ class Driver:
         self.think_cap = think_cap
         self.exec_env = exec_env
         self.transport = transport
+        # Phase 16 census step markers (armed via guest-init.sh's
+        # AGENTVFS_CENSUS=1; no-op otherwise — non-census arms unchanged)
+        self.census_markers = os.environ.get("AGENTVFS_CENSUS") == "1"
         self.log_rows = []
         self.verb_seq = 0
         self.probe_fds = {}
@@ -101,6 +104,17 @@ class Driver:
                     fh.write(b"\n")
         except OSError as e:
             print(f"exec.log write failed: {e}", file=sys.stderr)
+
+    def _census_marker(self, payload):
+        # Phase 16: in-band step boundary for the daemon's census stream
+        # (the virtio-fs root is the agentvfs mount; the daemon intercepts
+        # this xattr when armed). Best-effort: never fail a step on it.
+        if not self.census_markers:
+            return
+        try:
+            os.setxattr("/", "user.agentvfs.census", payload.encode())
+        except OSError:
+            pass
 
     def wait_go(self, verb, extra):
         self.verb_seq += 1
@@ -494,7 +508,16 @@ class Driver:
                 rc = self.step_think(s)
                 detail = f"{s['seconds']}s"
             elif kind == "exec":
-                rc = self.step_exec(s)
+                # Phase 16: census begin/end pair around the exec step,
+                # same idx/orig the log row records; finally closes the
+                # pair even when the step fails (verb/probe/think are not
+                # workload — no markers there)
+                orig = s.get("orig")
+                self._census_marker(f"begin {i}:{orig}")
+                try:
+                    rc = self.step_exec(s)
+                finally:
+                    self._census_marker(f"end {i}:{orig}")
                 detail = s["command"][:80]
             elif kind == "write":
                 rc = self.step_write(s)

@@ -1028,6 +1028,9 @@ impl AgentVfs {
         rafs_cfg: Arc<ConfigV2>,
         bootstrap: &Path,
     ) -> io::Result<Self> {
+        // Phase 16: arm the attribution census when AGENTVFS_CENSUS_DIR is
+        // set (no-op otherwise; starts the fs-role sampler thread).
+        crate::census::init("fs");
         if !cfg.entry_timeout_secs.is_finite()
             || cfg.entry_timeout_secs < 0.0
             || !cfg.attr_timeout_secs.is_finite()
@@ -3779,6 +3782,7 @@ impl FileSystem for AgentVfs {
     }
 
     fn lookup(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<Entry> {
+        let _op_t = crate::census::time(crate::census::Op::Lookup);
         let name_b = name.to_bytes();
         // Defensive: the VFS resolves dot entries itself and never sends
         // them; answer cheaply if one ever arrives (".." without parent
@@ -3804,10 +3808,12 @@ impl FileSystem for AgentVfs {
     }
 
     fn forget(&self, _ctx: &Context, inode: Self::Inode, count: u64) {
+        let _op_t = crate::census::time(crate::census::Op::Forget);
         self.table.forget(inode, count);
     }
 
     fn batch_forget(&self, _ctx: &Context, requests: Vec<(Self::Inode, u64)>) {
+        let _op_t = crate::census::time(crate::census::Op::BatchForget);
         for (inode, count) in requests {
             self.table.forget(inode, count);
         }
@@ -3819,6 +3825,7 @@ impl FileSystem for AgentVfs {
         inode: Self::Inode,
         _handle: Option<Self::Handle>,
     ) -> io::Result<(stat64, Duration)> {
+        let _op_t = crate::census::time(crate::census::Op::Getattr);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         Ok((self.attr_for(&node)?, self.attr_timeout))
     }
@@ -3831,6 +3838,7 @@ impl FileSystem for AgentVfs {
         handle: Option<Self::Handle>,
         valid: SetattrValid,
     ) -> io::Result<(stat64, Duration)> {
+        let _op_t = crate::census::time(crate::census::Op::Setattr);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         if valid.contains(SetattrValid::SIZE) && attr.st_size > MAX_FILE_SIZE as i64 {
             return Err(io_err(libc::EFBIG));
@@ -3952,6 +3960,7 @@ impl FileSystem for AgentVfs {
     }
 
     fn readlink(&self, _ctx: &Context, inode: Self::Inode) -> io::Result<Vec<u8>> {
+        let _op_t = crate::census::time(crate::census::Op::Readlink);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         if node.deleted {
             if let Some(e) = node.deleted_entry {
@@ -3984,6 +3993,7 @@ impl FileSystem for AgentVfs {
         parent: Self::Inode,
         name: &CStr,
     ) -> io::Result<Entry> {
+        let _op_t = crate::census::time(crate::census::Op::Symlink);
         let name_b = name.to_bytes();
         check_name(name_b)?;
         if self.resolve_node(parent, name_b, false).is_ok() {
@@ -4052,6 +4062,7 @@ impl FileSystem for AgentVfs {
         rdev: u32,
         umask: u32,
     ) -> io::Result<Entry> {
+        let _op_t = crate::census::time(crate::census::Op::Mknod);
         let name_b = name.to_bytes();
         check_name(name_b)?;
         if self.resolve_node(inode, name_b, false).is_ok() {
@@ -4126,6 +4137,7 @@ impl FileSystem for AgentVfs {
         mode: u32,
         umask: u32,
     ) -> io::Result<Entry> {
+        let _op_t = crate::census::time(crate::census::Op::Mkdir);
         let name_b = name.to_bytes();
         check_name(name_b)?;
         if self.resolve_node(parent, name_b, false).is_ok() {
@@ -4186,6 +4198,7 @@ impl FileSystem for AgentVfs {
     }
 
     fn unlink(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Unlink);
         let name_b = name.to_bytes();
         check_name(name_b)?;
         let node = self.resolve_node(parent, name_b, false)?;
@@ -4221,6 +4234,7 @@ impl FileSystem for AgentVfs {
     }
 
     fn rmdir(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Rmdir);
         let name_b = name.to_bytes();
         check_name(name_b)?;
         let node = self.resolve_node(parent, name_b, false)?;
@@ -4267,6 +4281,7 @@ impl FileSystem for AgentVfs {
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Rename);
         if flags & libc::RENAME_EXCHANGE != 0 {
             return Err(io_err(libc::ENOSYS));
         }
@@ -4319,6 +4334,7 @@ impl FileSystem for AgentVfs {
         newparent: Self::Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        let _op_t = crate::census::time(crate::census::Op::Link);
         let name_b = newname.to_bytes();
         check_name(name_b)?;
         let src = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
@@ -4391,6 +4407,7 @@ impl FileSystem for AgentVfs {
         flags: u32,
         _fuse_flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        let _op_t = crate::census::time(crate::census::Op::Open);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         if flags as i32 & libc::O_PATH != 0 {
             return Ok((None, OpenOptions::empty(), None));
@@ -4477,6 +4494,7 @@ impl FileSystem for AgentVfs {
         name: &CStr,
         args: CreateIn,
     ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        let _op_t = crate::census::time(crate::census::Op::Create);
         let name_b = name.to_bytes();
         check_name(name_b)?;
         // Probe/retry loop (Phase 14): occupancy resolution and entry
@@ -4645,6 +4663,7 @@ impl FileSystem for AgentVfs {
         _lock_owner: Option<u64>,
         _flags: u32,
     ) -> io::Result<usize> {
+        let _op_t = crate::census::time_sized(crate::census::Op::Read, size as u64);
         if size == 0 {
             return Ok(0);
         }
@@ -4701,6 +4720,7 @@ impl FileSystem for AgentVfs {
         _flags: u32,
         _fuse_flags: u32,
     ) -> io::Result<usize> {
+        let _op_t = crate::census::time_sized(crate::census::Op::Write, size as u64);
         let mut handles = self.handles_lock();
         let fh = handles
             .files
@@ -4767,6 +4787,7 @@ impl FileSystem for AgentVfs {
         handle: Self::Handle,
         _lock_owner: u64,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Flush);
         let mut handles = self.handles_lock();
         let fh = handles
             .files
@@ -4794,6 +4815,7 @@ impl FileSystem for AgentVfs {
         _datasync: bool,
         handle: Self::Handle,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Fsync);
         // Tier 2 (fsync and fdatasync alike): persist the staged buffer
         // (Tier 1 mechanics), then fsync the pack files. The bytes are
         // durable as pack records; the file joins the tree only at the next
@@ -4816,6 +4838,7 @@ impl FileSystem for AgentVfs {
         moffset: u64,
         vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Setupmapping);
         if !self.dax_enabled {
             return Err(io_err(libc::ENOSYS));
         }
@@ -4859,6 +4882,7 @@ impl FileSystem for AgentVfs {
         requests: Vec<RemovemappingOne>,
         vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Removemapping);
         if !self.dax_enabled {
             return Err(io_err(libc::ENOSYS));
         }
@@ -4917,6 +4941,7 @@ impl FileSystem for AgentVfs {
         _flock_release: bool,
         _lock_owner: Option<u64>,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Release);
         let taken = {
             let mut handles = self.handles_lock();
             handles.files.remove(&handle)
@@ -4937,6 +4962,7 @@ impl FileSystem for AgentVfs {
     }
 
     fn statfs(&self, _ctx: &Context, _inode: Self::Inode) -> io::Result<statvfs64> {
+        let _op_t = crate::census::time(crate::census::Op::Statfs);
         // statvfs of the store root (pack layout); faked only where statvfs
         // is meaningless (namemax 255).
         let mut out: statvfs64 = unsafe { std::mem::zeroed() };
@@ -4965,7 +4991,14 @@ impl FileSystem for AgentVfs {
         value: &[u8],
         flags: u32,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Setxattr);
         let name_b = name.to_bytes();
+        // Phase 16 census step-marker channel (armed mode only): the guest
+        // driver pokes begin/end step markers as this xattr on the root —
+        // logged in-band, replied success, never enters the tree.
+        if inode == crate::inode_table::ROOT_ID && crate::census::marker(name_b, value) {
+            return Ok(());
+        }
         if is_reserved_xattr(name_b) {
             return Err(io_err(libc::EPERM));
         }
@@ -5004,6 +5037,7 @@ impl FileSystem for AgentVfs {
         name: &CStr,
         size: u32,
     ) -> io::Result<GetxattrReply> {
+        let _op_t = crate::census::time(crate::census::Op::Getxattr);
         let name_b = name.to_bytes();
         if is_reserved_xattr(name_b) {
             return Err(io_err(libc::ENODATA));
@@ -5053,6 +5087,7 @@ impl FileSystem for AgentVfs {
         inode: Self::Inode,
         size: u32,
     ) -> io::Result<ListxattrReply> {
+        let _op_t = crate::census::time(crate::census::Op::Listxattr);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         let names: Vec<Vec<u8>> = if !node.deleted {
             if let Some(e) = self.wt.lookup(&node.path) {
@@ -5103,6 +5138,7 @@ impl FileSystem for AgentVfs {
     }
 
     fn removexattr(&self, _ctx: &Context, inode: Self::Inode, name: &CStr) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Removexattr);
         let name_b = name.to_bytes();
         if is_reserved_xattr(name_b) {
             return Err(io_err(libc::ENODATA));
@@ -5134,6 +5170,7 @@ impl FileSystem for AgentVfs {
         inode: Self::Inode,
         _flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
+        let _op_t = crate::census::time(crate::census::Op::Opendir);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         if !self.is_dir_node(&node)? {
             return Err(io_err(libc::ENOTDIR));
@@ -5175,6 +5212,7 @@ impl FileSystem for AgentVfs {
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Readdir);
         let handles = self.handles_lock();
         let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
         for (idx, e) in dh.entries.iter().enumerate().skip(offset as usize) {
@@ -5200,6 +5238,7 @@ impl FileSystem for AgentVfs {
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Readdirplus);
         let entries: Vec<(u64, u64, Vec<u8>, u32)> = {
             let handles = self.handles_lock();
             let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
@@ -5263,6 +5302,7 @@ impl FileSystem for AgentVfs {
         _datasync: bool,
         _handle: Self::Handle,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Fsyncdir);
         // WorkingTree mutations are immediate, so directory metadata is
         // already persisted; Tier 2 makes the bytes durable (attrs blocks,
         // blobs) by fsyncing the pack files.
@@ -5276,6 +5316,7 @@ impl FileSystem for AgentVfs {
         _flags: u32,
         handle: Self::Handle,
     ) -> io::Result<()> {
+        let _op_t = crate::census::time(crate::census::Op::Releasedir);
         let taken = {
             let mut handles = self.handles_lock();
             handles.dirs.remove(&handle)

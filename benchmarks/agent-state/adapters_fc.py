@@ -201,6 +201,17 @@ class FcAgentvfsAdapter:
         # queues.
         return int(os.environ.get("AGENTVFS_FC_REQUEST_QUEUES", "1"))
 
+    @staticmethod
+    def _census():
+        # Phase 16 attribution census: arms the daemon/memsnap census
+        # (AGENTVFS_CENSUS_DIR env, <sandbox>/census dir — census-<role>-
+        # <pid>.jsonl streams) and the guest driver's step markers
+        # (ascensus=1 kernel cmdline; guest-init.sh exports
+        # AGENTVFS_CENSUS=1 for replay_driver). Record-only; no behavior
+        # change when off. Default OFF; AGENTVFS_FC_CENSUS=1.
+        v = os.environ.get("AGENTVFS_FC_CENSUS")
+        return v is not None and v not in ("0", "false", "off")
+
     def _fixture_bootstrap(self):
         return self.fixture / ("boot-dax.rafs" if self._dax() else "boot.rafs")
 
@@ -430,6 +441,14 @@ class FcAgentvfsAdapter:
             raise RuntimeError("/dev/userfaultfd not accessible; "
                                "run: sudo chmod 0666 /dev/userfaultfd")
         self.sandbox.mkdir(parents=True, exist_ok=True)
+        if self._census():
+            # Phase 16 census output dir: one global set covers both
+            # spawn paths — _start_nydusd copies dict(os.environ) and
+            # _start_serve inherits it (every later daemon/serve spawn —
+            # rollback respawn, fork children — sees the same value).
+            cdir = self.sandbox / "census"
+            cdir.mkdir(exist_ok=True)
+            os.environ["AGENTVFS_CENSUS_DIR"] = str(cdir)
         if self.restore_mode == "file" and self._hugepages():
             raise RuntimeError("AGENTVFS_FC_HUGEPAGES needs uffd mode: FC cannot "
                                "File-load a hugetlbfs-backed snapshot")
@@ -472,7 +491,11 @@ class FcAgentvfsAdapter:
                 "AGENTVFS_FC_INITRD",
                 str(FIX / ("irfs-dax.cpio.gz" if self._dax() else "irfs.cpio.gz"))),
             "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"
-                         + ("" if self._prefault() else " asprefault=0")})
+                         + ("" if self._prefault() else " asprefault=0")
+                         # Phase 16 census: guest-init.sh greps the cmdline
+                         # and exports AGENTVFS_CENSUS=1 → the driver emits
+                         # begin/end step markers around exec steps
+                         + (" ascensus=1" if self._census() else "")})
         fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
         if self._dax():
             # the FC fork's DAX window: a shared-memory BAR carved into the
@@ -638,6 +661,14 @@ class FcAgentvfsAdapter:
             if src.exists():
                 try:
                     shutil.copy2(src, self.run_dir / "run" / f)
+                except OSError:
+                    pass
+        # Phase 16 census streams: the offline join reads them, and the
+        # sandbox rmtree below would take them with it
+        if self._census():
+            for cj in (self.sandbox / "census").glob("census-*.jsonl"):
+                try:
+                    shutil.copy2(cj, self.run_dir / "run" / cj.name)
                 except OSError:
                     pass
         # serve logs: forensics for the memserve restore path

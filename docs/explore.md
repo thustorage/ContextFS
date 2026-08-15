@@ -659,6 +659,27 @@ parse path; the control channel authenticates and enforces branch isolation.
   (readdirplus, landed) or remove round trips wholesale (block-hybrid,
   parked), plus the mm side. The knob stays for saturated-worker shapes
   (many-vCPU guests, bulk non-DAX copy).
+- **Residual attribution dig — LANDED Phase 16 (2026-08-14); mm suspect
+  refuted in-window, op-count mechanism confirmed, split measured.**
+  Permanent off-by-default census (`AGENTVFS_CENSUS_DIR`): per-opcode
+  count+serve-time timers on all 32 AgentVfs FileSystem methods, uffd
+  fault/fill counters in memserve_fc, 250 ms JSONL sampler, and an
+  in-band step-marker channel (setxattr on the mount root, intercepted
+  before the tree — the §4d guest-clock-lag lesson rules out timestamp
+  joins). gate16 17/17 (op-count oracles, marker isolation, synthetic
+  overhead A/B 12 cs = 12 cs). Dig A (fsdig8 3+3, `out/p16-census-ab`,
+  join `census_join.py`): the pytest step costs **157k FUSE ops**
+  (tight across reps; lookup 25% / flush 14% / getattr 12%), Σ daemon
+  serve ≈ 46% (median) of the ~13.5 s gap vs the §4b null-parity
+  frame, with fsync + opendir ≈ 60% of serve time; **ZERO uffd faults
+  on every exec step, all reps** — the mm suspect is dead for the
+  exec-step budget. The §4b residual is thereby measured end-to-end
+  as op count × per-op cost: ~half inside the daemon (targeted
+  reducers: fsync batching / Phase 4's deferred WRITEBACK_CACHE,
+  opendir path), ~half in vhost-user transport + guest-kernel per-op
+  overhead — the share only wholesale removal (block-hybrid's in-guest
+  cache) cuts. Spec:
+  docs/superpowers/specs/2026-08-14-agentvfs-phase16-residual-attribution-design.md.
 - **Block-hybrid (parked; the shape if §4b's "block-backing variant" ever
   unparks).** Block-backing = expose a virtual block device (virtio-blk/ublk)
   served host-side from the store; the guest mounts ext4/EROFS and does its
@@ -687,7 +708,33 @@ parse path; the control channel authenticates and enforces branch isolation.
   same metadata path without giving up file-granular rollback and was
   MEASURED (Phase 15, §4h): neutral-to-slower on both dig shapes, so the
   in-guest-page-cache removal of metadata round trips is now the ONLY
-  untried structural reducer of that suspect.
+  untried structural reducer of that suspect. 2026-08-14 Phase 16 coda
+  (§4i): the suspect is now MEASURED — 157k ops/pytest step (lookup 25%
+  / flush 14% / getattr 12%), residual = op count × per-op cost, ~half
+  in-daemon (fsync + opendir ≈ 60% of serve time — targeted-reducible
+  without giving up anything) and ~half transport + guest-kernel per-op
+  (only block-hybrid's in-guest cache removes it). The decision point
+  is no longer "does the metadata path matter" but "targeted reducers
+  first (cheap, claim-preserving) vs block-hybrid for the transport
+  half" — and a block-hybrid build can now be sized against a measured
+  ~7 s/step ceiling, not a guess.
+- **Targeted reducers: fsync serve path + opendir snapshot cache —
+  SCOPED Phase 17 (2026-08-15).** The §4i per-op table refined:
+  fsync 388 ops/step (deterministic) @ 6.0→14.2 ms growing across
+  reps (host-I/O-bound signature) + opendir 4.1k @ ~260 µs (tight,
+  pure in-daemon) = 71/77/82% of pytest-step serve; everything else
+  is already slim (lookup 13 µs, flush 0.9 µs). Four items, ordered
+  measure-first: 17-M census stage sub-timers (record-only), 17-F1
+  tmpfs-store decision cell (config-only — splits durability-bound
+  from mechanics-bound), 17-F2 deferred Tier 2 group commit (opt-in;
+  OWNER SIGN-OFF — edits the Phase 4 durability contract), 17-O
+  per-dir opendir snapshot cache (version-keyed invalidation,
+  semantics-preserving). WRITEBACK_CACHE re-examined and
+  evidence-parked (write side: 3320 ops / 6 ms / 1.4 MB per step —
+  nothing to aggregate). Pre-registered ceiling: Σserve 4.8–7.9 →
+  ~1.4 s/step, pytest step → ~16–16.5 s, residual 3.3× → ~2.2×, the
+  remainder being block-hybrid's measured ~7 s/step territory.
+  Spec: docs/superpowers/specs/2026-08-15-agentvfs-phase17-fsync-opendir-reducers-design.md.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -758,6 +805,8 @@ spike (boot / staleness envelope)                [done]
 -> virtio-fs DAX window (13)                     [done — gate13 14/14; §4g recorded, matrix stays non-DAX]
 -> rename-stable identity (14)                   [done — 325/325, gates 2/4/9d]
 -> multi-queue serving (metadata round-trips)    [done — gate15 8/8 + QEMU drain; perf refuted, §4h; default 1]
+-> residual attribution dig (16)                 [done — gate16 17/17; §4i: mm refuted, op-count confirmed, split measured]
+-> targeted reducers: fsync path + opendir cache (17) [scoped — spec 2026-08-15; F1 tmpfs decision cell → F2 deferred-Tier-2 (owner sign-off) / O-cache]
 -> optional: kata
 ```
 

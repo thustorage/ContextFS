@@ -36,6 +36,10 @@ fi
 
 SHAPE=$(sed -n 's/.*asshape=\([a-z]*\).*/\1/p' /proc/cmdline)
 SHAPE=${SHAPE:-linear}
+# Phase 16 census: host asked for step markers (adapters_fc.py ascensus=1)
+if grep -q "ascensus=1" /proc/cmdline; then
+    export AGENTVFS_CENSUS=1
+fi
 ENVNAME=$(cat /opt/agentstate/conda-env-name 2>/dev/null || echo testbed)
 export AGENTSTATE_MIRROR=/mirror
 export AGENTSTATE_CONDA_ENV="/opt/miniconda3/envs/${ENVNAME}/bin"

@@ -839,8 +839,15 @@ fn fc_prefault(
             if !granules.insert(fill.addr) {
                 continue; // a hinted neighbour already filled this granule
             }
-            match fill_granule(uffd, &fill, m, chunks) {
-                Ok(_) => {}
+            let __fill_t = crate::census::mm_timer();
+            let __filled = fill_granule(uffd, &fill, m, chunks);
+            match __filled {
+                Ok(f) => {
+                    __fill_t.done(
+                        f.map(|(p, _)| p).unwrap_or(0),
+                        f.map(|(_, b)| b).unwrap_or(0),
+                    );
+                }
                 Err(e) => {
                     log(&format!("prefault: {e}"));
                     break;
@@ -985,6 +992,7 @@ pub fn serve_fc_listeners(
     opts: &FcServeOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<FcServeStats> {
+    crate::census::init("mm");
     let mut pendings: Vec<Pending> = Vec::new();
     let mut streams: Vec<Stream> = Vec::new();
     let mut done: Vec<StreamStats> = Vec::new();
@@ -1217,6 +1225,7 @@ pub fn serve_fc_listeners(
                     let fill = resolve_fault_granule(&streams[i].regions, manifest, addr)?;
                     total_faults += 1;
                     streams[i].stats.faults += 1;
+                    crate::census::mm_fault();
                     // Every slot of the granule is populated now — mark
                     // them all (zero-hash slots included; fc_prefault
                     // filters those back out).
@@ -1226,9 +1235,13 @@ pub fn serve_fc_listeners(
                             t.mark_linear(s);
                         }
                     }
-                    if let Some((pages, bytes)) =
-                        fill_granule(streams[i].uffd, &fill, manifest, &chunks)?
-                    {
+                    let __fill_t = crate::census::mm_timer();
+                    let __filled = fill_granule(streams[i].uffd, &fill, manifest, &chunks)?;
+                    __fill_t.done(
+                        __filled.map(|(p, _)| p).unwrap_or(0),
+                        __filled.map(|(_, b)| b).unwrap_or(0),
+                    );
+                    if let Some((pages, bytes)) = __filled {
                         streams[i].stats.pages_served += pages;
                         streams[i].stats.bytes_served += bytes;
                         streams[i].stats.extents_served += 1;
@@ -1238,6 +1251,7 @@ pub fn serve_fc_listeners(
                 let fill = resolve_fault_extent(&streams[i].regions, manifest, addr, opts.readahead)?;
                 total_faults += 1;
                 streams[i].stats.faults += 1;
+                crate::census::mm_fault();
                 // Touched bits land at resolution, before the copy attempt
                 // (an EEXIST skip still counts), for every slot of the
                 // extent — a partial copy's tail pages are populated too,
@@ -1248,7 +1262,13 @@ pub fn serve_fc_listeners(
                         t.mark_linear(s);
                     }
                 }
-                if let Some((pages, bytes)) = fill_extent(streams[i].uffd, &fill, manifest, &chunks)? {
+                let __fill_t = crate::census::mm_timer();
+                let __filled = fill_extent(streams[i].uffd, &fill, manifest, &chunks)?;
+                __fill_t.done(
+                    __filled.map(|(p, _)| p).unwrap_or(0),
+                    __filled.map(|(_, b)| b).unwrap_or(0),
+                );
+                if let Some((pages, bytes)) = __filled {
                     streams[i].stats.pages_served += pages;
                     streams[i].stats.bytes_served += bytes;
                     streams[i].stats.extents_served += 1;

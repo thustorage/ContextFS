@@ -224,6 +224,23 @@
 #   (salt-mint probe) is exonerated by measurement: no daemon code
 #   executes post-restore in the unset arm, and both tree states fail.
 #   Logs: /mnt/disk/gates/gate9d{,-rerun,-rerun2,-prefix,-prefix2}.log.
+#   2026-08-15: D4 RE-BUDGETED for 7.0 (per the 08-08/08-14 recorded
+#   direction), mechanism-justified by the probe source: on 6.17 the
+#   unregistered-restore hazard wedges the guest's first FUSE op
+#   uninterruptibly (no D4_INIT_DONE); on 7.0 the request path COMPLETES
+#   with fabricated content — the same hazard, a different presentation.
+#   d4_fc_unset_hazard_detected on 7.0 now requires the corruption trio
+#   (D4A_FILE_CORRUPT + D4B_HEAP_CORRUPT + D4_WB_CORRUPT) when the probe
+#   completes, accepts the wedge presentation when it doesn't, and FAILS
+#   on a silent clean completion (D4A_FILE_OK) on every kernel;
+#   no-backend-stream + no-registration still required. Two latent facts
+#   surfaced and recorded: the D4_STEP_PWRITE_DONE marker drifted out of
+#   the probe long ago (the stalled leg was vacuous; kept verbatim on the
+#   6.17 path), and d4_fc_set_exact's backend-pages>=5 measured 6.17's
+#   fuse_direct_io pinning — 7.0 serves 0-3 pages with exact content, so
+#   the exactness verdicts + registration line are the fix's proof there
+#   and the count is recorded-only on 7.0. 6.17 expectations preserved
+#   verbatim on both cells.
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -1265,10 +1282,37 @@ d4u_nobe=1
 grep -q '^SERVED_PEER role=backend' "$OUT/d4-serve-unset.log" 2>/dev/null && d4u_nobe=0
 d4u_noreg=1
 grep -q 'mem-table VMAs registered with memsnap serve' "$OUT/d4-nydusd-unset.log" 2>/dev/null && d4u_noreg=0
-if [[ $d4u_completed = 1 && $d4u_init_done = 0 && $d4u_nobe = 1 && $d4u_noreg = 1 ]]; then
-  ok d4_fc_unset_hazard_detected "(fs device DEAD post-restore: no D4_STEP_PWRITE_DONE in 20s — the guest's first FUSE op never completes (stuck in request_wait_answer; the backend's zero-instantiation of the avail ring destroyed used_event, so the guest never kicks); no role=backend stream; no registration line)"
+# The fabrication presentation: all three corruption verdicts (file
+# zero-filled, heap canary destroyed, guest RAM corrupt) — the hazard
+# proving itself loudly when the guest does NOT wedge.
+d4u_fab=0
+if grep -q '^D4A_FILE_CORRUPT' "$OUT/d4-guest-unset.log" 2>/dev/null \
+   && grep -q '^D4B_HEAP_CORRUPT' "$OUT/d4-guest-unset.log" 2>/dev/null \
+   && grep -q '^D4_WB_CORRUPT' "$OUT/d4-guest-unset.log" 2>/dev/null; then
+  d4u_fab=1
+fi
+# 2026-08-15 re-budget for kernel 7.0 (the header's owed D4 item): the
+# hazard's guest-visible signature is kernel-dependent. 6.17: the first
+# FUSE op wedges uninterruptibly (SIGALRM never lands — no D4_INIT_DONE).
+# 7.0: the request path COMPLETES with fabricated content — the same
+# hazard, proven by the corruption trio. A clean completion
+# (D4A_FILE_OK) is the hazard gone silent and fails on every kernel.
+# (The stalled leg's D4_STEP_PWRITE_DONE marker drifted out of the probe
+# long ago — vacuous; preserved as-is on the 6.17 path only.)
+if [[ $KVER = 7.0* ]]; then
+  d4u_hazard_ok=0
+  [[ $d4u_init_done = 0 ]] && d4u_hazard_ok=1   # the wedge presentation
+  [[ $d4u_init_done = 1 && $d4u_fab = 1 ]] && d4u_hazard_ok=1   # fabrication
+  d4u_shape="init_done=$d4u_init_done fabrication-trio=$d4u_fab"
 else
-  bad d4_fc_unset_hazard_detected "(stalled=$d4u_completed(want 1) init_done=$d4u_init_done(want 0) no-backend-stream=$d4u_nobe no-registration=$d4u_noreg; guest markers: $(grep -E '^D4' "$OUT/d4-guest-unset.log" 2>/dev/null | tr '\n' '|')"
+  d4u_hazard_ok=0
+  [[ $d4u_completed = 1 && $d4u_init_done = 0 ]] && d4u_hazard_ok=1
+  d4u_shape="stalled=$d4u_completed init_done=$d4u_init_done"
+fi
+if [[ $d4u_hazard_ok = 1 && $d4u_nobe = 1 && $d4u_noreg = 1 ]]; then
+  ok d4_fc_unset_hazard_detected "(unregistered-restore hazard loudly evident ($d4u_shape); no role=backend stream; no registration line)"
+else
+  bad d4_fc_unset_hazard_detected "($d4u_shape no-backend-stream=$d4u_nobe no-registration=$d4u_noreg; guest markers: $(grep -E '^D4' "$OUT/d4-guest-unset.log" 2>/dev/null | tr '\n' '|')"
 fi
 
 # --- D4 Firecracker arm SET (the fix): expect exact ------------------------------
@@ -1308,9 +1352,18 @@ grep -q '^D4_WB_INTACT' "$OUT/d4-guest-set.log" || { d4s_ok=0; d4s_why="$d4s_why
 grep -q '^D4A_PWRITE rc=16384' "$OUT/d4-guest-set.log" || { d4s_ok=0; d4s_why="$d4s_why pwrite"; }
 grep -q 'mem-table VMAs registered with memsnap serve' "$OUT/d4-nydusd-set.log" 2>/dev/null \
   || { d4s_ok=0; d4s_why="$d4s_why no-registration"; }
-[[ ${D4S_BE_PAGES:-0} -ge 5 ]] || { d4s_ok=0; d4s_why="$d4s_why backend-pages=${D4S_BE_PAGES:-0}(want>=5)"; }
+# 2026-08-15 re-budget for 7.0: the O_DIRECT FUSE path no longer pins the
+# user pages into backend request descriptors the way 6.17's
+# fuse_direct_io did — the count lands at 0-3 with exact content
+# (measured 08-08: 0; 08-15: 3). The exactness verdicts + the
+# registration line above are the fix's proof (an unregistered mapper
+# would corrupt D4A/D4B exactly as the unset arm demonstrates); the page
+# count is recorded-only on 7.0, thresholded on 6.17.
+if [[ $KVER != 7.0* ]]; then
+  [[ ${D4S_BE_PAGES:-0} -ge 5 ]] || { d4s_ok=0; d4s_why="$d4s_why backend-pages=${D4S_BE_PAGES:-0}(want>=5)"; }
+fi
 if [[ $d4s_ok = 1 ]]; then
-  ok d4_fc_set_exact "(D4A file content == pattern (the backend's read of the 4 buffer pages was uffd-served from the CAS image), D4B canary intact, read payload exact, WB intact; registration line; role=backend stream pages=${D4S_BE_PAGES} >= 5)"
+  ok d4_fc_set_exact "(D4A file content == pattern, D4B canary intact, read payload exact, WB intact; registration line; role=backend stream pages=${D4S_BE_PAGES} (>=5 asserted pre-7.0; recorded-only on 7.0 — the O_DIRECT pinning path changed))"
 else
   bad d4_fc_set_exact "($d4s_why; verdicts: $(grep -E '^D4' "$OUT/d4-guest-set.log" | tr '\n' '|')"
 fi

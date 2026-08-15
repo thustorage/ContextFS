@@ -798,6 +798,29 @@ parse path; the control channel authenticates and enforces branch isolation.
   round trip on first-touch traffic (metadata locality + batched
   block fetches), which the ~7 s/step ceiling on this workload
   already bakes in.
+- **Block-hybrid comparison arm — SCOPED Phase 19 (2026-08-15;
+  reopens the recorded Track-B non-goal as a MEASURED OPTION, not
+  a direction change — spec under owner review before any build).**
+  New evidence licensing the reopening: every fs-side lever is
+  measured out (§4h mq, §4i census, §4j–k fsync/opendir reducers,
+  §4l guest caching) and the 2.19× residual is first-touch op
+  volume × per-op transport — the cost class only a block
+  transport removes. The erofs-analysis Placement-A blocker is
+  answered by role: the image is a PER-CHECKPOINT DERIVED
+  ARTIFACT (CAS stays source of truth; mutable state never
+  touches the block device), not the live export. Three
+  spike-grade items: 19-S0 tree→ext4 build cost (mke2fs -d; kill
+  bar: full build > 10 s), 19-S1 FC virtio-blk RO attach + stock
+  guest mount with the gate17 listing-hash oracle (the vendored
+  FC fork has the File-backend block device + update_disk_image
+  live-swap hook; no host kernel modules needed), 19-S2 the
+  fsdig8 decision cell — overlayfs lower=/dev/vdb + tmpfs upper
+  (1.4 MB/step writes) vs the §4k 16.2 s config; ship bar:
+  pytest-step median ≤ 10 s (≥70% of the gap to agentenv's
+  7.41) + content oracle. 19-D semantic wiring (upper harvest,
+  image-swap rollback, shared-image fork) is funded only by an
+  S2 ship and gets its own gates.
+  Spec: docs/superpowers/specs/2026-08-15-agentvfs-phase19-block-hybrid-arm-design.md.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -871,6 +894,7 @@ spike (boot / staleness envelope)                [done]
 -> residual attribution dig (16)                 [done — gate16 17/17; §4i: mm refuted, op-count confirmed, split measured]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
+-> block-hybrid comparison arm (19)            [scoped — spec under owner review (reopens Track-B non-goal as a measured option); S0 build-cost / S1 mount-oracle / S2 step-A/B spikes; bar: step ≤ 10 s]
 -> optional: kata
 ```
 

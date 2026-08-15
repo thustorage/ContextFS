@@ -508,7 +508,10 @@ class FcAgentvfsAdapter:
                          # Phase 16 census: guest-init.sh greps the cmdline
                          # and exports AGENTVFS_CENSUS=1 → the driver emits
                          # begin/end step markers around exec steps
-                         + (" ascensus=1" if self._census() else "")})
+                         + (" ascensus=1" if self._census() else "")
+                         # Phase 19-S1 spike: probe-init marker for the
+                         # block-image hash oracle initrd (env-gated)
+                         + (" asprobe=1" if os.environ.get("AGENTVFS_FC_PROBE") else "")})
         fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
         if self._dax():
             # the FC fork's DAX window: a shared-memory BAR carved into the
@@ -519,6 +522,18 @@ class FcAgentvfsAdapter:
             # space; the daemon side rides --request-queues (same value).
             fs_body["num_request_queues"] = self._request_queues()
         self.fc("PUT", "/fs/agentvfs", fs_body)
+        if os.environ.get("AGENTVFS_FC_PROBE_DRIVE"):
+            # Phase 19-S1 spike: a read-only ext4 image as /dev/vda, served
+            # by the vendored fork's File-backend virtio-blk (MMIO). Boot
+            # path only — restore/fork plumbing is 19-D. Default off.
+            # 19-S2 sets AGENTVFS_FC_PROBE_RW=1: the image becomes the
+            # guest's RW workspace root (a RO attach would let busybox
+            # mount silently fall back to read-only).
+            self.fc("PUT", "/drives/probe", {
+                "drive_id": "probe",
+                "path_on_host": os.environ["AGENTVFS_FC_PROBE_DRIVE"],
+                "is_root_device": False,
+                "is_read_only": not os.environ.get("AGENTVFS_FC_PROBE_RW")})
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
         self._glog_tail("ASRUN_BOOT", timeout=180)
         if self.pool_size:

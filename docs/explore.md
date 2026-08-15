@@ -821,6 +821,22 @@ parse path; the control channel authenticates and enforces branch isolation.
   image-swap rollback, shared-image fork) is funded only by an
   S2 ship and gets its own gates.
   Spec: docs/superpowers/specs/2026-08-15-agentvfs-phase19-block-hybrid-arm-design.md.
+  **LANDED 2026-08-15 (§4m): S2 SHIPS — the block transport closes
+  the residual.** S0: full ext4 build 3.6 s warm vs the 10 s kill
+  bar. S1: image content-identical to the virtio-fs serve (52.8k
+  files, 15.7k links, mtimes 0/50; sole delta /lost+found). S2
+  (3+3, out/p19-s2-block-ab): pytest step **7.01 vs 17.33 s
+  median (−60%)** — under the ≤10 s bar and AT the agentenv
+  7.41 / null 8.05 parity frame; whole-run 59.6 vs 72.1 s (the
+  9–12 s checkpoint verbs are RAM-dominated, arm-independent).
+  The §4k/§4l attribution confirmed by removal: first-touch op
+  volume × FUSE round trip was the residual. Caveats: block-arm
+  verbs vacuous (no CAS write-back), no rollback/fork wiring,
+  image build on no verb path — 19-D (semantic wiring + gates)
+  decides whether the arm becomes a mode; **owner decision
+  2026-08-15: PARKED as the recorded comparison point** (the
+  residual question is answered — transport-bound; revisit on a
+  product need).
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -894,7 +910,7 @@ spike (boot / staleness envelope)                [done]
 -> residual attribution dig (16)                 [done — gate16 17/17; §4i: mm refuted, op-count confirmed, split measured]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
--> block-hybrid comparison arm (19)            [scoped — spec under owner review (reopens Track-B non-goal as a measured option); S0 build-cost / S1 mount-oracle / S2 step-A/B spikes; bar: step ≤ 10 s]
+-> block-hybrid comparison arm (19)            [done — §4m: S2 SHIPS (pytest step 7.01 vs 17.33 s, −60%, at the agentenv/null frame); S0/S1 passed; arm PARKED by owner decision — the comparison point is the record; 19-D revisit on product need]
 -> optional: kata
 ```
 

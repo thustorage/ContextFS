@@ -183,3 +183,39 @@ agentvfs-fs — quantifying it is part of the comparison, not a bug).
 - tmpfs-upper memory cost: 1.4 MB/step writes are free, but the
   workload's largest single write (fixture builds?) needs a ceiling
   check — S2's perop.csv store_bytes_delta answers.
+
+## Outcome (landed 2026-08-15; baselines-config.md §4m)
+
+**S2 SHIPS per the pre-registered bar: pytest step 7.01 s median (bar
+≤10 s) vs 17.33 s control = −60%; the 2.19× residual closes to ≈1.0× —
+the block arm lands AT the agentenv 7.41 / null 8.05 parity frame.**
+
+- **S0: PASS** — full tree→ext4 build 3.6 s warm / ~5.0 s cold-ish vs
+  the 10 s kill bar (cp -a 1.0–2.35 s + mke2fs -d 2.6 s; 4 GiB sparse
+  image, 2.6 GiB used; zero xattrs on the tree).
+- **S1: PASS** — the image is content-identical to the virtio-fs serve:
+  METAATTR (modes/sizes/names, 52,831 files), LINKS (15.7k targets) and
+  CONTENT hashes all equal; mtimes 0/50 sampled mismatch; sole delta
+  `/lost+found`. Bring-up fixes: the only block drive binds as vda;
+  busybox find has no -printf; busybox mount's RO fallback is silent
+  (a writability probe now guards it).
+- **S2: SHIP** — `out/p19-s2-block-ab`, 3+3 interleaved, rc clean, 6/6
+  complete both arms. Pytest step 7.01/6.68/6.74 (block) vs
+  16.57/18.80/17.33 (control); whole-run 59.6 vs 72.1 s (−17% — the
+  four 9–12 s checkpoint verbs are RAM-snapshot-dominated, identical
+  across arms). The §4k/§4l attribution is confirmed by removal:
+  first-touch op volume × FUSE round trip was the residual.
+- Caveats (pre-flagged): block-arm verbs are vacuous (no CAS
+  write-back); no rollback/fork wiring; image build on no verb path.
+- v1 dig failure (recorded): with no guest mount of the fs, the store
+  never materializes and `_baseline_full`'s store_dump dies on empty
+  --list — fixed by side-mounting the virtio-fs control plane.
+
+**19-D decision (owner, 2026-08-15): PARKED.** The arm stands as the
+recorded comparison point — the residual question is answered
+(transport-bound; block arm 7.0 s median, at the parity frame). The
+semantic wiring (upper-harvest channel, `update_disk_image` rollback,
+shared-image fork, gates) is not funded; revisit if a product need
+appears. The structural deficit that motivated the original Track-B
+rejection is unchanged: no file-granular restore/branch on a block
+transport.

@@ -750,7 +750,16 @@ parse path; the control channel authenticates and enforces branch isolation.
   the transport + guest-kernel half, block-hybrid's measured ~7
   s/step ceiling. Companion: the phase's proptest seed exposed a
   pre-existing ZERO_HASH inode-id collision (dir/special aliasing);
-  fixed via kind-tagged derivations, regression pinned.
+  fixed via kind-tagged derivations, regression pinned. Combined
+  dig (§4k, combo-ab.sh, out/p17-combo-ab): the stacked number is
+  measured, no longer extrapolated — pytest step 20.07 → 16.20 s,
+  Σserve 5.80 → 2.22 s, residual 2.19× vs agentenv. In-daemon
+  serve is now 12.7% of step wall: the daemon-serve lever is
+  exhausted; the residual is op count (153k/step, unchanged) ×
+  the transport + guest-kernel per-op half. Phase 18 fork: cut op
+  count at the source — guest-side entry/attr cache timeouts (0
+  by policy; a coherence-contract question) or block-hybrid (the
+  in-guest page cache absorbs this op class; ~7 s/step ceiling).
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -822,7 +831,7 @@ spike (boot / staleness envelope)                [done]
 -> rename-stable identity (14)                   [done — 325/325, gates 2/4/9d]
 -> multi-queue serving (metadata round-trips)    [done — gate15 8/8 + QEMU drain; perf refuted, §4h; default 1]
 -> residual attribution dig (16)                 [done — gate16 17/17; §4i: mm refuted, op-count confirmed, split measured]
--> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig]
+-> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> optional: kata
 ```
 

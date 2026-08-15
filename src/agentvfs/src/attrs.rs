@@ -307,13 +307,12 @@ pub fn read_attrs_block(store: &ObjectStore, h: &Hash) -> Result<AttrsBlock> {
 /// re-derives the same id, which is safe: `mark_deleted` retires the old
 /// key from the reverse map, so the new incarnation mints a fresh nodeid
 /// and the old zombie stays reachable by nodeid only.
+///
+/// Implemented as the salt-0, untagged instance of the kind/salt core
+/// below (the empty tag update is a BLAKE3 no-op, so the output is
+/// byte-identical to the original untagged formula).
 pub fn derive_inode_id(content_hash: &Hash, creation_path: &[u8]) -> Hash {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"agentvfs-inode");
-    hasher.update(&content_hash.0);
-    hasher.update(&(creation_path.len() as u32).to_le_bytes());
-    hasher.update(creation_path);
-    Hash(*hasher.finalize().as_bytes())
+    derive_inode_id_kind(b"", content_hash, creation_path, 0)
 }
 
 /// Kind-tagged variant for entries whose content hash is ZERO_HASH
@@ -326,33 +325,64 @@ pub fn derive_inode_id(content_hash: &Hash, creation_path: &[u8]) -> Hash {
 /// synthesis, rename_dir anchors, ingest), so rollback re-synthesis still
 /// re-derives the same id and reuses the surviving node.
 ///
-/// Known remainder (recorded, not fixed here): two SAME-kind ZERO-content
-/// creations at one path with the first renamed away in between still
-/// collide (same deterministic inputs). Closing that needs a non-reverting
-/// mint input (counter/uuid) with its own rollback/re-synthesis trade-offs
-/// — a Phase 14-followup design decision, not a drive-by.
-fn derive_inode_id_kind(kind_tag: &[u8], content_hash: &Hash, creation_path: &[u8]) -> Hash {
+/// Same-kind same-path-after-rename (the recorded remainder, closed by the
+/// Phase 14-followup): two SAME-inputs creations at one path with the
+/// first renamed away in between derive the same base id. The mint sites
+/// now probe the live table before publishing (vfs.rs `collision_free_id`)
+/// and re-derive with `salt` 1,2,… until the id is free; salt 0 is the
+/// untagged-formula-identical base, so every recorded derivation is
+/// byte-identical when no live collision exists. A same-path live hit is
+/// re-synthesis reuse and keeps the base id; a retired (deleted) key is
+/// free, so the documented delete-recreate re-derivation is unchanged.
+fn derive_inode_id_kind(
+    kind_tag: &[u8],
+    content_hash: &Hash,
+    creation_path: &[u8],
+    salt: u64,
+) -> Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"agentvfs-inode");
     hasher.update(kind_tag);
     hasher.update(&content_hash.0);
     hasher.update(&(creation_path.len() as u32).to_le_bytes());
     hasher.update(creation_path);
+    if salt != 0 {
+        // Live-collision re-derivation only: never part of a salt-0 mint.
+        hasher.update(b"salt");
+        hasher.update(&salt.to_le_bytes());
+    }
     Hash(*hasher.finalize().as_bytes())
+}
+
+/// Salted variant: called by vfs mint sites ONLY via the live-collision
+/// probe (`salt` ≥ 1 there; 0 reproduces the base exactly).
+pub fn derive_inode_id_salted(content_hash: &Hash, creation_path: &[u8], salt: u64) -> Hash {
+    derive_inode_id_kind(b"", content_hash, creation_path, salt)
 }
 
 /// Directory mint: every site that creates a Tree entry's inode id
 /// (mkdir, ensure_ancestors, rename_dir anchor, ingest, migration) must
 /// use this one formula — re-synthesis reproducibility depends on it.
 pub fn derive_dir_inode_id(creation_path: &[u8]) -> Hash {
-    derive_inode_id_kind(b"dir", &ZERO_HASH, creation_path)
+    derive_inode_id_kind(b"dir", &ZERO_HASH, creation_path, 0)
+}
+
+/// Salted dir mint (live-collision probe only).
+pub fn derive_dir_inode_id_salted(creation_path: &[u8], salt: u64) -> Hash {
+    derive_inode_id_kind(b"dir", &ZERO_HASH, creation_path, salt)
 }
 
 /// Special-file mint (fifo/chr/blk/socket): tagged by the S_IFMT bits so
 /// same-path specials of different types also differ.
 pub fn derive_special_inode_id(sifmt: u32, creation_path: &[u8]) -> Hash {
     let tag_hash = Hash(*blake3::hash(&sifmt.to_le_bytes()).as_bytes());
-    derive_inode_id_kind(b"special", &tag_hash, creation_path)
+    derive_inode_id_kind(b"special", &tag_hash, creation_path, 0)
+}
+
+/// Salted special mint (live-collision probe only).
+pub fn derive_special_inode_id_salted(sifmt: u32, creation_path: &[u8], salt: u64) -> Hash {
+    let tag_hash = Hash(*blake3::hash(&sifmt.to_le_bytes()).as_bytes());
+    derive_inode_id_kind(b"special", &tag_hash, creation_path, salt)
 }
 
 /// Resolves `entry.attrs` → attrs block → `inode_id`. Returns `Ok(None)`
@@ -445,6 +475,34 @@ mod tests {
         // so identity is invariant under moves by construction
         let other = crate::hash::object_hash(b"blob", b"other");
         assert_ne!(derive_inode_id(&c, b"/a"), derive_inode_id(&other, b"/a"));
+    }
+
+    #[test]
+    /// Phase 14-followup: salt 0 is byte-identical to the base formula for
+    /// every kind wrapper (the empty tag update is a BLAKE3 no-op), and
+    /// salted derivations are deterministic and distinct per salt.
+    fn salted_derivation_zero_matches_base() {
+        let c = crate::hash::object_hash(b"blob", b"data");
+        assert_eq!(derive_inode_id_salted(&c, b"/a", 0), derive_inode_id(&c, b"/a"));
+        assert_eq!(derive_dir_inode_id_salted(b"/a", 0), derive_dir_inode_id(b"/a"));
+        assert_eq!(
+            derive_special_inode_id_salted(libc::S_IFIFO, b"/a", 0),
+            derive_special_inode_id(libc::S_IFIFO, b"/a")
+        );
+        assert_ne!(derive_inode_id_salted(&c, b"/a", 1), derive_inode_id(&c, b"/a"));
+        assert_eq!(
+            derive_inode_id_salted(&c, b"/a", 1),
+            derive_inode_id_salted(&c, b"/a", 1)
+        );
+        assert_ne!(
+            derive_inode_id_salted(&c, b"/a", 1),
+            derive_inode_id_salted(&c, b"/a", 2)
+        );
+        // salts never collide across kind tags either
+        assert_ne!(
+            derive_dir_inode_id_salted(b"/a", 1),
+            derive_special_inode_id_salted(libc::S_IFIFO, b"/a", 1)
+        );
     }
 
     #[test]

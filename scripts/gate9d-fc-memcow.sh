@@ -206,6 +206,24 @@
 #   exposed; fixed by the kind-tagged derivation, not by us — +2
 #   tests/durability.rs deferred-Tier-2 (17-F2) cells, +2 tests/vfs.rs
 #   attrs-memo (17-A) cells).
+#   2026-08-15: r4 pin raised 344 -> 348 (Phase 14-followup — same-kind
+#   same-path-after-rename inode-id collision closed by the salt-on-live-
+#   collision mint probe: +3 tests/vfs.rs regression cells
+#   (rename_same_kind_dir / rename_same_content_file no-identity-alias,
+#   delete_recreate_no_salt_no_alias), +1 attrs.rs salted-derivation
+#   formula test; no existing check touched).
+#   2026-08-15: d4_fc_unset_hazard_detected failed 4/5 full runs today on
+#   this host — 3/3 WITH the Phase 14-followup tree, 1/2 WITHOUT it, so
+#   tree-independent — always the recorded 7.0 signature (stalled=1,
+#   init_done=1, every corruption marker present: the hazard detection is
+#   intact, only the guest progress-vs-teardown calibration moved). One
+#   pre-fix run also failed d4_fc_set_exact (backend-pages=3 want >=5)
+#   with all content verdicts OK — the same calibration class. The
+#   08-14 note's owed re-budget is no longer rare-flaky but frequent on
+#   7.0.0-28; check logic still NOT retconned. The Phase 14-followup
+#   (salt-mint probe) is exonerated by measurement: no daemon code
+#   executes post-restore in the unset arm, and both tree states fail.
+#   Logs: /mnt/disk/gates/gate9d{,-rerun,-rerun2,-prefix,-prefix2}.log.
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -2208,16 +2226,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (344 — 2026-08-15 Phase 17 stamp: +14 stage/cache/id-collision/defer/memo tests; was 330)"
+log "regression r4: cargo test -p agentvfs (348 — 2026-08-15 Phase 14-followup stamp: +4 salt-mint regression/formula tests; was 344)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 344 ]]; then
+if [[ ${r4_total:-0} = 348 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 344 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 348 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

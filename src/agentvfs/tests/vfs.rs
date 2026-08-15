@@ -2575,6 +2575,77 @@ fn rename_special_dir_no_identity_alias() {
     fs.forget(&c, e_d.inode, 1);
 }
 
+#[test]
+/// Regression test (Phase 14-followup), the recorded same-kind remainder:
+/// `mkdir /d; rename /d /c; mkdir /d` derives `derive_dir("/d")` on BOTH
+/// mints — the second create's get_or_alloc would hit the renamed-away
+/// node and alias the two dirs into one identity. The mint probe must
+/// re-derive salted on the different-path live hit.
+fn rename_same_kind_dir_no_identity_alias() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("d"), 0o755, 0).unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("d"), ROOT_ID, &cstr("c"), 0).unwrap();
+    fs.mkdir(&c, ROOT_ID, &cstr("d"), 0o755, 0).unwrap();
+    let e_c = lp(&fs, "/c").unwrap();
+    let e_d = lp(&fs, "/d").unwrap();
+    assert_ne!(
+        e_c.inode, e_d.inode,
+        "the renamed-away dir and its same-path successor must not alias one node"
+    );
+    // Each dir serves its OWN children: a child made in /c must not leak
+    // into /d's listing (the aliasing symptom).
+    fs.mkdir(&c, e_c.inode, &cstr("in-c"), 0o755, 0).unwrap();
+    let c_dents = entry_names(&dir_entries(&fs, "/c").unwrap());
+    let d_dents = entry_names(&dir_entries(&fs, "/d").unwrap());
+    assert!(c_dents.contains(&b"in-c".to_vec()), "/c keeps its child");
+    assert!(!d_dents.contains(&b"in-c".to_vec()), "no leak through the would-be alias");
+    fs.forget(&c, e_c.inode, 1);
+    fs.forget(&c, e_d.inode, 1);
+}
+
+#[test]
+/// Regression test (Phase 14-followup), blob class: create /f with
+/// content H, rename /f /g, create /f with the same H — identical
+/// derivation inputs on both mints; the second must mint salted, and both
+/// files keep serving their own content.
+fn rename_same_content_file_no_identity_alias() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/f", b"same\n").unwrap();
+    fs.rename(&c, ROOT_ID, &cstr("f"), ROOT_ID, &cstr("g"), 0).unwrap();
+    write_file(&fs, "/f", b"same\n").unwrap();
+    let e_g = lp(&fs, "/g").unwrap();
+    let e_f = lp(&fs, "/f").unwrap();
+    assert_ne!(
+        e_g.inode, e_f.inode,
+        "the renamed-away file and its same-content successor must not alias one node"
+    );
+    assert_eq!(read_file(&fs, "/g").unwrap(), b"same\n");
+    assert_eq!(read_file(&fs, "/f").unwrap(), b"same\n");
+    fs.forget(&c, e_g.inode, 1);
+    fs.forget(&c, e_f.inode, 1);
+}
+
+#[test]
+/// Companion invariant: delete-then-recreate at one path with identical
+/// content must NOT salt — mark_deleted retires the key, so the recreate
+/// re-derives the base id (a fresh nodeid; the zombie stays reachable by
+/// nodeid only) exactly as the Phase 14 doc records.
+fn delete_recreate_no_salt_no_alias() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/x", b"v\n").unwrap();
+    let e1 = lp(&fs, "/x").unwrap();
+    fs.unlink(&c, ROOT_ID, &cstr("x")).unwrap();
+    fs.forget(&c, e1.inode, 1);
+    write_file(&fs, "/x", b"v\n").unwrap();
+    let e2 = lp(&fs, "/x").unwrap();
+    assert_eq!(read_file(&fs, "/x").unwrap(), b"v\n");
+    assert_ne!(e1.inode, e2.inode, "the recreate mints a fresh nodeid (retired key, base id)");
+    fs.forget(&c, e2.inode, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Phase 17-A: attrs memo (gate17 C1 cells)
 // ---------------------------------------------------------------------------

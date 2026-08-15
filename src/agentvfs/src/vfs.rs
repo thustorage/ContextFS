@@ -2054,6 +2054,46 @@ impl AgentVfs {
         }
     }
 
+    /// Phase 14-followup: probe a freshly-minted identity for a live
+    /// collision before it is published. The base derivation collides when
+    /// the same inputs were minted before and that first entry was RENAMED
+    /// AWAY (not deleted — deletion retires the key, so the documented
+    /// delete-recreate re-derivation stays exact). A same-path live hit is
+    /// re-synthesis reuse (rollback/ensure_ancestors) and keeps the base
+    /// id; a different-path hit re-derives with salt 1,2,… until free.
+    /// Salt 0 is always tried first, so every recorded derivation is
+    /// byte-identical when no live collision exists. Both overlay key
+    /// variants are probed — a plain mint must not alias a hardlink
+    /// group's shared id either.
+    ///
+    /// Atomicity: create-family callers hold the identity critical section
+    /// across probe → publish → get_or_alloc (their pre-existing shape);
+    /// ensure_ancestors probes unlocked — its publishes are idempotent
+    /// (same inputs, same entry), matching its pre-existing race envelope.
+    ///
+    /// Post-rollback: a committed salted id rides the store and is never
+    /// re-derived; a TRANSIENT salted entry discarded by a rollback may
+    /// re-mint with a different salt — the orphan keeps its old nodeid
+    /// (retired-identity zombie semantics). That trades st_ino stability
+    /// across the swap for never aliasing two live entries.
+    fn collision_free_id(&self, base: Hash, path: &[u8], salted: &dyn Fn(u64) -> Hash) -> Hash {
+        let mut id = base;
+        let mut salt = 0u64;
+        loop {
+            let live = self
+                .table
+                .get_by_key(&NodeKey::Overlay(id))
+                .or_else(|| self.table.get_by_key(&NodeKey::OverlayShared(id)));
+            match live {
+                Some(n) if n.path != path => {
+                    salt += 1;
+                    id = salted(salt);
+                }
+                _ => return id,
+            }
+        }
+    }
+
     /// Chain-completeness at mutation time (Tier 3): the tree serializer
     /// only links directory tree objects for paths present as WorkingTree
     /// entries, so a sparse delta under a base directory (copy-up of
@@ -2099,8 +2139,14 @@ impl AgentVfs {
             // re-synthesis after a rollback re-derives the SAME id (the
             // inputs are frozen: the dir-tagged derivation of the path), so
             // the surviving node is reused and st_ino stays stable across
-            // the swap.
-            block.inode_id = Some(crate::attrs::derive_dir_inode_id(&anc));
+            // the swap. Phase 14-followup: probed for a live collision — a
+            // same-inputs id held at a DIFFERENT path (renamed away) mints
+            // salted instead of aliasing that node.
+            block.inode_id = Some(self.collision_free_id(
+                crate::attrs::derive_dir_inode_id(&anc),
+                &anc,
+                &|s| crate::attrs::derive_dir_inode_id_salted(&anc, s),
+            ));
             let attrs = self.write_attrs_opt(&block)?;
             self.wt.upsert(
                 &anc,
@@ -2530,21 +2576,15 @@ impl AgentVfs {
         // mint time, so the id is invariant under later renames.
         // ZERO_HASH kinds use the type-tagged special formula (the same one
         // mknod and ingest use — one derivation per logical creation).
-        let id = match kind {
+        // Phase 14-followup: this is the BASE id. The live-collision probe
+        // must run inside the identity section (a same-inputs id still held
+        // by a renamed-away node re-derives salted), so the attrs block is
+        // written there with the final id, not here.
+        let base_id = match kind {
             EntryKind::Fifo | EntryKind::Socket | EntryKind::Device => {
                 crate::attrs::derive_special_inode_id(attr.mode & libc::S_IFMT, &node.path)
             }
             _ => crate::attrs::derive_inode_id(&hash, &node.path),
-        };
-        block.inode_id = Some(id);
-        let attrs = self.write_attrs_opt(&block)?;
-        let entry = WtEntry {
-            kind,
-            hash,
-            mode: attr.mode,
-            uid: attr.uid,
-            gid: attr.gid,
-            attrs,
         };
         {
             // Identity critical section (Phase 14): WorkingTree publish +
@@ -2567,6 +2607,26 @@ impl AgentVfs {
             if self.table.get(node.id).map(|n| n.deleted).unwrap_or(true) {
                 return Ok(());
             }
+            let id = self.collision_free_id(base_id, &node.path, &|s| match kind {
+                EntryKind::Fifo | EntryKind::Socket | EntryKind::Device => {
+                    crate::attrs::derive_special_inode_id_salted(
+                        attr.mode & libc::S_IFMT,
+                        &node.path,
+                        s,
+                    )
+                }
+                _ => crate::attrs::derive_inode_id_salted(&hash, &node.path, s),
+            });
+            block.inode_id = Some(id);
+            let attrs = self.write_attrs_opt(&block)?;
+            let entry = WtEntry {
+                kind,
+                hash,
+                mode: attr.mode,
+                uid: attr.uid,
+                gid: attr.gid,
+                attrs,
+            };
             self.wt.upsert(&node.path, entry);
             self.table.set_backing(node.id, Backing::Overlay);
             self.table.rekey(node.id, NodeKey::Overlay(id));
@@ -3732,10 +3792,20 @@ impl AgentVfs {
                     // Tree entries carry ZERO_HASH by construction: mint by
                     // the dir-tagged derivation (same formula mkdir and
                     // ensure_ancestors use, so re-synthesis agrees).
+                    // Phase 14-followup: probed for a live collision (a
+                    // same-inputs id held at another path mints salted).
                     let id = if e.hash == ZERO_HASH {
-                        crate::attrs::derive_dir_inode_id(&to)
+                        self.collision_free_id(
+                            crate::attrs::derive_dir_inode_id(&to),
+                            &to,
+                            &|s| crate::attrs::derive_dir_inode_id_salted(&to, s),
+                        )
                     } else {
-                        crate::attrs::derive_inode_id(&e.hash, &to)
+                        self.collision_free_id(
+                            crate::attrs::derive_inode_id(&e.hash, &to),
+                            &to,
+                            &|s| crate::attrs::derive_inode_id_salted(&e.hash, &to, s),
+                        )
                     };
                     block.inode_id = Some(id);
                     id
@@ -4294,7 +4364,13 @@ impl FileSystem for AgentVfs {
                 .store
                 .write_blob(linkname.to_bytes())
                 .map_err(map_cas)?;
-            let id = crate::attrs::derive_inode_id(&hash, &path);
+            // Phase 14-followup: probed for a live collision (same-target
+            // symlink at a path whose first mint was renamed away).
+            let id = self.collision_free_id(
+                crate::attrs::derive_inode_id(&hash, &path),
+                &path,
+                &|s| crate::attrs::derive_inode_id_salted(&hash, &path, s),
+            );
             let mut block = empty_attrs();
             block.inode_id = Some(id);
             let (sec, nsec) = now_secs();
@@ -4374,12 +4450,21 @@ impl FileSystem for AgentVfs {
                 _ => return Err(io_err(libc::EINVAL)),
             };
             let id = match kind {
-                EntryKind::Blob => crate::attrs::derive_inode_id(&hash, &path),
+                EntryKind::Blob => self.collision_free_id(
+                    crate::attrs::derive_inode_id(&hash, &path),
+                    &path,
+                    &|s| crate::attrs::derive_inode_id_salted(&hash, &path, s),
+                ),
                 // Specials carry ZERO_HASH: the type-tagged derivation keeps
                 // a same-path dir/special (or special/special-of-other-type)
                 // mint from aliasing one identity key (the proptest-found
-                // Phase 14 hole, fixed here).
-                _ => crate::attrs::derive_special_inode_id(mode & libc::S_IFMT, &path),
+                // Phase 14 hole, fixed here). Phase 14-followup: also probed
+                // for a same-kind live collision (renamed-away first mint).
+                _ => self.collision_free_id(
+                    crate::attrs::derive_special_inode_id(mode & libc::S_IFMT, &path),
+                    &path,
+                    &|s| crate::attrs::derive_special_inode_id_salted(mode & libc::S_IFMT, &path, s),
+                ),
             };
             block.inode_id = Some(id);
             let (sec, nsec) = now_secs();
@@ -4450,7 +4535,14 @@ impl FileSystem for AgentVfs {
             if self.rafs_has(&rafs_path) {
                 set_reserved(&mut block, XATTR_OPAQUE, b"");
             }
-            let id = crate::attrs::derive_dir_inode_id(&path);
+            // Phase 14-followup: probed for a live collision — mkdir at a
+            // path whose first same-kind mint was renamed away (mkdir /d;
+            // rename /d /c; mkdir /d) must not alias the surviving node.
+            let id = self.collision_free_id(
+                crate::attrs::derive_dir_inode_id(&path),
+                &path,
+                &|s| crate::attrs::derive_dir_inode_id_salted(&path, s),
+            );
             block.inode_id = Some(id);
             let (sec, nsec) = now_secs();
             set_attrs_mtime(&mut block, sec, nsec);
@@ -4854,7 +4946,14 @@ impl FileSystem for AgentVfs {
                         .inode_id
                         .ok_or_else(|| io_err(libc::EIO))?,
                     _ => {
-                        let id = crate::attrs::derive_inode_id(&hash, &path);
+                        // Phase 14-followup: probed for a live collision
+                        // (same-content create at a path whose first mint
+                        // was renamed away).
+                        let id = self.collision_free_id(
+                            crate::attrs::derive_inode_id(&hash, &path),
+                            &path,
+                            &|s| crate::attrs::derive_inode_id_salted(&hash, &path, s),
+                        );
                         block.inode_id = Some(id);
                         id
                     }

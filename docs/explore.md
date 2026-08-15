@@ -925,21 +925,39 @@ parse path; the control channel authenticates and enforces branch isolation.
     outlier, §4f).
     gate9d r4 re-pinned 348 → 366 across the phase (edits in; stamped
     commits are owner's).
-  - **fs-path touched-set prefetch (candidate, bounded).** Hint machinery
-    exists on the memory path (memserve `prefetch_hints` / thint / Phase 12
-    big-run prefetch); the fs analog warms the cache with the touched-file
-    set at rollback/fork. Bound recorded by §4l: the op floor is
-    first-touch-metadata-bound, so prefetch caps at the data-fetch share.
-    Spike-grade only.
+  - **fs-path touched-set prefetch (REFUTED on paper 2026-08-15 — no
+    spike needed).** The hint machinery exists on the memory path
+    (memserve `prefetch_hints` / thint / Phase 12 big-run prefetch); the
+    fs analog would warm the cache with the touched-file set at
+    rollback/fork. Three independent bounds say it cannot pay: (i) the
+    20-S1/F1 census: read serve is 80–105 ms of the ~16.5 s pytest step
+    (0.5–0.6%) on BOTH arms — zeroing ALL of it (impossible: the FUSE op
+    still crosses) is a 0.6% ceiling, under the §4f floor; (ii) the
+    unselective superset lever already landed and measured marginal —
+    §4e blobcache `prefetch_all`: ~7% fs-step / ~3% wall with a boot CPU
+    tax, opt-in; a touched-set variant narrows the tax, not the ceiling;
+    (iii) §4l: the op floor is first-touch-METADATA-bound, which data
+    prefetch cannot touch. Closed without code.
   - **Compact merged index as roadmap-L0.2 input (candidate, spec input
     only).** overlaybd production data (~16 B/record, <300 KB index for
     >50 GB images) is evidence a merged compact index stays resident at
     depth; feeds the L0.2 open fork (CAS-format spill vs separate on-disk
     structure) and rollback cost over long checkpoint chains. Not a build
     item by itself.
-  - Coroutine concurrency, if ever adopted, belongs at the memserve uffd
-    fault fan-out or cross-host chunk fetch — not the FUSE serve path;
-    needs a fault-concurrency measurement before any design.
+  - Coroutine/thread-pool concurrency — RESOLVED 2026-08-15 (measured
+    out; no build). The FUSE serve path was refuted earlier (§4h mq;
+    serve is 12.7% of wall post-17). The one remaining site, memserve_fc's
+    uffd handler, is serial by construction ("two uffds, one handler" —
+    resolve → chunk read/decode → UFFDIO_COPY per fault on one thread),
+    and the reset-shape census (out/p20-f5-reset-census) sized it:
+    6.3–6.6k faults/restore, ~12 pages/fill, 86 µs mean fill (max
+    0.53 ms), Σfill 543–632 ms per restore against rollback verbs of
+    0.33/0.39/1.26 s — fills largely overlap post-restore compute, and
+    two of three rollback walls already sit at the ~0.40 s agentenv
+    parity frame. A 2–4-thread fill pool (coroutines are overkill at
+    86 µs × 6.5k) caps at ≤0.5 s/restore on this ~270 MB re-touch
+    workload; the ceiling scales with re-touched working set (~7.7 s at
+    4 GiB). NOT FUNDED — revisit if large-memory restores become hot.
   - Security rider: the doc's block-interface attack-surface argument
     (Kata #12203 page-accounting bypass) adds weight to the already-recorded
     threat-model hardening gap (declared, not gated).

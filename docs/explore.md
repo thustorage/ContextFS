@@ -849,6 +849,68 @@ parse path; the control channel authenticates and enforces branch isolation.
 - **Hygiene**: gate11's dormant S3 arm has a latent capture-boundary bug —
   never run gate11 with a mapped-ram-capable `QEMU_BIN`; Gate 12 T1 supersedes
   it.
+- **External technique survey — overlaybd portable wins (2026-08-15).**
+  containerd/overlaybd's sbimg doc surveyed against the measured record here.
+  Transport-level wins are NOT portable — Phase 19 priced and parked them
+  (§4m): block transport / no metadata round-trips is the parked arm;
+  stateless serving and no-copy-up writes are already held at the fs layer
+  (single-file CAS offset records; Gate 8.5 chunked writes); a merged O(1)
+  index is refuted as a suspect (§4i); serve-side coroutine concurrency
+  (PhotonLibOS) is refuted on the FUSE serve path (§4h — serve is 12.7% of
+  wall post-17). Three portable candidates, none funded:
+  - **Seekable compression for the mutable CAS (SCOPED Phase 20,
+    2026-08-15 — pending owner review).** The agentvfs
+    object store keeps raw chunks (no compressor in `src/agentvfs`; test
+    blobcache configs all `compressed:false`). ZFile-style small,
+    independently addressable compressed units would cut the store metric,
+    the dragonfly cross-host fetch bytes (Gates 8/9.5), and mem.pack.
+    DAX tension resolved in the spec: pack records were never per-file
+    DAX-able; §4g's non-DAX matrix is the nydus base side, untouched.
+    lz4/zstd already in Cargo.lock via vendored nydus utils. Identity
+    stays plaintext-keyed; opt-in `version "3\n"` stores, default off.
+    Spikes: 20-S0 ratio/CPU (kill <25% both halves), 20-S1 §4k serve-path
+    A/B (kill on regression past the §4f band), 20-S2 gate9.5/9e wire
+    bytes.
+    Spec: docs/superpowers/specs/2026-08-15-agentvfs-phase20-cas-compression-design.md.
+    **20-S0 LANDED 2026-08-15 (§4n): PASS, not killed** — fs half (real
+    fsdig8 rootfs, 3,010 MB) lz4 −45.0% / zstd-3 −57.4% at 128 KiB units
+    (64 KiB within 0.3 pt → 128 KiB picked); mem half (150 MB real
+    anonymous working set) lz4 −85.0% / zstd-3 −92.0% at 4 KiB units;
+    fallback 9.1% fs / 0% mem; decomp 2.3–6.5 GB/s per core = 6–18× the
+    dig read rate. zstd-3 goes into S1 for both halves.
+    **20-S1 implementation LANDED 2026-08-15 (gated, default off):**
+    `AGENTVFS_STORE_ZSTD` at creation → version "3\n", zstd-3 128 KiB-unit
+    c-records, plaintext-hash identity, encode post-dedup in both write
+    funnels, decode at read_object_from/open_blob/pread_chunk/MemStore/
+    adopt; 361/361 green (incl. kill-during-append recovery cells on both
+    halves). **20-S1 dig LANDED 2026-08-15: PASS, ships gated-off** —
+    pytest step 16.53 vs 16.18 s median (+2.2%, inside §4f); per-
+    checkpoint store delta −74% on real dig RAM (643–737 MB vs
+    2.6–2.8 GB); cost isolated to the c1 baseline dump (+22.2 s, writer-
+    thread-serialized compression; levers: hasher-thread compression or
+    lz4-for-mem); verb latencies + c2–c4 neutral. 20-S2 RE-SCOPED: FS
+    bundle carries compressed bytes free; the mem fetch artifact
+    re-serializes plaintext (fixed-length CHUNK_RECORD_LEN offset
+    arithmetic) — the mem wire win needs an artifact-v2, unfunded.
+    gate9d r4 re-pinned 348 → 361 (edit in; stamped commit is owner's).
+  - **fs-path touched-set prefetch (candidate, bounded).** Hint machinery
+    exists on the memory path (memserve `prefetch_hints` / thint / Phase 12
+    big-run prefetch); the fs analog warms the cache with the touched-file
+    set at rollback/fork. Bound recorded by §4l: the op floor is
+    first-touch-metadata-bound, so prefetch caps at the data-fetch share.
+    Spike-grade only.
+  - **Compact merged index as roadmap-L0.2 input (candidate, spec input
+    only).** overlaybd production data (~16 B/record, <300 KB index for
+    >50 GB images) is evidence a merged compact index stays resident at
+    depth; feeds the L0.2 open fork (CAS-format spill vs separate on-disk
+    structure) and rollback cost over long checkpoint chains. Not a build
+    item by itself.
+  - Coroutine concurrency, if ever adopted, belongs at the memserve uffd
+    fault fan-out or cross-host chunk fetch — not the FUSE serve path;
+    needs a fault-concurrency measurement before any design.
+  - Security rider: the doc's block-interface attack-surface argument
+    (Kata #12203 page-accounting bypass) adds weight to the already-recorded
+    threat-model hardening gap (declared, not gated).
 
 ## Memory-Snapshot Path — Optimization Backlog (2026-08-08; ALL FOUR LANDED 2026-08-08)
 
@@ -911,6 +973,7 @@ spike (boot / staleness envelope)                [done]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
 -> block-hybrid comparison arm (19)            [done — §4m: S2 SHIPS (pytest step 7.01 vs 17.33 s, −60%, at the agentenv/null frame); S0/S1 passed; arm PARKED by owner decision — the comparison point is the record; 19-D revisit on product need]
+-> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem), S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint on real RAM; c1 dump +22 s caveat); S2 re-scoped to artifact-v2, unfunded]
 -> optional: kata
 ```
 

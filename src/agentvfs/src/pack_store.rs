@@ -88,6 +88,10 @@ pub const MEM_PACK_FILE: &str = "mem.pack";
 pub const INDEX_SNAP_FILE: &str = "index.snap";
 pub const MEM_SNAP_FILE: &str = "index-mem.snap";
 pub const PACK_VERSION: &[u8; 2] = b"2\n";
+/// Phase 20: "3\n" = pack layout whose records may use the seekable-
+/// compressed encoding (compress.rs c-tags). Old binaries refuse a "3\n"
+/// store at open via the version check; a "2\n" store never gains c-records.
+pub const PACK_VERSION_COMPRESSED: &[u8; 2] = b"3\n";
 pub const DATA_FILE_MAGIC: &[u8; 8] = b"avpdata1";
 pub const META_FILE_MAGIC: &[u8; 8] = b"avpmeta1";
 pub const MEM_FILE_MAGIC: &[u8; 8] = b"avpmem1\0";
@@ -145,6 +149,10 @@ pub struct PackStore {
     /// None until init_layout completes.
     append: Mutex<Option<AppendState>>,
     read: RwLock<ReadState>,
+    /// Phase 20: this store's records may use the compressed encoding
+    /// (version "3\n"); set from the version file at open, from the
+    /// AGENTVFS_STORE_ZSTD env at creation.
+    compress: std::sync::atomic::AtomicBool,
 }
 
 fn lock_poisoned(name: &str) -> CasError {
@@ -162,6 +170,17 @@ fn checksum8(bytes: &[u8]) -> u64 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&digest.as_bytes()[..8]);
     u64::from_le_bytes(b)
+}
+
+/// Phase 20: parse the store `version` file — Some(compress?) for a
+/// supported pack layout, None for anything else (callers format the
+/// not-a-pack-store error with the root path they have).
+fn version_compress(content: &[u8]) -> Option<bool> {
+    match content {
+        b"2\n" => Some(false),
+        b"3\n" => Some(true),
+        _ => None,
+    }
 }
 
 fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
@@ -797,12 +816,17 @@ fn read_object_from(
             "read object {hex}: truncated tag"
         )));
     }
-    if payload[1..1 + tag_len] != tag[..] {
-        return Err(CasError::Corrupt(format!(
-            "read object {hex}: invalid type tag"
-        )));
+    let stored_tag = &payload[1..1 + tag_len];
+    if stored_tag == tag {
+        return Ok(payload[1 + tag_len..].to_vec());
     }
-    Ok(payload[1 + tag_len..].to_vec())
+    // Phase 20: a c-record transparently decodes to its plaintext object.
+    if crate::compress::plain_tag(stored_tag) == Some(tag) {
+        return crate::compress::decode(&payload[1 + tag_len..]);
+    }
+    Err(CasError::Corrupt(format!(
+        "read object {hex}: invalid type tag"
+    )))
 }
 
 impl PackStore {
@@ -815,6 +839,7 @@ impl PackStore {
                 heads: BTreeMap::new(),
                 data: None,
             }),
+            compress: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -837,15 +862,32 @@ impl PackStore {
             .create_new(true)
             .open(&ver)
         {
-            Ok(mut f) => f.write_all(PACK_VERSION)?,
+            Ok(mut f) => {
+                // Phase 20: a NEW store opts into the compressed encoding
+                // via env at creation; the choice is a store property
+                // (recorded in the version file), never a per-open flag.
+                let compress = std::env::var_os("AGENTVFS_STORE_ZSTD").is_some();
+                f.write_all(if compress {
+                    PACK_VERSION_COMPRESSED
+                } else {
+                    PACK_VERSION
+                })?;
+                self.compress
+                    .store(compress, std::sync::atomic::Ordering::Relaxed);
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let content = std::fs::read(&ver)?;
-                if content != PACK_VERSION {
-                    return Err(CasError::InvalidInput(format!(
-                        "store root '{}' is not a pack-layout store (version: {})",
-                        self.root.display(),
-                        String::from_utf8_lossy(&content[..content.len().min(16)])
-                    )));
+                match version_compress(&content) {
+                    Some(compress) => self
+                        .compress
+                        .store(compress, std::sync::atomic::Ordering::Relaxed),
+                    None => {
+                        return Err(CasError::InvalidInput(format!(
+                            "store root '{}' is not a pack-layout store (version: {})",
+                            self.root.display(),
+                            String::from_utf8_lossy(&content[..content.len().min(16)])
+                        )))
+                    }
                 }
             }
             Err(e) => return Err(e.into()),
@@ -907,12 +949,17 @@ impl PackStore {
     fn init_layout_read_only(&self) -> Result<()> {
         // No create_dir_all, no create: every file must already exist.
         let content = std::fs::read(self.root.join("version"))?;
-        if content != PACK_VERSION {
-            return Err(CasError::InvalidInput(format!(
-                "store root '{}' is not a pack-layout store (version: {})",
-                self.root.display(),
-                String::from_utf8_lossy(&content[..content.len().min(16)])
-            )));
+        match version_compress(&content) {
+            Some(compress) => self
+                .compress
+                .store(compress, std::sync::atomic::Ordering::Relaxed),
+            None => {
+                return Err(CasError::InvalidInput(format!(
+                    "store root '{}' is not a pack-layout store (version: {})",
+                    self.root.display(),
+                    String::from_utf8_lossy(&content[..content.len().min(16)])
+                )))
+            }
         }
         let data = self.open_existing_read_only(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
         let meta = self.open_existing_read_only(META_LOG_FILE, META_FILE_MAGIC)?;
@@ -990,7 +1037,18 @@ impl PackStore {
                 return Ok(());
             }
         }
-        let record = encode_data_record(tag, body)?;
+        // Phase 20: the dedup check runs BEFORE the encoding choice — the
+        // index key is the plaintext hash, so a re-write of content the
+        // store already holds (in either encoding) is a hit, never a
+        // double-store.
+        let record = if self.compress.load(std::sync::atomic::Ordering::Relaxed) {
+            match crate::compress::maybe_encode(tag, body) {
+                Some((ctag, cbody)) => encode_data_record(&ctag, &cbody)?,
+                None => encode_data_record(tag, body)?,
+            }
+        } else {
+            encode_data_record(tag, body)?
+        };
         let record_len = record.len() as u64;
         let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
@@ -1053,6 +1111,40 @@ impl PackStore {
         let (payload_len, tag) = read_record_header(file, &entry)?;
         let body_offset = entry.offset + 9 + tag.len() as u64;
         match tag.as_slice() {
+            b"cblob" => {
+                // Phase 20: decode whole at open; the handle serves preads
+                // from memory (no raw payload offset exists for a c-record).
+                let body_len = payload_len - 1 - tag.len() as u64;
+                let mut cbody = vec![0u8; body_len as usize];
+                file.read_exact_at(&mut cbody, body_offset).map_err(|e| {
+                    CasError::Corrupt(format!("open cblob view: short record: {e}"))
+                })?;
+                let mut plain = crate::compress::decode(&cbody)?;
+                if plain.len() < 8 {
+                    return Err(CasError::Corrupt("open cblob view: short body".into()));
+                }
+                let payload_size =
+                    u64::from_le_bytes(plain[..8].try_into().map_err(|_| {
+                        CasError::Corrupt("open cblob view: length field".into())
+                    })?);
+                if payload_size != plain.len() as u64 - 8 {
+                    return Err(CasError::Corrupt(
+                        "open cblob view: encoded size does not match object".into(),
+                    ));
+                }
+                drop(rd);
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(self.root.join(DATA_PACK_FILE))?;
+                Ok(BlobHandle {
+                    file,
+                    payload_size,
+                    payload_offset: 0,
+                    chunks: None,
+                    decoded: Some(plain.split_off(8)),
+                })
+            }
             b"blob" => {
                 // blob body = le64(len) ‖ payload: length field must fit.
                 if payload_len < 1 + tag.len() as u64 + 8 {
@@ -1083,6 +1175,7 @@ impl PackStore {
                     payload_size,
                     payload_offset,
                     chunks: None,
+                    decoded: None,
                 })
             }
             b"bman" => {
@@ -1132,6 +1225,7 @@ impl PackStore {
                     payload_size: total_len,
                     payload_offset: 0,
                     chunks: Some(chunks),
+                    decoded: None,
                 })
             }
             _ => Err(CasError::Corrupt(
@@ -1154,6 +1248,21 @@ impl PackStore {
         };
         let file = rd.data.as_ref().ok_or_else(not_initialized)?;
         let (payload_len, tag) = read_record_header(file, &entry)?;
+        if tag == b"cchunk" {
+            // Phase 20: read the (small, compressed) record body and decode
+            // only the covering units. The c-record encodes the chunk BODY
+            // (le64(len) ‖ bytes), so content offsets shift by 8 and the
+            // returned length excludes the prefix — the plain path's
+            // contract.
+            let body_len = payload_len - 1 - tag.len() as u64;
+            let body_offset = entry.offset + 9 + tag.len() as u64;
+            let mut cbody = vec![0u8; body_len as usize];
+            file.read_exact_at(&mut cbody, body_offset).map_err(|e| {
+                CasError::Corrupt(format!("pread cchunk {hex}: short record: {e}"))
+            })?;
+            return crate::compress::decode_range(&cbody, offset + 8, buf)
+                .map(|body_plain_len| body_plain_len - 8);
+        }
         if tag != b"chunk" {
             return Err(CasError::Corrupt(format!(
                 "pread chunk {hex}: invalid type tag"
@@ -1200,7 +1309,12 @@ impl PackStore {
         };
         let file = rd.data.as_ref().ok_or_else(not_initialized)?;
         let (_payload_len, tag) = read_record_header(file, &entry)?;
-        Ok(tag)
+        // Phase 20: report the plaintext tag (diagnostics see blob/chunk,
+        // not the storage encoding).
+        Ok(match crate::compress::plain_tag(&tag) {
+            Some(plain) => plain.to_vec(),
+            None => tag,
+        })
     }
 
     pub(crate) fn object_exists(&self, hash: &Hash) -> bool {
@@ -1742,6 +1856,9 @@ pub struct MemStore {
     data: Option<std::fs::File>,
     index: HashMap<Hash, IndexEntry>,
     pending: Vec<Vec<u8>>,
+    /// Phase 20: mirror of the store's version-file compression flag —
+    /// page-chunk records encode compressed when set.
+    compress: bool,
 }
 
 impl MemStore {
@@ -1754,13 +1871,16 @@ impl MemStore {
     /// prefix state, and the scan/harvest covers only the tail past it.
     pub fn open(root: &Path) -> Result<MemStore> {
         let content = std::fs::read(root.join("version"))?;
-        if content != PACK_VERSION {
-            return Err(CasError::InvalidInput(format!(
-                "store root '{}' is not a pack-layout store (version: {})",
-                root.display(),
-                String::from_utf8_lossy(&content[..content.len().min(16)])
-            )));
-        }
+        let compress = match version_compress(&content) {
+            Some(c) => c,
+            None => {
+                return Err(CasError::InvalidInput(format!(
+                    "store root '{}' is not a pack-layout store (version: {})",
+                    root.display(),
+                    String::from_utf8_lossy(&content[..content.len().min(16)])
+                )))
+            }
+        };
         let mem = open_pack_append(root, MEM_PACK_FILE, MEM_FILE_MAGIC)?;
         let meta = open_pack_append(root, META_LOG_FILE, META_FILE_MAGIC)?;
         let data = std::fs::OpenOptions::new()
@@ -1816,6 +1936,7 @@ impl MemStore {
             data,
             index,
             pending: Vec::new(),
+            compress,
         })
     }
 
@@ -1850,7 +1971,16 @@ impl MemStore {
         if self.index.contains_key(&hash) {
             return Ok(hash);
         }
-        let record = encode_data_record(tag, body)?;
+        // Phase 20: same encode point as the FS half — dedup first, then
+        // the encoding choice; identity is the plaintext hash either way.
+        let record = if self.compress {
+            match crate::compress::maybe_encode(tag, body) {
+                Some((ctag, cbody)) => encode_data_record(&ctag, &cbody)?,
+                None => encode_data_record(tag, body)?,
+            }
+        } else {
+            encode_data_record(tag, body)?
+        };
         let record_len = record.len() as u64;
         let offset = self.mem_len;
         if let Err(e) = self.mem.write_all(&record) {

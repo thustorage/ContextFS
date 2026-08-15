@@ -68,6 +68,9 @@ pub struct BlobHandle {
     /// `Some(chunk_hashes)` when the blob is stored as a `b"bman"` manifest
     /// record plus `b"chunk"` records; `None` for a whole `b"blob"` record.
     pub chunks: Option<Vec<Hash>>,
+    /// Phase 20: the decoded plaintext of a `b"cblob"` record — preads serve
+    /// from memory (`payload_offset` is unused); `None` on every other path.
+    pub decoded: Option<Vec<u8>>,
 }
 
 struct TempObjectGuard {
@@ -346,6 +349,20 @@ impl ObjectStore {
     pub fn pread_blob(&self, view: &BlobHandle, offset: u64, buf: &mut [u8]) -> Result<()> {
         match &view.chunks {
             None => {
+                if let Some(decoded) = &view.decoded {
+                    // Phase 20 cblob: memory-slice read, same exact-read
+                    // semantics as the fd pread.
+                    let end = offset + buf.len() as u64;
+                    if end > decoded.len() as u64 {
+                        return Err(CasError::Corrupt(format!(
+                            "pread cblob: range [{offset}, +{}) past payload {}",
+                            buf.len(),
+                            decoded.len()
+                        )));
+                    }
+                    buf.copy_from_slice(&decoded[offset as usize..end as usize]);
+                    return Ok(());
+                }
                 use std::os::unix::fs::FileExt;
                 view.file
                     .read_exact_at(buf, view.payload_offset + offset)?;
@@ -510,6 +527,7 @@ impl ObjectStore {
                 payload_size: total_len,
                 payload_offset: 0,
                 chunks: Some(chunks),
+                decoded: None,
             });
         }
         if &header[0..4] != b"blob" {
@@ -535,6 +553,7 @@ impl ObjectStore {
             payload_size,
             payload_offset: BLOB_PAYLOAD_OFFSET,
             chunks: None,
+            decoded: None,
         })
     }
 

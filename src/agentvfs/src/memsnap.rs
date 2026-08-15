@@ -1490,6 +1490,13 @@ pub fn fetch_snapshot<S: RangeSource>(
 /// pub(crate): Phase 9.7's FetchingChunks adopts its fetch batches with it.
 pub(crate) fn adopt(slice: &[u8], hash: &Hash, want_tag: &[u8], store: &mut MemStore) -> Result<()> {
     let (tag, body) = crate::pack_store::parse_mem_record(slice)?;
+    // Phase 20: a fetched c-record carries compressed bytes (the wire
+    // saving); identity is verified over the DECODED plaintext, then the
+    // local store's own encode point re-encodes it for this store.
+    let (tag, body) = match crate::compress::plain_tag(&tag) {
+        Some(plain) => (plain.to_vec(), crate::compress::decode(&body)?),
+        None => (tag, body),
+    };
     adopt_check(&tag, &body, hash, want_tag)?;
     store.write_record(&tag, &body)?;
     Ok(())

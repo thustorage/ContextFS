@@ -46,6 +46,7 @@ dependencies = [
  "tempfile",
  "vm-memory",
  "xattr",
+ "zstd",
 ]
 
 [[package]]

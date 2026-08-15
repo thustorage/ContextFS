@@ -757,9 +757,47 @@ parse path; the control channel authenticates and enforces branch isolation.
   serve is now 12.7% of step wall: the daemon-serve lever is
   exhausted; the residual is op count (153k/step, unchanged) ×
   the transport + guest-kernel per-op half. Phase 18 fork: cut op
-  count at the source — guest-side entry/attr cache timeouts (0
-  by policy; a coherence-contract question) or block-hybrid (the
-  in-guest page cache absorbs this op class; ~7 s/step ceiling).
+  count at the source — guest-side entry/attr cache timeouts (1 s
+  by default since the v6/v7 record; gate15's "caching 0" was
+  dig-local) or block-hybrid (the in-guest page cache absorbs this
+  op class; ~7 s/step ceiling).
+- **Guest-side cache TTL decision cell — SCOPED Phase 18 (2026-08-15).**
+  The §4k floor attacked at the source: the guest's own dentry/attr
+  caches, held at 1.0 s since the v6/v7 record
+  (`AGENTVFS_FC_FUSE_TIMEOUT` already plumbs boot + restore —
+  config-only, no daemon code, no contract edit, hence no sign-off
+  gate for the dig itself). Cacheable classes ≈ 37% of the 153k
+  ops/step (lookup 38k, getattr 19k, readdirplus in the mix); flush
+  21k and the 361 MB read stream are not cacheable here. 3 arms × 3
+  reps round-robin (TTL 1/30/300 s), census + both Phase 17 reducers
+  on every cell, `ttl-ab.sh` → `out/p18-ttl-ab`. Pre-registered ship
+  bar: −25% pytest-step op count at t300 AND −15% step wall AND
+  clean rc_validation; t30 marks the knee (≥80% of the win at the
+  smaller staleness window). Coherence: safe by construction in the
+  linear shape (the guest self-invalidates its own mutations; a
+  restore replays the same generation the captured caches describe);
+  the rollback/branch staleness window pre-exists at 1.0 s and only
+  scales with TTL — rider: rollback-exercising shapes keep ≤1 s
+  until a notify/post-restore-cache-drop followup. A miss
+  strengthens the block-hybrid case with a measured page-cache
+  ceiling rather than an asserted one. Any default change is a
+  follow-up phase with its own gate (rollback-under-TTL dig +
+  gate14 stash/pop replay at the candidate TTL).
+  Spec: docs/superpowers/specs/2026-08-15-agentvfs-phase18-guest-cache-ttl-design.md.
+  **LANDED 2026-08-15 (§4l): decisive MISS, lever perf-refuted.**
+  t300 vs t1 medians: ops 153.6k → 151.2k (−1.6% vs the −25%
+  bar), lookup −9% the only mover (all >1 s-interval re-access ≤
+  3.4k ops/step), getattr +5% (kernel readdirplus-pick shift),
+  wall −2.4% (§4f noise), rc clean 9/9; t1 cells reproduce the
+  §4k on-arm band. The 153k ops/step are FIRST-TOUCH-dominated —
+  the guest caches have almost no re-access to absorb, at any
+  TTL. Default stays 1.0 s; no gate (nothing ships). The §4k
+  fork resolves: block-hybrid is the remaining structural lever,
+  premise now measured — its page cache also only absorbs
+  re-access, so the win must come from killing the per-op FUSE
+  round trip on first-touch traffic (metadata locality + batched
+  block fetches), which the ~7 s/step ceiling on this workload
+  already bakes in.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — pages reconstructible from the paired fs
   checkpoint; changes what "RAM image" means. The remaining lever on the ~855
@@ -832,6 +870,7 @@ spike (boot / staleness envelope)                [done]
 -> multi-queue serving (metadata round-trips)    [done — gate15 8/8 + QEMU drain; perf refuted, §4h; default 1]
 -> residual attribution dig (16)                 [done — gate16 17/17; §4i: mm refuted, op-count confirmed, split measured]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
+-> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
 -> optional: kata
 ```
 

@@ -1093,24 +1093,44 @@ fn ingest_dirty_dax_scratches(
     dax_maps: &Mutex<BTreeMap<u64, DaxMapRec>>,
     fc_api_sock: Option<&std::path::Path>,
 ) -> io::Result<IngestStats> {
+    /// The fetched-and-attributed state of one tracked pass (Phase 22
+    /// skip/ingest decisions; Phase 23 ranged-splice inputs).
+    struct Tracked {
+        /// node → attributed dirty page count.
+        pages: std::collections::HashMap<u64, u64>,
+        /// node → coalesced dirty spans in FILE-OFFSET space (dax_dirty::
+        /// attribute shifts each page by its covering mapping's foffset) —
+        /// the scratch is flat, so these index it directly regardless of
+        /// how many live writable mappings the node holds.
+        spans: crate::dax_dirty::NodeSpans,
+        /// Window pages under no live writable mapping.
+        unattributed: u64,
+        /// Nodes with a live writable mapping (the airtightness half).
+        live_nodes: Vec<u64>,
+    }
     // Fetch-and-clear BEFORE taking the registry: a socket roundtrip with
     // no locks held. Only worth the trip when a WRITE mapping is live.
-    let tracked: Option<(std::collections::HashMap<u64, u64>, u64, Vec<u64>)> = {
+    let tracked: Option<Tracked> = {
         let any_live = scratch.lock().unwrap().values().any(|r| r.live_write);
         match (any_live, fc_api_sock) {
             (true, Some(sock)) => match crate::dax_dirty::fetch_window_dirty(sock) {
                 Ok(wd) => {
-                    let writable: Vec<(u64, u64, u64)> = {
+                    let writable: Vec<(u64, u64, u64, u64)> = {
                         let maps = dax_maps.lock().unwrap();
                         maps.values()
                             .filter(|r| r.writable)
-                            .map(|r| (r.moffset, r.len, r.node))
+                            .map(|r| (r.moffset, r.len, r.foffset, r.node))
                             .collect()
                     };
-                    let live_nodes: Vec<u64> = writable.iter().map(|(_, _, n)| *n).collect();
-                    let (attr, unattributed) =
+                    let live_nodes: Vec<u64> = writable.iter().map(|(_, _, _, n)| *n).collect();
+                    let (pages, spans, unattributed) =
                         crate::dax_dirty::attribute(&wd.bitmap, wd.window_size, &writable);
-                    Some((attr, unattributed, live_nodes))
+                    Some(Tracked {
+                        pages,
+                        spans,
+                        unattributed,
+                        live_nodes,
+                    })
                 }
                 Err(e) => {
                     warn!("agentvfs: dax-window dirty fetch failed ({e}) — conservative ingest");
@@ -1138,10 +1158,19 @@ fn ingest_dirty_dax_scratches(
             let r = reg.get(&node_id).ok_or_else(|| io_err(libc::EIO))?;
             (r.path.clone(), r.defer_truncate_to)
         };
-        if let Some((attr, unattributed, live_nodes)) = &tracked {
-            let pages = attr.get(&node_id).copied().unwrap_or(0);
+        // Phase 23: the caller-side ranged-splice preconditions (spec §3) —
+        // tracked ∧ v4 store ∧ airtight ∧ no fuse-side mutation ∧ no
+        // deferred truncate. Any number of live writable mappings is fine:
+        // window offsets are disjoint, so every dirty page resolves to
+        // exactly one mapping and attribute has already shifted the spans
+        // into file-offset space. Anything else stays on the whole-file
+        // pass, so `ranged` is None unless ALL hold; the predecessor-
+        // manifest/length checks live in ingest_scratch_node.
+        let mut ranged: Option<Vec<(u64, u64)>> = None;
+        if let Some(t) = &tracked {
+            let pages = t.pages.get(&node_id).copied().unwrap_or(0);
             stats.dirty_pages += pages;
-            let airtight = *unattributed == 0 && live_nodes.contains(&node_id);
+            let airtight = t.unattributed == 0 && t.live_nodes.contains(&node_id);
             let r = reg.get(&node_id).ok_or_else(|| io_err(libc::EIO))?;
             let should = r.fuse_dirty
                 || r.defer_truncate_to.is_some()
@@ -1155,8 +1184,25 @@ fn ingest_dirty_dax_scratches(
                 stats.skipped_clean += 1;
                 continue;
             }
+            if airtight
+                && store.identity_v4()
+                && !r.fuse_dirty
+                && r.defer_truncate_to.is_none()
+            {
+                ranged = Some(t.spans.get(&node_id).cloned().unwrap_or_default());
+            }
         }
-        if let Err(e) = ingest_scratch_node(wt, store, table, ctx, node_id, &rec_path, defer) {
+        let outcome = ingest_scratch_node(
+            wt,
+            store,
+            table,
+            ctx,
+            node_id,
+            &rec_path,
+            defer,
+            ranged.as_deref(),
+        );
+        if let Err(e) = outcome {
             if tracked.is_some() {
                 // The fetch cleared the window bitmap: re-arm every
                 // live-write scratch so the next commit re-ingests
@@ -1169,6 +1215,9 @@ fn ingest_dirty_dax_scratches(
             }
             return Err(e);
         }
+        let (reused, rehashed) = outcome.expect("Err arm returned above");
+        stats.ranged_chunks_reused += reused;
+        stats.ranged_chunks_rehashed += rehashed;
         if let Some(rec) = reg.get_mut(&node_id) {
             rec.dirty = false;
             rec.fuse_dirty = false;
@@ -1192,6 +1241,12 @@ pub struct IngestStats {
     pub tracked: bool,
     /// Dirty window pages attributed to nodes (tracked mode).
     pub dirty_pages: u64,
+    /// Phase 23: clean chunks whose stored hash was reused from the node's
+    /// predecessor manifest by the ranged splice (no read, no hash).
+    pub ranged_chunks_reused: u64,
+    /// Phase 23: chunks intersecting bitmap-dirty spans, re-read and
+    /// re-hashed by the ranged splice.
+    pub ranged_chunks_rehashed: u64,
 }
 
 /// The Phase 21 per-node ingestion body, extracted verbatim for Phase 22:
@@ -1200,6 +1255,15 @@ pub struct IngestStats {
 /// link-group propagation, or by creating a base-only entry. A node gone
 /// from the table, or a path with nowhere to ingest into, discards the
 /// content POSIX-unlinked style.
+///
+/// Phase 23: `ranged_spans` is Some only when every caller-side ranged
+/// precondition held (tracked ∧ v4 store ∧ airtight ∧ not fuse_dirty ∧ no
+/// deferred truncate — see the funnel; the spans are file offsets, valid
+/// for any number of live writable mappings of the node); the chunked arm
+/// then tries the ranged splice before the whole-file pass and reports
+/// `(chunks reused, chunks rehashed)` for the pass stats. Both arms share
+/// the tree update below; its shapes are unchanged.
+#[allow(clippy::too_many_arguments)] // the funnel threads every ingest input
 fn ingest_scratch_node(
     wt: &WorkingTree,
     store: &ObjectStore,
@@ -1208,38 +1272,33 @@ fn ingest_scratch_node(
     node_id: u64,
     rec_path: &std::path::Path,
     defer: Option<u64>,
-) -> io::Result<()> {
+    ranged_spans: Option<&[(u64, u64)]>,
+) -> io::Result<(u64, u64)> {
     let node = table.get(node_id).filter(|n| !n.deleted);
     let Some(node) = node else {
-        return Ok(());
+        return Ok((0, 0));
     };
     let file_len = std::fs::metadata(rec_path)?.len();
     let len = defer.unwrap_or(file_len).min(file_len);
     let file = std::fs::File::open(rec_path)?;
     // Same slicing + manifest shape as copy_up (vfs.rs copy_up).
-    let new_hash = if len <= CHUNK_SIZE as u64 {
+    let (new_hash, reused, rehashed) = if len <= CHUNK_SIZE as u64 {
         let mut data = vec![0u8; len as usize];
         file.read_exact_at(&mut data, 0)?;
-        store.write_blob(&data).map_err(map_cas)?
-    } else {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"blob");
-        hasher.update(&len.to_le_bytes());
-        let mut chunk_hashes = Vec::with_capacity(len.div_ceil(CHUNK_SIZE as u64) as usize);
-        let mut off = 0u64;
-        while off < len {
-            let n = std::cmp::min(CHUNK_SIZE as u64, len - off) as usize;
-            let mut buf = vec![0u8; n];
-            file.read_exact_at(&mut buf, off)?;
-            hasher.update(&buf);
-            chunk_hashes.push(store.write_chunk(&buf).map_err(map_cas)?);
-            off += n as u64;
+        (store.write_blob(&data).map_err(map_cas)?, 0, 0)
+    } else if let Some(spans) = ranged_spans {
+        match ranged_splice(wt, store, &file, &node.path, len, spans)? {
+            Some(spliced) => spliced,
+            // Shape the splice declines (no chunked predecessor, length
+            // changed) — the whole-file pass below is the fallback.
+            None => {
+                let h = ingest_scratch_whole_file(store, &file, len)?;
+                (h, 0, 0)
+            }
         }
-        let blob_hash = Hash(*hasher.finalize().as_bytes());
-        store
-            .write_manifest(len, &chunk_hashes, &blob_hash)
-            .map_err(map_cas)?;
-        blob_hash
+    } else {
+        let h = ingest_scratch_whole_file(store, &file, len)?;
+        (h, 0, 0)
     };
     match wt.lookup_raw(&node.path) {
         Some(e) if e.kind == EntryKind::Blob => {
@@ -1280,7 +1339,97 @@ fn ingest_scratch_node(
             }
         }
     }
-    Ok(())
+    Ok((reused, rehashed))
+}
+
+/// The whole-file chunked pass of `ingest_scratch_node` (Phase 21 shape):
+/// stream the scratch in CHUNK_SIZE slices, one `write_chunk` per slice,
+/// manifest keyed by the store's mode (legacy stream hash on v3, the
+/// manifest-body hash on v4 — `manifest_identity`).
+fn ingest_scratch_whole_file(store: &ObjectStore, file: &std::fs::File, len: u64) -> io::Result<Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"blob");
+    hasher.update(&len.to_le_bytes());
+    let mut chunk_hashes = Vec::with_capacity(len.div_ceil(CHUNK_SIZE as u64) as usize);
+    let mut off = 0u64;
+    while off < len {
+        let n = std::cmp::min(CHUNK_SIZE as u64, len - off) as usize;
+        let mut buf = vec![0u8; n];
+        file.read_exact_at(&mut buf, off)?;
+        hasher.update(&buf);
+        chunk_hashes.push(store.write_chunk(&buf).map_err(map_cas)?);
+        off += n as u64;
+    }
+    let legacy = Hash(*hasher.finalize().as_bytes());
+    let identity = store.manifest_identity(len, &chunk_hashes, legacy);
+    store
+        .write_manifest(len, &chunk_hashes, &identity)
+        .map_err(map_cas)?;
+    Ok(identity)
+}
+
+/// Phase 23 ranged splice: reuse the clean chunks' hashes from the node's
+/// predecessor manifest and re-read/re-hash only the chunks intersecting
+/// the bitmap-dirty `spans` (scratch-file offsets). Returns None when the
+/// shape is not splicable — no tree entry, entry not a chunked manifest
+/// (miss on the `bman` record), or the length changed — and the caller
+/// runs the whole-file pass. Reusing a predecessor hash without an
+/// existence probe is the Phase 8.5 Inherited-chunk invariant minus its
+/// cross-store probe: the manifest is reachable from this branch's own
+/// committed tree, so its chunk records are in this store (or its parent
+/// chain); a restore/adopt edge that resolves the manifest but lacks a
+/// chunk is Corrupt at read time either way — the splice does not widen
+/// that window (chunks precede their manifest in append order).
+fn ranged_splice(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    file: &std::fs::File,
+    path: &[u8],
+    len: u64,
+    spans: &[(u64, u64)],
+) -> io::Result<Option<(Hash, u64, u64)>> {
+    let pred = match wt.lookup_raw(path) {
+        Some(e) if e.kind == EntryKind::Blob => e.hash,
+        _ => return Ok(None),
+    };
+    let view = match store.open_blob(&pred) {
+        Ok(v) => v,
+        Err(CasError::Missing(_)) => return Ok(None),
+        Err(e) => return Err(map_cas(e)),
+    };
+    let pred_chunks = match view.chunks {
+        // Length unchanged is part of the splice contract: an append or a
+        // (non-deferred) truncate re-hashes from the first changed chunk —
+        // the whole-file pass, which is exactly the fallback here.
+        Some(c) if view.payload_size == len => c,
+        _ => return Ok(None),
+    };
+    let mut chunk_hashes = Vec::with_capacity(pred_chunks.len());
+    let (mut reused, mut rehashed) = (0u64, 0u64);
+    for (i, h) in pred_chunks.iter().enumerate() {
+        let cstart = i as u64 * CHUNK_SIZE as u64;
+        let clen = std::cmp::min(CHUNK_SIZE as u64, len - cstart);
+        let dirty = spans
+            .iter()
+            .any(|(off, sl)| *off < cstart + clen && cstart < *off + *sl);
+        let ch = if dirty {
+            let mut buf = vec![0u8; clen as usize];
+            file.read_exact_at(&mut buf, cstart)?;
+            rehashed += 1;
+            store.write_chunk(&buf).map_err(map_cas)?
+        } else {
+            reused += 1;
+            *h
+        };
+        chunk_hashes.push(ch);
+    }
+    // v4-only arm (the caller checked): the spliced chunk list IS the
+    // identity — no content pass.
+    let identity = store.manifest_identity(len, &chunk_hashes, ZERO_HASH);
+    store
+        .write_manifest(len, &chunk_hashes, &identity)
+        .map_err(map_cas)?;
+    Ok(Some((identity, reused, rehashed)))
 }
 
 impl CheckpointHandle {
@@ -2063,6 +2212,27 @@ impl AgentVfs {
         // gate flows already checkpoint pre-capture, making this a no-op
         // there; the force covers the bare-save_state path). Scratch state
         // is not handle state, so the dirty-handle assertion below stands.
+        //
+        // Phase 23 gate23-P2: this path must NEVER fetch the window dirty
+        // bitmap. save_state runs inside FC's synchronous snapshot/create
+        // flow, so a fetch here is a circular wait — the fetch is a
+        // synchronous HTTP callback into the very FC that is synchronously
+        // waiting for this state blob (vmm lock held), broken only by the
+        // 5 s read timeout. And the timeout's conservative fallback would
+        // then filter candidates by the flags alone, MISSING bitmap-only
+        // dirt (flags cleared by a recent tracked commit, mapping still
+        // live — the normal Phase 22/23 state), so the fork resumed from
+        // the snapshot would silently serve pre-write window content (the
+        // DAX window lives outside the RAM image). Instead: re-arm every
+        // live-write scratch dirty and ingest with no socket — the
+        // whole-file pass covers every mapping that could hold uncommitted
+        // window writes (Phase 21's capture-exactness guarantee, at the
+        // recorded cost of whole-file-ingesting live-write scratches).
+        for r in self.dax_scratch.lock().unwrap().values_mut() {
+            if r.live_write {
+                r.dirty = true;
+            }
+        }
         if ingest_dirty_dax_scratches(
             &self.wt,
             &self.store,
@@ -2070,7 +2240,7 @@ impl AgentVfs {
             &self.dax_scratch,
             &self.ingest_ctx,
             &self.dax_maps,
-            self.fc_api_sock.as_deref(),
+            None,
         )?
         .ingested
             > 0
@@ -3083,7 +3253,9 @@ impl AgentVfs {
                 // chunk records + manifest. The whole-file blob hash is
                 // computed inline (pass 1 — the content streams by here, so
                 // no pack-side pass 2 is needed); the hash VALUE equals the
-                // whole-blob path's by construction.
+                // whole-blob path's by construction. Phase 23: on a v4 store
+                // the entry names the manifest-body hash instead (the stream
+                // hash is finalized but does not key the content).
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"blob");
                 hasher.update(&size.to_le_bytes());
@@ -3102,11 +3274,12 @@ impl AgentVfs {
                     chunk_hashes.push(self.store.write_chunk(&buf).map_err(map_cas)?);
                     off += n as u64;
                 }
-                let blob_hash = Hash(*hasher.finalize().as_bytes());
+                let legacy = Hash(*hasher.finalize().as_bytes());
+                let identity = self.store.manifest_identity(size, &chunk_hashes, legacy);
                 self.store
-                    .write_manifest(size, &chunk_hashes, &blob_hash)
+                    .write_manifest(size, &chunk_hashes, &identity)
                     .map_err(map_cas)?;
-                (EntryKind::Blob, blob_hash)
+                (EntryKind::Blob, identity)
             }
         } else if inode.is_symlink() {
             let target = map_rafs!(inode.get_symlink())?;
@@ -3710,9 +3883,13 @@ impl AgentVfs {
         }
         stage.source = None;
         stage.source_len = 0;
-        // Name the content by its whole-file blob hash: pass 2 computes it
-        // streaming over the pack-resident chunks, then the manifest record
-        // is appended keyed by that hash.
+        // Name the content: v3 derives the whole-file blob hash in pass 2
+        // (a full re-read streaming over the pack-resident chunks — that
+        // pass exists ONLY to derive the legacy key), then appends the
+        // manifest keyed by it. Phase 23: on a v4 store the spliced chunk
+        // list IS the key — pass 2 is skipped entirely (the staged commit
+        // drops its full re-read), and the manifest-body hash names the
+        // content.
         let mut hashes = Vec::with_capacity(count as usize);
         for i in 0..count {
             match stage.chunks.get(&i) {
@@ -3720,10 +3897,14 @@ impl AgentVfs {
                 _ => return Err(io_err(libc::EIO)),
             }
         }
-        let blob_hash = self
-            .store
-            .blob_hash_from_chunks(stage.len, &hashes)
-            .map_err(map_cas)?;
+        let blob_hash = if self.store.identity_v4() {
+            self.store
+                .manifest_identity(stage.len, &hashes, ZERO_HASH)
+        } else {
+            self.store
+                .blob_hash_from_chunks(stage.len, &hashes)
+                .map_err(map_cas)?
+        };
         self.store
             .write_manifest(stage.len, &hashes, &blob_hash)
             .map_err(map_cas)?;

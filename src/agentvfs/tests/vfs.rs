@@ -141,6 +141,24 @@ fn mount_at(store: &Path, cache: &Path, branch: &str) -> AgentVfs {
     AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
 }
 
+/// Phase 23: a `mount` on a v4 store — the version file is PRE-SEEDED
+/// before AgentVfs::new (the creation env is not an option: lib tests
+/// share one process, the env would race — the memsnap_fc.rs caveat).
+fn mount_v4(branch: &str) -> (tempfile::TempDir, AgentVfs) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = tmp.path().join("store");
+    std::fs::create_dir_all(&store).expect("mkdir store");
+    std::fs::write(store.join("version"), b"4\n").expect("pre-seed v4 version");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let f = fixture();
+    let json = config_json(&f.blobs, &cache, &store, branch);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    let fs = AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new");
+    (tmp, fs)
+}
+
 // ---------------------------------------------------------------------------
 // ZeroCopyReader/Writer test doubles
 // ---------------------------------------------------------------------------
@@ -2684,4 +2702,58 @@ fn attrs_memo_serves_immutable_and_never_stale() {
     let (st2, _) = fs.getattr(&ctx(), e.inode, None).unwrap();
     assert_eq!(st2.st_mode & 0o777, 0o640, "mutation mints a new block — memo never stale");
     fs.forget(&ctx(), e.inode, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 23 — v4 staged commit drops pass 2 (the whole-file re-read)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn staged_commit_skips_pass2_on_v4_store() {
+    // v3 control: pass 2 exists only to derive the legacy stream hash, and
+    // it costs one pread_chunk per pack-resident chunk — three for a
+    // 2 MiB + 12345 staged write.
+    let (_t, fs) = mount("main");
+    let content = pattern(2 * CHUNK_SIZE + 12345);
+    write_file(&fs, "/f", b"").unwrap();
+    let before = fs.object_store().pread_chunk_call_count_for_test();
+    pwrite(&fs, "/f", &content, 0).unwrap();
+    assert_eq!(
+        fs.object_store().pread_chunk_call_count_for_test() - before,
+        3,
+        "v3 pass 2 re-reads every chunk"
+    );
+    assert_eq!(tree_blob_hash(&fs, "/f"), whole_blob_hash(&content));
+
+    // v4: the spliced chunk list IS the key — a staged commit performs
+    // zero pread_chunk calls, the content reads back identical, and the
+    // entry names the manifest-body hash derived from the chunk list.
+    let (_t4, fs4) = mount_v4("main");
+    write_file(&fs4, "/f", b"").unwrap();
+    let before = fs4.object_store().pread_chunk_call_count_for_test();
+    pwrite(&fs4, "/f", &content, 0).unwrap();
+    assert_eq!(
+        fs4.object_store().pread_chunk_call_count_for_test(),
+        before,
+        "v4 staged commit performs zero pread_chunk calls (pass 2 skipped)"
+    );
+    assert_eq!(read_file(&fs4, "/f").unwrap(), content);
+    let chunks: Vec<agentvfs::Hash> = content
+        .chunks(CHUNK_SIZE)
+        .map(|c| {
+            let mut body = (c.len() as u64).to_le_bytes().to_vec();
+            body.extend_from_slice(c);
+            agentvfs::object_hash(b"chunk", &body)
+        })
+        .collect();
+    let mut body = (content.len() as u64).to_le_bytes().to_vec();
+    body.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for h in &chunks {
+        body.extend_from_slice(&h.0);
+    }
+    assert_eq!(
+        tree_blob_hash(&fs4, "/f"),
+        agentvfs::object_hash(b"bman", &body),
+        "v4 entry names the manifest-body hash"
+    );
 }

@@ -13,8 +13,11 @@ use agentvfs::memsnap::{
     MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, split_firecracker_incremental, FC_BLOCK_NAME};
-use agentvfs::object_store::ObjectStore;
+use agentvfs::ingest::ingest_v2;
+use agentvfs::object_store::{ObjectStore, CHUNK_SIZE};
 use agentvfs::pack_store::MemStore;
+use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
+use agentvfs::working_tree::WorkingTree;
 
 // -- synthetic mem-file builders ----------------------------------------------
 
@@ -876,4 +879,122 @@ fn qemu_stream(root: &Hash) -> Vec<u8> {
     s.extend_from_slice(&7u32.to_be_bytes());
     s.push(0x00); // EOF
     s
+}
+
+// -- Phase 23 §5: mixed-version adoption ---------------------------------------
+
+/// One direction of the Phase 23 §5 adopt cell: a `src_ver` store exports
+/// its cross-host artifact; a `dst_ver` store fetches and adopts it.
+/// Records are key-agnostic on the wire — every record lands under its own
+/// key, the manifest's `fs_root` (a mode-derived FS tree key) crosses
+/// verbatim, and reads stay byte-identical on both sides. Returns the
+/// source's fs_root and the target's own ingest root of the same fixture.
+fn mixed_version_adopt_direction(src_ver: &[u8], dst_ver: &[u8]) -> (Hash, Hash) {
+    // SOURCE: the version file is pre-seeded (the creation env is not an
+    // option — lib tests share one process, the env would race). The FS
+    // half ingests a fixture with a chunked blob, so the fs_root the
+    // manifest carries is a genuine mode-derived tree key.
+    let origin = tempfile::tempdir().expect("tempdir");
+    std::fs::write(origin.path().join("version"), src_ver).expect("seed source version");
+    let src_store = ObjectStore::new_pack(origin.path());
+    src_store.init_layout().expect("source init");
+    let src_dir = origin.path().join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    let big: Vec<u8> = (0..=255u8).cycle().take(CHUNK_SIZE * 2 + 4097).collect();
+    std::fs::write(src_dir.join("big.bin"), &big).expect("write big.bin");
+    let wt = WorkingTree::new();
+    ingest_v2(&src_dir, &src_store, &wt).expect("source ingest");
+    let mut written = Vec::new();
+    let fs_root = serialize_working_tree_v2(&wt, &src_store, &mut written, None)
+        .expect("source serialize");
+    // The source tree's entry resolves and reads back byte-identical.
+    let rwt = WorkingTree::new();
+    rebuild_working_tree(&fs_root, &src_store, &rwt).expect("source rebuild");
+    assert_eq!(
+        src_store.read_blob(&rwt.lookup(b"/big.bin").expect("source entry").hash).unwrap(),
+        big,
+        "source read"
+    );
+
+    // Mem half: a snapshot carrying that fs_root, exported per the source's
+    // OWN mode (compressed source → v2 verbatim-c-record layout, else v1).
+    let path = mem_file(
+        origin.path(),
+        "mem-mv",
+        32,
+        &[(0, 0x11), (3, 0x33), (5, 0x00), (17, 0x77), (31, 0xEE)],
+    );
+    let m = fc_split(origin.path(), &path, fs_root);
+    let mem = MemStore::open(origin.path()).expect("source mem reopen");
+    let mut bytes = Vec::new();
+    export_artifact(&mem, &m, &mut bytes).expect("export");
+    let compressed_src = src_ver == b"3\n" || src_ver == b"5\n";
+    assert_eq!(
+        &bytes[..8] == ARTIFACT_V2_MAGIC,
+        compressed_src,
+        "the artifact layout follows the source store's mode"
+    );
+    std::fs::write(origin.path().join(artifact_name(&m)), &bytes).expect("publish artifact");
+
+    // TARGET: the other version. Fetch + adopt the whole snapshot.
+    let target = tempfile::tempdir().expect("tempdir");
+    std::fs::write(target.path().join("version"), dst_ver).expect("seed target version");
+    let mut tmem = MemStore::open(target.path()).expect("target mem open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: std::cell::Cell::new(0),
+    };
+    let stats = fetch_snapshot(&m, &artifact_name(&m), &src, &mut tmem)
+        .expect("cross-version fetch");
+    assert_eq!(stats.records_fetched, 6, "mman + mtail + 4 chunks adopted");
+
+    // The manifest resolves under its OWN key on the target, and its
+    // fs_root — the source's mode-derived tree key — crossed verbatim.
+    let tm = decode_manifest(&tmem.read_record(MMAN_TAG, &m).expect("adopted mman"))
+        .expect("decode adopted manifest");
+    assert_eq!(tm.fs_root, fs_root, "the tree key crosses versions verbatim");
+
+    // Reads stay byte-identical on the target: join reproduces the mem file.
+    let out = target.path().join("mem-mv.regen");
+    fc_join(target.path(), &m, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("target regen bytes"),
+        std::fs::read(&path).expect("original mem bytes"),
+        "adopted snapshot joins byte-equivalently on the other-version target"
+    );
+
+    // The target FS store's own tree keeps resolving too: the same fixture
+    // ingested under the target's mode reads back the same bytes.
+    drop(tmem); // the mem half is quiescent before the FS half opens
+    let dst_store = ObjectStore::new_pack(target.path());
+    dst_store.init_layout().expect("target init");
+    let wt2 = WorkingTree::new();
+    ingest_v2(&src_dir, &dst_store, &wt2).expect("target ingest");
+    let mut written2 = Vec::new();
+    let dst_root = serialize_working_tree_v2(&wt2, &dst_store, &mut written2, None)
+        .expect("target serialize");
+    let rwt2 = WorkingTree::new();
+    rebuild_working_tree(&dst_root, &dst_store, &rwt2).expect("target rebuild");
+    assert_eq!(
+        dst_store.read_blob(&rwt2.lookup(b"/big.bin").expect("target entry").hash).unwrap(),
+        big,
+        "target read"
+    );
+    (fs_root, dst_root)
+}
+
+#[test]
+fn mixed_version_artifact_adopt_v3_v4_and_back() {
+    // Phase 23 §5: cross-host adoption between different-version stores is
+    // record-verbatim with roots preserved — v3 → v4 and v4 → v3. The
+    // identity change is a tree-entry naming rule; wire records and the
+    // manifest's payload are key-agnostic, so the crossing changes nothing.
+    let (r3_src, r4_dst) = mixed_version_adopt_direction(b"3\n", b"4\n");
+    let (r4_src, r3_dst) = mixed_version_adopt_direction(b"4\n", b"3\n");
+    // Same fixture, so a direction's source root equals the other
+    // direction's target root — identity is stable across the crossing —
+    // while v3 and v4 roots of the fixture differ by design.
+    assert_eq!(r3_src, r3_dst, "the v3 identity is stable across versions");
+    assert_eq!(r4_src, r4_dst, "the v4 identity is stable across versions");
+    assert_ne!(r3_src, r4_src, "v3/v4 roots differ by design");
 }

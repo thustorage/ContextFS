@@ -2,6 +2,17 @@
 //! Requires: C++ oracle built (`cmake --build build --target cas-digest`)
 //! and corpus generated (tests/fixtures/gen_corpus.sh). Paths overridable
 //! via env CAS_DIGEST_CPP.
+//!
+//! Phase 23 audit (spec 2026-08-16 §5): gen_corpus.sh was audited for
+//! files larger than 1 MiB (the chunking threshold — the only content the
+//! v4 manifest identity changes names). It generates NONE: every corpus
+//! file is a one-line text file or empty (c07_10k is 10000 empty files),
+//! so no corpus case exercises the chunked-identity path and the C++
+//! oracle stays v3-default, unchanged. The chunked identity is pinned on
+//! the Rust side by tests/v4_store.rs and tests/pack_conformance.rs
+//! instead; if a > 1 MiB corpus case is ever added, the C++ `cas-digest`
+//! must learn the v4 manifest identity in lockstep and the corpus digest
+//! be re-pinned per mode.
 
 use std::path::PathBuf;
 use std::process::Command;

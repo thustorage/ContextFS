@@ -397,6 +397,8 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
             "dax_skipped_clean": outcome.ingest.skipped_clean,
             "dax_tracked": outcome.ingest.tracked,
             "dax_dirty_pages": outcome.ingest.dirty_pages,
+            "dax_ranged_reused": outcome.ingest.ranged_chunks_reused,
+            "dax_ranged_rehashed": outcome.ingest.ranged_chunks_rehashed,
         })
         .to_string())
     })

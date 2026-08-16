@@ -74,6 +74,29 @@ fn apply_ops(ops_path: &str, store: &ObjectStore, wt: &WorkingTree) {
     }
 }
 
+/// Phase 23 (§5): make the digest self-describing re: identity mode — a
+/// one-line store-mode header derived from the store's own `version` file
+/// (layout + the compression and identity axes). It rides STDERR: the
+/// conformance oracles diff this binary's STDOUT byte-exactly against the
+/// C++ `cas-digest`, which prints no such line, so stdout must stay
+/// untouched.
+fn eprint_store_mode(store_root: &std::path::Path) {
+    let version = std::fs::read(store_root.join("version"))
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    let (layout, compress, identity) = match version.as_str() {
+        "1" => ("dir", "off", "v3"), // the dir backend has no v4 mode
+        "2" => ("pack", "off", "v3"),
+        "3" => ("pack", "on", "v3"),
+        "4" => ("pack", "off", "v4"),
+        "5" => ("pack", "on", "v4"),
+        _ => ("?", "?", "?"),
+    };
+    eprintln!(
+        "cas-digest store mode: version={version} layout={layout} compress={compress} identity={identity}"
+    );
+}
+
 fn dump(wt: &WorkingTree) {
     wt.for_each_including_deleted(&mut |path, e| {
         println!(
@@ -117,6 +140,7 @@ fn main() {
     });
     let store = ObjectStore::new(&store_path);
     store.init_layout().expect("init_layout");
+    eprint_store_mode(&store_path);
     let wt = WorkingTree::new();
 
     if let Some(hex) = rebuild_hex {

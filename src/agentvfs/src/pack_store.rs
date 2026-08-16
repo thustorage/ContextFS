@@ -3,10 +3,13 @@
 //! Phase 8.5 adds two ordinary record tags (the format is tag-agnostic):
 //! `b"chunk"` (body = le64(len) ‖ bytes, deduplicated through the index)
 //! and `b"bman"` (blob manifest: le64(total_len) ‖ count u32 ‖ count × 32B
-//! chunk hashes, indexed under the whole-file blob hash).
+//! chunk hashes, indexed under the whole-file blob hash — or, on v4 stores
+//! (Phase 23), under the manifest body's own hash).
 //!
 //! Layout (`<root>/`):
-//!   version    "2\n" (pack layout; "1\n" is the directory layout)
+//!   version    "2\n".."5\n" (pack layout and mode — compression and the
+//!              Phase 23 v4 chunk-list identity; "1\n" is the directory
+//!              layout, which has no v4 mode)
 //!   data.pack  8-byte magic "avpdata1", then self-framing object records
 //!   mem.pack   8-byte magic "avpmem1\0", then memory-snapshot records (9a)
 //!   meta.log   8-byte magic "avpmeta1", then Index, Head, IndexMem envelopes
@@ -92,6 +95,14 @@ pub const PACK_VERSION: &[u8; 2] = b"2\n";
 /// compressed encoding (compress.rs c-tags). Old binaries refuse a "3\n"
 /// store at open via the version check; a "2\n" store never gains c-records.
 pub const PACK_VERSION_COMPRESSED: &[u8; 2] = b"3\n";
+/// Phase 23: "4\n" = pack layout whose chunked blobs (> 1 MiB) are named by
+/// the manifest-body hash instead of the legacy whole-file stream hash (the
+/// v4 chunk-list identity — what makes the ranged DAX-ingest splice
+/// derivable without a content pass). Old binaries refuse it at open via the
+/// same version check (fail closed on version skew, the Phase 20 precedent).
+pub const PACK_VERSION_V4: &[u8; 2] = b"4\n";
+/// Phase 23: "5\n" = v4 identity AND the seekable-compressed encoding.
+pub const PACK_VERSION_V4_COMPRESSED: &[u8; 2] = b"5\n";
 pub const DATA_FILE_MAGIC: &[u8; 8] = b"avpdata1";
 pub const META_FILE_MAGIC: &[u8; 8] = b"avpmeta1";
 pub const MEM_FILE_MAGIC: &[u8; 8] = b"avpmem1\0";
@@ -186,6 +197,10 @@ pub struct PackStore {
     /// (version "3\n"); set from the version file at open, from the
     /// AGENTVFS_STORE_ZSTD env at creation.
     compress: std::sync::atomic::AtomicBool,
+    /// Phase 23: this store names chunked blobs by the manifest-body hash
+    /// (version "4\n"/"5\n"); set from the version file at open, from the
+    /// AGENTVFS_STORE_V4 env at creation.
+    identity_v4: std::sync::atomic::AtomicBool,
     /// Phase 20-F4: decoded c-chunk bodies (bounded; see DecodeCache).
     decode_cache: Mutex<DecodeCache>,
 }
@@ -207,13 +222,28 @@ fn checksum8(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// Phase 20: parse the store `version` file — Some(compress?) for a
-/// supported pack layout, None for anything else (callers format the
-/// not-a-pack-store error with the root path they have).
-fn version_compress(content: &[u8]) -> Option<bool> {
+/// The two mode axes recorded in the pack `version` file: the record
+/// encoding (Phase 20 compression) and the chunked-blob content identity
+/// (Phase 23 v4). One store, one mode — chosen at creation, read at open,
+/// never a per-open flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackMode {
+    /// Records may use the seekable-compressed encoding (c-tags).
+    pub compress: bool,
+    /// Chunked blobs are named by the manifest-body hash (v4 identity).
+    pub identity_v4: bool,
+}
+
+/// Phase 20/23: parse the store `version` file — Some(mode) for a supported
+/// pack layout, None for anything else (callers format the not-a-pack-store
+/// error with the root path they have; an unknown version is how old
+/// binaries refuse newer stores — fail closed).
+fn version_mode(content: &[u8]) -> Option<PackMode> {
     match content {
-        b"2\n" => Some(false),
-        b"3\n" => Some(true),
+        b"2\n" => Some(PackMode { compress: false, identity_v4: false }),
+        b"3\n" => Some(PackMode { compress: true, identity_v4: false }),
+        b"4\n" => Some(PackMode { compress: false, identity_v4: true }),
+        b"5\n" => Some(PackMode { compress: true, identity_v4: true }),
         _ => None,
     }
 }
@@ -875,12 +905,19 @@ impl PackStore {
                 data: None,
             }),
             compress: std::sync::atomic::AtomicBool::new(false),
+            identity_v4: std::sync::atomic::AtomicBool::new(false),
             decode_cache: Mutex::new(DecodeCache {
                 map: HashMap::new(),
                 order: std::collections::VecDeque::new(),
                 cap: DECODE_CACHE_CAP,
             }),
         }
+    }
+
+    /// Phase 23: whether this store names chunked blobs by the
+    /// manifest-body hash (the version-file property, "4\n"/"5\n").
+    pub(crate) fn identity_v4(&self) -> bool {
+        self.identity_v4.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Create (or validate) the pack layout and run open-path recovery.
@@ -903,24 +940,32 @@ impl PackStore {
             .open(&ver)
         {
             Ok(mut f) => {
-                // Phase 20: a NEW store opts into the compressed encoding
-                // via env at creation; the choice is a store property
-                // (recorded in the version file), never a per-open flag.
+                // Phase 20/23: a NEW store opts into the compressed encoding
+                // and/or the v4 chunk-list identity via env at creation; the
+                // choice is a store property (recorded in the version file),
+                // never a per-open flag.
                 let compress = std::env::var_os("AGENTVFS_STORE_ZSTD").is_some();
-                f.write_all(if compress {
-                    PACK_VERSION_COMPRESSED
-                } else {
-                    PACK_VERSION
+                let v4 = std::env::var_os("AGENTVFS_STORE_V4").is_some();
+                f.write_all(match (compress, v4) {
+                    (false, false) => PACK_VERSION,
+                    (true, false) => PACK_VERSION_COMPRESSED,
+                    (false, true) => PACK_VERSION_V4,
+                    (true, true) => PACK_VERSION_V4_COMPRESSED,
                 })?;
                 self.compress
                     .store(compress, std::sync::atomic::Ordering::Relaxed);
+                self.identity_v4
+                    .store(v4, std::sync::atomic::Ordering::Relaxed);
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let content = std::fs::read(&ver)?;
-                match version_compress(&content) {
-                    Some(compress) => self
-                        .compress
-                        .store(compress, std::sync::atomic::Ordering::Relaxed),
+                match version_mode(&content) {
+                    Some(mode) => {
+                        self.compress
+                            .store(mode.compress, std::sync::atomic::Ordering::Relaxed);
+                        self.identity_v4
+                            .store(mode.identity_v4, std::sync::atomic::Ordering::Relaxed);
+                    }
                     None => {
                         return Err(CasError::InvalidInput(format!(
                             "store root '{}' is not a pack-layout store (version: {})",
@@ -989,10 +1034,13 @@ impl PackStore {
     fn init_layout_read_only(&self) -> Result<()> {
         // No create_dir_all, no create: every file must already exist.
         let content = std::fs::read(self.root.join("version"))?;
-        match version_compress(&content) {
-            Some(compress) => self
-                .compress
-                .store(compress, std::sync::atomic::Ordering::Relaxed),
+        match version_mode(&content) {
+            Some(mode) => {
+                self.compress
+                    .store(mode.compress, std::sync::atomic::Ordering::Relaxed);
+                self.identity_v4
+                    .store(mode.identity_v4, std::sync::atomic::Ordering::Relaxed);
+            }
             None => {
                 return Err(CasError::InvalidInput(format!(
                     "store root '{}' is not a pack-layout store (version: {})",
@@ -1930,8 +1978,10 @@ impl MemStore {
     /// prefix state, and the scan/harvest covers only the tail past it.
     pub fn open(root: &Path) -> Result<MemStore> {
         let content = std::fs::read(root.join("version"))?;
-        let compress = match version_compress(&content) {
-            Some(c) => c,
+        // The mem half only consumes the compression axis — the v4 identity
+        // is a tree-entry naming rule and mem records carry no tree entries.
+        let compress = match version_mode(&content) {
+            Some(mode) => mode.compress,
             None => {
                 return Err(CasError::InvalidInput(format!(
                     "store root '{}' is not a pack-layout store (version: {})",

@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -117,6 +118,9 @@ pub struct ObjectStore {
     /// appending: objects are immutable and content-addressed, so this
     /// store's open-time index snapshot of the parent never goes stale.
     parent: Option<std::sync::Arc<ObjectStore>>,
+    /// Phase 23 test hook: `pread_chunk` calls served — the v4 staged-commit
+    /// assertion (pass 2 skipped) reads the delta across a persist.
+    pread_chunk_calls: AtomicU64,
 }
 
 /// Storage-engine dispatch (spec: Dispatch). `ObjectStore` keeps its name
@@ -139,6 +143,7 @@ impl ObjectStore {
             size_cache: RwLock::new(HashMap::new()),
             backend: Backend::Dir,
             parent: None,
+            pread_chunk_calls: AtomicU64::new(0),
         }
     }
 
@@ -151,6 +156,7 @@ impl ObjectStore {
             size_cache: RwLock::new(HashMap::new()),
             backend: Backend::Pack(Box::new(PackStore::new(root))),
             parent: None,
+            pread_chunk_calls: AtomicU64::new(0),
         }
     }
 
@@ -170,6 +176,7 @@ impl ObjectStore {
             size_cache: RwLock::new(HashMap::new()),
             backend: Backend::Pack(Box::new(PackStore::new(root))),
             parent: Some(std::sync::Arc::new(parent)),
+            pread_chunk_calls: AtomicU64::new(0),
         }
     }
 
@@ -185,6 +192,7 @@ impl ObjectStore {
             size_cache: RwLock::new(HashMap::new()),
             backend: Backend::Pack(Box::new(PackStore::open_read_only(root)?)),
             parent: None,
+            pread_chunk_calls: AtomicU64::new(0),
         })
     }
 
@@ -252,10 +260,14 @@ impl ObjectStore {
             self.write_object(b"blob", &body)
         } else {
             // Phase 8.5: a blob > CHUNK_SIZE is stored as CHUNK_SIZE chunk
-            // records plus a manifest keyed by the whole-file blob hash. The
-            // hash VALUE is identical to the whole-blob path by construction
+            // records plus a manifest. v3 names the content by the whole-file
+            // blob hash — identical to the whole-blob path by construction
             // (blake3 streaming over "blob" || le64(len) || content), so tree
-            // roots and the conformance oracles are unaffected.
+            // roots and the conformance oracles are unaffected. Phase 23: a
+            // v4 store names it by the manifest-body hash instead
+            // (`manifest_identity`); the stream hash is still finalized there
+            // too — it rides past with the content anyway — but does not key
+            // the record.
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"blob");
             hasher.update(&(data.len() as u64).to_le_bytes());
@@ -264,9 +276,10 @@ impl ObjectStore {
                 hasher.update(slice);
                 chunk_hashes.push(self.write_chunk(slice)?);
             }
-            let blob_hash = Hash(*hasher.finalize().as_bytes());
-            self.write_manifest(data.len() as u64, &chunk_hashes, &blob_hash)?;
-            Ok(blob_hash)
+            let legacy = Hash(*hasher.finalize().as_bytes());
+            let identity = self.manifest_identity(data.len() as u64, &chunk_hashes, legacy);
+            self.write_manifest(data.len() as u64, &chunk_hashes, &identity)?;
+            Ok(identity)
         }
     }
 
@@ -285,12 +298,47 @@ impl ObjectStore {
         self.write_object(b"chunk", &body)
     }
 
+    /// Phase 23: does this store name chunked blobs by the manifest-body
+    /// hash (pack version "4\n"/"5\n")? The dir backend has no v4 mode —
+    /// it is the conformance/oracle backend and stays legacy-identity.
+    pub fn identity_v4(&self) -> bool {
+        match &self.backend {
+            Backend::Dir => false,
+            Backend::Pack(p) => p.identity_v4(),
+        }
+    }
+
+    /// The tree-entry content identity for a chunked blob. v3: the legacy
+    /// whole-file stream hash (the caller computes it mid-stream; returned
+    /// as-is). v4: `object_hash(b"bman", manifest_body)` — the exact body
+    /// `write_manifest` appends, hashed under its own tag: derivable from
+    /// the chunk list alone, no content pass (spec 2026-08-16 §2; that is
+    /// what makes the ranged DAX-ingest splice possible).
+    pub fn manifest_identity(
+        &self,
+        total_len: u64,
+        chunk_hashes: &[Hash],
+        legacy_stream_hash: Hash,
+    ) -> Hash {
+        if !self.identity_v4() {
+            return legacy_stream_hash;
+        }
+        let mut body = total_len.to_le_bytes().to_vec();
+        body.extend_from_slice(&(chunk_hashes.len() as u32).to_le_bytes());
+        for h in chunk_hashes {
+            body.extend_from_slice(&h.0);
+        }
+        object_hash(b"bman", &body)
+    }
+
     /// Phase 8.5: append a blob manifest (body = le64(total_len) || count
-    /// u32 || count × 32B chunk hashes). The index entry is keyed by the
-    /// CALLER-SUPPLIED whole-file blob hash
-    /// (`object_hash(b"blob", le64(total_len) || content)`, e.g. from
-    /// `blob_hash_from_chunks`), not by the manifest body's hash — the tree
-    /// names content by its whole-file hash.
+    /// u32 || count × 32B chunk hashes). The index key is mode-dependent
+    /// (Phase 23): on a v4 store the manifest is keyed by the hash of its
+    /// own body — the tree names chunked content by the chunk list, which
+    /// is what lets commit-time ingestion reuse clean chunk hashes without
+    /// re-streaming the file; otherwise the CALLER-SUPPLIED whole-file blob
+    /// hash (`object_hash(b"blob", le64(total_len) || content)`, e.g. from
+    /// `blob_hash_from_chunks`) keys it.
     pub fn write_manifest(
         &self,
         total_len: u64,
@@ -309,7 +357,12 @@ impl ObjectStore {
         for h in chunk_hashes {
             body.extend_from_slice(&h.0);
         }
-        self.write_object_keyed(b"bman", &body, blob_hash)
+        let key = if self.identity_v4() {
+            object_hash(b"bman", &body)
+        } else {
+            *blob_hash
+        };
+        self.write_object_keyed(b"bman", &body, &key)
     }
 
     /// Ranged read within one chunk record; returns the chunk's stored
@@ -317,6 +370,7 @@ impl ObjectStore {
     /// length is `Corrupt`. Layered stores delegate a miss to the parent,
     /// per chunk.
     pub fn pread_chunk(&self, hash: &Hash, offset: u64, buf: &mut [u8]) -> Result<u64> {
+        self.pread_chunk_calls.fetch_add(1, Ordering::Relaxed);
         let own = match &self.backend {
             Backend::Dir => self.pread_chunk_dir(hash, offset, buf),
             Backend::Pack(p) => p.pread_chunk(hash, offset, buf),
@@ -328,6 +382,14 @@ impl ObjectStore {
             },
             other => other,
         }
+    }
+
+    /// Phase 23 test hook: how many `pread_chunk` calls this store has
+    /// served — the v4 staged-commit cell asserts a persist adds none
+    /// (pass 2 of `blob_hash_from_chunks` is the only persist-time reader).
+    #[doc(hidden)]
+    pub fn pread_chunk_call_count_for_test(&self) -> u64 {
+        self.pread_chunk_calls.load(Ordering::Relaxed)
     }
 
     /// The stored length of a chunk record (parent-delegating on a miss).

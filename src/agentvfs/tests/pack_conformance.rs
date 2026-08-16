@@ -1,7 +1,11 @@
 //! Pack backend conformance (spec: Testing/Conformance):
 //!  - ingest the same fixture tree through both backends -> identical root
 //!    hash, and the C++ `cas-digest` oracle agrees (tree hashes are
-//!    storage-layout-independent by construction — tested, not asserted);
+//!    storage-layout-independent by construction — tested, not asserted).
+//!    Phase 23: this dir-vs-pack identical-roots oracle is v3-only by
+//!    construction — the dir backend has no v4 mode, and v3/v4 pack roots
+//!    of the same fixture differ by design (the v4 chunk-list identity;
+//!    see the matrix cell below, spec 2026-08-16 §5);
 //!  - proptest: random op sequences (write/commit/rollback/fork/compact)
 //!    against pack, model-checked against an in-memory oracle.
 //!
@@ -13,8 +17,10 @@ use std::process::Command;
 
 use agentvfs::hash::{hash_to_hex, Hash};
 use agentvfs::ingest::{ingest_v1, ingest_v2};
-use agentvfs::object_store::ObjectStore;
-use agentvfs::tree_serialize::{serialize_working_tree_v1, serialize_working_tree_v2};
+use agentvfs::object_store::{ObjectStore, CHUNK_SIZE};
+use agentvfs::tree_serialize::{
+    rebuild_working_tree, serialize_working_tree_v1, serialize_working_tree_v2,
+};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
 use proptest::prelude::*;
 
@@ -108,6 +114,56 @@ fn dual_backend_root_hash_equality_and_cpp_oracle() {
         root_dir_v2, root_pack_v2,
         "v2 root hashes diverge across backends"
     );
+}
+
+/// Phase 23 (§5): the pack arm matrix gains a v4 cell. v3 and v4 pack
+/// roots of the SAME fixture differ BY DESIGN — the chunked file's entry
+/// names a different key (legacy whole-file stream hash vs manifest-body
+/// hash) — while every byte reads back equal under both roots. The v4
+/// store is pre-seeded via its version file (creation env would race the
+/// other cells — lib tests share one process).
+#[test]
+fn pack_v3_vs_v4_matrix_roots_differ_reads_equal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // A chunked file (> CHUNK_SIZE) — the identity divergence source —
+    // plus a whole-blob file that stays mode-independent in both arms.
+    let big: Vec<u8> = (0..=255u8).cycle().take(CHUNK_SIZE * 2 + 4097).collect();
+    std::fs::write(src.join("big.bin"), &big).unwrap();
+    std::fs::write(src.join("small.txt"), b"mode-independent\n").unwrap();
+
+    let store3 = ObjectStore::new_pack(&tmp.path().join("store-v3"));
+    store3.init_layout().unwrap();
+    let root4 = tmp.path().join("store-v4");
+    std::fs::create_dir_all(&root4).unwrap();
+    std::fs::write(root4.join("version"), b"4\n").unwrap();
+    let store4 = ObjectStore::new_pack(&root4);
+    store4.init_layout().unwrap();
+
+    let root_v3 = ingest_and_serialize(&store3, &src, true);
+    let root_v4 = ingest_and_serialize(&store4, &src, true);
+    assert_ne!(
+        root_v3, root_v4,
+        "v3/v4 roots of the same fixture differ by design (identity change)"
+    );
+
+    // Byte-level read equivalence across the two roots.
+    for (store, root) in [(&store3, &root_v3), (&store4, &root_v4)] {
+        let wt = WorkingTree::new();
+        rebuild_working_tree(root, store, &wt).expect("rebuild");
+        let big_e = wt.lookup(b"/big.bin").expect("big.bin entry");
+        assert_eq!(
+            store.read_blob(&big_e.hash).unwrap(),
+            big,
+            "chunked content reads byte-identical"
+        );
+        let small_e = wt.lookup(b"/small.txt").expect("small.txt entry");
+        assert_eq!(
+            store.read_blob(&small_e.hash).unwrap(),
+            b"mode-independent\n".to_vec()
+        );
+    }
 }
 
 // ---------- proptest: op sequences model-checked against an oracle ----------

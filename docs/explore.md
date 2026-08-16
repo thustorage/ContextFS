@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 22 (condensed revision, 2026-08-16)
+- Status: research sequence complete through Phase 23 (condensed revision, 2026-08-16)
 - Branch baseline: `explore` at `8e4f783`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; full text in git history
 - This file keeps decisions, results, and open items. Evidence chains and per-phase
@@ -717,6 +717,67 @@ parse path; the control channel authenticates and enforces branch isolation.
   proper (the hash-composition/v4 decision above) — the bitmap already
   tells WHICH chunks changed, so funding it is a hash-identity call,
   not a tracking call.
+  Ranged CAS ingestion (v4 chunk-list identity) — LANDED Phase 23
+  (2026-08-16; spec
+  docs/superpowers/specs/2026-08-16-agentvfs-phase23-ranged-ingest-design.md;
+  gate23 22/22; cargo 405/405, house clippy clean). The owner call on
+  the Phase 22 deferral: the tree names chunked content by the
+  MANIFEST-BODY hash (`object_hash(b"bman", le64(total_len) ‖ count u32
+  ‖ count×32B)` — the existing body layout, hashed under its own tag)
+  instead of the whole-file stream hash. The hazmat escape is refuted
+  on paper, no spike needed: the 12-byte "blob"‖le64 prefix leaves
+  every 1 MiB CAS-chunk boundary at input offset ≡ 12 (mod 1024), so
+  no chunk-level stored value is a blake3 subtree CV of the prefixed
+  stream — composition is impossible without re-reading the content at
+  any API level; and the stored chunk hashes are over "chunk"-tagged
+  bodies besides. Store versions "4\n"/"5\n" (v4 / v4+zstd):
+  AGENTVFS_STORE_V4 at creation, mode from the version file at open,
+  old binaries fail closed, dir layout gets no v4 mode. All four
+  chunked write sites derive identity by mode; the Phase 8.5 staged
+  commit's pass-2 re-read of pack-resident chunks is SKIPPED on v4
+  (the chunk list is the key — a second, non-DAX win). The splice:
+  tracked ∧ v4 ∧ airtight ∧ ¬fuse_dirty ∧ no deferred truncate ∧
+  chunked predecessor ⇒ re-read+re-hash only chunks intersecting the
+  bitmap-dirty spans, reuse the rest from the predecessor manifest (no
+  read, no probe — the same-store reachability invariant); copy_up's
+  own chunked path mints the predecessor at the fault, so even the
+  first commit splices (gate23 t3). IngestStats + the checkpoint verb
+  gain dax_ranged_reused/rehashed. Two bugs gate23's first run caught
+  and the fix round closed: (1) the splice's one-live-writable-mapping
+  precondition was unreachable on real guests — a large MAP_SHARED
+  region faults in 2 MiB granules (five write mappings on one file
+  measured); attribute now returns file-offset spans directly (each
+  dirty page → its unique covering mapping → that mapping's foffset
+  shift) and the precondition is gone; (2) save_state's dirty fetch
+  deadlocked against snapshot/create — a synchronous HTTP callback
+  into the FC that is itself synchronously waiting for this state
+  blob (two serialized 5 s read-timeout stalls measured) — and the
+  flag-only conservative fallback then MISSED bitmap-only dirt: the
+  window lives outside the RAM image, so a fork resumed from such a
+  snapshot would silently serve pre-write bytes. save_state now never
+  fetches and re-arms every live-write scratch for the conservative
+  whole-file pass (the Phase 21 snapshot guarantee preserved; a
+  vhost-user-channel dirty query is the recorded unfunded escape).
+  A/B (gate23 ab cell; 256 MiB marked file, 4 KiB bursts, 3+3
+  order-alternated, over-idle walls): v3 whole-file 104–111 ms vs
+  v4-ranged 9–10 ms — SHIP (pre-registered bar ≤ 5% + 5 ms; the v3
+  arm tracked-but-declining pins the version-driven fallback).
+  Content oracles byte-exact through a fresh daemon (the
+  {0,4,8,12,20}-spliced big.bin + {0,1}-spliced plain.bin); rollback
+  under a live mapping and the post-restore splice (255/1) green.
+  Conformance: v3/v4 roots of the same fixture differ by design with
+  byte-level read equivalence; mixed-version artifact adopt v3↔v4
+  pinned verbatim; cas_digest prints a store-mode line on stderr
+  (oracle stdout untouched); the C++ corpus has no >1 MiB case
+  (recorded gap — conformance.rs comment). Re-run contract: gate21
+  16/16 + gate13 14/14 on the v3 default (DAX contract intact, incl.
+  the save_state change on the no-sock path), gate9e 16/16 on the
+  fabric (REGRESS=0; warm_serve_adoption 1.8% under the re-budgeted 5%
+  bar), gate2/gate4 spots on v4 green. gate4 row5 failed once on the
+  first v4 run, then passed on the v4 repeat AND the v3 control — the
+  unlogged-completed-checkpoint race (store head one ref-write ahead
+  of the last flushed log line at kill -9), version-independent,
+  recorded as a flake. r4 pin 380 → 405.
 - **Multi-queue serving (metadata round-trips) — LANDED Phase 15
   (2026-08-14); perf premise REFUTED, default stays 1.** Knobs: nydusd
   `--request-queues N` + FC `num_request_queues` (9c's surface, first
@@ -1134,6 +1195,8 @@ spike (boot / staleness envelope)                [done]
 -> block-hybrid comparison arm (19)            [done — §4m: S2 SHIPS (pytest step 7.01 vs 17.33 s, −60%, at the agentenv/null frame); S0/S1 passed; arm PARKED by owner decision — the comparison point is the record; 19-D revisit on product need]
 -> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem); S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint); F1 hasher-thread lz4 (c1 dump 5.4 vs 10.4 s — 2× faster than uncompressed); F2 artifact-v2 (wire inherits the store ratio); F3 write-heavy dig (content oracle PASS; pytest firmed +1.9%); F4 decoded-chunk cache (readback +14.8%→+8.0%); S2 fabric re-run 2026-08-16 — gate9.5 wire −25.6% cold/−39.8% warm, gate9e −50.1% cold-fetch vs mem.pack −31.2%, both past the 0.8× ship bar; f3 tearing made v2-layout-aware. Verdict: no regression surviving §4f against −61%/−74% store bytes and −15 s/run verb walls; 366/366]
 -> writable DAX (21)                         [done — gate21 16/16 + gate13 14/14 (B4/B5 inverted): mark never lapses, scratch-backed RW mappings, commit-time ingestion, in-place rollback re-materialization, StateBlob v3 writable re-map; base-fallback + attr fixes from the gate's first run; commit +23–31 ms per 1 MiB dirty; 377/377]
+-> exact DAX-window dirty tracking (22)      [done — gate22 10/10: KVM dirty bitmap on the window memslot (fetch-and-clear verb), re-dirty gap closed, grant-only skips exact; 380/380]
+-> ranged CAS ingestion, v4 identity (23)    [done — gate23 22/22: manifest-body-hash identity (store "4\n"/"5\n"), copy_up-minted predecessor makes every commit ranged; A/B SHIPS — 10 ms vs 111 ms over-idle at 256 MiB/4 KiB bursts; save_state never fetches (snapshot deadlock + bitmap-only-dirt loss closed); 405/405]
 -> optional: kata
 ```
 

@@ -9,6 +9,7 @@
 pub mod attrs;
 pub mod census;
 pub mod compress;
+pub mod dax_dirty;
 pub mod error;
 pub mod hash;
 pub mod ingest;

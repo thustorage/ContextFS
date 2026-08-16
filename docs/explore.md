@@ -1,7 +1,7 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 21 (condensed revision, 2026-08-16)
-- Branch baseline: `explore` at `31ff647`
+- Status: research sequence complete through Phase 22 (condensed revision, 2026-08-16)
+- Branch baseline: `explore` at `8e4f783`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; full text in git history
 - This file keeps decisions, results, and open items. Evidence chains and per-phase
   detail live in `docs/superpowers/specs/` (one spec per phase) and the gate
@@ -672,6 +672,51 @@ parse path; the control channel authenticates and enforces branch isolation.
   round-trips: that path's reducers are multi-queue serving (Phase 15 —
   landed, then refuted as a latency reducer by measurement, §4h) and
   the Phase 7.5 readdirplus batching (landed).
+  Exact window dirty tracking (KVM bitmap) — LANDED Phase 22
+  (2026-08-16; gate22 10/10; no spec, design notes here). Closes two
+  Phase 21 weaknesses: the re-dirty gap (a window write through a
+  STILL-LIVE mapping after a commit re-set nothing — such content could
+  miss the next checkpoint until an unrelated FUSE op re-dirtied) and
+  grant-only whole-file ingest. Two findings shaped the design:
+  soft-dirty/pagemap never see KVM guest writes (EPT-side dirty bits —
+  the CRIU-style host trick is dead for a device memslot), so the KVM
+  dirty bitmap on the window memslot is the only correct source; and
+  ranged CAS INGESTION alone saves nothing (dedup already makes clean
+  chunks free — the real cost is the whole-file blob-hash pass, and
+  composing that hash from chunk subtree CVs is blocked by the
+  "blob"||le64(len) prefix shifting BLAKE3 chunk boundaries; the
+  recorded escape if a gate ever shows the hash pass hot: blake3 1.8.5
+  hazmat exposes merge_subtrees_{non_root,root} + left_subtree_len, or
+  a v4 chunk-list entry identity — a conformance call for the owner).
+  What shipped: the FC fork registers the window slot with
+  KVM_MEM_LOG_DIRTY_PAGES and exposes GET /vm/dax-window-dirty
+  (fetch-and-clear KVM_GET_DIRTY_LOG; hex of little-endian u64 words;
+  boot and restore both covered via create_dax_window); the daemon
+  takes "fc_api_sock" in the mount config, fetches once per commit, and
+  attributes pages→nodes through the live writable-mapping registry.
+  Per-scratch decision: ingest on attributed pages || fuse_dirty (new
+  ScratchRec flag — truncate/utimens only; rollback re-materialization
+  is clean by construction) || deferred truncate || (potential dirty ∧
+  ¬airtight); skip otherwise. Airtight = a live writable mapping on the
+  node AND zero unattributed pages window-wide (a mapping removed after
+  a write leaves its pages unattributable — the write-then-close shape
+  stays whole-file by design). Fetch failure = Phase 21 conservative
+  mode; a mid-pass ingest error re-arms every live-write scratch (the
+  fetch cleared the bitmap — evidence re-created, not lost). The
+  checkpoint verb response gains ingested / dax_skipped_clean /
+  dax_tracked / dax_dirty_pages. Gate evidence: T2 attributed ingest
+  (1 page, 27 ms wall), T2B idle-commit skip with a live mapping
+  (12 ms), T3 the gap case ingested with no new grant, T4 the B|C
+  content oracle through a fresh daemon plain mount; gate21 16/16 +
+  gate13 14/14 on the dirty-logging FC (the untracked fallback intact);
+  cargo 380/380, house clippy clean, fork api_server 80/80 + parse
+  test. Perf A/B (throwaway 4×64 MiB fresh-page bursts with a commit
+  between rounds, release FC): 185/208/201/203 ms pre-patch vs
+  168/203/203/198 patched — window-slot dirty logging costs nothing
+  measurable on this host. r4 pin 377 → 380. Deferred: ranged ingestion
+  proper (the hash-composition/v4 decision above) — the bitmap already
+  tells WHICH chunks changed, so funding it is a hash-identity call,
+  not a tracking call.
 - **Multi-queue serving (metadata round-trips) — LANDED Phase 15
   (2026-08-14); perf premise REFUTED, default stays 1.** Knobs: nydusd
   `--request-queues N` + FC `num_request_queues` (9c's surface, first

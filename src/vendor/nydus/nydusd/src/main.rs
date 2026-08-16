@@ -969,11 +969,11 @@ extern "C" fn sig_agentvfs_checkpoint(_sig: std::os::raw::c_int) {
 fn agentvfs_checkpoint() {
     if let Some(handle) = nydus_service::agentvfs_checkpoint_handle() {
         match handle.commit() {
-            Ok((root, objects)) => info!(
+            Ok(outcome) => info!(
                 "agentvfs checkpoint branch={} root={} objects={}",
                 handle.branch(),
-                root,
-                objects
+                outcome.root,
+                outcome.objects
             ),
             Err(e) => error!("agentvfs checkpoint failed: {}", e),
         }

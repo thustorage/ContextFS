@@ -233,6 +233,8 @@
 #   v2-blob compat, no-scratch decline), +3 fix-round cells (base-only
 #   rollback, mixed restore, re-dirty create); 3 v1 write-hole tests
 #   updated in place to the writable contract).
+#   2026-08-16: r4 pin raised 377 -> 380 (Phase 22 DAX dirty tracking —
+#   +3 dax_dirty.rs cells: hex decode, page attribution, empty bitmap).
 #   2026-08-15: d4_fc_unset_hazard_detected failed 4/5 full runs today on
 #   this host — 3/3 WITH the Phase 14-followup tree, 1/2 WITHOUT it, so
 #   tree-independent — always the recorded 7.0 signature (stalled=1,
@@ -2300,16 +2302,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (377 — 2026-08-16 Phase 21 stamp: +8 writable-DAX cells, +3 base-fallback fix cells; was 366)"
+log "regression r4: cargo test -p agentvfs (380 — 2026-08-16 Phase 22 stamp: +3 dax_dirty cells; was 377)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 377 ]]; then
+if [[ ${r4_total:-0} = 380 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 377 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 380 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

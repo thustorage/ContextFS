@@ -636,8 +636,8 @@ fn branch_create_select_and_status() {
     // The checkpoint handle (auto-thread / signal-hook path) follows select.
     let handle = fs.checkpoint_handle();
     assert_eq!(handle.branch(), "exp");
-    let (root, _) = handle.commit().expect("handle commit");
-    assert_eq!(read_ref(&fs, "exp"), Some(root));
+    let outcome = handle.commit().expect("handle commit");
+    assert_eq!(read_ref(&fs, "exp"), Some(outcome.root));
     assert_eq!(read_ref(&fs, "main"), Some(r2));
 
     // Restart on the selected branch reads its own state.

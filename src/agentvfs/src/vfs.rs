@@ -142,6 +142,14 @@ pub struct AgentVfsMountConfig {
     /// fatal to the install flow rather than a loud no-op.
     #[serde(default)]
     pub dax_exclude_prefixes: Vec<String>,
+    /// Phase 22: Firecracker API socket path for the fork's
+    /// `GET /vm/dax-window-dirty` verb (KVM dirty logging on the DAX window
+    /// memslot). When set and reachable, commit-time scratch ingestion is
+    /// exact — window-write dirt is attributed per node from the fetched
+    /// bitmap, and scratches the bitmap clears are skipped. Absent or
+    /// failing = Phase 21 conservative whole-file ingestion.
+    #[serde(default)]
+    pub fc_api_sock: Option<String>,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
@@ -668,6 +676,13 @@ struct ScratchRec {
     /// mapping is granted (and by FUSE-side mutations: truncate, utimens)
     /// until the next commit-time ingestion. No per-page tracking in v2.
     dirty: bool,
+    /// Phase 22: FUSE-side-dirty — set only by mutations the daemon itself
+    /// performs on the scratch (truncate, utimens), never by mapping grants
+    /// or rollback. Window-write dirt is the Firecracker dirty bitmap's
+    /// domain (fetch-and-clear at commit); this flag carries what the
+    /// bitmap cannot see, so a tracked commit can skip a scratch whose
+    /// potential `dirty` came from a grant alone.
+    fuse_dirty: bool,
     /// A WRITE mapping is currently live for this node (set at grant,
     /// recomputed at REMOVEMAPPING; survives commit — mappings do).
     live_write: bool,
@@ -840,6 +855,21 @@ pub struct CheckpointHandle {
     table: Arc<InodeTable>,
     dax_scratch: Arc<Mutex<BTreeMap<u64, ScratchRec>>>,
     ingest_ctx: ScratchIngestCtx,
+    /// Phase 22: live window mappings (bitmap attribution) and the
+    /// Firecracker API socket for the dirty-window verb.
+    dax_maps: Arc<Mutex<BTreeMap<u64, DaxMapRec>>>,
+    fc_api_sock: Option<std::path::PathBuf>,
+}
+
+/// Phase 22: what a Tier-3 commit did — the checkpoint verb's payload.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitOutcome {
+    /// The new branch-head tree root.
+    pub root: Hash,
+    /// Tree objects written by the serialization.
+    pub objects: usize,
+    /// Scratch-ingestion stats of the pre-serialization pass.
+    pub ingest: IngestStats,
 }
 
 /// Base-image context the Phase 21 scratch machinery needs off-`AgentVfs`
@@ -1041,102 +1071,216 @@ fn base_entry_for_scratch(
 /// Callers hold the control mutex; the registry lock is held for the whole
 /// pass so a concurrently granted WRITE mapping re-dirties only after its
 /// bytes could not have been half-read.
+///
+/// Phase 22: when `fc_api_sock` names the Firecracker fork's API socket and
+/// the fetch succeeds, the KVM window dirty bitmap makes the skip decision
+/// exact — a scratch whose potential dirt came from a WRITE-mapping grant
+/// alone (no bitmap pages, no FUSE-side mutation, no deferred truncate) is
+/// skipped without a read, and a scratch written through a STILL-LIVE
+/// mapping after its flag was cleared is ingested anyway (the Phase 21
+/// re-dirty gap). Attribution is only consulted when airtight: a node with
+/// no live writable mapping, or any unattributed page in the window (a
+/// mapping removed after the write), falls back to the potential flag.
+/// The fetch is fetch-and-clear, so on a mid-pass ingest error every
+/// live-write scratch is re-armed `dirty` — the cleared evidence is
+/// re-created conservatively rather than lost.
 fn ingest_dirty_dax_scratches(
     wt: &WorkingTree,
     store: &ObjectStore,
     table: &InodeTable,
     scratch: &Mutex<BTreeMap<u64, ScratchRec>>,
     ctx: &ScratchIngestCtx,
-) -> io::Result<usize> {
+    dax_maps: &Mutex<BTreeMap<u64, DaxMapRec>>,
+    fc_api_sock: Option<&std::path::Path>,
+) -> io::Result<IngestStats> {
+    // Fetch-and-clear BEFORE taking the registry: a socket roundtrip with
+    // no locks held. Only worth the trip when a WRITE mapping is live.
+    let tracked: Option<(std::collections::HashMap<u64, u64>, u64, Vec<u64>)> = {
+        let any_live = scratch.lock().unwrap().values().any(|r| r.live_write);
+        match (any_live, fc_api_sock) {
+            (true, Some(sock)) => match crate::dax_dirty::fetch_window_dirty(sock) {
+                Ok(wd) => {
+                    let writable: Vec<(u64, u64, u64)> = {
+                        let maps = dax_maps.lock().unwrap();
+                        maps.values()
+                            .filter(|r| r.writable)
+                            .map(|r| (r.moffset, r.len, r.node))
+                            .collect()
+                    };
+                    let live_nodes: Vec<u64> = writable.iter().map(|(_, _, n)| *n).collect();
+                    let (attr, unattributed) =
+                        crate::dax_dirty::attribute(&wd.bitmap, wd.window_size, &writable);
+                    Some((attr, unattributed, live_nodes))
+                }
+                Err(e) => {
+                    warn!("agentvfs: dax-window dirty fetch failed ({e}) — conservative ingest");
+                    None
+                }
+            },
+            _ => None,
+        }
+    };
+    let mut stats = IngestStats {
+        tracked: tracked.is_some(),
+        ..Default::default()
+    };
     let mut reg = scratch.lock().unwrap();
-    let dirty_nodes: Vec<u64> = reg
+    let candidates: Vec<u64> = reg
         .iter()
-        .filter(|(_, r)| r.dirty)
+        .filter(|(_, r)| match &tracked {
+            Some(_) => r.dirty || r.live_write || r.defer_truncate_to.is_some(),
+            None => r.dirty,
+        })
         .map(|(id, _)| *id)
         .collect();
-    let mut ingested = 0usize;
-    for node_id in dirty_nodes {
+    for node_id in candidates {
         let (rec_path, defer) = {
             let r = reg.get(&node_id).ok_or_else(|| io_err(libc::EIO))?;
             (r.path.clone(), r.defer_truncate_to)
         };
-        let node = table.get(node_id).filter(|n| !n.deleted);
-        if let Some(node) = node {
-            let file_len = std::fs::metadata(&rec_path)?.len();
-            let len = defer.unwrap_or(file_len).min(file_len);
-            let file = std::fs::File::open(&rec_path)?;
-            // Same slicing + manifest shape as copy_up (vfs.rs copy_up).
-            let new_hash = if len <= CHUNK_SIZE as u64 {
-                let mut data = vec![0u8; len as usize];
-                file.read_exact_at(&mut data, 0)?;
-                store.write_blob(&data).map_err(map_cas)?
-            } else {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(b"blob");
-                hasher.update(&len.to_le_bytes());
-                let mut chunk_hashes =
-                    Vec::with_capacity(len.div_ceil(CHUNK_SIZE as u64) as usize);
-                let mut off = 0u64;
-                while off < len {
-                    let n = std::cmp::min(CHUNK_SIZE as u64, len - off) as usize;
-                    let mut buf = vec![0u8; n];
-                    file.read_exact_at(&mut buf, off)?;
-                    hasher.update(&buf);
-                    chunk_hashes.push(store.write_chunk(&buf).map_err(map_cas)?);
-                    off += n as u64;
-                }
-                let blob_hash = Hash(*hasher.finalize().as_bytes());
-                store
-                    .write_manifest(len, &chunk_hashes, &blob_hash)
-                    .map_err(map_cas)?;
-                blob_hash
-            };
-            match wt.lookup_raw(&node.path) {
-                Some(e) if e.kind == EntryKind::Blob => {
-                    // Identity check: the entry must still name THIS file —
-                    // a recycled path's entry belongs to another file.
-                    let matches = match &node.key {
-                        NodeKey::Overlay(id) | NodeKey::OverlayShared(id) => {
-                            read_inode_id(store, &e).map_err(map_cas)?.as_ref() == Some(id)
-                        }
-                        NodeKey::Base(_) => false,
-                    };
-                    if matches && e.hash != new_hash {
-                        // Propagates to every hardlink-group member when the
-                        // entry carries the shared marker (the scratch is
-                        // shared per §10); a plain entry updates in place. A
-                        // path racing an unlink vanishes between lookup and
-                        // update — the content is discarded, as below.
-                        match update_link_group(wt, store, &node.path, new_hash) {
-                            Ok(_) | Err(CasError::InvalidInput(_)) => {}
-                            Err(e) => return Err(map_cas(e)),
-                        }
-                    }
-                }
-                // A whiteout (the target tree deletes the path), a
-                // non-blob entry, or an entry whose id names another file:
-                // nowhere to ingest into — the content is discarded,
-                // POSIX-unlinked style.
-                Some(_) => {}
-                None => {
-                    // No overlay entry: a rollback took the path back to a
-                    // base-only root — CREATE the entry from the scratch
-                    // content (copy_up attr shape), or the write is
-                    // silently dropped at this commit. None when the base
-                    // no longer resolves to a regular file (discarded).
-                    if let Some(e) = base_entry_for_scratch(ctx, store, &node, new_hash)? {
-                        wt.upsert(&node.path, e);
-                        ensure_ancestors_in(ctx, wt, store, table, &node.path)?;
+        if let Some((attr, unattributed, live_nodes)) = &tracked {
+            let pages = attr.get(&node_id).copied().unwrap_or(0);
+            stats.dirty_pages += pages;
+            let airtight = *unattributed == 0 && live_nodes.contains(&node_id);
+            let r = reg.get(&node_id).ok_or_else(|| io_err(libc::EIO))?;
+            let should = r.fuse_dirty
+                || r.defer_truncate_to.is_some()
+                || pages > 0
+                || (r.dirty && !airtight);
+            if !should {
+                // Grant-only dirt discharged by the bitmap.
+                let r = reg.get_mut(&node_id).ok_or_else(|| io_err(libc::EIO))?;
+                r.dirty = false;
+                r.fuse_dirty = false;
+                stats.skipped_clean += 1;
+                continue;
+            }
+        }
+        if let Err(e) = ingest_scratch_node(wt, store, table, ctx, node_id, &rec_path, defer) {
+            if tracked.is_some() {
+                // The fetch cleared the window bitmap: re-arm every
+                // live-write scratch so the next commit re-ingests
+                // conservatively instead of trusting lost evidence.
+                for r in reg.values_mut() {
+                    if r.live_write {
+                        r.dirty = true;
                     }
                 }
             }
+            return Err(e);
         }
         if let Some(rec) = reg.get_mut(&node_id) {
             rec.dirty = false;
+            rec.fuse_dirty = false;
         }
-        ingested += 1;
+        stats.ingested += 1;
     }
-    Ok(ingested)
+    Ok(stats)
+}
+
+/// Phase 22 stats of one scratch-ingestion pass (rides `CommitOutcome` to
+/// the checkpoint verb's response).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IngestStats {
+    /// Scratches ingested into CAS this pass.
+    pub ingested: usize,
+    /// Scratches the fetched window bitmap proved clean (grant-only dirt) —
+    /// skipped without a read. Tracked mode only.
+    pub skipped_clean: usize,
+    /// The window dirty bitmap was fetched this pass (`fc_api_sock`
+    /// configured and reachable). False = Phase 21 conservative mode.
+    pub tracked: bool,
+    /// Dirty window pages attributed to nodes (tracked mode).
+    pub dirty_pages: u64,
+}
+
+/// The Phase 21 per-node ingestion body, extracted verbatim for Phase 22:
+/// hash the scratch (capped at a rollback-deferred truncate), CAS-ingest,
+/// and reflect the new content into the WorkingTree entry — in place, via
+/// link-group propagation, or by creating a base-only entry. A node gone
+/// from the table, or a path with nowhere to ingest into, discards the
+/// content POSIX-unlinked style.
+fn ingest_scratch_node(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    table: &InodeTable,
+    ctx: &ScratchIngestCtx,
+    node_id: u64,
+    rec_path: &std::path::Path,
+    defer: Option<u64>,
+) -> io::Result<()> {
+    let node = table.get(node_id).filter(|n| !n.deleted);
+    let Some(node) = node else {
+        return Ok(());
+    };
+    let file_len = std::fs::metadata(rec_path)?.len();
+    let len = defer.unwrap_or(file_len).min(file_len);
+    let file = std::fs::File::open(rec_path)?;
+    // Same slicing + manifest shape as copy_up (vfs.rs copy_up).
+    let new_hash = if len <= CHUNK_SIZE as u64 {
+        let mut data = vec![0u8; len as usize];
+        file.read_exact_at(&mut data, 0)?;
+        store.write_blob(&data).map_err(map_cas)?
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"blob");
+        hasher.update(&len.to_le_bytes());
+        let mut chunk_hashes = Vec::with_capacity(len.div_ceil(CHUNK_SIZE as u64) as usize);
+        let mut off = 0u64;
+        while off < len {
+            let n = std::cmp::min(CHUNK_SIZE as u64, len - off) as usize;
+            let mut buf = vec![0u8; n];
+            file.read_exact_at(&mut buf, off)?;
+            hasher.update(&buf);
+            chunk_hashes.push(store.write_chunk(&buf).map_err(map_cas)?);
+            off += n as u64;
+        }
+        let blob_hash = Hash(*hasher.finalize().as_bytes());
+        store
+            .write_manifest(len, &chunk_hashes, &blob_hash)
+            .map_err(map_cas)?;
+        blob_hash
+    };
+    match wt.lookup_raw(&node.path) {
+        Some(e) if e.kind == EntryKind::Blob => {
+            // Identity check: the entry must still name THIS file —
+            // a recycled path's entry belongs to another file.
+            let matches = match &node.key {
+                NodeKey::Overlay(id) | NodeKey::OverlayShared(id) => {
+                    read_inode_id(store, &e).map_err(map_cas)?.as_ref() == Some(id)
+                }
+                NodeKey::Base(_) => false,
+            };
+            if matches && e.hash != new_hash {
+                // Propagates to every hardlink-group member when the
+                // entry carries the shared marker (the scratch is
+                // shared per §10); a plain entry updates in place. A
+                // path racing an unlink vanishes between lookup and
+                // update — the content is discarded, as below.
+                match update_link_group(wt, store, &node.path, new_hash) {
+                    Ok(_) | Err(CasError::InvalidInput(_)) => {}
+                    Err(e) => return Err(map_cas(e)),
+                }
+            }
+        }
+        // A whiteout (the target tree deletes the path), a
+        // non-blob entry, or an entry whose id names another file:
+        // nowhere to ingest into — the content is discarded,
+        // POSIX-unlinked style.
+        Some(_) => {}
+        None => {
+            // No overlay entry: a rollback took the path back to a
+            // base-only root — CREATE the entry from the scratch
+            // content (copy_up attr shape), or the write is
+            // silently dropped at this commit. None when the base
+            // no longer resolves to a regular file (discarded).
+            if let Some(e) = base_entry_for_scratch(ctx, store, &node, new_hash)? {
+                wt.upsert(&node.path, e);
+                ensure_ancestors_in(ctx, wt, store, table, &node.path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl CheckpointHandle {
@@ -1150,14 +1294,18 @@ impl CheckpointHandle {
     /// objects written (for the checkpoint log line). Phase 21: dirty DAX
     /// scratches are ingested into CAS first (same control-mutex hold), so
     /// guest window writes cross the Tier-3 boundary with everything else.
-    pub fn commit(&self) -> io::Result<(Hash, usize)> {
+    /// Phase 22: with `fc_api_sock` configured the ingestion is exact
+    /// (window-bitmap skip/ingest decisions, stats in the outcome).
+    pub fn commit(&self) -> io::Result<CommitOutcome> {
         let control = self.control.lock().expect("control mutex poisoned");
-        ingest_dirty_dax_scratches(
+        let ingest = ingest_dirty_dax_scratches(
             &self.wt,
             &self.store,
             &self.table,
             &self.dax_scratch,
             &self.ingest_ctx,
+            &self.dax_maps,
+            self.fc_api_sock.as_deref(),
         )?;
         let mut written = Vec::new();
         let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
@@ -1165,7 +1313,11 @@ impl CheckpointHandle {
         self.store
             .write_ref(&control.branch, &root)
             .map_err(map_cas)?;
-        Ok((root, written.len()))
+        Ok(CommitOutcome {
+            root,
+            objects: written.len(),
+            ingest,
+        })
     }
 
     /// The branch ref this handle currently advances.
@@ -1228,11 +1380,11 @@ fn checkpoint_loop(handle: CheckpointHandle, interval: Duration, stop: Arc<Atomi
             waited += slice;
         }
         match handle.commit() {
-            Ok((root, objects)) => eprintln!(
+            Ok(outcome) => eprintln!(
                 "agentvfs checkpoint branch={} root={} objects={}",
                 handle.branch(),
-                hash_to_hex(&root),
-                objects
+                hash_to_hex(&outcome.root),
+                outcome.objects
             ),
             Err(e) => eprintln!("agentvfs: auto-checkpoint failed: {e}"),
         }
@@ -1285,7 +1437,7 @@ pub struct AgentVfs {
     /// window content before the guest resumes — the DAX window is not part
     /// of the RAM image, and the guest's mapping table IS, so without the
     /// re-map a restored guest would read zeros from a fresh window.
-    dax_maps: Mutex<BTreeMap<u64, DaxMapRec>>,
+    dax_maps: Arc<Mutex<BTreeMap<u64, DaxMapRec>>>,
     /// DAX mappings installed by `restore_state`, awaiting the vhost-user
     /// backend-req channel (whichever arrives last triggers the re-map —
     /// see `restore_dax_mappings`).
@@ -1301,6 +1453,10 @@ pub struct AgentVfs {
     /// ingestion entry-creation path). Holds Arc clones of `sb` and
     /// `mount_time`.
     ingest_ctx: ScratchIngestCtx,
+    /// Phase 22: Firecracker API socket for the fork's
+    /// `GET /vm/dax-window-dirty` verb (config `fc_api_sock`). Absent =
+    /// Phase 21 conservative whole-file ingestion at commit.
+    fc_api_sock: Option<std::path::PathBuf>,
     /// Phase 14 identity lock: serializes mutation critical sections
     /// (WorkingTree publish + identity-table transitions) against the
     /// revalidation pass of every resolve, so no interleaving mints a
@@ -1614,10 +1770,11 @@ impl AgentVfs {
             dax_prefixes: cfg.dax_prefixes.clone(),
             dax_exclude_prefixes: cfg.dax_exclude_prefixes.clone(),
             blobcache_work_dir,
-            dax_maps: Mutex::new(BTreeMap::new()),
+            dax_maps: Arc::new(Mutex::new(BTreeMap::new())),
             pending_dax_restore: Mutex::new(Vec::new()),
             dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
             ingest_ctx,
+            fc_api_sock: cfg.fc_api_sock.as_ref().map(std::path::PathBuf::from),
             identity: Mutex::new(()),
             tree_epoch: AtomicU64::new(0),
             opendir_cache: std::env::var(ENV_OPENDIR_CACHE).as_deref() == Ok("1"),
@@ -1714,7 +1871,7 @@ impl AgentVfs {
     /// (the serialization boundary is a single WorkingTree lock hold), and
     /// callable while mounted. Returns the new root hash.
     pub fn commit(&self) -> io::Result<Hash> {
-        self.checkpoint_handle().commit().map(|(root, _)| root)
+        self.checkpoint_handle().commit().map(|o| o.root)
     }
 
     /// A checkpoint handle for the control plane: the auto-checkpoint
@@ -1727,6 +1884,8 @@ impl AgentVfs {
             table: self.table.clone(),
             dax_scratch: self.dax_scratch.clone(),
             ingest_ctx: self.ingest_ctx.clone(),
+            dax_maps: self.dax_maps.clone(),
+            fc_api_sock: self.fc_api_sock.clone(),
         }
     }
 
@@ -1910,7 +2069,11 @@ impl AgentVfs {
             &self.table,
             &self.dax_scratch,
             &self.ingest_ctx,
-        )? > 0
+            &self.dax_maps,
+            self.fc_api_sock.as_deref(),
+        )?
+        .ingested
+            > 0
         {
             let mut written = Vec::new();
             let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
@@ -4594,6 +4757,7 @@ impl AgentVfs {
             ScratchRec {
                 path: path.clone(),
                 dirty: false,
+                fuse_dirty: false,
                 live_write: false,
                 defer_truncate_to: None,
             },
@@ -4671,6 +4835,7 @@ impl AgentVfs {
         file.set_len(new_len)?;
         if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node.id) {
             rec.dirty = true;
+            rec.fuse_dirty = true;
             rec.defer_truncate_to = None;
         }
         Ok(())
@@ -4681,6 +4846,7 @@ impl AgentVfs {
     fn dax_scratch_set_dirty(&self, node_id: u64) {
         if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node_id) {
             rec.dirty = true;
+            rec.fuse_dirty = true;
         }
     }
 
@@ -4796,6 +4962,10 @@ impl AgentVfs {
             if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node_id) {
                 rec.defer_truncate_to = defer;
                 rec.dirty = live_write;
+                // The scratch was just re-materialized from CAS content:
+                // clean relative to the target tree. Only future window
+                // writes (bitmap-tracked) or FUSE mutations can dirty it.
+                rec.fuse_dirty = false;
             }
         }
         Ok(())

@@ -386,13 +386,17 @@ fn agentvfs_branch_json(branch: &str, head: &agentvfs::Hash) -> String {
 /// the mounted branch ref. Responds `{"root","objects"}`.
 pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
     with_agentvfs_root(fs, |vfs| {
-        let (root, objects) = vfs
+        let outcome = vfs
             .checkpoint_handle()
             .commit()
             .map_err(agentvfs_io_error)?;
         Ok(serde_json::json!({
-            "root": agentvfs::hash_to_hex(&root),
-            "objects": objects,
+            "root": agentvfs::hash_to_hex(&outcome.root),
+            "objects": outcome.objects,
+            "ingested": outcome.ingest.ingested,
+            "dax_skipped_clean": outcome.ingest.skipped_clean,
+            "dax_tracked": outcome.ingest.tracked,
+            "dax_dirty_pages": outcome.ingest.dirty_pages,
         })
         .to_string())
     })

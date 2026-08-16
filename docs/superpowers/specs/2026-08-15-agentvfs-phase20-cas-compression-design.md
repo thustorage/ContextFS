@@ -449,7 +449,17 @@ spends one tiny probe GET to learn the artifact version (recorded in
 the code comments). Tests: artifact_v2_round_trip_on_a_v3_store (layout
 assertions, compressed fetch stats, FetchingChunks miss + prefetch
 content-checked per page) and artifact_v2_fetches_into_a_plain_store_
-as_plaintext; 365 → 366 with F4's cache test. Still pending: a
-gate9.5/9e fabric re-run against a compressed store (needs the Docker
-Dragonfly fabric — unfunded; the unit/integration cells carry the v2
-logic).
+as_plaintext; 365 → 366 with F4's cache test. **20-S2 fabric re-run
+LANDED 2026-08-16 — SHIP, both bars** (same-HEAD plain/zstd pairs;
+gate9.5 12/12 both arms: wire −25.6% cold / −39.8% warm against a
+−25.6% store-mem reduction, bar 20.5%; gate9e: fault-driven cold fetch
+−50.1% against mem.pack −31.2%, bar 24.9% — the fault-touched working
+set compresses better than the whole image; full numbers in explore.md
+20-S2 + baselines-config.md §4n). Gate-script fix riding along: gate9e
+f3's torn-artifact walk is now artifact-layout-aware (the v1
+fixed-stride walk mis-tore v2 artifacts — the serve still died loud,
+nothing fabricated; the arm's mechanics just expected the death at
+first fetch-on-miss). Bar-watch: gate9e warm_serve_adoption's 2%
+trickle bar measured marginal (0.89/2.00/2.02/2.19% across four runs,
+both arms — no compression correlation); flagged for owner re-budget,
+untouched here.

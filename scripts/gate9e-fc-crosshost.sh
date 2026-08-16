@@ -1065,24 +1065,47 @@ fi
 # =================================================================================
 # 9. F3 — torn artifact: prefix intact, EVERY chunk record's payload flipped.
 # c4's pre-warm succeeds; its first fetch-on-miss dies LOUD on verification;
-# the guest never verifies; nothing is adopted.
+# the guest never verifies; nothing is adopted. The tearing walk is
+# artifact-layout-aware (v1 fixed-stride / v2 lengths table, Phase 20 F2).
 # =================================================================================
 log "F3: torn artifact — child c4's first fetch-on-miss must die loud"
 python3 - "$OUT/store-parent/snap-$MHASH" "$OUT/store-parent/torn-snap-$MHASH" <<'PYEOF'
 import sys, struct
 src, dst = sys.argv[1], sys.argv[2]
 data = bytearray(open(src, 'rb').read())
-# header: mman record then mtail record (16 + payload_len each)
-mlen = 16 + struct.unpack('<I', data[4:8])[0]
-tlen = 16 + struct.unpack('<I', data[mlen+4:mlen+8])[0]
-hdr = mlen + tlen
-CHUNK_RECORD_LEN = 4126
 n = 0
-off = hdr
-while off + CHUNK_RECORD_LEN <= len(data):
-    data[off + 100] ^= 0xFF   # inside the chunk payload (tag/body region)
-    n += 1
-    off += CHUNK_RECORD_LEN
+if data[:8] == b'avsnp2\0\0':
+    # artifact-v2 (Phase 20 F2): magic(8) ‖ mman ‖ mtail ‖ le32 count ‖
+    # count x le32 lens ‖ verbatim (variable-length) records. Tear every
+    # record's body, leaving mman/mtail/lengths intact so the serve's
+    # startup parse + pre-warm succeed and the first fetch-on-miss dies
+    # on verification — the v1 arm's semantics exactly.
+    base = 8
+    mlen = 16 + struct.unpack('<I', data[base+4:base+8])[0]
+    tlen = 16 + struct.unpack('<I', data[base+mlen+4:base+mlen+8])[0]
+    toff = base + mlen + tlen
+    count = struct.unpack('<I', data[toff:toff+4])[0]
+    lens = [struct.unpack('<I', data[toff+4+4*i:toff+8+4*i])[0] for i in range(count)]
+    off = toff + 4 + 4*count
+    for ln in lens:
+        # body region: [16 + 1 + tag_len, ln - 8); flip its midpoint byte.
+        tag_len = data[off + 8]
+        lo, hi = off + 17 + tag_len, off + ln - 9
+        if lo <= hi:
+            data[(lo + hi) // 2] ^= 0xFF
+            n += 1
+        off += ln
+else:
+    # v1: mman ‖ mtail ‖ fixed-length chunk records (4126B stride).
+    mlen = 16 + struct.unpack('<I', data[4:8])[0]
+    tlen = 16 + struct.unpack('<I', data[mlen+4:mlen+8])[0]
+    hdr = mlen + tlen
+    CHUNK_RECORD_LEN = 4126
+    off = hdr
+    while off + CHUNK_RECORD_LEN <= len(data):
+        data[off + 100] ^= 0xFF   # inside the chunk payload (tag/body region)
+        n += 1
+        off += CHUNK_RECORD_LEN
 open(dst, 'wb').write(bytes(data))
 print(f'TORN_RECORDS={n}')
 PYEOF

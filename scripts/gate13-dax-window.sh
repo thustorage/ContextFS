@@ -10,13 +10,15 @@
 #      SHMEM_MAP (the guest dmap is reused; no FUSE round trip happens).
 #   B3 lifecycle: drop_caches evicts the inode -> REMOVEMAPPING lines; a
 #      20x churn keeps the content oracle intact.
-#   B4 write hole (v1 narrowing, loudly detected): an in-place
-#      non-extending write to a DAX-marked base file fails in the guest and
-#      the daemon logs "DAX write mapping declined".
-#   B5 restore: snapshot (state blob carries dax_mappings) -> kill -> fresh
-#      daemon + FC -> snapshot/load (File backend): the daemon re-establishes
-#      the window mappings before resume ("re-established N DAX mappings")
-#      and the guest reads correct content from the re-mapped window.
+#   B4 write arm (Phase 21 writable DAX): an in-place non-extending write
+#      to a DAX-marked base file SUCCEEDS in the guest (copy-up materializes
+#      a scratch file; the window maps it RW), no "declined" line is logged,
+#      and the post-write re-read matches the written oracle.
+#   B5 restore: snapshot (state blob carries dax_mappings; the dirty scratch
+#      is ingested + committed at capture) -> kill -> fresh daemon + FC ->
+#      snapshot/load (File backend): the daemon re-establishes the window
+#      mappings before resume ("re-established N DAX mappings") and the guest
+#      reads the WRITTEN content from the re-mapped scratch window.
 #
 # No perf budgets here (spike); the A/B record lives in baselines-config.md.
 # Exit 0 iff every check passes.
@@ -92,6 +94,16 @@ PY
     --compressor none "$FIX/rootfs" >/dev/null
 fi
 HOST_BIG_SHA=$(sha256sum "$FIX/rootfs/big.bin" | awk '{print $1}')
+# Phase 21 (writable DAX): the B4 write probe dd's 4 KiB of zeros over the
+# first block of big.bin and it now SUCCEEDS — the expected post-write and
+# post-restore oracle is the base content with its first page zeroed.
+HOST_BIG_WRITTEN_SHA=$(python3 - "$FIX/rootfs/big.bin" <<'PY'
+import hashlib, sys
+data = bytearray(open(sys.argv[1], 'rb').read())
+data[:4096] = b'\0' * 4096
+print(hashlib.sha256(bytes(data)).hexdigest())
+PY
+)
 
 # --- initramfs: busybox + virtiofs.ko matching the GUEST kernel -----------------
 if [[ ! -f $OUT/irfs.cpio.gz ]]; then
@@ -319,16 +331,18 @@ UNMAPS=$(grep -c 'DAX SHMEM_UNMAP' "$R/nydusd.log" 2>/dev/null) || UNMAPS=0
   && ok b3_removemapping "($UNMAPS SHMEM_UNMAP lines from teardown/eviction)" \
   || bad b3_removemapping "(no SHMEM_UNMAP observed)"
 WRC=$(grep -o 'G13_WRITEHOLE_RC=[0-9]*' "$R/guest.log" | head -1 | cut -d= -f2)
-[[ -n $WRC && $WRC != 0 ]] \
-  && ok b3_writehole_guest "(in-place write to a base file failed rc=$WRC, expected in v1)" \
-  || bad b3_writehole_guest "(rc=$WRC — the write SUCCEEDED, that would be silent CAS bypass)"
-grep -qE 'DAX (write mapping|base-file mutation) declined' "$R/nydusd.log" \
-  && ok b3_writehole_loud "(daemon logged the decline)" \
-  || bad b3_writehole_loud "(decline not logged)"
+[[ $WRC = 0 ]] \
+  && ok b3_writehole_guest "(in-place write to a marked base file SUCCEEDED rc=0 — Phase 21 writable DAX; scratch-backed)" \
+  || bad b3_writehole_guest "(rc=$WRC — the write FAILED, the v1 write hole is back or the scratch path is broken)"
+if grep -qE 'DAX (write mapping|base-file mutation) declined' "$R/nydusd.log"; then
+  bad b3_writehole_loud "(daemon logged a v1-style decline — the write hole is back)"
+else
+  ok b3_writehole_loud "(no decline logged — the write rode the scratch window)"
+fi
 PRE_SHA=$(grep -o 'G13_PRE_SNAP_SHA=[0-9a-f]*' "$R/guest.log" | head -1 | cut -d= -f2)
-[[ $PRE_SHA == "$HOST_BIG_SHA" ]] \
-  && ok b3_content_intact "(re-read after lifecycle churn == oracle)" \
-  || bad b3_content_intact "($PRE_SHA)"
+[[ $PRE_SHA == "$HOST_BIG_WRITTEN_SHA" ]] \
+  && ok b3_content_intact "(post-write re-read through the window == written oracle)" \
+  || bad b3_content_intact "($PRE_SHA != $HOST_BIG_WRITTEN_SHA)"
 
 log "B5: snapshot -> kill -> fresh daemon + FC -> File-backend load"
 fc_must "$R/fc.sock" PATCH /vm '{"state": "Paused"}'
@@ -355,9 +369,9 @@ echo GO > "$R/fifo2"
 wait_grep "$R/guest2.log" G13_DONE 120 || { tail -40 "$R/guest2.log" >&2; echo "restored guest never finished" >&2; exit 1; }
 
 G_POST=$(grep -o 'G13_POST_SHA=[0-9a-f]*' "$R/guest2.log" | head -1 | cut -d= -f2)
-[[ $G_POST == "$HOST_BIG_SHA" ]] \
-  && ok b5_restore_content "(post-restore read == oracle — window re-mapped)" \
-  || bad b5_restore_content "(guest $G_POST != $HOST_BIG_SHA — the re-map did not happen or served wrong bytes)"
+[[ $G_POST == "$HOST_BIG_WRITTEN_SHA" ]] \
+  && ok b5_restore_content "(post-restore read == WRITTEN oracle — window writes ingested at capture, scratch re-mapped)" \
+  || bad b5_restore_content "(guest $G_POST != $HOST_BIG_WRITTEN_SHA — the re-map did not happen, served wrong bytes, or the write was lost at capture)"
 grep -q 'G13_POST_SMALL=agentvfs g13 small' "$R/guest2.log" \
   && ok b5_restore_small || bad b5_restore_small
 REMAP=$(grep -o 're-established [0-9]* DAX mappings' "$R/nydusd2.log" | head -1)

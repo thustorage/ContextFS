@@ -124,8 +124,10 @@ pub struct ObjectStore {
 enum Backend {
     /// File-per-object layout; byte-identical to the C++ store.
     Dir,
-    /// Append-only two-file layout (pack_store.rs).
-    Pack(PackStore),
+    /// Append-only two-file layout (pack_store.rs). Boxed: PackStore is
+    /// large and Backend::Dir is the small common variant
+    /// (clippy::large_enum_variant).
+    Pack(Box<PackStore>),
 }
 
 impl ObjectStore {
@@ -147,7 +149,7 @@ impl ObjectStore {
             root: root.to_path_buf(),
             pending: Mutex::new(BTreeSet::new()),
             size_cache: RwLock::new(HashMap::new()),
-            backend: Backend::Pack(PackStore::new(root)),
+            backend: Backend::Pack(Box::new(PackStore::new(root))),
             parent: None,
         }
     }
@@ -166,7 +168,7 @@ impl ObjectStore {
             root: root.to_path_buf(),
             pending: Mutex::new(BTreeSet::new()),
             size_cache: RwLock::new(HashMap::new()),
-            backend: Backend::Pack(PackStore::new(root)),
+            backend: Backend::Pack(Box::new(PackStore::new(root))),
             parent: Some(std::sync::Arc::new(parent)),
         }
     }
@@ -181,7 +183,7 @@ impl ObjectStore {
             root: root.to_path_buf(),
             pending: Mutex::new(BTreeSet::new()),
             size_cache: RwLock::new(HashMap::new()),
-            backend: Backend::Pack(PackStore::open_read_only(root)?),
+            backend: Backend::Pack(Box::new(PackStore::open_read_only(root)?)),
             parent: None,
         })
     }

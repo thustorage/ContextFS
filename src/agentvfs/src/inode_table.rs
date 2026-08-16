@@ -130,6 +130,17 @@ pub struct Node {
     /// versions continue from the parent's exactly.
     #[serde(default)]
     pub dir_version: u64,
+    /// Phase 21 writable DAX: the node's content is mirrored by a
+    /// daemon-owned flat scratch file (`<store>/dax-scratch/<id>`) so a
+    /// DAX-marked file stays DAX-marked across copy-up and its guest window
+    /// mappings target the scratch instead of the read-only blobcache. Set
+    /// at the copy-up backing flip, inside that flip's identity section.
+    /// Rides the fork state blob verbatim (the mtime_from_guest precedent:
+    /// defaults false for pre-field blobs — accurate, a pre-v3 capture has
+    /// no scratches); the scratch FILE is re-materialized from CAS content
+    /// on demand (`dax_scratch_ensure`), never serialized.
+    #[serde(default)]
+    pub scratch: bool,
     /// Phase 17 opendir snapshot cache: the last opendir-built merged child
     /// list plus the (dir_version, tree epoch) it was built under. Served
     /// across opendirs while both counters match. Lifecycle is the node's:
@@ -207,6 +218,7 @@ impl InodeTable {
             deleted_entry: None,
             mtime_from_guest: false,
             dir_version: 0,
+            scratch: false,
             dir_cache: None,
         };
         let mut inner = Inner {
@@ -290,6 +302,7 @@ impl InodeTable {
             deleted_entry: None,
             mtime_from_guest: false,
             dir_version: 0,
+            scratch: false,
             dir_cache: None,
         };
         inner.by_key.insert(key, id);
@@ -466,6 +479,19 @@ impl InodeTable {
     /// Is the node's mtime guest-owned?
     pub fn mtime_from_guest(&self, id: u64) -> bool {
         self.lock().by_id.get(&id).map(|n| n.mtime_from_guest).unwrap_or(false)
+    }
+
+    /// Phase 21 writable DAX: set/clear the node's scratch-backed flag (see
+    /// `Node::scratch`). Called at the copy-up backing flip, inside that
+    /// flip's identity-lock section, so a guest SETUPMAPPING racing the flip
+    /// either sees the old base-backed node or the scratch-backed overlay —
+    /// never an overlay node without scratch backing (that class is the
+    /// gate13 v32 ENOSYS bug).
+    pub fn set_scratch(&self, id: u64, on: bool) {
+        let mut inner = self.lock();
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.scratch = on;
+        }
     }
 
     /// Phase 5 hook: bump the generation of every node matching `pred`

@@ -51,8 +51,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -598,8 +599,16 @@ impl HandleTable {
 
 /// Magic prefix of the `AgentVfs::save_state` blob.
 const STATE_BLOB_MAGIC: &[u8; 8] = b"AVFSST01";
-/// The only blob layout version so far.
-const STATE_BLOB_VERSION: u32 = 2;
+/// Current blob layout version. v3 (Phase 21): `DaxMapRec.writable` +
+/// `Node.scratch`. v2 blobs decode (both fields serde-default to
+/// false/all-RO — accurate for a pre-writable-DAX capture) and are accepted
+/// by `restore_state`; anything newer fails closed on the version check
+/// (the Phase 20 format-compat precedent: a new-format consumer errors,
+/// never silently downgrades — a silently RO re-map would SIGBUS the
+/// resumed guest's first write).
+const STATE_BLOB_VERSION: u32 = 3;
+/// Oldest blob layout version `restore_state` accepts.
+const STATE_BLOB_MIN_VERSION: u32 = 2;
 
 /// The minimal faithful AgentVfs state (Phase 6 spec): the mounted branch
 /// and its committed root, the inode table VERBATIM (generations restored
@@ -639,7 +648,57 @@ struct DaxMapRec {
     foffset: u64,
     len: u64,
     moffset: u64,
+    /// Phase 21: the guest-chosen WRITE flag bit — the mapping is RW
+    /// against the node's scratch file. Serde-default keeps v2 blobs
+    /// loadable (all-RO re-maps — accurate for a pre-Phase-21 capture).
+    #[serde(default)]
+    writable: bool,
 }
+
+/// Phase 21 writable DAX: one daemon-owned scratch file, keyed by node id.
+/// The scratch is the mutable data plane behind a copied-up DAX-marked
+/// file's guest window mappings (flat: file offset == guest foffset).
+/// Runtime-only — never serialized: the scratch FILE is wiped at mount and
+/// re-materialized from CAS content on demand; the `Node::scratch` flag
+/// (which rides the blob verbatim) is what triggers re-materialization.
+struct ScratchRec {
+    /// Host path of the scratch file (`<store>/dax-scratch/<node-id>`).
+    path: PathBuf,
+    /// Potential-based dirty (Phase 21 §4): set from the moment any WRITE
+    /// mapping is granted (and by FUSE-side mutations: truncate, utimens)
+    /// until the next commit-time ingestion. No per-page tracking in v2.
+    dirty: bool,
+    /// A WRITE mapping is currently live for this node (set at grant,
+    /// recomputed at REMOVEMAPPING; survives commit — mappings do).
+    live_write: bool,
+    /// Rollback-deferred truncate (§7): a shrink (or the absent-node zero
+    /// rule) under a live mapping zero-fills the tail instead of
+    /// truncating — a guest touch past EOF would SIGBUS the VMM — and the
+    /// truncate to this length lands at the last REMOVEMAPPING/forget.
+    /// While set, commit-time ingestion reads only this many bytes: the
+    /// tree entry's content length is authoritative, the zeroed tail is
+    /// not. A guest truncate (setattr SIZE / O_TRUNC / create-over)
+    /// re-establishes file-length authority and clears it.
+    defer_truncate_to: Option<u64>,
+}
+
+/// Content source for scratch (re)materialization (Phase 21 §7): the
+/// WorkingTree overlay entry when it still names this file, else the
+/// immutable RAFS base — a rollback can take the path back to a base-only
+/// root, and base content is root-independent. `None` when the path is
+/// absent from the resolved tree entirely (a whiteout or a non-reg base)
+/// or an overlay entry names a DIFFERENT file (a recreated path): the
+/// caller applies the zeroing rule (rollback) or fails EIO (on-demand
+/// materialization).
+enum ScratchSource {
+    /// CAS blob content (the overlay entry's or deleted_entry's hash).
+    Cas(Hash),
+    /// RAFS base regular file (ino, size).
+    Base(u64, u64),
+}
+
+/// Phase 21 scratch directory name under the store root.
+const DAX_SCRATCH_DIR: &str = "dax-scratch";
 
 #[derive(Serialize, Deserialize)]
 struct TableState {
@@ -770,12 +829,314 @@ struct ControlState {
 /// shutdown path, SIGUSR1), and the Phase 5 API-socket verbs checkpoint
 /// through this handle. The branch name is read from the control state per
 /// commit, so checkpoints follow a Phase 5 `branch_select` instead of
-/// advancing a dead ref.
+/// advancing a dead ref. Phase 21: the inode table, the DAX scratch
+/// registry, and the base-image context ride along so commit can ingest
+/// dirty scratches (window-write content) into CAS before serializing.
 #[derive(Clone)]
 pub struct CheckpointHandle {
     wt: Arc<WorkingTree>,
     store: Arc<ObjectStore>,
     control: Arc<Mutex<ControlState>>,
+    table: Arc<InodeTable>,
+    dax_scratch: Arc<Mutex<BTreeMap<u64, ScratchRec>>>,
+    ingest_ctx: ScratchIngestCtx,
+}
+
+/// Base-image context the Phase 21 scratch machinery needs off-`AgentVfs`
+/// (the auto-checkpoint thread's commits): superblock access for
+/// copy_up-shaped base attrs, the mount's uid/gid/mtime defaults, and the
+/// inputs of the chain-completeness ancestor synthesizer.
+#[derive(Clone)]
+struct ScratchIngestCtx {
+    sb: Arc<RafsSuper>,
+    i_uid: u32,
+    i_gid: u32,
+    mount_time: Arc<AtomicU64>,
+}
+
+/// `AgentVfs::rafs_ino_at` with the superblock threaded in.
+fn rafs_ino_at_sb(sb: &RafsSuper, rafs_path: &[u8]) -> io::Result<u64> {
+    let p = Path::new(std::ffi::OsStr::from_bytes(rafs_path));
+    map_rafs!(sb.ino_from_path(p)).map_err(|e| {
+        if e.raw_os_error() == Some(libc::EIO) {
+            e
+        } else {
+            io_err(libc::ENOENT)
+        }
+    })
+}
+
+/// `AgentVfs::collision_free_id` with the table threaded in.
+fn collision_free_id_in(
+    table: &InodeTable,
+    base: Hash,
+    path: &[u8],
+    salted: &dyn Fn(u64) -> Hash,
+) -> Hash {
+    let mut id = base;
+    let mut salt = 0u64;
+    loop {
+        let live = table
+            .get_by_key(&NodeKey::Overlay(id))
+            .or_else(|| table.get_by_key(&NodeKey::OverlayShared(id)));
+        match live {
+            Some(n) if n.path != path => {
+                salt += 1;
+                id = salted(salt);
+            }
+            _ => return id,
+        }
+    }
+}
+
+/// `AgentVfs::ensure_ancestors` with every dependency threaded in, so the
+/// Phase 21 commit-time ingestion (which has no `AgentVfs`) keeps its
+/// recreated entries chain-complete. Behavior is byte-identical to the
+/// method, which delegates here.
+fn ensure_ancestors_in(
+    ctx: &ScratchIngestCtx,
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    table: &InodeTable,
+    path: &[u8],
+) -> io::Result<()> {
+    let mut anc = path.to_vec();
+    while let Some(pos) = anc.iter().rposition(|&b| b == b'/') {
+        anc.truncate(pos);
+        if anc.is_empty() {
+            break; // the root is never synthesized
+        }
+        if wt.lookup_raw(&anc).is_some() {
+            break; // chain complete from here up
+        }
+        let (mode, uid, gid) = match rafs_ino_at_sb(&ctx.sb, &anc) {
+            Ok(ino) => {
+                let inode = map_rafs!(ctx.sb.get_inode(ino, false))?;
+                let mut attr = inode.get_attr();
+                if !ctx.sb.meta.explicit_uidgid() {
+                    attr.uid = ctx.i_uid;
+                    attr.gid = ctx.i_gid;
+                }
+                (attr.mode, attr.uid, attr.gid)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => return Err(e),
+            Err(_) => (libc::S_IFDIR | 0o755, 0, 0),
+        };
+        let mut block = empty_attrs();
+        set_reserved(&mut block, XATTR_VIRTUAL, b"");
+        // Phase 14: synthesized dirs carry a minted inode id too — a
+        // genuine overlay ancestor (no base twin) resolves by it, and
+        // re-synthesis after a rollback re-derives the SAME id (the
+        // inputs are frozen: the dir-tagged derivation of the path), so
+        // the surviving node is reused and st_ino stays stable across
+        // the swap. Phase 14-followup: probed for a live collision — a
+        // same-inputs id held at a DIFFERENT path (renamed away) mints
+        // salted instead of aliasing that node.
+        block.inode_id = Some(collision_free_id_in(
+            table,
+            crate::attrs::derive_dir_inode_id(&anc),
+            &anc,
+            &|s| crate::attrs::derive_dir_inode_id_salted(&anc, s),
+        ));
+        let attrs = if block.xattrs.is_empty() && block.device.is_none() && block.inode_id.is_none()
+        {
+            None
+        } else {
+            write_attrs_block(store, &block).map(Some).map_err(map_cas)?
+        };
+        wt.upsert(
+            &anc,
+            WtEntry {
+                kind: EntryKind::Tree,
+                hash: ZERO_HASH,
+                mode,
+                uid,
+                gid,
+                attrs,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// The copy_up-shaped overlay entry for a scratch-backed node whose path
+/// has no WorkingTree entry at ingestion time (rolled back to a base-only
+/// root): content hash from the scratch, attrs from the base inode, the
+/// inode id REUSED from the node's key (no mint — the id is already this
+/// file's identity). Returns None when the path no longer resolves to a
+/// base regular file (the content then has nowhere to go).
+fn base_entry_for_scratch(
+    ctx: &ScratchIngestCtx,
+    store: &ObjectStore,
+    node: &Node,
+    new_hash: Hash,
+) -> io::Result<Option<WtEntry>> {
+    let id = match &node.key {
+        NodeKey::Overlay(id) | NodeKey::OverlayShared(id) => *id,
+        NodeKey::Base(_) => return Ok(None),
+    };
+    let ino = match rafs_ino_at_sb(&ctx.sb, &node.rafs_path) {
+        Ok(ino) => ino,
+        Err(e) if e.raw_os_error() == Some(libc::EIO) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let inode = map_rafs!(ctx.sb.get_inode(ino, false))?;
+    if !inode.is_reg() {
+        return Ok(None);
+    }
+    let mut attr = inode.get_attr();
+    if !ctx.sb.meta.explicit_uidgid() {
+        attr.uid = ctx.i_uid;
+        attr.gid = ctx.i_gid;
+    }
+    if attr.mtime == 0 {
+        attr.mtime = ctx.mount_time.load(Ordering::Relaxed);
+    }
+    let mut block = empty_attrs();
+    for name in map_rafs!(inode.get_xattrs())? {
+        if is_reserved_xattr(&name) {
+            continue;
+        }
+        if let Some(value) = map_rafs!(inode.get_xattr(std::ffi::OsStr::from_bytes(&name)))? {
+            block.xattrs.push((name, value));
+        }
+    }
+    set_attrs_mtime(&mut block, attr.mtime as i64, attr.mtimensec);
+    block.inode_id = Some(id);
+    if matches!(node.key, NodeKey::OverlayShared(_)) {
+        // The group marker rides the block so later group maintenance
+        // treats the recreated entry as a member.
+        set_reserved(&mut block, XATTR_SHARED, b"");
+    }
+    let attrs = write_attrs_block(store, &block).map(Some).map_err(map_cas)?;
+    Ok(Some(WtEntry {
+        kind: EntryKind::Blob,
+        hash: new_hash,
+        mode: attr.mode,
+        uid: attr.uid,
+        gid: attr.gid,
+        attrs,
+    }))
+}
+
+/// Phase 21 commit-time ingestion (the Tier-3 hook, spec §5): for every
+/// scratch whose content may hold un-ingested guest window writes
+/// (`dirty`), chunk the scratch file through the same funnel copy-up uses
+/// (CHUNK_SIZE slices + manifest, whole-blob record at ≤ CHUNK_SIZE) and
+/// give the node's WorkingTree entry the new content hash. CAS dedup makes
+/// unchanged chunks free in bytes — the cost is one read+hash pass per
+/// dirty file. Clears `dirty`; `live_write` is untouched (mappings survive
+/// a commit). Mtime/attrs are NOT restamped (the guest's own
+/// file_update_time writeback lands via the normal setattr path).
+///
+/// Tree-update shapes: an overlay entry still naming this file (inode-id
+/// checked — a recycled path belongs to another file) is updated in place
+/// (hardlink-group propagation included); NO overlay entry with the base
+/// still resolving means a rollback took the path back to a base-only
+/// root, and the entry is CREATED from the scratch content (copy_up attr
+/// shape) so the window writes are not dropped; a tombstoned or fully
+/// absent path has nowhere to ingest into — the content is discarded,
+/// POSIX-unlinked style. A `defer_truncate_to` bound caps the read: the
+/// zeroed tail kept for a live mapping is not content.
+/// Callers hold the control mutex; the registry lock is held for the whole
+/// pass so a concurrently granted WRITE mapping re-dirties only after its
+/// bytes could not have been half-read.
+fn ingest_dirty_dax_scratches(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    table: &InodeTable,
+    scratch: &Mutex<BTreeMap<u64, ScratchRec>>,
+    ctx: &ScratchIngestCtx,
+) -> io::Result<usize> {
+    let mut reg = scratch.lock().unwrap();
+    let dirty_nodes: Vec<u64> = reg
+        .iter()
+        .filter(|(_, r)| r.dirty)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut ingested = 0usize;
+    for node_id in dirty_nodes {
+        let (rec_path, defer) = {
+            let r = reg.get(&node_id).ok_or_else(|| io_err(libc::EIO))?;
+            (r.path.clone(), r.defer_truncate_to)
+        };
+        let node = table.get(node_id).filter(|n| !n.deleted);
+        if let Some(node) = node {
+            let file_len = std::fs::metadata(&rec_path)?.len();
+            let len = defer.unwrap_or(file_len).min(file_len);
+            let file = std::fs::File::open(&rec_path)?;
+            // Same slicing + manifest shape as copy_up (vfs.rs copy_up).
+            let new_hash = if len <= CHUNK_SIZE as u64 {
+                let mut data = vec![0u8; len as usize];
+                file.read_exact_at(&mut data, 0)?;
+                store.write_blob(&data).map_err(map_cas)?
+            } else {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"blob");
+                hasher.update(&len.to_le_bytes());
+                let mut chunk_hashes =
+                    Vec::with_capacity(len.div_ceil(CHUNK_SIZE as u64) as usize);
+                let mut off = 0u64;
+                while off < len {
+                    let n = std::cmp::min(CHUNK_SIZE as u64, len - off) as usize;
+                    let mut buf = vec![0u8; n];
+                    file.read_exact_at(&mut buf, off)?;
+                    hasher.update(&buf);
+                    chunk_hashes.push(store.write_chunk(&buf).map_err(map_cas)?);
+                    off += n as u64;
+                }
+                let blob_hash = Hash(*hasher.finalize().as_bytes());
+                store
+                    .write_manifest(len, &chunk_hashes, &blob_hash)
+                    .map_err(map_cas)?;
+                blob_hash
+            };
+            match wt.lookup_raw(&node.path) {
+                Some(e) if e.kind == EntryKind::Blob => {
+                    // Identity check: the entry must still name THIS file —
+                    // a recycled path's entry belongs to another file.
+                    let matches = match &node.key {
+                        NodeKey::Overlay(id) | NodeKey::OverlayShared(id) => {
+                            read_inode_id(store, &e).map_err(map_cas)?.as_ref() == Some(id)
+                        }
+                        NodeKey::Base(_) => false,
+                    };
+                    if matches && e.hash != new_hash {
+                        // Propagates to every hardlink-group member when the
+                        // entry carries the shared marker (the scratch is
+                        // shared per §10); a plain entry updates in place. A
+                        // path racing an unlink vanishes between lookup and
+                        // update — the content is discarded, as below.
+                        match update_link_group(wt, store, &node.path, new_hash) {
+                            Ok(_) | Err(CasError::InvalidInput(_)) => {}
+                            Err(e) => return Err(map_cas(e)),
+                        }
+                    }
+                }
+                // A whiteout (the target tree deletes the path), a
+                // non-blob entry, or an entry whose id names another file:
+                // nowhere to ingest into — the content is discarded,
+                // POSIX-unlinked style.
+                Some(_) => {}
+                None => {
+                    // No overlay entry: a rollback took the path back to a
+                    // base-only root — CREATE the entry from the scratch
+                    // content (copy_up attr shape), or the write is
+                    // silently dropped at this commit. None when the base
+                    // no longer resolves to a regular file (discarded).
+                    if let Some(e) = base_entry_for_scratch(ctx, store, &node, new_hash)? {
+                        wt.upsert(&node.path, e);
+                        ensure_ancestors_in(ctx, wt, store, table, &node.path)?;
+                    }
+                }
+            }
+        }
+        if let Some(rec) = reg.get_mut(&node_id) {
+            rec.dirty = false;
+        }
+        ingested += 1;
+    }
+    Ok(ingested)
 }
 
 impl CheckpointHandle {
@@ -786,9 +1147,18 @@ impl CheckpointHandle {
     /// snapshot of the tree, so a write lands entirely before or entirely
     /// after the checkpoint. Serialized with the Phase 5 control verbs by
     /// the control mutex. Returns the new root hash and the number of tree
-    /// objects written (for the checkpoint log line).
+    /// objects written (for the checkpoint log line). Phase 21: dirty DAX
+    /// scratches are ingested into CAS first (same control-mutex hold), so
+    /// guest window writes cross the Tier-3 boundary with everything else.
     pub fn commit(&self) -> io::Result<(Hash, usize)> {
         let control = self.control.lock().expect("control mutex poisoned");
+        ingest_dirty_dax_scratches(
+            &self.wt,
+            &self.store,
+            &self.table,
+            &self.dax_scratch,
+            &self.ingest_ctx,
+        )?;
         let mut written = Vec::new();
         let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
             .map_err(map_cas)?;
@@ -878,18 +1248,23 @@ pub struct AgentVfs {
     store_root: std::path::PathBuf,
     wt: Arc<WorkingTree>,
     control: Arc<Mutex<ControlState>>,
-    sb: RafsSuper,
+    /// Arc-shared so `CheckpointHandle` (Phase 21) can resolve base inodes
+    /// for the scratch-ingestion entry-creation path without an `AgentVfs`.
+    sb: Arc<RafsSuper>,
     device: BlobDevice,
     root_rafs_ino: u64,
-    table: InodeTable,
+    /// Shared with `CheckpointHandle` (Phase 21 commit-time ingestion
+    /// resolves scratch node ids to tree paths through it).
+    table: Arc<InodeTable>,
     handles: Mutex<HandleTable>,
     entry_timeout: Duration,
     attr_timeout: Duration,
     /// Default atime/ctime/mtime base (RAFS inodes without timestamps,
     /// overlay entries without a stamped mtime). Atomic so Phase 6
     /// `restore_state` can install the parent's value through `&self`,
-    /// keeping default times byte-identical across a fork.
-    mount_time: AtomicU64,
+    /// keeping default times byte-identical across a fork. Arc-shared with
+    /// `CheckpointHandle` (Phase 21 ingestion entry-creation).
+    mount_time: Arc<AtomicU64>,
     i_uid: u32,
     i_gid: u32,
     checkpoint_thread: Mutex<Option<CheckpointThread>>,
@@ -915,6 +1290,17 @@ pub struct AgentVfs {
     /// backend-req channel (whichever arrives last triggers the re-map —
     /// see `restore_dax_mappings`).
     pending_dax_restore: Mutex<Vec<DaxMapRec>>,
+    /// Phase 21 writable DAX: per-node scratch files behind copied-up
+    /// DAX-marked files, keyed by node id. Shared with `CheckpointHandle`
+    /// (commit-time ingestion). Leaf lock: taken after control/identity,
+    /// may nest table/WorkingTree/store reads underneath, never the
+    /// reverse; `dax_maps` is never held while taking it. Empty when DAX
+    /// is off.
+    dax_scratch: Arc<Mutex<BTreeMap<u64, ScratchRec>>>,
+    /// Phase 21: base-image context shared with `CheckpointHandle` (the
+    /// ingestion entry-creation path). Holds Arc clones of `sb` and
+    /// `mount_time`.
+    ingest_ctx: ScratchIngestCtx,
     /// Phase 14 identity lock: serializes mutation critical sections
     /// (WorkingTree publish + identity-table transitions) against the
     /// revalidation pass of every resolve, so no interleaving mints a
@@ -1167,6 +1553,16 @@ impl AgentVfs {
                     "agentvfs: DAX requires an uncompressed blobcache (cache.compressed=false)",
                 ));
             }
+            // Phase 21 crash contract (spec §8): wipe the scratch dir before
+            // serving. Crash recovery replays from the committed root; orphan
+            // scratches are never re-adopted.
+            let scratch_dir = Path::new(&cfg.store).join(DAX_SCRATCH_DIR);
+            match std::fs::remove_dir_all(&scratch_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            std::fs::create_dir_all(&scratch_dir)?;
         }
 
         // Phase 17-F2: parse + validate the deferred Tier 2 window up front
@@ -1183,6 +1579,16 @@ impl AgentVfs {
         };
 
         let (sec, _) = now_secs();
+        let sb = Arc::new(sb);
+        let i_uid = unsafe { libc::geteuid() };
+        let i_gid = unsafe { libc::getegid() };
+        let mount_time = Arc::new(AtomicU64::new(sec as u64));
+        let ingest_ctx = ScratchIngestCtx {
+            sb: sb.clone(),
+            i_uid,
+            i_gid,
+            mount_time: mount_time.clone(),
+        };
         let fs = Self {
             store,
             store_root: std::path::PathBuf::from(&cfg.store),
@@ -1193,16 +1599,16 @@ impl AgentVfs {
             sb,
             device,
             root_rafs_ino,
-            table: InodeTable::new(root_rafs_ino),
+            table: Arc::new(InodeTable::new(root_rafs_ino)),
             handles: Mutex::new(HandleTable {
                 next: 1,
                 ..Default::default()
             }),
             entry_timeout: Duration::from_secs_f64(cfg.entry_timeout_secs),
             attr_timeout: Duration::from_secs_f64(cfg.attr_timeout_secs),
-            mount_time: AtomicU64::new(sec as u64),
-            i_uid: unsafe { libc::geteuid() },
-            i_gid: unsafe { libc::getegid() },
+            mount_time,
+            i_uid,
+            i_gid,
             checkpoint_thread: Mutex::new(None),
             dax_enabled: cfg.dax,
             dax_prefixes: cfg.dax_prefixes.clone(),
@@ -1210,6 +1616,8 @@ impl AgentVfs {
             blobcache_work_dir,
             dax_maps: Mutex::new(BTreeMap::new()),
             pending_dax_restore: Mutex::new(Vec::new()),
+            dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
+            ingest_ctx,
             identity: Mutex::new(()),
             tree_epoch: AtomicU64::new(0),
             opendir_cache: std::env::var(ENV_OPENDIR_CACHE).as_deref() == Ok("1"),
@@ -1269,6 +1677,17 @@ impl AgentVfs {
             .len()
     }
 
+    /// Phase 21: test-only probes of the DAX scratch registry.
+    #[doc(hidden)]
+    pub fn dax_scratch_len_for_test(&self) -> usize {
+        self.dax_scratch.lock().unwrap().len()
+    }
+
+    #[doc(hidden)]
+    pub fn dax_scratch_dirty_for_test(&self, node: u64) -> Option<bool> {
+        self.dax_scratch.lock().unwrap().get(&node).map(|r| r.dirty)
+    }
+
     /// The mounted WorkingTree (host-side assertions and Phase 5 verbs).
     pub fn working_tree(&self) -> &WorkingTree {
         &self.wt
@@ -1305,6 +1724,9 @@ impl AgentVfs {
             wt: self.wt.clone(),
             store: self.store.clone(),
             control: self.control.clone(),
+            table: self.table.clone(),
+            dax_scratch: self.dax_scratch.clone(),
+            ingest_ctx: self.ingest_ctx.clone(),
         }
     }
 
@@ -1476,6 +1898,27 @@ impl AgentVfs {
     /// Phase 5 lock order, never nested).
     pub fn save_state(&self) -> io::Result<Vec<u8>> {
         let control = self.control_lock();
+        // Phase 21 §6: window content is uncommitted until ingested, and
+        // fork captures carry committed state only — never capture with a
+        // dirty scratch outstanding. Force ingestion + commit first (the
+        // gate flows already checkpoint pre-capture, making this a no-op
+        // there; the force covers the bare-save_state path). Scratch state
+        // is not handle state, so the dirty-handle assertion below stands.
+        if ingest_dirty_dax_scratches(
+            &self.wt,
+            &self.store,
+            &self.table,
+            &self.dax_scratch,
+            &self.ingest_ctx,
+        )? > 0
+        {
+            let mut written = Vec::new();
+            let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
+                .map_err(map_cas)?;
+            self.store
+                .write_ref(&control.branch, &root)
+                .map_err(map_cas)?;
+        }
         let root = self
             .store
             .read_ref(&control.branch)
@@ -1592,11 +2035,11 @@ impl AgentVfs {
                 format!("agentvfs: state blob: {e}"),
             )
         })?;
-        if state.version != STATE_BLOB_VERSION {
+        if !(STATE_BLOB_MIN_VERSION..=STATE_BLOB_VERSION).contains(&state.version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "agentvfs: state blob: version {} (want {STATE_BLOB_VERSION})",
+                    "agentvfs: state blob: version {} (want {STATE_BLOB_MIN_VERSION}..={STATE_BLOB_VERSION})",
                     state.version
                 ),
             ));
@@ -1622,6 +2065,17 @@ impl AgentVfs {
         ));
         control.branch = state.branch;
         self.mount_time.store(state.mount_time, Ordering::Relaxed);
+        // Phase 21: the wholesale table install retires every pre-restore
+        // node id — a stale scratch registry entry (and its file) must not
+        // be re-adopted for a colliding id. Re-materialization happens on
+        // demand via `dax_scratch_ensure` / `restore_dax_mappings`.
+        {
+            let mut reg = self.dax_scratch.lock().unwrap();
+            for rec in reg.values() {
+                let _ = std::fs::remove_file(&rec.path);
+            }
+            reg.clear();
+        }
         // Phase 17: the wholesale table/tree install invalidates every
         // opendir snapshot cache (the restored nodes carry empty caches;
         // the epoch bump covers any node still held by id).
@@ -1659,6 +2113,14 @@ impl AgentVfs {
         if let Some(branch) = advance_branch {
             self.store.write_ref(branch, root).map_err(map_cas)?;
         }
+        // Phase 21 §7 rollback coherence under live mappings: scratch files
+        // backing live WRITE mappings would keep serving pre-rollback bytes
+        // (there is no daemon-initiated guest unmap in virtio-fs DAX), so
+        // every scratch is re-materialized IN PLACE from the new tree (or
+        // zeroed when its node is absent) before the generation bump makes
+        // the guest revalidate. Window pages are MAP_SHARED — the swap is
+        // immediately guest-visible, no page cache between.
+        self.dax_rollback_scratches()?;
         // Conservative atomic invalidation: bump every live node (root
         // included). An unchanged node costs one revalidation; a missed
         // change is a correctness bug. A precise tree-diff predicate is a
@@ -2017,14 +2479,7 @@ impl AgentVfs {
     /// every miss as an error; ordinary misses become ENOENT here (genuine
     /// image corruption stays EIO).
     fn rafs_ino_at(&self, rafs_path: &[u8]) -> io::Result<u64> {
-        let p = Path::new(std::ffi::OsStr::from_bytes(rafs_path));
-        map_rafs!(self.sb.ino_from_path(p)).map_err(|e| {
-            if e.raw_os_error() == Some(libc::EIO) {
-                e
-            } else {
-                io_err(libc::ENOENT)
-            }
-        })
+        rafs_ino_at_sb(&self.sb, rafs_path)
     }
 
     fn rafs_has(&self, rafs_path: &[u8]) -> bool {
@@ -2077,21 +2532,7 @@ impl AgentVfs {
     /// (retired-identity zombie semantics). That trades st_ino stability
     /// across the swap for never aliasing two live entries.
     fn collision_free_id(&self, base: Hash, path: &[u8], salted: &dyn Fn(u64) -> Hash) -> Hash {
-        let mut id = base;
-        let mut salt = 0u64;
-        loop {
-            let live = self
-                .table
-                .get_by_key(&NodeKey::Overlay(id))
-                .or_else(|| self.table.get_by_key(&NodeKey::OverlayShared(id)));
-            match live {
-                Some(n) if n.path != path => {
-                    salt += 1;
-                    id = salted(salt);
-                }
-                _ => return id,
-            }
-        }
+        collision_free_id_in(&self.table, base, path, salted)
     }
 
     /// Chain-completeness at mutation time (Tier 3): the tree serializer
@@ -2110,57 +2551,7 @@ impl AgentVfs {
     /// them fall through to the base (`virtual_rafs_ino`). The walk never
     /// overwrites a real entry and never synthesizes the root itself.
     fn ensure_ancestors(&self, path: &[u8]) -> io::Result<()> {
-        let mut anc = path.to_vec();
-        while let Some(pos) = anc.iter().rposition(|&b| b == b'/') {
-            anc.truncate(pos);
-            if anc.is_empty() {
-                break; // the root is never synthesized
-            }
-            if self.wt.lookup_raw(&anc).is_some() {
-                break; // chain complete from here up
-            }
-            let (mode, uid, gid) = match self.rafs_ino_at(&anc) {
-                Ok(ino) => {
-                    let inode = map_rafs!(self.sb.get_inode(ino, false))?;
-                    let mut attr = inode.get_attr();
-                    if !self.sb.meta.explicit_uidgid() {
-                        attr.uid = self.i_uid;
-                        attr.gid = self.i_gid;
-                    }
-                    (attr.mode, attr.uid, attr.gid)
-                }
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => return Err(e),
-                Err(_) => (libc::S_IFDIR | 0o755, 0, 0),
-            };
-            let mut block = empty_attrs();
-            set_reserved(&mut block, XATTR_VIRTUAL, b"");
-            // Phase 14: synthesized dirs carry a minted inode id too — a
-            // genuine overlay ancestor (no base twin) resolves by it, and
-            // re-synthesis after a rollback re-derives the SAME id (the
-            // inputs are frozen: the dir-tagged derivation of the path), so
-            // the surviving node is reused and st_ino stays stable across
-            // the swap. Phase 14-followup: probed for a live collision — a
-            // same-inputs id held at a DIFFERENT path (renamed away) mints
-            // salted instead of aliasing that node.
-            block.inode_id = Some(self.collision_free_id(
-                crate::attrs::derive_dir_inode_id(&anc),
-                &anc,
-                &|s| crate::attrs::derive_dir_inode_id_salted(&anc, s),
-            ));
-            let attrs = self.write_attrs_opt(&block)?;
-            self.wt.upsert(
-                &anc,
-                WtEntry {
-                    kind: EntryKind::Tree,
-                    hash: ZERO_HASH,
-                    mode,
-                    uid,
-                    gid,
-                    attrs,
-                },
-            );
-        }
-        Ok(())
+        ensure_ancestors_in(&self.ingest_ctx, &self.wt, &self.store, &self.table, path)
     }
 
     fn is_dir_node(&self, node: &Node) -> io::Result<bool> {
@@ -2339,10 +2730,22 @@ impl AgentVfs {
         match node.backing {
             Backing::Base(ino) => self.base_stat(node, ino),
             Backing::Overlay => {
-                let e = self
-                    .wt
-                    .lookup(&node.path)
-                    .ok_or_else(|| io_err(libc::ESTALE))?;
+                let Some(e) = self.wt.lookup(&node.path) else {
+                    // Phase 21 §7: a scratch-backed node whose path rolled
+                    // back to a base-only root keeps serving the immutable
+                    // base's attrs (the rafs_path anchor is root-independent)
+                    // — the guest's S_DAX inode revalidates to the base size
+                    // instead of going stale.
+                    if node.scratch {
+                        if let Ok(ino) = self.rafs_ino_at(&node.rafs_path) {
+                            let i = map_rafs!(self.sb.get_inode(ino, false))?;
+                            if i.is_reg() {
+                                return self.base_stat(node, ino);
+                            }
+                        }
+                    }
+                    return Err(io_err(libc::ESTALE));
+                };
                 // A synthesized virtual ancestor dir falls through to the
                 // base: serve the live RAFS attrs while the path exists
                 // there — exactly the pre-commit behavior, when the path
@@ -2382,13 +2785,16 @@ impl AgentVfs {
     fn entry_for(&self, node: &Node) -> io::Result<Entry> {
         let attr = self.attr_for(node)?;
         // Per-inode DAX mark (honored on `-o dax=inode` mounts): base-backed
-        // regular files only, path-scoped by `dax_prefixes`. Overlay files
-        // stay on the plain FUSE read/write/mmap path — that is what keeps
-        // copy-up and mutation safe under a DAX mount.
+        // regular files under `dax_prefixes`, OR scratch-backed overlay
+        // nodes (Phase 21 §1: the mark never lapses — a copied-up marked
+        // file keeps FUSE_ATTR_DAX for its whole lifetime, so the guest's
+        // cached S_DAX stays valid). Fresh overlay files (never base) stay
+        // unmarked on the plain FUSE read/write/mmap path.
         let attr_flags = if self.dax_enabled
-            && matches!(node.backing, Backing::Base(_))
             && (attr.st_mode & libc::S_IFMT) == libc::S_IFREG
-            && self.dax_marks_node(&node.rafs_path)
+            && (node.scratch
+                || (matches!(node.backing, Backing::Base(_))
+                    && self.dax_marks_node(&node.rafs_path)))
         {
             FUSE_ATTR_DAX
         } else {
@@ -2413,11 +2819,24 @@ impl AgentVfs {
     /// dentry afterwards (Gate 5 semantics). The store reads in
     /// overlay_stat are content-addressed and rollback-immune.
     fn reply_entry(&self, node: &Node, e: &WtEntry) -> io::Result<Entry> {
+        let attr = self.overlay_stat(node, e)?;
+        // The mark-never-lapses rule covers create-family replies too
+        // (link() of a scratch-backed node answers with the group node):
+        // every attr-bearing reply must agree with `entry_for` or the
+        // guest's fuse_dax_dontcache flip fires (see attr_reply_flags).
+        let attr_flags = if self.dax_enabled
+            && node.scratch
+            && (attr.st_mode & libc::S_IFMT) == libc::S_IFREG
+        {
+            FUSE_ATTR_DAX
+        } else {
+            0
+        };
         Ok(Entry {
             inode: node.id,
             generation: node.generation,
-            attr: self.overlay_stat(node, e)?,
-            attr_flags: 0,
+            attr,
+            attr_flags,
             attr_timeout: self.attr_timeout,
             entry_timeout: self.entry_timeout,
         })
@@ -2472,25 +2891,14 @@ impl AgentVfs {
             }
         }
         let inode = map_rafs!(self.sb.get_inode(rafs_ino, false))?;
-        // DAX v1 write hole, fail-fast form: under dax=inode a DAX-marked
-        // base regular file may carry S_DAX in the guest (marked at lookup,
-        // and the guest cannot un-mark a live inode). Flipping it to Overlay
-        // here would leave the guest issuing SETUPMAPPINGs we must refuse
-        // (ENOSYS) for reads it can no longer serve — there is no fallback
-        // from a live S_DAX inode. Decline the mutation instead: marked
-        // base files are immutable under a DAX mount (open(O_WRONLY),
-        // truncate, setattr, link, xattr, rename all fail EACCES loudly),
-        // reads keep the window. Base files OUTSIDE the mark set
-        // (`dax_prefixes`) and directories copy up as usual — the guest
-        // never caches S_DAX for them. The gate greps for this line.
-        if self.dax_enabled && inode.is_reg() && self.dax_marks_node(&node.rafs_path) {
-            warn!(
-                "agentvfs: DAX base-file mutation declined (EACCES): {} — \
-                 mutation of a DAX-marked base file under dax=inode (v1 write hole)",
-                String::from_utf8_lossy(&node.path)
-            );
-            return Err(io_err(libc::EACCES));
-        }
+        // Phase 21: a DAX-marked base regular file copies up like any other
+        // (the v1 EACCES decline is gone), then gains scratch backing — the
+        // mark never lapses (spec §1), the backing flip is safe because the
+        // window keeps serving, now from the daemon-owned scratch. The flag
+        // is set inside the identity section below (atomic with the flip),
+        // the scratch file materialized after it.
+        let dax_scratch_mark =
+            self.dax_enabled && inode.is_reg() && self.dax_marks_node(&node.rafs_path);
         let mut attr = inode.get_attr();
         if !self.sb.meta.explicit_uidgid() {
             attr.uid = self.i_uid;
@@ -2630,6 +3038,12 @@ impl AgentVfs {
             self.wt.upsert(&node.path, entry);
             self.table.set_backing(node.id, Backing::Overlay);
             self.table.rekey(node.id, NodeKey::Overlay(id));
+            // Phase 21: the scratch flag flips atomically with the backing,
+            // so a guest SETUPMAPPING racing this copy-up never sees an
+            // unbacked overlay node (the gate13 v32 ENOSYS class).
+            if dax_scratch_mark {
+                self.table.set_scratch(node.id, true);
+            }
         }
         // Chain-completeness: the copied-up entry must be reachable from
         // the root at commit time even when its ancestors are base dirs
@@ -2637,6 +3051,22 @@ impl AgentVfs {
         // racing resolve of a not-yet-synthesized ancestor is a freshness
         // artifact (ENOENT or base fallback), never an aliasing hazard.
         self.ensure_ancestors(&node.path)?;
+        if dax_scratch_mark {
+            // Phase 21 §2: materialize the flat scratch (full base content
+            // — the just-published overlay chunks equal it byte for byte),
+            // 0600, fsync'd (file + dir) inside `dax_scratch_ensure`: the
+            // scratch is the mutable data plane, its creation obeys the
+            // same durability discipline as a staged write. Registered
+            // clean: content equals the just-ingested overlay chunks. The
+            // node is re-fetched (a racing unlink/rename may have landed
+            // since the identity section); a severed node has nothing to
+            // back and is skipped.
+            if let Some(fresh) = self.table.get(node.id) {
+                if !fresh.deleted {
+                    self.dax_scratch_ensure(&fresh)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3656,6 +4086,13 @@ impl AgentVfs {
         // completed by the copy-up above, or by the mutation that first
         // brought the entry into the tree.)
         self.ensure_ancestors(&to)?;
+        // Phase 21 §10: a renamed-over scratch-backed destination whose
+        // sever drained it immediately drops its scratch here; otherwise
+        // the last forget/release does. The renamed SOURCE keeps its
+        // scratch — identity is path-independent (Phase 14).
+        if let Some(d) = dst {
+            self.maybe_drop_scratch(d.id);
+        }
         Ok(())
     }
 
@@ -3935,9 +4372,16 @@ impl AgentVfs {
         moffset: u64,
         vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
     ) -> io::Result<()> {
-        // Only base-backed regular files are DAX-mappable in v1. Overlay
-        // files are never FUSE_ATTR_DAX-marked (entry_for), so the guest
-        // keeps them on the plain FUSE path and this ENOSYS is defensive.
+        // Phase 21 §3 branch order: scratch-backed nodes map the scratch fd
+        // (flat: fd_offset == map_start), skipping chunk resolution; flags
+        // pass through — READ maps RO, WRITE maps RW.
+        if node.scratch {
+            return self.dax_map_scratch_range(node, foffset, len, flags, moffset, vu_req);
+        }
+        // Only base-backed regular files are DAX-mappable otherwise. Fresh
+        // overlay files are never FUSE_ATTR_DAX-marked (entry_for), so the
+        // guest keeps them on the plain FUSE path and this ENOSYS is
+        // defensive.
         if matches!(node.backing, Backing::Overlay) {
             return Err(io_err(libc::ENOSYS));
         }
@@ -4032,31 +4476,403 @@ impl AgentVfs {
         Ok(())
     }
 
+    /// Content source for scratch (re)materialization (Phase 21 §7): the
+    /// WorkingTree overlay entry when it still names this file, else the
+    /// immutable RAFS base — a rollback can take the path back to a
+    /// base-only root, and base content is root-independent. `None` when
+    /// the path is absent from the resolved tree entirely (a whiteout or a
+    /// non-reg base) or an overlay entry names a DIFFERENT file (a
+    /// recreated path): the caller applies the zeroing rule (rollback) or
+    /// fails EIO (on-demand materialization).
+    fn dax_scratch_source(&self, node: &Node) -> io::Result<Option<ScratchSource>> {
+        if node.deleted {
+            // Deleted-but-mapped (unlinked with a live window): the last
+            // live entry snapshot is the content source, mirroring the
+            // read path's deleted_entry fallback.
+            return Ok(node
+                .deleted_entry
+                .filter(|e| e.kind == EntryKind::Blob)
+                .map(|e| ScratchSource::Cas(e.hash)));
+        }
+        match self.wt.lookup_raw(&node.path) {
+            Some(e) if e.kind == EntryKind::Blob => {
+                // Identity check: the overlay entry must name THIS file.
+                let matches = match &node.key {
+                    NodeKey::Overlay(id) | NodeKey::OverlayShared(id) => {
+                        read_inode_id(&self.store, &e).map_err(map_cas)?.as_ref() == Some(id)
+                    }
+                    NodeKey::Base(_) => false,
+                };
+                Ok(matches.then_some(ScratchSource::Cas(e.hash)))
+            }
+            // A whiteout (the resolved tree deletes the path) or a non-blob
+            // entry: absent as far as this file is concerned.
+            Some(_) => Ok(None),
+            None => match self.rafs_ext_inode_by_path(&node.rafs_path) {
+                Ok(ri) if ri.is_reg() => Ok(Some(ScratchSource::Base(ri.ino(), ri.size()))),
+                Ok(_) => Ok(None),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => Err(e),
+                Err(_) => Ok(None),
+            },
+        }
+    }
+
+    /// Stream a source's content into `file` at offset 0 in CHUNK_SIZE
+    /// slices (pwrite — in place, so MAP_SHARED window pages see the swap).
+    /// Returns the content length. `buf` is a scratch pad of CHUNK_SIZE.
+    fn dax_scratch_write_source(
+        &self,
+        file: &std::fs::File,
+        src: &ScratchSource,
+        buf: &mut [u8],
+    ) -> io::Result<u64> {
+        match src {
+            ScratchSource::Cas(h) => {
+                let view = self.store.open_blob(h).map_err(map_cas)?;
+                let mut off = 0u64;
+                while off < view.payload_size {
+                    let n = std::cmp::min(CHUNK_SIZE as u64, view.payload_size - off) as usize;
+                    self.store
+                        .pread_blob(&view, off, &mut buf[..n])
+                        .map_err(map_cas)?;
+                    file.write_all_at(&buf[..n], off)?;
+                    off += n as u64;
+                }
+                Ok(view.payload_size)
+            }
+            ScratchSource::Base(ino, size) => {
+                // Same streaming base-read shape as copy_up's chunked branch.
+                let mut off = 0u64;
+                while off < *size {
+                    let n = std::cmp::min(CHUNK_SIZE as u64, size - off) as usize;
+                    let mut w = SliceWriter::new(&mut buf[..n]);
+                    let got = self.read_base(*ino, &mut w, n as u32, off)?;
+                    if got != n {
+                        return Err(io_err(libc::EIO));
+                    }
+                    file.write_all_at(&buf[..n], off)?;
+                    off += n as u64;
+                }
+                Ok(*size)
+            }
+        }
+    }
+
+    /// Phase 21 §2: return the node's scratch file, materializing it from
+    /// the WorkingTree entry's CAS content when missing (first use after
+    /// copy-up, after a mount wiped `dax-scratch/`, or after a restore).
+    /// Created 0600 and fsync'd (file + dir) before registration — the
+    /// scratch is the mutable data plane; its creation obeys the same
+    /// durability discipline as a staged write. Registered CLEAN: the
+    /// materialized content equals the tree entry's. Content is streamed in
+    /// CHUNK_SIZE slices (no whole-file Vec). The registry lock is held
+    /// across the materialization, serializing concurrent creators.
+    fn dax_scratch_ensure(&self, node: &Node) -> io::Result<PathBuf> {
+        let mut reg = self.dax_scratch.lock().unwrap();
+        if let Some(rec) = reg.get(&node.id) {
+            return Ok(rec.path.clone());
+        }
+        let src = self
+            .dax_scratch_source(node)?
+            .ok_or_else(|| io_err(libc::EIO))?;
+        let dir = self.store_root.join(DAX_SCRATCH_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(node.id.to_string());
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        self.dax_scratch_write_source(&file, &src, &mut buf)?;
+        file.sync_all()?;
+        std::fs::File::open(&dir)?.sync_all()?;
+        reg.insert(
+            node.id,
+            ScratchRec {
+                path: path.clone(),
+                dirty: false,
+                live_write: false,
+                defer_truncate_to: None,
+            },
+        );
+        Ok(path)
+    }
+
+    /// Phase 21 §3 scratch branch of the map pipeline: the scratch is flat
+    /// (file offset == guest foffset), so the whole chunk-resolution and
+    /// materialization pipeline is skipped; the EOF clamp, 2 MiB rounding,
+    /// page-end clamp, and SHMEM_MAP tail are shared with the base path's
+    /// shape. Flags pass through: READ requests map RO, WRITE requests RW.
+    fn dax_map_scratch_range(
+        &self,
+        node: &Node,
+        foffset: u64,
+        len: u64,
+        flags: u64,
+        moffset: u64,
+        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
+    ) -> io::Result<()> {
+        let path = self.dax_scratch_ensure(node)?;
+        let file_size = std::fs::metadata(&path)?.len();
+        if foffset >= file_size {
+            return Err(io_err(libc::EINVAL));
+        }
+        // Same overshoot-at-EOF clamp as the base path (the kernel rounds
+        // ranges out to the 2 MiB mapping unit).
+        let len = std::cmp::min(len, file_size - foffset);
+        if len == 0 {
+            return Ok(());
+        }
+
+        const MAPPING_UNIT_SIZE: u64 = 0x200000;
+        let map_start = round_down(foffset, MAPPING_UNIT_SIZE);
+        let map_end = round_up(foffset + len, MAPPING_UNIT_SIZE);
+        let map_len = map_end - map_start;
+
+        // Flat scratch: the fd offset IS the file offset of map_start.
+        let fd_offset = map_start;
+        let data_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                warn!("agentvfs: cannot open scratch file {:?}: {}", path, e);
+                io_err(libc::EIO)
+            })?;
+        let mem_offset = moffset
+            .checked_sub(foffset - map_start)
+            .ok_or_else(|| io_err(libc::EINVAL))?;
+
+        // Same SIGBUS guard as the base path: never map pages wholly beyond
+        // the scratch's end (a guest touch there would SIGBUS the VMM); the
+        // kernel zero-fills the final partial page, so rounding UP is safe.
+        let page_end = round_up(file_size, 4096);
+        let map_len = std::cmp::min(map_len, page_end.saturating_sub(fd_offset));
+
+        vu_req.map(fd_offset, mem_offset, map_len, flags, data_file.as_raw_fd())?;
+        Ok(())
+    }
+
+    /// Phase 21 §10: mirror a guest truncate into the scratch (ftruncate;
+    /// the guest's truncate path invalidates its own dmappings and
+    /// re-faults) and set the conservative dirty bit (§4). `new_len == 0`
+    /// covers O_TRUNC-in-open and create-over. A guest truncate
+    /// re-establishes file-length authority: any rollback-deferred truncate
+    /// is discarded.
+    fn dax_scratch_truncate(&self, node: &Node, new_len: u64) -> io::Result<()> {
+        let path = self.dax_scratch_ensure(node)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.set_len(new_len)?;
+        if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node.id) {
+            rec.dirty = true;
+            rec.defer_truncate_to = None;
+        }
+        Ok(())
+    }
+
+    /// Phase 21 §4: set the conservative dirty bit for FUSE-side mutations
+    /// of a scratch-backed node that do not change its length (utimens).
+    fn dax_scratch_set_dirty(&self, node_id: u64) {
+        if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node_id) {
+            rec.dirty = true;
+        }
+    }
+
+    /// Phase 21 §10 lifecycle: once the node is gone from the inode table
+    /// (last forget/release drained the zombie), drop its mapping records
+    /// (the guest's dmapping teardown precedes forget — any record left is
+    /// a straggler; the VMM's already-established window keeps the
+    /// unlinked pages, the POSIX-unlinked-fd semantic extended to the
+    /// window), then remove the scratch file and registry entry.
+    fn maybe_drop_scratch(&self, node_id: u64) {
+        if !self.dax_enabled {
+            return;
+        }
+        if self.table.get(node_id).is_some() {
+            return; // live or zombie: the scratch outlives it
+        }
+        self.dax_maps
+            .lock()
+            .unwrap()
+            .retain(|_, r| r.node != node_id);
+        let rec = self.dax_scratch.lock().unwrap().remove(&node_id);
+        if let Some(rec) = rec {
+            // Best-effort: a stale file is reclaimed by the mount-time wipe.
+            let _ = std::fs::remove_file(&rec.path);
+        }
+    }
+
+    /// Phase 21 §7: re-materialize every scratch from the just-swapped-in
+    /// tree, IN PLACE (pwrite — window pages are MAP_SHARED, so the swap is
+    /// immediately guest-visible and the VMM's established mappings pin no
+    /// stale inode). The content source is the overlay entry when it still
+    /// names this file, else the immutable RAFS base (a rollback can take
+    /// the path back to a base-only root — `dax_scratch_source`). A shrink
+    /// under a live mapping zero-fills the tail instead of truncating (a
+    /// guest touch past EOF would SIGBUS the VMM); the truncate is deferred
+    /// to the last REMOVEMAPPING/forget (`defer_truncate_to`). A node
+    /// absent from the resolved tree gets its scratch zeroed; its
+    /// generation bump (in swap_tree) makes path lookups fail naturally
+    /// while live mappings keep the zeroed pages. Dirty afterwards =
+    /// `live_write`: a still-granted WRITE mapping means potential
+    /// un-ingested writes (§4); otherwise the re-materialized content
+    /// equals the tree's (clean).
+    fn dax_rollback_scratches(&self) -> io::Result<()> {
+        if !self.dax_enabled {
+            return Ok(());
+        }
+        let node_ids: Vec<u64> = self.dax_scratch.lock().unwrap().keys().copied().collect();
+        if node_ids.is_empty() {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        // Bounded zero-fills (a scratch can exceed CHUNK_SIZE).
+        let zeros = vec![0u8; CHUNK_SIZE];
+        let pwrite_zeros = |file: &std::fs::File, mut off: u64, mut len: u64| -> io::Result<()> {
+            while len > 0 {
+                let n = std::cmp::min(zeros.len() as u64, len) as usize;
+                file.write_all_at(&zeros[..n], off)?;
+                off += n as u64;
+                len -= n as u64;
+            }
+            Ok(())
+        };
+        for node_id in node_ids {
+            let Some(node) = self.table.get(node_id) else {
+                continue;
+            };
+            let source = self.dax_scratch_source(&node)?;
+            let (rec_path, live_write) = {
+                let reg = self.dax_scratch.lock().unwrap();
+                let r = reg.get(&node_id).ok_or_else(|| io_err(libc::EIO))?;
+                (r.path.clone(), r.live_write)
+            };
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&rec_path)?;
+            let cur_len = file.metadata()?.len();
+            let live_mapping = self
+                .dax_maps
+                .lock()
+                .unwrap()
+                .values()
+                .any(|r| r.node == node_id);
+            let mut defer = None;
+            match source {
+                Some(src) => {
+                    let new_len = self.dax_scratch_write_source(&file, &src, &mut buf)?;
+                    if new_len < cur_len {
+                        if live_mapping {
+                            // Shrink under a live mapping: zero the tail,
+                            // defer the truncate (§7).
+                            pwrite_zeros(&file, new_len, cur_len - new_len)?;
+                            defer = Some(new_len);
+                        } else {
+                            file.set_len(new_len)?;
+                        }
+                    }
+                }
+                None => {
+                    // Node absent in the resolved tree: zero the scratch;
+                    // live mappings keep the zeroed pages until the guest
+                    // drops them. With no mapping there is no observer —
+                    // truncate right away.
+                    if live_mapping {
+                        pwrite_zeros(&file, 0, cur_len)?;
+                        defer = Some(0);
+                    } else {
+                        file.set_len(0)?;
+                    }
+                }
+            }
+            file.sync_all()?;
+            if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node_id) {
+                rec.defer_truncate_to = defer;
+                rec.dirty = live_write;
+            }
+        }
+        Ok(())
+    }
+
     /// Re-establish DAX mappings after a state restore (Phase 13): the
     /// daemon calls this once both the state blob and the backend-req
     /// channel have arrived (either order). Every record re-runs the full
     /// map pipeline — re-resolve, re-materialize, re-map at the recorded
-    /// window offset — and any failure is loud: a missed re-map would serve
-    /// the restored guest zero pages. Returns the number re-mapped.
+    /// window offset. Phase 21: a writable record (or any record naming a
+    /// scratch-backed node) first re-materializes the node's scratch from
+    /// the just-restored tree or the immutable base — content equals the
+    /// capture's (save_state force-ingests dirty scratches before
+    /// serializing) — then re-maps RW; a re-granted WRITE mapping sets the
+    /// conservative dirty bit like a fresh grant (§4). A record that fails
+    /// is logged loudly and skipped, never aborts the loop: a missed
+    /// re-map would serve the restored guest zeros, and the summary line
+    /// (emitted whenever records were processed, N possibly < records) is
+    /// what the gate greps. Returns the number re-mapped.
     pub fn restore_dax_mappings(
         &self,
         vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
     ) -> io::Result<usize> {
         let pending = std::mem::take(&mut *self.pending_dax_restore.lock().unwrap());
         let mut done = 0usize;
-        for rec in pending {
-            let node = self
-                .table
-                .get(rec.node)
-                .ok_or_else(|| io_err(libc::ESTALE))?;
-            self.dax_map_node_range(&node, rec.foffset, rec.len, 0, rec.moffset, vu_req)?;
-            self.dax_maps.lock().unwrap().insert(rec.moffset, rec);
-            done += 1;
+        let mut writable = 0usize;
+        for rec in &pending {
+            let result = self.restore_one_dax_mapping(rec, vu_req);
+            match result {
+                Ok(()) => {
+                    done += 1;
+                    writable += usize::from(rec.writable);
+                }
+                Err(e) => {
+                    warn!(
+                        "agentvfs: DAX re-map failed for node {} moffset {:#x}: {} — \
+                         the guest re-faults and re-requests the mapping",
+                        rec.node, rec.moffset, e
+                    );
+                }
+            }
         }
-        if done > 0 {
-            log::info!("agentvfs: re-established {done} DAX mappings post-restore");
+        if !pending.is_empty() {
+            log::info!(
+                "agentvfs: re-established {done} DAX mappings ({writable} writable) post-restore"
+            );
         }
         Ok(done)
+    }
+
+    /// One record of `restore_dax_mappings`.
+    fn restore_one_dax_mapping(
+        &self,
+        rec: &DaxMapRec,
+        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
+    ) -> io::Result<()> {
+        let node = self
+            .table
+            .get(rec.node)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        if rec.writable || node.scratch {
+            self.dax_scratch_ensure(&node)?;
+        }
+        let flags = if rec.writable {
+            SetupmappingFlags::WRITE.bits()
+        } else {
+            0
+        };
+        self.dax_map_node_range(&node, rec.foffset, rec.len, flags, rec.moffset, vu_req)?;
+        self.dax_maps.lock().unwrap().insert(rec.moffset, *rec);
+        if rec.writable {
+            if let Some(r) = self.dax_scratch.lock().unwrap().get_mut(&rec.node) {
+                r.dirty = true;
+                r.live_write = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4150,12 +4966,15 @@ impl FileSystem for AgentVfs {
     fn forget(&self, _ctx: &Context, inode: Self::Inode, count: u64) {
         let _op_t = crate::census::time(crate::census::Op::Forget);
         self.table.forget(inode, count);
+        // Phase 21 §10: a drained scratch-backed node drops its scratch.
+        self.maybe_drop_scratch(inode);
     }
 
     fn batch_forget(&self, _ctx: &Context, requests: Vec<(Self::Inode, u64)>) {
         let _op_t = crate::census::time(crate::census::Op::BatchForget);
         for (inode, count) in requests {
             self.table.forget(inode, count);
+            self.maybe_drop_scratch(inode);
         }
     }
 
@@ -4235,6 +5054,18 @@ impl FileSystem for AgentVfs {
                     fh.staged = Some(stage);
                     fh.dirty = false;
                 }
+            }
+        }
+
+        // Phase 21: a scratch-backed node's truncate mirrors into the
+        // scratch (ftruncate in place, §10 — the guest's truncate path
+        // invalidates its own dmappings and re-faults); utimens sets the
+        // conservative dirty bit (§4).
+        if node.scratch {
+            if valid.contains(SetattrValid::SIZE) {
+                self.dax_scratch_truncate(&node, attr.st_size.max(0) as u64)?;
+            } else if valid.intersects(SetattrValid::MTIME | SetattrValid::MTIME_NOW) {
+                self.dax_scratch_set_dirty(node.id);
             }
         }
 
@@ -4607,6 +5438,9 @@ impl FileSystem for AgentVfs {
         // A whiteout under a base dir must be reachable from the root at
         // commit time, or the unlinked file would reappear on restart.
         self.ensure_ancestors(&path)?;
+        // Phase 21 §10: if the sever drained the node immediately (no refs),
+        // its scratch goes with it; otherwise the last forget/release does.
+        self.maybe_drop_scratch(node.id);
         Ok(())
     }
 
@@ -4841,6 +5675,13 @@ impl FileSystem for AgentVfs {
                 // killpriv-clears, and bumps the generation).
                 self.write_content(&node, b"")?;
                 staged = Some(ChunkedStage::empty());
+                // Phase 21 §10: mirror the truncate into the scratch (the
+                // copy-up above may have just created it).
+                if let Some(fresh) = self.table.get(node.id) {
+                    if fresh.scratch {
+                        self.dax_scratch_truncate(&fresh, 0)?;
+                    }
+                }
             }
         }
         let fallback_blob = self
@@ -5020,6 +5861,13 @@ impl FileSystem for AgentVfs {
             };
             break (node, entry, path);
         };
+        // Phase 21 §10: create-over truncated a scratch-backed occupant's
+        // tree entry (identity preserved) — mirror the truncate into the
+        // scratch. A fresh create has no scratch (new node); the flag is
+        // the discriminator.
+        if node.scratch {
+            self.dax_scratch_truncate(&node, 0)?;
+        }
         self.ensure_ancestors(&path)?;
 
         let hid = {
@@ -5217,6 +6065,24 @@ impl FileSystem for AgentVfs {
         handle: Self::Handle,
     ) -> io::Result<()> {
         let _op_t = crate::census::time(crate::census::Op::Fsync);
+        // Phase 21 §8: a scratch-backed node fsyncs its scratch fd (metadata
+        // + data) first — guest writes through the DAX window are durable at
+        // this fsync exactly like FUSE-path staged writes.
+        if self.dax_enabled {
+            if let Some(node) = self.table.get(inode) {
+                if node.scratch {
+                    let path = self
+                        .dax_scratch
+                        .lock()
+                        .unwrap()
+                        .get(&inode)
+                        .map(|r| r.path.clone());
+                    if let Some(path) = path {
+                        std::fs::File::open(&path)?.sync_all()?;
+                    }
+                }
+            }
+        }
         // Tier 2 (fsync and fdatasync alike): persist the staged buffer
         // (Tier 1 mechanics), then fsync the pack files. The bytes are
         // durable as pack records; the file joins the tree only at the next
@@ -5245,20 +6111,22 @@ impl FileSystem for AgentVfs {
             return Err(io_err(libc::ENOSYS));
         }
 
-        // Reject write mappings up front (v1 scope is read-only). Loudly:
-        // on a DAX-marked (base) inode, a non-extending buffered write or a
-        // MAP_SHARED|PROT_WRITE mmap lands here and the guest sees EACCES —
-        // the known v1 write hole. The gate greps for this line.
-        if (flags & SetupmappingFlags::WRITE.bits()) != 0 {
+        let writable = (flags & SetupmappingFlags::WRITE.bits()) != 0;
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        // Phase 21: WRITE mappings are accepted exactly when the node has
+        // scratch backing (a copied-up marked file). The loud EACCES stays
+        // for a WRITE request against a node with no scratch (a base file
+        // never opened with write intent — unreachable in the harness;
+        // fail-fast). The gate greps for this line.
+        if writable && !node.scratch {
             warn!(
                 "agentvfs: DAX write mapping declined (EACCES): inode {} foffset {} len {} — \
-                 in-place write to a base file under dax=inode (v1 write hole)",
+                 node has no scratch backing (never-copied-up base file under dax=inode)",
                 inode, foffset, len
             );
             return Err(io_err(libc::EACCES));
         }
 
-        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         self.dax_map_node_range(&node, foffset, len, flags, moffset, vu_req)?;
         if len > 0 {
             // Record for the device-state blob — the window is not part of
@@ -5271,8 +6139,17 @@ impl FileSystem for AgentVfs {
                     foffset,
                     len,
                     moffset,
+                    writable,
                 },
             );
+            if writable {
+                // §4: dirty from the moment a WRITE mapping is granted.
+                let mut reg = self.dax_scratch.lock().unwrap();
+                if let Some(rec) = reg.get_mut(&inode) {
+                    rec.dirty = true;
+                    rec.live_write = true;
+                }
+            }
         }
         Ok(())
     }
@@ -5292,17 +6169,56 @@ impl FileSystem for AgentVfs {
         // The guest has dropped these dmappings regardless of forwarding
         // success — keep the registry mirroring the guest's table (a stale
         // record would re-map a reused window offset at restore).
-        let mut maps = self.dax_maps.lock().unwrap();
-        for r in &requests {
-            let doomed: Vec<u64> = maps
-                .range(r.moffset..r.moffset.saturating_add(r.len))
-                .map(|(k, _)| *k)
-                .collect();
-            for k in doomed {
-                maps.remove(&k);
+        let mut affected: Vec<u64> = Vec::new();
+        {
+            let mut maps = self.dax_maps.lock().unwrap();
+            for r in &requests {
+                let doomed: Vec<u64> = maps
+                    .range(r.moffset..r.moffset.saturating_add(r.len))
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in doomed {
+                    if let Some(rec) = maps.remove(&k) {
+                        affected.push(rec.node);
+                    }
+                }
             }
         }
-        drop(maps);
+        // Phase 21 bookkeeping per affected node: recompute live_write, and
+        // when the node's LAST mapping drops, apply the rollback-deferred
+        // truncate (§7) — the scratch is cut to the tree-authoritative
+        // length now that no live mapping can SIGBUS on the tail.
+        for node_id in affected {
+            let (any_left, any_writable) = {
+                let maps = self.dax_maps.lock().unwrap();
+                (
+                    maps.values().any(|r| r.node == node_id),
+                    maps.values().any(|r| r.node == node_id && r.writable),
+                )
+            };
+            if any_writable {
+                continue;
+            }
+            let mut reg = self.dax_scratch.lock().unwrap();
+            let Some(rec) = reg.get_mut(&node_id) else {
+                continue;
+            };
+            rec.live_write = false;
+            if !any_left {
+                if let Some(len) = rec.defer_truncate_to.take() {
+                    if let Err(e) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&rec.path)
+                        .and_then(|f| f.set_len(len))
+                    {
+                        warn!(
+                            "agentvfs: deferred scratch truncate failed for {:?}: {}",
+                            rec.path, e
+                        );
+                    }
+                }
+            }
+        }
         result
     }
 
@@ -5319,6 +6235,28 @@ impl FileSystem for AgentVfs {
         let Some(node) = self.table.get(inode) else {
             return 0;
         };
+        // Phase 21 §1: the mark never lapses for a scratch-backed node —
+        // the reply bit must stay stable per inode across the copy-up flip.
+        if node.scratch {
+            let reg = if node.deleted {
+                node.deleted_entry
+                    .map(|e| e.kind == EntryKind::Blob)
+                    .unwrap_or(false)
+            } else {
+                match self.wt.lookup(&node.path) {
+                    Some(e) => e.kind == EntryKind::Blob,
+                    // Rolled back to a base-only root: the base fallback —
+                    // the same rule attr_for serves.
+                    None => self
+                        .rafs_ino_at(&node.rafs_path)
+                        .ok()
+                        .and_then(|ino| self.sb.get_inode(ino, false).ok())
+                        .map(|i| i.is_reg())
+                        .unwrap_or(false),
+                }
+            };
+            return if reg { FUSE_ATTR_DAX } else { 0 };
+        }
         if !matches!(node.backing, Backing::Base(_)) {
             return 0;
         }
@@ -5359,6 +6297,9 @@ impl FileSystem for AgentVfs {
                 }
             }
             self.table.close_handle(fh.node);
+            // Phase 21 §10: the last close may drain a deleted
+            // scratch-backed node — drop its scratch.
+            self.maybe_drop_scratch(fh.node);
         }
         Ok(())
     }

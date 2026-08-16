@@ -1,7 +1,7 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 12 (condensed revision, 2026-08-06)
-- Branch baseline: `explore` at `ff07b77`
+- Status: research sequence complete through Phase 21 (condensed revision, 2026-08-16)
+- Branch baseline: `explore` at `31ff647`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; full text in git history
 - This file keeps decisions, results, and open items. Evidence chains and per-phase
   detail live in `docs/superpowers/specs/` (one spec per phase) and the gate
@@ -624,9 +624,45 @@ parse path; the control channel authenticates and enforces branch isolation.
   tax — the §4b fs+mm residual is not marked-tree data round trips;
   suspects narrow to /testbed small-file + metadata round trips
   (multi-queue serving) and the mm side.
-  Writable DAX (copy-up + dirty tracking at checkpoint) stays a
-  separate phase. Previously: unwired on both VMMs, both measured at
-  page-cache speed warm (Gate 7 C2); no gate called for it. The re-rank
+  Writable DAX (copy-up + dirty tracking at checkpoint) — LANDED Phase
+  21 (2026-08-16; spec
+  docs/superpowers/specs/2026-08-16-agentvfs-phase21-writable-dax-design.md;
+  gate21 16/16, gate13 14/14 with the B4/B5 arms inverted to the
+  writable contract, cargo 377/377, house clippy clean). The design as
+  shipped: the mark never lapses (a DAX-marked file keeps FUSE_ATTR_DAX
+  across copy-up — the guest cannot un-mark a live inode); copy-up
+  materializes a per-inode scratch file (<store>/dax-scratch/, fsync'd,
+  wiped at mount) that all later mappings of the node target (READ→RO,
+  WRITE→RW); WRITE setupmapping accepted iff scratch-backed, else the
+  loud EACCES stays. Dirty tracking is conservative whole-file (dirty =
+  any live WRITE grant; §4 of the spec records the KVM-dirty-bitmap and
+  ranged levers as unfunded follow-ups); commit ingests dirty scratches
+  through the existing chunk funnel (dedup absorbs the unchanged share),
+  creating the overlay entry when a rollback left the node base-only.
+  save_state force-ingests + commits when anything is dirty, so fork
+  captures window content exactly. Rollback re-materializes scratches in
+  place under the swap_tree barrier (window pages are MAP_SHARED — no
+  daemon-initiated unmap exists upstream), shrink-under-live-mapping
+  zero-fills the tail and defers the truncate to the last REMOVEMAPPING.
+  Restore re-materializes + re-maps RW per writable StateBlob record
+  (blob v3; v2 decodes all-RO; per-record failures warn and continue,
+  summary line unconditional). Two bugs the gate caught and the fix
+  round closed: scratch (re)materialization had no base fallback (a
+  node rolled back to a root where its path is base-only was zeroed /
+  restore EIO'd — shared ScratchSource helper now resolves CAS-or-base),
+  and attr_for/attr_reply_flags ESTALE'd on that node state (base
+  fallback added — the mark can't lapse). Recorded semantics: a live-fd
+  fstat can lag the rolled-back size by the guest attr timeout
+  (fresh-open stat is exact — open-fd attr caching, not a daemon
+  error); a no-write rollback with a live WRITE mapping creates a
+  base-content-identical overlay entry at the next commit (the dirty
+  bit can't distinguish potential from actual writes — semantically
+  invisible). Gate evidence: W2 mmap write + msync oracle, W3
+  checkpoint 23 ms commit wall with CAS hash flip + fresh-daemon plain
+  readback, W4 rollback under live mappings (content + shrink),
+  W5 snapshot→kill→restore with 2 writable re-maps + post-restore write
+  persisted. Costs: commit +23–31 ms with 1 MiB dirty; free when no
+  marked file is written (registry scan only). r4 pin 366 → 377. The re-rank
   followed the §4b residual attribution (baselines-config.md: the
   surviving ~3.3× on fs+mm-mixed steps is the per-op FUSE/vhost-user
   round-trip path) plus the FlacIO factor analysis (FAST'25 liu-yubo:
@@ -904,8 +940,32 @@ parse path; the control channel authenticates and enforces branch isolation.
     byte-identical on plain stores); ChunkArea prefix-sum offsets replace
     all six fixed-stride sites; fetch auto-detects; adopt re-encodes at
     the target's own encode point (mixed plain-target adoption tested).
-    The mem wire win now rides the store ratio (−61%/−74%); gate9.5/9e
-    fabric re-run pending (Docker, unfunded).
+    The mem wire win now rides the store ratio (−61%/−74%).
+    **20-S2 LANDED 2026-08-16 (gate9.5/9e fabric re-run, same-HEAD
+    plain/zstd pairs, gate9e with GATE9E_REGRESS=0): SHIP, both bars.**
+    gate9.5 12/12 both arms: cold fetch = whole artifact 169,479,204 →
+    126,026,494 B (**−25.6%** wire; the artifact is verbatim store
+    records, so store-mem reduction is the same −25.6% → bar 20.5%);
+    warm fetch 7,591,443 → 4,570,535 B (**−39.8%**); origin requests
+    42→32 cold, 14→8 warm (fewer 4 MiB pieces); latencies flat-to-better
+    (split 725→524 ms, export 301→147 ms, fork 5786→5416 ms). gate9e:
+    mem.pack 131,751,110 → 90,650,713 B (store −31.2%); fault-driven
+    cold fetch 31,118,292 → 15,522,664 B (**−50.1%**, xpeer −50.2% vs
+    the 0.8× bar of 24.9%) — the wire beats the store ratio because the
+    fault-touched working set compresses better than the whole image
+    (the incompressible 64 MiB marker pages are barely touched); origin
+    /snap- requests 25→16; cold resume 9.4→9.6 s (budget 15 s,
+    loopback-stamped). Mem codec here is lz4 per 20-F1's algo byte.
+    Gate-script fix (not product): gate9e f3's tearing walk was v1
+    fixed-stride; on a v2 artifact it mis-strided into mman/mtail and
+    the serve died at startup parse (still loud, nothing fabricated) —
+    the walk is now layout-aware (v2 lengths table; validated to the
+    byte against a real 31,512-record artifact), f3 green on both
+    layouts. Bar-watch flag for owner: warm_serve_adoption's 2% trickle
+    bar is marginal — four samples across the pairs 0.89 / 2.00 / 2.02 /
+    2.19% (one fail per pair, alternating arms, no compression
+    correlation; the 9.7 guest-nondeterminism trickle). Not re-budgeted
+    here — the gate9d D4 re-budget precedent is an owner-stamped commit.
     **20-F3 LANDED 2026-08-15 (write-heavy dig, fsdig8wr instance):**
     content oracle PASS (one WR_READBACK hash across 6 cells); pytest
     step firmed +1.9% (no regression beyond §4f); WR copy +8.4% (zstd
@@ -1023,7 +1083,8 @@ spike (boot / staleness envelope)                [done]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
 -> block-hybrid comparison arm (19)            [done — §4m: S2 SHIPS (pytest step 7.01 vs 17.33 s, −60%, at the agentenv/null frame); S0/S1 passed; arm PARKED by owner decision — the comparison point is the record; 19-D revisit on product need]
--> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem); S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint); F1 hasher-thread lz4 (c1 dump 5.4 vs 10.4 s — 2× faster than uncompressed); F2 artifact-v2 (wire inherits the store ratio); F3 write-heavy dig (content oracle PASS; pytest firmed +1.9%); F4 decoded-chunk cache (readback +14.8%→+8.0%). Verdict: no regression surviving §4f against −61%/−74% store bytes and −15 s/run verb walls; 366/366]
+-> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem); S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint); F1 hasher-thread lz4 (c1 dump 5.4 vs 10.4 s — 2× faster than uncompressed); F2 artifact-v2 (wire inherits the store ratio); F3 write-heavy dig (content oracle PASS; pytest firmed +1.9%); F4 decoded-chunk cache (readback +14.8%→+8.0%); S2 fabric re-run 2026-08-16 — gate9.5 wire −25.6% cold/−39.8% warm, gate9e −50.1% cold-fetch vs mem.pack −31.2%, both past the 0.8× ship bar; f3 tearing made v2-layout-aware. Verdict: no regression surviving §4f against −61%/−74% store bytes and −15 s/run verb walls; 366/366]
+-> writable DAX (21)                         [done — gate21 16/16 + gate13 14/14 (B4/B5 inverted): mark never lapses, scratch-backed RW mappings, commit-time ingestion, in-place rollback re-materialization, StateBlob v3 writable re-map; base-fallback + attr fixes from the gate's first run; commit +23–31 ms per 1 MiB dirty; 377/377]
 -> optional: kata
 ```
 

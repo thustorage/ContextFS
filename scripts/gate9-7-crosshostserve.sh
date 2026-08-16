@@ -60,9 +60,10 @@
 #                                0 < x <= 64 MiB (vs ~170 MB image);
 #                                origin /snap- requests <= 24 (vs 41
 #                                pieces for the whole artifact in 9.5)
-#     7 warm_serve_adoption      A2: fetched records <= 2% of cold's
+#     7 warm_serve_adoption      A2: fetched records <= 5% of cold's
 #                                (guest page touches are not bit-exact
-#                                deterministic — run 3: 10/7114), pre-warm
+#                                deterministic — run 3: 10/7114; bar
+#                                re-budgeted 2% -> 5% 2026-08-16), pre-warm
 #                                all-present, cont -> LIGHT_OK <= 10000 ms
 #     8 cross_peer_back_to_source_finding
 #                                B1 via peer B: correct + pieces-bounded
@@ -892,15 +893,20 @@ fi
 # Guest page touches are not bit-exact deterministic (timer-dependent kernel
 # allocations differ per boot — run 3: A2 touched 10 records A1 never did,
 # in one adjacent cluster; the other 7,104 were local). The adoption claim
-# is working-set warmth: warm fetches <= 2% of cold, pre-warm all-present.
+# is working-set warmth: warm fetches <= 5% of cold, pre-warm all-present.
+# Bar re-budgeted 2% -> 5% 2026-08-16 with gate9e's identical check (the
+# flake samples were gate9e's: 0.89/2.00/2.02/2.19%, alternating arms; a
+# broken adoption fetches ~100%, so 5% loses no discrimination). Same
+# mechanism here; no flake measured on this harness — preventive, owner-
+# stamped with the gate9e re-budget.
 c2_psha=$(grep 'G97_LIGHT_OK sha=' "$OUT/gate97-guest-c2.log" 2>/dev/null | head -1 | tr -d '\r')
 c2_psha=${c2_psha#G97_LIGHT_OK sha=}
 w_ok=1; w_why=""
-[[ ${WARM_FR:-999999} -le $(( ${COLD_FR:-1} / 50 + 1 )) ]] || { w_ok=0; w_why="warm serve fetched ${WARM_FR} records > 2% of cold's ${COLD_FR} (adoption broken?)"; }
+[[ ${WARM_FR:-999999} -le $(( ${COLD_FR:-1} / 20 + 1 )) ]] || { w_ok=0; w_why="warm serve fetched ${WARM_FR} records > 5% of cold's ${COLD_FR} (adoption broken?)"; }
 [[ ${WARM_B2:-99999} -le 10000 ]] || { w_ok=0; w_why="$w_why warm resume ${WARM_B2}ms > 10000ms"; }
 [[ -n $p_psha && $c2_psha = "$p_psha" ]] || { w_ok=0; w_why="$w_why c2 prefix sha mismatch"; }
 if [[ $w_ok = 1 ]]; then
-  ok warm_serve_adoption "(A2 on the A1-warmed store: ${WARM_FR} records fetched vs cold's ${COLD_FR} (<= 2% — the target store warmed exactly with A1's working set; the trickle is guest nondeterminism, recorded in the spec), pre-warm all-present, cont -> LIGHT_OK ${WARM_B2}ms <= 10000ms)"
+  ok warm_serve_adoption "(A2 on the A1-warmed store: ${WARM_FR} records fetched vs cold's ${COLD_FR} (<= 5% — re-budgeted from 2% 2026-08-16; the target store warmed exactly with A1's working set; the trickle is guest nondeterminism, recorded in the spec), pre-warm all-present, cont -> LIGHT_OK ${WARM_B2}ms <= 10000ms)"
 else
   bad warm_serve_adoption "($w_why)"
 fi

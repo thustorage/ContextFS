@@ -33,8 +33,9 @@
 #            lazy restore through the fabric; fetched-bytes bounded; resume
 #            budget; memory↔filesystem consistency + branch isolation
 #            (ported from Gate 9c C4).
-#     WARM   child c2 on c1's store: re-serve fetches <= 2% of cold (9.7's
-#            F3 finding: guest page touches are not bit-exact deterministic).
+#     WARM   child c2 on c1's store: re-serve fetches <= 5% of cold (9.7's
+#            F3 finding: guest page touches are not bit-exact deterministic;
+#            bar re-budgeted 2% -> 5% 2026-08-16 — see the check comment).
 #     XPEER  child c3 on a fresh "host B" (empty mem store, peer B proxy,
 #            after the 12 s scheduler-announce window): correct +
 #            pieces-bounded AND measurably back-to-source (dfdaemon v1.4.5
@@ -64,7 +65,7 @@
 #   COLD origin /snap- requests <= COLD_ORIG_REQ_BUDGET (piece-granular
 #     laziness: the fabric caches 4 MiB pieces, so origin sees ~piece
 #     requests, not ~batch requests).
-#   WARM fetched records <= 2% of cold's.
+#   WARM fetched records <= 5% of cold's (re-budgeted from 2% 2026-08-16).
 #   XPEER origin /snap- delta in 3..COLD_ORIG_REQ_BUDGET (bounded AND
 #     back-to-source).
 #
@@ -940,13 +941,19 @@ c2_psha=$(grep 'G9E_MARKER_OK sha=' "$OUT/guest-c2.log" 2>/dev/null | head -1 | 
 c2_psha=${c2_psha#G9E_MARKER_OK sha=}
 echo "G9E_WARM resume=${WARM_MS}ms records=$WARM_FR pre-warm=[$WARM_PRE]"
 w_ok=1; w_why=""
-[[ ${WARM_FR:-999999} -le $(( ${COLD_FR_EXIT:-1} / 50 + 1 )) ]] \
-  || { w_ok=0; w_why="warm serve fetched ${WARM_FR} records > 2% of cold's ${COLD_FR_EXIT} (adoption broken?)"; }
+# Trickle bar re-budgeted 2% -> 5% (owner-stamped 2026-08-16, gate9d-D4
+# precedent): four samples across the 20-S2 plain/zstd pairs measured 0.89 /
+# 2.00 / 2.02 / 2.19% — one fail per pair, alternating arms, no compression
+# correlation; the trickle is 9.7-F3 guest nondeterminism, not adoption
+# breakage. A broken adoption fetches ~100% of cold, so 5% loses no
+# discrimination. The mandatory verdicts below carry the check.
+[[ ${WARM_FR:-999999} -le $(( ${COLD_FR_EXIT:-1} / 20 + 1 )) ]] \
+  || { w_ok=0; w_why="warm serve fetched ${WARM_FR} records > 5% of cold's ${COLD_FR_EXIT} (adoption broken?)"; }
 [[ $WARM_PRE = *"present 2"* ]] || { w_ok=0; w_why="$w_why pre-warm not all-present: [$WARM_PRE]"; }
 [[ -n $p_psha && $c2_psha = "$p_psha" ]] || { w_ok=0; w_why="$w_why c2 marker sha mismatch"; }
 grep -q G9E_VERIFY_OK "$OUT/guest-c2.log" || { w_ok=0; w_why="$w_why no VERIFY_OK"; }
 if [[ $w_ok = 1 ]]; then
-  ok warm_serve_adoption "(c2 on the c1-warmed store: ${WARM_FR} records fetched vs cold's ${COLD_FR_EXIT} (<= 2% — the store warmed exactly with c1's working set; the trickle is guest nondeterminism, 9.7's F3 finding), pre-warm all-present, resume ${WARM_MS}ms)"
+  ok warm_serve_adoption "(c2 on the c1-warmed store: ${WARM_FR} records fetched vs cold's ${COLD_FR_EXIT} (<= 5% — re-budgeted from 2% 2026-08-16: the store warmed exactly with c1's working set; the trickle is guest nondeterminism, 9.7's F3 finding), pre-warm all-present, resume ${WARM_MS}ms)"
 else
   bad warm_serve_adoption "($w_why)"
 fi

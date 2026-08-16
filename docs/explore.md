@@ -1006,11 +1006,15 @@ parse path; the control channel authenticates and enforces branch isolation.
     the serve died at startup parse (still loud, nothing fabricated) —
     the walk is now layout-aware (v2 lengths table; validated to the
     byte against a real 31,512-record artifact), f3 green on both
-    layouts. Bar-watch flag for owner: warm_serve_adoption's 2% trickle
-    bar is marginal — four samples across the pairs 0.89 / 2.00 / 2.02 /
-    2.19% (one fail per pair, alternating arms, no compression
-    correlation; the 9.7 guest-nondeterminism trickle). Not re-budgeted
-    here — the gate9d D4 re-budget precedent is an owner-stamped commit.
+    layouts. Bar-watch flag RESOLVED 2026-08-16 (owner-stamped, gate9d-D4
+    precedent): warm_serve_adoption's 2% trickle bar re-budgeted to 5% —
+    four samples across the pairs 0.89 / 2.00 / 2.02 / 2.19% (one fail per
+    pair, alternating arms, no compression correlation; the 9.7
+    guest-nondeterminism trickle). A broken adoption fetches ~100% of
+    cold, so 5% loses no discrimination; the mandatory verdicts
+    (pre-warm all-present, marker sha, VERIFY_OK) carry the check.
+    gate9-7's identical check 7 re-budgeted with it (same mechanism, no
+    flake samples on that harness — preventive).
     **20-F3 LANDED 2026-08-15 (write-heavy dig, fsdig8wr instance):**
     content oracle PASS (one WR_READBACK hash across 6 cells); pytest
     step firmed +1.9% (no regression beyond §4f); WR copy +8.4% (zstd

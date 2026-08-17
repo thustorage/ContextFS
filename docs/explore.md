@@ -978,7 +978,35 @@ parse path; the control channel authenticates and enforces branch isolation.
   decides whether the arm becomes a mode; **owner decision
   2026-08-15: PARKED as the recorded comparison point** (the
   residual question is answered — transport-bound; revisit on a
-  product need).
+  product need). **REVISITED 2026-08-17 (owner product need) —
+  Phase 24 feasibility spikes ALL PASS; fund recommendation with
+  the owner**: spec
+  docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md.
+  The 19-D design settled by measurement: overlay root
+  (RO base image + small RW upper image, both virtio-blk),
+  state triple per checkpoint = (RAM snap, CAS root, sparse
+  upper copy); host-side debugfs state-merge harvest into the
+  working tree at checkpoint (VM paused); image generations
+  advance only at VM boundaries (symlink repoint at boot/
+  restore/fork). S-a: three-way harvest oracle byte-identical
+  over 68,348 entries + metadata sidecar exact (whiteouts,
+  opaque dirs, hardlinks, xattrs, chown; scripts/spike/p24-*).
+  S-b: Full snapshot with drives 601 ms, load 10 ms on the
+  vendored fork (persist carries block-device state), restore
+  consistency + generation rebinding green; measured contract:
+  snapshot/load is the FIRST config call on a restore FC. S-c:
+  full build through the real CAS read path 6.8 s cold / 4.9 s
+  warm (store_materialize 3.9/1.9 s + mke2fs ~2.9 s), inside
+  the 10 s kill bar. New findings for the record: lower-dir
+  rename is EXDEV on the stock guest kernel
+  (CONFIG_OVERLAY_FS_REDIRECT_DIR unset — a loud semantic gap,
+  deficit ledger §5); the merged overlayfs VIEW truncates file
+  mtimes to ms while the image stores full ns; debugfs rdump
+  loses symlink mtimes + hardlink groups (p24-rdump-fix.py
+  restores both unprivileged). Phase 25 (gated implementation)
+  + Phase 26 (gate24 comparison, pre-registered bars incl. the
+  reset-shape pricing of the no-live-rollback deficit) follow
+  the owner fund decision.
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
   confirmed out of scope) — **CENSUS 2026-08-17, REFUTED on economics**
   (measurement-only, no gate: scripts/spike/page-cache-census.sh +
@@ -1229,6 +1257,7 @@ spike (boot / staleness envelope)                [done]
 -> targeted reducers: fsync path + opendir cache (17) [done — gate17 22/22; §4j: fsync = host durability I/O; 17-F2 deferred Tier 2 + 17-A attrs memo landed opt-in (step 20.1→17.1 s); 17-O cache perf-refuted on the real dig; §4k stacked dig: step 16.2 s, serve 12.7% of wall, residual 2.19× — daemon-serve lever exhausted, op-count floor reached]
 -> guest cache TTL decision cell (18)           [done — §4l: refuted on the real dig (−1.6% ops at t300 vs −25% bar); op floor is first-touch-bound; block-hybrid is the remaining lever]
 -> block-hybrid comparison arm (19)            [done — §4m: S2 SHIPS (pytest step 7.01 vs 17.33 s, −60%, at the agentenv/null frame); S0/S1 passed; arm PARKED by owner decision — the comparison point is the record; 19-D revisit on product need]
+-> block-hybrid semantic option (24)           [spec + feasibility spikes done 2026-08-17 — S-a harvest fidelity / S-b drives snapshot+rebind / S-c builder 4.9–6.8 s all PASS; FUND recommendation pending owner review]
 -> CAS seekable compression (20)              [done — §4n: S0 ratios pass (−57% fs / −92% mem); S1 ships gated-off (step +2.2% inside §4f; store −74%/checkpoint); F1 hasher-thread lz4 (c1 dump 5.4 vs 10.4 s — 2× faster than uncompressed); F2 artifact-v2 (wire inherits the store ratio); F3 write-heavy dig (content oracle PASS; pytest firmed +1.9%); F4 decoded-chunk cache (readback +14.8%→+8.0%); S2 fabric re-run 2026-08-16 — gate9.5 wire −25.6% cold/−39.8% warm, gate9e −50.1% cold-fetch vs mem.pack −31.2%, both past the 0.8× ship bar; f3 tearing made v2-layout-aware. Verdict: no regression surviving §4f against −61%/−74% store bytes and −15 s/run verb walls; 366/366]
 -> writable DAX (21)                         [done — gate21 16/16 + gate13 14/14 (B4/B5 inverted): mark never lapses, scratch-backed RW mappings, commit-time ingestion, in-place rollback re-materialization, StateBlob v3 writable re-map; base-fallback + attr fixes from the gate's first run; commit +23–31 ms per 1 MiB dirty; 377/377]
 -> exact DAX-window dirty tracking (22)      [done — gate22 10/10: KVM dirty bitmap on the window memslot (fetch-and-clear verb), re-dirty gap closed, grant-only skips exact; 380/380]

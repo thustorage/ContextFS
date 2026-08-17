@@ -18,9 +18,10 @@
 #      The block arm rides AGENTVFS_FC_BLOCK_UPPER_MB=2048 (the WR copy puts
 #      ~538 MB into the upper).
 #   4/6. reset-shape dig (rollback-across-generations): pytest-dev__pytest-5631
-#      — fsdig8's BAKED steps-reset.jsonl carries the pre-existing annotate
-#      c4/c5 bug (arm-independent; annotate.py fixed for the next fixture
-#      build; the baked file updates only on rebuild). 1+1 interleaved:
+#      (record continuity with run4). fsdig8's baked steps-reset.jsonl carried
+#      the annotate c4/c5 bug until the 2026-08-17 fixture refresh (annotate.py
+#      fixed in Phase 25; the pack rebuilt post-fix now bakes c1–c3 — fsdig8
+#      reset is usable again). 1+1 interleaved:
 #      correctness (rc-validation + completeness) + rollback walls (the
 #      rollback deficit priced in situ) + end-to-end walls.
 #   5. fork: fsdig8 fanout (the shape's N=4 — the spec's N=2 ask is

@@ -15,27 +15,36 @@
 #   /newroot            overlayfs over (robase, /rwupper/upper, /rwupper/work)
 #   /newroot/mnt/agentvfs  the virtio-fs control plane, mounted READ-ONLY
 # Writability + overlay probes guard against busybox mount's silent
-# fallbacks (the S2 v1 lessons). virtio_blk/virtio_mmio/overlayfs are built
-# into the guest kernel; virtiofs.ko is carried for the side mount.
-# guest-init.sh runs unmodified.
+# fallbacks (the S2 v1 lessons). virtio_blk/virtio_mmio are built into the
+# guest kernel. Kernel pairing (2026-08-17, the REDIRECT_DIR owner call):
+# the block arm boots vmlinuz-dax (6.17.13-dax) whose
+# CONFIG_OVERLAY_FS_REDIRECT_DIR=y lets the guest rename LOWER dirs (the
+# stock kernel answers EXDEV); overlayfs is a MODULE there, so overlay.ko
+# comes from the same kbuild tree (vermagic) — a stock-kernel boot with
+# this initrd fails loudly at the overlay mount. virtiofs is built-in on
+# vmlinuz-dax; the virtiofs.ko copy is vestigial (the init insmods tolerate
+# absence). guest-init.sh runs unmodified.
 #
 # Usage: bash benchmarks/agent-state/block-overlay-initrd.sh
 set -euo pipefail
 
 FIX=/mnt/disk/agentstate/fc-fixture
 OUT="$FIX/irfs-block-overlay.cpio.gz"
-GUEST_KVER=$(file "$FIX/vmlinuz" | grep -oE 'version [0-9][0-9.]*-[0-9]+-generic' | awk '{print $2}')
-[ -n "$GUEST_KVER" ] || { echo "cannot read guest kernel version" >&2; exit 1; }
+KSRC=${KBUILD:-/mnt/disk/agentstate/kbuild}/linux-6.17.13
 
 rm -rf "$FIX/irfs-block-overlay" && mkdir -p "$FIX/irfs-block-overlay/bin" "$FIX/irfs-block-overlay/lib/modules"
 cp "$(command -v busybox)" "$FIX/irfs-block-overlay/bin/busybox"
-# virtiofs.ko for the side mount; overlay.ko for the root (the stock guest
-# kernel has overlayfs as a module — "No such device" without it).
-for mod in fs/fuse/virtiofs.ko fs/overlayfs/overlay.ko; do
-  zstd -d -c "/lib/modules/$GUEST_KVER/kernel/$mod.zst" \
-    > "$FIX/irfs-block-overlay/lib/modules/$(basename "$mod")" 2>/dev/null \
-    || cp "/lib/modules/$GUEST_KVER/kernel/$mod" "$FIX/irfs-block-overlay/lib/modules/"
-done
+# overlay.ko for the overlay root: from the 6.17.13-dax tree (REDIRECT_DIR=y
+# + vermagic pairing with vmlinuz-dax; see the header).
+cp "$KSRC/fs/overlayfs/overlay.ko" "$FIX/irfs-block-overlay/lib/modules/overlay.ko" \
+  || { echo "overlay.ko missing — run kernel-dax/build-guest-kernel.sh first" >&2; exit 1; }
+# virtiofs.ko: built-in on vmlinuz-dax, carried only as a fallback (a stock
+# 6.17.0-35 boot would still fail on the overlay.ko vermagic — documented).
+GUEST_KVER=$(file "$FIX/vmlinuz" | grep -oE 'version [0-9][0-9.]*-[0-9]+-generic' | awk '{print $2}')
+if [ -n "$GUEST_KVER" ] && [ -e "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko.zst" ]; then
+  zstd -d -c "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko.zst" \
+    > "$FIX/irfs-block-overlay/lib/modules/virtiofs.ko" || true
+fi
 
 cat > "$FIX/irfs-block-overlay/init" <<'EOF'
 #!/bin/busybox sh

@@ -53,6 +53,11 @@
 //!     through debugfs paths (all `<inode>`-addressed) — a name with '"'
 //!     harvests fine here; the image builder's `sif` re-stamp pass is the
 //!     one that must refuse it (recorded there).
+//!   - trusted.overlay.redirect (a lower-dir rename — possible since the
+//!     6.17.13-dax kernel enables CONFIG_OVERLAY_FS_REDIRECT_DIR) fails the
+//!     checkpoint loudly: the renamed dir's lower-origin children are not in
+//!     the upper, so the merged tree is not reconstructible from it.
+//!     Reconstructing redirects as CAS renames is a priced deficit.
 //!   - The overlayfs workdir (/work) is internal scratch (whiteout-staging
 //!     residue on a killed guest — S-a) and is never walked: the harvest
 //!     roots at the upper dir only.
@@ -241,7 +246,9 @@ struct StatRec {
     mtime_nsec: u32,
     /// Non-trusted.* xattrs, byte-exact (binary values print as hex from
     /// debugfs and decode exactly). trusted.overlay.opaque=y lifts to
-    /// `opaque`; anything else trusted is dropped (recorded), never applied.
+    /// `opaque`; trusted.overlay.redirect fails the parse loudly (a lower-
+    /// dir rename is not reconstructible); anything else trusted is dropped
+    /// (recorded), never applied.
     xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     opaque: bool,
     /// Fast symlink target when inline in the inode.
@@ -388,6 +395,20 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
                     )));
                 }
                 opaque = true;
+            } else if n.as_slice() == b"trusted.overlay.redirect" {
+                // CONFIG_OVERLAY_FS_REDIRECT_DIR (the 6.17.13-dax kernel):
+                // a renamed LOWER dir rides the upper as a redirect xattr
+                // whose lower-origin children are NOT in the upper — the
+                // rename is not reconstructible from the upper alone, and
+                // committing anyway would silently drop those children from
+                // the CAS tree. Loud, never silent: the checkpoint is
+                // refused; the guest's merged view is intact. Redirect
+                // reconstruction into CAS renames is a priced deficit.
+                return Err(invalid(format!(
+                    "trusted.overlay.redirect at inode {ino}: a lower-dir \
+                     rename is not harvest-reconstructible (recorded deficit) \
+                     — refusing to commit"
+                )));
             } else if !n.starts_with(b"trusted.") {
                 xattrs.push((n, v));
             }
@@ -1466,6 +1487,34 @@ mod tests {
         assert!(by_path.contains_key(b"/spaced name.txt".as_slice()));
         assert!(by_path.contains_key(b"/dir/sub".as_slice()));
         assert!(by_path.contains_key(b"/dir/sub/nested.txt".as_slice()));
+    }
+
+    /// CONFIG_OVERLAY_FS_REDIRECT_DIR (the 6.17.13-dax kernel) admits
+    /// lower-dir renames, which plant trusted.overlay.redirect in the upper.
+    /// The harvest must REFUSE it loudly — committing would silently drop
+    /// the renamed dir's lower-origin children from the CAS tree.
+    #[test]
+    fn parse_redirect_xattr_fails_loudly() {
+        if !have_tools() {
+            eprintln!("skip: no debugfs/mke2fs");
+            return;
+        }
+        let stmp = tempfile::tempdir().expect("tmp");
+        let s = stmp.path();
+        std::fs::create_dir_all(s.join("upper/renamed")).expect("mkdirs");
+        std::fs::write(s.join("upper/renamed/child.txt"), b"kept\n").expect("write");
+        let (_tmp, img) = mkimage(
+            s,
+            &["ea_set /upper/renamed trusted.overlay.redirect \"/orig\"".to_string()],
+        );
+        let work = tempfile::tempdir().expect("work");
+        let r = parse_upper(&img, "/upper", work.path());
+        assert!(r.is_err(), "trusted.overlay.redirect must fail loudly");
+        let msg = format!("{}", r.err().expect("checked is_err"));
+        assert!(
+            msg.contains("trusted.overlay.redirect"),
+            "unexpected error: {msg}"
+        );
     }
 
     /// A slow symlink (target > 60 bytes, block-stored) harvests its target

@@ -592,10 +592,16 @@ class FcAgentvfsAdapter:
             # default to vmlinuz-dax (6.17.13 + async-removemapping patch,
             # virtiofs built in) — the stock kernel deadlocks when a DAX
             # inode is evicted inside the virtio-fs completion worker (see
-            # benchmarks/agent-state/kernel-dax/). AGENTVFS_FC_KERNEL wins.
+            # benchmarks/agent-state/kernel-dax/). BLOCK runs default to
+            # vmlinuz-dax too (2026-08-17, the REDIRECT_DIR owner call):
+            # CONFIG_OVERLAY_FS_REDIRECT_DIR=y there lets the guest rename
+            # LOWER dirs (stock answers EXDEV), and the block initrd's
+            # overlay.ko is vermagic-paired to it (a stock-kernel block boot
+            # fails loudly at the overlay mount). AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
                 "AGENTVFS_FC_KERNEL",
-                str(FIX / "vmlinuz-dax") if self._dax() and (FIX / "vmlinuz-dax").exists()
+                str(FIX / "vmlinuz-dax")
+                if (self._dax() or self._block()) and (FIX / "vmlinuz-dax").exists()
                 else str(FIX / "vmlinuz")),
             "initrd_path": os.environ.get(
                 "AGENTVFS_FC_INITRD",

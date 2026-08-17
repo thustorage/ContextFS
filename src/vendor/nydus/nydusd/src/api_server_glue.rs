@@ -28,8 +28,8 @@ use crate::DAEMON_CONTROLLER;
 
 // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
 use nydus::{
-    agentvfs_api_branch_create, agentvfs_api_branch_select, agentvfs_api_checkpoint,
-    agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_api_block_ensure_image, agentvfs_api_branch_create, agentvfs_api_branch_select,
+    agentvfs_api_checkpoint, agentvfs_api_rollback, agentvfs_api_status,
 };
 
 // === AGENTVFS LOCAL CHANGE END ===
@@ -83,6 +83,9 @@ impl ApiServer {
             }
             ApiRequest::AgentVfsBranchSelect(name) => self.agentvfs_branch_select(&name),
             ApiRequest::AgentVfsStatus => self.agentvfs_status(),
+            ApiRequest::AgentVfsBlockEnsureImage(root, fresh_upper) => {
+                self.agentvfs_block_ensure_image(&root, fresh_upper)
+            }
             // === AGENTVFS LOCAL CHANGE END ===
         };
 
@@ -391,6 +394,12 @@ impl ApiServer {
     fn agentvfs_status(&self) -> ApiResponse {
         let fs = self.get_default_fs_service()?;
         agentvfs_api_status(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_block_ensure_image(&self, root: &str, fresh_upper: bool) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_block_ensure_image(&fs, root, fresh_upper)
+            .map(ApiResponsePayload::AgentVfsInfo)
     }
     // === AGENTVFS LOCAL CHANGE END ===
 }

@@ -150,6 +150,28 @@ pub struct AgentVfsMountConfig {
     /// failing = Phase 21 conservative whole-file ingestion.
     #[serde(default)]
     pub fc_api_sock: Option<String>,
+    /// Phase 25 block-hybrid serving option (spec:
+    /// docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md).
+    /// Default OFF: absent = the fs arm, bit-for-bit. Present = the guest's
+    /// root is overlayfs over block drives; this daemon's CAS layer is the
+    /// control plane and the checkpoint verb harvests the paused VM's upper
+    /// image into CAS before committing. Mutually exclusive with `dax`
+    /// (rejected at mount) and with `checkpoint_interval_secs` (the upper
+    /// must be VM-paused at harvest — only the adapter's verb flow pauses).
+    #[serde(default)]
+    pub block: Option<BlockConfig>,
+}
+
+/// Phase 25 block-hybrid config (the `agentvfs.block` key).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlockConfig {
+    /// Directory of derived block artifacts: `base-<roothash>.img` images,
+    /// `uppers/upper-<roothash>.img` per-checkpoint upper copies, and the
+    /// adapter-owned live symlinks (`upper.img`, `base.ext4`).
+    pub images_dir: String,
+    /// Size in MiB for freshly minted upper images (the ensure-image verb's
+    /// `fresh_upper`). The daemon never resizes a live upper.
+    pub upper_mb: u64,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
@@ -190,7 +212,9 @@ pub struct AgentVfsStatus {
 
 const XATTR_BASE_PREFIX: &[u8] = b"agentvfs.base_prefix";
 const XATTR_MTIME: &[u8] = b"agentvfs.mtime";
-const XATTR_OPAQUE: &[u8] = b"agentvfs.opaque";
+/// Phase 25: the harvest's opaque-dir apply sets this (mkdir-over-base
+/// template); pub(crate) for upper_harvest.
+pub(crate) const XATTR_OPAQUE: &[u8] = b"agentvfs.opaque";
 const XATTR_VIRTUAL: &[u8] = b"agentvfs.virtual";
 const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
 
@@ -238,7 +262,7 @@ fn io_err(errno: i32) -> io::Error {
 
 /// Spec errno mapping for CAS errors: Missing -> ENOENT; corrupt/unreadable
 /// -> EIO with a log line; InvalidInput -> EINVAL; io passes through.
-fn map_cas(e: CasError) -> io::Error {
+pub(crate) fn map_cas(e: CasError) -> io::Error {
     match e {
         CasError::Missing(_) => io_err(libc::ENOENT),
         CasError::InvalidInput(_) => io_err(libc::EINVAL),
@@ -254,27 +278,33 @@ fn map_cas(e: CasError) -> io::Error {
 /// `std::io::{Error, Result}`). Raw errnos pass through; nydus's
 /// `enoent!()`/`einval!()` macros rebuild errors by *kind* and lose the raw
 /// errno, so recover it from the kind; anything else is logged and reported
-/// as EIO ("cross-namespace weirdness"). The `let e: io::Error` binding
-/// makes the macro fail to compile if a call site ever changes error type.
+/// as EIO ("cross-namespace weirdness"). Pub(crate) so the Phase 25 harvest
+/// module shares the one mapping table (the map_rafs! macro delegates).
+pub(crate) fn map_rafs_err(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(errno) => io_err(errno),
+        None => match e.kind() {
+            io::ErrorKind::NotFound => io_err(libc::ENOENT),
+            io::ErrorKind::InvalidInput => io_err(libc::EINVAL),
+            io::ErrorKind::PermissionDenied => io_err(libc::EACCES),
+            io::ErrorKind::AlreadyExists => io_err(libc::EEXIST),
+            io::ErrorKind::NotADirectory => io_err(libc::ENOTDIR),
+            io::ErrorKind::IsADirectory => io_err(libc::EISDIR),
+            _ => {
+                eprintln!("agentvfs: RAFS error: {e}");
+                io_err(libc::EIO)
+            }
+        },
+    }
+}
+
+/// The `let e: io::Error` binding makes the macro fail to compile if a call
+/// site ever changes error type.
 macro_rules! map_rafs {
     ($e:expr) => {
         ($e).map_err(|e| {
             let e: io::Error = e;
-            match e.raw_os_error() {
-                Some(errno) => io_err(errno),
-                None => match e.kind() {
-                    io::ErrorKind::NotFound => io_err(libc::ENOENT),
-                    io::ErrorKind::InvalidInput => io_err(libc::EINVAL),
-                    io::ErrorKind::PermissionDenied => io_err(libc::EACCES),
-                    io::ErrorKind::AlreadyExists => io_err(libc::EEXIST),
-                    io::ErrorKind::NotADirectory => io_err(libc::ENOTDIR),
-                    io::ErrorKind::IsADirectory => io_err(libc::EISDIR),
-                    _ => {
-                        eprintln!("agentvfs: RAFS error: {e}");
-                        io_err(libc::EIO)
-                    }
-                },
-            }
+            map_rafs_err(e)
         })
     };
 }
@@ -321,7 +351,7 @@ fn check_name(name: &[u8]) -> io::Result<()> {
 // Attrs-block helpers (mtime, base_prefix, opaque, xattrs, device)
 // ---------------------------------------------------------------------------
 
-fn empty_attrs() -> AttrsBlock {
+pub(crate) fn empty_attrs() -> AttrsBlock {
     AttrsBlock {
         xattrs: vec![],
         device: None,
@@ -344,7 +374,7 @@ fn attrs_mtime(block: &AttrsBlock) -> Option<(i64, u32)> {
         })
 }
 
-fn set_reserved(block: &mut AttrsBlock, name: &[u8], value: &[u8]) {
+pub(crate) fn set_reserved(block: &mut AttrsBlock, name: &[u8], value: &[u8]) {
     if let Some(slot) = block.xattrs.iter_mut().find(|(n, _)| n.as_slice() == name) {
         slot.1 = value.to_vec();
     } else {
@@ -352,7 +382,7 @@ fn set_reserved(block: &mut AttrsBlock, name: &[u8], value: &[u8]) {
     }
 }
 
-fn set_attrs_mtime(block: &mut AttrsBlock, sec: i64, nsec: u32) {
+pub(crate) fn set_attrs_mtime(block: &mut AttrsBlock, sec: i64, nsec: u32) {
     let mut v = sec.to_le_bytes().to_vec();
     v.extend_from_slice(&nsec.to_le_bytes());
     set_reserved(block, XATTR_MTIME, &v);
@@ -436,7 +466,7 @@ fn dt_from_mode(mode: u32) -> u32 {
     }
 }
 
-fn tombstone_entry() -> WtEntry {
+pub(crate) fn tombstone_entry() -> WtEntry {
     WtEntry {
         kind: EntryKind::Deleted,
         hash: ZERO_HASH,
@@ -859,6 +889,8 @@ pub struct CheckpointHandle {
     /// Firecracker API socket for the dirty-window verb.
     dax_maps: Arc<Mutex<BTreeMap<u64, DaxMapRec>>>,
     fc_api_sock: Option<std::path::PathBuf>,
+    /// Phase 25: block-mode harvest driver (None on the fs arm).
+    block: Option<Arc<crate::image_builder::BlockShared>>,
 }
 
 /// Phase 22: what a Tier-3 commit did — the checkpoint verb's payload.
@@ -870,22 +902,26 @@ pub struct CommitOutcome {
     pub objects: usize,
     /// Scratch-ingestion stats of the pre-serialization pass.
     pub ingest: IngestStats,
+    /// Phase 25 block mode: the pre-commit upper-harvest stats (None on the
+    /// fs arm).
+    pub harvest: Option<crate::upper_harvest::HarvestStats>,
 }
 
 /// Base-image context the Phase 21 scratch machinery needs off-`AgentVfs`
 /// (the auto-checkpoint thread's commits): superblock access for
 /// copy_up-shaped base attrs, the mount's uid/gid/mtime defaults, and the
-/// inputs of the chain-completeness ancestor synthesizer.
+/// inputs of the chain-completeness ancestor synthesizer. Phase 25: the
+/// block-mode harvest apply rides the same context (pub(crate)).
 #[derive(Clone)]
-struct ScratchIngestCtx {
-    sb: Arc<RafsSuper>,
-    i_uid: u32,
-    i_gid: u32,
-    mount_time: Arc<AtomicU64>,
+pub(crate) struct ScratchIngestCtx {
+    pub(crate) sb: Arc<RafsSuper>,
+    pub(crate) i_uid: u32,
+    pub(crate) i_gid: u32,
+    pub(crate) mount_time: Arc<AtomicU64>,
 }
 
 /// `AgentVfs::rafs_ino_at` with the superblock threaded in.
-fn rafs_ino_at_sb(sb: &RafsSuper, rafs_path: &[u8]) -> io::Result<u64> {
+pub(crate) fn rafs_ino_at_sb(sb: &RafsSuper, rafs_path: &[u8]) -> io::Result<u64> {
     let p = Path::new(std::ffi::OsStr::from_bytes(rafs_path));
     map_rafs!(sb.ino_from_path(p)).map_err(|e| {
         if e.raw_os_error() == Some(libc::EIO) {
@@ -897,7 +933,7 @@ fn rafs_ino_at_sb(sb: &RafsSuper, rafs_path: &[u8]) -> io::Result<u64> {
 }
 
 /// `AgentVfs::collision_free_id` with the table threaded in.
-fn collision_free_id_in(
+pub(crate) fn collision_free_id_in(
     table: &InodeTable,
     base: Hash,
     path: &[u8],
@@ -923,7 +959,7 @@ fn collision_free_id_in(
 /// Phase 21 commit-time ingestion (which has no `AgentVfs`) keeps its
 /// recreated entries chain-complete. Behavior is byte-identical to the
 /// method, which delegates here.
-fn ensure_ancestors_in(
+pub(crate) fn ensure_ancestors_in(
     ctx: &ScratchIngestCtx,
     wt: &WorkingTree,
     store: &ObjectStore,
@@ -987,6 +1023,16 @@ fn ensure_ancestors_in(
         );
     }
     Ok(())
+}
+
+/// `AgentVfs::write_attrs_opt` with the store threaded in: write an attrs
+/// block, or return `None` when it carries nothing (the v1-compatible "no
+/// side-table" state). The Phase 21/25 commit-time paths run off-`AgentVfs`.
+pub(crate) fn write_attrs_opt_in(store: &ObjectStore, block: &AttrsBlock) -> io::Result<Option<Hash>> {
+    if block.xattrs.is_empty() && block.device.is_none() && block.inode_id.is_none() {
+        return Ok(None);
+    }
+    write_attrs_block(store, block).map(Some).map_err(map_cas)
 }
 
 /// The copy_up-shaped overlay entry for a scratch-backed node whose path
@@ -1248,7 +1294,6 @@ pub struct IngestStats {
     /// re-hashed by the ranged splice.
     pub ranged_chunks_rehashed: u64,
 }
-
 /// The Phase 21 per-node ingestion body, extracted verbatim for Phase 22:
 /// hash the scratch (capped at a rollback-deferred truncate), CAS-ingest,
 /// and reflect the new content into the WorkingTree entry — in place, via
@@ -1345,8 +1390,10 @@ fn ingest_scratch_node(
 /// The whole-file chunked pass of `ingest_scratch_node` (Phase 21 shape):
 /// stream the scratch in CHUNK_SIZE slices, one `write_chunk` per slice,
 /// manifest keyed by the store's mode (legacy stream hash on v3, the
-/// manifest-body hash on v4 — `manifest_identity`).
-fn ingest_scratch_whole_file(store: &ObjectStore, file: &std::fs::File, len: u64) -> io::Result<Hash> {
+/// manifest-body hash on v4 — `manifest_identity`). Phase 25: pub(crate)
+/// for the block-mode harvest (upper files past CHUNK_SIZE chunk
+/// identically — copy_up-slice parity).
+pub(crate) fn ingest_scratch_whole_file(store: &ObjectStore, file: &std::fs::File, len: u64) -> io::Result<Hash> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"blob");
     hasher.update(&len.to_le_bytes());
@@ -1445,8 +1492,26 @@ impl CheckpointHandle {
     /// guest window writes cross the Tier-3 boundary with everything else.
     /// Phase 22: with `fc_api_sock` configured the ingestion is exact
     /// (window-bitmap skip/ingest decisions, stats in the outcome).
+    /// Phase 25: in block mode the paused VM's upper image is harvested
+    /// into the working tree first (same control-mutex hold), so guest
+    /// block writes cross the Tier-3 boundary with everything else; the
+    /// outcome carries the harvest counters.
     pub fn commit(&self) -> io::Result<CommitOutcome> {
         let control = self.control.lock().expect("control mutex poisoned");
+        // Phase 25 block mode: harvest the paused VM's upper image into the
+        // working tree BEFORE serializing (the adapter pauses the VM around
+        // the verb — an unpaused upper would be a torn copy). The harvest
+        // mutates the working tree inside the same control-mutex hold as
+        // the serialization, preserving the commit's atomicity contract.
+        let harvest = match &self.block {
+            Some(b) => Some(b.harvest_checkpoint(
+                &self.wt,
+                &self.store,
+                &self.table,
+                &self.ingest_ctx,
+            )?),
+            None => None,
+        };
         let ingest = ingest_dirty_dax_scratches(
             &self.wt,
             &self.store,
@@ -1462,10 +1527,18 @@ impl CheckpointHandle {
         self.store
             .write_ref(&control.branch, &root)
             .map_err(map_cas)?;
+        if let Some(b) = &self.block {
+            // Names the upper copy by the new root (the state triple's third
+            // leg) and kicks the async image builder. A failure here fails
+            // the verb loudly; the ref has advanced, the tree is committed,
+            // and the next checkpoint re-harvests idempotently.
+            b.finish_checkpoint(&root)?;
+        }
         Ok(CommitOutcome {
             root,
             objects: written.len(),
             ingest,
+            harvest,
         })
     }
 
@@ -1636,6 +1709,10 @@ pub struct AgentVfs {
     /// immutable — no invalidation). Bounded by ATTRS_MEMO_CAP,
     /// clear-on-full. Not serialized anywhere (runtime-only).
     attrs_memo: Mutex<std::collections::HashMap<Hash, std::sync::Arc<AttrsBlock>>>,
+    /// Phase 25 block-hybrid shared state (builder + harvest driver; the
+    /// builder retains the mount/RAFS configs and bootstrap its views
+    /// need). None on the fs arm (default).
+    block: Option<Arc<crate::image_builder::BlockShared>>,
 }
 
 enum ChildKind {
@@ -1809,6 +1886,43 @@ impl AgentVfs {
             ));
         }
 
+        // Phase 25 block-mode exclusions (recorded constraints, all loud):
+        // - DAX: the harvest's delta reconciliation cannot tell scratch
+        //   ingestions from stale residue; the S2 control plane never used
+        //   DAX. Refuse the combination at mount.
+        // - auto-checkpoint: the upper must be VM-paused at harvest; only
+        //   the adapter's verb flow pauses.
+        // - the Phase 17 opendir cache: the harvest's tree mutations bump
+        //   no epoch (the cache is an opt-in reducer, off on this arm).
+        if let Some(block) = &cfg.block {
+            if cfg.dax {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: block mode and DAX are mutually exclusive",
+                ));
+            }
+            if cfg.checkpoint_interval_secs > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: block mode requires verb-driven checkpoints \
+                     (checkpoint_interval_secs must be 0 — the upper harvest \
+                     needs a paused VM)",
+                ));
+            }
+            if std::env::var(ENV_OPENDIR_CACHE).as_deref() == Ok("1") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: block mode and AGENTVFS_OPENDIR_CACHE are mutually exclusive",
+                ));
+            }
+            if block.images_dir.is_empty() || block.upper_mb == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: block mode needs non-empty images_dir and upper_mb > 0",
+                ));
+            }
+        }
+
         let store = match &cfg.parent_store {
             // Phase 6 sandbox fork: the child appends only to its own pack
             // (single-writer respected); the parent store is opened
@@ -1894,6 +2008,16 @@ impl AgentVfs {
             i_gid,
             mount_time: mount_time.clone(),
         };
+        // Phase 25: the block-mode shared state (builder + harvest driver).
+        // Spawns the builder thread; block-mode mounts are adapter-driven.
+        let block = match &cfg.block {
+            Some(_) => Some(crate::image_builder::BlockShared::new(
+                cfg,
+                rafs_cfg.clone(),
+                bootstrap,
+            )?),
+            None => None,
+        };
         let fs = Self {
             store,
             store_root: std::path::PathBuf::from(&cfg.store),
@@ -1931,10 +2055,105 @@ impl AgentVfs {
             defer_flusher: Mutex::new(None),
             attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
+            block,
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
         fs.start_defer_flusher();
         Ok(fs)
+    }
+
+    /// Phase 25 block mode: a read-only VIEW pinned at the committed root
+    /// `root` — the image builder's walk source. Differences from `new`:
+    /// the store opens read-only (parent chain included — the live daemon
+    /// holds the single-writer role), the WorkingTree rebuilds from `root`
+    /// (never the moving branch ref), and no background threads, store
+    /// migration, census arming, or DAX scratch wipe run. The view never
+    /// serves DAX, never checkpoints, never harvests, and carries no
+    /// block-mode state of its own.
+    pub fn new_view(
+        cfg: &AgentVfsMountConfig,
+        rafs_cfg: Arc<ConfigV2>,
+        bootstrap: &Path,
+        root: &Hash,
+    ) -> io::Result<Self> {
+        let store = match &cfg.parent_store {
+            Some(parent) => {
+                let parent =
+                    ObjectStore::new_pack_read_only(Path::new(parent)).map_err(map_cas)?;
+                Arc::new(
+                    ObjectStore::new_pack_layered_read_only(Path::new(&cfg.store), parent)
+                        .map_err(map_cas)?,
+                )
+            }
+            None => Arc::new(
+                ObjectStore::new_pack_read_only(Path::new(&cfg.store)).map_err(map_cas)?,
+            ),
+        };
+        let wt = Arc::new(WorkingTree::new());
+        rebuild_working_tree(root, &store, &wt).map_err(map_cas)?;
+
+        rafs_cfg.internal.set_blob_accessible(true);
+        let (sb, _reader) =
+            map_rafs!(RafsSuper::load_from_file(bootstrap, rafs_cfg.clone(), false))?;
+        map_rafs!(sb.create_blob_device(rafs_cfg.clone()))?;
+        let blob_infos = sb.superblock.get_blob_infos();
+        let device = BlobDevice::new(&rafs_cfg, &blob_infos, "/")?;
+        let root_rafs_ino = sb.superblock.root_ino();
+        let blobcache_work_dir = rafs_cfg
+            .get_cache_working_directory()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+
+        let (sec, _) = now_secs();
+        let sb = Arc::new(sb);
+        let i_uid = unsafe { libc::geteuid() };
+        let i_gid = unsafe { libc::getegid() };
+        let mount_time = Arc::new(AtomicU64::new(sec as u64));
+        let ingest_ctx = ScratchIngestCtx {
+            sb: sb.clone(),
+            i_uid,
+            i_gid,
+            mount_time: mount_time.clone(),
+        };
+        Ok(Self {
+            store,
+            store_root: std::path::PathBuf::from(&cfg.store),
+            wt,
+            control: Arc::new(Mutex::new(ControlState {
+                branch: cfg.branch.clone(),
+            })),
+            sb,
+            device,
+            root_rafs_ino,
+            table: Arc::new(InodeTable::new(root_rafs_ino)),
+            handles: Mutex::new(HandleTable {
+                next: 1,
+                ..Default::default()
+            }),
+            entry_timeout: Duration::from_secs_f64(cfg.entry_timeout_secs),
+            attr_timeout: Duration::from_secs_f64(cfg.attr_timeout_secs),
+            mount_time,
+            i_uid,
+            i_gid,
+            checkpoint_thread: Mutex::new(None),
+            dax_enabled: false,
+            dax_prefixes: Vec::new(),
+            dax_exclude_prefixes: Vec::new(),
+            blobcache_work_dir,
+            dax_maps: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_dax_restore: Mutex::new(Vec::new()),
+            dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
+            ingest_ctx,
+            fc_api_sock: None,
+            identity: Mutex::new(()),
+            tree_epoch: AtomicU64::new(0),
+            opendir_cache: false,
+            defer_fsync_ms: 0,
+            defer_flusher: Mutex::new(None),
+            attrs_memo_on: false,
+            attrs_memo: Mutex::new(std::collections::HashMap::new()),
+            block: None,
+        })
     }
 
     /// Whether virtio-fs DAX is enabled for this mount.
@@ -2035,6 +2254,25 @@ impl AgentVfs {
             ingest_ctx: self.ingest_ctx.clone(),
             dax_maps: self.dax_maps.clone(),
             fc_api_sock: self.fc_api_sock.clone(),
+            block: self.block.clone(),
+        }
+    }
+
+    /// Phase 25: the block-mode ensure-image verb (adapter, generation
+    /// boundaries). Synchronously build-or-reuse the base image for `root`;
+    /// `fresh_upper` also mints a new upper image. InvalidInput on the fs
+    /// arm.
+    pub fn block_ensure_image(
+        &self,
+        root: &Hash,
+        fresh_upper: bool,
+    ) -> io::Result<crate::image_builder::EnsureReport> {
+        match &self.block {
+            Some(b) => b.ensure_image(root, fresh_upper),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: ensure_image on a non-block mount",
+            )),
         }
     }
 

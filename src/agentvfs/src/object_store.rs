@@ -196,6 +196,21 @@ impl ObjectStore {
         })
     }
 
+    /// Phase 25: read-only open of a CHILD pack store with the parent chain
+    /// still readable (the block-mode image builder's pinned view of a
+    /// forked store). Both layers are read-only: the live daemon holds the
+    /// single-writer role on the child; this view never appends.
+    pub fn new_pack_layered_read_only(root: &Path, parent: ObjectStore) -> Result<Self> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            pending: Mutex::new(BTreeSet::new()),
+            size_cache: RwLock::new(HashMap::new()),
+            backend: Backend::Pack(Box::new(PackStore::open_read_only(root)?)),
+            parent: Some(std::sync::Arc::new(parent)),
+            pread_chunk_calls: AtomicU64::new(0),
+        })
+    }
+
     pub fn init_layout(&self) -> Result<()> {
         match &self.backend {
             Backend::Dir => self.init_layout_dir(),

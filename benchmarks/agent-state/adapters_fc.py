@@ -206,6 +206,25 @@ class FcAgentvfsAdapter:
         return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "512"))
 
     @staticmethod
+    def _block():
+        # Phase 25 block-hybrid serving arm (spec:
+        # docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md):
+        # the guest's root is overlayfs(lower=RO base image on vda, upper=RW
+        # ext4 on vdb); the CAS layer is the side-mounted control plane and
+        # the checkpoint verb harvests the paused VM's upper into CAS.
+        # Images live in <sandbox>/images (content-keyed base-<root>.img +
+        # uppers/upper-<root>.img triples); base.ext4/upper.img symlinks are
+        # the adapter-owned live bindings repointed at generation boundaries.
+        # Mutually exclusive with DAX (the daemon rejects both). Default
+        # OFF; AGENTVFS_FC_BLOCK=1.
+        v = os.environ.get("AGENTVFS_FC_BLOCK")
+        return v is not None and v not in ("0", "false", "off")
+
+    @staticmethod
+    def _block_upper_mb():
+        return int(os.environ.get("AGENTVFS_FC_BLOCK_UPPER_MB", "512"))
+
+    @staticmethod
     def _request_queues():
         # virtio-fs multi-queue serving (Phase 15): N request queues + N
         # daemon worker threads (hiprio folded into worker 0). Default 1 —
@@ -285,7 +304,7 @@ class FcAgentvfsAdapter:
                      "enable_xattr": True, **self._rafs_prefetch()},
             "agentvfs": {"store": str(store or (self._store())),
                          "branch": "main",
-                         "dax": self._dax(),
+                         "dax": self._dax() and not self._block(),
                          # Mark scope: the read-hot trees (conda env +
                          # system libs). The repo (/testbed) and everything
                          # else stay unmarked → agent edits copy up on the
@@ -300,9 +319,85 @@ class FcAgentvfsAdapter:
                              "AGENTVFS_FC_DAX_EXCLUDES",
                              '["/opt/miniconda3/conda-meta"]')),
                          "entry_timeout_secs": self._fuse_timeouts()[0],
-                         "attr_timeout_secs": self._fuse_timeouts()[1]},
+                         "attr_timeout_secs": self._fuse_timeouts()[1],
+                         # Phase 25 block mode: one images dir per RUN (the
+                         # sandbox), stable across rollback respawns; fork
+                         # children get their own (written inline in _fork).
+                         **({"block": {"images_dir": str(self.sandbox / "images"),
+                                       "upper_mb": self._block_upper_mb()}}
+                            if self._block() else {})},
         }
         (dir / "cfg.json").write_text(json.dumps(cfg))
+
+    # ---------------------------------------------------------- block mode (Phase 25)
+    def _block_mint_upper(self, path):
+        """A fresh upper image: sparse upper_mb ext4 with the overlay's
+        /upper + /work skeleton (the production fresh_upper shape, host-side)."""
+        with open(path, "wb") as f:
+            f.truncate(self._block_upper_mb() << 20)
+        sh(["mke2fs", "-q", "-t", "ext4", "-F", str(path)])
+        cmds = path.with_suffix(".mk.cmds")
+        cmds.write_text("mkdir /upper\nmkdir /work\n")
+        sh(["debugfs", "-w", "-f", str(cmds), str(path)])
+        cmds.unlink()
+
+    def _block_prepare(self):
+        """Block-mode prepare: the base image for root0 (the empty delta
+        over the fixture base) and the first upper, both bound through the
+        adapter-owned symlinks the drives attach to. Runs between the
+        daemon start (the checkpoint + ensure-image verbs need it) and the
+        FC boot (the drives must resolve at InstanceStart).
+
+        THE PHYSICAL-STABILITY RULE (the reset-shape panic lesson): the
+        guest's page cache holds ext4 blocks of the image it was BORN with;
+        binding a same-logical-content/different-layout image under a warm
+        cache is corruption. So vda's binding is per-LINEAGE: set once at
+        prepare and NEVER repointed mid-run (restores/forks continue the
+        RAM lineage, their caches match the birth image). Newer committed
+        roots get images built (the async kicks + ensure verb) for the
+        fabric story — a cross-host child builds image@root from the
+        fetched CAS store — never for an in-run restore."""
+        images = self.sandbox / "images"
+        (images / "uppers").mkdir(parents=True, exist_ok=True)
+        upper0 = images / "uppers" / "upper-fresh-0.img"
+        self._block_mint_upper(upper0)
+        self._block_live_upper = f"uppers/{upper0.name}"
+        os.symlink(self._block_live_upper, images / "upper.img")
+        # root0: the harvest of the empty upper is a no-op delta commit.
+        resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+        root0 = resp.get("root")
+        if not root0:
+            raise RuntimeError(f"block prepare: root0 checkpoint failed: {resp}")
+        rep = json.loads(self.api("POST", "/api/v2/agentvfs/block/ensure_image",
+                                  {"root": root0, "fresh_upper": False}) or "{}")
+        img = rep.get("image")
+        if not img or not Path(img).exists():
+            raise RuntimeError(f"block prepare: ensure_image failed: {rep}")
+        self._block_lineage_image = Path(img).name
+        os.symlink(self._block_lineage_image, images / "base.ext4")
+        (self.run_dir / "run").mkdir(exist_ok=True)
+        (self.run_dir / "run" / "block-prepare.json").write_text(json.dumps({
+            "root0": root0, "image": img, "built": rep.get("built"),
+            "wall_ms": rep.get("wall_ms")}, indent=1) + "\n")
+
+    def _block_rebind_upper(self, root):
+        """Generation boundary (rollback): a FRESH sparse copy of the
+        checkpoint's upper copy on vdb (the triple's artifact stays
+        immutable; the restored VM writes its own copy). vda is NOT
+        rebound — the physical-stability rule keeps it at the lineage's
+        birth image (see _block_prepare)."""
+        images = self.sandbox / "images"
+        triple = images / "uppers" / f"upper-{root}.img"
+        seq = getattr(self, "_block_useq", 0) + 1
+        self._block_useq = seq
+        live = images / "uppers" / f"upper-live-{seq}.img"
+        sh(["cp", "--sparse=always", str(triple), str(live)])
+        upper_link = images / "upper.img"
+        if upper_link.exists() or upper_link.is_symlink():
+            upper_link.unlink()
+        os.symlink(f"uppers/{live.name}", upper_link)
+        self._block_live_upper = f"uppers/{live.name}"
+        return {"upper": live.name}
 
     def _start_nydusd(self, dir, memserve_bsock=None):
         env = dict(os.environ)
@@ -467,6 +562,8 @@ class FcAgentvfsAdapter:
                                "File-load a hugetlbfs-backed snapshot")
         self._write_cfg(self.sandbox)
         self.nydusd_proc = self._start_nydusd(self.sandbox)
+        if self._block():
+            self._block_prepare()
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
         self.fc("PUT", "/machine-config",
                 # track_dirty_pages OFF (the §10 root cause): on AMD (no
@@ -502,7 +599,8 @@ class FcAgentvfsAdapter:
                 else str(FIX / "vmlinuz")),
             "initrd_path": os.environ.get(
                 "AGENTVFS_FC_INITRD",
-                str(FIX / ("irfs-dax.cpio.gz" if self._dax() else "irfs.cpio.gz"))),
+                str(FIX / ("irfs-block-overlay.cpio.gz" if self._block()
+                           else "irfs-dax.cpio.gz" if self._dax() else "irfs.cpio.gz"))),
             "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"
                          + ("" if self._prefault() else " asprefault=0")
                          # Phase 16 census: guest-init.sh greps the cmdline
@@ -534,6 +632,23 @@ class FcAgentvfsAdapter:
                 "path_on_host": os.environ["AGENTVFS_FC_PROBE_DRIVE"],
                 "is_root_device": False,
                 "is_read_only": not os.environ.get("AGENTVFS_FC_PROBE_RW")})
+        if self._block():
+            # Phase 25: the overlay pair. SYMLINK paths are attached so
+            # generation boundaries (restore/fork) rebind content by
+            # repointing (S-b's measured contract: snapshot/load must be
+            # the restore FC's first config call — drives ride the vmstate).
+            # vda is read-only: the RO base is shared across children.
+            images = self.sandbox / "images"
+            self.fc("PUT", "/drives/vda", {
+                "drive_id": "vda",
+                "path_on_host": str(images / "base.ext4"),
+                "is_root_device": False,
+                "is_read_only": True})
+            self.fc("PUT", "/drives/vdb", {
+                "drive_id": "vdb",
+                "path_on_host": str(images / "upper.img"),
+                "is_root_device": False,
+                "is_read_only": False})
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
         self._glog_tail("ASRUN_BOOT", timeout=180)
         if self.pool_size:
@@ -762,6 +877,20 @@ class FcAgentvfsAdapter:
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         t1 = time.perf_counter()
+        harvest = None
+        block_root = None
+        if self._block():
+            # Phase 25: harvest + commit the paused VM's upper BEFORE the
+            # RAM snapshot (the state triple is taken at one paused instant:
+            # upper copy, CAS root, RAM image). The verb's root is the
+            # memsnap split's --fs-root.
+            tH = time.perf_counter()
+            resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+            block_root = resp.get("root")
+            if not block_root:
+                raise RuntimeError(f"block checkpoint verb failed: {resp}")
+            harvest = resp.get("harvest") or {}
+            harvest["verb_wall_ms"] = int((time.perf_counter() - tH) * 1e3)
         self.fc("PUT", "/snapshot/create", {
             "snapshot_path": str(self.sandbox / f"snap-{label}.vmstate"),
             "mem_file_path": str(self.sandbox / f"snap-{label}.mem"),
@@ -774,6 +903,9 @@ class FcAgentvfsAdapter:
         # fs root comes from the committed store (DEVICE_STATE save commits)
         fs_root = sh_out([STORE_DUMP, str(self._store()), "--list"])
         fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
+        if block_root is not None and block_root != fs_root:
+            raise RuntimeError(
+                f"block checkpoint: verb root {block_root} != store ref {fs_root}")
         mem = self.sandbox / f"snap-{label}.mem"
         diff_pages = self._sparse_pages(mem) if not full else None
         t2 = time.perf_counter()
@@ -804,6 +936,8 @@ class FcAgentvfsAdapter:
             "status": "ok", "fs_root": fs_root, "manifest": manifest.strip(),
             "store_bytes_delta": store_bytes,
         }
+        if harvest is not None:
+            m["harvest"] = harvest
         return m
 
     def _rollback(self, label, extra):
@@ -836,6 +970,12 @@ class FcAgentvfsAdapter:
         # rollback write having fsynced before its recovery)
         resp2 = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_claim = (time.perf_counter() - t1) * 1e6
+        block_rebind = None
+        if self._block():
+            # Phase 25: restore the state triple's upper leg — a fresh
+            # sparse copy of the checkpoint's upper (vda stays at the
+            # lineage's birth image: the physical-stability rule).
+            block_rebind = self._block_rebind_upper(root)
         t3 = time.perf_counter()
         load_resp = self.fc("PUT", "/snapshot/load", {
             "snapshot_path": str(vmstate),
@@ -864,6 +1004,8 @@ class FcAgentvfsAdapter:
             "load_resp": load_resp[:200],
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
+        if block_rebind is not None:
+            m["block_rebind"] = block_rebind
         return m
 
     def _rollback_file(self, label, extra):
@@ -880,6 +1022,9 @@ class FcAgentvfsAdapter:
         self.nydusd_proc = self._start_nydusd(self.sandbox)
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
         self.act = self.sandbox
+        if self._block():
+            # Phase 25: same upper rebind as the uffd path.
+            self._block_rebind_upper(root)
         t2 = time.perf_counter()
         load_resp = self.fc("PUT", "/snapshot/load", {
             "snapshot_path": str(vmstate),
@@ -946,12 +1091,41 @@ class FcAgentvfsAdapter:
                              "branch": "main",
                              "entry_timeout_secs": self._fuse_timeouts()[0],
                              "attr_timeout_secs": self._fuse_timeouts()[1],
-                             "parent_store": str(self._store())},
+                             "parent_store": str(self._store()),
+                             # Phase 25: fork children get their own
+                             # images_dir; their upper is a per-child copy
+                             # of the fork checkpoint's (bound below).
+                             **({"block": {"images_dir": str(cdir / "images"),
+                                           "upper_mb": self._block_upper_mb()}}
+                                if self._block() else {})},
             }
             (cdir / "cfg.json").write_text(json.dumps(cfg))
             children.append({"idx": i, "dir": cdir, "fifo_fd": None,
                              "fc": None, "nydusd": None, "serve": None,
                              "load_us": None, "load_resp": ""})
+
+        # Phase 25 block mode: the fork generation's base image once +
+        # per-child upper copies; the children restore SEQUENTIALLY under
+        # block_lock between the repoint and the load (the vmstate's
+        # recorded vdb path is the parent's upper.img symlink — repointed
+        # per child, then pointed back at the parent's live upper before
+        # the GO loop; a running FC holds its drive inode open, so the
+        # parent and earlier children are undisturbed).
+        block_lock = threading.Lock()
+        if self._block():
+            proot = self.ckpt_root[parent_ckpt]
+            images = self.sandbox / "images"
+            # vda stays at the lineage's birth image (physical-stability
+            # rule) — the children's warm caches match it. Per-child upper
+            # copies of the fork checkpoint's triple artifact:
+            for c in children:
+                cimg = c["dir"] / "images"
+                (cimg / "uppers").mkdir(parents=True, exist_ok=True)
+                copy = cimg / "uppers" / "upper-copy.img"
+                sh(["cp", "--sparse=always",
+                    str(images / "uppers" / f"upper-{proot}.img"), str(copy)])
+                os.symlink("uppers/upper-copy.img", cimg / "upper.img")
+                c["block_upper_copy"] = copy
 
         def spawn(c):
             cdir = c["dir"]
@@ -961,17 +1135,29 @@ class FcAgentvfsAdapter:
                                              if use_uffd else None)
             c["fc"], c["fifo_fd"] = self._start_fc(cdir, cdir / "guest.log")
             tL = time.perf_counter()
-            lr = subprocess.run(
-                ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
-                 "-X", "PUT", "-H", "Content-Type: application/json",
-                 "--data-raw", json.dumps({
-                     "snapshot_path": str(vmstate),
-                     "mem_backend": {"backend_path": str(
-                                         cdir / "serve.sock" if use_uffd else mem),
-                                     "backend_type": "Uffd" if use_uffd else "File"},
-                     "resume_vm": True}),
-                 "http://localhost/snapshot/load"],
-                capture_output=True, text=True)
+            lr = None
+            def do_load():
+                nonlocal lr
+                lr = subprocess.run(
+                    ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
+                     "-X", "PUT", "-H", "Content-Type: application/json",
+                     "--data-raw", json.dumps({
+                         "snapshot_path": str(vmstate),
+                         "mem_backend": {"backend_path": str(
+                                             cdir / "serve.sock" if use_uffd else mem),
+                                         "backend_type": "Uffd" if use_uffd else "File"},
+                         "resume_vm": True}),
+                     "http://localhost/snapshot/load"],
+                    capture_output=True, text=True)
+            if self._block():
+                with block_lock:
+                    link = self.sandbox / "images" / "upper.img"
+                    if link.exists() or link.is_symlink():
+                        link.unlink()
+                    os.symlink(str(c["block_upper_copy"]), link)
+                    do_load()
+            else:
+                do_load()
             c["load_us"] = int((time.perf_counter() - tL) * 1e6)
             c["load_resp"] = lr.stdout[:200]
 
@@ -996,6 +1182,14 @@ class FcAgentvfsAdapter:
             t.join()
         if errs:
             raise RuntimeError(f"fork child spawn failed ({'; '.join(errs)})")
+        if self._block():
+            # The parent's live-upper binding is restored before any parent
+            # checkpoint could read it (the adapter is sequential between
+            # verbs; the parent's open drive FD was never disturbed).
+            link = self.sandbox / "images" / "upper.img"
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            os.symlink(self._block_live_upper, link)
         try:
             for c in children:
                 # children restore from the parent CHECKPOINT's snapshot —

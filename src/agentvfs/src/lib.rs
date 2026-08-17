@@ -12,6 +12,7 @@ pub mod compress;
 pub mod dax_dirty;
 pub mod error;
 pub mod hash;
+pub mod image_builder;
 pub mod ingest;
 pub mod inode_table;
 pub mod memsnap;
@@ -22,6 +23,7 @@ pub mod memserve_fc;
 pub mod object_store;
 pub mod pack_store;
 pub mod tree_serialize;
+pub mod upper_harvest;
 pub mod vfs;
 pub mod working_tree;
 
@@ -39,5 +41,5 @@ pub use tree_serialize::{
     deserialize_tree_entries, rebuild_working_tree, rebuild_working_tree_locked,
     serialize_tree_v1, serialize_tree_v2, serialize_working_tree_v1, serialize_working_tree_v2,
 };
-pub use vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, AgentVfsStatus, CheckpointHandle};
+pub use vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, AgentVfsStatus, BlockConfig, CheckpointHandle};
 pub use working_tree::{link_count, update_link_group, Entry, EntryKind, WorkingTree};

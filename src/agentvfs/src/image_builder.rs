@@ -1,0 +1,936 @@
+//! Phase 25 block-hybrid: the async base-image builder and the checkpoint
+//! harvest driver (spec:
+//! docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md
+//! §2/§4). CAS remains the sole source of truth; images are LOCAL derived
+//! artifacts, content-keyed `base-<roothash>.img` under the configured
+//! images_dir, never shipped across hosts (a cross-host child rebuilds from
+//! the fetched CAS store).
+//!
+//! One build:
+//!   1. `AgentVfs::new_view` pins a read-only view at the committed root
+//!      (RO pack open, WorkingTree rebuilt from `root`, no threads, no
+//!      scratch wipe) — the walk races nothing, and a lagging build can
+//!      never mix generations.
+//!   2. The committed merged view is materialized to a staging dir through
+//!      the crate's own FileSystem read path (the S-c spike's
+//!      store_materialize route — the serve path minus kernel transport).
+//!      Hardlinks (equal st_ino) are re-linked, fifos mkfifo'd, sockets
+//!      bound; real device nodes CANNOT be staged unprivileged and fail
+//!      loudly (recorded deficit — the agent-state base family carries
+//!      none; the guest's /dev is devtmpfs at runtime).
+//!   3. `mke2fs -d` populates a sparse image from staging (measured: mode
+//!      and second-granularity mtime preserved; uid/gid copied from the
+//!      staging files = the daemon's euid/egid — wrong for the guest).
+//!      mke2fs -d drops nanosecond mtimes (recorded: image-arm mtimes are
+//!      sec-exact; the CAS store keeps ns).
+//!   4. One batched `debugfs -w -f` pass re-stamps i_uid/i_gid per entry
+//!      whose owner differs from the daemon's euid/egid (46k cmd/s measured
+//!      — the fsdig8-scale pass is ~2.3 s; total build stays under the S-c
+//!      10 s kill bar).
+//!   5. Atomic rename to the content key; staging wiped.
+//!
+//! The queue is latest-only: a checkpoint kicks the builder with the new
+//! root; completed images are kept forever (content-keyed — a rollback to
+//! an older root reuses its image). Build failures on the async path are
+//! logged, never fatal to the checkpoint that already committed; the
+//! synchronous `build_one` (the ensure-image verb) reports them.
+//!
+//! Paths under images_dir (daemon-owned artifacts):
+//!   base-<hex>.img          content-keyed base images
+//!   uppers/upper-<hex>.img  per-checkpoint sparse upper copies (state triple)
+//!   .build-<hex>.img        in-flight image (never served until renamed)
+//!   .staging-<hex>/         mke2fs staging
+//!   .harvest-work/          harvest scratch (content dumps, cmdfiles)
+//!   .cache/                 the builder views' own blobcache (never the
+//!                           live daemon's filecache — one cache dir, two
+//!                           readers, is not a supported nydus shape)
+//! Adapter-owned (the daemon only ever READS through these symlinks):
+//!   upper.img               -> the running VM's current upper
+//!   base.ext4               -> the current generation's base image
+
+#![deny(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::ffi::CString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use fuse_backend_rs::api::filesystem::{
+    Context, DirEntry, FileSystem, ZeroCopyWriter,
+};
+
+use crate::hash::{hash_to_hex, Hash};
+use crate::inode_table::ROOT_ID;
+use crate::upper_harvest::{self, HarvestStats};
+use crate::vfs::{AgentVfs, AgentVfsMountConfig, BlockConfig};
+
+/// In-image upper dir of the adapter's overlay layout.
+const UPPER_DIR: &str = "/upper";
+
+/// One image build's accounting (the ensure-image verb's payload).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BuildReport {
+    /// The content-keyed image path.
+    pub image: String,
+    /// True when this call built; false when the content key was already
+    /// present (reuse across restores/forks).
+    pub built: bool,
+    pub wall_ms: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub bytes: u64,
+    /// debugfs re-stamp commands of the uid/gid fix pass.
+    pub sif_cmds: u64,
+}
+
+/// The block-mode shared state: builder + the checkpoint harvest driver.
+/// One per mount, Arc-shared into `CheckpointHandle`. The builder owns the
+/// mount config / RAFS config / bootstrap its views need.
+pub(crate) struct BlockShared {
+    cfg: BlockConfig,
+    builder: ImageBuilder,
+    /// The staging upper copy awaiting its commit's root hash (set by
+    /// harvest_checkpoint, consumed by finish_checkpoint).
+    pending_copy: Mutex<Option<PathBuf>>,
+}
+
+impl BlockShared {
+    pub(crate) fn new(
+        mount_cfg: &AgentVfsMountConfig,
+        rafs_cfg: Arc<nydus_api::ConfigV2>,
+        bootstrap: &Path,
+    ) -> io::Result<Arc<Self>> {
+        let cfg = mount_cfg
+            .block
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "block config absent"))?;
+        let images_dir = PathBuf::from(&cfg.images_dir);
+        for d in ["", "uppers", ".cache", ".harvest-work"] {
+            std::fs::create_dir_all(if d.is_empty() {
+                images_dir.clone()
+            } else {
+                images_dir.join(d)
+            })?;
+        }
+        Ok(Arc::new(Self {
+            builder: ImageBuilder::new(
+                mount_cfg.clone(),
+                rafs_cfg.clone(),
+                bootstrap.to_path_buf(),
+                cfg.clone(),
+            ),
+            cfg,
+            pending_copy: Mutex::new(None),
+        }))
+    }
+
+    fn images_dir(&self) -> PathBuf {
+        PathBuf::from(&self.cfg.images_dir)
+    }
+
+    /// The checkpoint verb's block arm, called FIRST under the control mutex
+    /// (the adapter has the VM paused): sparse-copy the live upper, harvest
+    /// it, and state-merge it into the working tree. The copy lingers under
+    /// a staging name until `finish_checkpoint` names it by the new root.
+    pub(crate) fn harvest_checkpoint(
+        &self,
+        wt: &crate::working_tree::WorkingTree,
+        store: &crate::object_store::ObjectStore,
+        table: &crate::inode_table::InodeTable,
+        ctx: &crate::vfs::ScratchIngestCtx,
+    ) -> io::Result<HarvestStats> {
+        let dir = self.images_dir();
+        let live = dir.join("upper.img");
+        let meta = std::fs::metadata(&live).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "agentvfs block: live upper {} unreadable (the adapter must \
+                     attach it before checkpointing): {e}",
+                    live.display()
+                ),
+            )
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agentvfs block: live upper {} is not a non-empty file", live.display()),
+            ));
+        }
+        let uppers = dir.join("uppers");
+        std::fs::create_dir_all(&uppers).map_err(|e| {
+            io::Error::new(e.kind(), format!("block: mkdir {}: {e}", uppers.display()))
+        })?;
+        let copy = uppers.join(format!(".copy-{}", std::process::id()));
+        sparse_copy(&live, &copy).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "block: sparse-copy {} -> {}: {e}",
+                    live.display(),
+                    copy.display()
+                ),
+            )
+        })?;
+        // Harvest the COPY: it is the artifact the state triple keeps, so
+        // it is exactly what must be parsed.
+        let work = dir.join(".harvest-work");
+        std::fs::remove_dir_all(&work).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        std::fs::create_dir_all(&work)?;
+        let harvest = upper_harvest::parse_upper(&copy, UPPER_DIR, &work)
+            .map_err(|e| io::Error::new(e.kind(), format!("block: parse upper: {e}")))?;
+        let mut stats = upper_harvest::apply(&harvest, ctx, wt, store, table)
+            .map_err(|e| io::Error::new(e.kind(), format!("block: apply: {e}")))?;
+        stats.wall_ms += harvest.wall.as_millis() as u64;
+        let mut pending = self.pending_copy.lock().expect("pending_copy poisoned");
+        *pending = Some(copy);
+        Ok(stats)
+    }
+
+    /// After the commit's `write_ref` lands: name the upper copy by the new
+    /// root (the state triple's third leg) and kick the async builder.
+    pub(crate) fn finish_checkpoint(&self, root: &Hash) -> io::Result<()> {
+        let hex = hash_to_hex(root);
+        let pending = self
+            .pending_copy
+            .lock()
+            .expect("pending_copy poisoned")
+            .take();
+        if let Some(copy) = pending {
+            let finalp = self.images_dir().join("uppers").join(format!("upper-{hex}.img"));
+            std::fs::rename(&copy, &finalp)?;
+            fsync_dir(&finalp.parent().map(Path::to_path_buf).unwrap_or_default())?;
+        }
+        self.builder.kick(*root);
+        Ok(())
+    }
+
+    /// The ensure-image verb (adapter, generation boundaries): synchronously
+    /// build (or reuse) the base image for `root`; optionally mint a fresh
+    /// upper image (the overlay /upper + /work skeleton) of `upper_mb`.
+    pub(crate) fn ensure_image(&self, root: &Hash, fresh_upper: bool) -> io::Result<EnsureReport> {
+        let build = self.builder.build_one(*root)?;
+        let upper = if fresh_upper {
+            Some(self.fresh_upper()?)
+        } else {
+            None
+        };
+        Ok(EnsureReport { build, upper })
+    }
+
+    /// A fresh upper image: sparse `upper_mb` MiB ext4 holding the overlay's
+    /// /upper and /work skeleton dirs.
+    fn fresh_upper(&self) -> io::Result<String> {
+        let dir = self.images_dir();
+        let path = dir.join(format!("upper-fresh-{}-{}.img", std::process::id(), seq()));
+        let f = std::fs::File::create(&path)?;
+        f.set_len(self.cfg.upper_mb << 20)?;
+        drop(f);
+        run_tool(
+            "mke2fs",
+            &[
+                "-q".into(),
+                "-t".into(),
+                "ext4".into(),
+                "-F".into(),
+                path.display().to_string(),
+            ],
+        )?;
+        run_tool(
+            "debugfs",
+            &[
+                "-w".into(),
+                "-R".into(),
+                "mkdir /upper".into(),
+                path.display().to_string(),
+            ],
+        )?;
+        run_tool(
+            "debugfs",
+            &[
+                "-w".into(),
+                "-R".into(),
+                "mkdir /work".into(),
+                path.display().to_string(),
+            ],
+        )?;
+        Ok(path.display().to_string())
+    }
+}
+
+/// The ensure-image verb's payload.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct EnsureReport {
+    #[serde(flatten)]
+    pub build: BuildReport,
+    /// Freshly minted upper image path, when requested.
+    pub upper: Option<String>,
+}
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+fn seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Zero-block-skipping file copy (sparse upper images are mostly holes):
+/// 1 MiB windows, all-zero windows never written; the tail ftruncate keeps
+/// the logical size exact. Returns the logical size.
+fn sparse_copy(src: &Path, dst: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let i = std::fs::File::open(src)?;
+    let o = std::fs::File::create(dst)?;
+    let len = i.metadata()?.len();
+    let mut off = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    while off < len {
+        let want = std::cmp::min(buf.len() as u64, len - off) as usize;
+        let slice = buf.get_mut(..want).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "sparse_copy window")
+        })?;
+        i.read_exact_at(slice, off)?;
+        if !slice.iter().all(|&b| b == 0) {
+            o.write_all_at(slice, off)?;
+        }
+        off += want as u64;
+    }
+    o.set_len(len)?;
+    o.sync_all()?;
+    Ok(len)
+}
+
+fn run_tool(prog: &str, args: &[String]) -> io::Result<()> {
+    let out = std::process::Command::new(prog).args(args).output()?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{prog} rc={:?}: {}{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The builder
+// ---------------------------------------------------------------------------
+
+/// Latest-only async builder. The worker holds a Weak to its own inner
+/// state, so daemon drop never joins an in-flight build: the thread
+/// finishes its (content-keyed, atomic-rename) build or dies with the
+/// process; a partial build is never served.
+pub(crate) struct ImageBuilder {
+    inner: Arc<BuilderInner>,
+}
+
+struct BuilderInner {
+    slot: Mutex<Option<Hash>>,
+    cv: Condvar,
+    stop: AtomicBool,
+    /// One build at a time per daemon (async worker and the sync ensure
+    /// verb share the same staging path convention; the queue's
+    /// latest-only shape makes concurrent builds pointless anyway).
+    build_lock: Mutex<()>,
+    mount_cfg: AgentVfsMountConfig,
+    rafs_cfg: Arc<nydus_api::ConfigV2>,
+    bootstrap: PathBuf,
+    cfg: BlockConfig,
+}
+
+impl ImageBuilder {
+    fn new(
+        mount_cfg: AgentVfsMountConfig,
+        rafs_cfg: Arc<nydus_api::ConfigV2>,
+        bootstrap: PathBuf,
+        cfg: BlockConfig,
+    ) -> Self {
+        let inner = Arc::new(BuilderInner {
+            slot: Mutex::new(None),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            build_lock: Mutex::new(()),
+            mount_cfg,
+            rafs_cfg,
+            bootstrap,
+            cfg,
+        });
+        let weak = Arc::downgrade(&inner);
+        std::thread::Builder::new()
+            .name("agentvfs-image-builder".into())
+            .spawn(move || builder_loop(weak))
+            .expect("spawn image builder");
+        Self { inner }
+    }
+
+    /// Point the queue at `root` (a later kick replaces an unstarted older
+    /// request; an in-flight build finishes — its image is content-keyed and
+    /// always valid).
+    fn kick(&self, root: Hash) {
+        let mut slot = self.inner.slot.lock().expect("builder slot poisoned");
+        *slot = Some(root);
+        self.inner.cv.notify_one();
+    }
+
+    /// Synchronous build-or-reuse (the ensure-image verb; the adapter's
+    /// generation-boundary path).
+    pub(crate) fn build_one(&self, root: Hash) -> io::Result<BuildReport> {
+        let _g = self.inner.build_lock.lock().expect("build lock poisoned");
+        build_image(
+            &self.inner.mount_cfg,
+            &self.inner.rafs_cfg,
+            &self.inner.bootstrap,
+            &self.inner.cfg,
+            &root,
+        )
+    }
+}
+
+impl Drop for ImageBuilder {
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.cv.notify_all();
+        // No join: the worker's Weak lapses and it exits at the next wait;
+        // an in-flight build is content-keyed and atomic-renamed, so an
+        // abandoned mid-build temp file is garbage, never served.
+    }
+}
+
+fn builder_loop(weak: std::sync::Weak<BuilderInner>) {
+    loop {
+        let root = {
+            let inner = match weak.upgrade() {
+                Some(i) => i,
+                None => return,
+            };
+            let mut slot = inner.slot.lock().expect("builder slot poisoned");
+            loop {
+                if inner.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(r) = slot.take() {
+                    break r;
+                }
+                slot = inner.cv.wait(slot).expect("builder slot poisoned");
+            }
+        };
+        let Some(inner) = weak.upgrade() else { return };
+        let _g = inner.build_lock.lock().expect("build lock poisoned");
+        let r = build_image(
+            &inner.mount_cfg,
+            &inner.rafs_cfg,
+            &inner.bootstrap,
+            &inner.cfg,
+            &root,
+        );
+        drop(_g);
+        match r {
+            Ok(rep) if rep.built => eprintln!(
+                "agentvfs block: built {} ({} files, {} bytes, {} ms)",
+                rep.image, rep.files, rep.bytes, rep.wall_ms
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "agentvfs block: async build of {} failed: {e} \
+                 (the ensure-image path rebuilds on demand at the next generation boundary)",
+                hash_to_hex(&root)
+            ),
+        }
+    }
+}
+
+/// One content-keyed build (sync path + async worker share it).
+fn build_image(
+    mount_cfg: &AgentVfsMountConfig,
+    rafs_cfg: &Arc<nydus_api::ConfigV2>,
+    bootstrap: &Path,
+    cfg: &BlockConfig,
+    root: &Hash,
+) -> io::Result<BuildReport> {
+    let t0 = Instant::now();
+    let hex = hash_to_hex(root);
+    let dir = PathBuf::from(&cfg.images_dir);
+    let final_img = dir.join(format!("base-{hex}.img"));
+    if final_img.exists() {
+        return Ok(BuildReport {
+            image: final_img.display().to_string(),
+            built: false,
+            wall_ms: 0,
+            files: 0,
+            dirs: 0,
+            symlinks: 0,
+            bytes: 0,
+            sif_cmds: 0,
+        });
+    }
+    let staging = dir.join(format!(".staging-{hex}"));
+    std::fs::remove_dir_all(&staging).or_else(not_found_ok)?;
+    std::fs::create_dir_all(&staging)?;
+
+    // The pinned view at `root`, with the builder's own blobcache (never
+    // the live daemon's filecache work dir).
+    let view_cfg = builder_rafs_cfg(rafs_cfg, &dir.join(".cache"))?;
+    let view = AgentVfs::new_view(mount_cfg, view_cfg, bootstrap, root)?;
+    let walk = materialize_view(&view, &staging)?;
+
+    // Size heuristic: content × 4/3 + 64 MiB, 256 MiB granularity, floor
+    // 512 MiB (S-c: 3.01 GB content in a 4 GiB image = ratio 1.33).
+    let size_mb = std::cmp::max(
+        512u64,
+        (walk.bytes * 4 / 3 + (64 << 20)).div_ceil(256 << 20) * 256,
+    );
+    let tmp_img = dir.join(format!(".build-{hex}.img"));
+    let _ = std::fs::remove_file(&tmp_img);
+    {
+        let f = std::fs::File::create(&tmp_img)?;
+        f.set_len(size_mb << 20)?;
+    }
+    run_tool(
+        "mke2fs",
+        &[
+            "-q".into(),
+            "-t".into(),
+            "ext4".into(),
+            "-F".into(),
+            "-d".into(),
+            staging.display().to_string(),
+            tmp_img.display().to_string(),
+        ],
+    )?;
+
+    // uid/gid re-stamp: mke2fs -d copies the staging files' ownership (the
+    // daemon's euid/egid); fix every entry that disagrees with the view.
+    let sif_cmds = fix_ownership(&tmp_img, &walk)?;
+    std::fs::remove_dir_all(&staging)?;
+    std::fs::rename(&tmp_img, &final_img)?;
+    fsync_dir(&dir)?;
+    Ok(BuildReport {
+        image: final_img.display().to_string(),
+        built: true,
+        wall_ms: t0.elapsed().as_millis() as u64,
+        files: walk.files,
+        dirs: walk.dirs,
+        symlinks: walk.symlinks,
+        bytes: walk.bytes,
+        sif_cmds,
+    })
+}
+
+/// Clone the mount's RAFS config with the cache redirected to the builder's
+/// own work dir (serde round-trip: the vendored ConfigV2 shape is not this
+/// crate's business).
+fn builder_rafs_cfg(
+    base: &Arc<nydus_api::ConfigV2>,
+    cache_dir: &Path,
+) -> io::Result<Arc<nydus_api::ConfigV2>> {
+    let mut v = serde_json::to_value(base.as_ref()).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("ConfigV2 to json: {e}"))
+    })?;
+    let work_dir = v
+        .get_mut("cache")
+        .and_then(|c| c.get_mut("filecache"))
+        .and_then(|f| f.get_mut("work_dir"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ConfigV2 without cache.filecache.work_dir (the builder view needs its own blobcache)",
+            )
+        })?;
+    *work_dir = serde_json::Value::String(cache_dir.display().to_string());
+    let cfg: nydus_api::ConfigV2 = serde_json::from_value(v).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("ConfigV2 from json: {e}"))
+    })?;
+    Ok(Arc::new(cfg))
+}
+
+fn not_found_ok(e: io::Error) -> io::Result<()> {
+    if e.kind() == io::ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+/// Copy every guest-visible xattr of `ino` onto the staging path
+/// (lsetxattr — never follows the link). The view's listxattr already
+/// filters the reserved `agentvfs.*` names. Any set failure is loud: an
+/// image that silently dropped a capability xattr would boot a subtly
+/// broken guest.
+fn carry_xattrs(fs: &AgentVfs, ctx: &Context, ino: u64, dest: &Path) -> io::Result<()> {
+    use fuse_backend_rs::api::filesystem::ListxattrReply;
+    // Two-phase: size=0 yields the count; the sized re-query yields bytes.
+    let count = match fs.listxattr(ctx, ino, 0)? {
+        ListxattrReply::Count(n) => n,
+        ListxattrReply::Names(n) => {
+            // Some backends answer names directly at size 0; take them.
+            return carry_xattrs_named(fs, ctx, ino, dest, n);
+        }
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    let names = match fs.listxattr(ctx, ino, count)? {
+        ListxattrReply::Names(n) => n,
+        ListxattrReply::Count(_) => {
+            return Err(io::Error::other("listxattr sized query returned count"));
+        }
+    };
+    carry_xattrs_named(fs, ctx, ino, dest, names)
+}
+
+fn carry_xattrs_named(
+    fs: &AgentVfs,
+    ctx: &Context,
+    ino: u64,
+    dest: &Path,
+    names: Vec<u8>,
+) -> io::Result<()> {
+    use fuse_backend_rs::api::filesystem::GetxattrReply;
+    let cdest = CString::new(dest.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xattr dest path NUL"))?;
+    for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let cname = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xattr name NUL"))?;
+        let size = match fs.getxattr(ctx, ino, &cname, 0)? {
+            GetxattrReply::Count(n) => n,
+            GetxattrReply::Value(d) => d.len() as u32,
+        };
+        let data = match fs.getxattr(ctx, ino, &cname, size)? {
+            GetxattrReply::Value(d) => d,
+            GetxattrReply::Count(_) => {
+                return Err(io::Error::other("getxattr sized query returned count"));
+            }
+        };
+        // SAFETY: cdest/cname are NUL-terminated; the value buffer is
+        // exact-sized.
+        let rc = unsafe {
+            libc::lsetxattr(
+                cdest.as_ptr(),
+                cname.as_ptr(),
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "agentvfs block: staging setxattr {:?} on {} failed: {}",
+                    String::from_utf8_lossy(name),
+                    dest.display(),
+                    io::Error::last_os_error()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The staging walk (the S-c store_materialize route, productionized)
+// ---------------------------------------------------------------------------
+
+/// Walk accounting + the uid/gid fix list for the re-stamp pass.
+struct WalkStats {
+    files: u64,
+    dirs: u64,
+    symlinks: u64,
+    bytes: u64,
+    /// (image-absolute path, uid, gid) of every entry whose owner differs
+    /// from the process euid:egid, plus any non-root:root entry — the
+    /// re-stamp pass's input.
+    fixes: Vec<(Vec<u8>, u32, u32)>,
+    /// Deferred dir mtimes (children writes bump dir mtimes — applied
+    /// after the walk, deepest-first).
+    dir_mtimes: Vec<(PathBuf, i64, i64)>,
+}
+
+#[derive(Default)]
+struct VecWriter(Vec<u8>);
+
+impl io::Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ZeroCopyWriter for VecWriter {
+    fn available_bytes(&self) -> usize {
+        usize::MAX
+    }
+    fn write_from(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let start = self.0.len();
+        self.0.resize(start + count, 0);
+        // SAFETY: the FileVolatileSlice borrows the Vec tail for the
+        // duration of the read only; read_exact_at_volatile fills it or
+        // errors.
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                self.0.get_mut(start..start + count).unwrap_or(&mut []),
+            )
+        };
+        f.read_exact_at_volatile(slice, off)?;
+        Ok(count)
+    }
+}
+
+fn set_mtime(path: &Path, sec: i64, nsec: i64) {
+    let times = [
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+    ];
+    let c = match CString::new(path.as_os_str().as_encoded_bytes()) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+    }
+}
+
+/// Materialize the view's merged committed view into `dest` (which must be
+/// empty). See the module docs for the fidelity contract.
+fn materialize_view(view: &AgentVfs, dest: &Path) -> io::Result<WalkStats> {
+    let mut st = WalkStats {
+        files: 0,
+        dirs: 0,
+        symlinks: 0,
+        bytes: 0,
+        fixes: Vec::new(),
+        dir_mtimes: Vec::new(),
+    };
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    // The image root: the staging root itself (fixed to the view's root
+    // owner — 0:0 for the agent-state family — by the same pass).
+    let ctx = Context::default();
+    let root_attr = view.getattr(&ctx, ROOT_ID, None)?.0;
+    if root_attr.st_uid != euid || root_attr.st_gid != egid {
+        st.fixes.push((b"/".to_vec(), root_attr.st_uid, root_attr.st_gid));
+    }
+    // st_ino -> first staged path (hardlink re-linking).
+    let mut links: std::collections::HashMap<u64, PathBuf> = std::collections::HashMap::new();
+    walk_dir(view, ROOT_ID, dest, dest, &mut st, &mut links, euid, egid)?;
+    // Dir mtimes last, deepest-first (children writes already landed).
+    st.dir_mtimes.sort_by(|a, b| b.0.cmp(&a.0));
+    for (p, sec, nsec) in &st.dir_mtimes {
+        set_mtime(p, *sec, *nsec);
+    }
+    Ok(st)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    fs: &AgentVfs,
+    ino: u64,
+    dest: &Path,
+    root: &Path,
+    st: &mut WalkStats,
+    links: &mut std::collections::HashMap<u64, PathBuf>,
+    euid: libc::uid_t,
+    egid: libc::gid_t,
+) -> io::Result<()> {
+    let c = Context::default();
+    let (h, _) = fs.opendir(&c, ino, 0)?;
+    let h = h.ok_or_else(|| io::Error::other("dir handle"))?;
+    let mut entries = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut batch = Vec::new();
+        fs.readdir(&c, ino, h, 0, offset, &mut |de: DirEntry| {
+            batch.push((de.name.to_vec(), de.ino, de.type_));
+            Ok(1)
+        })?;
+        if batch.is_empty() {
+            break;
+        }
+        offset += batch.len() as u64;
+        entries.extend(batch);
+    }
+    fs.releasedir(&c, ino, 0, h)?;
+    entries.sort();
+
+    for (name, _child_ino, ty) in entries {
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let cname = CString::new(name.as_slice()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "entry name with NUL")
+        })?;
+        let e = fs.lookup(&c, ino, &cname)?;
+        let child_dest = dest.join(String::from_utf8_lossy(&name).as_ref());
+        let rel = {
+            let mut p = child_dest
+                .strip_prefix(root)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+            p.insert(0, b'/');
+            p
+        };
+        if e.attr.st_uid != euid || e.attr.st_gid != egid {
+            st.fixes.push((rel.clone(), e.attr.st_uid, e.attr.st_gid));
+        }
+        let mode = e.attr.st_mode & 0o7777;
+        let tyi = ty as i32;
+        if tyi == libc::DT_DIR as i32 {
+            std::fs::create_dir(&child_dest)?;
+            std::fs::set_permissions(
+                &child_dest,
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )?;
+            st.dirs += 1;
+            st.dir_mtimes
+                .push((child_dest.clone(), e.attr.st_mtime, e.attr.st_mtime_nsec));
+            walk_dir(fs, e.inode, &child_dest, root, st, links, euid, egid)?;
+        } else if tyi == libc::DT_LNK as i32 {
+            let target = fs.readlink(&c, e.inode)?;
+            // SAFETY: readlink returns raw target bytes; OsString on
+            // Unix is exactly a byte string.
+            std::os::unix::fs::symlink(
+                PathBuf::from(unsafe {
+                    std::ffi::OsString::from_encoded_bytes_unchecked(target)
+                }),
+                &child_dest,
+            )?;
+            set_mtime(&child_dest, e.attr.st_mtime, e.attr.st_mtime_nsec);
+            st.symlinks += 1;
+        } else if tyi == libc::DT_REG as i32 {
+            if let Some(first) = links.get(&e.attr.st_ino) {
+                std::fs::hard_link(first, &child_dest)?;
+            } else {
+                let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0)?;
+                let h = h.ok_or_else(|| io::Error::other("file handle"))?;
+                let mut out = Vec::new();
+                loop {
+                    let mut w = VecWriter::default();
+                    let n =
+                        fs.read(&c, e.inode, h, &mut w, 1 << 20, out.len() as u64, None, 0)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(w.0.get(..n).unwrap_or(&[]));
+                    if n < (1 << 20) {
+                        break;
+                    }
+                }
+                fs.release(&c, e.inode, 0, h, false, false, None)?;
+                std::fs::write(&child_dest, &out)?;
+                std::fs::set_permissions(
+                    &child_dest,
+                    std::os::unix::fs::PermissionsExt::from_mode(mode),
+                )?;
+                set_mtime(&child_dest, e.attr.st_mtime, e.attr.st_mtime_nsec);
+                st.bytes += out.len() as u64;
+                st.files += 1;
+                links.insert(e.attr.st_ino, child_dest.clone());
+            }
+        } else if tyi == libc::DT_FIFO as i32 {
+            let cpath = CString::new(child_dest.as_os_str().as_encoded_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fifo path NUL"))?;
+            let rc = unsafe { libc::mkfifo(cpath.as_ptr(), mode) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if tyi == libc::DT_SOCK as i32 {
+            // Binding a unix listener materializes a socket fs entry.
+            let l = std::os::unix::net::UnixListener::bind(&child_dest)?;
+            drop(l);
+        } else if tyi == libc::DT_CHR as i32 || tyi == libc::DT_BLK as i32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "agentvfs block: device node at {:?} cannot be staged \
+                     unprivileged — base images carrying real devices are \
+                     unsupported (recorded deficit)",
+                    String::from_utf8_lossy(&rel)
+                ),
+            ));
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "agentvfs block: unknown dirent type {tyi} at {:?}",
+                    String::from_utf8_lossy(&rel)
+                ),
+            ));
+        }
+        // Guest-visible xattrs ride the staging files (mke2fs -d carries
+        // them; probe-verified). A set that fails (e.g. security.capability
+        // unprivileged) is a LOUD failure — never silently dropped content.
+        carry_xattrs(fs, &c, e.inode, &child_dest)?;
+        if e.inode != ROOT_ID {
+            fs.forget(&c, e.inode, 1);
+        }
+    }
+    Ok(())
+}
+
+/// The batched `debugfs -w -f` re-stamp pass (46k cmd/s measured): one
+/// `sif <path> i_uid|i_gid N` per field per fix. Returns the command count.
+fn fix_ownership(img: &Path, walk: &WalkStats) -> io::Result<u64> {
+    if walk.fixes.is_empty() {
+        return Ok(0);
+    }
+    let mut cmds = Vec::new();
+    for (path, uid, gid) in &walk.fixes {
+        let p = String::from_utf8_lossy(path);
+        if p.contains('"') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("agentvfs block: path with '\"' cannot re-stamp: {p:?}"),
+            ));
+        }
+        cmds.push(format!("sif \"{p}\" i_uid {uid}"));
+        cmds.push(format!("sif \"{p}\" i_gid {gid}"));
+    }
+    let n = cmds.len() as u64;
+    let cmdfile = img.with_extension("sif.cmds");
+    std::fs::write(&cmdfile, cmds.join("\n"))?;
+    let out = std::process::Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cmdfile)
+        .arg(img)
+        .output()?;
+    let _ = std::fs::remove_file(&cmdfile);
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "debugfs sif pass rc={:?}: {}{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+    Ok(n)
+}

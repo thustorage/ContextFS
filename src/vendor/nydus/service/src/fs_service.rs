@@ -383,7 +383,9 @@ fn agentvfs_branch_json(branch: &str, head: &agentvfs::Hash) -> String {
 }
 
 /// `POST /api/v2/agentvfs/checkpoint`: commit the working tree and advance
-/// the mounted branch ref. Responds `{"root","objects"}`.
+/// the mounted branch ref. Responds `{"root","objects",...}`. Phase 25:
+/// block mode harvests the paused VM's upper into CAS first; the response
+/// gains the `harvest` counters object (null on the fs arm).
 pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
     with_agentvfs_root(fs, |vfs| {
         let outcome = vfs
@@ -399,8 +401,38 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
             "dax_dirty_pages": outcome.ingest.dirty_pages,
             "dax_ranged_reused": outcome.ingest.ranged_chunks_reused,
             "dax_ranged_rehashed": outcome.ingest.ranged_chunks_rehashed,
+            "harvest": outcome.harvest.map(|h| serde_json::json!({
+                "files": h.files,
+                "dirs": h.dirs,
+                "symlinks": h.symlinks,
+                "specials": h.specials,
+                "whiteouts": h.whiteouts,
+                "subtree_hides": h.subtree_hides,
+                "stale_erased": h.stale_erased,
+                "bytes": h.bytes,
+                "wall_ms": h.wall_ms,
+            })),
         })
         .to_string())
+    })
+}
+
+/// `POST /api/v2/agentvfs/block/ensure_image`: Phase 25 block mode —
+/// synchronously build-or-reuse the base image for the committed root
+/// `root` (the adapter's generation-boundary path); `fresh_upper` also
+/// mints a fresh upper image. Responds with the serialized EnsureReport.
+pub fn agentvfs_api_block_ensure_image(
+    fs: &Arc<dyn FsService>,
+    root: &str,
+    fresh_upper: bool,
+) -> nydus_api::ApiResult<String> {
+    let root = agentvfs_parse_root(root)?;
+    with_agentvfs_root(fs, |vfs| {
+        let report = vfs
+            .block_ensure_image(&root, fresh_upper)
+            .map_err(agentvfs_io_error)?;
+        serde_json::to_string(&report)
+            .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
     })
 }
 

@@ -177,3 +177,74 @@ explore.md, verdict either way.
   opt-in serving option; CAS semantics and the fs arm are untouched.
 - Re-run contract after Phase 25: cargo test -p agentvfs, gate13/gate21/22
   spots on the fs arm (default path untouched), house clippy.
+
+## 8. Phase 25 implementation record (2026-08-17, landed)
+
+Daemon (src/agentvfs): `upper_harvest.rs` (batched `debugfs -f` walk,
+`<inode>`-addressed, loud-failure; the state-merge apply on the fs-arm op
+templates) + `image_builder.rs` (latest-only async builder + BlockShared
+checkpoint driver); `agentvfs.block = {images_dir, upper_mb}` config key
+(default off, no store-format change); checkpoint verb harvests the paused
+upper before committing and gains `harvest` counters; new
+`POST /api/v2/agentvfs/block/ensure_image {root, fresh_upper}` verb for the
+adapter's generation boundaries. `AgentVfs::new_view` pins a read-only view
+at a committed root (RO pack open incl. a new layered-RO constructor, wt
+rebuilt from the root, no threads/migration/scratch-wipe) — the builder's
+walk races nothing. Rejections at mount: block×DAX, block×auto-checkpoint
+(the upper must be VM-paused at harvest), block×opendir-cache (the harvest
+bumps no tree epoch).
+
+**§6 cell-1 amendment (owner-visible):** the harvest-fidelity oracle is
+"committed roots equal with inode ids NORMALIZED", not byte-equal roots.
+The fs arm's create/copy-up mint ids from the empty blob / copy-up-time
+content; the harvest mints fresh ids from FINAL content (an upper file's
+create-time state is unobservable). Ids persist through committed trees and
+forks, so this is guest-invisible within a lineage; the parity test
+(tests/block.rs) compares normalized trees (id group indices, shared
+structure preserved) and the builder oracle checks guest-visible content.
+One load-bearing stability rule landed with it: re-harvesting a live path
+REUSES its existing inode id (create-over-occupant semantics), so a content
+edit never changes st_ino across checkpoints.
+
+Probed-and-recorded mechanics (e2fsprogs 1.47.0): `mke2fs -d` preserves
+modes, SECOND-granularity mtimes (ns dropped — image-arm mtimes are
+sec-exact; CAS keeps ns), xattrs, and host hardlinks; it copies staging
+ownership, so the builder re-stamps i_uid/i_gid via one batched
+`debugfs -w -f` sif pass (46k cmd/s measured; fsdig8-scale ≈ 2.3 s, total
+build stays under the S-c kill bar). `debugfs -f` echoes commands on stdout
+(the -R probes never showed it — the parser strips `debugfs: ` lines).
+Binary xattr values print as hex (exact); text values with embedded quotes
+and quote-bearing symlink targets fail loudly. Real device nodes can't be
+staged unprivileged — an image whose committed view carries one fails the
+build loudly (recorded deficit; the agent-state base family has none).
+
+**§2 correction landed in Phase 25 (the reset-shape panic lesson):** the
+design said "generation boundaries repoint the base symlink to
+image@root(k)". That is UNSOUND for warm-cache restores: the guest's page
+cache holds ext4 blocks of the image it was BORN with, and a
+same-logical-content/different-layout image under that cache is physical
+corruption (the guest reads new-layout metadata blocks while old-layout
+blocks sit cached — the smoke's mass dir-csum errors at first rollback).
+The physical-stability rule: vda binds the LINEAGE's birth image, set once
+at prepare and never repointed mid-run; restores/forks/rollbacks continue
+the RAM lineage against it (the upper copy is a byte-content copy, so it
+stays cache-consistent). Within a lineage the lower never changes — all
+accumulated content rides the upper (deltas are MBs at dig scale);
+image@root builds still happen per committed root (async kicks + the
+ensure verb) for the FABRIC story (a cross-host child builds its birth
+image from the fetched CAS store) and any future fresh-boot re-baselining.
+The upper's checkpoint copy pairs with the checkpoint's RAM image by
+construction at the same paused instant; the base leg is the lineage
+constant. S-b's "rebinding green" remains valid for the case it measured
+(fresh boot on a repointed link — no warm cache).
+
+Adapter (benchmarks/agent-state): `AGENTVFS_FC_BLOCK=1`; drives attach as
+adapter-owned symlinks (`base.ext4` RO shared, bound once at prepare;
+`upper.img` RW per-VM, repointed per restore/fork to a fresh sparse copy —
+a running FC holds its drive inode open, so repointing never disturbs live
+VMs); the state-triple upper copies stay immutable; checkpoint = pause →
+verb (copy+harvest+commit) → RAM snapshot → resume;
+`block-overlay-initrd.sh` boots overlayfs(lower=vda, upper=vdb:/upper) with
+the control plane side-mounted READ-ONLY (enforces the no-guest-writes
+constraint the harvest's reconciliation assumes).
+

@@ -164,6 +164,13 @@ def annotate_reset(steps, n_checkpoints=3):
         out.append(s)
         if i > 0 and i % q == q - 1 and (i + 1) // q - 1 >= 1:
             k = (i + 1) // q - 1
+            # Phase 25 (the p25 reset-smoke find): with short trajectories
+            # (q = n//(n_checkpoints+1) = 1) k can exceed the emitted
+            # checkpoint labels — a rollback to a never-checkpointed c_k
+            # KeyErrors the adapter at the cell's end. Guard: only emit
+            # rollbacks to checkpoints this annotation actually placed.
+            if k > n_checkpoints:
+                continue
             # rollback to checkpoint c_k and replay quarter k+1 once;
             # resume_step lands on the post-rollback verifies (they run in
             # the restored lineage), then the quarter replays

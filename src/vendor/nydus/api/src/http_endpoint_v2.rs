@@ -226,6 +226,36 @@ impl EndpointHandler for AgentVfsStatusHandlerV2 {
         }
     }
 }
+
+/// Request body of `POST /agentvfs/block/ensure_image` (Phase 25).
+#[derive(Deserialize)]
+struct AgentVfsBlockEnsureImageCmd {
+    root: String,
+    #[serde(default)]
+    fresh_upper: bool,
+}
+
+/// Phase 25 block mode: build-or-reuse the base image for a committed root.
+pub struct AgentVfsBlockEnsureImageHandlerV2 {}
+impl EndpointHandler for AgentVfsBlockEnsureImageHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsBlockEnsureImageCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsBlockEnsureImage(
+                    cmd.root,
+                    cmd.fresh_upper,
+                ));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
 // === AGENTVFS LOCAL CHANGE END ===
 #[cfg(test)]
 mod tests {

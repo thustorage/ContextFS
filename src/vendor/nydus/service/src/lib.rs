@@ -41,10 +41,10 @@ pub mod upgrade;
 pub use blob_cache::BlobCacheMgr;
 // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs fs_service re-exports ===
 pub use fs_service::{
-    agentvfs_api_branch_create, agentvfs_api_branch_select, agentvfs_api_checkpoint,
-    agentvfs_api_rollback, agentvfs_api_status, agentvfs_checkpoint_handle,
-    agentvfs_device_state_load, agentvfs_device_state_save, FsBackendCollection,
-    FsBackendMountCmd, FsBackendUmountCmd, FsService,
+    agentvfs_api_block_ensure_image, agentvfs_api_branch_create, agentvfs_api_branch_select,
+    agentvfs_api_checkpoint, agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_checkpoint_handle, agentvfs_device_state_load, agentvfs_device_state_save,
+    FsBackendCollection, FsBackendMountCmd, FsBackendUmountCmd, FsService,
 };
 // === AGENTVFS LOCAL CHANGE END ===
 pub use fusedev::{create_fuse_daemon, create_vfs_backend, FusedevDaemon};

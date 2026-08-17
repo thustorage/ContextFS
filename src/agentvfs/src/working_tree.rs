@@ -398,6 +398,32 @@ impl WorkingTree {
         });
     }
 
+    /// Phase 25 block-hybrid harvest: whether the authoritative base holds a
+    /// non-Deleted entry at `path`. The harvest's stale-reconciliation guard
+    /// mirrors `remove_locked`'s `in_base` test (a base-shadowing delta entry
+    /// must never be silently erased — that would resurface base content the
+    /// guest deleted, which overlayfs semantics say cannot happen; the caller
+    /// turns this into a loud failure).
+    pub(crate) fn base_contains(&self, path: &[u8]) -> bool {
+        let inner = self.lock();
+        inner
+            .base
+            .as_ref()
+            .and_then(|b| b.get(path))
+            .map(|e| e.kind != EntryKind::Deleted)
+            .unwrap_or(false)
+    }
+
+    /// Phase 25 block-hybrid harvest: iterate DELTA entries only (whiteouts
+    /// included), ascending byte order. The harvest's stale-entry
+    /// reconciliation scans exactly the layer it writes.
+    pub(crate) fn for_each_delta(&self, f: &mut dyn FnMut(&[u8], &Entry)) {
+        let inner = self.lock();
+        for (p, e) in &inner.delta {
+            f(p, e);
+        }
+    }
+
     /// Publishes `map` as the new immutable authoritative base; the delta
     /// and source-origin markers are cleared (working_tree.cpp:229-235).
     pub fn set_base(&self, map: BTreeMap<Vec<u8>, Entry>) {

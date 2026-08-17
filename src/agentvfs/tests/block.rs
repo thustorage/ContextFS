@@ -1,0 +1,849 @@
+//! Phase 25 block-hybrid integration tests (spec:
+//! docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md
+//! §4): the same op battery runs (a) through the fs arm's FileSystem trait
+//! and (b) as a replayed overlayfs UPPER image on the block arm; the
+//! committed CAS trees must match with inode ids normalized (the harvest
+//! mints ids from final content while the fs arm's create/copy-up mint from
+//! empty/copy-time content — the spec §6 cell-1 amendment; guest-invisible
+//! within a lineage). Plus: two-checkpoint upper accumulation with stale
+//! reconciliation, and the image-builder round-trip oracle.
+//!
+//! Upper images are built unprivileged: staging dir + `mke2fs -d` (preserves
+//! modes, sec-mtimes, xattrs, hardlinks — all probe-verified), then a
+//! `debugfs -w` fixup pass for what -d cannot express (whiteout char 0:0
+//! devices via `cd`+`mknod`, ns mtime pins via i_mtime_extra, uid/gid pins).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use agentvfs::inode_table::ROOT_ID;
+use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
+use agentvfs::working_tree::{Entry as WtEntry, EntryKind};
+use agentvfs::{hash_to_hex, ObjectStore};
+use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
+use fuse_backend_rs::api::filesystem::{
+    Context, Entry, FileSystem, ZeroCopyReader, ZeroCopyWriter,
+};
+use nydus_api::ConfigV2;
+
+// ---------------------------------------------------------------------------
+// Fixture (same shape as tests/vfs.rs): small RAFS image + per-test stores
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    bootstrap: PathBuf,
+    blobs: PathBuf,
+}
+
+static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+
+fn nydus_image() -> PathBuf {
+    std::env::var("NYDUS_IMAGE").map(PathBuf::from).unwrap_or_else(|_| {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        manifest
+            .ancestors()
+            .nth(2)
+            .unwrap_or_else(|| manifest.parent().unwrap())
+            .join("thirdparty/nydus/target/debug/nydus-image")
+    })
+}
+
+const HELLO_CONTENT: &[u8] = b"hello, agentvfs\n";
+const MOTD_CONTENT: &[u8] = b"motd\n";
+
+fn fixture() -> &'static Fixture {
+    FIXTURE.get_or_init(|| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("etc")).expect("mkdir etc");
+        std::fs::create_dir_all(src.join("bin")).expect("mkdir bin");
+        std::fs::write(src.join("hello.txt"), HELLO_CONTENT).expect("write hello");
+        std::fs::write(src.join("etc/motd"), MOTD_CONTENT).expect("write motd");
+        std::fs::write(src.join("bin/tool"), b"tool-binary\n").expect("write tool");
+        std::fs::hard_link(src.join("bin/tool"), src.join("bin/tool-link")).expect("hardlink");
+        std::os::unix::fs::symlink("../hello.txt", src.join("etc/hello-link")).expect("symlink");
+
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&blobs).expect("mkdir blobs");
+        let bootstrap = root.join("boot.rafs");
+        let out = Command::new(nydus_image())
+            .arg("create")
+            .arg("-t")
+            .arg("dir-rafs")
+            .arg("-B")
+            .arg(&bootstrap)
+            .arg("-D")
+            .arg(&blobs)
+            .arg(&src)
+            .output()
+            .expect("run nydus-image");
+        assert!(
+            out.status.success(),
+            "nydus-image failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Fixture {
+            _tmp: tmp,
+            bootstrap,
+            blobs,
+        }
+    })
+}
+
+fn have_tools() -> bool {
+    ["debugfs", "mke2fs"].iter().all(|t| {
+        Command::new(t)
+            .arg("-V")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
+fn config_json(blobs: &Path, cache: &Path, store: &Path, block: Option<(&Path, u64)>) -> String {
+    let block_json = match block {
+        Some((dir, mb)) => format!(
+            r#", "block": {{ "images_dir": "{}", "upper_mb": {} }}"#,
+            dir.display(),
+            mb
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "main"{} }}
+}}"#,
+        blobs.display(),
+        cache.display(),
+        store.display(),
+        block_json
+    )
+}
+
+fn mount_at(store: &Path, cache: &Path, block: Option<(&Path, u64)>) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = config_json(&f.blobs, cache, store, block);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+// ---------------------------------------------------------------------------
+// Trait-call helpers (tests/vfs.rs shapes)
+// ---------------------------------------------------------------------------
+
+fn ctx() -> Context {
+    Context::default()
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+fn zeroed_stat() -> stat64 {
+    unsafe { std::mem::zeroed() }
+}
+
+fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
+    let c = ctx();
+    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.is_empty() {
+        return fs.lookup(&c, ROOT_ID, &cstr("."));
+    }
+    let mut ino = ROOT_ID;
+    let mut entry = None;
+    for comp in comps {
+        let e = fs.lookup(&c, ino, &cstr(comp))?;
+        if ino != ROOT_ID {
+            fs.forget(&c, ino, 1);
+        }
+        ino = e.inode;
+        entry = Some(e);
+    }
+    Ok(entry.expect("non-empty component list"))
+}
+
+fn read_file(fs: &AgentVfs, path: &str) -> io::Result<Vec<u8>> {
+    struct W(Vec<u8>);
+    impl io::Write for W {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl ZeroCopyWriter for W {
+        fn available_bytes(&self) -> usize {
+            usize::MAX
+        }
+        fn write_from(
+            &mut self,
+            f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+            count: usize,
+            off: u64,
+        ) -> io::Result<usize> {
+            let start = self.0.len();
+            self.0.resize(start + count, 0);
+            // SAFETY: borrows the Vec tail for the read's duration only.
+            let slice = unsafe {
+                fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                    &mut self.0[start..start + count],
+                )
+            };
+            f.read_exact_at_volatile(slice, off)?;
+            Ok(count)
+        }
+    }
+    let c = ctx();
+    let e = lp(fs, path)?;
+    let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0)?;
+    let h = h.expect("handle");
+    let mut out = W(Vec::new());
+    loop {
+        let mut w = W(Vec::new());
+        let n = fs.read(&c, e.inode, h, &mut w, 1 << 20, out.0.len() as u64, None, 0)?;
+        if n == 0 {
+            break;
+        }
+        out.0.extend_from_slice(&w.0[..n]);
+        if n < (1 << 20) {
+            break;
+        }
+    }
+    fs.release(&c, e.inode, 0, h, false, false, None)?;
+    fs.forget(&c, e.inode, 1);
+    Ok(out.0)
+}
+
+fn write_file(fs: &AgentVfs, path: &str, data: &[u8]) -> io::Result<()> {
+    struct R {
+        data: Vec<u8>,
+        pos: usize,
+    }
+    impl io::Read for R {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = std::cmp::min(buf.len(), self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl ZeroCopyReader for R {
+        fn read_to(
+            &mut self,
+            f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+            count: usize,
+            off: u64,
+        ) -> io::Result<usize> {
+            let n = std::cmp::min(count, self.data.len() - self.pos);
+            // SAFETY: borrows our bytes for the write's duration only.
+            let slice = unsafe {
+                fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                    &mut self.data[self.pos..self.pos + n],
+                )
+            };
+            let mut written = 0;
+            while written < n {
+                let s = slice
+                    .offset(written)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let k = f.write_at_volatile(s, off + written as u64)?;
+                if k == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "volatile write"));
+                }
+                written += k;
+            }
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    let c = ctx();
+    match lp(fs, path) {
+        Ok(e) => {
+            let (h, _, _) = fs.open(&c, e.inode, (libc::O_WRONLY | libc::O_TRUNC) as u32, 0)?;
+            let h = h.expect("handle");
+            if !data.is_empty() {
+                let mut r = R {
+                    data: data.to_vec(),
+                    pos: 0,
+                };
+                fs.write(&c, e.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)?;
+            }
+            fs.flush(&c, e.inode, h, 0)?;
+            fs.release(&c, e.inode, 0, h, false, false, None)?;
+            fs.forget(&c, e.inode, 1);
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            let (parent, name) = split_parent(path);
+            let pino = lp(fs, &parent)?.inode;
+            let args = CreateIn {
+                flags: 0,
+                mode: 0o644,
+                umask: 0,
+                fuse_flags: 0,
+            };
+            let (e, h, _, _) = fs.create(&c, pino, &cstr(name), args)?;
+            let h = h.expect("handle");
+            if !data.is_empty() {
+                let mut r = R {
+                    data: data.to_vec(),
+                    pos: 0,
+                };
+                fs.write(&c, e.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)?;
+            }
+            fs.flush(&c, e.inode, h, 0)?;
+            fs.release(&c, e.inode, 0, h, false, false, None)?;
+            fs.forget(&c, pino, 1);
+            fs.forget(&c, e.inode, 1);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn split_parent(path: &str) -> (String, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/".to_string(), &path[1..]),
+        Some(i) => (path[..i].to_string(), &path[i + 1..]),
+        None => ("/".to_string(), path),
+    }
+}
+
+fn pin_mtime(fs: &AgentVfs, path: &str, sec: i64, nsec: i64) {
+    let c = ctx();
+    let e = lp(fs, path).expect("lp for mtime pin");
+    let mut st = zeroed_stat();
+    st.st_mtime = sec;
+    st.st_mtime_nsec = nsec;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::MTIME)
+        .unwrap_or_else(|e| panic!("setattr mtime {path}: {e}"));
+    fs.forget(&c, e.inode, 1);
+}
+
+fn chmod(fs: &AgentVfs, path: &str, mode: u32) {
+    let c = ctx();
+    let e = lp(fs, path).expect("lp for chmod");
+    let mut st = zeroed_stat();
+    st.st_mode = (libc::S_IFREG | mode) as u32;
+    fs.setattr(&c, e.inode, st, None, SetattrValid::MODE)
+        .unwrap_or_else(|e| panic!("chmod {path}: {e}"));
+    fs.forget(&c, e.inode, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Committed-tree reader with inode-id normalization
+// ---------------------------------------------------------------------------
+
+/// One committed-tree entry, normalized for cross-arm comparison: inode ids
+/// become per-tree group indices (first-seen order over the path-sorted
+/// walk is deterministic), so the arms' different mint inputs (empty blob
+/// on create / final content on harvest) don't mask real divergence.
+#[derive(Debug, PartialEq, Eq)]
+struct NormEntry {
+    kind: EntryKind,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    hash: String,
+    mtime: Option<(i64, u32)>,
+    /// Guest-visible xattrs (agentvfs.* reserved names lifted/hidden).
+    xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
+    device: Option<(u32, u32)>,
+    opaque: bool,
+    virtual_dir: bool,
+    shared: bool,
+    group: Option<usize>,
+}
+
+fn committed(store: &Path, branch: &str) -> BTreeMap<Vec<u8>, NormEntry> {
+    let s = ObjectStore::new_pack_read_only(store).expect("open store ro");
+    let root = s
+        .read_ref(branch)
+        .expect("read ref")
+        .unwrap_or_else(|| panic!("branch {branch} never committed"));
+    let mut raw: BTreeMap<Vec<u8>, WtEntry> = BTreeMap::new();
+    let mut stack: Vec<(agentvfs::Hash, Vec<u8>)> = vec![(root, b"/".to_vec())];
+    while let Some((hash, prefix)) = stack.pop() {
+        let body = s.read_tree(&hash).expect("read tree");
+        let entries = agentvfs::deserialize_tree_entries(&body).expect("deserialize");
+        for (name, entry) in entries {
+            let mut path = prefix.clone();
+            if path != b"/" {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
+            if entry.kind == EntryKind::Tree {
+                stack.push((entry.hash, path.clone()));
+            }
+            raw.insert(path, entry);
+        }
+    }
+    let mut groups: BTreeMap<agentvfs::Hash, usize> = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    for (path, e) in raw {
+        let mut xattrs = BTreeMap::new();
+        let mut mtime = None;
+        let mut device = None;
+        let mut opaque = false;
+        let mut virtual_dir = false;
+        let mut shared = false;
+        let mut group = None;
+        if let Some(ah) = e.attrs {
+            let block = agentvfs::read_attrs_block(&s, &ah).expect("attrs block");
+            for (n, v) in &block.xattrs {
+                match n.as_slice() {
+                    b"agentvfs.mtime" => {
+                        assert_eq!(v.len(), 12, "mtime xattr shape");
+                        mtime = Some((
+                            i64::from_le_bytes(v[..8].try_into().unwrap()),
+                            u32::from_le_bytes(v[8..12].try_into().unwrap()),
+                        ));
+                    }
+                    b"agentvfs.opaque" => opaque = true,
+                    b"agentvfs.virtual" => virtual_dir = true,
+                    b"agentvfs.shared" => shared = true,
+                    _ => {
+                        xattrs.insert(n.clone(), v.clone());
+                    }
+                }
+            }
+            device = block.device;
+            if let Some(id) = block.inode_id {
+                let next = groups.len();
+                group = Some(*groups.entry(id).or_insert(next));
+            }
+        }
+        out.insert(
+            path,
+            NormEntry {
+                kind: e.kind,
+                mode: e.mode,
+                uid: e.uid,
+                gid: e.gid,
+                // Tree entries carry the patched tree-OBJECT hash, which
+                // absorbs the children's attrs blocks verbatim — including
+                // the un-normalized inode ids. The children are compared
+                // directly as entries, so the dir hash adds only id noise.
+                hash: if e.kind == EntryKind::Tree {
+                    "<tree>".to_string()
+                } else {
+                    hash_to_hex(&e.hash)
+                },
+                mtime,
+                xattrs,
+                device,
+                opaque,
+                virtual_dir,
+                shared,
+                group,
+            },
+        );
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The upper-image replay (staging + mke2fs -d + debugfs -w fixups)
+// ---------------------------------------------------------------------------
+
+/// The parity battery, block-arm side: staging content for /upper plus the
+/// debugfs fixup commands. Returns (staging tmp, fixup cmds) so tests can
+/// extend between checkpoints.
+fn battery_upper_staging() -> (tempfile::TempDir, Vec<String>) {
+    let tmp = tempfile::tempdir().expect("staging");
+    let u = tmp.path().join("upper");
+    std::fs::create_dir_all(u.join("newdir")).expect("mkdir newdir");
+    std::fs::write(u.join("newdir/f1"), b"p25 f1 content\n").expect("f1");
+    std::fs::write(u.join("rep.txt"), b"rep v2 final\n").expect("rep");
+    std::fs::write(u.join("newdir/hl-a"), b"shared hl\n").expect("hl-a");
+    std::fs::hard_link(u.join("newdir/hl-a"), u.join("newdir/hl-b")).expect("hl-b");
+    std::os::unix::fs::symlink("/hello.txt", u.join("newdir/l1")).expect("l1");
+    // Sec-precision pins ride mke2fs -d; ns pins are restored by the fixup.
+    pin_host_mtime(&u.join("newdir"), 1700000001, 7);
+    pin_host_mtime(&u.join("newdir/f1"), 1700000000, 123456789);
+    pin_host_mtime(&u.join("newdir/l1"), 1700000011, 987654321);
+    pin_host_mtime(&u.join("newdir/hl-a"), 1700000022, 0);
+    pin_host_mtime(&u.join("rep.txt"), 1700000033, 55);
+    let mut cmds = vec![
+        "sif /upper/newdir i_mtime_extra 28".to_string(), // 7 << 2
+        "sif /upper/newdir/f1 i_mtime_extra 493827156".to_string(), // 123456789 << 2
+        "sif /upper/newdir/l1 i_mtime_extra 3950617284".to_string(), // 987654321 << 2
+        "sif /upper/rep.txt i_mtime_extra 220".to_string(),          // 55 << 2
+        "sif /upper/newdir/f1 i_mode 0100640".to_string(),
+        "ea_set /upper/newdir/f1 user.p25 \"one\"".to_string(),
+        // The battery's guest identities are 0:0 (Context::default).
+    ];
+    for p in [
+        "/upper/newdir",
+        "/upper/newdir/f1",
+        "/upper/newdir/l1",
+        "/upper/newdir/hl-a",
+        "/upper/newdir/hl-b",
+        "/upper/rep.txt",
+    ] {
+        cmds.push(format!("sif {p} i_uid 0"));
+        cmds.push(format!("sif {p} i_gid 0"));
+    }
+    // The whiteout for the deleted base file (bare-name mknod after cd).
+    cmds.push("cd /upper".to_string());
+    cmds.push("mknod hello.txt c 0 0".to_string());
+    cmds.push("cd /".to_string());
+    (tmp, cmds)
+}
+
+fn pin_host_mtime(path: &Path, sec: i64, nsec: i64) {
+    let times = [
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+    ];
+    let c = CString::new(path.as_os_str().as_encoded_bytes()).expect("cstring");
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+    }
+}
+
+/// Build (or rebuild) the upper image at `images_dir/upper.img` from a
+/// staging dir + debugfs fixups.
+fn build_upper_image(staging: &Path, fixups: &[String], images_dir: &Path) {
+    let img = images_dir.join("upper.img");
+    let _ = std::fs::remove_file(&img);
+    std::fs::File::create(&img)
+        .expect("create upper")
+        .set_len(64 << 20)
+        .expect("set_len");
+    let out = Command::new("mke2fs")
+        .args(["-q", "-t", "ext4", "-F", "-d"])
+        .arg(staging)
+        .arg(&img)
+        .output()
+        .expect("mke2fs");
+    assert!(
+        out.status.success(),
+        "mke2fs upper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The overlay workdir skeleton.
+    let mut cmds = vec!["mkdir /work".to_string()];
+    cmds.extend_from_slice(fixups);
+    let cf = images_dir.join("upper-fixups.cmds");
+    std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(&img)
+        .output()
+        .expect("debugfs fixups");
+    assert!(
+        out.status.success(),
+        "upper fixups: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The parity battery, fs-arm side (identical logical ops, pinned mtimes).
+fn battery_fs_arm(fs: &AgentVfs) {
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("newdir"), 0o755, 0).expect("mkdir");
+    pin_mtime(fs, "/newdir", 1700000001, 7);
+    write_file(fs, "/newdir/f1", b"p25 f1 content\n").expect("f1");
+    chmod(fs, "/newdir/f1", 0o640);
+    pin_mtime(fs, "/newdir/f1", 1700000000, 123456789);
+    let f1 = lp(fs, "/newdir/f1").expect("lp f1");
+    fs.setxattr(&c, f1.inode, &cstr("user.p25"), b"one", 0).expect("xattr");
+    fs.forget(&c, f1.inode, 1);
+    // create + delete in one window: nets to nothing.
+    write_file(fs, "/newdir/f2", b"transient\n").expect("f2");
+    let nd = lp(fs, "/newdir").expect("lp newdir");
+    fs.unlink(&c, nd.inode, &cstr("f2")).expect("unlink f2");
+    {
+        let f2 = lp(fs, "/newdir/f2");
+        assert!(f2.is_err(), "f2 must be gone");
+    }
+    // symlink with a pinned mtime (setattr on the symlink node).
+    fs.symlink(&c, &cstr("/hello.txt"), nd.inode, &cstr("l1"))
+        .expect("symlink");
+    pin_mtime(fs, "/newdir/l1", 1700000011, 987654321);
+    // hardlink pair (create byte-sorted first, pin, then link).
+    write_file(fs, "/newdir/hl-a", b"shared hl\n").expect("hl-a");
+    pin_mtime(fs, "/newdir/hl-a", 1700000022, 0);
+    let hla = lp(fs, "/newdir/hl-a").expect("hl-a");
+    fs.link(&c, hla.inode, nd.inode, &cstr("hl-b")).expect("link");
+    fs.forget(&c, hla.inode, 1);
+    fs.forget(&c, nd.inode, 1);
+    // delete a base file (root level: no synthesized ancestors).
+    let h = lp(fs, "/hello.txt").expect("hello");
+    fs.unlink(&c, ROOT_ID, &cstr("hello.txt")).expect("unlink hello");
+    fs.forget(&c, h.inode, 1);
+    // replace via rm+create (parity-safe overwrite shape).
+    write_file(fs, "/rep.txt", b"rep v1\n").expect("rep v1");
+    fs.unlink(&c, ROOT_ID, &cstr("rep.txt")).expect("unlink rep");
+    write_file(fs, "/rep.txt", b"rep v2 final\n").expect("rep v2");
+    pin_mtime(fs, "/rep.txt", 1700000033, 55);
+}
+
+/// Both arms run the battery; the committed trees must agree (normalized).
+#[test]
+fn parity_battery_block_vs_fs() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    // fs arm.
+    let store_fs = tmp.path().join("store-fs");
+    let fs_a = mount_at(&store_fs, &tmp.path().join("cache-fs"), None);
+    battery_fs_arm(&fs_a);
+    let root_fs = fs_a.checkpoint_handle().commit().expect("fs commit");
+    drop(fs_a);
+
+    // block arm.
+    let store_blk = tmp.path().join("store-blk");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs_b = mount_at(
+        &store_blk,
+        &tmp.path().join("cache-blk"),
+        Some((&images, 64)),
+    );
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let outcome = fs_b.checkpoint_handle().commit().expect("block commit");
+    let h = outcome.harvest.expect("harvest stats present");
+    assert_eq!(h.whiteouts, 1);
+    assert!(h.files >= 3, "harvest files: {}", h.files);
+
+    let t_fs = committed(&store_fs, "main");
+    let t_blk = committed(&store_blk, "main");
+    assert_eq!(t_fs, t_blk);
+    let _ = root_fs;
+}
+
+/// Two checkpoints on one upper: content edit, upper-internal delete (stale
+/// reconcile), pure add — plus inode-id stability of the edited file.
+#[test]
+fn two_checkpoint_accumulation() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store_blk = tmp.path().join("store-blk");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs_b = mount_at(
+        &store_blk,
+        &tmp.path().join("cache-blk"),
+        Some((&images, 64)),
+    );
+
+    // checkpoint k1: the parity battery.
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let _o1 = fs_b.checkpoint_handle().commit().expect("commit k1");
+    let id_k1 = committed(&store_blk, "main")
+        .get(b"/newdir/f1".as_slice())
+        .and_then(|e| e.group);
+    assert!(id_k1.is_some());
+
+    // Upper edits for k2 (guest semantics, replayed via debugfs):
+    //  - f1 edited (upper file replaced; content v2, same pins)
+    //  - l1 deleted upper-internally (no whiteout — stale reconcile's case)
+    //  - f3 created fresh
+    let host_v2 = tmp.path().join("f1v2");
+    std::fs::write(&host_v2, b"p25 f1 content v2\n").expect("v2");
+    let host_f3 = tmp.path().join("f3");
+    std::fs::write(&host_f3, b"f3 fresh\n").expect("f3");
+    let k2cmds = vec![
+        "rm /upper/newdir/f1".to_string(),
+        format!("write {} /upper/newdir/f1", host_v2.display()),
+        "sif /upper/newdir/f1 i_mode 0100640".to_string(),
+        "sif /upper/newdir/f1 i_uid 0".to_string(),
+        "sif /upper/newdir/f1 i_gid 0".to_string(),
+        "sif /upper/newdir/f1 i_mtime 1700000000".to_string(),
+        "sif /upper/newdir/f1 i_mtime_extra 493827156".to_string(),
+        "ea_set /upper/newdir/f1 user.p25 \"one\"".to_string(),
+        "rm /upper/newdir/l1".to_string(),
+        format!("write {} /upper/newdir/f3", host_f3.display()),
+        "sif /upper/newdir/f3 i_uid 0".to_string(),
+        "sif /upper/newdir/f3 i_gid 0".to_string(),
+        "sif /upper/newdir/f3 i_mtime 1700000044".to_string(),
+        "sif /upper/newdir/f3 i_mtime_extra 396".to_string(), // 99 << 2
+    ];
+    let cf = tmp.path().join("k2.cmds");
+    std::fs::write(&cf, k2cmds.join("\n") + "\n").expect("cmdfile");
+    let img = images.join("upper.img");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(&img)
+        .output()
+        .expect("k2 edits");
+    assert!(
+        out.status.success(),
+        "k2 edits: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let o2 = fs_b.checkpoint_handle().commit().expect("commit k2");
+    let h2 = o2.harvest.expect("harvest k2");
+    assert_eq!(h2.stale_erased, 1, "l1 erased by reconcile: {h2:?}");
+
+    // inode-id stability across the content edit (the reuse rule).
+    let id_k2 = committed(&store_blk, "main")
+        .get(b"/newdir/f1".as_slice())
+        .and_then(|e| e.group);
+    assert_eq!(id_k1, id_k2, "f1 identity must survive a content edit");
+
+    // Oracle: the fs arm's equivalent two-commit sequence.
+    let store_fs = tmp.path().join("store-fs");
+    let fs_a = mount_at(&store_fs, &tmp.path().join("cache-fs"), None);
+    battery_fs_arm(&fs_a);
+    fs_a.checkpoint_handle().commit().expect("fs k1");
+    write_file(&fs_a, "/newdir/f1", b"p25 f1 content v2\n").expect("f1 v2");
+    pin_mtime(&fs_a, "/newdir/f1", 1700000000, 123456789);
+    let (l1, nd) = (lp(&fs_a, "/newdir/l1").expect("l1"), lp(&fs_a, "/newdir").expect("nd"));
+    fs_a.unlink(&ctx(), nd.inode, &cstr("l1")).expect("unlink l1");
+    fs_a.forget(&ctx(), l1.inode, 1);
+    fs_a.forget(&ctx(), nd.inode, 1);
+    write_file(&fs_a, "/newdir/f3", b"f3 fresh\n").expect("f3");
+    pin_mtime(&fs_a, "/newdir/f3", 1700000044, 99);
+    fs_a.checkpoint_handle().commit().expect("fs k2");
+
+    let t_fs = committed(&store_fs, "main");
+    let t_blk = committed(&store_blk, "main");
+    assert_eq!(t_fs, t_blk);
+}
+
+/// The builder round-trip: build the image for the committed root, then a
+/// debugfs oracle over content, metadata, links, and the fix pass.
+#[test]
+fn builder_roundtrip_oracle() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store_blk = tmp.path().join("store-blk");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs_b = mount_at(
+        &store_blk,
+        &tmp.path().join("cache-blk"),
+        Some((&images, 64)),
+    );
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o = fs_b.checkpoint_handle().commit().expect("commit");
+    let root_hex = hash_to_hex(&o.root);
+
+    let rep = fs_b
+        .block_ensure_image(&o.root, true)
+        .expect("ensure_image");
+    assert!(rep.build.built, "first build");
+    assert!(rep.upper.is_some(), "fresh upper minted");
+    let img = images.join(format!("base-{root_hex}.img"));
+    assert_eq!(rep.build.image, img.display().to_string());
+
+    // debugfs oracle.
+    let stat = |p: &str| -> String {
+        let out = Command::new("debugfs")
+            .arg("-R")
+            .arg(format!("stat {p}"))
+            .arg(&img)
+            .output()
+            .expect("debugfs stat");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let f1 = stat("/newdir/f1");
+    assert!(f1.contains("Type: regular"), "{f1}");
+    assert!(f1.contains("Mode:  0640"), "{f1}");
+    assert!(f1.contains("User:     0   Group:     0"), "{f1}");
+    assert!(f1.contains("mtime: 0x6553f100"), "sec pin (ns dropped): {f1}");
+    assert!(f1.contains("user.p25 (3) = \"one\""), "{f1}");
+    // content.
+    let dumped = tmp.path().join("f1.dump");
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("dump /newdir/f1 {}", dumped.display()))
+        .arg(&img)
+        .output()
+        .expect("dump");
+    assert!(out.status.success());
+    assert_eq!(std::fs::read(&dumped).expect("read dump"), b"p25 f1 content\n");
+    // whiteouted base file absent.
+    let hello = stat("/hello.txt");
+    assert!(!hello.contains("Inode:"), "hello.txt must be absent: {hello}");
+    // hardlink pair shares one inode.
+    let (sa, sb) = (stat("/newdir/hl-a"), stat("/newdir/hl-b"));
+    let ino_of = |s: &str| s.split_whitespace().nth(1).unwrap_or("?").to_string();
+    assert_eq!(ino_of(&sa), ino_of(&sb), "hardlink pair shares an inode");
+    assert!(sa.contains("Links: 2"), "{sa}");
+    // symlink target.
+    let l1 = stat("/newdir/l1");
+    assert!(l1.contains("Fast link dest: \"/hello.txt\""), "{l1}");
+    // base content passes through.
+    let motd = stat("/etc/motd");
+    assert!(motd.contains("Type: regular"), "{motd}");
+    // rep.txt carries the v2 content.
+    let dumped2 = tmp.path().join("rep.dump");
+    Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("dump /rep.txt {}", dumped2.display()))
+        .arg(&img)
+        .output()
+        .expect("dump rep");
+    assert_eq!(std::fs::read(&dumped2).expect("read"), b"rep v2 final\n");
+
+    // Dedup: the same root reports cached.
+    let rep2 = fs_b.block_ensure_image(&o.root, false).expect("ensure 2");
+    assert!(!rep2.build.built, "content-keyed reuse");
+}
+
+/// Mount-time rejections: block+DAX, block+auto-checkpoint.
+#[test]
+fn block_mode_rejections() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let f = fixture();
+    let cache = tmp.path().join("cache");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&cache).expect("cache");
+    // block + dax.
+    let json = format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "main", "dax": true, "block": {{ "images_dir": "{}", "upper_mb": 64 }} }}
+}}"#,
+        f.blobs.display(),
+        cache.display(),
+        store.display(),
+        images.display()
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("doc");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("cfg");
+    let e = AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap)
+        .err()
+        .expect("block+dax must fail");
+    assert!(format!("{e}").contains("mutually exclusive"), "{e}");
+}

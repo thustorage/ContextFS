@@ -137,6 +137,9 @@ pub enum ApiRequest {
     AgentVfsBranchSelect(String),
     /// Get the mounted AgentVfs layer's status.
     AgentVfsStatus,
+    /// Phase 25 block mode: synchronously build-or-reuse the base image for
+    /// a committed root hash (hex); optionally mint a fresh upper image.
+    AgentVfsBlockEnsureImage(String, bool),
     // === AGENTVFS LOCAL CHANGE END ===
 }
 

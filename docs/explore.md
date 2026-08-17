@@ -980,9 +980,45 @@ parse path; the control channel authenticates and enforces branch isolation.
   residual question is answered — transport-bound; revisit on a
   product need).
 - **Guest page-cache elision from the RAM image** (Phase 11 deferred; Phase 12
-  confirmed out of scope) — pages reconstructible from the paired fs
-  checkpoint; changes what "RAM image" means. The remaining lever on the ~855
-  ms capture that Gate 10 isolated as the speculation-window multiplier.
+  confirmed out of scope) — **CENSUS 2026-08-17, REFUTED on economics**
+  (measurement-only, no gate: scripts/spike/page-cache-census.sh +
+  src/agentvfs/examples/page_census.rs). No existing run held the corpus
+  (the mechanism gates' snap.mem files are initramfs RAM over ≤0.03 MiB
+  stores), so the spike booted the real agent-state shape — FC 2 vcpu /
+  4096 MiB, nydusd over the fsdig8 pack, non-DAX, asprefault=0 for clean
+  classes — warmed it with the trajectory's own opening shape (git ops,
+  grep sweep, env activation, python -m pytest collect, testing/ tree
+  sweep, the 129 MB mirror-wheel read), took a Full snapshot, and
+  classified every 4 KiB page: all-zero / matches a 4 KiB-aligned block of
+  the packed rootfs (tails zero-padded — exactly what a cached page holds)
+  / unmatched. Light warm: reconstructible 34.9 MiB of 4 GiB (0.9%; guest
+  Cached cross-check 37 MB), 30.1 MiB of it under the default DAX marks
+  (the window already elides those) — 4.8 MiB left outside. Heavy warm:
+  171.7 MiB (4.2%; Cached 180 MB), 133.5 MiB outside the marks — but
+  128.8 MiB of that is the one-shot wheel read (lz4-incompressible, cold
+  within minutes in a real dig); the durable working-set cache is ~40 MiB.
+  Economics: the capture-side win is bounded by first-capture bytes — the
+  incremental split already inherits unchanged pages from the parent
+  manifest, so repeats are free — and it rides the exec-streamed split OFF
+  the frozen path (Phase 11 S1). The restore-side cost is serialized uffd
+  refaults at ~7.2 µs/page (12 pages/fill, 86 µs mean — the p20-f5
+  census) on exactly the pages the child re-touches, paid per fork child
+  (Gate 10: ~3 per window). ~135 MiB elided ⇒ ≤ tens of ms saved once at
+  capture vs ~250 ms per restore — net negative on the speculation shape
+  that motivated it; the artifact-byte saving (~130 MiB first-capture) is
+  already lazily unfetched when children don't re-touch (gate9e: 22%
+  fetch). Verdict: **NOT FUNDED** — DAX took the durable marked share,
+  dedup took the repeats, lazy fetch took the transfer; what remains is
+  small and restore-cost-dominated, and it would re-couple RAM-restore
+  correctness to fs-checkpoint reachability ("changes what RAM image
+  means") for ms-class gains. Scope: the agent-state fixture shape
+  (≤4 GiB cli workloads); OSWorld-scale desktop guests unmeasured.
+  Caveats: content-match is a lower bound (guest-written copy-ups aren't
+  in the source tree); asprefault=0 zeroed the free pool — with the cells'
+  default pre-fault, stale free pages retain cached content (still
+  byte-correctly elidable, still near-free under compression); per-class
+  compressed estimates use the recorded 4 KiB-unit mem-half model (Phase
+  20 S0), not the exact artifact encoding.
 - **Recorded product gaps**: no cross-store merge (Gate 10 spike; merge is M3
   file-apply over vsock); all cross-host latencies loopback-stamped (Gates
   8/9.5/9.7/9e/12-T2 — byte counts topology-faithful, no real-network numbers);

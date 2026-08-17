@@ -609,7 +609,11 @@ class FcAgentvfsAdapter:
                          + (" ascensus=1" if self._census() else "")
                          # Phase 19-S1 spike: probe-init marker for the
                          # block-image hash oracle initrd (env-gated)
-                         + (" asprobe=1" if os.environ.get("AGENTVFS_FC_PROBE") else "")})
+                         + (" asprobe=1" if os.environ.get("AGENTVFS_FC_PROBE") else "")
+                         # Phase 25/26 block arm: sync-point checkpoints
+                         # (the driver os.sync()s before posting checkpoint/
+                         # fork verbs — the harvest reads the paused upper)
+                         + (" asblocksync=1" if self._block() else "")})
         fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
         if self._dax():
             # the FC fork's DAX window: a shared-memory BAR carved into the

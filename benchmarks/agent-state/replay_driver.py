@@ -64,6 +64,14 @@ class Driver:
         # Phase 16 census step markers (armed via guest-init.sh's
         # AGENTVFS_CENSUS=1; no-op otherwise — non-census arms unchanged)
         self.census_markers = os.environ.get("AGENTVFS_CENSUS") == "1"
+        # Phase 25/26 block-hybrid sync-point checkpoints: armed by the
+        # kernel cmdline flag (the block adapter adds it to boot_args; no
+        # guest-init change needed — see wait_go).
+        try:
+            cmdline = Path("/proc/cmdline").read_text()
+        except OSError:
+            cmdline = ""
+        self.block_sync = "asblocksync=1" in cmdline
         self.log_rows = []
         self.verb_seq = 0
         self.probe_fds = {}
@@ -117,6 +125,18 @@ class Driver:
             pass
 
     def wait_go(self, verb, extra):
+        # Phase 25/26 block-hybrid: the block arm's checkpoint harvest reads
+        # the paused VM's upper image host-side. On the guest kernel
+        # (6.17.0-35), fsync of an overlayfs in-place OVERWRITE does not
+        # reliably push the content to the backing device (the
+        # p26-upper-visibility spike: create+fsync lands, overwrite+fsync
+        # lags to the next sync/writeback, sync always lands). A checkpoint
+        # is a sync-point contract on the block arm: sync the guest before
+        # posting so the harvested CAS state is exactly the
+        # trajectory-visible state. Marker-gated on the asblocksync=1
+        # cmdline flag — fs-arm behavior is byte-identical without it.
+        if self.block_sync and verb in ("checkpoint", "fork"):
+            os.sync()
         self.verb_seq += 1
         seq = self.verb_seq
         if self.transport == "serial":

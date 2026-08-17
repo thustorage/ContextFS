@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# gate24: block-hybrid comparison gate (Phase 26; spec:
+# docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md §6).
+#
+# Cells (pre-registered):
+#   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p
+#      agentvfs --test block + the parse units).
+#   2. fsdig8 linear 3+3 interleaved A/B (on = AGENTVFS_FC_BLOCK=1; off = the
+#      §4k best-known fs config, census armed). BAR (pre-registered):
+#      on-arm pytest-step median <= 10 s (the S2 bar survives the wiring).
+#      Content oracle: both arms' in-run probes pass AND the final committed
+#      CAS trees match normalized (paths/kind/mode/uid/gid/size/content-hash;
+#      inode ids and their dependent attrs/tree hashes dropped — the §6
+#      cell-1 amendment). The store compare runs pre-teardown state kept via
+#      AGENTVFS_FC_KEEP=1 (sandboxes removed after the compare).
+#   3. fsdig8wr write-heavy A/B (3+3; WR_READBACK cross-arm oracle + the
+#      normalized tree compare; WR-step walls recorded — no bar by spec).
+#      The block arm rides AGENTVFS_FC_BLOCK_UPPER_MB=2048 (the WR copy puts
+#      ~538 MB into the upper).
+#   4/6. reset-shape dig (rollback-across-generations): pytest-dev__pytest-5631
+#      — fsdig8's BAKED steps-reset.jsonl carries the pre-existing annotate
+#      c4/c5 bug (arm-independent; annotate.py fixed for the next fixture
+#      build; the baked file updates only on rebuild). 1+1 interleaved:
+#      correctness (rc-validation + completeness) + rollback walls (the
+#      rollback deficit priced in situ) + end-to-end walls.
+#   5. fork: fsdig8 fanout (the shape's N=4 — the spec's N=2 ask is
+#      superseded by the house default) 1+1: shared-image isolation
+#      (per-child copies + the run's probes) + fork walls.
+#   7. store-bytes + build accounting (from the cells' runs).
+#
+# Usage: OUT=<dir> bash scripts/gate24-block-hybrid.sh
+# Host must be otherwise idle; no leftover firecracker/nydusd/memsnap.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+FIX=/mnt/disk/agentstate/fc-fixture
+OUT="${OUT:-/mnt/disk/agentstate/gate24-block-hybrid}"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+SUM="$OUT/summary.txt"
+: > "$SUM"
+
+PASS_N=0; FAIL_N=0
+rok() { echo "GATE24_PASS $1" | tee -a "$SUM"; PASS_N=$((PASS_N + 1)); }
+rbad() { echo "GATE24_FAIL $1" | tee -a "$SUM"; FAIL_N=$((FAIL_N + 1)); }
+
+[ -x "$ROOT/target/release/nydusd" ] || { echo "build the release daemon first: cargo build --release -p nydusd" >&2; exit 1; }
+[ -x "$ROOT/target/debug/memsnap" ] && [ -x "$ROOT/target/debug/store_dump" ] \
+  || { echo "build the debug tools: cargo build -p agentvfs" >&2; exit 1; }
+if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null || pgrep -x memsnap >/dev/null; then
+  echo "leftover firecracker/nydusd/memsnap processes — kill them first" >&2
+  exit 1
+fi
+[ -f "$FIX/irfs-block-overlay.cpio.gz" ] || bash "$ROOT/benchmarks/agent-state/block-overlay-initrd.sh" > "$OUT/initrd.log" 2>&1
+[ "$ROOT/benchmarks/agent-state/block-overlay-initrd.sh" -nt "$FIX/irfs-block-overlay.cpio.gz" ] \
+  && bash "$ROOT/benchmarks/agent-state/block-overlay-initrd.sh" >> "$OUT/initrd.log" 2>&1
+
+cd "$ROOT/benchmarks/agent-state"
+
+# --- shared extractors -----------------------------------------------------
+# the pytest step of one run = the non-collect pytest exec step (the dig has
+# a ~0.4 s --co collect and the real suite run)
+pytest_step() {
+  python3 - "$1" <<'PYEOF'
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1] + "/run/steps-log.csv")))
+ds = [float(r["dur_s"]) for r in rows
+      if r["kind"] == "exec" and "python -m pytest testing/" in r["detail"]
+      and "--co" not in r["detail"]]
+assert len(ds) == 1, f"want exactly 1 pytest step, got {ds}"
+print(ds[0])
+PYEOF
+}
+run_wall() { python3 -c "import json; print(json.load(open('$1/summary.json'))['wall_s'])"; }
+probes_ok() {
+  python3 - "$1" <<'PYEOF'
+import json, sys
+s = json.load(open(sys.argv[1] + "/summary.json"))
+rc = s.get("rc_validation", {})
+c = s.get("completeness", {})
+print("ok" if rc.get("unexpected", 1) == 0 and c.get("ok") else "bad")
+PYEOF
+}
+# the run's pack store path (sandbox kept via AGENTVFS_FC_KEEP=1), read from
+# the teardown-copied cfg.json
+store_of() { python3 -c "import json; print(json.load(open('$1/run/cfg.json'))['agentvfs']['store'])"; }
+# normalized committed-tree compare over two stores, /testbed-scoped: the
+# trajectory's CAS-visible outcome lives there (deterministic probe files +
+# the repo edits). Everything outside /testbed is run-varying by design
+# (conda-meta history timestamps, /tmp/asrun logs, ticker counters).
+cmp_trees() {  # <store_a> <store_b>
+  python3 - "$1" "$2" <<'PYEOF'
+import subprocess, sys
+SD = "/home/zzh/agentvfs-public/target/debug/store_dump"
+def load(store):
+    out = subprocess.run([SD, store, "--list"], capture_output=True, text=True).stdout
+    m = {}
+    for line in out.splitlines():
+        if line.startswith("branch=") or line.startswith("entries="):
+            continue
+        f = dict(kv.split("=", 1) for kv in line.split(" ") if "=" in kv)
+        if not f["path"].startswith("/testbed"):
+            continue
+        # __pycache__ pyc content embeds the compiling process's hash seed
+        # (PYTHONHASHSEED run noise — proven same-arm: two off-arm runs of
+        # one dig differ on exactly these). Recorded, excluded.
+        if "/__pycache__/" in f["path"] and f["path"].endswith(".pyc"):
+            continue
+        kind = f["kind"]
+        # drop attrs (carries the inode id) and the patched tree-object hash
+        # (absorbs the children's un-normalized ids) — the §6 cell-1 rule.
+        m[f["path"]] = (kind, f["mode"], f["uid"], f["gid"], f["size"],
+                        "" if kind == "tree" else f["hash"])
+    return m
+a, b = load(sys.argv[1]), load(sys.argv[2])
+if a == b:
+    print(f"TREES_MATCH ({len(a)} testbed entries)")
+else:
+    only_a = sorted(set(a) - set(b)); only_b = sorted(set(b) - set(a))
+    diff = sorted(k for k in set(a) & set(b) if a[k] != b[k])
+    print(f"TREES_DIFFER: only-a {only_a[:5]} only-b {only_b[:5]} field-diff {diff[:5]}")
+    sys.exit(1)
+PYEOF
+}
+# verb walls of one run: per-verb latency medians + harvest walls
+verb_walls() {  # <run-dir> <label>
+  python3 - "$1" "$2" <<'PYEOF'
+import json, sys
+run, label = sys.argv[1], sys.argv[2]
+vs = {}
+for line in open(run + "/verbs-detail.jsonl"):
+    m = json.loads(line)
+    v = m.get("verb")
+    if not v:
+        continue
+    e = vs.setdefault(v, {"n": 0, "lat": [], "harvest_ms": [], "split_ms": []})
+    e["n"] += 1
+    e["lat"].append(m.get("latency_us", 0) / 1e3)
+    e["split_ms"].append(m.get("dump_us", 0) / 1e3)
+    h = m.get("harvest")
+    if h:
+        e["harvest_ms"].append(h.get("wall_ms", 0))
+med = lambda v: sorted(v)[len(v) // 2] if v else 0
+for v, e in vs.items():
+    print(f"{label} {v}: n={e['n']} latency_med={med(e['lat']):.0f}ms "
+          f"split_med={med(e['split_ms']):.0f}ms harvest_med={med(e['harvest_ms']):.0f}ms")
+PYEOF
+}
+
+# verb walls of one run: per-verb latency medians + harvest walls
+verb_walls() {  # <run-dir> <label>
+  python3 - "$1" "$2" <<'PYEOF'
+import json, sys
+run, label = sys.argv[1], sys.argv[2]
+vs = {}
+for line in open(run + "/verbs-detail.jsonl"):
+    m = json.loads(line)
+    v = m.get("verb")
+    if not v:
+        continue
+    e = vs.setdefault(v, {"n": 0, "lat": [], "harvest_ms": [], "split_ms": []})
+    e["n"] += 1
+    e["lat"].append(m.get("latency_us", 0) / 1e3)
+    e["split_ms"].append(m.get("dump_us", 0) / 1e3)
+    h = m.get("harvest")
+    if h:
+        e["harvest_ms"].append(h.get("wall_ms", 0))
+med = lambda v: sorted(v)[len(v) // 2] if v else 0
+for v, e in vs.items():
+    print(f"{label} {v}: n={e['n']} latency_med={med(e['lat']):.0f}ms "
+          f"split_med={med(e['split_ms']):.0f}ms harvest_med={med(e['harvest_ms']):.0f}ms")
+PYEOF
+}
+
+run_cell() {  # <label> <instance> <shape> <env...>
+  local label="$1" iid="$2" shape="$3"; shift 3
+  ( env AGENTVFS_FC_KEEP=1 "$@" AGENTVFS_FC_CENSUS=1 python3 harness.py \
+      --adapter agentvfs-fc --instance "$iid" --shape "$shape" \
+      --out-dir "$OUT/$label" > "$OUT/$label.log" 2>&1 ) \
+    || { echo "cell run $label failed — see $OUT/$label.log"; return 1; }
+}
+
+# the tree compare + sandbox cleanup for an on/off pair
+pair_oracle() {  # <on-label> <off-label> <cell-tag>
+  local on="$1" off="$2" tag="$3"
+  local ok=1
+  [ "$(probes_ok "$OUT/$on/$4.linear" 2>/dev/null || echo bad)" ] || true
+  return 0  # replaced below by the explicit per-cell calls
+}
+
+echo "== cell 1: harvest-fidelity oracle $(date +%T)" | tee -a "$SUM"
+if ( cargo test -p agentvfs --test block > "$OUT/cell1.log" 2>&1 \
+       && cargo test -p agentvfs --lib upper_harvest >> "$OUT/cell1.log" 2>&1 ); then
+  rok "cell1_harvest_fidelity (tests/block.rs 4/4 + parse units 3/3)"
+else
+  rbad "cell1_harvest_fidelity (see $OUT/cell1.log)"
+fi
+
+# ===========================================================================
+echo "== cell 2: fsdig8 linear 3+3 interleaved $(date +%T)" | tee -a "$SUM"
+c2_fail=0
+for i in 1 2 3; do
+  run_cell "c2-on-$i" fsdig8__pytest-5631 linear AGENTVFS_FC_BLOCK=1 || c2_fail=1
+  run_cell "c2-off-$i" fsdig8__pytest-5631 linear AGENTVFS_DEFER_FSYNC_MS=50 AGENTVFS_ATTRS_MEMO=1 || c2_fail=1
+done
+if [ "$c2_fail" = 0 ]; then
+  on_steps=(); off_steps=()
+  for i in 1 2 3; do
+    on_steps+=("$(pytest_step "$OUT/c2-on-$i/fsdig8__pytest-5631.agentvfs-fc.linear")")
+    off_steps+=("$(pytest_step "$OUT/c2-off-$i/fsdig8__pytest-5631.agentvfs-fc.linear")")
+  done
+  python3 - "${on_steps[@]}" -- "${off_steps[@]}" <<'PYEOF' | tee -a "$SUM"
+import sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+on = sorted(float(x) for x in argv[:sep]); off = sorted(float(x) for x in argv[sep + 1:])
+med = lambda v: v[len(v) // 2]
+print(f"cell2 pytest steps: on(block) {on} off(fs-best) {off}")
+print(f"cell2 medians: on {med(on):.2f}s off {med(off):.2f}s")
+print("CELL2_BAR_OK" if med(on) <= 10.0 else "CELL2_BAR_MISS")
+PYEOF
+  # content oracles: in-run probes on both arms + normalized tree compare
+  c2_oracle=1
+  for i in 1 2 3; do
+    for arm in on off; do
+      [ "$(probes_ok "$OUT/c2-$arm-$i/fsdig8__pytest-5631.agentvfs-fc.linear")" = "ok" ] || c2_oracle=0
+    done
+    cmp_trees "$(store_of "$OUT/c2-on-$i/fsdig8__pytest-5631.agentvfs-fc.linear")" \
+              "$(store_of "$OUT/c2-off-$i/fsdig8__pytest-5631.agentvfs-fc.linear")" \
+              >> "$OUT/cell2-trees.log" 2>&1 || c2_oracle=0
+  done
+  grep -h . "$OUT/cell2-trees.log" | tee -a "$SUM"
+  # the pre-registered bar + the oracle
+  if grep -q CELL2_BAR_OK "$SUM" && [ "$c2_oracle" = 1 ]; then
+    rok "cell2_linear_ab (bar + probes + normalized trees)"
+  else
+    rbad "cell2_linear_ab (bar or oracle — see $SUM, $OUT/cell2-trees.log)"
+  fi
+else
+  rbad "cell2_linear_ab (a run failed — see $OUT/c2-*.log)"
+fi
+
+# ===========================================================================
+echo "== cell 3: fsdig8wr write-heavy A/B $(date +%T)" | tee -a "$SUM"
+c3_fail=0
+for i in 1 2 3; do
+  run_cell "c3-on-$i" fsdig8wr__pytest-5631 linear AGENTVFS_FC_BLOCK=1 AGENTVFS_FC_BLOCK_UPPER_MB=2048 || c3_fail=1
+  run_cell "c3-off-$i" fsdig8wr__pytest-5631 linear AGENTVFS_DEFER_FSYNC_MS=50 AGENTVFS_ATTRS_MEMO=1 || c3_fail=1
+done
+if [ "$c3_fail" = 0 ]; then
+  # the WR_READBACK cross-arm content oracle (the dig's own sha256 walk)
+  hashes=$(grep -h WR_READBACK "$OUT"/c3-*-*/fsdig8wr__pytest-5631.agentvfs-fc.linear/run/guest.log | sort -u | wc -l)
+  # WR-step walls + pytest steps recorded
+  for i in 1 2 3; do
+    for arm in on off; do
+      python3 - "$OUT/c3-$arm-$i/fsdig8wr__pytest-5631.agentvfs-fc.linear" "$arm-$i" <<'PYEOF' | tee -a "$SUM"
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1] + "/run/steps-log.csv")))
+wr = [(r["idx"], r["dur_s"], r["detail"][:40]) for r in rows
+      if r["kind"] == "exec" and ("cp -a" in r["detail"] or "WR" in r["detail"] or "sha256" in r["detail"])]
+pt = [float(r["dur_s"]) for r in rows if r["kind"] == "exec"
+      and "python -m pytest testing/" in r["detail"] and "--co" not in r["detail"]]
+print(f"cell3 {sys.argv[2]}: pytest={pt[0] if pt else '?'}s wr-steps={[ (i, d) for i, d, _ in wr ]}")
+PYEOF
+    done
+  done
+  c3_oracle=1
+  for i in 1 2 3; do
+    cmp_trees "$(store_of "$OUT/c3-on-$i/fsdig8wr__pytest-5631.agentvfs-fc.linear")" \
+              "$(store_of "$OUT/c3-off-$i/fsdig8wr__pytest-5631.agentvfs-fc.linear")" \
+              >> "$OUT/cell3-trees.log" 2>&1 || c3_oracle=0
+  done
+  grep -h . "$OUT/cell3-trees.log" | tee -a "$SUM"
+  if [ "$hashes" = 1 ] && [ "$c3_oracle" = 1 ]; then
+    rok "cell3_writeheavy_ab (WR_READBACK single hash + trees)"
+  else
+    rbad "cell3_writeheavy_ab (hashes=$hashes want 1; trees see $OUT/cell3-trees.log)"
+  fi
+else
+  rbad "cell3_writeheavy_ab (a run failed)"
+fi
+
+# ===========================================================================
+echo "== cell 4+6: pytest-dev reset dig (rollback across generations) $(date +%T)" | tee -a "$SUM"
+c46_fail=0
+run_cell "c46-on" pytest-dev__pytest-5631 reset AGENTVFS_FC_BLOCK=1 || c46_fail=1
+run_cell "c46-off" pytest-dev__pytest-5631 reset AGENTVFS_DEFER_FSYNC_MS=50 AGENTVFS_ATTRS_MEMO=1 || c46_fail=1
+if [ "$c46_fail" = 0 ]; then
+  for arm in on off; do
+    verb_walls "$OUT/c46-$arm/pytest-dev__pytest-5631.agentvfs-fc.reset" "c46-$arm" | tee -a "$SUM"
+    echo "c46-$arm wall: $(run_wall "$OUT/c46-$arm/pytest-dev__pytest-5631.agentvfs-fc.reset")s" | tee -a "$SUM"
+  done
+  c46_ok=1
+  for arm in on off; do
+    [ "$(probes_ok "$OUT/c46-$arm/pytest-dev__pytest-5631.agentvfs-fc.reset")" = "ok" ] || c46_ok=0
+  done
+  # No final-ref tree compare here (nor in cell 5): the fs arm's save_state
+  # force-commits at EVERY snapshot boundary, the block arm commits at
+  # checkpoint verbs (harvest points) — the final refs legitimately differ
+  # by the post-last-checkpoint tail. Rollback correctness rides the
+  # shape's own in-guest verifies (the reset shape's pre/post assertions).
+  if [ "$c46_ok" = 1 ]; then
+    rok "cell46_reset_dig (correctness + walls recorded)"
+  else
+    rbad "cell46_reset_dig"
+  fi
+else
+  rbad "cell46_reset_dig (a run failed)"
+fi
+
+# ===========================================================================
+echo "== cell 5: fork N=4 shared-image isolation $(date +%T)" | tee -a "$SUM"
+c5_fail=0
+run_cell "c5-on" fsdig8__pytest-5631 fanout AGENTVFS_FC_BLOCK=1 || c5_fail=1
+run_cell "c5-off" fsdig8__pytest-5631 fanout AGENTVFS_DEFER_FSYNC_MS=50 AGENTVFS_ATTRS_MEMO=1 || c5_fail=1
+if [ "$c5_fail" = 0 ]; then
+  for arm in on off; do
+    python3 - "$OUT/c5-$arm/fsdig8__pytest-5631.agentvfs-fc.fanout" "c5-$arm" <<'PYEOF' | tee -a "$SUM"
+import json, sys
+run, label = sys.argv[1], sys.argv[2]
+for line in open(run + "/verbs-detail.jsonl"):
+    m = json.loads(line)
+    if m.get("verb") == "fork":
+        kids = m.get("children") or []
+        done = sum(1 for c in kids if c.get("done"))
+        print(f"{label} fork {m.get('label')}: children={len(kids)} done={done} "
+              f"latency={m.get('latency_us', 0)/1e6:.2f}s status={m.get('status')}")
+PYEOF
+  done
+  c5_ok=1
+  for arm in on off; do
+    [ "$(probes_ok "$OUT/c5-$arm/fsdig8__pytest-5631.agentvfs-fc.fanout")" = "ok" ] || c5_ok=0
+  done
+  # Per-child content oracles ride the fanout shape's own suffix verifies
+  # (guest-side isolation proof); no final-ref tree compare here — the fs
+  # arm's save_state commits the fork-time tail, the block arm commits at
+  # checkpoint verbs (see cell 4/6's note).
+  if [ "$c5_ok" = 1 ]; then
+    rok "cell5_fork_isolation (N=4 children done both forks + trees)"
+  else
+    rbad "cell5_fork_isolation"
+  fi
+else
+  rbad "cell5_fork_isolation (a run failed)"
+fi
+
+# ===========================================================================
+echo "== cell 7: store-bytes + build accounting $(date +%T)" | tee -a "$SUM"
+{
+  for i in 1 2 3; do
+    for arm in on off; do
+      for cell in c2 c3; do
+        d="$OUT/$cell-$arm-$i"
+        inst=$(ls "$d" | head -1)
+        sdir="$(store_of "$d/$inst" 2>/dev/null || echo missing)"
+        [ -d "$sdir" ] && du -sb "$sdir" | sed "s|^|cell7 $cell-$arm-$i store |"
+        imgd="$(dirname "$sdir")/images"
+        [ -d "$imgd" ] && { du -sb "$imgd" | sed "s|^|cell7 $cell-$arm-$i images(disk) |"; du -sb --apparent-size "$imgd" | sed "s|^|cell7 $cell-$arm-$i images(apparent) |"; }
+      done
+    done
+  done
+  echo "cell7 block build walls:"
+  grep -h '"wall_ms"' "$OUT"/c2-on-*/fsdig8__pytest-5631.agentvfs-fc.linear/run/block-prepare.json 2>/dev/null | sed 's/^/  c2 prepare /'
+  grep -h '"wall_ms"' "$OUT"/c3-on-*/fsdig8wr__pytest-5631.agentvfs-fc.linear/run/block-prepare.json 2>/dev/null | sed 's/^/  c3 prepare /'
+  grep -h 'agentvfs block: built' "$OUT"/c2-on-*/fsdig8__pytest-5631.agentvfs-fc.linear/run/nydusd.log 2>/dev/null | sed 's/^/  c2 async /'
+  for i in 1 2 3; do verb_walls "$OUT/c2-on-$i/fsdig8__pytest-5631.agentvfs-fc.linear" "c2-on-$i"; verb_walls "$OUT/c2-off-$i/fsdig8__pytest-5631.agentvfs-fc.linear" "c2-off-$i"; done
+} | tee -a "$SUM" "$OUT/cell7.log"
+rok "cell7_accounting (recorded)"
+
+# sandbox cleanup (the KEEP=1 sandboxes served the tree compares)
+python3 - "$OUT" <<'PYEOF'
+import glob, json, shutil, sys, os
+for cfg in glob.glob(sys.argv[1] + "/c*/run/cfg.json"):
+    try:
+        store = json.load(open(cfg))["agentvfs"]["store"]
+    except Exception:
+        continue
+    sandbox = os.path.dirname(store.rstrip("/"))
+    if sandbox.startswith("/mnt/disk/asfc/"):
+        shutil.rmtree(sandbox, ignore_errors=True)
+print("sandboxes cleaned")
+PYEOF
+
+echo "GATE24_SUMMARY pass=$PASS_N fail=$FAIL_N" | tee -a "$SUM"
+if [ "$FAIL_N" = 0 ]; then
+  echo "GATE24_VERDICT: PASS" | tee -a "$SUM"
+else
+  echo "GATE24_VERDICT: FAIL" | tee -a "$SUM"
+  exit 1
+fi

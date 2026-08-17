@@ -441,12 +441,12 @@ fn builder_loop(weak: std::sync::Weak<BuilderInner>) {
         );
         drop(_g);
         match r {
-            Ok(rep) if rep.built => eprintln!(
+            Ok(rep) if rep.built => log::info!(
                 "agentvfs block: built {} ({} files, {} bytes, {} ms)",
                 rep.image, rep.files, rep.bytes, rep.wall_ms
             ),
             Ok(_) => {}
-            Err(e) => eprintln!(
+            Err(e) => log::warn!(
                 "agentvfs block: async build of {} failed: {e} \
                  (the ensure-image path rebuilds on demand at the next generation boundary)",
                 hash_to_hex(&root)

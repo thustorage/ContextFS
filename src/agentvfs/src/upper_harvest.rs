@@ -225,6 +225,12 @@ struct StatRec {
     kind: HarvestKind,
     /// Char 0:0 device — an overlayfs whiteout.
     whiteout: bool,
+    /// "bad type" (zero mode, zero links): an UNALLOCATED inode named by a
+    /// stale directory slot — ext4 keeps dead slots until the dir block is
+    /// coalesced; the kernel's lookup reports them ENOENT. Not content, never
+    /// harvested (counted in `Harvest::dead_slots`; the S-a phantoms were
+    /// the ino-0 variant of the same shape).
+    dead: bool,
     /// Permission bits from the octal Mode field (S_IFMT stripped).
     mode: u32,
     uid: u32,
@@ -306,6 +312,9 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
                     if (t == "character" || t == "block") && toks.get(i + 2) == Some(&"special") {
                         typ = Some(format!("{t} special"));
                         i += 3;
+                    } else if t == "bad" && toks.get(i + 2) == Some(&"type") {
+                        typ = Some("bad type".to_string());
+                        i += 3;
                     } else {
                         typ = Some(t.to_string());
                         i += 2;
@@ -325,6 +334,31 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
     let ino = ino.ok_or_else(|| invalid(format!("stat block without inode: {hdr}")))?;
     let typ = typ.ok_or_else(|| invalid(format!("stat block without type: {hdr}")))?;
     let mode = (mode.ok_or_else(|| invalid(format!("stat block without mode: {hdr}")))?) & 0o7777;
+
+    // Dead slot: an UNALLOCATED inode named by a stale directory slot (ext4
+    // keeps them until the dir block coalesces; kernel lookup reports
+    // ENOENT). debugfs prints "bad type" + zeroed times (no mtime-extra
+    // field, which the full parse would reject). Skip before the field
+    // requirements — it is not content and must never reach the tree.
+    if typ == "bad type" {
+        return Ok(StatRec {
+            ino,
+            kind: HarvestKind::Fifo, // placeholder — never applied
+            whiteout: false,
+            dead: true,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            nlink: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            xattrs: Vec::new(),
+            opaque: false,
+            linkdest: None,
+            content: None,
+        });
+    }
 
     let mut uid: Option<u64> = None;
     let mut gid: Option<u64> = None;
@@ -479,6 +513,7 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
         ino,
         kind,
         whiteout,
+        dead: false,
         mode,
         uid: uid
             .ok_or_else(|| invalid(format!("no uid in stat for inode {ino}")))? as u32,
@@ -601,6 +636,8 @@ pub struct Harvest {
     pub opaque: Vec<Vec<u8>>,
     /// Raw walked-entry count (whiteouts included), for the verb counters.
     pub entries_walked: u64,
+    /// Dead directory slots skipped (stale names of unallocated inodes).
+    pub dead_slots: u64,
     pub wall: Duration,
 }
 
@@ -643,6 +680,7 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
     // discovery order, whiteouts included.
     let mut recs: BTreeMap<u64, StatRec> = BTreeMap::new();
     let mut placements: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut dead_slots: u64 = 0;
     let mut frontier: Vec<(u64, Vec<u8>)> = vec![(root.ino, Vec::new())]; // (dir ino, rel)
     recs.insert(root.ino, root);
 
@@ -736,7 +774,8 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
         }
         // Place every discovered path; recurse into fresh dirs (a dir ino
         // placed twice means a directory loop — dir hardlinks cannot exist;
-        // refuse loudly).
+        // refuse loudly). Dead slots (unallocated inodes named by stale dir
+        // entries) are skipped and counted — they are not content.
         let mut next_frontier: Vec<(u64, Vec<u8>)> = Vec::new();
         let placed_dirs: BTreeSet<u64> = placements
             .iter()
@@ -749,7 +788,11 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
             let rec = recs
                 .get(&cino)
                 .ok_or_else(|| invalid(format!("ino {cino} never stat'd")))?;
-            if !rec.whiteout && rec.kind == HarvestKind::Directory {
+            if rec.dead {
+                dead_slots += 1;
+                continue;
+            }
+            if rec.kind == HarvestKind::Directory {
                 if placed_dirs.contains(&cino) {
                     return Err(invalid(format!(
                         "directory inode {cino} placed twice (fs loop?)"
@@ -803,7 +846,15 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
                     rec.size
                 )));
             }
-            rec.content = Some(out);
+            if rec.kind == HarvestKind::Symlink && rec.linkdest.is_none() {
+                // Slow symlink: the target lives in a data block — the dump
+                // IS the target (the S-a spike's conversion step).
+                rec.linkdest = Some(std::fs::read(&out).map_err(|e| {
+                    invalid(format!("read dumped slow-link target ino {ino}: {e}"))
+                })?);
+            } else {
+                rec.content = Some(out);
+            }
         }
     }
 
@@ -841,6 +892,7 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
     }
     Ok(Harvest {
         entries_walked: placements.len() as u64,
+        dead_slots,
         whiteouts,
         opaque,
         upserts,
@@ -866,6 +918,9 @@ pub struct HarvestStats {
     /// whiteout paths themselves.
     pub subtree_hides: u64,
     pub stale_erased: u64,
+    /// Dead directory slots observed at parse (stale names of unallocated
+    /// inodes) — never applied; accounted so a storm of them is visible.
+    pub dead_slots: u64,
     pub bytes: u64,
     pub wall_ms: u64,
 }
@@ -897,7 +952,10 @@ pub(crate) fn apply(
     table: &InodeTable,
 ) -> io::Result<HarvestStats> {
     let t0 = Instant::now();
-    let mut stats = HarvestStats::default();
+    let mut stats = HarvestStats {
+        dead_slots: harvest.dead_slots,
+        ..Default::default()
+    };
 
     // 1. Whiteouts: each names a merged path to hide; a dir's whiteout is
     //    the guest's `rm -rf` — hide every merged descendant individually
@@ -1410,6 +1468,32 @@ mod tests {
         assert!(by_path.contains_key(b"/dir/sub/nested.txt".as_slice()));
     }
 
+    /// A slow symlink (target > 60 bytes, block-stored) harvests its target
+    /// through the dump conversion (the gate24 run-3 pytest-dev find).
+    #[test]
+    fn parse_slow_symlink() {
+        if !have_tools() {
+            eprintln!("skip: no debugfs/mke2fs");
+            return;
+        }
+        let stmp = tempfile::tempdir().expect("tmp");
+        let s = stmp.path();
+        std::fs::create_dir_all(s.join("upper")).expect("mkdir");
+        let long_target = "/opt/miniconda3/envs/testbed/lib/python3.11/site-packages/some/very/deep/target.py";
+        assert!(long_target.len() > 60);
+        std::os::unix::fs::symlink(long_target, s.join("upper/slow-link")).expect("symlink");
+        let (_tmp, img) = mkimage(s, &[]);
+        let work = tempfile::tempdir().expect("work");
+        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let e = &h.upserts[0];
+        assert_eq!(e.kind, HarvestKind::Symlink);
+        assert_eq!(
+            e.linkdest.as_deref().map(|v| &v[..]),
+            Some(long_target.as_bytes()),
+            "slow-symlink target via the dump conversion"
+        );
+    }
+
     /// Production layout: the image holds /upper and /work; the workdir's
     /// residue (S-a's killed-guest whiteout staging) is never walked.
     #[test]
@@ -1429,6 +1513,62 @@ mod tests {
         let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
         assert_eq!(h.upserts.len(), 1);
         assert_eq!(h.upserts[0].path, b"/a.txt".to_vec());
+    }
+
+    /// A dead directory slot (a stale name pointing at an unallocated
+    /// inode — the ext4 churn shape that gate24's run-2 c2 hit) is skipped,
+    /// counted, and never reaches the tree. Fixture: `clri` frees the inode
+    /// WITHOUT clearing the dir slot — exactly the shape.
+    #[test]
+    fn parse_dead_slot_skipped() {
+        if !have_tools() {
+            eprintln!("skip: no debugfs/mke2fs");
+            return;
+        }
+        let stmp = tempfile::tempdir().expect("tmp");
+        let s = stmp.path();
+        std::fs::create_dir_all(s.join("upper/d")).expect("mkdir");
+        std::fs::write(s.join("upper/d/live.txt"), b"live\n").expect("write");
+        std::fs::write(s.join("upper/d/dead.txt"), b"dead\n").expect("write");
+        // free dead.txt's inode without clearing its slot (clri), then kill
+        // the slot's link (rm) — order matters: rm the NAME but keep the
+        // slot's stale content shape by clearing the inode first.
+        let (_tmp, img) = mkimage(s, &[]);
+        // find dead.txt's ino, then clri it (the slot still names it)
+        let out = Command::new("debugfs")
+            .arg("-R")
+            .arg("stat /upper/d/dead.txt")
+            .arg(&img)
+            .output()
+            .expect("stat");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ino: u64 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|t| t.parse().ok())
+            .expect("dead.txt ino");
+        let out = Command::new("debugfs")
+            .arg("-w")
+            .arg("-R")
+            .arg(format!("clri <{ino}>"))
+            .arg(&img)
+            .output()
+            .expect("clri");
+        assert!(
+            out.status.success(),
+            "clri: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let work = tempfile::tempdir().expect("work");
+        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        assert_eq!(h.dead_slots, 1, "one dead slot skipped: {h:?}");
+        let names: Vec<&[u8]> = h.upserts.iter().map(|e| e.path.as_slice()).collect();
+        assert!(names.contains(&b"/d".as_slice()));
+        assert!(names.contains(&b"/d/live.txt".as_slice()));
+        assert!(
+            !names.contains(&b"/d/dead.txt".as_slice()),
+            "the dead slot must not be harvested: {names:?}"
+        );
     }
 
     /// Loud failure, never fabrication: a garbage image and a missing upper

@@ -238,6 +238,24 @@ construction at the same paused instant; the base leg is the lineage
 constant. S-b's "rebinding green" remains valid for the case it measured
 (fresh boot on a repointed link — no warm cache).
 
+**The sync-point checkpoint contract (the gate24 run-1 oracle find,
+measured by scripts/spike/p26-upper-visibility.sh):** on the guest kernel
+(6.17.0-35, overlayfs over ext4-on-virtio-blk), an fsync'd in-place
+OVERWRITE of an existing upper file does not reliably push its content to
+the backing device before a pause (create+fsync lands; overwrite+fsync
+lagged until a later guest sync — reproduced both ways in the spike; the
+dig's probe file showed up one checkpoint behind). So the block arm's
+checkpoint is defined as a SYNC-POINT: the guest driver runs os.sync()
+before posting checkpoint/fork verbs, marker-gated on the `asblocksync=1`
+cmdline flag (the fs arm's op-synchronous CAS semantics never needed it —
+its behavior is byte-identical without the marker). The CAS tree at a
+block-arm checkpoint then equals the trajectory-visible state exactly;
+without the sync it is crash-consistent-but-bounded-stale (POSIX-honest,
+but the §6 oracles compare against the fs arm's op-synchronous commits).
+Note the fsync gap never endangered guests: rollbacks restore the RAM
+image WITH the dirty pages, so no guest-observed data was ever lost; the
+in-run content probes passed on every block cell of run 1.
+
 Adapter (benchmarks/agent-state): `AGENTVFS_FC_BLOCK=1`; drives attach as
 adapter-owned symlinks (`base.ext4` RO shared, bound once at prepare;
 `upper.img` RW per-VM, repointed per restore/fork to a fresh sparse copy —

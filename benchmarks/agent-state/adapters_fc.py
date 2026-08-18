@@ -1136,11 +1136,18 @@ class FcAgentvfsAdapter:
             m["block_rebind"] = block_rebind
         return m
 
-    @staticmethod
-    def _rollback_inplace_enabled():
+    def _rollback_inplace_enabled(self):
         """Phase 30: AGENTVFS_FC_ROLLBACK=inplace — fs time-travel with
-        process continuity instead of the VM restore envelope."""
-        return os.environ.get("AGENTVFS_FC_ROLLBACK") == "inplace"
+        process continuity instead of the VM restore envelope. Phase 37:
+        the BLOCK arm's DEFAULT (§4z: in-place 279–407 ms, at/under the
+        restore envelope's 271 ms floor before the restore's RAM scaling,
+        and process continuity on top) — AGENTVFS_FC_ROLLBACK=restore
+        prices the restore path. The fs arm keeps the restore default
+        (the VM-restore envelope stays the reference semantics there)."""
+        v = os.environ.get("AGENTVFS_FC_ROLLBACK")
+        if v:
+            return v == "inplace"
+        return self._block()
 
     def _rollback_inplace(self, label, extra):
         """In-place rollback: the VM keeps running. Pause, CAS rollback
@@ -1201,9 +1208,14 @@ class FcAgentvfsAdapter:
                 rb_ready = True
         resume = extra.get("resume_step")
         self._restore_n = getattr(self, "_restore_n", 0) + 1
+        # lin:inplaceN (Phase 37), not lin:restoreN: the lineage token
+        # names the rollback's MODE so the guest driver's ticker probes
+        # resolve their mode-conditional expectation (expect_inplace) —
+        # a VM restore rewinds the driver's memory and re-pins the flag
+        # from THIS GO, so the mode must ride every rollback GO.
         os.write(self.fifo_fd,
                  f"GO {seq} {resume if resume is not None else '-'}"
-                 f" lin:restore{self._restore_n}{' rb' if rb_ready else ''}\n".encode())
+                 f" lin:inplace{self._restore_n}{' rb' if rb_ready else ''}\n".encode())
         apply_us = self._wait_rb_applied() if self._block() else 0
         return {
             "verb": "rollback", "label": label, "inplace": True,

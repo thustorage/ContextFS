@@ -19,14 +19,19 @@ Verb steps (injected into the annotated JSONL):
   {"kind":"probe","name":"coverage-write","tag":"c1-pre"}
   {"kind":"probe","name":"coverage-verify","tag":"c1-pre","expect":"present|absent"}
   {"kind":"probe","name":"ticker-start","tag":"c1-pre"}
-  {"kind":"probe","name":"ticker-verify","tag":"c1-pre","expect":"alive|dead"}
+  {"kind":"probe","name":"ticker-verify","tag":"c1-pre","expect":"alive|dead",
+   "expect_inplace":"survived|orphaned"}
 
 Coverage probes measure the acceptance criterion in both directions:
 pre-checkpoint files/processes must SURVIVE a rollback to their
 checkpoint; post-checkpoint ones must be GONE. "<label>-pre" material is
 written before the checkpoint, "<label>-post" right after it; the
 post-rollback verifies (reset shape) assert present/alive for pre and
-absent/dead for post.
+absent/dead for post. The ticker expectations name the VM-RESTORE
+envelope; expect_inplace is the mode-conditional variant the guest driver
+resolves when the rollback was IN-PLACE (lin:inplaceN on the GO — the
+block arm's default since Phase 37): fs rewound, processes ride through
+(see annotate.rollback_verifies).
 
 Usage: annotate.py <frozen.steps.jsonl> --shape linear|fanout|reset --out-dir D
 Writes D/annotated.jsonl (+ D/fork-<label>-suffix.jsonl for fanout forks).
@@ -87,9 +92,12 @@ def ticker_start(tag):
     return {"kind": "probe", "name": "ticker-start", "tag": tag}
 
 
-def ticker_verify(tag, expect):
-    return {"kind": "probe", "name": "ticker-verify",
-            "tag": tag, "expect": expect}
+def ticker_verify(tag, expect, expect_inplace=None):
+    s = {"kind": "probe", "name": "ticker-verify",
+         "tag": tag, "expect": expect}
+    if expect_inplace:
+        s["expect_inplace"] = expect_inplace
+    return s
 
 
 def with_atomicity(steps, at_idx, label):
@@ -109,11 +117,21 @@ def with_atomicity(steps, at_idx, label):
 def rollback_verifies(label):
     """Post-rollback assertions, both directions: pre-checkpoint state
     survives (files present+intact, ticker alive+consistent);
-    post-checkpoint state is gone (files absent, ticker dead)."""
+    post-checkpoint state is gone (files absent, ticker dead). The ticker
+    expectations are mode-conditional (Phase 37): alive/dead name the
+    VM-RESTORE envelope (RAM rewinds with the fs); under an IN-PLACE
+    rollback the guest driver resolves expect_inplace — survived: the
+    pre-checkpoint ticker LIVES, its log rewound to the checkpoint prefix
+    (first line "0" or empty) and growing again, its counter's skip past
+    the prefix recorded in vals as the continuity signature; orphaned: the
+    post-checkpoint ticker LIVES (continuity is the in-place promise) but
+    its log was deleted (absent, or reborn on the next tick with a first
+    line past 0). The coverage expectations are mode-independent: the fs
+    IS rewound on both arms."""
     return [coverage_verify(f"{label}-pre", "present"),
             coverage_verify(f"{label}-post", "absent"),
-            ticker_verify(f"{label}-pre", "alive"),
-            ticker_verify(f"{label}-post", "dead")]
+            ticker_verify(f"{label}-pre", "alive", expect_inplace="survived"),
+            ticker_verify(f"{label}-post", "dead", expect_inplace="orphaned")]
 
 
 def annotate_linear(steps, n_checkpoints=5):

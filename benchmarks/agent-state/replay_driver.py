@@ -93,6 +93,12 @@ class Driver:
         # Phase 30: the in-place rollback's manifest accumulator (RBCHUNK
         # lines ahead of the GO; a bare "rb" token applies them).
         self._rb_chunks = []
+        # Phase 37: the last rollback's MODE, re-pinned from every rollback
+        # GO's lineage token (lin:inplaceN vs lin:restoreN) — a VM restore
+        # rewinds this driver's memory, so the mode can only ever ride the
+        # GO that follows the rollback. Ticker probes resolve their
+        # expect_inplace against it.
+        self._rb_inplace = False
         self.log_rows = []
         self.verb_seq = 0
         self.probe_fds = {}
@@ -267,6 +273,10 @@ class Driver:
                             res["fork_len"] = int(tok.split(":")[1])
                         elif tok.startswith("lin:"):
                             res["lineage"] = tok.split(":", 1)[1]
+                            # lin:inplaceN vs lin:restoreN — the rollback's
+                            # mode (Phase 37; ticker probes resolve on it)
+                            self._rb_inplace = res["lineage"].startswith(
+                                "inplace")
                         elif tok == "rb":
                             # Phase 30: the block arm's IN-PLACE rollback —
                             # apply the accumulated RBCHUNK manifest through
@@ -712,12 +722,33 @@ class Driver:
         return 0
 
     def probe_ticker_verify(self, s):
-        """expect=alive: process present AND log present, sequential from 0,
-        and still growing (a live writer to a detached inode — fs rolled
-        back under a surviving process — shows as present-but-static; a
-        counter jump shows the process outlived the state).
-        expect=dead: process gone AND log gone."""
-        tag, expect = s["tag"], s["expect"]
+        """Two rollback envelopes, one probe. VM-RESTORE (lin:restoreN — the
+        guest's RAM rewinds to the checkpoint instant):
+          expect=alive: process present AND log present, sequential from 0,
+            and still growing (a live writer to a detached inode — fs rolled
+            back under a surviving process — shows as present-but-static; a
+            counter jump shows the process outlived the state).
+          expect=dead: process gone AND log gone.
+        IN-PLACE (lin:inplaceN — Phase 37; the VM and every process ride
+        through, only the fs rewinds): annotate emits expect_inplace for
+        the reset shape's rollback verifies, resolved here against the
+        rollback's mode:
+          survived (pre-checkpoint ticker): the process LIVES and its log
+            is back, rewound to the checkpoint-time prefix — first line
+            "0" (or empty: the checkpoint can catch the log before the
+            first tick), still growing (the per-echo `>>` re-opens the
+            restored file). seq is NOT asserted: the process's counter
+            continues from where it had got to — the skip past the prefix
+            (recorded in vals) IS the continuity signature.
+          orphaned (post-checkpoint ticker): the process LIVES (continuity
+            is the in-place promise) but its log was deleted by the
+            rollback — absent, or reborn on the next tick with a first
+            line past 0 (the live counter; a seq-from-0 log would mean the
+            delete never happened)."""
+        tag = s["tag"]
+        expect = s["expect"]
+        if self._rb_inplace and s.get("expect_inplace"):
+            expect = s["expect_inplace"]
         log = f"/tmp/agentstate-ticker-{tag}.log"
         proc = subprocess.run(
             ["pgrep", "-f", f"[a]gentstate-ticker-{tag}[.]log"],
@@ -726,17 +757,24 @@ class Driver:
         lines = p.read_text().splitlines() if p.exists() else None
         seq = lines is not None and lines == [str(i) for i in range(len(lines))]
         growing = None
-        if expect == "alive" and proc and lines is not None:
+        if expect in ("alive", "survived") and proc and lines is not None:
             n0 = len(lines)
             time.sleep(1.2)
             growing = len(p.read_text().splitlines()) > n0
         if expect == "alive":
             ok = proc and lines is not None and seq and bool(growing)
-        else:
+        elif expect == "survived":
+            ok = (proc and lines is not None
+                  and (not lines or lines[0] == "0") and bool(growing))
+        elif expect == "orphaned":
+            ok = proc and (lines is None or not lines or lines[0] != "0")
+        else:  # dead
             ok = (not proc) and lines is None
         # the actual values pin the failure mechanism (a duplicated tick
         # [.., k, k] = an in-flight write applied on both sides of the
-        # restore; a gap [.., k, k+2] = the fs behind the process)
+        # restore; a gap [.., k, k+2] = the fs behind the process; an
+        # in-place survivor's [0, .., k<m] continuation = the counter
+        # outliving its log's rewind)
         vals = None if lines is None else ",".join(
             lines[:3] + (["…", lines[-1]] if len(lines) > 4 else lines[3:]))
         self._cov_emit("ticker-verify", tag, expect=expect, proc=proc,

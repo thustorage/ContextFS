@@ -52,6 +52,23 @@ fi
 # editing guest-init.sh alone never triggered a re-pack)
 cp "$REPO/benchmarks/agent-state/replay_driver.py" "$OUT/rootfs/opt/agentstate/"
 cp "$REPO/benchmarks/agent-state/guest-init.sh" "$OUT/rootfs/opt/agentstate/"
+# same lesson for the ANNOTATED steps: they were baked only at inject time,
+# so an annotate.py (or frozen-trajectory) edit silently rode the old steps
+# (20-F3's stale-trajectory cell failure). Re-annotate when either source is
+# newer than the baked copy; the rbapply rebuild below forces the re-pack.
+for shape in linear fanout reset; do
+  src="$REPO/benchmarks/trajectory-gen/frozen/$IID.steps.jsonl"
+  dst="$OUT/rootfs/opt/agentstate/steps-$shape.jsonl"
+  if [ "$REPO/benchmarks/agent-state/annotate.py" -nt "$dst" ] \
+     || [ "$src" -nt "$dst" ]; then
+    echo "[fc-fixture] re-annotating $shape steps for $IID"
+    ann=$(mktemp -d)
+    python3 "$REPO/benchmarks/agent-state/annotate.py" \
+      "$src" --shape "$shape" --out-dir "$ann" >/dev/null
+    cp "$ann/annotated.jsonl" "$dst"
+    rm -rf "$ann"
+  fi
+done
 # the compiled rollback-apply helper (static; the driver prefers it over its
 # python apply when present — Phase 34, the §4w lever)
 gcc -static -O2 -Wall -Wextra -o "$OUT/rootfs/opt/agentstate/rbapply" \

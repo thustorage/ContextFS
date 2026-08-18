@@ -418,6 +418,8 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
                 "dead_slots": h.dead_slots,
                 "bytes": h.bytes,
                 "wall_ms": h.wall_ms,
+                "copy_ms": h.copy_ms,
+                "apply_ms": h.apply_ms,
             })),
         })
         .to_string())

@@ -11,7 +11,12 @@
 #
 # /init layout (s2-block-initrd.sh skeleton + the overlay pair):
 #   /robase             RO ext4 from /dev/vda (the content-keyed base image)
-#   /rwupper            RW ext4 from /dev/vdb (the per-VM upper image)
+#   /rwupper            RW ext4 from /dev/vdb (the per-VM upper image),
+#                       move-mounted to /newroot/mnt/rwupper before
+#                       switch_root so the driver's freeze-point verbs can
+#                       FIFREEZE the upper sb (Phase 34: the host-side
+#                       harvest reads home blocks; a bare sync never
+#                       checkpoints jbd2)
 #   /newroot            overlayfs over (robase, /rwupper/upper, /rwupper/work)
 #   /newroot/mnt/agentvfs  the virtio-fs control plane, mounted READ-ONLY
 # Writability + overlay probes guard against busybox mount's silent
@@ -74,6 +79,19 @@ if ! touch /newroot/.p25rw 2>/dev/null; then echo "ASRUN_FATAL: overlay root is 
 # control plane would be invisible to it).
 mkdir -p /newroot/mnt/agentvfs
 mount -t virtiofs -o ro agentvfs /newroot/mnt/agentvfs || echo "ASRUN_FATAL: side virtiofs mount failed"
+# Phase 34: keep the upper reachable in the final namespace. The block
+# arm's harvest reads the paused upper's ext4 HOME BLOCKS host-side
+# (debugfs, no journal replay) and a guest sync does not checkpoint jbd2
+# (fs/jbd2/journal.c: checkpoints fire on unmount / freeze / log-space
+# pressure only), so directory/inode blocks can stay stale on the image
+# for seconds — the harvest then sees a torn upper (live files as "dead
+# slots", recent subtrees absent, stale content). The driver's
+# freeze-point verbs (FIFREEZE via /mnt/rwupper, thawed on the GO) force
+# the full checkpoint — the LVM-snapshot contract for reading the device
+# directly. The dir lands in the upper (like /mnt/agentvfs) and the
+# oracles prune ./mnt wholesale.
+mkdir -p /newroot/mnt/rwupper
+mount -o move /rwupper /newroot/mnt/rwupper || echo "ASRUN_FATAL: upper move-mount failed"
 # /dev rides into the guest as real devtmpfs (the base image's /dev carries
 # flattened device nodes as regular files) — same rule as the virtiofs flow.
 mkdir -p /newroot/dev

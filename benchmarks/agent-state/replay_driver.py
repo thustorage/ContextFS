@@ -42,6 +42,7 @@ restores on every arm).
 import argparse
 import base64
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -73,7 +74,22 @@ class Driver:
             cmdline = Path("/proc/cmdline").read_text()
         except OSError:
             cmdline = ""
+        self._cmdline = cmdline
         self.block_sync = "asblocksync=1" in cmdline
+        # Phase 34 freeze-point verbs (block arm): the checkpoint/tail
+        # harvest reads the paused upper's ext4 HOME BLOCKS host-side
+        # (debugfs — no journal replay). A guest sync COMMITS journal
+        # transactions but does not CHECKPOINT them (jbd2 checkpoints on
+        # unmount / freeze / journal-space pressure only — fs/jbd2/
+        # journal.c), and blocks re-dirtied by the dig's constant appenders
+        # (the ticker, exec.log) are pinned away from home writeback — so
+        # the harvested image can be seconds-stale in patches (live files
+        # stat as unallocated "dead slots"; whole recent subtrees absent;
+        # stale content). ext4_freeze (FIFREEZE → jbd2_journal_flush) is
+        # the LVM-snapshot contract for exactly this reader: sync + flush
+        # + full checkpoint → home blocks == the fs state. The upper mount
+        # rides into the guest root at _UPPER_MOUNT (block-overlay initrd).
+        self._upper_frozen_fd = None
         # Phase 30: the in-place rollback's manifest accumulator (RBCHUNK
         # lines ahead of the GO; a bare "rb" token applies them).
         self._rb_chunks = []
@@ -129,6 +145,29 @@ class Driver:
         except OSError:
             pass
 
+    # Phase 34 freeze-point helpers (the wait_go comment above has the why).
+    _FIFREEZE = 0xC0045877
+    _FITHAW = 0xC0045878
+    _UPPER_MOUNT = "/mnt/rwupper"
+
+    def _freeze_upper(self):
+        fd = os.open(self._UPPER_MOUNT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.ioctl(fd, self._FIFREEZE)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    def _thaw_upper(self):
+        fd, self._upper_frozen_fd = self._upper_frozen_fd, None
+        if fd is None:
+            return
+        try:
+            fcntl.ioctl(fd, self._FITHAW)
+        finally:
+            os.close(fd)
+
     def wait_go(self, verb, extra):
         # Phase 25/26 block-hybrid: the block arm's checkpoint harvest reads
         # the paused VM's upper image host-side. On the guest kernel
@@ -144,8 +183,23 @@ class Driver:
         # pre-checkpoint harvest must see the tail the trajectory wrote —
         # on the restore path the upper is discarded and the sync is a
         # harmless no-op.
+        # Phase 34: sync is NOT enough for a host-side reader — it commits
+        # journal transactions without checkpointing them (jbd2 checkpoints
+        # on unmount/freeze/space-pressure only), and the dig's constant
+        # appenders keep re-dirtying the same dir/inode blocks so their
+        # home copies stay seconds-stale: the harvest then reads a torn
+        # upper (live files as dead slots, recent subtrees absent, stale
+        # content). The sync point is upgraded to a FREEZE point:
+        # FIFREEZE the upper sb (sync implied by freeze_super) and thaw on
+        # the GO.
         if self.block_sync and verb in ("checkpoint", "fork", "rollback"):
             os.sync()
+            # Phase 34: then FREEZE the upper sb — the sync commits journal
+            # transactions but leaves home blocks stale; the freeze forces
+            # the full checkpoint the host-side harvest requires. A failure
+            # is loud: a stale harvest is a wrong-state bug, never silent.
+            # Thawed on the GO (before any rollback apply).
+            self._upper_frozen_fd = self._freeze_upper()
         self.verb_seq += 1
         seq = self.verb_seq
         if self.transport == "serial":
@@ -174,6 +228,15 @@ class Driver:
         print(f"ATVERB {seq} {verb} {json.dumps(payload)}", flush=True)
         t0 = time.time()
         buf = ""
+        try:
+            return self._wait_go_serial_loop(verb, seq, t0, buf)
+        finally:
+            # Any exit from the wait (GO, timeout, apply failure) must
+            # leave the upper writable — a forgotten freeze wedges the
+            # guest on its next write.
+            self._thaw_upper()
+
+    def _wait_go_serial_loop(self, verb, seq, t0, buf):
         while True:
             r, _, _ = select.select([sys.stdin], [], [], 0.5)
             if time.time() - t0 > 900:
@@ -191,6 +254,11 @@ class Driver:
                     self._rb_chunks.append(parts[1])
                     continue
                 if len(parts) >= 2 and parts[0] == "GO" and parts[1] == str(seq):
+                    # The freeze's job ended with the host's verb work;
+                    # thaw BEFORE any apply (the apply writes the upper).
+                    t_go = time.monotonic()
+                    self._thaw_upper()
+                    t_thawed = time.monotonic()
                     res = {"ok": True}
                     if len(parts) >= 3 and parts[2] != "-":
                         res["resume_step"] = int(parts[2])
@@ -207,6 +275,14 @@ class Driver:
                             res["rb_ops"] = self.apply_rb_manifest(
                                 "".join(self._rb_chunks))
                             self._rb_chunks = []
+                            # the apply window's guest-side split: GO receipt
+                            # → thaw → apply done (the host's apply_us window
+                            # additionally holds the driver's select wakeup
+                            # and the serial/fifo leg)
+                            print("RBAPPLY_T go_thaw_ms=%d thaw_apply_ms=%d"
+                                  % (int((t_thawed - t_go) * 1000),
+                                     int((time.monotonic() - t_thawed) * 1000)),
+                                  flush=True)
                     return res
 
     def apply_rb_manifest(self, b64):
@@ -223,8 +299,22 @@ class Driver:
         remain as the fallback when the pack is absent (fs arm, or a
         delete-only delta). Prints RBAPPLIED for the host's timing
         endpoint. Any failure raises: a half-applied rollback is a
-        wrong-state bug, never silent."""
-        lines = [l for l in base64.b64decode(b64).decode().splitlines()
+        wrong-state bug, never silent.
+
+        Phase 34 (the §4w lever, MEASURED): the compiled helper rbapply
+        (baked into the fixture at _RB_HELPER) applies the same manifest in
+        C. Verdict on the reset dig (guest-side RBAPPLY_SPLIT, c3's 424-op
+        rollback): python 11–17 ms vs C 10–19 ms — identical within noise;
+        the §4v "~3 ms/op python" figure was the serial-transport/poll
+        window, never the apply. Helper kept (landed + tested); the real
+        residual it exposed is the manifest's serial transport (~1.1 s of
+        RBCHUNK pacing+echo at 424 ops — the manifest-over-pack lever).
+        Absent helper → the python paths below, unchanged (older fixtures,
+        fs arm)."""
+        tsv = base64.b64decode(b64)
+        if self._rb_helper_ok():
+            return self._rb_apply_helper(tsv)
+        lines = [l for l in tsv.decode().splitlines()
                  if l.startswith("RB\t")]
         pack = None
         try:
@@ -232,14 +322,55 @@ class Driver:
                 pack = self._rb_pack_parse(fh.read())
         except FileNotFoundError:
             pack = None
+        t_apply0 = time.monotonic()
         if pack is not None:
             n = self._rb_apply_packed(lines, pack)
         else:
             n = self._rb_apply_percp(lines)
+        t_applied = time.monotonic()
         os.sync()
+        t_synced = time.monotonic()
+        # same split line the compiled helper prints (host timing endpoint
+        # stays RBAPPLIED; the split is the transport-free apply cost)
+        print(f"RBAPPLY_SPLIT apply_ms={int((t_applied - t_apply0) * 1000)}"
+              f" sync_ms={int((t_synced - t_applied) * 1000)}", flush=True)
         print(f"RBAPPLIED ops={n} pack={1 if pack is not None else 0}",
               flush=True)
         return n
+
+    _RB_HELPER = "/opt/agentstate/rbapply"
+
+    def _rb_helper_ok(self):
+        """The compiled helper when baked AND not A/B'd off (asrbapply=0)."""
+        if "asrbapply=0" in self._cmdline:
+            return False
+        return os.path.exists(self._RB_HELPER)
+
+    def _rb_apply_helper(self, tsv):
+        """Run the compiled helper: manifest on stdin, pack read by the
+        helper itself (it prints the RBAPPLIED endpoint line, re-printed
+        here verbatim so the host's watch keeps one shape)."""
+        proc = subprocess.run([self._RB_HELPER], input=tsv,
+                              capture_output=True)
+        out = proc.stdout.decode(errors="replace").strip()
+        err = proc.stderr.decode(errors="replace").strip()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"rbapply helper rc={proc.returncode}: {err[:2000]}")
+        # relay helper diagnostics (the RBAPPLY_SPLIT phase line) to the
+        # console so the guest.log keeps them
+        if err:
+            print(err, flush=True)
+        parts = out.split()
+        if (len(parts) != 3 or parts[0] != "RBAPPLIED"
+                or not parts[1].startswith("ops=")
+                or parts[2] not in ("pack=0", "pack=1")):
+            raise RuntimeError(f"rbapply helper bad output: {out!r}")
+        # which apply ran must be unambiguous in the record (the python and
+        # C paths print the same RBAPPLIED shape by design)
+        print(f"RBAPPLY helper=1", flush=True)
+        print(out, flush=True)
+        return int(parts[1][4:])
 
     def _rb_xsync(self, path, csv_text, follow=True):
         """Set exactly the op's xattr set: rewrite/add the given pairs and

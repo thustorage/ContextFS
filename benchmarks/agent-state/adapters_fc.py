@@ -678,10 +678,16 @@ class FcAgentvfsAdapter:
                          # Phase 19-S1 spike: probe-init marker for the
                          # block-image hash oracle initrd (env-gated)
                          + (" asprobe=1" if os.environ.get("AGENTVFS_FC_PROBE") else "")
-                         # Phase 25/26 block arm: sync-point checkpoints
-                         # (the driver os.sync()s before posting checkpoint/
-                         # fork verbs — the harvest reads the paused upper)
-                         + (" asblocksync=1" if self._block() else "")})
+                         # Phase 25/26 block arm: sync-point checkpoints —
+                         # Phase 34 upgrades the point to a FREEZE (the
+                         # driver FIFREEZEs the upper sb before posting:
+                         # a sync never checkpoints jbd2, so the harvest's
+                         # home-block reads could be seconds stale)
+                         + (" asblocksync=1" if self._block() else "")
+                         # Phase 34: asrbapply=0 A/Bs the compiled rollback
+                         # apply helper against the driver's python apply
+                         # (guest-side RBAPPLY_SPLIT lines on both paths)
+                         + (" asrbapply=0" if os.environ.get("AGENTVFS_FC_RBAPPLY") == "0" else "")})
         fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
         if self._dax():
             # the FC fork's DAX window: a shared-memory BAR carved into the
@@ -1154,6 +1160,7 @@ class FcAgentvfsAdapter:
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         tail_us = 0
+        tail_harvest = None
         if self._block():
             # The block arm's CAS lags the live upper: post-checkpoint
             # guest writes (the dirty tail — the reset dig edits right up
@@ -1165,6 +1172,7 @@ class FcAgentvfsAdapter:
             rep = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
             if not rep.get("root"):
                 raise RuntimeError(f"inplace pre-checkpoint failed: {rep}")
+            tail_harvest = rep.get("harvest")
             tail_us = (time.perf_counter() - t0) * 1e6
         rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
                                   {"root": root, "include_delta": True}) or "{}")
@@ -1195,6 +1203,9 @@ class FcAgentvfsAdapter:
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "tail_us": int(tail_us), "verb_us": int(t_verb),
             "apply_us": int(apply_us),
+            # Phase 34 tail breakdown: the tail checkpoint's harvest stage
+            # counters (copy/parse/apply; residual = commit+overhead)
+            **({"tail_harvest": tail_harvest} if tail_harvest else {}),
             "delta_ops": len(ops), "status": "ok",
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }

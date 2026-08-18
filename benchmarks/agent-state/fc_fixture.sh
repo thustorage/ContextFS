@@ -52,10 +52,15 @@ fi
 # editing guest-init.sh alone never triggered a re-pack)
 cp "$REPO/benchmarks/agent-state/replay_driver.py" "$OUT/rootfs/opt/agentstate/"
 cp "$REPO/benchmarks/agent-state/guest-init.sh" "$OUT/rootfs/opt/agentstate/"
+# the compiled rollback-apply helper (static; the driver prefers it over its
+# python apply when present — Phase 34, the §4w lever)
+gcc -static -O2 -Wall -Wextra -o "$OUT/rootfs/opt/agentstate/rbapply" \
+  "$REPO/benchmarks/agent-state/rbapply.c"
 
 # --- 2. RAFS pack -------------------------------------------------------------
 if [ ! -f "$OUT/boot.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot.rafs" ] \
-   || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot.rafs" ]; then
+   || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot.rafs" ] \
+   || [ "$OUT/rootfs/opt/agentstate/rbapply" -nt "$OUT/boot.rafs" ]; then
   echo "[fc-fixture] packing RAFS for $IID"
   mkdir -p "$OUT/blobs"
   "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot.rafs" -D "$OUT/blobs" "$OUT/rootfs"
@@ -67,7 +72,8 @@ fi
 # inherently 4 KiB-aligned in v6 — nydus-image forces aligned_chunk for v6.)
 if [ "$DAX" = "1" ]; then
   if [ ! -f "$OUT/boot-dax.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot-dax.rafs" ] \
-     || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot-dax.rafs" ]; then
+     || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot-dax.rafs" ] \
+     || [ "$OUT/rootfs/opt/agentstate/rbapply" -nt "$OUT/boot-dax.rafs" ]; then
     echo "[fc-fixture] packing DAX RAFS (uncompressed) for $IID"
     mkdir -p "$OUT/blobs-dax"
     "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot-dax.rafs" -D "$OUT/blobs-dax" \

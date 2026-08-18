@@ -24,12 +24,13 @@ use agentvfs::working_tree::{Entry, EntryKind};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: store_dump <store-root> [--branch <name>] [--list] [--stat <path>] [--orphans]\n\
+        "usage: store_dump <store-root> [--branch <name>] [--root <hex>] [--list] [--stat <path>] [--orphans]\n\
          \n\
          Opens the pack store at <store-root> and inspects committed state.\n\
          \n\
          Options:\n\
          \x20 --branch <name>  branch ref to read (default \"main\")\n\
+         \x20 --root <hex>     committed root hash to read directly (overrides --branch)\n\
          \x20 --list           print every tree entry (default when no action is given)\n\
          \x20 --stat <path>    print a single path's entry\n\
          \x20 --orphans        list objects unreachable from ALL refs (mark-walk\n\
@@ -178,6 +179,7 @@ fn main() -> ExitCode {
     let mut list = false;
     let mut stat_path: Option<String> = None;
     let mut want_orphans = false;
+    let mut root_hex: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -186,6 +188,9 @@ fn main() -> ExitCode {
             "--list" => list = true,
             "--stat" => stat_path = Some(args.next().unwrap_or_else(|| usage())),
             "--orphans" => want_orphans = true,
+            // Direct root-hash inspection (a checkpoint's committed root,
+            // e.g.) — no ref needed.
+            "--root" => root_hex = Some(args.next().unwrap_or_else(|| usage())),
             s if !s.starts_with('-') && store_root.is_none() => store_root = Some(s.to_string()),
             _ => usage(),
         }
@@ -208,18 +213,32 @@ fn main() -> ExitCode {
     };
 
     if list || stat_path.is_some() {
-        let root = match store.read_ref(&branch) {
-            Ok(Some(h)) => h,
-            Ok(None) => {
-                eprintln!("store_dump: branch '{branch}' not found");
-                return ExitCode::FAILURE;
-            }
-            Err(e) => {
-                eprintln!("store_dump: read ref '{branch}': {e}");
-                return ExitCode::FAILURE;
-            }
+        let root = match &root_hex {
+            Some(h) => match agentvfs::hash::hex_to_hash_strict(h) {
+                Some(r) => {
+                    println!("root={h}");
+                    r
+                }
+                None => {
+                    eprintln!("store_dump: --root '{h}' is not a 64-hex hash");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => match store.read_ref(&branch) {
+                Ok(Some(h)) => {
+                    println!("branch={} root={}", branch, hash_to_hex(&h));
+                    h
+                }
+                Ok(None) => {
+                    eprintln!("store_dump: branch '{branch}' not found");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("store_dump: read ref '{branch}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
         };
-        println!("branch={} root={}", branch, hash_to_hex(&root));
         let tree = match load_tree(&store, &root) {
             Ok(t) => t,
             Err(e) => {

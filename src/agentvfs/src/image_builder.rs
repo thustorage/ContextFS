@@ -166,6 +166,7 @@ impl BlockShared {
             io::Error::new(e.kind(), format!("block: mkdir {}: {e}", uppers.display()))
         })?;
         let copy = uppers.join(format!(".copy-{}", std::process::id()));
+        let t_copy = std::time::Instant::now();
         sparse_copy(&live, &copy).map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -176,6 +177,7 @@ impl BlockShared {
                 ),
             )
         })?;
+        let copy_ms = t_copy.elapsed().as_millis() as u64;
         // Harvest the COPY: it is the artifact the state triple keeps, so
         // it is exactly what must be parsed.
         let work = dir.join(".harvest-work");
@@ -189,8 +191,11 @@ impl BlockShared {
         std::fs::create_dir_all(&work)?;
         let harvest = upper_harvest::parse_upper(&copy, UPPER_DIR, &work)
             .map_err(|e| io::Error::new(e.kind(), format!("block: parse upper: {e}")))?;
+        let t_apply = std::time::Instant::now();
         let mut stats = upper_harvest::apply(&harvest, ctx, wt, store, table)
             .map_err(|e| io::Error::new(e.kind(), format!("block: apply: {e}")))?;
+        stats.apply_ms = t_apply.elapsed().as_millis() as u64;
+        stats.copy_ms = copy_ms;
         stats.wall_ms += harvest.wall.as_millis() as u64;
         let mut pending = self.pending_copy.lock().expect("pending_copy poisoned");
         *pending = Some(copy);

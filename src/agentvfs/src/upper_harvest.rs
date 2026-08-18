@@ -963,6 +963,11 @@ pub struct HarvestStats {
     pub dead_slots: u64,
     pub bytes: u64,
     pub wall_ms: u64,
+    /// Phase 34 tail-cost breakdown: the sparse copy of the live upper and
+    /// the CAS state-merge apply (parse is `wall_ms`; the verb residual
+    /// after all three is serialize+ref+finish).
+    pub copy_ms: u64,
+    pub apply_ms: u64,
 }
 
 /// Content hash for a harvested file, chunked exactly like the fs-arm

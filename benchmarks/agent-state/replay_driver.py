@@ -40,11 +40,13 @@ json line per step also goes to stderr (the only channel that survives
 restores on every arm).
 """
 import argparse
+import base64
 import csv
 import hashlib
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -72,6 +74,9 @@ class Driver:
         except OSError:
             cmdline = ""
         self.block_sync = "asblocksync=1" in cmdline
+        # Phase 30: the in-place rollback's manifest accumulator (RBCHUNK
+        # lines ahead of the GO; a bare "rb" token applies them).
+        self._rb_chunks = []
         self.log_rows = []
         self.verb_seq = 0
         self.probe_fds = {}
@@ -135,7 +140,11 @@ class Driver:
         # posting so the harvested CAS state is exactly the
         # trajectory-visible state. Marker-gated on the asblocksync=1
         # cmdline flag — fs-arm behavior is byte-identical without it.
-        if self.block_sync and verb in ("checkpoint", "fork"):
+        # rollback is a sync-point too (Phase 30): the in-place rollback's
+        # pre-checkpoint harvest must see the tail the trajectory wrote —
+        # on the restore path the upper is discarded and the sync is a
+        # harmless no-op.
+        if self.block_sync and verb in ("checkpoint", "fork", "rollback"):
             os.sync()
         self.verb_seq += 1
         seq = self.verb_seq
@@ -157,7 +166,10 @@ class Driver:
 
     def _wait_go_serial(self, verb, extra, seq):
         """Guest-side protocol: ATVERB out on the serial console, GO lines
-        back from the host FIFO ("GO <seq> [resume_step|-]")."""
+        back from the host FIFO ("GO <seq> [resume_step|-]"). The rollback
+        manifest rides RBCHUNK lines AHEAD of the GO (the tty canonical
+        line limit ~4095 B makes a single-line token unsafe at dig-sized
+        deltas); a bare "rb" token on the GO line triggers the apply."""
         payload = {"seq": seq, "verb": verb, **extra, "pc": self.pc}
         print(f"ATVERB {seq} {verb} {json.dumps(payload)}", flush=True)
         t0 = time.time()
@@ -175,6 +187,9 @@ class Driver:
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
                 parts = line.strip().split()
+                if len(parts) == 2 and parts[0] == "RBCHUNK":
+                    self._rb_chunks.append(parts[1])
+                    continue
                 if len(parts) >= 2 and parts[0] == "GO" and parts[1] == str(seq):
                     res = {"ok": True}
                     if len(parts) >= 3 and parts[2] != "-":
@@ -184,7 +199,72 @@ class Driver:
                             res["fork_len"] = int(tok.split(":")[1])
                         elif tok.startswith("lin:"):
                             res["lineage"] = tok.split(":", 1)[1]
+                        elif tok == "rb":
+                            # Phase 30: the block arm's IN-PLACE rollback —
+                            # apply the accumulated RBCHUNK manifest through
+                            # the overlay mount BEFORE the resume jump
+                            # (kernel-coherent, no VM restore envelope).
+                            res["rb_ops"] = self.apply_rb_manifest(
+                                "".join(self._rb_chunks))
+                            self._rb_chunks = []
                     return res
+
+    def _rb_xsync(self, path, csv_text, follow=True):
+        """Set exactly the op's xattr set: rewrite/add the given pairs and
+        remove user.* leftovers a bare copy would leave behind (the
+        lossless-stamp half of the manifest)."""
+        keep = set()
+        for kv in filter(None, csv_text.split(",")):
+            name, hexv = kv.split("=", 1)
+            os.setxattr(path, name, bytes.fromhex(hexv), follow_symlinks=follow)
+            keep.add(name)
+        for name in os.listxattr(path, follow_symlinks=follow):
+            if name.startswith("user.") and name not in keep:
+                os.removexattr(path, name, follow_symlinks=follow)
+
+    def apply_rb_manifest(self, b64):
+        """Phase 30: replay the rollback's tree_delta ops through the live
+        fs. The block arm's side-mounted control plane (/mnt/agentvfs, RO)
+        serves the rolled-back tree — content and symlink targets read from
+        it; every write a plain syscall (kernel-coherent — no page-cache
+        games, no host-side ext4 surgery). Prints RBAPPLIED for the host's
+        timing endpoint. Any failure raises: a half-applied rollback is a
+        wrong-state bug, never silent."""
+        cp = Path("/mnt/agentvfs")
+        n = 0
+        for line in base64.b64decode(b64).decode().splitlines():
+            if not line.startswith("RB\t"):
+                continue
+            f = line.split("\t")
+            op, rel = f[1], f[2]
+            src = cp / rel.lstrip("/")
+            dst = Path("/") / rel.lstrip("/")
+            if op == "delete":
+                if os.path.islink(dst) or dst.is_file():
+                    dst.unlink()
+                elif dst.is_dir():
+                    shutil.rmtree(dst)
+            elif op == "mkdir":
+                dst.mkdir(parents=True, exist_ok=True)
+                os.chmod(dst, int(f[3], 8))
+                os.chown(dst, int(f[4]), int(f[5]))
+                self._rb_xsync(dst, f[6] if len(f) > 6 else "")
+            elif op == "file":
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                self._rb_xsync(dst, f[3] if len(f) > 3 else "")
+            elif op == "symlink":
+                if os.path.lexists(dst):
+                    dst.unlink()
+                os.symlink(os.readlink(src), dst)
+                os.lchown(dst, int(f[3]), int(f[4]))
+                self._rb_xsync(dst, f[5] if len(f) > 5 else "", follow=False)
+            else:
+                raise RuntimeError(f"rb apply: unknown op {op!r}")
+            n += 1
+        os.sync()
+        print(f"RBAPPLIED ops={n}", flush=True)
+        return n
 
     def step_think(self, s):
         time.sleep(min(s["seconds"], self.think_cap))

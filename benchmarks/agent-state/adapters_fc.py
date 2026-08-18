@@ -69,6 +69,28 @@ from pathlib import Path
 
 from adapters_git import wait_done_timeout_s
 
+import base64
+
+
+def _rb_tsv(ops):
+    """The rollback manifest's TSV wire form (the driver's rb: token —
+    same shape the p31 spike's emitter produces; RB_APPLY/RB_END brackets
+    are the fifo protocol's, not needed inside the token)."""
+    def xcsv(o):
+        return ",".join(f"{n}={v}" for n, v in o.get("xattrs", []))
+    lines = []
+    for o in ops:
+        op, p = o["op"], o["path"]
+        if op == "delete":
+            lines.append(f"RB\tdelete\t{p}")
+        elif op == "mkdir":
+            lines.append(f"RB\tmkdir\t{p}\t{o['mode']:o}\t{o['uid']}\t{o['gid']}\t{xcsv(o)}")
+        elif op == "file":
+            lines.append(f"RB\tfile\t{p}\t{xcsv(o)}")
+        elif op == "symlink":
+            lines.append(f"RB\tsymlink\t{p}\t{o['uid']}\t{o['gid']}\t{xcsv(o)}")
+    return "\n".join(lines) + "\n"
+
 FC = os.environ.get(
     "AGENTVFS_FC_BIN",
     "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker")
@@ -974,6 +996,8 @@ class FcAgentvfsAdapter:
     def _rollback(self, label, extra):
         if self.restore_mode == "file":
             return self._rollback_file(label, extra)
+        if self._rollback_inplace_enabled():
+            return self._rollback_inplace(label, extra)
         root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         manifest = self.ckpt_manifest[label]
@@ -1039,6 +1063,84 @@ class FcAgentvfsAdapter:
         if block_rebind is not None:
             m["block_rebind"] = block_rebind
         return m
+
+    @staticmethod
+    def _rollback_inplace_enabled():
+        """Phase 30: AGENTVFS_FC_ROLLBACK=inplace — fs time-travel with
+        process continuity instead of the VM restore envelope."""
+        return os.environ.get("AGENTVFS_FC_ROLLBACK") == "inplace"
+
+    def _rollback_inplace(self, label, extra):
+        """In-place rollback: the VM keeps running. Pause, CAS rollback
+        (include_delta — the verb computes the replay manifest in memory),
+        resume, then GO with the resume_step and, on the block arm, the
+        base64 TSV manifest the driver replays through its own overlay
+        (kernel-coherent; the fs arm needs no replay — its virtiofs root
+        serves the swapped tree directly). Probe fds and the driver's
+        process state ride through (the Gate-5 envelope the probe code was
+        written for). The timing endpoint is the driver's RBAPPLIED marker
+        on the block arm, the GO write on the fs arm."""
+        root = self.ckpt_root[label]
+        seq = extra["seq"]
+        t0 = time.perf_counter()
+        self.fc("PATCH", "/vm", {"state": "Paused"})
+        tail_us = 0
+        if self._block():
+            # The block arm's CAS lags the live upper: post-checkpoint
+            # guest writes (the dirty tail — the reset dig edits right up
+            # to the rollback boundary) are invisible to the CAS delta.
+            # The restore path discards them with the rebound upper; the
+            # in-place apply must SEE them to undo them — checkpoint first
+            # (materialize the tail), then roll back. The fs arm's CAS is
+            # op-synchronous: no tail, no pre-checkpoint.
+            rep = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+            if not rep.get("root"):
+                raise RuntimeError(f"inplace pre-checkpoint failed: {rep}")
+            tail_us = (time.perf_counter() - t0) * 1e6
+        rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
+                                  {"root": root, "include_delta": True}) or "{}")
+        ops = (rep.get("delta") or {}).get("ops")
+        if rep.get("head") != root or ops is None:
+            raise RuntimeError(f"inplace rollback verb failed: {rep}")
+        t_verb = (time.perf_counter() - t0) * 1e6
+        self.fc("PATCH", "/vm", {"state": "Resumed"})
+        rb_ready = False
+        if self._block():
+            b64 = base64.b64encode(_rb_tsv(ops).encode()).decode()
+            # Chunked + paced ahead of the GO: the guest tty's canonical
+            # line cap (~4095 B) and input queue make a single-line token
+            # unsafe at dig-sized deltas; the driver accumulates RBCHUNK
+            # lines and the GO's bare "rb" token applies them.
+            for i in range(0, len(b64), 3000):
+                os.write(self.fifo_fd, f"RBCHUNK {b64[i:i+3000]}\n".encode())
+                time.sleep(0.008)
+            rb_ready = True
+        resume = extra.get("resume_step")
+        self._restore_n = getattr(self, "_restore_n", 0) + 1
+        os.write(self.fifo_fd,
+                 f"GO {seq} {resume if resume is not None else '-'}"
+                 f" lin:restore{self._restore_n}{' rb' if rb_ready else ''}\n".encode())
+        apply_us = self._wait_rb_applied() if self._block() else 0
+        return {
+            "verb": "rollback", "label": label, "inplace": True,
+            "latency_us": int((time.perf_counter() - t0) * 1e6),
+            "tail_us": int(tail_us), "verb_us": int(t_verb),
+            "apply_us": int(apply_us),
+            "delta_ops": len(ops), "status": "ok",
+            "store_bytes_delta": 0, "rss_bytes_delta": 0,
+        }
+
+    def _wait_rb_applied(self, timeout_s=180):
+        """Honest timing endpoint: the driver's RBAPPLIED marker in
+        guest.log (counted — earlier rollbacks' markers are baseline)."""
+        log = self.sandbox / "guest.log"
+        have = log.read_text(errors="replace").count("RBAPPLIED")
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < timeout_s:
+            time.sleep(0.05)
+            if log.read_text(errors="replace").count("RBAPPLIED") > have:
+                return (time.perf_counter() - t0) * 1e6
+        raise TimeoutError("RBAPPLIED never appeared in guest.log")
 
     def _rollback_file(self, label, extra):
         """Pre-opt eager path (AGENTVFS_FC_RESTORE=file): fresh daemon+FC

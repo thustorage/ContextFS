@@ -470,8 +470,13 @@ pub fn agentvfs_api_tree_delta(
     let from = agentvfs_parse_root(from)?;
     let to = agentvfs_parse_root(to)?;
     with_agentvfs_root(fs, |vfs| {
-        let ops = agentvfs::tree_delta::tree_delta(vfs.object_store(), &from, &to)
-            .map_err(agentvfs_io_error)?;
+        let ops = agentvfs::tree_delta::tree_delta_with_base(
+            vfs.object_store(),
+            &from,
+            &to,
+            &mut |p| vfs.base_probe(p),
+        )
+        .map_err(agentvfs_io_error)?;
         serde_json::to_string(&serde_json::json!({ "ops": ops }))
             .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
     })

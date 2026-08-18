@@ -2334,9 +2334,10 @@ impl AgentVfs {
     }
 
     /// Rollback with the replay manifest: same swap as `rollback`, plus the
-    /// `tree_delta` op list from the pre-swap visible tree to the target's
-    /// — computed IN MEMORY (both maps ride the live WorkingTree; the only
-    /// store walk is the rebuild the rollback pays anyway). The block arm's
+    /// `tree_delta` op list from the pre-swap effective tree to the
+    /// target's — computed IN MEMORY apart from the rebuild the rollback
+    /// pays anyway (both maps ride the live WorkingTree; base paths are
+    /// probed against the RAFS image, `base_probe`). The block arm's
     /// in-place live rollback (Gate-5-style): the guest replays these ops
     /// through its own overlay mount instead of suffering the VM restore
     /// envelope. An uncommitted delta at call time is part of `before` —
@@ -2344,10 +2345,35 @@ impl AgentVfs {
     pub fn rollback_with_delta(&self, root: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
         let control = self.control_lock();
         let branch = control.branch.clone();
-        let before = crate::tree_delta::visible_map(&self.wt);
+        let before = crate::tree_delta::overlay_map(&self.wt);
         self.swap_tree(root, Some(&branch))?;
-        let after = crate::tree_delta::visible_map(&self.wt);
-        crate::tree_delta::delta_of(&before, &after)
+        let after = crate::tree_delta::overlay_map(&self.wt);
+        crate::tree_delta::delta_of(self.store.as_ref(), &before, &after, &mut |p| {
+            self.base_probe(p)
+        })
+    }
+
+    /// The tree_delta base probe: the RAFS entry's meta at a tree path, or
+    /// None when the image does not provide it. uid/gid mirror
+    /// `base_stat`'s explicit-uidgid rule. pub for the vendored control
+    /// plane's tree-delta verb (same semantics as `rollback_with_delta`).
+    pub fn base_probe(&self, path: &[u8]) -> io::Result<Option<crate::tree_delta::BaseMeta>> {
+        let ino = match self.rafs_ino_at(path) {
+            Ok(i) => i,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let inode = map_rafs!(self.sb.get_inode(ino, false))?;
+        let mut attr = inode.get_attr();
+        if !self.sb.meta.explicit_uidgid() {
+            attr.uid = self.i_uid;
+            attr.gid = self.i_gid;
+        }
+        Ok(Some(crate::tree_delta::BaseMeta {
+            mode: attr.mode,
+            uid: attr.uid,
+            gid: attr.gid,
+        }))
     }
 
     /// Branch-create: a new ref `name` pointing at `from` (default: the

@@ -212,3 +212,134 @@ fn delta_non_utf8_is_loud() {
     let e = tree_delta(&store, &ra, &rb).expect_err("non-UTF-8 must refuse");
     assert!(format!("{e}").contains("UTF-8"), "{e}");
 }
+
+/// The base-aware rule: a path live in the SOURCE overlay but absent from
+/// the TARGET's restores the BASE entry when the base provides it (never
+/// a delete); a target-side tombstone over a base path is a delete; the
+/// None probe degrades to the delta-only oracle form.
+#[test]
+fn delta_base_aware_restore_and_hide() {
+    use agentvfs::tree_delta::{delta_of, overlay_map, tree_delta_with_base, BaseMeta};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ObjectStore::new_pack(&tmp.path().join("store"));
+    store.init_layout().unwrap();
+    let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
+    // A touched /bf (overlay entry, v2 content); B never did (no entry).
+    std::fs::write(da.join("bf"), b"edited\n").unwrap();
+    let ra = commit(&store, &da, |_| ());
+    let rb = commit(&store, &db, |_| ());
+    let tomb = commit(&store, &db, |wt| {
+        wt.upsert(
+            b"/bf",
+            Entry {
+                kind: EntryKind::Deleted,
+                hash: ZERO_HASH,
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
+    });
+    let probe = &mut |p: &[u8]| -> std::io::Result<Option<BaseMeta>> {
+        Ok(if p == b"/bf" {
+            Some(BaseMeta {
+                mode: 0o100644,
+                uid: 5,
+                gid: 6,
+            })
+        } else {
+            None
+        })
+    };
+    // base provides /bf: A->B restores the BASE entry (mode/uid/gid from
+    // the probe), it is NOT a delete.
+    let ops = tree_delta_with_base(&store, &ra, &rb, probe).expect("base-aware delta");
+    let [DeltaOp::File { path, mode, uid, gid, xattrs }] = ops.as_slice() else {
+        panic!("want exactly one File op, got {ops:?}");
+    };
+    assert_eq!((path.as_str(), *mode, *uid, *gid), ("/bf", 0o644, 5, 6));
+    assert!(xattrs.is_empty(), "base-restore carries no xattr payload");
+    // the same pair under the None probe (tree_delta) is the oracle form:
+    // a plain delete (verdict-equivalent for same-base comparisons).
+    assert_eq!(
+        sig(&tree_delta(&store, &ra, &rb).expect("delta-only")),
+        vec![("delete", "/bf", None)]
+    );
+    // a target-side tombstone over the base path is a delete either way.
+    let ops = tree_delta_with_base(&store, &ra, &tomb, probe).expect("tombstone delta");
+    assert_eq!(sig(&ops), vec![("delete", "/bf", None)], "ops: {ops:?}");
+    // B->A: /bf live at the target replays the overlay entry (probe-free).
+    let ops = tree_delta_with_base(&store, &rb, &ra, probe).expect("inverse");
+    assert_eq!(sig(&ops), vec![("file", "/bf", Some(0o644))], "ops: {ops:?}");
+    // overlay_map keeps tombstones (the rule's input).
+    let wt = agentvfs::working_tree::WorkingTree::new();
+    agentvfs::tree_serialize::rebuild_working_tree(&tomb, &store, &wt).expect("rebuild");
+    let m = overlay_map(&wt);
+    assert_eq!(m.get(b"/bf".as_slice()).map(|e| e.kind), Some(EntryKind::Deleted));
+    let _ = delta_of; // referenced via tree_delta_with_base above
+}
+
+/// xattrs: compared IDENTITY-FREE (an inode-id re-mint is not a change),
+/// carried on the create ops as (name, hex), with the reserved agentvfs.*
+/// names filtered out of the payload.
+#[test]
+fn delta_xattrs_identity_free_and_carried() {
+    use agentvfs::attrs::{write_attrs_block, AttrsBlock};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ObjectStore::new_pack(&tmp.path().join("store"));
+    store.init_layout().unwrap();
+    let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(da.join("f"), b"same content\n").unwrap();
+    std::fs::write(db.join("f"), b"same content\n").unwrap();
+
+    let put_attrs = |pairs: Vec<(&[u8], &[u8])>, id_byte: u8| {
+        write_attrs_block(
+            &store,
+            &AttrsBlock {
+                xattrs: pairs
+                    .into_iter()
+                    .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                    .collect(),
+                device: None,
+                inode_id: Some(agentvfs::hash::Hash([id_byte; 32])),
+            },
+        )
+        .expect("write attrs")
+    };
+    let with_attrs = |attrs: agentvfs::hash::Hash| {
+        move |wt: &WorkingTree| {
+            let e = wt.lookup(b"/f").expect("f ingested");
+            wt.upsert(b"/f", Entry { attrs: Some(attrs), ..e });
+        }
+    };
+    // A: user.x=v1 + a reserved agentvfs.* name (filtered everywhere);
+    // B: user.x=v2, fresh inode id; A2: A's filtered set with yet another id.
+    let a_id = put_attrs(vec![(b"user.x", b"v1"), (b"agentvfs.shared", b"")], 1);
+    let b_id = put_attrs(vec![(b"user.x", b"v2")], 2);
+    let a2_id = put_attrs(vec![(b"user.x", b"v1")], 3);
+    let ra = commit(&store, &da, with_attrs(a_id));
+    let rb = commit(&store, &db, with_attrs(b_id));
+    let ra2 = commit(&store, &da, with_attrs(a2_id));
+
+    // A -> B: the xattr changed — one File op carrying exactly (user.x, hex v2).
+    let ops = tree_delta(&store, &ra, &rb).expect("delta A->B");
+    let [DeltaOp::File { path, xattrs, .. }] = ops.as_slice() else {
+        panic!("want exactly one File op, got {ops:?}");
+    };
+    assert_eq!(path, "/f");
+    assert_eq!(
+        xattrs.as_slice(),
+        &[("user.x".to_string(), "7632".to_string())],
+        "v2 as hex, reserved names filtered"
+    );
+    // A -> A2: same guest-visible set under a different inode id — NO op.
+    assert!(
+        tree_delta(&store, &ra, &ra2).expect("delta A->A2").is_empty(),
+        "an inode-id re-mint is not a change"
+    );
+}

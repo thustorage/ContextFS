@@ -43,6 +43,59 @@ trap cleanup EXIT
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 now_ns() { date +%s%N; }
 
+# --- the sxattr helper (busybox has no setfattr; the apply's lossless
+# xattr sync — set the given set, remove user.* leftovers — and the
+# battery's xattr writes both ride it) -------------------------------------
+cat > "$OUT/sxattr.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/xattr.h>
+static int hv(int c){if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;if(c>='A'&&c<='F')return c-'A'+10;return -1;}
+static int unhex(const char*s,unsigned char*o,size_t cap){size_t n=strlen(s);if(n%2||n/2>cap)return -1;
+ for(size_t i=0;i<n/2;i++){int h=hv(s[2*i]),l=hv(s[2*i+1]);if(h<0||l<0)return -1;o[i]=(h<<4)|l;}return (int)(n/2);}
+static void tohex(const unsigned char*v,size_t n,char*o){const char*d="0123456789abcdef";
+ for(size_t i=0;i<n;i++){o[2*i]=d[v[i]>>4];o[2*i+1]=d[v[i]&15];}o[2*n]=0;}
+struct pair{char name[256];char hex[131072];};
+static int paircmp(const void*a,const void*b){return strcmp(((const struct pair*)a)->name,((const struct pair*)b)->name);}
+int main(int argc,char**argv){
+ if(argc==5&&!strcmp(argv[1],"set")){
+  unsigned char buf[65536];int n=unhex(argv[4],buf,sizeof buf);
+  if(n<0){fprintf(stderr,"sxattr: bad hex value\n");return 64;}
+  if(lsetxattr(argv[2],argv[3],buf,n,0)){perror("lsetxattr");return 1;}
+  return 0;}
+ if(argc==3&&!strcmp(argv[1],"list")){
+  static char names[65536];ssize_t nn=llistxattr(argv[2],names,sizeof names);
+  if(nn<0){perror("llistxattr");return 1;}
+  static struct pair ps[256];int np=0;
+  for(ssize_t i=0;i<nn&&np<256;){const char*nm=names+i;size_t l=strlen(nm);
+   static unsigned char val[65536];ssize_t vn=lgetxattr(argv[2],nm,val,sizeof val);
+   if(vn<0){perror("lgetxattr");return 1;}
+   snprintf(ps[np].name,sizeof ps[np].name,"%s",nm);
+   if(vn>(ssize_t)(sizeof ps[np].hex)/2){fprintf(stderr,"sxattr: value too big\n");return 65;}
+   tohex(val,vn,ps[np].hex);np++;i+=l+1;}
+  qsort(ps,np,sizeof ps[0],paircmp);
+  for(int i=0;i<np;i++)printf("%s=%s\n",ps[i].name,ps[i].hex);
+  return 0;}
+ if(argc>=3&&!strcmp(argv[1],"sync")){
+  static char names[65536];ssize_t nn=llistxattr(argv[2],names,sizeof names);
+  if(nn<0){perror("llistxattr");return 1;}
+  for(ssize_t i=0;i<nn;){const char*nm=names+i;size_t l=strlen(nm);i+=l+1;
+   if(strncmp(nm,"user.",5))continue;                 /* only the user.* namespace is synced */
+   int keep=0;
+   for(int a=3;a<argc;a++)if(!strncmp(argv[a],nm,strlen(nm))&&argv[a][strlen(nm)]=='='){keep=1;break;}
+   if(!keep&&lremovexattr(argv[2],nm)){perror("lremovexattr");return 1;}}
+  for(int a=3;a<argc;a++){char*eq=strchr(argv[a],'=');
+   if(!eq){fprintf(stderr,"sxattr: bad pair %s\n",argv[a]);return 64;}
+   *eq=0;unsigned char buf[65536];int n=unhex(eq+1,buf,sizeof buf);
+   if(n<0){fprintf(stderr,"sxattr: bad hex value\n");return 64;}
+   if(lsetxattr(argv[2],argv[a],buf,n,0)){perror("lsetxattr");return 1;}}
+  return 0;}
+ fprintf(stderr,"usage: sxattr set <path> <name> <hex> | sxattr sync <path> [name=hex ...] | sxattr list <path>\n");
+ return 64;}
+EOF
+gcc -static -O2 -o "$OUT/sxattr" "$OUT/sxattr.c"
+
 # --- mini block-prepare ----------------------------------------------------
 python3 - "$OUT" "$FIX/$IID" <<'PYEOF'
 import json, sys
@@ -88,6 +141,7 @@ ln -sfn "$IMG0" "$OUT/images/base.ext4"
 # --- probe initrd: interactive driver (phases + delta apply + oracle) ------
 PROBE=$OUT/irfs-p31
 rm -rf "$PROBE"; cp -a "$FIX/irfs-block-overlay" "$PROBE"
+cp "$OUT/sxattr" "$PROBE/bin/sxattr"
 cat > "$PROBE/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -111,6 +165,7 @@ M=/newroot/mnt/agentvfs
 
 phase_a() {
   echo "p31 motd v1" > /newroot/etc/motd          # base-file edit
+  sxattr set /newroot/etc/motd user.p31m 7631     # + xattr (hex "v1")
   echo "p31 a1" > /newroot/p31-a1                 # new file
   mkdir /newroot/p31-d1
   echo "p31 f1 v1" > /newroot/p31-d1/f1           # new dir + file
@@ -121,6 +176,8 @@ phase_a() {
 }
 phase_b() {
   echo "p31 motd v2" > /newroot/etc/motd          # modified
+  sxattr set /newroot/etc/motd user.p31m 7632     # xattr rewritten (hex "v2")
+  sxattr set /newroot/etc/motd user.p31x 99       # + a second attr (must GO at rollback)
   rm -f /newroot/p31-a1                           # deleted (upper-internal)
   echo "p31 f1 v2" > /newroot/p31-d1/f1           # modified
   rm -f /newroot/p31-l1                           # deleted
@@ -130,27 +187,41 @@ phase_b() {
   echo "P31_READY_B"
 }
 apply_rb() {
-  local n=0 l op p m u g t
+  local n=0 l op p m u g t x
   while IFS= read -r l; do
     [ "$l" = "RB_END" ] && break
     case "$l" in RB*) : ;; *) continue ;; esac
     op=$(echo "$l" | cut -f2); p=$(echo "$l" | cut -f3)
     case "$op" in
       delete)  rm -rf "/newroot$p" ;;
-      mkdir)   m=$(echo "$l" | cut -f4); u=$(echo "$l" | cut -f5); g=$(echo "$l" | cut -f6)
-               mkdir -p "/newroot$p"; chmod "$m" "/newroot$p"; chown "$u:$g" "/newroot$p" ;;
-      file)    cp -a "$M$p" "/newroot$p" ;;
-      symlink) t=$(readlink "$M$p"); u=$(echo "$l" | cut -f4); g=$(echo "$l" | cut -f5)
-               rm -f "/newroot$p"; ln -s "$t" "/newroot$p"; chown -h "$u:$g" "/newroot$p" ;;
+      mkdir)   m=$(echo "$l" | cut -f4); u=$(echo "$l" | cut -f5); g=$(echo "$l" | cut -f6); x=$(echo "$l" | cut -f7)
+               mkdir -p "/newroot$p"; chmod "$m" "/newroot$p"; chown "$u:$g" "/newroot$p"
+               sync_x "/newroot$p" "$x" ;;
+      file)    x=$(echo "$l" | cut -f4)
+               cp -a "$M$p" "/newroot$p"; sync_x "/newroot$p" "$x" ;;
+      symlink) t=$(readlink "$M$p"); u=$(echo "$l" | cut -f4); g=$(echo "$l" | cut -f5); x=$(echo "$l" | cut -f6)
+               rm -f "/newroot$p"; ln -s "$t" "/newroot$p"; chown -h "$u:$g" "/newroot$p"
+               sync_x "/newroot$p" "$x" ;;
     esac
     n=$((n+1))
   done
   sync
   echo "P31_APPLIED ops=$n"
 }
+# the lossless xattr stamp: sxattr sync sets exactly the op's set and
+# removes user.* leftovers a bare cp would leave behind.
+sync_x() { # <path> <name:hex,name:hex,...>
+  [ -z "$2" ] && return 0
+  local args="" kv
+  local oldifs=$IFS; IFS=','
+  for kv in $2; do args="$args $kv"; done
+  IFS=$oldifs
+  sxattr sync "$1" $args
+}
 prove() {
   local bad=0 a b
   [ "$(cat /newroot/etc/motd 2>/dev/null)" = "p31 motd v1" ] || { echo "P31_BAD motd=$(cat /newroot/etc/motd 2>/dev/null)"; bad=1; }
+  [ "$(sxattr list /newroot/etc/motd 2>/dev/null)" = "user.p31m=7631" ] || { echo "P31_BAD motd-xattrs: $(sxattr list /newroot/etc/motd 2>/dev/null)"; bad=1; }
   [ -f /newroot/p31-a1 ] || { echo "P31_BAD a1-missing"; bad=1; }
   [ ! -e /newroot/p31-a2 ] || { echo "P31_BAD a2-present"; bad=1; }
   [ "$(cat /newroot/p31-d1/f1 2>/dev/null)" = "p31 f1 v1" ] || { echo "P31_BAD f1"; bad=1; }
@@ -254,17 +325,21 @@ print(f'  rollback verb: head == R1; delta ops={len(ops)}: ' + ', '.join(f\"{o['
 python3 - "$rep" > "$OUT/rb.tsv" <<'PYEOF'
 import json, sys
 ops = json.loads(sys.argv[1])["delta"]["ops"]
+def xcsv(o):
+    # name=hex,name=hex,... (names can't contain '=' or ',' — the recorded
+    # wire limit; empty = no sync work)
+    return ",".join(f"{n}={v}" for n, v in o.get("xattrs", []))
 print("RB_APPLY")
 for o in ops:
     op, p = o["op"], o["path"]
     if op == "delete":
         print(f"RB\tdelete\t{p}")
     elif op == "mkdir":
-        print(f"RB\tmkdir\t{p}\t{o['mode']:o}\t{o['uid']}\t{o['gid']}")
+        print(f"RB\tmkdir\t{p}\t{o['mode']:o}\t{o['uid']}\t{o['gid']}\t{xcsv(o)}")
     elif op == "file":
-        print(f"RB\tfile\t{p}")
+        print(f"RB\tfile\t{p}\t{xcsv(o)}")
     elif op == "symlink":
-        print(f"RB\tsymlink\t{p}\t{o['uid']}\t{o['gid']}")
+        print(f"RB\tsymlink\t{p}\t{o['uid']}\t{o['gid']}\t{xcsv(o)}")
 print("RB_END")
 PYEOF
 cat "$OUT/rb.tsv" > "$OUT/fifo"

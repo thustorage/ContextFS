@@ -210,7 +210,7 @@ pub struct AgentVfsStatus {
 // Reserved attrs-block xattr keys (hidden from guest xattr verbs)
 // ---------------------------------------------------------------------------
 
-const XATTR_BASE_PREFIX: &[u8] = b"agentvfs.base_prefix";
+pub(crate) const XATTR_BASE_PREFIX: &[u8] = b"agentvfs.base_prefix";
 const XATTR_MTIME: &[u8] = b"agentvfs.mtime";
 /// Phase 25: the harvest's opaque-dir apply sets this (mkdir-over-base
 /// template); pub(crate) for upper_harvest.
@@ -388,7 +388,7 @@ pub(crate) fn set_attrs_mtime(block: &mut AttrsBlock, sec: i64, nsec: u32) {
     set_reserved(block, XATTR_MTIME, &v);
 }
 
-fn attrs_base_prefix(block: &AttrsBlock) -> Option<Vec<u8>> {
+pub(crate) fn attrs_base_prefix(block: &AttrsBlock) -> Option<Vec<u8>> {
     block
         .xattrs
         .iter()
@@ -2274,6 +2274,18 @@ impl AgentVfs {
                 "agentvfs: ensure_image on a non-block mount",
             )),
         }
+    }
+
+    /// Phase 28: file-granular restore for the block arm — write `path` as
+    /// committed at THIS view's root (the caller pins the view via
+    /// `new_view`) into an OFFLINE upper image. The inverse harvest; the
+    /// coherence contract and scope live in `upper_restore`'s module docs.
+    pub fn restore_path_into_upper(
+        &self,
+        path: &[u8],
+        upper_img: &Path,
+    ) -> io::Result<crate::upper_restore::RestoreReport> {
+        crate::upper_restore::restore_path(self, path, upper_img)
     }
 
     // -- Phase 5 control verbs ---------------------------------------------

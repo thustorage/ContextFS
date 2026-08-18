@@ -634,6 +634,214 @@ fn parity_battery_block_vs_fs() {
     let _ = root_fs;
 }
 
+/// Phase 28: a lower-dir rename (the 6.17.13-dax kernel's
+/// CONFIG_OVERLAY_FS_REDIRECT_DIR) harvests as a CAS rename — the fs arm's
+/// rename() vs the block arm's whiteout+redirect upper (the kernel's
+/// same-parent bare-name redirect form, verified on the p27 residue). The
+/// committed trees must agree (normalized, as ever). Covered: the base-
+/// prefix anchor, the origin whiteout, a post-rename write into the moved
+/// dir, and the moved dir's preserved mtime.
+#[test]
+fn parity_redirect_rename_block_vs_fs() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+
+    // fs arm: rename(2) the base dir, then a post-rename write into it.
+    let store_fs = tmp.path().join("store-fs");
+    let fs_a = mount_at(&store_fs, &tmp.path().join("cache-fs"), None);
+    let c = ctx();
+    // The kernel preserves timestamps across the rename; both arms pin the
+    // moved dir to the base's mtime (the committed-attrs asymmetry — fs
+    // anchor: mtime absent → base fallback; block: explicit same value — is
+    // the inode-id class of normalization).
+    let etc_attr = lp(&fs_a, "/etc").expect("lp /etc").attr;
+    let (etc_sec, etc_nsec) = (etc_attr.st_mtime, etc_attr.st_mtime_nsec);
+    fs_a
+        .rename(&c, ROOT_ID, &cstr("etc"), ROOT_ID, &cstr("etc-moved"), 0)
+        .expect("rename /etc");
+    pin_mtime(&fs_a, "/etc-moved", etc_sec, etc_nsec);
+    write_file(&fs_a, "/etc-moved/newfile", b"post-rename write\n").expect("newfile");
+    pin_mtime(&fs_a, "/etc-moved/newfile", 1700000044, 77);
+    // a post-rename DELETE of an origin-side child (the whiteout resolves
+    // through the anchor's prefix, not the identity path)
+    let moved = lp(&fs_a, "/etc-moved").expect("lp etc-moved");
+    fs_a
+        .unlink(&c, moved.inode, &cstr("motd"))
+        .expect("unlink moved motd");
+    fs_a.forget(&c, moved.inode, 1);
+    fs_a.checkpoint_handle().commit().expect("fs commit");
+    drop(fs_a);
+
+    // block arm: whiteout /etc (the kernel's origin whiteout) +
+    // /etc-moved carrying trusted.overlay.redirect="etc" + the write.
+    let store_blk = tmp.path().join("store-blk");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs_b = mount_at(
+        &store_blk,
+        &tmp.path().join("cache-blk"),
+        Some((&images, 64)),
+    );
+    let staging = tempfile::tempdir().expect("staging");
+    let u = staging.path().join("upper");
+    std::fs::create_dir_all(u.join("etc-moved")).expect("mkdir etc-moved");
+    std::fs::write(u.join("etc-moved/newfile"), b"post-rename write\n").expect("newfile");
+    pin_host_mtime(&u.join("etc-moved"), etc_sec, etc_nsec);
+    pin_host_mtime(&u.join("etc-moved/newfile"), 1700000044, 77);
+    let cmds = vec![
+        format!("sif /upper/etc-moved i_mtime_extra {}", etc_nsec << 2),
+        "sif /upper/etc-moved/newfile i_mtime_extra 308".to_string(), // 77 << 2
+        "cd /upper".to_string(),
+        "mknod etc c 0 0".to_string(),
+        "cd /upper/etc-moved".to_string(),
+        // the post-rename delete: a whiteout UNDER the redirect target
+        "mknod motd c 0 0".to_string(),
+        "cd /".to_string(),
+        "ea_set /upper/etc-moved trusted.overlay.redirect \"etc\"".to_string(),
+        // the fs arm creates with the guest identity 0:0
+        "sif /upper/etc-moved/newfile i_uid 0".to_string(),
+        "sif /upper/etc-moved/newfile i_gid 0".to_string(),
+    ];
+    build_upper_image(staging.path(), &cmds, &images);
+    let outcome = fs_b.checkpoint_handle().commit().expect("block commit");
+    assert!(outcome.harvest.is_some(), "harvest stats present");
+    drop(fs_b);
+
+    let t_fs = committed(&store_fs, "main");
+    let t_blk = committed(&store_blk, "main");
+    assert_eq!(t_fs, t_blk);
+}
+
+/// Phase 28: file-granular restore on the block arm — the inverse harvest
+/// (upper_restore): files/symlinks from generation A's committed root are
+/// written back into the OFFLINE current upper (the generation-boundary
+/// shape), and the recommitted tree equals generation A's (normalized).
+/// Cases: an upper-created file + symlink deleted upper-internally (absent
+/// from the upper — no whiteout), a nested file whose ancestor dir must be
+/// re-materialized, and a BASE file hidden by a real whiteout.
+#[test]
+fn restore_path_into_offline_upper() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+
+    // generation A
+    let sta = tempfile::tempdir().expect("staging A");
+    let u = sta.path().join("upper");
+    std::fs::create_dir_all(u.join("sub")).expect("mkdir sub");
+    std::fs::write(u.join("victim.txt"), b"victim v1\n").expect("victim");
+    std::fs::write(u.join("keep.txt"), b"keep\n").expect("keep");
+    std::fs::write(u.join("sub/deep.txt"), b"deep\n").expect("deep");
+    std::os::unix::fs::symlink("/hello.txt", u.join("alink")).expect("alink");
+    let fixups_a = vec![
+        "sif /upper/victim.txt i_mtime 1700000055".to_string(),
+        "sif /upper/victim.txt i_mtime_extra 264".to_string(), // 66 << 2
+        "ea_set /upper/victim.txt user.vic \"v1\"".to_string(),
+        "ea_set /upper/victim.txt user.vicbin \\x00\\xff".to_string(),
+        "sif /upper/alink i_mtime 1700000066".to_string(),
+        "sif /upper/alink i_mtime_extra 396".to_string(), // 99 << 2
+        "sif /upper/keep.txt i_mtime 1700000077".to_string(),
+        "sif /upper/sub/deep.txt i_mtime 1700000088".to_string(),
+    ];
+    build_upper_image(sta.path(), &fixups_a, &images);
+    let root_a = fs.checkpoint_handle().commit().expect("commit A").root;
+    let t_a = committed(&store, "main");
+    assert!(t_a.contains_key(b"/victim.txt".as_slice()));
+
+    // generation B: the victim/symlink/subtree are deleted upper-internally
+    // (absent — they never were in the LOWER); the base /hello.txt gets a
+    // real whiteout. keep.txt stays.
+    let stb = tempfile::tempdir().expect("staging B");
+    let ub = stb.path().join("upper");
+    std::fs::create_dir_all(&ub).expect("mkdir upper");
+    std::fs::write(ub.join("keep.txt"), b"keep\n").expect("keep");
+    let fixups_b = vec![
+        "sif /upper/keep.txt i_mtime 1700000077".to_string(),
+        "cd /upper".to_string(),
+        "mknod hello.txt c 0 0".to_string(),
+        "cd /".to_string(),
+    ];
+    build_upper_image(stb.path(), &fixups_b, &images);
+    fs.checkpoint_handle().commit().expect("commit B");
+    let t_b = committed(&store, "main");
+    assert!(!t_b.contains_key(b"/victim.txt".as_slice()));
+    // a base file's whiteout harvests to a Deleted TOMBSTONE — listed, kind
+    // deleted (not absent: absence would resurrect the base entry)
+    assert_eq!(
+        t_b.get(b"/hello.txt".as_slice()).map(|e| &e.kind),
+        Some(&EntryKind::Deleted),
+        "hello.txt must be tombstoned at B"
+    );
+
+    // the restore: a pinned view at root A into the OFFLINE current upper
+    let view = {
+        let f = fixture();
+        let json = config_json(&f.blobs, &tmp.path().join("cache-view"), &store, None);
+        std::fs::create_dir_all(tmp.path().join("cache-view")).expect("cache-view");
+        let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("doc");
+        let cfg: ConfigV2 = serde_json::from_str(&json).expect("cfg");
+        AgentVfs::new_view(&doc.agentvfs, Arc::new(cfg), &f.bootstrap, &root_a).expect("new_view")
+    };
+    let upper = images.join("upper.img");
+    let r1 = view
+        .restore_path_into_upper(b"/victim.txt", &upper)
+        .expect("restore victim.txt");
+    let r2 = view
+        .restore_path_into_upper(b"/alink", &upper)
+        .expect("restore alink");
+    let r3 = view
+        .restore_path_into_upper(b"/sub/deep.txt", &upper)
+        .expect("restore deep.txt");
+    let r4 = view
+        .restore_path_into_upper(b"/hello.txt", &upper)
+        .expect("restore hello.txt");
+    assert_eq!((r1.kind, r1.whiteout_removed), ("file", false));
+    assert_eq!((r2.kind, r2.whiteout_removed), ("symlink", false));
+    assert_eq!(r3.dirs_minted, 1, "the /sub ancestor re-materialized");
+    assert!(r4.whiteout_removed, "the base file's whiteout was removed");
+    // a dir target refuses loudly (a dir restore is a subtree restore)
+    assert!(view.restore_path_into_upper(b"/etc", &upper).is_err());
+    drop(view);
+
+    // generation C: recommit the restored upper — the tree equals A's, with
+    // one recorded difference: the restored BASE file (/hello.txt) becomes a
+    // real CAS delta entry at C (the inverse harvest must land it
+    // SOMEWHERE; guest-visible content is identical — checked through the
+    // serve path below). Inode-id groups are stripped: the restore mints
+    // fresh ids and hello.txt's extra entry shifts the first-seen order
+    // (the id-normalization class, as ever).
+    let outc = fs.checkpoint_handle().commit().expect("commit C");
+    let hc = outc.harvest.expect("harvest C");
+    assert!(hc.files >= 3, "restored files harvested: {}", hc.files);
+    let t_c = committed(&store, "main");
+    let sans_group = |m: BTreeMap<Vec<u8>, NormEntry>| {
+        m.into_iter()
+            .map(|(k, mut v)| {
+                v.group = None;
+                (k, v)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut t_c = sans_group(t_c);
+    let hello = t_c
+        .remove(b"/hello.txt".as_slice())
+        .expect("hello.txt restored into CAS");
+    assert_eq!(hello.kind, EntryKind::Blob);
+    assert_eq!((hello.mode, hello.uid, hello.gid), (0o100644, 1000, 1000));
+    assert_eq!(sans_group(t_a), t_c);
+    // the serve path: the current view reads the restored content back
+    assert_eq!(read_file(&fs, "/hello.txt").expect("read hello"), HELLO_CONTENT);
+}
+
 /// Two checkpoints on one upper: content edit, upper-internal delete (stale
 /// reconcile), pure add — plus inode-id stability of the edited file.
 #[test]
@@ -757,9 +965,16 @@ fn builder_roundtrip_oracle() {
     let rep = fs_b
         .block_ensure_image(&o.root, true)
         .expect("ensure_image");
-    assert!(rep.build.built, "first build");
-    assert!(rep.upper.is_some(), "fresh upper minted");
     let img = images.join(format!("base-{root_hex}.img"));
+    // The commit already kicked the async builder: whether THIS call built
+    // or the racing async build did, the content-keyed artifact is the same
+    // (the oracle below checks content). Exposed under -j contention by the
+    // Phase 28 restore test.
+    assert!(
+        rep.build.built || img.exists(),
+        "first build (or the async builder won the race)"
+    );
+    assert!(rep.upper.is_some(), "fresh upper minted");
     assert_eq!(rep.build.image, img.display().to_string());
 
     // debugfs oracle.

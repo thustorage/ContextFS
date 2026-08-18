@@ -192,7 +192,7 @@ pair_oracle() {  # <on-label> <off-label> <cell-tag>
 echo "== cell 1: harvest-fidelity oracle $(date +%T)" | tee -a "$SUM"
 if ( cargo test -p agentvfs --test block > "$OUT/cell1.log" 2>&1 \
        && cargo test -p agentvfs --lib upper_harvest >> "$OUT/cell1.log" 2>&1 ); then
-  rok "cell1_harvest_fidelity (tests/block.rs 4/4 + parse units 3/3)"
+  rok "cell1_harvest_fidelity (tests/block.rs + parse units)"
 else
   rbad "cell1_harvest_fidelity (see $OUT/cell1.log)"
 fi

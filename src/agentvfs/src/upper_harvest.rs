@@ -53,11 +53,14 @@
 //!     through debugfs paths (all `<inode>`-addressed) — a name with '"'
 //!     harvests fine here; the image builder's `sif` re-stamp pass is the
 //!     one that must refuse it (recorded there).
-//!   - trusted.overlay.redirect (a lower-dir rename — possible since the
-//!     6.17.13-dax kernel enables CONFIG_OVERLAY_FS_REDIRECT_DIR) fails the
-//!     checkpoint loudly: the renamed dir's lower-origin children are not in
-//!     the upper, so the merged tree is not reconstructible from it.
-//!     Reconstructing redirects as CAS renames is a priced deficit.
+//!   - trusted.overlay.redirect (a lower-dir rename — the 6.17.13-dax
+//!     kernel's CONFIG_OVERLAY_FS_REDIRECT_DIR) is reconstructed as a CAS
+//!     rename: the origin's merged subtree MOVES to the target (the fs
+//!     arm's rename_dir shape — delta move + base-prefix anchor), the
+//!     target's own upper children merge over it, and the kernel's whiteout
+//!     at the origin name completes the move. An origin that does not
+//!     resolve to a live dir fails the checkpoint loudly — never a silent
+//!     drop of the origin's children.
 //!   - The overlayfs workdir (/work) is internal scratch (whiteout-staging
 //!     residue on a killed guest — S-a) and is never walked: the harvest
 //!     roots at the upper dir only.
@@ -246,11 +249,15 @@ struct StatRec {
     mtime_nsec: u32,
     /// Non-trusted.* xattrs, byte-exact (binary values print as hex from
     /// debugfs and decode exactly). trusted.overlay.opaque=y lifts to
-    /// `opaque`; trusted.overlay.redirect fails the parse loudly (a lower-
-    /// dir rename is not reconstructible); anything else trusted is dropped
-    /// (recorded), never applied.
+    /// `opaque`; trusted.overlay.redirect lifts to `redirect` (a lower-dir
+    /// rename, reconstructed as a CAS rename in apply); anything else
+    /// trusted is dropped (recorded), never applied.
     xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     opaque: bool,
+    /// trusted.overlay.redirect value (dirs) — the rename origin, absolute
+    /// or parent-relative (the kernel writes the bare old name for
+    /// same-parent renames; verified on 6.17.13-dax).
+    redirect: Option<Vec<u8>>,
     /// Fast symlink target when inline in the inode.
     linkdest: Option<Vec<u8>>,
     /// Dumped regular-file content / slow-symlink target (host path under
@@ -362,6 +369,7 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
             mtime_nsec: 0,
             xattrs: Vec::new(),
             opaque: false,
+            redirect: None,
             linkdest: None,
             content: None,
         });
@@ -375,6 +383,7 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
     let mut dev: Option<(u32, u32)> = None;
     let mut xattrs = Vec::new();
     let mut opaque = false;
+    let mut redirect: Option<Vec<u8>> = None;
     let mut linkdest = None;
     let mut in_xattrs = false;
     for line in lines.iter().skip(1) {
@@ -398,17 +407,22 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
             } else if n.as_slice() == b"trusted.overlay.redirect" {
                 // CONFIG_OVERLAY_FS_REDIRECT_DIR (the 6.17.13-dax kernel):
                 // a renamed LOWER dir rides the upper as a redirect xattr
-                // whose lower-origin children are NOT in the upper — the
-                // rename is not reconstructible from the upper alone, and
-                // committing anyway would silently drop those children from
-                // the CAS tree. Loud, never silent: the checkpoint is
-                // refused; the guest's merged view is intact. Redirect
-                // reconstruction into CAS renames is a priced deficit.
-                return Err(invalid(format!(
-                    "trusted.overlay.redirect at inode {ino}: a lower-dir \
-                     rename is not harvest-reconstructible (recorded deficit) \
-                     — refusing to commit"
-                )));
+                // naming its origin (bare old name for same-parent renames,
+                // verified on-kernel; absolute otherwise). Validated here;
+                // resolved and reconstructed as a CAS rename in apply (the
+                // fs arm's rename_dir shape). An unresolvable origin fails
+                // loudly THERE, never a silent drop.
+                if typ != "directory" {
+                    return Err(invalid(format!(
+                        "trusted.overlay.redirect on a non-directory at inode {ino}"
+                    )));
+                }
+                if v.is_empty() || v.contains(&0) || redirect.is_some() {
+                    return Err(invalid(format!(
+                        "trusted.overlay.redirect malformed/duplicate at inode {ino}"
+                    )));
+                }
+                redirect = Some(v);
             } else if !n.starts_with(b"trusted.") {
                 xattrs.push((n, v));
             }
@@ -546,6 +560,7 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
         mtime_nsec,
         xattrs,
         opaque,
+        redirect,
         linkdest,
         content: None,
     })
@@ -638,6 +653,9 @@ pub struct HarvestEntry {
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     /// trusted.overlay.opaque=y (dirs).
     pub opaque: bool,
+    /// trusted.overlay.redirect value (dirs) — a lower-dir rename origin,
+    /// absolute or parent-relative; reconstructed as a CAS rename by apply.
+    pub redirect: Option<Vec<u8>>,
     /// Symlink target (inline or dumped).
     pub linkdest: Option<Vec<u8>>,
     /// Dumped regular-file content (a host file under the work dir).
@@ -907,6 +925,7 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
             mtime_nsec: rec.mtime_nsec,
             xattrs: rec.xattrs.clone(),
             opaque: rec.opaque,
+            redirect: rec.redirect.clone(),
             linkdest: rec.linkdest.clone(),
             content: rec.content.clone(),
         });
@@ -977,12 +996,45 @@ pub(crate) fn apply(
         dead_slots: harvest.dead_slots,
         ..Default::default()
     };
+    let depth = |e: &HarvestEntry| e.path.iter().filter(|&&b| b == b'/').count();
+
+    // 0. Redirect dirs (lower-dir renames — CONFIG_OVERLAY_FS_REDIRECT_DIR):
+    //    reconstruct each as the fs arm's rename_dir shape — the origin's
+    //    merged subtree MOVES to the target (delta entries move; a base
+    //    origin anchors agentvfs.base_prefix) — BEFORE the whiteout pass
+    //    hides the origin name. Shallow-first so a rename chain (a→b then
+    //    b→c in one harvest) resolves in order. An unresolvable origin
+    //    fails loudly — never a silent drop of the origin's children.
+    let mut redirect_prefixes: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut redirect_targets: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut reds: Vec<&HarvestEntry> =
+            harvest.upserts.iter().filter(|e| e.redirect.is_some()).collect();
+        reds.sort_by(|a, b| (depth(a), &a.path).cmp(&(depth(b), &b.path)));
+        for e in reds {
+            let origin = resolve_redirect(&e.path, e.redirect.as_deref().expect("filtered"))?;
+            let prefix = rename_subtree_in(ctx, wt, store, table, &origin, &e.path).map_err(|e2| {
+                io::Error::new(
+                    e2.kind(),
+                    format!(
+                        "redirect {:?} -> {:?}: {e2}",
+                        String::from_utf8_lossy(&origin),
+                        String::from_utf8_lossy(&e.path)
+                    ),
+                )
+            })?;
+            if let Some(p) = prefix {
+                redirect_prefixes.insert(e.path.clone(), p);
+            }
+            redirect_targets.push(e.path.clone());
+        }
+    }
 
     // 1. Whiteouts: each names a merged path to hide; a dir's whiteout is
     //    the guest's `rm -rf` — hide every merged descendant individually
     //    (deepest-first), then the path itself.
     for w in &harvest.whiteouts {
-        let subtree = collect_merged_subtree(ctx, wt, w)
+        let subtree = collect_merged_subtree(ctx, wt, store, w)
             .map_err(|e| io::Error::new(e.kind(), format!("whiteout subtree {:?}: {e}", String::from_utf8_lossy(w))))?;
         for p in &subtree {
             hide_one(ctx, wt, store, table, p)
@@ -1003,7 +1055,10 @@ pub(crate) fn apply(
         if whiteout_set.contains(d.as_slice()) {
             continue; // recreate-after-delete: the whiteout already cleared it
         }
-        let subtree = collect_merged_subtree(ctx, wt, d)?;
+        if redirect_targets.iter().any(|t| t.as_slice() == d.as_slice()) {
+            continue; // a redirect target's content came from its origin
+        }
+        let subtree = collect_merged_subtree(ctx, wt, store, d)?;
         for p in &subtree {
             hide_one(ctx, wt, store, table, p)?;
             stats.subtree_hides += 1;
@@ -1047,13 +1102,13 @@ pub(crate) fn apply(
     // 4. Upserts: dirs by ascending depth, then non-dirs (stable byte-path
     //    tiebreak).
     let mut ups: Vec<&HarvestEntry> = harvest.upserts.iter().collect();
-    let depth = |e: &HarvestEntry| e.path.iter().filter(|&&b| b == b'/').count();
     ups.sort_by(|a, b| (depth(a), &a.path).cmp(&(depth(b), &b.path)));
     let opaque_set: BTreeSet<&[u8]> = harvest.opaque.iter().map(|p| p.as_slice()).collect();
     for e in ups {
         upsert_one(
             e,
             opaque_set.contains(e.path.as_slice()),
+            redirect_prefixes.get(&e.path).map(|p| p.as_slice()),
             ctx,
             wt,
             store,
@@ -1074,11 +1129,18 @@ pub(crate) fn apply(
     //    stale upper residue (upper-internal deletes leave no whiteout).
     //    Whiteout-covered paths are already hidden; a base-shadowing stale
     //    entry is an overlay-semantics impossibility — loud, never erased.
+    //    Subtrees moved in by phase-0 redirects are this harvest's own
+    //    product (not residue) and stay.
     let wanted: BTreeSet<&[u8]> = harvest.upserts.iter().map(|e| e.path.as_slice()).collect();
     let mut stale: Vec<Vec<u8>> = Vec::new();
     wt.for_each_delta(&mut |p, e| {
         if e.kind != EntryKind::Deleted && !wanted.contains(p) {
-            stale.push(p.to_vec());
+            let moved_in = redirect_targets.iter().any(|t| {
+                p.len() > t.len() && p.starts_with(t.as_slice()) && p.get(t.len()) == Some(&b'/')
+            });
+            if !moved_in {
+                stale.push(p.to_vec());
+            }
         }
     });
     for p in stale {
@@ -1113,7 +1175,9 @@ fn hide_one(
             return Ok(()); // already hidden
         }
     }
-    if wt.base_contains(path) || vfs::rafs_ino_at_sb(&ctx.sb, path).is_ok() {
+    if wt.base_contains(path)
+        || vfs::rafs_ino_at_sb(&ctx.sb, &rafs_side_of(wt, store, path)).is_ok()
+    {
         wt.upsert(path, vfs::tombstone_entry());
         vfs::ensure_ancestors_in(ctx, wt, store, table, path)?;
     } else {
@@ -1128,6 +1192,7 @@ fn hide_one(
 fn collect_merged_subtree(
     ctx: &vfs::ScratchIngestCtx,
     wt: &WorkingTree,
+    store: &ObjectStore,
     dir: &[u8],
 ) -> io::Result<Vec<Vec<u8>>> {
     let mut out: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -1143,8 +1208,10 @@ fn collect_merged_subtree(
         });
         // The RAFS children of the dir's base location (same walk shape as
         // AgentVfs::merged_children): type-check via get_inode first —
-        // get_extended_inode on a non-dir inode errors.
-        if let Ok(ino) = vfs::rafs_ino_at_sb(&ctx.sb, &d) {
+        // get_extended_inode on a non-dir inode errors. The base location
+        // follows the deepest ancestor's base-prefix anchor (a whiteout
+        // under a redirect-reconstructed dir must hide the ORIGIN side).
+        if let Ok(ino) = vfs::rafs_ino_at_sb(&ctx.sb, &rafs_side_of(wt, store, &d)) {
             let plain = ctx.sb.get_inode(ino, false).map_err(vfs::map_rafs_err)?;
             if plain.is_dir() {
                 let inode = ctx
@@ -1193,6 +1260,228 @@ fn collect_merged_subtree(
     Ok(out)
 }
 
+/// Resolve a redirect xattr value to the merged-view-absolute origin path.
+/// Kernel forms (6.17.13-dax, verified on the p27 residue): the bare old
+/// name for a same-parent rename (parent-relative); an absolute path
+/// otherwise. Parent-relative with '.'/'..' is normalized lexically.
+fn resolve_redirect(target: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
+    if value.starts_with(b"/") {
+        return Ok(value.to_vec());
+    }
+    let mut stack: Vec<&[u8]> = target
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    stack.pop(); // the target's own name — the value is parent-relative
+    for comp in value.split(|&b| b == b'/') {
+        match comp {
+            b"" | b"." => {}
+            b".." => {
+                if stack.pop().is_none() {
+                    return Err(invalid(format!(
+                        "redirect {value:?} escapes the root at {target:?}"
+                    )));
+                }
+            }
+            c => stack.push(c),
+        }
+    }
+    let mut out = b"/".to_vec();
+    for (i, c) in stack.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(c);
+    }
+    Ok(out)
+}
+
+/// The base-side candidate path of `p`: the deepest ancestor (incl. itself)
+/// delta Tree carrying a base-prefix anchor maps the remainder; identity
+/// otherwise (mirrors rename_dir's rafs_side closure).
+fn rafs_side_of(wt: &WorkingTree, store: &ObjectStore, p: &[u8]) -> Vec<u8> {
+    let mut anc: Vec<u8> = p.to_vec();
+    loop {
+        if let Some(e) = wt.lookup_raw(&anc) {
+            if e.kind == EntryKind::Tree {
+                if let Some(h) = e.attrs {
+                    if let Ok(block) = crate::attrs::read_attrs_block(store, &h) {
+                        if let Some(bp) = vfs::attrs_base_prefix(&block) {
+                            let mut out = bp;
+                            if let Some(rest) = p.get(anc.len()..) {
+                                out.extend_from_slice(rest); // leading '/' carried
+                            }
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        if anc.len() <= 1 {
+            break;
+        }
+        let cut = anc.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        anc.truncate(cut);
+    }
+    p.to_vec()
+}
+
+/// The harvest's port of AgentVfs::rename_dir's working-tree core (the
+/// block arm keeps no FUSE nodes coherent — the RO control plane re-resolves
+/// — so the node management is dropped): move the origin's delta subtree to
+/// the target, re-materialize moved whiteouts where the (deepest-anchor-
+/// mapped) base still has the namesake, and ensure the anchor Tree entry at
+/// the target with the base-prefix mapping when the origin is base-backed.
+/// Returns the anchored prefix when base-backed. Loud when the origin is
+/// not a live dir (an unresolvable rename chain) — never a silent drop.
+fn rename_subtree_in(
+    ctx: &vfs::ScratchIngestCtx,
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    table: &InodeTable,
+    from: &[u8],
+    to: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    let delta_live = matches!(wt.lookup_raw(from), Some(e) if e.kind == EntryKind::Tree);
+    let from_base = rafs_side_of(wt, store, from);
+    let base_dir = match vfs::rafs_ino_at_sb(&ctx.sb, &from_base) {
+        Ok(ino) => ctx
+            .sb
+            .get_inode(ino, false)
+            .map_err(vfs::map_rafs_err)?
+            .is_dir(),
+        Err(_) => false,
+    };
+    if !delta_live && !base_dir {
+        return Err(invalid(format!(
+            "redirect origin {:?} is not a live dir (unresolvable rename chain)",
+            String::from_utf8_lossy(from)
+        )));
+    }
+    let base_prefix = if base_dir { Some(from_base) } else { None };
+
+    // Collect whiteouts + nested base-prefix anchors under `from` BEFORE the
+    // move (rename_dir's hygiene: a moved whiteout matters only where the
+    // base actually has the namesake; the WorkingTree's own rename hygiene
+    // knows only the CAS base map, not the RAFS image).
+    let mut whiteouts: Vec<Vec<u8>> = Vec::new();
+    let mut prefixes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    wt.for_each_including_deleted(&mut |p, e| {
+        let under = p.len() > from.len()
+            && p.starts_with(from)
+            && p.get(from.len()) == Some(&b'/');
+        if e.kind == EntryKind::Deleted && under {
+            whiteouts.push(p.to_vec());
+        } else if e.kind == EntryKind::Tree && (under || p == from) {
+            if let Some(h) = e.attrs {
+                if let Ok(block) = crate::attrs::read_attrs_block(store, &h) {
+                    if let Some(bp) = vfs::attrs_base_prefix(&block) {
+                        prefixes.push((p.to_vec(), bp));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(bp) = &base_prefix {
+        prefixes.push((from.to_vec(), bp.clone()));
+    }
+    // Longest path first, so the deepest anchor wins.
+    prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let rafs_side = |p: &[u8]| -> Vec<u8> {
+        for (q, bp) in &prefixes {
+            let at_or_under = p == q.as_slice()
+                || (p.len() > q.len() && p.starts_with(q.as_slice()) && p.get(q.len()) == Some(&b'/'));
+            if at_or_under {
+                let mut out = bp.clone();
+                if let Some(rest) = p.get(q.len()..) {
+                    out.extend_from_slice(rest);
+                }
+                return out;
+            }
+        }
+        p.to_vec()
+    };
+    wt.rename_dir(from, to);
+    for p in &whiteouts {
+        let mut np = to.to_vec();
+        if let Some(rest) = p.get(from.len()..) {
+            np.extend_from_slice(rest); // leading '/' included
+        }
+        if vfs::rafs_ino_at_sb(&ctx.sb, &rafs_side(p)).is_ok() {
+            wt.upsert(&np, vfs::tombstone_entry());
+        }
+    }
+
+    // The anchor entry at `to`: rename onto an existing (kernel-emptied)
+    // dir hides the target's own entry first (rename_dir's dst handling,
+    // minus nodes); then a moved delta Tree gains the prefix when the
+    // origin was ALSO base-backed (its own children keep resolving at the
+    // origin's base location); a pure-base origin gets a fresh anchor built
+    // from the base dir's attrs (rename_dir's image-built fallback), with
+    // the inode id minted at `to` (its creation path).
+    let target_live = matches!(wt.lookup_raw(to), Some(e) if e.kind != EntryKind::Deleted)
+        || vfs::rafs_ino_at_sb(&ctx.sb, &rafs_side_of(wt, store, to)).is_ok();
+    if target_live {
+        hide_one(ctx, wt, store, table, to)?;
+    }
+    let moved = wt.lookup_raw(to).filter(|e| e.kind == EntryKind::Tree);
+    match moved {
+        Some(e) => {
+            if let Some(bp) = &base_prefix {
+                let mut block = e
+                    .attrs
+                    .map(|h| crate::attrs::read_attrs_block(store, &h))
+                    .transpose()
+                    .map_err(vfs::map_cas)?
+                    .unwrap_or_else(vfs::empty_attrs);
+                if vfs::attrs_base_prefix(&block).is_none() {
+                    vfs::set_reserved(&mut block, vfs::XATTR_BASE_PREFIX, bp);
+                    let attrs = vfs::write_attrs_opt_in(store, &block)?;
+                    wt.upsert(to, WtEntry { attrs, ..e });
+                }
+            }
+        }
+        None => {
+            let bp = base_prefix
+                .as_ref()
+                .ok_or_else(|| invalid("pure-base redirect origin without a prefix".to_string()))?;
+            let ino = vfs::rafs_ino_at_sb(&ctx.sb, bp).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("anchor origin {:?}: {e}", String::from_utf8_lossy(bp)),
+                )
+            })?;
+            let attr = ctx
+                .sb
+                .get_inode(ino, false)
+                .map_err(vfs::map_rafs_err)?
+                .get_attr();
+            let mut block = vfs::empty_attrs();
+            vfs::set_reserved(&mut block, vfs::XATTR_BASE_PREFIX, bp);
+            block.inode_id = Some(vfs::collision_free_id_in(
+                table,
+                crate::attrs::derive_dir_inode_id(to),
+                to,
+                &|s| crate::attrs::derive_dir_inode_id_salted(to, s),
+            ));
+            let attrs = vfs::write_attrs_opt_in(store, &block)?;
+            wt.upsert(
+                to,
+                WtEntry {
+                    kind: EntryKind::Tree,
+                    hash: ZERO_HASH,
+                    mode: attr.mode,
+                    uid: attr.uid,
+                    gid: attr.gid,
+                    attrs,
+                },
+            );
+        }
+    }
+    vfs::ensure_ancestors_in(ctx, wt, store, table, to)?;
+    Ok(base_prefix)
+}
+
 /// Mint one WorkingTree entry from a harvested upper entry, on the fs-arm
 /// op templates (mknod/mkdir/symlink/create entry shapes, chunked content
 /// past CHUNK_SIZE, link-group id sharing).
@@ -1200,6 +1489,7 @@ fn collect_merged_subtree(
 fn upsert_one(
     e: &HarvestEntry,
     opaque: bool,
+    base_prefix: Option<&[u8]>,
     ctx: &vfs::ScratchIngestCtx,
     wt: &WorkingTree,
     store: &ObjectStore,
@@ -1216,6 +1506,23 @@ fn upsert_one(
     vfs::set_attrs_mtime(&mut block, e.mtime_sec, e.mtime_nsec);
     if opaque {
         vfs::set_reserved(&mut block, vfs::XATTR_OPAQUE, b"");
+    }
+    // A redirect target re-anchors its origin's base prefix (phase 0's
+    // anchor; this block is rebuilt wholesale here). A previously anchored
+    // dir KEEPS its prefix across later upserts — a bare chmod on a renamed
+    // dir must not orphan its base side.
+    let carried_prefix = match base_prefix {
+        Some(p) => Some(p.to_vec()),
+        None if e.kind == HarvestKind::Directory => wt
+            .lookup_raw(path)
+            .filter(|e0| e0.kind == EntryKind::Tree)
+            .and_then(|e0| e0.attrs)
+            .and_then(|h| crate::attrs::read_attrs_block(store, &h).ok())
+            .and_then(|b| vfs::attrs_base_prefix(&b)),
+        None => None,
+    };
+    if let Some(p) = &carried_prefix {
+        vfs::set_reserved(&mut block, vfs::XATTR_BASE_PREFIX, p);
     }
 
     let is_group_member = e.kind == HarvestKind::Regular && e.nlink > 1;
@@ -1490,11 +1797,12 @@ mod tests {
     }
 
     /// CONFIG_OVERLAY_FS_REDIRECT_DIR (the 6.17.13-dax kernel) admits
-    /// lower-dir renames, which plant trusted.overlay.redirect in the upper.
-    /// The harvest must REFUSE it loudly — committing would silently drop
-    /// the renamed dir's lower-origin children from the CAS tree.
+    /// lower-dir renames, which plant trusted.overlay.redirect in the upper
+    /// (the bare old name for a same-parent rename — the on-kernel form,
+    /// verified on the p27 residue). The parse captures it for apply's
+    /// CAS-rename reconstruction.
     #[test]
-    fn parse_redirect_xattr_fails_loudly() {
+    fn parse_redirect_xattr_captured() {
         if !have_tools() {
             eprintln!("skip: no debugfs/mke2fs");
             return;
@@ -1505,16 +1813,57 @@ mod tests {
         std::fs::write(s.join("upper/renamed/child.txt"), b"kept\n").expect("write");
         let (_tmp, img) = mkimage(
             s,
-            &["ea_set /upper/renamed trusted.overlay.redirect \"/orig\"".to_string()],
+            &["ea_set /upper/renamed trusted.overlay.redirect \"orig\"".to_string()],
+        );
+        let work = tempfile::tempdir().expect("work");
+        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let e = &h.upserts[0];
+        assert_eq!(e.path, b"/renamed".to_vec());
+        assert_eq!(e.redirect.as_deref(), Some(b"orig".as_slice()));
+        assert_eq!(h.upserts.len(), 2); // the dir + its child
+    }
+
+    /// A malformed redirect (empty value) is a loud parse failure, never a
+    /// guess.
+    #[test]
+    fn parse_redirect_xattr_malformed_fails() {
+        if !have_tools() {
+            eprintln!("skip: no debugfs/mke2fs");
+            return;
+        }
+        let stmp = tempfile::tempdir().expect("tmp");
+        let s = stmp.path();
+        std::fs::create_dir_all(s.join("upper/renamed")).expect("mkdirs");
+        let (_tmp, img) = mkimage(
+            s,
+            &["ea_set /upper/renamed trusted.overlay.redirect \"\"".to_string()],
         );
         let work = tempfile::tempdir().expect("work");
         let r = parse_upper(&img, "/upper", work.path());
-        assert!(r.is_err(), "trusted.overlay.redirect must fail loudly");
+        assert!(r.is_err(), "an empty redirect must fail loudly");
+        // debugfs prints a zero-length value with no ` = ` separator — the
+        // failure fires at the xattr-line parse (loud either way).
         let msg = format!("{}", r.err().expect("checked is_err"));
-        assert!(
-            msg.contains("trusted.overlay.redirect"),
-            "unexpected error: {msg}"
+        assert!(msg.contains("separator missing"), "unexpected error: {msg}");
+    }
+
+    /// Redirect value resolution: the kernel's same-parent bare-name form,
+    /// the absolute form, and lexical '.'/'..' normalization.
+    #[test]
+    fn resolve_redirect_forms() {
+        assert_eq!(
+            resolve_redirect(b"/etc/alternatives.rdp", b"alternatives").expect("bare name"),
+            b"/etc/alternatives".to_vec()
         );
+        assert_eq!(
+            resolve_redirect(b"/a/b/c", b"/x/y").expect("absolute"),
+            b"/x/y".to_vec()
+        );
+        assert_eq!(
+            resolve_redirect(b"/a/b/c", b"../d").expect("dotdot"),
+            b"/a/d".to_vec()
+        );
+        assert!(resolve_redirect(b"/a", b"../../x").is_err(), "root escape");
     }
 
     /// A slow symlink (target > 60 bytes, block-stored) harvests its target

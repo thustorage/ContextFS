@@ -1,4 +1,8 @@
 #include "workspace_cli.h"
+#include "checkpoint.h"
+#include "hash.h"
+#include "object_store.h"
+#include "refs.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -498,6 +502,7 @@ static int workspace_usage() {
         << "       agentvfs workspace init <name> --from <dir> [--root <dir>] [--mount <dir>]\n"
         << "       agentvfs workspace status [name] [--root <dir>]\n"
         << "       agentvfs workspace list [--root <dir>]\n"
+        << "       agentvfs workspace log [name] [--root <dir>]\n"
         << "       agentvfs workspace checkpoint [name] [label] [--root <dir>]\n"
         << "       agentvfs workspace rollback [name] <label-or-hash> [--root <dir>]\n"
         << "       agentvfs workspace stop [name] [--root <dir>] [--checkpoint|--no-checkpoint]\n";
@@ -519,6 +524,30 @@ struct ParsedCommon {
 static bool is_dir(const std::string& path) {
     struct stat st {};
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static std::string iso_from_ns(uint64_t ns) {
+    std::time_t sec = static_cast<std::time_t>(ns / 1000000000ULL);
+    std::tm tm {};
+    gmtime_r(&sec, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+static std::string store_head_hex(const std::string& store_path) {
+    if (!is_dir(store_path)) return {};
+    ObjectStore store(store_path);
+    Refs refs(store_path);
+    CheckpointManager cm(store, refs);
+    Hash h = cm.current_commit("main");
+    if (h == ZERO_HASH) return {};
+    return hash_to_hex(h);
+}
+
+static void print_head(const std::string& store_path) {
+    std::string hex = store_head_hex(store_path);
+    if (!hex.empty()) std::cout << "head=" << hex << "\n";
 }
 
 static bool is_socket_path(const std::string& path) {
@@ -767,7 +796,7 @@ static bool parse_common_args(int argc,
         }
     }
 
-    if (cmd == "start" || cmd == "status" || cmd == "stop") {
+    if (cmd == "start" || cmd == "status" || cmd == "stop" || cmd == "log") {
         if (positional.size() > 1) {
             std::cerr << "agentvfs: workspace " << cmd << " takes at most one name\n";
             return false;
@@ -1163,11 +1192,41 @@ static int command_status(const ParsedCommon& opts) {
         state.telemetry = "unknown";
         state.status = "stopped";
         print_session(state);
+        print_head(state.store.empty() ? paths.store : state.store);
         return 1;
     }
     state.status = healthy_session(state) ? "started" : "stale";
     print_session(state);
+    print_head(state.store);
     return state.status == "started" ? 0 : 1;
+}
+
+static int command_log(const ParsedCommon& opts) {
+    WorkspacePaths paths = make_workspace_paths(opts.root, opts.name);
+    SessionState state;
+    std::string error;
+    std::string store_path = paths.store;
+    if (read_session_file(paths.session_json, state, error) && !state.store.empty()) {
+        store_path = state.store;
+    }
+    if (!is_dir(store_path)) {
+        std::cerr << "agentvfs: no store for workspace " << opts.name << "\n";
+        return 1;
+    }
+
+    ObjectStore store(store_path);
+    Refs refs(store_path);
+    CheckpointManager cm(store, refs);
+    auto entries = cm.list_history("main");
+    for (auto& e : entries) {
+        std::string label = e.label;
+        for (char& c : label) {
+            if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        }
+        std::cout << hash_to_hex(e.hash) << '\t' << label << '\t'
+                  << iso_from_ns(e.timestamp_ns) << '\n';
+    }
+    return 0;
 }
 
 static int command_list(const ParsedCommon& opts) {
@@ -1236,6 +1295,7 @@ static int command_start(const ParsedCommon& opts, const std::string& self_path)
         warn_if_override_ignored(existing);
         existing.status = "started";
         print_session(existing);
+        print_head(existing.store);
         return 0;
     }
 
@@ -1256,6 +1316,7 @@ static int command_start(const ParsedCommon& opts, const std::string& self_path)
         warn_if_override_ignored(relocked);
         relocked.status = "started";
         print_session(relocked);
+        print_head(relocked.store);
         return 0;
     }
 
@@ -1361,6 +1422,7 @@ static int command_start(const ParsedCommon& opts, const std::string& self_path)
         std::cout << "warning=no usable telemetry backend found; mounted without telemetry\n";
     }
     print_session(state);
+    print_head(state.store);
     return 0;
 }
 
@@ -1387,8 +1449,8 @@ int run_workspace_cli(int argc, char** argv, const std::string& self_path) {
     }
 
     if (!(cmd == "start" || cmd == "init" || cmd == "status" || cmd == "list" ||
-          cmd == "checkpoint" || cmd == "rollback" || cmd == "stop")) {
-        std::cerr << "agentvfs: workspace requires start|init|status|list|checkpoint|rollback|stop\n";
+          cmd == "log" || cmd == "checkpoint" || cmd == "rollback" || cmd == "stop")) {
+        std::cerr << "agentvfs: workspace requires start|init|status|list|log|checkpoint|rollback|stop\n";
         return 2;
     }
 
@@ -1398,6 +1460,7 @@ int run_workspace_cli(int argc, char** argv, const std::string& self_path) {
     if (cmd == "start") return command_start(opts, self_path);
     if (cmd == "init") return command_init(opts);
     if (cmd == "status") return command_status(opts);
+    if (cmd == "log") return command_log(opts);
     if (cmd == "checkpoint") return command_checkpoint(opts);
     if (cmd == "rollback") return command_rollback(opts);
     if (cmd == "stop") return command_stop(opts);

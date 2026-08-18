@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace cas {
 
@@ -21,6 +22,12 @@ struct RollbackResult {
     bool ok;
     Hash rolled_back_to;
     std::string error;
+};
+
+struct HistoryEntry {
+    Hash hash = ZERO_HASH;
+    std::string label;
+    uint64_t timestamp_ns = 0;
 };
 
 class CheckpointManager {
@@ -65,6 +72,13 @@ public:
         const std::string& branch_name = "main");
 
     Hash current_commit(const std::string& branch_name = "main") const;
+
+    // Newest-first first-parent walk from the branch HEAD. Stops at the
+    // root commit, a parse failure, or `limit` entries. Used by
+    // `agentvfs workspace log`.
+    std::vector<HistoryEntry> list_history(
+        const std::string& branch_name = "main",
+        size_t limit = 10000);
 
     // Resolves a rollback target string into a commit Hash. A 64-char hex hash
     // that names an existing object is returned as-is; any other string is

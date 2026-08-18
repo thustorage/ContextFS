@@ -72,6 +72,7 @@ SOCK2="$(get_kv socket <<<"$START2")"
 STATUS="$("$BIN" workspace status "$SESSION" --root "$ROOT")"
 grep -q '^status=started$' <<<"$STATUS" || { echo "FAIL: status did not report started"; echo "$STATUS"; exit 1; }
 grep -q "^mount=$MNT$" <<<"$STATUS" || { echo "FAIL: status mount mismatch"; echo "$STATUS"; exit 1; }
+grep -qE '^head=[0-9a-f]{64}$' <<<"$STATUS" || { echo "FAIL: status missing head"; echo "$STATUS"; exit 1; }
 
 echo "v1" > "$MNT/a.txt"
 FIRST="$("$BIN" workspace checkpoint "$SESSION" first --root "$ROOT")"
@@ -81,6 +82,14 @@ echo "v2" > "$MNT/a.txt"
 SECOND="$("$BIN" workspace checkpoint "$SESSION" second --root "$ROOT")"
 [[ "$SECOND" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: checkpoint output '$SECOND'"; exit 1; }
 [[ "$SECOND" != "$FIRST" ]] || { echo "FAIL: checkpoint hashes should differ"; exit 1; }
+
+STATUS2="$("$BIN" workspace status "$SESSION" --root "$ROOT")"
+grep -q "^head=$SECOND$" <<<"$STATUS2" || { echo "FAIL: status head not at second"; echo "$STATUS2"; exit 1; }
+
+LOG="$("$BIN" workspace log "$SESSION" --root "$ROOT")"
+[[ "$(sed -n '1p' <<<"$LOG" | cut -f1)" == "$SECOND" ]] || { echo "FAIL: log tip is not second"; echo "$LOG"; exit 1; }
+grep -q "^$FIRST	" <<<"$LOG" || { echo "FAIL: log missing first"; echo "$LOG"; exit 1; }
+grep -q $'^'"$SECOND"$'\tsecond\t' <<<"$LOG" || { echo "FAIL: log missing second label"; echo "$LOG"; exit 1; }
 
 ROLLED="$("$BIN" workspace rollback "$SESSION" first --root "$ROOT")"
 [[ "$ROLLED" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: rollback output '$ROLLED'"; exit 1; }

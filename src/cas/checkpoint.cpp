@@ -204,4 +204,23 @@ Hash CheckpointManager::current_commit(const std::string& branch_name) const {
     return ZERO_HASH;
 }
 
+std::vector<HistoryEntry> CheckpointManager::list_history(
+    const std::string& branch_name,
+    size_t limit) {
+    std::vector<HistoryEntry> out;
+    Hash cursor;
+    if (!refs_.read_ref(branch_name, cursor) || cursor == ZERO_HASH) return out;
+
+    for (size_t depth = 0; depth < limit && depth < 100000; depth++) {
+        std::vector<uint8_t> body;
+        if (!store_.read_commit(cursor, body)) break;
+        CommitData cd;
+        if (!deserialize_commit(body, cd)) break;
+        out.push_back({cursor, cd.label, cd.timestamp_ns});
+        if (cd.parents.empty()) break;
+        cursor = cd.parents[0];
+    }
+    return out;
+}
+
 } // namespace cas

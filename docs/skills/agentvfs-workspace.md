@@ -35,6 +35,9 @@ agentvfs workspace rollback <name> <label>
 agentvfs workspace status <name>
 agentvfs workspace list
 
+# List first-parent checkpoint history (newest first). TSV: hash, label, time.
+agentvfs workspace log <name>
+
 # Tear down (final checkpoint + unmount). Add --no-checkpoint to skip the
 # final snapshot.
 agentvfs workspace stop <name>
@@ -43,9 +46,10 @@ agentvfs workspace stop <name>
 ## Output contract
 
 All commands print line-oriented `key=value` pairs. Parse `mount=`,
-`socket=`, `store=`, `telemetry=`, and `status=` with `grep` or `sed`.
-`workspace list` is the exception: it prints tab-separated rows of
-`<name>\t<status>\t<mount>`.
+`socket=`, `store=`, `telemetry=`, `status=`, and `head=` with `grep` or `sed`.
+`workspace list` prints tab-separated rows of `<name>\t<status>\t<mount>`.
+`workspace log` prints tab-separated rows of `<hash>\t<label>\t<ISO-8601>`
+newest first (first-parent walk from the current `head`).
 
 ## Rules
 

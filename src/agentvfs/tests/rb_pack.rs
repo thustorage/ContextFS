@@ -409,6 +409,7 @@ impl<'a> Cursor<'a> {
 /// v2 (Phase 34): "RBPK" + u32 version(2) + the ordered op section
 /// (u32 count; per op u8 kind, u16 path_len, path) ahead of the content
 /// entries. Returns (ops_in_apply_order, entries_by_path).
+#[allow(clippy::type_complexity)] // the mirrored wire shape IS the point
 fn parse_pack(buf: &[u8]) -> io::Result<(Vec<(u8, Vec<u8>)>, HashMap<Vec<u8>, PackEntry>)> {
     let mut c = Cursor { buf, pos: 0 };
     let mut ops = Vec::new();

@@ -247,6 +247,13 @@ struct StatRec {
     nlink: u64,
     mtime_sec: i64,
     mtime_nsec: u32,
+    /// ctime (ns-exact like mtime) + i_generation — the Phase 36 change key:
+    /// every ext4 content OR metadata mutation bumps ctime (mtime alone can
+    /// be rewound via utimens), and generation catches inode-number reuse
+    /// after delete.
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    generation: u64,
     /// Non-trusted.* xattrs, byte-exact (binary values print as hex from
     /// debugfs and decode exactly). trusted.overlay.opaque=y lifts to
     /// `opaque`; trusted.overlay.redirect lifts to `redirect` (a lower-dir
@@ -263,6 +270,9 @@ struct StatRec {
     /// Dumped regular-file content / slow-symlink target (host path under
     /// the work dir), filled by the content wave.
     content: Option<PathBuf>,
+    /// Phase 36: the baseline's content hash for an UNCHANGED file (the
+    /// change key matched) — the dump is skipped; the apply reuses it.
+    reused_hash: Option<crate::hash::Hash>,
 }
 
 /// Split a stat-wave output into blocks on `Inode:`-led boundaries; each
@@ -294,6 +304,28 @@ fn tok<'a>(toks: &[&'a str], i: usize) -> io::Result<&'a str> {
     toks.get(i)
         .copied()
         .ok_or_else(|| invalid(format!("missing token {i}")))
+}
+
+/// Parse one ext4 timestamp line body ("<sec_hex>:<extra_hex> -- ..." — the
+/// second field is i_*time_extra = ns << 2 | epoch) for the `tag` field.
+fn parse_ext4_time(body: &[u8], tag: &str, ino: u64) -> io::Result<(i64, u32)> {
+    let mut it = body.split(|&b| b == b':');
+    let sec = it
+        .next()
+        .and_then(parse_hex)
+        .ok_or_else(|| invalid(format!("{tag} seconds unparsable at inode {ino}")))?;
+    let extra_tok = it
+        .next()
+        .and_then(|t| t.split(|&b| b == b' ').next())
+        .ok_or_else(|| invalid(format!("{tag} extra unparsable at inode {ino}")))?;
+    let extra = parse_hex(extra_tok)
+        .ok_or_else(|| invalid(format!("{tag} extra unparsable at inode {ino}")))?;
+    if extra & 3 != 0 {
+        return Err(invalid(format!(
+            "{tag} epoch bits set (>2038 date?) at inode {ino}"
+        )));
+    }
+    Ok((sec as i64, (extra >> 2) as u32))
 }
 
 fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
@@ -367,11 +399,15 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
             nlink: 0,
             mtime_sec: 0,
             mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            generation: 0,
             xattrs: Vec::new(),
             opaque: false,
             redirect: None,
             linkdest: None,
             content: None,
+            reused_hash: None,
         });
     }
 
@@ -380,6 +416,8 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
     let mut size: Option<u64> = None;
     let mut nlink: Option<u64> = None;
     let mut mtime: Option<(i64, u32)> = None;
+    let mut ctime: Option<(i64, u32)> = None;
+    let mut generation: Option<u64> = None;
     let mut dev: Option<(u32, u32)> = None;
     let mut xattrs = Vec::new();
     let mut opaque = false;
@@ -471,23 +509,20 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
             // " mtime: 0x3a7b8372:00000000 -- ..." — the second hex field is
             // ext4 i_mtime_extra = ns << 2 | epoch (S-a: a 123456789 ns pin
             // reads back 493827156 = 123456789 << 2).
-            let mut it = body.split(|&b| b == b':');
-            let sec = it
-                .next()
-                .and_then(parse_hex)
-                .ok_or_else(|| invalid(format!("mtime seconds unparsable: {line:?}")))?;
-            let extra_tok = it
-                .next()
-                .and_then(|t| t.split(|&b| b == b' ').next())
-                .ok_or_else(|| invalid(format!("mtime extra unparsable: {line:?}")))?;
-            let extra = parse_hex(extra_tok)
-                .ok_or_else(|| invalid(format!("mtime extra unparsable: {line:?}")))?;
-            if extra & 3 != 0 {
-                return Err(invalid(format!(
-                    "mtime epoch bits set (>2038 date?) at inode {ino}"
-                )));
-            }
-            mtime = Some((sec as i64, (extra >> 2) as u32));
+            mtime = Some(parse_ext4_time(body, "mtime", ino)?);
+        } else if let Some(body) = line.strip_prefix(b" ctime: 0x") {
+            // Same sec:extra layout as mtime (i_ctime_extra).
+            ctime = Some(parse_ext4_time(body, "ctime", ino)?);
+        } else if let Some(body) = line.strip_prefix(b"Generation: ") {
+            // "Generation: 690611501    Version: ..." — decimal i_generation
+            // (the Phase 36 change key's inode-reuse leg).
+            let t = String::from_utf8_lossy(body);
+            let first = t.split_whitespace().next().unwrap_or("");
+            generation = Some(
+                first
+                    .parse()
+                    .map_err(|_| invalid(format!("generation unparsable: {line:?}")))?,
+            );
         } else if line
             .windows(b"Device major/minor number:".len())
             .any(|w| w == b"Device major/minor number:")
@@ -544,6 +579,10 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
         other => return Err(invalid(format!("unknown stat type {other:?} at inode {ino}"))),
     };
     let whiteout = typ == "character special" && dev == Some((0, 0));
+    let (ctime_sec, ctime_nsec) =
+        ctime.ok_or_else(|| invalid(format!("no ctime in stat for inode {ino}")))?;
+    let generation =
+        generation.ok_or_else(|| invalid(format!("no generation in stat for inode {ino}")))?;
     Ok(StatRec {
         ino,
         kind,
@@ -558,11 +597,15 @@ fn parse_stat_block(lines: &[&[u8]]) -> io::Result<StatRec> {
         nlink: nlink.ok_or_else(|| invalid(format!("no links in stat for inode {ino}")))?,
         mtime_sec,
         mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
+        generation,
         xattrs,
         opaque,
         redirect,
         linkdest,
         content: None,
+        reused_hash: None,
     })
 }
 
@@ -660,6 +703,94 @@ pub struct HarvestEntry {
     pub linkdest: Option<Vec<u8>>,
     /// Dumped regular-file content (a host file under the work dir).
     pub content: Option<PathBuf>,
+    /// Phase 36: the baseline's content hash for an UNCHANGED regular file
+    /// (its change key matched) — the dump is skipped; apply reuses it.
+    pub reused_hash: Option<crate::hash::Hash>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 36: incremental harvest baseline
+// ---------------------------------------------------------------------------
+
+/// The per-inode change key: (i_generation, nlink, size, mtime sec+ns, ctime
+/// sec+ns). ctime-ns is load-bearing — every ext4 content OR metadata
+/// mutation bumps it (mtime alone can be rewound via utimens); generation
+/// catches inode-number reuse after a delete. A key match proves the inode
+/// is byte-identical to the baseline's harvest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BaselineKey {
+    generation: u64,
+    nlink: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+}
+
+impl BaselineKey {
+    fn of(r: &StatRec) -> Self {
+        Self {
+            generation: r.generation,
+            nlink: r.nlink,
+            size: r.size,
+            mtime_sec: r.mtime_sec,
+            mtime_nsec: r.mtime_nsec,
+            ctime_sec: r.ctime_sec,
+            ctime_nsec: r.ctime_nsec,
+        }
+    }
+}
+
+/// The previous harvest's per-inode change keys + content hashes. Valid
+/// ONLY for the same live upper file — `harvest_checkpoint` consults it
+/// only when the live upper's host (dev, ino) matches, so a rebound
+/// (VM-restore) or forked upper always drops to a full harvest, and any
+/// parse/apply failure drops it too (conservative, loud).
+pub(crate) struct HarvestBaseline {
+    pub upper_dev: u64,
+    pub upper_ino: u64,
+    fs_uuid: String,
+    keys: std::collections::HashMap<u64, BaselineKey>,
+    hashes: std::collections::HashMap<u64, crate::hash::Hash>,
+}
+
+/// What parse_upper hands back for the NEXT baseline: this harvest's
+/// per-inode change keys (the caller pairs them with the apply's content
+/// hashes — only a committed harvest becomes a baseline).
+pub(crate) struct BaselineSeed {
+    keys: std::collections::HashMap<u64, BaselineKey>,
+    fs_uuid: String,
+}
+
+impl BaselineSeed {
+    /// Pair the parse's keys with the apply's content hashes + the live
+    /// upper's host identity into the next baseline.
+    pub(crate) fn into_baseline(
+        self,
+        upper_dev: u64,
+        upper_ino: u64,
+        hashes: std::collections::BTreeMap<u64, crate::hash::Hash>,
+    ) -> HarvestBaseline {
+        HarvestBaseline {
+            upper_dev,
+            upper_ino,
+            fs_uuid: self.fs_uuid,
+            keys: self.keys,
+            hashes: hashes.into_iter().collect(),
+        }
+    }
+}
+
+impl HarvestBaseline {
+    /// The baseline's content hash for `rec` when its current key matches.
+    fn reused_hash(&self, rec: &StatRec) -> Option<crate::hash::Hash> {
+        let key = self.keys.get(&rec.ino)?;
+        if *key != BaselineKey::of(rec) {
+            return None;
+        }
+        self.hashes.get(&rec.ino).copied()
+    }
 }
 
 /// The parsed upper state: a pure function of the upper image.
@@ -677,15 +808,50 @@ pub struct Harvest {
     pub entries_walked: u64,
     /// Dead directory slots skipped (stale names of unallocated inodes).
     pub dead_slots: u64,
+    /// Phase 36: regular files whose content hash was reused from the
+    /// baseline (unchanged per the change key — no dump, no re-hash).
+    pub reused: u64,
     pub wall: Duration,
+    /// Phase 36 split: the ls/stat walk vs the content dump (both inside
+    /// `wall`); drives the incremental-harvest sizing.
+    pub walk_ms: u64,
+    pub dump_ms: u64,
+    /// Finer probe split inside the walk (HARVEST_TIME probe only).
+    pub ls_ms: u64,
+    pub stat_ms: u64,
+}
+
+/// `stats -h` output's "Filesystem UUID: <uuid>" — the incremental
+/// baseline's third identity leg (a re-mkfs'd image never collides).
+fn parse_fs_uuid(out: &[u8]) -> io::Result<String> {
+    for line in out.split(|&b| b == b'\n') {
+        let line = strip_cr(line);
+        if let Some(rest) = line.strip_prefix(b"Filesystem UUID:") {
+            let u = String::from_utf8_lossy(rest).trim().to_string();
+            if u.is_empty() {
+                return Err(invalid("empty Filesystem UUID in stats output".to_string()));
+            }
+            return Ok(u);
+        }
+    }
+    Err(invalid("no Filesystem UUID in stats -h output".to_string()))
 }
 
 /// Walk the upper image: per-frontier batched listing + stat waves, then a
 /// batched content dump. `upper_dir` is the in-image path of the overlay
 /// upper ("/upper" by adapter convention) — the ONLY path-addressed
 /// command (a daemon-controlled constant, quoted); every entry is
-/// `<inode>`-addressed from there on.
-pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Result<Harvest> {
+/// `<inode>`-addressed from there on. Phase 36: with `baseline` (the
+/// previous harvest's change keys + content hashes, host-identity-checked
+/// by the caller), a regular file whose key matches skips its content dump
+/// and reuses the hash — the dump wave becomes O(changed files). Returns
+/// the harvest plus the per-inode keys seed for the NEXT baseline.
+pub(crate) fn parse_upper(
+    img: &Path,
+    upper_dir: &str,
+    work: &Path,
+    baseline: Option<&HarvestBaseline>,
+) -> io::Result<(Harvest, BaselineSeed)> {
     let t0 = Instant::now();
     std::fs::create_dir_all(work)?;
     let cdir = work.join("content");
@@ -714,6 +880,14 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
         return Err(invalid(format!("upper dir {upper_dir:?} is not a directory")));
     }
 
+    // The fs UUID — the incremental baseline's identity leg; a baseline
+    // from another image (however it got the live path) must not consult.
+    let fs_uuid = {
+        let out = run_debugfs(img, &["stats -h".to_string()], work)?;
+        parse_fs_uuid(&out)?
+    };
+    let baseline = baseline.filter(|b| b.fs_uuid == fs_uuid);
+
     // Frontier walk: `recs` holds one stat per discovered inode (hardlink
     // members share it); `placements` is every (ino, merged path) pair in
     // discovery order, whiteouts included.
@@ -721,6 +895,8 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
     let mut placements: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut dead_slots: u64 = 0;
     let mut frontier: Vec<(u64, Vec<u8>)> = vec![(root.ino, Vec::new())]; // (dir ino, rel)
+    let mut ls_elapsed = Duration::ZERO;
+    let mut stat_elapsed = Duration::ZERO;
     recs.insert(root.ino, root);
 
     while !frontier.is_empty() {
@@ -732,7 +908,9 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
             cmds.push(format!("ls -p -l <{ino}>"));
             cmds.push(format!("stat <{ino}>"));
         }
+        let t_ls = Instant::now();
         let out = run_debugfs(img, &cmds, work)?;
+        ls_elapsed += t_ls.elapsed();
         let lines: Vec<&[u8]> = out
             .split(|&b| b == b'\n')
             .map(strip_cr)
@@ -791,7 +969,9 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
         };
         if !stat_me.is_empty() {
             let cmds: Vec<String> = stat_me.iter().map(|i| format!("stat <{i}>")).collect();
+            let t_stat = Instant::now();
             let out = run_debugfs(img, &cmds, work)?;
+            stat_elapsed += t_stat.elapsed();
             let blocks = split_stat_blocks(&out)?;
             if blocks.len() != stat_me.len() {
                 return Err(invalid(format!(
@@ -845,21 +1025,36 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
     }
 
     // Content wave: dump every regular file once per inode (plus
-    // slow-symlink targets). Verification: the flat output file must exist
+    // slow-symlink targets) — MINUS the baseline's unchanged files (Phase
+    // 36: a key match proves the content; its hash is reused, no dump).
+    // Verification: the flat output file must exist
     // with exactly the inode's i_size bytes — a per-command debugfs failure
     // that left a short or absent file fails loudly here even when the
     // batch's rc is 0 (debugfs -f does not propagate per-command errors).
+    let walk_ms = t0.elapsed();
+    let mut dump_elapsed = Duration::ZERO;
+    let mut reused = 0u64;
     let dump_me: Vec<u64> = recs
-        .values()
+        .values_mut()
         .filter(|r| !r.whiteout)
         .filter(|r| match r.kind {
             HarvestKind::Regular => true,
             HarvestKind::Symlink => r.linkdest.is_none(),
             _ => false,
         })
-        .map(|r| r.ino)
+        .filter_map(|r| {
+            if r.kind == HarvestKind::Regular {
+                if let Some(h) = baseline.and_then(|b| b.reused_hash(r)) {
+                    r.reused_hash = Some(h);
+                    reused += 1;
+                    return None; // unchanged: no dump
+                }
+            }
+            Some(r.ino)
+        })
         .collect();
     if !dump_me.is_empty() {
+        let t_dump = Instant::now();
         let cmds: Vec<String> = dump_me
             .iter()
             .map(|i| format!("dump <{i}> {}", cdir.join(format!("{i}")).display()))
@@ -895,12 +1090,14 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
                 rec.content = Some(out);
             }
         }
+        dump_elapsed = t_dump.elapsed();
     }
 
-    // Build the harvest product.
+    // Build the harvest product (+ the next baseline's key seed).
     let mut upserts = Vec::new();
     let mut whiteouts = Vec::new();
     let mut opaque = Vec::new();
+    let mut seed_keys = std::collections::HashMap::new();
     for (ino, path) in &placements {
         let rec = recs
             .get(ino)
@@ -912,6 +1109,7 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
         if rec.opaque {
             opaque.push(path.clone());
         }
+        seed_keys.insert(*ino, BaselineKey::of(rec));
         upserts.push(HarvestEntry {
             path: path.clone(),
             ino: *ino,
@@ -928,16 +1126,28 @@ pub(crate) fn parse_upper(img: &Path, upper_dir: &str, work: &Path) -> io::Resul
             redirect: rec.redirect.clone(),
             linkdest: rec.linkdest.clone(),
             content: rec.content.clone(),
+            reused_hash: rec.reused_hash,
         });
     }
-    Ok(Harvest {
-        entries_walked: placements.len() as u64,
-        dead_slots,
-        whiteouts,
-        opaque,
-        upserts,
-        wall: t0.elapsed(),
-    })
+    Ok((
+        Harvest {
+            entries_walked: placements.len() as u64,
+            dead_slots,
+            reused,
+            whiteouts,
+            opaque,
+            upserts,
+            wall: t0.elapsed(),
+            walk_ms: walk_ms.as_millis() as u64,
+            dump_ms: dump_elapsed.as_millis() as u64,
+            ls_ms: ls_elapsed.as_millis() as u64,
+            stat_ms: stat_elapsed.as_millis() as u64,
+        },
+        BaselineSeed {
+            keys: seed_keys,
+            fs_uuid,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -961,6 +1171,9 @@ pub struct HarvestStats {
     /// Dead directory slots observed at parse (stale names of unallocated
     /// inodes) — never applied; accounted so a storm of them is visible.
     pub dead_slots: u64,
+    /// Phase 36: regular files whose content hash was reused from the
+    /// baseline (unchanged per the change key — no dump, no re-hash).
+    pub reused: u64,
     pub bytes: u64,
     pub wall_ms: u64,
     /// Phase 34 tail-cost breakdown: the sparse copy of the live upper and
@@ -988,17 +1201,21 @@ fn hash_file_content(store: &ObjectStore, content: &Path, size: u64) -> io::Resu
 /// clear opaque-shadowed lower children, upsert every upper entry, then
 /// reconcile stale harvest residue out of the delta. Runs with the
 /// caller's control mutex held (the checkpoint's atomicity boundary),
-/// against the paused-VM upper copy.
+/// against the paused-VM upper copy. Phase 36: `hashes_out` collects the
+/// per-inode content hashes the merge commits (the next baseline's hash
+/// half); `reused_hash` entries skip the read+re-hash entirely.
 pub(crate) fn apply(
     harvest: &Harvest,
     ctx: &vfs::ScratchIngestCtx,
     wt: &WorkingTree,
     store: &ObjectStore,
     table: &InodeTable,
+    hashes_out: &mut BTreeMap<u64, Hash>,
 ) -> io::Result<HarvestStats> {
     let t0 = Instant::now();
     let mut stats = HarvestStats {
         dead_slots: harvest.dead_slots,
+        reused: harvest.reused,
         ..Default::default()
     };
     let depth = |e: &HarvestEntry| e.path.iter().filter(|&&b| b == b'/').count();
@@ -1087,11 +1304,18 @@ pub(crate) fn apply(
                 .iter()
                 .min_by(|a, b| a.path.cmp(&b.path))
                 .ok_or_else(|| invalid(format!("empty hardlink group for ino {ino}")))?;
-            let content = first
-                .content
-                .as_ref()
-                .ok_or_else(|| invalid(format!("no dumped content for {:?}", first.path)))?;
-            let h = hash_file_content(store, content, first.size)?;
+            // Phase 36: an unchanged group leader reuses the baseline hash —
+            // no content re-read, no re-hash.
+            let h = match first.reused_hash {
+                Some(h) => h,
+                None => {
+                    let content = first
+                        .content
+                        .as_ref()
+                        .ok_or_else(|| invalid(format!("no dumped content for {:?}", first.path)))?;
+                    hash_file_content(store, content, first.size)?
+                }
+            };
             let id = vfs::collision_free_id_in(
                 table,
                 crate::attrs::derive_inode_id(&h, &first.path),
@@ -1099,6 +1323,7 @@ pub(crate) fn apply(
                 &|s| crate::attrs::derive_inode_id_salted(&h, &first.path, s),
             );
             group_ids.insert(*ino, (id, h));
+            hashes_out.insert(*ino, h);
             stats.files += 1;
             stats.bytes += first.size;
         }
@@ -1120,6 +1345,7 @@ pub(crate) fn apply(
             table,
             &group_ids,
             &mut stats,
+            hashes_out,
         )
         .map_err(|e2| {
             io::Error::new(
@@ -1501,6 +1727,7 @@ fn upsert_one(
     table: &InodeTable,
     group_ids: &BTreeMap<u64, (Hash, Hash)>,
     stats: &mut HarvestStats,
+    hashes_out: &mut BTreeMap<u64, Hash>,
 ) -> io::Result<()> {
     let path = &e.path;
     let sfmt = e.kind.sfmt();
@@ -1537,11 +1764,19 @@ fn upsert_one(
                 // Group member: the pre-pass wrote the content once.
                 (EntryKind::Blob, *h)
             } else {
-                let content = e
-                    .content
-                    .as_ref()
-                    .ok_or_else(|| invalid(format!("no dumped content for {:?}", e.path)))?;
-                let h = hash_file_content(store, content, e.size)?;
+                // Phase 36: an unchanged file reuses the baseline hash — no
+                // content re-read, no re-hash.
+                let h = match e.reused_hash {
+                    Some(h) => h,
+                    None => {
+                        let content = e
+                            .content
+                            .as_ref()
+                            .ok_or_else(|| invalid(format!("no dumped content for {:?}", e.path)))?;
+                        hash_file_content(store, content, e.size)?
+                    }
+                };
+                hashes_out.insert(e.ino, h);
                 stats.files += 1;
                 stats.bytes += e.size;
                 (EntryKind::Blob, h)
@@ -1758,7 +1993,7 @@ mod tests {
             ],
         );
         let work = tempfile::tempdir().expect("work");
-        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
 
         let by_path: BTreeMap<&[u8], &HarvestEntry> = h
             .upserts
@@ -1821,7 +2056,7 @@ mod tests {
             &["ea_set /upper/renamed trusted.overlay.redirect \"orig\"".to_string()],
         );
         let work = tempfile::tempdir().expect("work");
-        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
         let e = &h.upserts[0];
         assert_eq!(e.path, b"/renamed".to_vec());
         assert_eq!(e.redirect.as_deref(), Some(b"orig".as_slice()));
@@ -1844,7 +2079,7 @@ mod tests {
             &["ea_set /upper/renamed trusted.overlay.redirect \"\"".to_string()],
         );
         let work = tempfile::tempdir().expect("work");
-        let r = parse_upper(&img, "/upper", work.path());
+        let r = parse_upper(&img, "/upper", work.path(), None).map(|(h, _)| h);
         assert!(r.is_err(), "an empty redirect must fail loudly");
         // debugfs prints a zero-length value with no ` = ` separator — the
         // failure fires at the xattr-line parse (loud either way).
@@ -1887,7 +2122,7 @@ mod tests {
         std::os::unix::fs::symlink(long_target, s.join("upper/slow-link")).expect("symlink");
         let (_tmp, img) = mkimage(s, &[]);
         let work = tempfile::tempdir().expect("work");
-        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
         let e = &h.upserts[0];
         assert_eq!(e.kind, HarvestKind::Symlink);
         assert_eq!(
@@ -1913,7 +2148,7 @@ mod tests {
         std::fs::write(s.join("work/work/residue"), b"r\n").expect("write");
         let (_tmp, img) = mkimage(s, &[]);
         let work = tempfile::tempdir().expect("work");
-        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
         assert_eq!(h.upserts.len(), 1);
         assert_eq!(h.upserts[0].path, b"/a.txt".to_vec());
     }
@@ -1963,7 +2198,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let work = tempfile::tempdir().expect("work");
-        let h = parse_upper(&img, "/upper", work.path()).expect("parse_upper");
+        let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
         assert_eq!(h.dead_slots, 1, "one dead slot skipped: {h:?}");
         let names: Vec<&[u8]> = h.upserts.iter().map(|e| e.path.as_slice()).collect();
         assert!(names.contains(&b"/d".as_slice()));
@@ -1986,13 +2221,49 @@ mod tests {
         let junk = tmp.path().join("junk.img");
         std::fs::write(&junk, b"not an ext4 image at all").expect("write junk");
         let work = tmp.path().join("w1");
-        assert!(parse_upper(&junk, "/upper", &work).is_err());
+        assert!(parse_upper(&junk, "/upper", &work, None).map(|(h, _)| h).is_err());
 
         let stmp = tempfile::tempdir().expect("tmp");
         std::fs::create_dir_all(stmp.path().join("other")).expect("mkdir");
         let (_t2, img) = mkimage(stmp.path(), &[]);
         let work2 = tmp.path().join("w2");
-        let e = parse_upper(&img, "/upper", &work2).expect_err("missing upper must fail");
+        let e = parse_upper(&img, "/upper", &work2, None).map(|(h, _)| h).expect_err("missing upper must fail");
         assert!(format!("{e}").contains("agentvfs harvest"), "error: {e}");
+    }
+
+    /// Phase 36 measurement probe (not a gate): HARVEST_TIME_IMG=<upper.img>
+    /// runs the real harvest on a captured upper and prints the walk/dump
+    /// split. `cargo test -p agentvfs harvest_time_probe -- --nocapture`.
+    #[test]
+    fn harvest_time_probe() {
+        let Ok(img) = std::env::var("HARVEST_TIME_IMG") else {
+            eprintln!("skip: HARVEST_TIME_IMG unset");
+            return;
+        };
+        let work = tempfile::tempdir().expect("work");
+        let (h, _seed) = parse_upper(std::path::Path::new(&img), "/upper", work.path(), None)
+            .expect("parse_upper");
+        let files = h
+            .upserts
+            .iter()
+            .filter(|e| e.kind == HarvestKind::Regular)
+            .count();
+        let bytes: u64 = h
+            .upserts
+            .iter()
+            .filter(|e| e.kind == HarvestKind::Regular)
+            .map(|e| e.size)
+            .sum();
+        eprintln!(
+            "HARVEST_TIME entries={} files={} bytes={} walk_ms={} (ls={} stat={}) dump_ms={} wall_ms={}",
+            h.entries_walked,
+            files,
+            bytes,
+            h.walk_ms,
+            h.ls_ms,
+            h.stat_ms,
+            h.dump_ms,
+            h.wall.as_millis()
+        );
     }
 }

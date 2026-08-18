@@ -416,6 +416,7 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
                 "subtree_hides": h.subtree_hides,
                 "stale_erased": h.stale_erased,
                 "dead_slots": h.dead_slots,
+                "reused": h.reused,
                 "bytes": h.bytes,
                 "wall_ms": h.wall_ms,
                 "copy_ms": h.copy_ms,

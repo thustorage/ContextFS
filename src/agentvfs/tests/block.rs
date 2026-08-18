@@ -1017,7 +1017,9 @@ fn two_checkpoint_accumulation() {
     // checkpoint k1: the parity battery.
     let (staging, fixups) = battery_upper_staging();
     build_upper_image(staging.path(), &fixups, &images);
-    let _o1 = fs_b.checkpoint_handle().commit().expect("commit k1");
+    let o1 = fs_b.checkpoint_handle().commit().expect("commit k1");
+    let h1 = o1.harvest.expect("harvest k1");
+    assert_eq!(h1.reused, 0, "the first harvest has no baseline: {h1:?}");
     let id_k1 = committed(&store_blk, "main")
         .get(b"/newdir/f1".as_slice())
         .and_then(|e| e.group);
@@ -1067,6 +1069,10 @@ fn two_checkpoint_accumulation() {
     let o2 = fs_b.checkpoint_handle().commit().expect("commit k2");
     let h2 = o2.harvest.expect("harvest k2");
     assert_eq!(h2.stale_erased, 1, "l1 erased by reconcile: {h2:?}");
+    // Phase 36: the unchanged files (rep.txt + the hl-a/hl-b group inode)
+    // reused the k1 baseline's content hash — no dump, no re-hash; f1 was
+    // re-created under a fresh inode (generation leg) and f3 is new.
+    assert_eq!(h2.reused, 2, "unchanged files reuse the baseline: {h2:?}");
 
     // inode-id stability across the content edit (the reuse rule).
     let id_k2 = committed(&store_blk, "main")

@@ -96,6 +96,11 @@ pub(crate) struct BlockShared {
     /// The staging upper copy awaiting its commit's root hash (set by
     /// harvest_checkpoint, consumed by finish_checkpoint).
     pending_copy: Mutex<Option<PathBuf>>,
+    /// Phase 36: the incremental-harvest baseline (the last committed
+    /// harvest's change keys + content hashes). Consulted only when the
+    /// live upper's host (dev, ino) matches — a rebound/forked upper drops
+    /// to a full harvest — and dropped on any harvest failure.
+    baseline: Mutex<Option<upper_harvest::HarvestBaseline>>,
 }
 
 impl BlockShared {
@@ -125,6 +130,7 @@ impl BlockShared {
             ),
             cfg,
             pending_copy: Mutex::new(None),
+            baseline: Mutex::new(None),
         }))
     }
 
@@ -189,14 +195,30 @@ impl BlockShared {
             }
         })?;
         std::fs::create_dir_all(&work)?;
-        let harvest = upper_harvest::parse_upper(&copy, UPPER_DIR, &work)
+        // Phase 36: the incremental baseline applies only while the live
+        // upper is the SAME host file it was built from (a rebind/fork
+        // repoints it — the old baseline drops to a full harvest). Take it
+        // now: any failure below leaves the slot empty (conservative).
+        use std::os::unix::fs::MetadataExt;
+        let (hdev, hino) = (meta.dev(), meta.ino());
+        let prior = self.baseline.lock().expect("baseline poisoned").take();
+        let consult = prior.filter(|b| b.upper_dev == hdev && b.upper_ino == hino);
+        let (harvest, seed) = upper_harvest::parse_upper(&copy, UPPER_DIR, &work, consult.as_ref())
             .map_err(|e| io::Error::new(e.kind(), format!("block: parse upper: {e}")))?;
         let t_apply = std::time::Instant::now();
-        let mut stats = upper_harvest::apply(&harvest, ctx, wt, store, table)
-            .map_err(|e| io::Error::new(e.kind(), format!("block: apply: {e}")))?;
+        let mut hashes = std::collections::BTreeMap::new();
+        let mut stats =
+            upper_harvest::apply(&harvest, ctx, wt, store, table, &mut hashes)
+                .map_err(|e| io::Error::new(e.kind(), format!("block: apply: {e}")))?;
         stats.apply_ms = t_apply.elapsed().as_millis() as u64;
         stats.copy_ms = copy_ms;
         stats.wall_ms += harvest.wall.as_millis() as u64;
+        // Only a fully merged harvest becomes the next baseline.
+        *self.baseline.lock().expect("baseline poisoned") = Some(seed.into_baseline(
+            hdev,
+            hino,
+            hashes,
+        ));
         let mut pending = self.pending_copy.lock().expect("pending_copy poisoned");
         *pending = Some(copy);
         Ok(stats)
@@ -384,11 +406,23 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 /// Zero-block-skipping file copy (sparse upper images are mostly holes):
 /// 1 MiB windows, all-zero windows never written; the tail ftruncate keeps
 /// the logical size exact. Returns the logical size.
+/// Sparse copy of a (paused, frozen) upper image: SEEK_DATA/SEEK_HOLE over
+/// the extent map so holes are neither read nor scanned (the 512 MB upper
+/// is ~15–30% allocated at dig scale — the previous read-everything +
+/// zero-scan windowed loop paid full-image reads per checkpoint). Falls
+/// back to the byte loop when the host fs can't map holes (EOPNOTSUPP/
+/// EINVAL/ENXIO-at-start).
 fn sparse_copy(src: &Path, dst: &Path) -> io::Result<u64> {
     use std::os::unix::fs::FileExt;
     let i = std::fs::File::open(src)?;
     let o = std::fs::File::create(dst)?;
     let len = i.metadata()?.len();
+    if copy_sparse_extents(&i, &o, len).is_ok() {
+        o.set_len(len)?;
+        o.sync_all()?;
+        return Ok(len);
+    }
+    // Fallback: windowed read + zero-scan (the pre-Phase-36 shape).
     let mut off = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     while off < len {
@@ -405,6 +439,42 @@ fn sparse_copy(src: &Path, dst: &Path) -> io::Result<u64> {
     o.set_len(len)?;
     o.sync_all()?;
     Ok(len)
+}
+
+/// Extent-mapped copy (the sparse_copy fast path).
+fn copy_sparse_extents(i: &std::fs::File, o: &std::fs::File, len: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let src = i.as_raw_fd();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < len {
+        let data = unsafe { libc::lseek64(src, off as i64, libc::SEEK_DATA) };
+        if data < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENXIO) {
+                return Ok(()); // no data extent at/past off — the tail is hole
+            }
+            return Err(e); // the caller falls back to the byte loop
+        }
+        let mut cur = data as u64;
+        let hole = unsafe { libc::lseek64(src, cur as i64, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = std::cmp::min(hole as u64, len);
+        while cur < end {
+            let want = std::cmp::min(buf.len() as u64, end - cur) as usize;
+            let slice = buf.get_mut(..want).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "sparse extent window")
+            })?;
+            i.read_exact_at(slice, cur)?;
+            o.write_all_at(slice, cur)?;
+            cur += want as u64;
+        }
+        off = end;
+    }
+    Ok(())
 }
 
 fn run_tool(prog: &str, args: &[String]) -> io::Result<()> {

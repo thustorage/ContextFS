@@ -2506,15 +2506,41 @@ impl AgentVfs {
     /// through its own overlay mount instead of suffering the VM restore
     /// envelope. An uncommitted delta at call time is part of `before` —
     /// the ops revert it exactly as the swap discards it.
+    ///
+    /// Phase 38: the swap's invalidation is PRECISE here — the generation
+    /// bump covers exactly the delta's paths, not every live node. The fs
+    /// arm's in-place rollback rides this path under a RUNNING guest: the
+    /// mass bump made every cached dentry race revalidation at once (the
+    /// Phase-37 storm class — getcwd ENOENTs mid-walk, exec faults racing
+    /// inode re-instantiation); an unchanged path now keeps its generation,
+    /// so the guest's cached state for unchanged content stays valid. The
+    /// bump-all's safety argument does not weaken: the delta IS the changed
+    /// set by construction (the block arm's guest apply trusts it
+    /// byte-exactly). Swap-orphaned nodes (deleted by the rollback) are
+    /// swept to deleted-and-draining by `swap_rebuild`.
     pub fn rollback_with_delta(&self, root: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
         let control = self.control_lock();
         let branch = control.branch.clone();
         let before = crate::tree_delta::overlay_map(&self.wt);
-        self.swap_tree(root, Some(&branch))?;
+        self.swap_rebuild(root, Some(&branch))?;
         let after = crate::tree_delta::overlay_map(&self.wt);
         let ops = crate::tree_delta::delta_of(self.store.as_ref(), &before, &after, &mut |p| {
             self.base_probe(p)
         })?;
+        {
+            use std::collections::HashSet;
+            let changed: HashSet<&[u8]> = ops
+                .iter()
+                .map(|op| match op {
+                    crate::tree_delta::DeltaOp::File { path, .. }
+                    | crate::tree_delta::DeltaOp::Symlink { path, .. }
+                    | crate::tree_delta::DeltaOp::Mkdir { path, .. }
+                    | crate::tree_delta::DeltaOp::Delete { path } => path.as_bytes(),
+                })
+                .collect();
+            self.table
+                .bump_generations(&|n: &Node| changed.contains(n.path.as_slice()));
+        }
         // The batched content side-channel: every content-carrying op's
         // bytes + restore metadata into ONE synthetic file the guest reads
         // in a single streamed read (collapsing the per-file control-plane
@@ -3207,6 +3233,21 @@ impl AgentVfs {
     /// guard also stops a racing write from re-staging old-tree content onto
     /// the new tree mid-swap.
     fn swap_tree(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+        self.swap_rebuild(root, advance_branch)?;
+        // Conservative atomic invalidation: bump every live node (root
+        // included). An unchanged node costs one revalidation; a missed
+        // change is a correctness bug. For the callers without a delta
+        // (restore-envelope rollback, branch_select) this stays the rule;
+        // `rollback_with_delta` invalidates precisely instead (Phase 38).
+        self.table.bump_generations(&|n: &Node| !n.deleted);
+        Ok(())
+    }
+
+    /// The swap's shared body: WorkingTree rebuild + handle reset + branch
+    /// advance + DAX scratches + the orphan sweep + the tree epoch. The
+    /// invalidation policy rides on top (`swap_tree` bumps everything;
+    /// `rollback_with_delta` bumps exactly the delta's paths).
+    fn swap_rebuild(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
         let mut handles = self.handles_lock();
         rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
         for fh in handles.files.values_mut() {
@@ -3225,16 +3266,40 @@ impl AgentVfs {
         // the guest revalidate. Window pages are MAP_SHARED — the swap is
         // immediately guest-visible, no page cache between.
         self.dax_rollback_scratches()?;
-        // Conservative atomic invalidation: bump every live node (root
-        // included). An unchanged node costs one revalidation; a missed
-        // change is a correctness bug. A precise tree-diff predicate is a
-        // documented later refinement (Phase 5 spec, risks).
-        self.table.bump_generations(&|n: &Node| !n.deleted);
+        self.drain_swap_orphans();
         // Phase 17: the tree swap invalidates every opendir snapshot cache
         // (per-node dir_versions are untouched; the epoch mismatch forces
         // rebuild on next opendir).
         self.tree_epoch.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Phase 38: a tree swap can orphan live nodes. An overlay-backed node
+    /// whose path is absent from the NEW WorkingTree (a rollback-deleted
+    /// path, or one the swap un-hid back to the base image — `wt.lookup`
+    /// filters tombstones) would otherwise stay "live" FOREVER:
+    /// mark_deleted rides guest unlinks only, so swap-orphaned nodes never
+    /// drain and the table's bound (the live tree plus draining zombies)
+    /// breaks. Sweep them to deleted with no snapshot: open handles keep
+    /// serving from the open-time fallback_blob, the node drains on
+    /// forget. Base-backed nodes are never swap-orphaned (the image is
+    /// immutable); scratch-backed nodes (Phase 21 DAX windows) keep their
+    /// lifetime to the mapping machinery. POSIX unlink semantics for a
+    /// swap-deleted path: old bytes for existing opens, ENOENT for new
+    /// lookups.
+    fn drain_swap_orphans(&self) {
+        // scratch-backed nodes (Phase 21 DAX windows) are EXCLUDED: their
+        // lifetime belongs to the mapping machinery (a base-only scratch
+        // node with a live WRITE mapping must survive the swap — the
+        // re-materialization step above serves it from the new tree).
+        let orphans = self.table.live_ids_matching(&|n: &Node| {
+            n.backing == Backing::Overlay
+                && !n.scratch
+                && self.wt.lookup(&n.path).is_none()
+        });
+        for id in orphans {
+            self.table.mark_deleted(id, None);
+        }
     }
 
     fn control_lock(&self) -> std::sync::MutexGuard<'_, ControlState> {

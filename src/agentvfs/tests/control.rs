@@ -446,6 +446,80 @@ fn rollback_bumps_all_live_generations() {
 }
 
 #[test]
+fn rollback_with_delta_invalidates_precisely_and_sweeps_orphans() {
+    // Phase 38: the delta rollback's invalidation is PRECISE — generations
+    // bump only for the delta's paths (an unchanged path keeps the guest's
+    // cached dentry/attrs/pages valid — the fs-arm in-place swap runs under
+    // a live guest); swap-orphaned nodes (a path the rollback deletes) are
+    // swept to deleted-and-draining so the table stays bounded.
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/etc/issue", b"AAAA").unwrap();
+    let r1 = fs.commit().expect("commit v1");
+    write_file(&fs, "/etc/issue", b"BBBBBB").unwrap();
+    write_file(&fs, "/newfile.txt", b"new in v2\n").unwrap();
+    let r2 = fs.commit().expect("commit v2");
+    assert_ne!(r1, r2);
+
+    let hello = lp(&fs, "/hello.txt").unwrap();
+    let issue = lp(&fs, "/etc/issue").unwrap();
+    let newfile = lp(&fs, "/newfile.txt").unwrap();
+    let root = lp(&fs, "/").unwrap();
+
+    let ops = fs.rollback_with_delta(&r1).expect("rollback_with_delta");
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/etc/issue"
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::Delete { path } if path == "/newfile.txt"
+    )));
+
+    // unchanged paths: identity AND generation intact (no revalidation
+    // storm for unchanged content)
+    let hello2 = lp(&fs, "/hello.txt").unwrap();
+    assert_eq!(hello2.inode, hello.inode, "unchanged base node identity");
+    assert_eq!(
+        hello2.generation, hello.generation,
+        "unchanged path keeps its generation (precise invalidation)"
+    );
+    // the changed path bumps (same nodeid — identity by key)
+    let issue2 = lp(&fs, "/etc/issue").unwrap();
+    assert_eq!(issue2.inode, issue.inode, "overlay node identity by key");
+    assert!(
+        issue2.generation > issue.generation,
+        "changed path bumps: {} -> {}",
+        issue.generation, issue2.generation
+    );
+    assert_eq!(issue2.attr.st_size, 4, "attrs from the rolled-back revision");
+    // the root is not in the delta: no bump
+    let root2 = lp(&fs, "/").unwrap();
+    assert_eq!(
+        root2.generation, root.generation,
+        "root keeps its generation when the delta never touches it"
+    );
+
+    // the swap-orphan: gone from the served tree, and its node swept to
+    // deleted-and-draining — the last reference's forget evicts it
+    // outright (getattr by nodeid is ESTALE, never a forever-orphan).
+    let err = lp(&fs, "/newfile.txt").expect_err("deleted by the rollback");
+    assert_eq!(errno(&err), libc::ENOENT);
+    fs.forget(&c, newfile.inode, 1);
+    let err = fs
+        .getattr(&c, newfile.inode, None)
+        .expect_err("swept orphan drains on forget");
+    assert_eq!(errno(&err), libc::ESTALE);
+
+    fs.forget(&c, hello.inode, 1);
+    fs.forget(&c, hello2.inode, 1);
+    fs.forget(&c, issue.inode, 1);
+    fs.forget(&c, issue2.inode, 1);
+    fs.forget(&c, root.inode, 1);
+    fs.forget(&c, root2.inode, 1);
+}
+
+#[test]
 fn rollback_vanished_path_goes_stale() {
     let (_t, fs) = mount("main");
     let c = ctx();

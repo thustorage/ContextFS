@@ -83,8 +83,9 @@ fn invalid(msg: String) -> io::Error {
 }
 
 /// The committed overlay tree at `root`, tombstones included, as one flat
-/// path → Entry map.
-fn effective(store: &ObjectStore, root: &Hash) -> io::Result<BTreeMap<Vec<u8>, Entry>> {
+/// path → Entry map. Pub for the rollback path's pre-swap delta/invalidation
+/// planning (`AgentVfs::rollback_with_delta`).
+pub fn effective(store: &ObjectStore, root: &Hash) -> io::Result<BTreeMap<Vec<u8>, Entry>> {
     let wt = WorkingTree::new();
     rebuild_working_tree(root, store, &wt).map_err(map_cas)?;
     Ok(overlay_map(&wt))

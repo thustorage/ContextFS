@@ -506,6 +506,19 @@ impl InodeTable {
         }
     }
 
+    /// Phase 38: ids of the live nodes matching `pred` (a scan for the
+    /// swap-orphan sweep — the caller then `mark_deleted`s each, reusing
+    /// that method's key-retire + drain-evict semantics exactly).
+    pub fn live_ids_matching(&self, pred: &dyn Fn(&Node) -> bool) -> Vec<u64> {
+        let inner = self.lock();
+        inner
+            .by_id
+            .values()
+            .filter(|n| !n.deleted && pred(n))
+            .map(|n| n.id)
+            .collect()
+    }
+
     /// Phase 17 opendir cache: bump a dir's child-set version and drop its
     /// cached snapshot. Called by the create/unlink/rename-class ops on the
     /// resolved parent node (rename: both parents). Content/attr writes never

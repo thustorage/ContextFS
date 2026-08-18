@@ -239,6 +239,72 @@ impl BlockShared {
         self.builder.restore_path(*root, path, upper_img)
     }
 
+    /// The gc-images verb (adapter, periodic): sweep dead content-keyed
+    /// images. `keep` is the live set — every ref head's hex plus the
+    /// caller's physical-stability anchors (the lineage birth root). Only a
+    /// file positively identified as a content-keyed derived artifact
+    /// (`base-<64hex>.img`, `uppers/upper-<64hex>.img`) whose key is NOT in
+    /// `keep` is removed; every other name (the upper.img/base.ext4
+    /// symlinks, in-flight .build-*/.copy-*/.staging-* files, the
+    /// .cache/.harvest-work dirs, adapter-minted upper-fresh-*) is kept by
+    /// construction. Sweeping is always correctness-safe: CAS is the truth
+    /// and the swept image rebuilds on demand via ensure_image (≤7 s).
+    pub(crate) fn gc_images(
+        &self,
+        keep: &std::collections::BTreeSet<String>,
+    ) -> io::Result<GcImagesReport> {
+        let dir = self.images_dir();
+        let mut rep = GcImagesReport {
+            kept: 0,
+            swept: 0,
+            bytes_freed: 0,
+        };
+        for (scan, prefix) in [(dir.clone(), "base-"), (dir.join("uppers"), "upper-")] {
+            let rd = match std::fs::read_dir(&scan) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("block gc: read_dir {}: {e}", scan.display()),
+                    ))
+                }
+            };
+            for ent in rd {
+                let ent = ent?;
+                let name = ent.file_name();
+                let Some(name) = name.to_str() else { continue };
+                // Positive identification of a content-keyed artifact:
+                // <prefix><64 hex>.img. Anything else stays.
+                let Some(hex) = name
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix(".img"))
+                else {
+                    continue;
+                };
+                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                if keep.contains(hex) {
+                    rep.kept += 1;
+                    continue;
+                }
+                // st_blocks: the real allocated bytes (a sparse upper reports
+                // its true footprint, not the logical size).
+                let bytes = ent
+                    .metadata()
+                    .map(|m| std::os::unix::fs::MetadataExt::blocks(&m) * 512)
+                    .unwrap_or(0);
+                std::fs::remove_file(ent.path()).map_err(|e| {
+                    io::Error::new(e.kind(), format!("block gc: remove {name}: {e}"))
+                })?;
+                rep.swept += 1;
+                rep.bytes_freed += bytes;
+            }
+        }
+        Ok(rep)
+    }
+
     /// A fresh upper image: sparse `upper_mb` MiB ext4 holding the overlay's
     /// /upper and /work skeleton dirs.
     fn fresh_upper(&self) -> io::Result<String> {
@@ -286,6 +352,19 @@ pub struct EnsureReport {
     pub build: BuildReport,
     /// Freshly minted upper image path, when requested.
     pub upper: Option<String>,
+}
+
+/// The gc-images verb's payload.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GcImagesReport {
+    /// Content-keyed images kept (live ref heads + the caller's keep list).
+    pub kept: u64,
+    /// Content-keyed images swept (dead keys — rebuildable from CAS on
+    /// demand via ensure_image).
+    pub swept: u64,
+    /// Allocated bytes freed (st_blocks × 512: a sparse upper reports its
+    /// real footprint, not the logical size).
+    pub bytes_freed: u64,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);

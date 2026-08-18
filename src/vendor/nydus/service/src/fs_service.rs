@@ -458,6 +458,26 @@ pub fn agentvfs_api_block_restore_path(
     })
 }
 
+/// `POST /api/v2/agentvfs/block/gc_images`: sweep dead content-keyed images
+/// (base-<hex>.img, uppers/upper-<hex>.img) whose root is not a live ref
+/// head and not in `keep` (extra pinned roots, e.g. the lineage birth
+/// image). CAS is the truth; a swept image rebuilds on demand via
+/// ensure_image. Responds with the serialized GcImagesReport.
+pub fn agentvfs_api_block_gc_images(
+    fs: &Arc<dyn FsService>,
+    keep: &[String],
+) -> nydus_api::ApiResult<String> {
+    let mut roots = Vec::with_capacity(keep.len());
+    for k in keep {
+        roots.push(agentvfs_parse_root(k)?);
+    }
+    with_agentvfs_root(fs, |vfs| {
+        let report = vfs.block_gc_images(&roots).map_err(agentvfs_io_error)?;
+        serde_json::to_string(&report)
+            .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+    })
+}
+
 /// `POST /api/v2/agentvfs/tree_delta`: the replay ops bringing the
 /// committed effective tree at `from` to the one at `to` — the in-place
 /// rollback's guest-apply manifest on the block arm (also usable on the

@@ -919,6 +919,83 @@ fn block_restore_path_wired_verb() {
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
 }
 
+/// Phase 31: the image-GC sweep. Content-keyed images of the live ref head
+/// are kept; dead-key stand-ins are swept (CAS is the truth — they rebuild
+/// on demand); the caller's keep list pins a dead key (the lineage birth
+/// anchor); and every non-content-keyed name (upper.img, upper-fresh-*,
+/// in-flight .build-*) is left alone by construction. The fs arm rejects.
+#[test]
+fn block_gc_images_sweep() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+
+    // One real commit: root_a is the live head "main"; its upper image is
+    // written synchronously by finish_checkpoint, its base image by the
+    // ensure (which also waits out the racing async builder).
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let root_a = fs.checkpoint_handle().commit().expect("commit A").root;
+    let _ = fs.block_ensure_image(&root_a, false).expect("ensure A");
+    let a_hex = hash_to_hex(&root_a);
+    let base_a = images.join(format!("base-{a_hex}.img"));
+    let upper_a = images.join("uppers").join(format!("upper-{a_hex}.img"));
+    assert!(base_a.exists() && upper_a.exists());
+
+    // Dead-key stand-ins (ZERO_HASH is never a live head) + the names the
+    // sweep must never touch.
+    let dead_hex = hash_to_hex(&agentvfs::hash::ZERO_HASH);
+    let base_dead = images.join(format!("base-{dead_hex}.img"));
+    let upper_dead = images.join("uppers").join(format!("upper-{dead_hex}.img"));
+    std::fs::write(&base_dead, vec![1u8; 1 << 20]).expect("base dead");
+    std::fs::write(&upper_dead, vec![1u8; 1 << 20]).expect("upper dead");
+    let fresh = images.join("upper-fresh-1-0.img");
+    let inflight = images.join(format!(".build-{dead_hex}.img"));
+    std::fs::write(&fresh, b"adapter-minted fresh upper\n").expect("fresh");
+    std::fs::write(&inflight, b"in-flight build\n").expect("inflight");
+    let live_upper = images.join("upper.img");
+    assert!(live_upper.exists());
+
+    // Sweep with no keep list: the live head's pair kept, the dead pair
+    // swept, every other name untouched.
+    let rep = fs.block_gc_images(&[]).expect("gc");
+    assert_eq!((rep.kept, rep.swept), (2, 2), "{rep:?}");
+    assert!(rep.bytes_freed > 0, "swept stand-ins carried blocks: {rep:?}");
+    assert!(base_a.exists() && upper_a.exists(), "live head images kept");
+    assert!(!base_dead.exists() && !upper_dead.exists(), "dead images swept");
+    assert!(
+        fresh.exists() && inflight.exists() && live_upper.exists(),
+        "non-content-keyed names untouched"
+    );
+
+    // The keep list pins a dead key (the lineage birth anchor): the same
+    // dead pair is now kept.
+    std::fs::write(&base_dead, vec![1u8; 1 << 20]).expect("base dead 2");
+    std::fs::write(&upper_dead, vec![1u8; 1 << 20]).expect("upper dead 2");
+    let rep2 = fs
+        .block_gc_images(&[agentvfs::hash::ZERO_HASH])
+        .expect("gc keep");
+    assert_eq!((rep2.kept, rep2.swept), (4, 0), "{rep2:?}");
+    assert!(base_dead.exists() && upper_dead.exists(), "keep list pins a dead key");
+
+    // The fs arm rejects the verb.
+    let fs_plain = mount_at(
+        &tmp.path().join("store-fs"),
+        &tmp.path().join("cache-fs"),
+        None,
+    );
+    let e = fs_plain
+        .block_gc_images(&[])
+        .expect_err("the fs arm must reject block_gc_images");
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+}
+
 /// Two checkpoints on one upper: content edit, upper-internal delete (stale
 /// reconcile), pure add — plus inode-id stability of the edited file.
 #[test]

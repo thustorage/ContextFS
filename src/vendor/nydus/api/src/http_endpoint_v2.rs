@@ -293,6 +293,34 @@ impl EndpointHandler for AgentVfsBlockRestorePathHandlerV2 {
         }
     }
 }
+
+/// Request body of `POST /agentvfs/block/gc_images`.
+#[derive(Deserialize)]
+struct AgentVfsBlockGcImagesCmd {
+    #[serde(default)]
+    keep: Vec<String>,
+}
+
+/// Block mode: sweep dead content-keyed images (rebuildable from CAS on
+/// demand); `keep` pins extra roots (the lineage birth image) beyond the
+/// live ref heads.
+pub struct AgentVfsBlockGcImagesHandlerV2 {}
+impl EndpointHandler for AgentVfsBlockGcImagesHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsBlockGcImagesCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsBlockGcImages(cmd.keep));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
 // === AGENTVFS LOCAL CHANGE END ===
 
 /// Request body of `POST /agentvfs/tree_delta`.

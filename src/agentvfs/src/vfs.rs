@@ -2296,6 +2296,35 @@ impl AgentVfs {
         }
     }
 
+    /// Phase 31: the block-mode gc-images verb (adapter, periodic). Sweep
+    /// the content-keyed images whose root is neither a live ref head nor in
+    /// `keep_roots` (the caller's physical-stability anchors — the lineage
+    /// birth root the daemon cannot know). Images are LOCAL derived
+    /// artifacts; CAS is the truth and a swept image rebuilds on demand via
+    /// `block_ensure_image`, so sweeping never touches correctness and never
+    /// deletes store objects. InvalidInput on the fs arm.
+    pub fn block_gc_images(
+        &self,
+        keep_roots: &[Hash],
+    ) -> io::Result<crate::image_builder::GcImagesReport> {
+        match &self.block {
+            Some(b) => {
+                let mut keep = std::collections::BTreeSet::new();
+                for (_, h) in self.store.list_refs().map_err(map_cas)? {
+                    keep.insert(hash_to_hex(&h));
+                }
+                for h in keep_roots {
+                    keep.insert(hash_to_hex(h));
+                }
+                b.gc_images(&keep)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: gc_images on a non-block mount",
+            )),
+        }
+    }
+
     /// Phase 28: file-granular restore for the block arm — write `path` as
     /// committed at THIS view's root (the caller pins the view via
     /// `new_view`) into an OFFLINE upper image. The inverse harvest; the

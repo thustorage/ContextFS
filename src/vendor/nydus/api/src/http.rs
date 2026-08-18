@@ -145,6 +145,11 @@ pub enum ApiRequest {
     /// an OFFLINE upper image path — a single-file restore at a generation
     /// boundary, no full rollback.
     AgentVfsBlockRestorePath(String, String, String),
+    /// Block mode: sweep dead content-keyed images (base-<hex>.img,
+    /// uppers/upper-<hex>.img) whose root is not a live ref head and not in
+    /// the keep list (hex roots, e.g. the lineage birth image). CAS is the
+    /// truth; a swept image rebuilds on demand. Periodic adapter call.
+    AgentVfsBlockGcImages(Vec<String>),
     /// Committed-tree delta `(from-root hex, to-root hex)`: the replay ops
     /// bringing one effective tree to the other (the in-place rollback's
     /// guest-apply manifest).

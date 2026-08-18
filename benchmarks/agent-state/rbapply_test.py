@@ -20,8 +20,32 @@ NOW = int(time.time())
 
 def build_pack(entries):
     """entries: [(kind, relpath, mode, uid, gid, msec, mnsec, xattrs, content)]
-    kind: 0 file / 1 symlink / 2 mkdir — the vfs.rs RB_PACK wire format."""
+    kind: 0 file / 1 symlink / 2 mkdir — the vfs.rs RB_PACK v1 wire format."""
     out = len(entries).to_bytes(4, "little")
+    for (kind, rel, mode, uid, gid, msec, mnsec, xa, content) in entries:
+        rb = rel.encode()
+        out += bytes([kind])
+        out += len(rb).to_bytes(2, "little") + rb
+        out += mode.to_bytes(4, "little") + uid.to_bytes(4, "little") + gid.to_bytes(4, "little")
+        out += msec.to_bytes(8, "little", signed=True) + mnsec.to_bytes(4, "little")
+        out += len(xa).to_bytes(2, "little")
+        for name, val in xa:
+            nb = name.encode()
+            out += len(nb).to_bytes(2, "little") + nb + len(val).to_bytes(4, "little") + val
+        out += len(content).to_bytes(8, "little") + content
+    return out
+
+
+def build_pack_v2(ops, entries):
+    """v2 (Phase 34): the ordered op section (kind: 0 file / 1 symlink /
+    2 mkdir / 3 delete) + the content entries (same layout as v1).
+    ops: [(kind, relpath)] in apply order; entries as in build_pack."""
+    out = b"RBPK" + (2).to_bytes(4, "little")
+    out += len(ops).to_bytes(4, "little")
+    for kind, rel in ops:
+        rb = rel.encode()
+        out += bytes([kind]) + len(rb).to_bytes(2, "little") + rb
+    out += len(entries).to_bytes(4, "little")
     for (kind, rel, mode, uid, gid, msec, mnsec, xa, content) in entries:
         rb = rel.encode()
         out += bytes([kind])
@@ -192,6 +216,59 @@ def main():
     run_helper(root, f"RB\tfile\t{root}/keep.txt\t\n",
                build_pack(entries[:1]), expect_rc=1)
     print("case 5 (missing pack entry → loud failure): OK")
+
+    # ---- Case 6: v2 — the op section IS the manifest (empty stdin) ----
+    base = Path(tempfile.mkdtemp(prefix="rbapply-t6-"))
+    root = base / "root"
+    root.mkdir()
+    mkbefore(root)
+    ops = [
+        (3, rel(root / "del-dir")),                     # delete
+        (2, rel(root / "newdir")),                      # mkdir
+        (0, rel(root / "keep.txt")),                    # file
+        (0, rel(root / "newdir" / "blob.bin")),         # file (into the new dir)
+        (1, rel(root / "target-link")),                 # symlink
+    ]
+    entries2 = [
+        (2, rel(root / "newdir"), 0o750, UID, GID, NOW - 100, 12345, [], b""),
+        (0, rel(root / "keep.txt"), 0o640, UID, GID, NOW - 50, 999,
+         [("user.fresh", b"yes")], b"restored content\n"),
+        (0, rel(root / "newdir" / "blob.bin"), 0o644, UID, GID, NOW - 9, 55, [],
+         bytes(range(256)) * 40),
+        (1, rel(root / "target-link"), 0, UID, GID, NOW - 3, 77, [], b"/etc/motd"),
+    ]
+    proc = run_helper(root, "", build_pack_v2(ops, entries2))  # empty manifest
+    out = proc.stdout.decode()
+    assert out.strip() == "RBAPPLIED ops=5 pack=1", out
+    assert not (root / "del-dir").exists()
+    assert (root / "newdir" / "blob.bin").read_bytes() == bytes(range(256)) * 40
+    assert (root / "keep.txt").read_bytes() == b"restored content\n"
+    assert os.getxattr(root / "keep.txt", "user.fresh") == b"yes"
+    assert "user.stale" not in os.listxattr(root / "keep.txt")
+    assert os.readlink(root / "target-link") == "/etc/motd"
+    assert stat.S_IMODE(os.lstat(root / "newdir").st_mode) == 0o750
+    print("case 6 (v2: op section drives, empty stdin): OK")
+
+    # ---- Case 7: v2 delete-only (op section alone, zero content entries) ----
+    base = Path(tempfile.mkdtemp(prefix="rbapply-t7-"))
+    root = base / "root"
+    root.mkdir()
+    mkbefore(root)
+    ops = [(3, rel(root / "del-dir")), (3, rel(root / "del-file.txt"))]
+    proc = run_helper(root, "", build_pack_v2(ops, []))
+    assert "ops=2 pack=1" in proc.stdout.decode()
+    assert not (root / "del-dir").exists() and not (root / "del-file.txt").exists()
+    print("case 7 (v2 delete-only): OK")
+
+    # ---- Case 8: v2 with an unknown version fails loudly ----
+    base = Path(tempfile.mkdtemp(prefix="rbapply-t8-"))
+    root = base / "root"
+    root.mkdir()
+    mkbefore(root)
+    bad = bytearray(build_pack_v2([(3, rel(root / "del-file.txt"))], []))
+    bad[4:8] = (99).to_bytes(4, "little")
+    run_helper(root, "", bytes(bad), expect_rc=1)
+    print("case 8 (unknown v2 version → loud failure): OK")
 
     print("ALL RBAPPLY CASES PASS")
 

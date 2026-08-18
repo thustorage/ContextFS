@@ -406,10 +406,26 @@ impl<'a> Cursor<'a> {
 }
 
 /// Strict parse: any truncation or trailing garbage fails the test.
-fn parse_pack(buf: &[u8]) -> io::Result<HashMap<Vec<u8>, PackEntry>> {
+/// v2 (Phase 34): "RBPK" + u32 version(2) + the ordered op section
+/// (u32 count; per op u8 kind, u16 path_len, path) ahead of the content
+/// entries. Returns (ops_in_apply_order, entries_by_path).
+fn parse_pack(buf: &[u8]) -> io::Result<(Vec<(u8, Vec<u8>)>, HashMap<Vec<u8>, PackEntry>)> {
     let mut c = Cursor { buf, pos: 0 };
-    let count = c.u32()?;
+    let mut ops = Vec::new();
     let mut entries = HashMap::new();
+    let head = c.take(4)?;
+    if head == b"RBPK" {
+        let version = c.u32()?;
+        assert_eq!(version, 2, "unknown pack version {version}");
+        let op_count = c.u32()?;
+        for _ in 0..op_count {
+            let kind = c.u8()?;
+            let path_len = c.u16()? as usize;
+            let path = c.take(path_len)?.to_vec();
+            ops.push((kind, path));
+        }
+    }
+    let count = c.u32()?;
     for _ in 0..count {
         let kind = c.u8()?;
         let path_len = c.u16()? as usize;
@@ -445,7 +461,7 @@ fn parse_pack(buf: &[u8]) -> io::Result<HashMap<Vec<u8>, PackEntry>> {
         );
     }
     assert_eq!(c.pos, buf.len(), "pack has trailing bytes");
-    Ok(entries)
+    Ok((ops, entries))
 }
 
 /// Read the whole synthetic pack through the trait's serving path
@@ -546,8 +562,26 @@ fn rb_pack_assembled_and_served() {
         .rb_pack_snapshot_for_test()
         .expect("a content-carrying delta assembles a pack");
     assert_eq!(gen, 1, "the first assembled pack is generation 1");
-    let entries = parse_pack(&data).expect("pack parses");
-    assert_eq!(entries.len(), 5, "delete ops ride no pack entry");
+    let (pack_ops, entries) = parse_pack(&data).expect("pack parses");
+    assert_eq!(entries.len(), 5, "delete ops ride no content entry");
+    // v2: the op-order section mirrors the delta's apply order exactly
+    // (deletes included), with relative paths and the kind bytes.
+    let pack_sig: Vec<(u8, &str)> = pack_ops
+        .iter()
+        .map(|(k, p)| (*k, std::str::from_utf8(p).unwrap()))
+        .collect();
+    assert_eq!(
+        pack_sig,
+        vec![
+            (3, "new.txt"),  // delete
+            (0, "base.txt"), // file (base-restore)
+            (2, "d"),        // mkdir
+            (0, "f.txt"),    // file
+            (0, "gone.txt"), // file
+            (1, "ln"),       // symlink
+        ],
+        "the op section carries the manifest's apply order"
+    );
 
     // The ops were driven with Context::default() (uid/gid 0), so the
     // entries carry 0/0 — the pack must mirror the ENTRY's ownership,
@@ -643,10 +677,11 @@ fn rb_pack_assembled_and_served() {
     );
 }
 
-/// A delete-only delta assembles no pack: the reserved name ENOENTs on
-/// lookup/getattr/open afterwards (and did before, on a fresh mount).
+/// v2 (Phase 34): a delete-only delta STILL assembles a pack — the op
+/// section alone (zero content entries) — so the guest needs no serial
+/// manifest at all. Only an EMPTY delta carries no pack (ENOENT).
 #[test]
-fn rb_pack_absent_for_content_free_deltas() {
+fn rb_pack_v2_delete_only_packs_op_section() {
     let (_t, fs) = mount();
     let c = ctx();
     let name = pack_name();
@@ -659,25 +694,30 @@ fn rb_pack_absent_for_content_free_deltas() {
         fs.getattr(&c, RB_PACK_INO, None).unwrap_err().raw_os_error(),
         Some(libc::ENOENT)
     );
-    // A delete-only delta assembles no pack ...
+    // A delete-only delta assembles an op-section-only pack ...
     write_file(&fs, "/tmp.txt", b"t\n").unwrap();
     let r1 = fs.commit().unwrap();
     write_file(&fs, "/ephemeral.txt", b"e\n").unwrap();
     let ops = fs.rollback_with_delta(&r1).unwrap();
     assert_eq!(ops.len(), 1, "only the ephemeral file's delete");
-    assert!(
-        fs.rb_pack_snapshot_for_test().is_none(),
-        "delete-only deltas carry no pack"
+    let (_gen, data) = fs
+        .rb_pack_snapshot_for_test()
+        .expect("delete-only deltas pack the op section in v2");
+    let (pack_ops, entries) = parse_pack(&data).expect("pack parses");
+    assert!(entries.is_empty(), "no content entries for delete-only");
+    assert_eq!(
+        pack_ops,
+        vec![(3u8, b"ephemeral.txt".to_vec())],
+        "the delete rides the op section"
     );
-    // ... while a content-carrying one installs it ...
+    // ... while a content-carrying one replaces it ...
     write_file(&fs, "/tmp.txt", b"t2\n").unwrap();
     fs.rollback_with_delta(&r1).unwrap();
     assert!(fs.rb_pack_snapshot_for_test().is_some());
-    // ... and a delete-only follow-up withdraws it again (a stale pack
-    // must never serve a newer manifest).
-    write_file(&fs, "/ephemeral2.txt", b"e2\n").unwrap();
+    // ... and an EMPTY delta (rollback to the current tree) withdraws it
+    // (a stale pack must never serve a newer manifest).
     let ops = fs.rollback_with_delta(&r1).unwrap();
-    assert_eq!(ops.len(), 1);
+    assert!(ops.is_empty(), "r1 -> r1 is empty post-rollback");
     assert!(fs.rb_pack_snapshot_for_test().is_none());
     assert_eq!(
         fs.lookup(&c, ROOT_ID, &name).unwrap_err().raw_os_error(),

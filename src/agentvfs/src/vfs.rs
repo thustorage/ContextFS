@@ -49,7 +49,8 @@
 //! rollback-pack mutex is a leaf (taken alone, or after control only).
 //!
 //! Rollback pack (the block arm's batched in-place rollback channel):
-//! `rollback_with_delta` assembles every content-carrying delta op's bytes
+//! `rollback_with_delta` assembles the ordered op list (deletes included —
+//! Phase 34's v2 op section) plus every content-carrying delta op's bytes
 //! (CAS blob or RAFS base, read HOST-locally) plus its restore metadata
 //! into ONE in-memory pack and serves it SYNTHETICALLY at the reserved
 //! root-level name `RB_PACK_NAME` — small intercepts in lookup/getattr/
@@ -59,7 +60,8 @@
 //! commit/serialize path can see) — a transient pack must never pollute
 //! the committed CAS tree. The guest reads it as one streamed read and
 //! writes all files locally, collapsing the per-file control-plane
-//! fetches into one big read. Wire format: see `RB_PACK_NAME`.
+//! fetches AND the serial manifest (the v1 RBCHUNK channel) into one big
+//! read. Wire format: see `RB_PACK_NAME`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
@@ -668,10 +670,15 @@ impl HandleTable {
 /// from the daemon's side buffer (never from the WorkingTree) while a pack
 /// is present; ENOENT otherwise. Wire format (all integers little-endian):
 ///
-///   u32 entry_count
-///   per entry:
-///     u8  kind            (0 = file, 1 = symlink, 2 = mkdir)
+///   v2 (Phase 34: the manifest rides the pack — the ordered op list
+///   replaces the serial RBCHUNK manifest on the guest's apply path):
+///   "RBPK" magic, u32 version (=2)
+///   u32 op_count, per op IN APPLY ORDER:
+///     u8  kind            (0 = file, 1 = symlink, 2 = mkdir, 3 = delete)
 ///     u16 path_len, path bytes (relative — no leading slash)
+///   u32 entry_count
+///   per entry (content-carrying ops only — file/symlink/mkdir):
+///     u8  kind, u16 path_len, path bytes (same keying as the op section)
 ///     u32 mode            (permission bits only, chmod semantics;
 ///                          0 for symlinks)
 ///     u32 uid, u32 gid
@@ -681,8 +688,9 @@ impl HandleTable {
 ///     u64 content_len, content bytes (symlink: the target bytes;
 ///                          mkdir: always 0)
 ///
-/// Delete ops carry no content and ride no pack entry — the guest applies
-/// them locally from the manifest's op list, as today.
+/// v1 (Phase 33, pre-magic): u32 entry_count + the entry layout above.
+/// Delete ops carry no content — no entry; in v2 they ride the op section
+/// (the pack exists for delete-only deltas: entry_count = 0).
 pub const RB_PACK_NAME: &[u8] = b".agentvfs-rbpack";
 
 /// Reserved inode id of the synthetic pack file. Bounds on THREE sides:
@@ -710,6 +718,11 @@ pub const RB_PACK_HANDLE: u64 = 1 << 62;
 const RB_PACK_KIND_FILE: u8 = 0;
 const RB_PACK_KIND_SYMLINK: u8 = 1;
 const RB_PACK_KIND_MKDIR: u8 = 2;
+/// v2 op-section-only kind (a delete has no content entry).
+const RB_PACK_KIND_DELETE: u8 = 3;
+/// v2 wire magic + version (Phase 34: the op-order section).
+const RB_PACK_MAGIC: &[u8; 4] = b"RBPK";
+const RB_PACK_VERSION: u32 = 2;
 
 /// One assembled rollback pack. NEVER rides the WorkingTree, the commit/
 /// serialize path, or the fork state blob — it is a transient serving-side
@@ -2340,6 +2353,16 @@ impl AgentVfs {
             .map(|p| (p.gen, (*p.data).clone()))
     }
 
+    /// Whether a rollback pack is currently served (the v2 pack carries the
+    /// op-order section — the guest needs no serial manifest). The control
+    /// plane reports it so the adapter skips the RBCHUNK channel.
+    pub fn rb_pack_present(&self) -> bool {
+        self.rb_pack
+            .lock()
+            .expect("rb_pack mutex poisoned")
+            .is_some()
+    }
+
     /// The mounted branch name.
     pub fn branch(&self) -> String {
         self.control_lock().branch.clone()
@@ -2537,18 +2560,64 @@ impl AgentVfs {
     /// carrying op's bytes (read HOST-locally — CAS blob for a swapped-in
     /// overlay entry, RAFS read for a base-restore op) plus the restore
     /// metadata the guest must set (mode/uid/gid/mtime/xattrs), serialized
-    /// per the `RB_PACK_NAME` wire format. Returns None when the delta
-    /// carries no content (delete-only: the guest applies locally from the
-    /// manifest, no pack served). Never touches the WorkingTree — the pack
-    /// is a serving-side buffer only.
+    /// per the `RB_PACK_NAME` wire format. v2 (Phase 34): the ordered op
+    /// list (deletes included) is a pack section, so the guest's apply
+    /// needs NO serial manifest — one streamed read carries the whole
+    /// rollback. Returns None only for an empty delta (nothing to apply).
+    /// Never touches the WorkingTree — the pack is a serving-side buffer
+    /// only.
     fn assemble_rb_pack(
         &self,
         ops: &[crate::tree_delta::DeltaOp],
         after: &BTreeMap<Vec<u8>, WtEntry>,
     ) -> io::Result<Option<RbPack>> {
         use crate::tree_delta::DeltaOp;
-        // entry_count is patched once the final count is known.
-        let mut data: Vec<u8> = 0u32.to_le_bytes().to_vec();
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        let mut data: Vec<u8> = Vec::with_capacity(64 * 1024);
+        data.extend_from_slice(RB_PACK_MAGIC);
+        data.extend_from_slice(&RB_PACK_VERSION.to_le_bytes());
+        // The op-order section first: kind + path per op, in apply order
+        // (deletes included — they carry no content entry).
+        data.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        for op in ops {
+            let path = match op {
+                DeltaOp::File { path, .. } => path,
+                DeltaOp::Symlink { path, .. } => path,
+                DeltaOp::Mkdir { path, .. } => path,
+                DeltaOp::Delete { path } => path,
+            };
+            let kind = match op {
+                DeltaOp::File { .. } => RB_PACK_KIND_FILE,
+                DeltaOp::Symlink { .. } => RB_PACK_KIND_SYMLINK,
+                DeltaOp::Mkdir { .. } => RB_PACK_KIND_MKDIR,
+                DeltaOp::Delete { .. } => RB_PACK_KIND_DELETE,
+            };
+            // The wire is relative (no leading slash); the op's path rides
+            // the tree's `/a/b` form.
+            let rel = path
+                .strip_prefix('/')
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("agentvfs rb pack: unrooted delta path {path:?}"),
+                    )
+                })?;
+            if rel.len() > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agentvfs rb pack: path longer than the u16 wire field",
+                ));
+            }
+            data.push(kind);
+            data.extend_from_slice(&(rel.len() as u16).to_le_bytes());
+            data.extend_from_slice(rel.as_bytes());
+        }
+        // The content section: one entry per content-carrying op (the count
+        // field is patched once known).
+        let count_off = data.len();
+        data.extend_from_slice(&0u32.to_le_bytes());
         let mut count: u32 = 0;
         for op in ops {
             let (kind, path, mode, uid, gid, xattrs) = match op {
@@ -2623,10 +2692,8 @@ impl AgentVfs {
             data.extend_from_slice(&(content.len() as u64).to_le_bytes());
             data.extend_from_slice(&content);
         }
-        if count == 0 {
-            return Ok(None);
-        }
-        data[..4].copy_from_slice(&count.to_le_bytes());
+        // v2: a delete-only delta still packs (the op section alone).
+        data[count_off..count_off + 4].copy_from_slice(&count.to_le_bytes());
         let gen = self
             .rb_pack
             .lock()

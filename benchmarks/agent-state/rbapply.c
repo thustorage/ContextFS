@@ -216,6 +216,12 @@ struct pent {
 struct pack {
     struct pent *ents;
     uint32_t n;
+    // v2 (the "RBPK" magic): the ordered op section — the pack IS the
+    // manifest (kind per op: 0 file / 1 symlink / 2 mkdir / 3 delete).
+    int version;
+    uint8_t *opk;
+    char **op_path;
+    uint32_t n_ops;
 };
 
 struct cursor {
@@ -286,6 +292,30 @@ static int pack_read(struct pack *pk)
     close(fd);
 
     struct cursor c = { buf, len, 0 };
+    pk->version = 1;
+    pk->opk = NULL;
+    pk->op_path = NULL;
+    pk->n_ops = 0;
+    if (c.len >= 4 && !memcmp(c.buf, "RBPK", 4)) {
+        ptake(&c, 4, "magic");
+        pk->version = (int)p_u32(&c);
+        if (pk->version != 2) {
+            fprintf(stderr, "rbapply: unknown pack version %d\n", pk->version);
+            exit(1);
+        }
+        pk->n_ops = p_u32(&c);
+        pk->opk = xmalloc((pk->n_ops ? pk->n_ops : 1) * sizeof(uint8_t));
+        pk->op_path = xmalloc((pk->n_ops ? pk->n_ops : 1) * sizeof(char *));
+        for (uint32_t i = 0; i < pk->n_ops; i++) {
+            pk->opk[i] = *(uint8_t *)ptake(&c, 1, "op kind");
+            if (pk->opk[i] > 3) {
+                fprintf(stderr, "rbapply: bad op kind %d\n", pk->opk[i]);
+                exit(1);
+            }
+            uint16_t plen = p_u16(&c);
+            pk->op_path[i] = xstrndup(ptake(&c, plen, "op path"), plen);
+        }
+    }
     uint32_t count = p_u32(&c);
     pk->ents = xmalloc((count ? count : 1) * sizeof(struct pent));
     pk->n = count;
@@ -493,6 +523,35 @@ static void op_symlink(const char *path, const uint8_t *target, size_t tlen,
 }
 
 // ---------------------------------------------------------------------------
+// v2: apply one op purely from the pack (the op section IS the manifest —
+// the serial RBCHUNK channel is not involved).
+static void apply_pack_op(struct pack *pk, uint8_t kind, const char *rel)
+{
+    char path[4096];
+    if (snprintf(path, sizeof path, "/%s", rel) >= (int)sizeof path) {
+        fprintf(stderr, "rbapply: op path too long: %s\n", rel);
+        exit(1);
+    }
+    if (kind == 3) { // delete rides no content entry
+        op_delete(path);
+        return;
+    }
+    struct pent *e = pack_find(pk, path);
+    if (!e) {
+        fprintf(stderr, "rbapply: op %d %s has no pack entry\n", kind, rel);
+        exit(1);
+    }
+    if (kind == 0)
+        op_file_pack(path, e);
+    else if (kind == 1)
+        op_symlink(path, e->content, e->clen, e->uid, e->gid,
+                   e->msec, e->mnsec, 1, e->xa, e->nxa);
+    else
+        op_mkdir(path, e->mode, e->uid, e->gid, e->msec, e->mnsec, 1,
+                 e->xa, e->nxa);
+}
+
+// ---------------------------------------------------------------------------
 int main(void)
 {
     struct timespec t0_mono;
@@ -526,6 +585,29 @@ int main(void)
 
     struct pack pk;
     int have_pack = pack_read(&pk);
+
+    if (have_pack && pk.version == 2) {
+        // v2: the pack's op section drives (stdin is empty — the adapter
+        // sends no serial manifest when the pack self-describes).
+        uint64_t n = 0;
+        for (uint32_t i = 0; i < pk.n_ops; i++) {
+            apply_pack_op(&pk, pk.opk[i], pk.op_path[i]);
+            n++;
+        }
+        {
+            struct timespec a, b;
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            sync();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            int64_t ams = (a.tv_sec * 1000 + a.tv_nsec / 1000000);
+            int64_t bms = (b.tv_sec * 1000 + b.tv_nsec / 1000000);
+            fprintf(stderr, "RBAPPLY_SPLIT apply_ms=%lld sync_ms=%lld\n",
+                    (long long)(ams - t_start), (long long)(bms - ams));
+        }
+        printf("RBAPPLIED ops=%" PRIu64 " pack=1\n", n);
+        fflush(stdout);
+        return 0;
+    }
 
     uint64_t n = 0;
     for (char *line = man; line && *line;) {

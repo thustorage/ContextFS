@@ -1177,21 +1177,28 @@ class FcAgentvfsAdapter:
         rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
                                   {"root": root, "include_delta": True}) or "{}")
         ops = (rep.get("delta") or {}).get("ops")
+        # Phase 34: a v2 pack carries the op-order section — the serial
+        # manifest channel (RBCHUNK pacing + tty echo) is skipped entirely;
+        # the guest applies from the pack alone.
+        pack_manifest = bool((rep.get("delta") or {}).get("pack_manifest"))
         if rep.get("head") != root or ops is None:
             raise RuntimeError(f"inplace rollback verb failed: {rep}")
         t_verb = (time.perf_counter() - t0) * 1e6
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         rb_ready = False
         if self._block():
-            b64 = base64.b64encode(_rb_tsv(ops).encode()).decode()
-            # Chunked + paced ahead of the GO: the guest tty's canonical
-            # line cap (~4095 B) and input queue make a single-line token
-            # unsafe at dig-sized deltas; the driver accumulates RBCHUNK
-            # lines and the GO's bare "rb" token applies them.
-            for i in range(0, len(b64), 3000):
-                os.write(self.fifo_fd, f"RBCHUNK {b64[i:i+3000]}\n".encode())
-                time.sleep(0.008)
-            rb_ready = True
+            if pack_manifest:
+                rb_ready = True
+            else:
+                b64 = base64.b64encode(_rb_tsv(ops).encode()).decode()
+                # Chunked + paced ahead of the GO: the guest tty's canonical
+                # line cap (~4095 B) and input queue make a single-line token
+                # unsafe at dig-sized deltas; the driver accumulates RBCHUNK
+                # lines and the GO's bare "rb" token applies them.
+                for i in range(0, len(b64), 3000):
+                    os.write(self.fifo_fd, f"RBCHUNK {b64[i:i+3000]}\n".encode())
+                    time.sleep(0.008)
+                rb_ready = True
         resume = extra.get("resume_step")
         self._restore_n = getattr(self, "_restore_n", 0) + 1
         os.write(self.fifo_fd,
@@ -1206,7 +1213,7 @@ class FcAgentvfsAdapter:
             # Phase 34 tail breakdown: the tail checkpoint's harvest stage
             # counters (copy/parse/apply; residual = commit+overhead)
             **({"tail_harvest": tail_harvest} if tail_harvest else {}),
-            "delta_ops": len(ops), "status": "ok",
+            "delta_ops": len(ops), "pack_manifest": pack_manifest, "status": "ok",
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
 

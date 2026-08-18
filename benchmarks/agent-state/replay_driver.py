@@ -294,10 +294,12 @@ class Driver:
         Phase 31+ (rollback pack): when the daemon assembled a rollback
         pack (one synthetic file at /mnt/agentvfs/.agentvfs-rbpack holding
         every changed file's content + restore metadata), the content side
-        collapses to ONE streamed read of it — the manifest still drives
-        the op list/order (delete/mkdir included); per-op lookups only
-        remain as the fallback when the pack is absent (fs arm, or a
-        delete-only delta). Prints RBAPPLIED for the host's timing
+        collapses to ONE streamed read of it; v2 (Phase 34) also carries
+        the ordered op list, so the pack IS the manifest and the serial
+        RBCHUNK channel is skipped entirely (the adapter sees the verb's
+        pack_manifest flag). v1 packs and no-pack deltas still ride the
+        RBCHUNK manifest below (per-op control-plane lookups remain as the
+        last fallback). Prints RBAPPLIED for the host's timing
         endpoint. Any failure raises: a half-applied rollback is a
         wrong-state bug, never silent.
 
@@ -314,14 +316,20 @@ class Driver:
         tsv = base64.b64decode(b64)
         if self._rb_helper_ok():
             return self._rb_apply_helper(tsv)
-        lines = [l for l in tsv.decode().splitlines()
-                 if l.startswith("RB\t")]
-        pack = None
+        pack_ops = pack = None
         try:
             with open("/mnt/agentvfs/.agentvfs-rbpack", "rb") as fh:
-                pack = self._rb_pack_parse(fh.read())
+                pack_ops, pack = self._rb_pack_parse(fh.read())
         except FileNotFoundError:
-            pack = None
+            pass
+        if pack_ops is not None:
+            # v2 (Phase 34): the pack carries the apply order — the serial
+            # manifest is not even sent (the adapter skips the RBCHUNK
+            # channel when the verb's pack_manifest flag is set).
+            lines = [f"RB\t{op}\t/{rel}" for op, rel in pack_ops]
+        else:
+            lines = [l for l in tsv.decode().splitlines()
+                     if l.startswith("RB\t")]
         t_apply0 = time.monotonic()
         if pack is not None:
             n = self._rb_apply_packed(lines, pack)
@@ -396,11 +404,15 @@ class Driver:
 
     @staticmethod
     def _rb_pack_parse(buf):
-        """Parse the daemon's rollback pack (the vfs.rs RB_PACK_NAME wire
-        format: u32 count; per entry kind u8, u16 path, u32 mode/uid/gid,
-        i64+u32 mtime, xattrs, u64 content). Strict bounds checks — a
-        malformed or truncated pack raises (a half-applied rollback is a
-        wrong-state bug). Returns {relpath: (kind, mode, uid, gid,
+        """Parse the daemon's rollback pack. v2 ("RBPK" + u32 version,
+        Phase 34): the ordered op section (u32 count; per op u8 kind,
+        u16 path) leads the content entries — the pack IS the manifest
+        (the serial RBCHUNK channel is skipped for v2). v1 (no magic):
+        entry_count + entries only, and the op list keeps riding the
+        RBCHUNK manifest. Strict bounds checks — a malformed or truncated
+        pack raises (a half-applied rollback is a wrong-state bug).
+        Returns (ops, entries): ops = the apply-order [(kind_str, relpath)]
+        for v2 else None; entries = {relpath: (kind, mode, uid, gid,
         mtime_sec, mtime_nsec, xattrs, content)}."""
         off = 0
 
@@ -412,6 +424,22 @@ class Driver:
             b = buf[off:off + n]
             off += n
             return b
+
+        KINDS = {0: "file", 1: "symlink", 2: "mkdir", 3: "delete"}
+        ops = None
+        if buf[:4] == b"RBPK":
+            take(4)  # the magic itself
+            version = int.from_bytes(take(4), "little")
+            if version != 2:
+                raise RuntimeError(f"rb pack: unknown version {version}")
+            op_count = int.from_bytes(take(4), "little")
+            ops = []
+            for _ in range(op_count):
+                kind = take(1)[0]
+                if kind not in KINDS:
+                    raise RuntimeError(f"rb pack: bad op kind {kind}")
+                path = take(int.from_bytes(take(2), "little")).decode()
+                ops.append((KINDS[kind], path))
 
         count = int.from_bytes(take(4), "little")
         entries = {}
@@ -432,7 +460,7 @@ class Driver:
                              xa, content)
         if off != len(buf):
             raise RuntimeError(f"rb pack: {len(buf) - off} trailing bytes")
-        return entries
+        return ops, entries
 
     def _rb_apply_packed(self, lines, pack):
         """The batched apply: op list and order from the manifest, content

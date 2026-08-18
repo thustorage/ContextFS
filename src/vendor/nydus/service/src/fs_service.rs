@@ -514,7 +514,9 @@ pub fn agentvfs_api_tree_delta(
 /// committed tree `root` (git `reset --hard` semantics). `include_delta`
 /// also returns the tree_delta replay ops (pre-swap tree → target,
 /// computed in memory) — the block arm's in-place live rollback manifest.
-/// Responds `{"branch","head"}` (plus `"delta":{"ops":[...]}` when asked).
+/// `pack_manifest` reports a v2 rollback pack is served (the op-order
+/// section rides the pack — the adapter skips the serial manifest channel).
+/// Responds `{"branch","head"}` (plus `"delta":{...}` when asked).
 pub fn agentvfs_api_rollback(
     fs: &Arc<dyn FsService>,
     root: &str,
@@ -527,7 +529,10 @@ pub fn agentvfs_api_rollback(
             Ok(serde_json::json!({
                 "branch": vfs.branch(),
                 "head": agentvfs::hash_to_hex(&root),
-                "delta": { "ops": ops },
+                "delta": {
+                    "ops": ops,
+                    "pack_manifest": vfs.rb_pack_present(),
+                },
             })
             .to_string())
         } else {

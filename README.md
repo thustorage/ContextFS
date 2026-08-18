@@ -54,6 +54,18 @@ agentvfs workspace rollback my-task before-refactor
 agentvfs workspace stop my-task
 ```
 
+## Web Console
+
+Local UI for the same workspace verbs (browse/edit mount, checkpoint, rollback, FS fork, GC).
+
+```bash
+cd console
+npm install
+MOCK=1 npm run dev    # http://127.0.0.1:5173
+```
+
+How to run and click through the UI: [console/docs/user-guide.md](console/docs/user-guide.md).
+
 ## How it works
 
 ```

@@ -2567,6 +2567,46 @@ fn opendir_cache_rollback_epoch_invalidates() {
 }
 
 #[test]
+fn rollback_with_delta_reports_the_replay_ops() {
+    let (_t, fs) = mount("main");
+    // gen A
+    write_file(&fs, "/hello.txt", b"hello v1\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    write_file(&fs, "/gone.txt", b"gone\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    // gen B: modify, delete, create
+    write_file(&fs, "/hello.txt", b"hello v2\n").unwrap();
+    let g = lp(&fs, "/gone.txt").unwrap();
+    fs.unlink(&ctx(), ROOT_ID, &cstr("gone.txt")).unwrap();
+    fs.forget(&ctx(), g.inode, 1);
+    write_file(&fs, "/new.txt", b"new\n").unwrap();
+    fs.commit().unwrap();
+    // the delta rollback: the ops replay head(B) -> R1, computed in memory
+    let ops = fs.rollback_with_delta(&r1).unwrap();
+    let sig: Vec<(&str, &str)> = ops
+        .iter()
+        .map(|o| match o {
+            agentvfs::tree_delta::DeltaOp::Delete { path } => ("delete", path.as_str()),
+            agentvfs::tree_delta::DeltaOp::File { path, .. } => ("file", path.as_str()),
+            agentvfs::tree_delta::DeltaOp::Mkdir { path, .. } => ("mkdir", path.as_str()),
+            agentvfs::tree_delta::DeltaOp::Symlink { path, .. } => ("symlink", path.as_str()),
+        })
+        .collect();
+    assert_eq!(
+        sig,
+        vec![
+            ("delete", "/new.txt"),
+            ("file", "/gone.txt"),
+            ("file", "/hello.txt"),
+        ]
+    );
+    // the swap itself is the plain rollback's: the post-state is R1's
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"hello v1\n");
+    assert_eq!(read_file(&fs, "/gone.txt").unwrap(), b"gone\n");
+    assert!(lp(&fs, "/new.txt").is_err());
+}
+
+#[test]
 /// Regression test (pinned proptest seed, pre-Phase-17 hole): a special
 /// file and a dir minted at one path must NOT alias one identity key.
 /// `derive(ZERO_HASH, "/d")` was shared by mknod-fifo and mkdir, so the

@@ -17,8 +17,10 @@
 #      parent's ACTUAL birth image file, never a child rebuild.
 #   3. the checkpoint's upper copy  uppers/upper-<R1>.img (vdb content
 #      as-of-checkpoint, bound on the child through a fresh sparse copy).
-#   4. the FC vmstate file (small; its bytes also ride the store's mtail
-#      record, but no CLI extracts them — see the run report caveat).
+#   4. the FC vmstate — NOT fetched as a file: its bytes ride the store's
+#      mtail record (item 1), and the child regenerates snap.vmstate from
+#      its own store via `memsnap extract-tail` (Phase 29 rider). The
+#      checkpoint state is now pure-CAS end to end.
 #
 # PARENT arm (standalone, probe-initrd, no harness): mini block-prepare
 # (p28 shape) → boot on base.ext4/upper.img with the block-overlay probe
@@ -345,7 +347,7 @@ log "== parent down; the state triple: R1=$R1 upper-$R1.img manifest=$MANIFEST"
 # ===========================================================================
 # CHILD arm (the thing under test)
 # ===========================================================================
-log "== child: fetch (store + birth image + checkpoint upper + vmstate)"
+log "== child: fetch (store + birth image + checkpoint upper); vmstate extracted from the store"
 t0=$(now_ns)
 mkdir -p "$CH/store"
 cp -a --reflink=auto "$P/store/." "$CH/store/"
@@ -357,7 +359,12 @@ t1=$(now_ns)
 FETCH_BIRTH_MS=$(( (t1 - t0) / 1000000 ))
 t0=$(now_ns)
 cp --sparse=always "$P/images/uppers/upper-$R1.img" "$CH/images/uppers/upper-$R1.img"
-cp "$P/snap.vmstate" "$CH/snap.vmstate"
+# pure-CAS vmstate: regenerate from the CHILD's fetched store (the split's
+# mtail record), never copied as a file; cmp against the parent's original
+# (still present — the blackout lands below) proves the extraction.
+"$MEMSNAP" extract-tail "$MANIFEST" "$CH/store" "$CH/snap.vmstate" >"$CH/extract.log" 2>&1 \
+  || { cat "$CH/extract.log" >&2; echo "extract-tail failed" >&2; exit 1; }
+cmp "$P/snap.vmstate" "$CH/snap.vmstate" || { echo "extracted vmstate differs from the parent's" >&2; exit 1; }
 t1=$(now_ns)
 FETCH_UPPER_MS=$(( (t1 - t0) / 1000000 ))
 {

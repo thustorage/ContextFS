@@ -2276,6 +2276,26 @@ impl AgentVfs {
         }
     }
 
+    /// The block-mode restore-path verb (adapter, generation boundaries):
+    /// restore `path` as committed at `root` into the OFFLINE upper image
+    /// `upper_img` — a single-file restore without a full rollback (the
+    /// coherence contract lives in `upper_restore`'s module docs).
+    /// InvalidInput on the fs arm.
+    pub fn block_restore_path(
+        &self,
+        root: &Hash,
+        path: &[u8],
+        upper_img: &Path,
+    ) -> io::Result<crate::upper_restore::RestoreReport> {
+        match &self.block {
+            Some(b) => b.restore_path(root, path, upper_img),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: restore_path on a non-block mount",
+            )),
+        }
+    }
+
     /// Phase 28: file-granular restore for the block arm — write `path` as
     /// committed at THIS view's root (the caller pins the view via
     /// `new_view`) into an OFFLINE upper image. The inverse harvest; the
@@ -2311,6 +2331,23 @@ impl AgentVfs {
         let control = self.control_lock();
         let branch = control.branch.clone();
         self.swap_tree(root, Some(&branch))
+    }
+
+    /// Rollback with the replay manifest: same swap as `rollback`, plus the
+    /// `tree_delta` op list from the pre-swap visible tree to the target's
+    /// — computed IN MEMORY (both maps ride the live WorkingTree; the only
+    /// store walk is the rebuild the rollback pays anyway). The block arm's
+    /// in-place live rollback (Gate-5-style): the guest replays these ops
+    /// through its own overlay mount instead of suffering the VM restore
+    /// envelope. An uncommitted delta at call time is part of `before` —
+    /// the ops revert it exactly as the swap discards it.
+    pub fn rollback_with_delta(&self, root: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let control = self.control_lock();
+        let branch = control.branch.clone();
+        let before = crate::tree_delta::visible_map(&self.wt);
+        self.swap_tree(root, Some(&branch))?;
+        let after = crate::tree_delta::visible_map(&self.wt);
+        crate::tree_delta::delta_of(&before, &after)
     }
 
     /// Branch-create: a new ref `name` pointing at `from` (default: the

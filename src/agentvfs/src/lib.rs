@@ -22,6 +22,7 @@ pub mod memserve;
 pub mod memserve_fc;
 pub mod object_store;
 pub mod pack_store;
+pub mod tree_delta;
 pub mod tree_serialize;
 pub mod upper_harvest;
 pub mod upper_restore;

@@ -119,6 +119,10 @@ impl EndpointHandler for BlobObjectListHandlerV2 {
 #[derive(Deserialize)]
 struct AgentVfsRollbackCmd {
     root: String,
+    /// Also return the tree_delta replay ops (pre-swap tree → target) —
+    /// the block arm's in-place live rollback manifest.
+    #[serde(default)]
+    include_delta: bool,
 }
 
 /// Request body of `POST /agentvfs/branch/create`.
@@ -163,7 +167,7 @@ impl EndpointHandler for AgentVfsRollbackHandlerV2 {
         match (req.method(), req.body.as_ref()) {
             (Method::Post, Some(body)) => {
                 let cmd: AgentVfsRollbackCmd = parse_body(body)?;
-                let r = kicker(ApiRequest::AgentVfsRollback(cmd.root));
+                let r = kicker(ApiRequest::AgentVfsRollback(cmd.root, cmd.include_delta));
                 Ok(convert_to_response(r, HttpError::AgentVfsControl))
             }
             _ => Err(HttpError::BadRequest),
@@ -250,6 +254,68 @@ impl EndpointHandler for AgentVfsBlockEnsureImageHandlerV2 {
                     cmd.root,
                     cmd.fresh_upper,
                 ));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Request body of `POST /agentvfs/block/restore_path`.
+#[derive(Deserialize)]
+struct AgentVfsBlockRestorePathCmd {
+    root: String,
+    path: String,
+    upper: String,
+}
+
+/// Block mode: restore `path` as committed at `root` into the OFFLINE
+/// upper image `upper` (the adapter's single-file restore at a generation
+/// boundary — no full rollback).
+pub struct AgentVfsBlockRestorePathHandlerV2 {}
+impl EndpointHandler for AgentVfsBlockRestorePathHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsBlockRestorePathCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsBlockRestorePath(
+                    cmd.root,
+                    cmd.path,
+                    cmd.upper,
+                ));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===
+
+/// Request body of `POST /agentvfs/tree_delta`.
+#[derive(Deserialize)]
+struct AgentVfsTreeDeltaCmd {
+    from: String,
+    to: String,
+}
+
+/// The committed-tree delta (from → to): the replay ops bringing one
+/// effective tree to the other — the in-place rollback's guest-apply
+/// manifest on the block arm.
+pub struct AgentVfsTreeDeltaHandlerV2 {}
+impl EndpointHandler for AgentVfsTreeDeltaHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsTreeDeltaCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsTreeDelta(cmd.from, cmd.to));
                 Ok(convert_to_response(r, HttpError::AgentVfsControl))
             }
             _ => Err(HttpError::BadRequest),

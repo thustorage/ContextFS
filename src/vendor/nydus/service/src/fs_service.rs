@@ -437,14 +437,70 @@ pub fn agentvfs_api_block_ensure_image(
     })
 }
 
-/// `POST /api/v2/agentvfs/rollback`: move the mounted branch to the
-/// committed tree `root` (git `reset --hard` semantics). Responds
-/// `{"branch","head"}`.
-pub fn agentvfs_api_rollback(fs: &Arc<dyn FsService>, root: &str) -> nydus_api::ApiResult<String> {
+/// `POST /api/v2/agentvfs/block/restore_path`: restore `path` as committed
+/// at `root` into the OFFLINE upper image `upper` — the adapter's
+/// single-file restore at a generation boundary (the fresh upper copy at a
+/// rollback/fork rebind, before any VM binds it). Responds with the
+/// serialized RestoreReport.
+pub fn agentvfs_api_block_restore_path(
+    fs: &Arc<dyn FsService>,
+    root: &str,
+    path: &str,
+    upper: &str,
+) -> nydus_api::ApiResult<String> {
     let root = agentvfs_parse_root(root)?;
     with_agentvfs_root(fs, |vfs| {
-        vfs.rollback(&root).map_err(agentvfs_io_error)?;
-        Ok(agentvfs_branch_json(&vfs.branch(), &root))
+        let report = vfs
+            .block_restore_path(&root, path.as_bytes(), std::path::Path::new(upper))
+            .map_err(agentvfs_io_error)?;
+        serde_json::to_string(&report)
+            .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+    })
+}
+
+/// `POST /api/v2/agentvfs/tree_delta`: the replay ops bringing the
+/// committed effective tree at `from` to the one at `to` — the in-place
+/// rollback's guest-apply manifest on the block arm (also usable on the
+/// fs arm for inspection). Responds `{"ops": [...]}`.
+pub fn agentvfs_api_tree_delta(
+    fs: &Arc<dyn FsService>,
+    from: &str,
+    to: &str,
+) -> nydus_api::ApiResult<String> {
+    let from = agentvfs_parse_root(from)?;
+    let to = agentvfs_parse_root(to)?;
+    with_agentvfs_root(fs, |vfs| {
+        let ops = agentvfs::tree_delta::tree_delta(vfs.object_store(), &from, &to)
+            .map_err(agentvfs_io_error)?;
+        serde_json::to_string(&serde_json::json!({ "ops": ops }))
+            .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+    })
+}
+
+/// `POST /api/v2/agentvfs/rollback`: move the mounted branch to the
+/// committed tree `root` (git `reset --hard` semantics). `include_delta`
+/// also returns the tree_delta replay ops (pre-swap tree → target,
+/// computed in memory) — the block arm's in-place live rollback manifest.
+/// Responds `{"branch","head"}` (plus `"delta":{"ops":[...]}` when asked).
+pub fn agentvfs_api_rollback(
+    fs: &Arc<dyn FsService>,
+    root: &str,
+    include_delta: bool,
+) -> nydus_api::ApiResult<String> {
+    let root = agentvfs_parse_root(root)?;
+    with_agentvfs_root(fs, |vfs| {
+        if include_delta {
+            let ops = vfs.rollback_with_delta(&root).map_err(agentvfs_io_error)?;
+            Ok(serde_json::json!({
+                "branch": vfs.branch(),
+                "head": agentvfs::hash_to_hex(&root),
+                "delta": { "ops": ops },
+            })
+            .to_string())
+        } else {
+            vfs.rollback(&root).map_err(agentvfs_io_error)?;
+            Ok(agentvfs_branch_json(&vfs.branch(), &root))
+        }
     })
 }
 

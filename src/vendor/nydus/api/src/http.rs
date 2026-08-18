@@ -129,8 +129,9 @@ pub enum ApiRequest {
 
     /// Checkpoint the mounted AgentVfs layer (Phase 5 control verb).
     AgentVfsCheckpoint,
-    /// Roll back the mounted AgentVfs layer to a committed root hash (hex).
-    AgentVfsRollback(String),
+    /// Roll back the mounted AgentVfs layer to a committed root hash (hex);
+    /// the bool asks for the tree_delta replay ops in the response.
+    AgentVfsRollback(String, bool),
     /// Create an AgentVfs branch `(name, optional from-root hex)`.
     AgentVfsBranchCreate(String, Option<String>),
     /// Select the mounted AgentVfs branch by name.
@@ -140,6 +141,14 @@ pub enum ApiRequest {
     /// Phase 25 block mode: synchronously build-or-reuse the base image for
     /// a committed root hash (hex); optionally mint a fresh upper image.
     AgentVfsBlockEnsureImage(String, bool),
+    /// Block mode: restore `(path)` as committed at a root hash (hex) into
+    /// an OFFLINE upper image path — a single-file restore at a generation
+    /// boundary, no full rollback.
+    AgentVfsBlockRestorePath(String, String, String),
+    /// Committed-tree delta `(from-root hex, to-root hex)`: the replay ops
+    /// bringing one effective tree to the other (the in-place rollback's
+    /// guest-apply manifest).
+    AgentVfsTreeDelta(String, String),
     // === AGENTVFS LOCAL CHANGE END ===
 }
 

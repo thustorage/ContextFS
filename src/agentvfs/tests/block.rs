@@ -842,6 +842,83 @@ fn restore_path_into_offline_upper() {
     assert_eq!(read_file(&fs, "/hello.txt").expect("read hello"), HELLO_CONTENT);
 }
 
+/// The WIRED restore-path verb (the adapter's generation-boundary call):
+/// `AgentVfs::block_restore_path` on the block-mounted daemon itself — the
+/// same flow as `restore_path_into_offline_upper` but through the
+/// BlockShared → builder-view path (no manual `new_view`), plus the loud
+/// rejections (dir target, unknown root, fs-arm mount).
+#[test]
+fn block_restore_path_wired_verb() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+
+    // generation A: one upper file.
+    let sta = tempfile::tempdir().expect("staging A");
+    let u = sta.path().join("upper");
+    std::fs::create_dir_all(&u).expect("mkdir upper");
+    std::fs::write(u.join("victim.txt"), b"victim v1\n").expect("victim");
+    let fixups = vec!["sif /upper/victim.txt i_mtime 1700000055".to_string()];
+    build_upper_image(sta.path(), &fixups, &images);
+    let root_a = fs.checkpoint_handle().commit().expect("commit A").root;
+
+    // generation B: the file deleted upper-internally (absent, no whiteout).
+    let stb = tempfile::tempdir().expect("staging B");
+    std::fs::create_dir_all(stb.path().join("upper")).expect("mkdir upper");
+    build_upper_image(stb.path(), &[], &images);
+    fs.checkpoint_handle().commit().expect("commit B");
+    assert!(!committed(&store, "main").contains_key(b"/victim.txt".as_slice()));
+
+    // the wired verb: no manual new_view — the daemon's BlockShared pins
+    // the view at root A and restores into the OFFLINE live upper.
+    let upper = images.join("upper.img");
+    let rep = fs
+        .block_restore_path(&root_a, b"/victim.txt", &upper)
+        .expect("block_restore_path");
+    assert_eq!((rep.kind, rep.whiteout_removed), ("file", false));
+    // the journal-replay step runs FIRST and is loud: a non-ext4 target
+    // must fail at e2fsck, never reach the debugfs write pass (the p30
+    // lesson — an unreplayed journal clobbers the restore's edits at the
+    // next kernel mount; the real needs_recovery mechanics are the p30
+    // spike's e2e proof).
+    let junk = tmp.path().join("junk.img");
+    std::fs::write(&junk, b"not an ext4 image").expect("junk");
+    let e = fs
+        .block_restore_path(&root_a, b"/victim.txt", &junk)
+        .expect_err("a non-ext4 upper must fail");
+    assert!(
+        format!("{e}").contains("e2fsck"),
+        "the replay step is the loud gate: {e}"
+    );
+    // a dir target refuses loudly; an unknown root fails loudly.
+    assert!(fs.block_restore_path(&root_a, b"/etc", &upper).is_err());
+    assert!(
+        fs.block_restore_path(&agentvfs::hash::ZERO_HASH, b"/victim.txt", &upper)
+            .is_err()
+    );
+
+    // generation C: the restored file is back in the committed tree.
+    fs.checkpoint_handle().commit().expect("commit C");
+    assert!(committed(&store, "main").contains_key(b"/victim.txt".as_slice()));
+
+    // the fs arm rejects the verb.
+    let fs_plain = mount_at(
+        &tmp.path().join("store-fs"),
+        &tmp.path().join("cache-fs"),
+        None,
+    );
+    let e = fs_plain
+        .block_restore_path(&root_a, b"/victim.txt", &upper)
+        .expect_err("the fs arm must reject block_restore_path");
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+}
+
 /// Two checkpoints on one upper: content edit, upper-internal delete (stale
 /// reconcile), pure add — plus inode-id stability of the edited file.
 #[test]

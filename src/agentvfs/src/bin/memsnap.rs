@@ -40,6 +40,11 @@
 //!          -> writes a touched-set (thint) record in its wire form (Phase
 //!             11: the orchestrator moves it to the fetch origin as a plain
 //!             file; a serve on a fresh store adopts it via --hints-file)
+//!        memsnap extract-tail <manifest-hex> <store-root> <out-file>
+//!          -> writes the manifest's tail payload (Phase 29: for a
+//!             Firecracker snapshot the vmstate file verbatim, so a
+//!             cross-host child regenerates it from its fetched store
+//!             alone; for a QEMU snapshot the post-RAM stream tail)
 //!        memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]
 //!          -> range-fetches the snapshot's missing records from the
 //!             artifact, prints FETCHED stats
@@ -146,8 +151,8 @@ use std::process::ExitCode;
 use agentvfs::hash::{hex_to_hash_strict, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
     adopt_thint_record, decode_manifest, default_hash_threads, export_artifact, export_thint_record,
-    fetch_prefix, fetch_snapshot, join_stream, join_stream_light, load_thint, split_stream_with,
-    CurlSource, Manifest, Thint, MMAN_TAG,
+    extract_tail, fetch_prefix, fetch_snapshot, join_stream, join_stream_light, load_thint,
+    split_stream_with, CurlSource, Manifest, Thint, MMAN_TAG,
 };
 use agentvfs::memsnap_fc::{join_firecracker, split_firecracker_incremental, split_firecracker_with};
 use agentvfs::memsnap_mapped::{
@@ -166,6 +171,7 @@ fn usage() -> ! {
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap export-thint <thint-hex> <store-root> <out-file>\n\
+         \x20      memsnap extract-tail <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
          \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
@@ -1634,6 +1640,22 @@ fn main() -> ExitCode {
                 .and_then(|store| export_thint_record(&store, &thint, &mut w))
                 .map(|total| {
                     println!("EXPORTED bytes={total}");
+                })
+        }
+        "extract-tail" if args.len() == 5 => {
+            let mhash = match hex_to_hash_strict(&args[2]) {
+                Some(h) => h,
+                None => {
+                    eprintln!("memsnap: invalid manifest hash hex");
+                    return ExitCode::FAILURE;
+                }
+            };
+            MemStore::open(Path::new(&args[3]))
+                .and_then(|store| extract_tail(&store, &mhash))
+                .and_then(|bytes| {
+                    std::fs::write(&args[4], &bytes)
+                        .map_err(CasError::Io)
+                        .map(|_| println!("EXTRACTED bytes={}", bytes.len()))
                 })
         }
         "fetch" if args.len() == 5 || (args.len() == 7 && args[5] == "--proxy") => {

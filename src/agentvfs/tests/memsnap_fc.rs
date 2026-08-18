@@ -8,8 +8,8 @@ use std::os::unix::fs::FileExt;
 
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    decode_manifest, encode_manifest, export_artifact, fetch_snapshot, join_stream, split_stream,
-    zero_chunk_hash, BlockManifest, Manifest, RangeSource, CHUNK_RECORD_LEN,
+    decode_manifest, encode_manifest, export_artifact, extract_tail, fetch_snapshot, join_stream,
+    split_stream, zero_chunk_hash, BlockManifest, Manifest, RangeSource, CHUNK_RECORD_LEN,
     MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, split_firecracker_incremental, FC_BLOCK_NAME};
@@ -63,6 +63,22 @@ fn fc_join(dir: &std::path::Path, m: &Hash, out_path: &std::path::Path) {
 }
 
 // -- tests --------------------------------------------------------------------
+
+/// Phase 29 rider: `memsnap extract-tail` — the manifest's mtail payload
+/// comes back as the vmstate verbatim, so a cross-host child needs only its
+/// fetched store to regenerate the snapshot's vmstate file.
+#[test]
+fn extract_tail_returns_the_vmstate_verbatim() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let path = mem_file(dir.path(), "mem1", 4, &[(1, 0xAB)]);
+    let m = fc_split(dir.path(), &path, root);
+    let mem = MemStore::open(dir.path()).expect("MemStore::open");
+    let tail = extract_tail(&mem, &m).expect("extract_tail");
+    assert_eq!(tail, VMSTATE);
+    // An unknown manifest hash is loud, never an empty file.
+    assert!(extract_tail(&mem, &ZERO_HASH).is_err());
+}
 
 #[test]
 fn round_trip_patterns_zeros_and_holes() {

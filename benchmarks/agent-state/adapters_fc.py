@@ -380,24 +380,45 @@ class FcAgentvfsAdapter:
             "root0": root0, "image": img, "built": rep.get("built"),
             "wall_ms": rep.get("wall_ms")}, indent=1) + "\n")
 
-    def _block_rebind_upper(self, root):
+    def _block_rebind_upper(self, root, restore_paths=()):
         """Generation boundary (rollback): a FRESH sparse copy of the
         checkpoint's upper copy on vdb (the triple's artifact stays
         immutable; the restored VM writes its own copy). vda is NOT
         rebound — the physical-stability rule keeps it at the lineage's
-        birth image (see _block_prepare)."""
+        birth image (see _block_prepare). restore_paths: optional
+        [{"root": <hex>, "path": "/abs"}] single-file restores applied to
+        the fresh copy while it is still OFFLINE (no VM has it bound) —
+        the wired Phase-28 inverse harvest, a file as committed at another
+        root without a full rollback."""
         images = self.sandbox / "images"
         triple = images / "uppers" / f"upper-{root}.img"
         seq = getattr(self, "_block_useq", 0) + 1
         self._block_useq = seq
         live = images / "uppers" / f"upper-live-{seq}.img"
         sh(["cp", "--sparse=always", str(triple), str(live)])
+        self._block_restore_paths(live, restore_paths)
         upper_link = images / "upper.img"
         if upper_link.exists() or upper_link.is_symlink():
             upper_link.unlink()
         os.symlink(f"uppers/{live.name}", upper_link)
         self._block_live_upper = f"uppers/{live.name}"
         return {"upper": live.name}
+
+    def _block_restore_paths(self, upper_img, restore_paths):
+        """POST block/restore_path for each {"root","path"} against the
+        ACTIVE daemon (rollback: the freshly claimed one; fork: the
+        parent's) writing the OFFLINE upper image `upper_img`. Loud on a
+        non-RestoreReport response."""
+        reports = []
+        for rp in restore_paths:
+            rep = json.loads(self.api("POST", "/api/v2/agentvfs/block/restore_path",
+                                      {"root": rp["root"], "path": rp["path"],
+                                       "upper": str(upper_img)}) or "{}")
+            if "path" not in rep or "kind" not in rep:
+                raise RuntimeError(
+                    f"block restore_path {rp} failed: {rep}")
+            reports.append(rep)
+        return reports
 
     def _start_nydusd(self, dir, memserve_bsock=None):
         env = dict(os.environ)
@@ -985,7 +1006,8 @@ class FcAgentvfsAdapter:
             # Phase 25: restore the state triple's upper leg — a fresh
             # sparse copy of the checkpoint's upper (vda stays at the
             # lineage's birth image: the physical-stability rule).
-            block_rebind = self._block_rebind_upper(root)
+            block_rebind = self._block_rebind_upper(
+                root, extra.get("restore_paths", ()))
         t3 = time.perf_counter()
         load_resp = self.fc("PUT", "/snapshot/load", {
             "snapshot_path": str(vmstate),
@@ -1034,7 +1056,7 @@ class FcAgentvfsAdapter:
         self.act = self.sandbox
         if self._block():
             # Phase 25: same upper rebind as the uffd path.
-            self._block_rebind_upper(root)
+            self._block_rebind_upper(root, extra.get("restore_paths", ()))
         t2 = time.perf_counter()
         load_resp = self.fc("PUT", "/snapshot/load", {
             "snapshot_path": str(vmstate),
@@ -1134,6 +1156,9 @@ class FcAgentvfsAdapter:
                 copy = cimg / "uppers" / "upper-copy.img"
                 sh(["cp", "--sparse=always",
                     str(images / "uppers" / f"upper-{proot}.img"), str(copy)])
+                # single-file restores ride the PARENT daemon (the child
+                # daemon does not exist yet); the copy is offline either way.
+                self._block_restore_paths(copy, extra.get("restore_paths", ()))
                 os.symlink("uppers/upper-copy.img", cimg / "upper.img")
                 c["block_upper_copy"] = copy
 

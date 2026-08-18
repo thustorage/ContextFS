@@ -228,6 +228,17 @@ impl BlockShared {
         Ok(EnsureReport { build, upper })
     }
 
+    /// The restore-path verb (adapter, generation boundaries): restore
+    /// `path` as committed at `root` into the OFFLINE upper `upper_img`.
+    pub(crate) fn restore_path(
+        &self,
+        root: &Hash,
+        path: &[u8],
+        upper_img: &Path,
+    ) -> io::Result<crate::upper_restore::RestoreReport> {
+        self.builder.restore_path(*root, path, upper_img)
+    }
+
     /// A fresh upper image: sparse `upper_mb` MiB ext4 holding the overlay's
     /// /upper and /work skeleton dirs.
     fn fresh_upper(&self) -> io::Result<String> {
@@ -399,6 +410,29 @@ impl ImageBuilder {
             &self.inner.cfg,
             &root,
         )
+    }
+
+    /// The restore-path verb (Phase 28's inverse harvest, wired): restore
+    /// `path` as committed at `root` into the OFFLINE upper image
+    /// `upper_img` — the adapter's single-file restore at a generation
+    /// boundary. Rides the same pinned view a build does (the builder's own
+    /// blobcache, never the live daemon's filecache work dir). No build
+    /// lock: a restore touches no builder staging path.
+    pub(crate) fn restore_path(
+        &self,
+        root: Hash,
+        path: &[u8],
+        upper_img: &Path,
+    ) -> io::Result<crate::upper_restore::RestoreReport> {
+        let dir = PathBuf::from(&self.inner.cfg.images_dir);
+        let view_cfg = builder_rafs_cfg(&self.inner.rafs_cfg, &dir.join(".cache"))?;
+        let view = AgentVfs::new_view(
+            &self.inner.mount_cfg,
+            view_cfg,
+            &self.inner.bootstrap,
+            &root,
+        )?;
+        view.restore_path_into_upper(path, upper_img)
     }
 }
 

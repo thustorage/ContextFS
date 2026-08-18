@@ -8,7 +8,12 @@
 //! a VM whose page cache may hold the path's blocks (a paused-but-warm VM
 //! would serve stale blocks on resume). Valid boundaries: pre-boot mints,
 //! the fresh upper copy at the adapter's rollback/fork rebind, a powered-
-//! off VM.
+//! off VM. An offline upper from a KILLED/paused VM may still carry
+//! `needs_recovery`: debugfs does NOT replay jbd2, so the restore replays
+//! the journal (e2fsck -fy) before its write pass — a later kernel mount
+//! would otherwise replay the stale journal OVER the edits (rm/write
+//! reallocating a journaled inode is exactly the clobber shape; the p30
+//! lesson).
 //!
 //! Scope: regular files and symlinks (the agent-edit surface). A directory
 //! target fails loudly (a dir restore is a subtree restore — unfunded).
@@ -263,6 +268,28 @@ fn q(p: &str) -> String {
     format!("\"{p}\"")
 }
 
+/// Journal replay before any write pass (the module-docs contract): an
+/// offline upper from a killed/paused VM carries `needs_recovery`; debugfs
+/// edits the raw fs without replaying jbd2, so a later kernel mount would
+/// replay the stale journal OVER the restore's edits. e2fsck -fy commits
+/// the journal first; rc 0 (clean) and 1 (errors corrected — the replay
+/// itself counts) are both success, anything louder is a failed restore.
+fn replay_journal(img: &Path) -> io::Result<()> {
+    let out = std::process::Command::new("e2fsck")
+        .arg("-fy")
+        .arg(img)
+        .output()?;
+    match out.status.code() {
+        Some(0) | Some(1) => Ok(()),
+        other => Err(invalid(format!(
+            "e2fsck -fy {} rc={other:?}: {}{}",
+            img.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))),
+    }
+}
+
 /// An ancestor dir to materialize under /upper, with the view's attrs.
 struct Anc {
     path: String,
@@ -336,6 +363,10 @@ pub(crate) fn restore_path(
         .unwrap_or_default()
         .join(".restore-work");
     std::fs::create_dir_all(&work)?;
+
+    // The offline upper may carry an un-replayed journal (killed VM):
+    // commit it BEFORE any read/write of the image (see replay_journal).
+    replay_journal(upper_img)?;
 
     // Current upper state at the path + the ancestor chain.
     let state = upper_state(upper_img, &upath)?;

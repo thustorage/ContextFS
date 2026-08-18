@@ -1214,6 +1214,18 @@ pub(crate) fn read_page_chunk(store: &MemStore, h: &Hash) -> Result<Vec<u8>> {
     Ok(chunk)
 }
 
+/// The manifest's tail payload bytes (Phase 29 rider: the `extract-tail`
+/// verb's library half). For a Firecracker snapshot this is the vmstate
+/// file verbatim (commit_split's mtail slot carries it, DEVICE_STATE blob
+/// and all); for a QEMU snapshot the post-RAM migration stream tail. A
+/// cross-host consumer regenerates the vmstate from its fetched store
+/// alone — no out-of-band file copy next to the mem.pack chunks.
+pub fn extract_tail(store: &MemStore, manifest: &Hash) -> Result<Vec<u8>> {
+    let mbody = store.read_record(MMAN_TAG, manifest)?;
+    let m = decode_manifest(&mbody)?;
+    read_tail(store, &m.tail_hash)
+}
+
 /// Read the `mtail` record and return the tail bytes (length-checked).
 /// pub(crate): shared by the legacy and mapped-ram joins.
 pub(crate) fn read_tail(store: &MemStore, hash: &Hash) -> Result<Vec<u8>> {

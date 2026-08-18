@@ -30,8 +30,9 @@ use crate::http_endpoint_v1::{
 use crate::http_endpoint_v2::{BlobObjectListHandlerV2, InfoV2Handler, HTTP_ROOT_V2};
 // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
 use crate::http_endpoint_v2::{
-    AgentVfsBranchCreateHandlerV2, AgentVfsBlockEnsureImageHandlerV2, AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2,
-    AgentVfsRollbackHandlerV2, AgentVfsStatusHandlerV2,
+    AgentVfsBranchCreateHandlerV2, AgentVfsBlockEnsureImageHandlerV2, AgentVfsBlockRestorePathHandlerV2,
+    AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2, AgentVfsRollbackHandlerV2, AgentVfsStatusHandlerV2,
+    AgentVfsTreeDeltaHandlerV2,
 };
 // === AGENTVFS LOCAL CHANGE END ===
 
@@ -194,6 +195,14 @@ lazy_static! {
         r.routes.insert(
             endpoint_v2!("/agentvfs/block/ensure_image"),
             Box::new(AgentVfsBlockEnsureImageHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/block/restore_path"),
+            Box::new(AgentVfsBlockRestorePathHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/tree_delta"),
+            Box::new(AgentVfsTreeDeltaHandlerV2{}),
         );
 
         // === AGENTVFS LOCAL CHANGE END ===

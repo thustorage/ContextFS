@@ -75,7 +75,15 @@ import base64
 def _rb_tsv(ops):
     """The rollback manifest's TSV wire form (the driver's rb: token —
     same shape the p31 spike's emitter produces; RB_APPLY/RB_END brackets
-    are the fifo protocol's, not needed inside the token)."""
+    are the fifo protocol's, not needed inside the token).
+
+    Phase 31+ (rollback pack): the manifest stays the OP LIST (it drives
+    the apply order and the delete/mkdir ops the guest applies locally);
+    the file/symlink CONTENT (and restore metadata) now rides the daemon's
+    synthetic rollback pack (/mnt/agentvfs/.agentvfs-rbpack — one streamed
+    read instead of per-op control-plane fetches). The driver reads the
+    pack preferentially and falls back to this manifest's per-op content
+    path only when the pack is absent. No wire change here."""
     def xcsv(o):
         return ",".join(f"{n}={v}" for n, v in o.get("xattrs", []))
     lines = []
@@ -152,6 +160,17 @@ class FcAgentvfsAdapter:
         # → first checkpoint is Full; Diff checkpoints inherit against
         # it. Updated at every checkpoint and at every rollback claim.
         self.mem_base = None
+        # Phase 32: AGENTVFS_FC_CKPT=fs — RAM-free checkpoints for a
+        # pure-inplace lineage. The state triple collapses to the CAS root
+        # (no RAM snapshot/split per checkpoint); the lineage only ever
+        # rolls back in place and never forks, so no RAM image is consumed.
+        self.ckpt_fs_only = os.environ.get("AGENTVFS_FC_CKPT") == "fs"
+        if self.ckpt_fs_only and not self._rollback_inplace_enabled():
+            raise RuntimeError(
+                "AGENTVFS_FC_CKPT=fs (RAM-free checkpoints) requires "
+                "AGENTVFS_FC_ROLLBACK=inplace — a pure-inplace lineage: a "
+                "RAM-free checkpoint can only be an in-place rollback "
+                "target, never a VM-restore or fork source")
 
     def _store(self):
         """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
@@ -788,8 +807,10 @@ class FcAgentvfsAdapter:
         t0 = time.perf_counter()
         try:
             if req["verb"] == "checkpoint":
-                self._pool_spawn_serve(m["manifest"])
-                m["serve_prearm_us"] = int((time.perf_counter() - t0) * 1e6)
+                # RAM-free (fs-only) checkpoints carry no manifest to serve.
+                if "manifest" in m:
+                    self._pool_spawn_serve(m["manifest"])
+                    m["serve_prearm_us"] = int((time.perf_counter() - t0) * 1e6)
             elif req["verb"] == "rollback":
                 while len(self.pool) < self.pool_size:
                     self._pool_spawn()
@@ -913,6 +934,8 @@ class FcAgentvfsAdapter:
             os.close(fd)
 
     def _checkpoint(self, label, seq):
+        if self.ckpt_fs_only:
+            return self._checkpoint_fs_only(label, seq)
         uffd = self.restore_mode != "file"
         # opt 1: in uffd mode mem_base is never None here (the prepare-time
         # baseline Full roots the chain), so every verb-path checkpoint is
@@ -993,12 +1016,55 @@ class FcAgentvfsAdapter:
             m["harvest"] = harvest
         return m
 
+    def _checkpoint_fs_only(self, label, seq):
+        """Phase 32: a RAM-free checkpoint for a pure-inplace lineage — the
+        fs commit only, no RAM snapshot/split. Both arms commit through the
+        daemon checkpoint verb (arm-agnostic; the block arm harvests the
+        paused upper first, the fs arm flushes staged data then commits) —
+        the fs arm's normal checkpoint rides the snapshot's DEVICE_STATE, so
+        a RAM-free fs checkpoint must use the explicit verb instead. The
+        state triple collapses to the CAS root: no ckpt_snap/ckpt_manifest,
+        and mem_base stays at the last RAM-bearing manifest (the baseline),
+        so a later RAM-bearing Diff checkpoint's inheritance is undisturbed.
+        """
+        t0 = time.perf_counter()
+        self.fc("PATCH", "/vm", {"state": "Paused"})
+        t1 = time.perf_counter()
+        resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+        fs_root = resp.get("root")
+        if not fs_root:
+            raise RuntimeError(f"fs-only checkpoint verb failed: {resp}")
+        harvest = resp.get("harvest")
+        self.fc("PATCH", "/vm", {"state": "Resumed"})
+        self.ckpt_seq = getattr(self, "ckpt_seq", {})
+        self.ckpt_seq[label] = seq
+        self.last_ckpt = label
+        self.ckpt_root[label] = fs_root
+        store_bytes = int(sh_out(["du", "-sb", str(self._store())]).split()[0])
+        m = {
+            "verb": "checkpoint", "label": label,
+            # the RAM-free wall is the pause + the fs-commit verb (no
+            # snapshot/create, no split): latency_us is the verb wall.
+            "latency_us": int((time.perf_counter() - t1) * 1e6),
+            "fs_us": int((t1 - t0) * 1e6),
+            "dump_us": 0, "snap_type": "fs-only", "diff_pages": None,
+            "status": "ok", "fs_root": fs_root, "ram_free": True,
+            "store_bytes_delta": store_bytes,
+        }
+        if harvest is not None:
+            m["harvest"] = harvest
+        return m
+
     def _rollback(self, label, extra):
         if self.restore_mode == "file":
             return self._rollback_file(label, extra)
         if self._rollback_inplace_enabled():
             return self._rollback_inplace(label, extra)
         root = self.ckpt_root[label]
+        if label not in self.ckpt_snap:
+            raise RuntimeError(
+                f"checkpoint {label} is RAM-free (AGENTVFS_FC_CKPT=fs): only "
+                "in-place rollback can target it (no RAM image to restore)")
         vmstate = self.ckpt_snap[label]
         manifest = self.ckpt_manifest[label]
         t0 = time.perf_counter()
@@ -1072,14 +1138,17 @@ class FcAgentvfsAdapter:
 
     def _rollback_inplace(self, label, extra):
         """In-place rollback: the VM keeps running. Pause, CAS rollback
-        (include_delta — the verb computes the replay manifest in memory),
-        resume, then GO with the resume_step and, on the block arm, the
-        base64 TSV manifest the driver replays through its own overlay
+        (include_delta — the verb computes the replay manifest in memory
+        AND assembles the rollback pack: every changed file's content in
+        one synthetic side-plane file the guest reads as a single streamed
+        read), resume, then GO with the resume_step and, on the block arm,
+        the base64 TSV manifest the driver replays through its own overlay
         (kernel-coherent; the fs arm needs no replay — its virtiofs root
-        serves the swapped tree directly). Probe fds and the driver's
-        process state ride through (the Gate-5 envelope the probe code was
-        written for). The timing endpoint is the driver's RBAPPLIED marker
-        on the block arm, the GO write on the fs arm."""
+        serves the swapped tree directly). The manifest is the op list;
+        the pack is the content side-channel (see _rb_tsv). Probe fds and
+        the driver's process state ride through (the Gate-5 envelope the
+        probe code was written for). The timing endpoint is the driver's
+        RBAPPLIED marker on the block arm, the GO write on the fs arm."""
         root = self.ckpt_root[label]
         seq = extra["seq"]
         t0 = time.perf_counter()
@@ -1200,6 +1269,10 @@ class FcAgentvfsAdapter:
         n = extra["n"]
         label = extra["label"]
         parent_ckpt = self.last_ckpt
+        if parent_ckpt not in self.ckpt_snap:
+            raise RuntimeError(
+                "fork needs a RAM-bearing checkpoint; AGENTVFS_FC_CKPT=fs "
+                "checkpoints are fs-only (a pure-inplace lineage never forks)")
         vmstate = self.ckpt_snap[parent_ckpt]
         manifest = self.ckpt_manifest[parent_ckpt]
         use_uffd = self.restore_mode != "file"

@@ -45,7 +45,21 @@
 //! the three filesystem locks are in practice held only sequentially, never
 //! nested, except store reads under the WorkingTree lock during a locked
 //! rebuild (the correct direction). The handle-table mutex nests inside
-//! nothing and takes nothing that would invert the order either.
+//! nothing and takes nothing that would invert the order either. The
+//! rollback-pack mutex is a leaf (taken alone, or after control only).
+//!
+//! Rollback pack (the block arm's batched in-place rollback channel):
+//! `rollback_with_delta` assembles every content-carrying delta op's bytes
+//! (CAS blob or RAFS base, read HOST-locally) plus its restore metadata
+//! into ONE in-memory pack and serves it SYNTHETICALLY at the reserved
+//! root-level name `RB_PACK_NAME` — small intercepts in lookup/getattr/
+//! open/read/release/forget serve the side buffer under the reserved
+//! inode/handle ids, bypassing the inode table and handle map entirely.
+//! The pack is NEVER inserted into the WorkingTree (or anything the
+//! commit/serialize path can see) — a transient pack must never pollute
+//! the committed CAS tree. The guest reads it as one streamed read and
+//! writes all files locally, collapsing the per-file control-plane
+//! fetches into one big read. Wire format: see `RB_PACK_NAME`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
@@ -272,6 +286,21 @@ pub(crate) fn map_cas(e: CasError) -> io::Error {
         }
         CasError::Io(e) => e,
     }
+}
+
+/// Strict hex decode (the tree_delta ops carry xattr values as hex; the
+/// rollback-pack wire is raw bytes). None on odd length or a non-hex byte.
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in s.as_bytes().chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
 }
 
 /// The vendored RAFS API returns `std::io::Result` (metadata/mod.rs imports
@@ -629,6 +658,70 @@ impl HandleTable {
         self.next += 1;
         id
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rollback pack (the in-place rollback's batched content side-channel)
+// ---------------------------------------------------------------------------
+
+/// Reserved root-level name of the rollback pack's synthetic file. Served
+/// from the daemon's side buffer (never from the WorkingTree) while a pack
+/// is present; ENOENT otherwise. Wire format (all integers little-endian):
+///
+///   u32 entry_count
+///   per entry:
+///     u8  kind            (0 = file, 1 = symlink, 2 = mkdir)
+///     u16 path_len, path bytes (relative — no leading slash)
+///     u32 mode            (permission bits only, chmod semantics;
+///                          0 for symlinks)
+///     u32 uid, u32 gid
+///     i64 mtime_sec, u32 mtime_nsec
+///     u16 xattr_count, per xattr:
+///       u16 name_len, name bytes, u32 val_len, value bytes (RAW, not hex)
+///     u64 content_len, content bytes (symlink: the target bytes;
+///                          mkdir: always 0)
+///
+/// Delete ops carry no content and ride no pack entry — the guest applies
+/// them locally from the manifest's op list, as today.
+pub const RB_PACK_NAME: &[u8] = b".agentvfs-rbpack";
+
+/// Reserved inode id of the synthetic pack file. Bounds on THREE sides:
+/// the inode table mints nodeids from a monotonic counter starting at 2
+/// (never reaching 2^40 in any real workload), the value is not a
+/// kernel-FUSE sentinel (`u64::MAX`/`u32::MAX` = FUSE_UNKNOWN_INO are
+/// rejected by the guest's `fuse_iget`), AND — the constraint that actually
+/// bit the first two choices (`u64::MAX`, then `1 << 62`) — the
+/// fuse-backend-rs `Vfs` router's `convert_inode` REJECTS any backend inode
+/// above `VFS_MAX_INO` (2^40-1) and replies EIO on the spot (the guest's
+/// `fuse_lookup_name` fails before `fuse_iget`, so no OPEN ever arrives).
+/// `(1 << 40) - 1` is exactly `VFS_MAX_INO`: the largest value the router
+/// still bit-packs as `(fs_idx << 56) | ino`. The id never enters the table
+/// (the serving intercepts bypass it; the router's stateless decode hands
+/// the same value back to them).
+pub const RB_PACK_INO: u64 = (1 << 40) - 1;
+
+/// Reserved handle id handed out by the pack's `open` intercept. The handle
+/// is opaque to the kernel (it is only ever passed back), but keep it clear
+/// of the handle table's monotonic-from-1 minting and of any sentinel by the
+/// same argument; the id never enters the handle map.
+pub const RB_PACK_HANDLE: u64 = 1 << 62;
+
+/// Pack entry kind tags (the wire format's `kind` byte).
+const RB_PACK_KIND_FILE: u8 = 0;
+const RB_PACK_KIND_SYMLINK: u8 = 1;
+const RB_PACK_KIND_MKDIR: u8 = 2;
+
+/// One assembled rollback pack. NEVER rides the WorkingTree, the commit/
+/// serialize path, or the fork state blob — it is a transient serving-side
+/// buffer only (`rollback_with_delta` replaces it on every delta rollback).
+struct RbPack {
+    /// The serialized pack body (the `RB_PACK_NAME` wire format). Arc so
+    /// the read path snapshots one cheap clone and serves outside the lock.
+    data: Arc<Vec<u8>>,
+    /// Monotonic pack generation, bumped per assembled pack. Rides the
+    /// synthetic lookup's `generation` so a replaced/withdrawn pack
+    /// invalidates any kernel-cached dentry/attr of the reserved inode.
+    gen: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,6 +1806,13 @@ pub struct AgentVfs {
     /// builder retains the mount/RAFS configs and bootstrap its views
     /// need). None on the fs arm (default).
     block: Option<Arc<crate::image_builder::BlockShared>>,
+    /// The in-place rollback's batched content side-channel: assembled by
+    /// `rollback_with_delta`, served synthetically at `RB_PACK_NAME` (the
+    /// serving intercepts bypass the inode table and handle map — the pack
+    /// is NEVER part of the WorkingTree or any commit/serialize path).
+    /// None outside a delta rollback or when the delta carries no
+    /// content-carrying ops. Leaf lock (see the module-docs lock order).
+    rb_pack: Mutex<Option<RbPack>>,
 }
 
 enum ChildKind {
@@ -2056,6 +2156,7 @@ impl AgentVfs {
             attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             block,
+            rb_pack: Mutex::new(None),
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
         fs.start_defer_flusher();
@@ -2153,6 +2254,7 @@ impl AgentVfs {
             attrs_memo_on: false,
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             block: None,
+            rb_pack: Mutex::new(None),
         })
     }
 
@@ -2226,6 +2328,16 @@ impl AgentVfs {
     /// The inode table (tests; Phase 5 consumes the generation machinery).
     pub fn inode_table(&self) -> &InodeTable {
         &self.table
+    }
+
+    /// Test accessor: the current rollback pack's (gen, bytes), or None
+    /// when no pack is assembled.
+    pub fn rb_pack_snapshot_for_test(&self) -> Option<(u64, Vec<u8>)> {
+        self.rb_pack
+            .lock()
+            .expect("rb_pack mutex poisoned")
+            .as_ref()
+            .map(|p| (p.gen, (*p.data).clone()))
     }
 
     /// The mounted branch name.
@@ -2377,9 +2489,25 @@ impl AgentVfs {
         let before = crate::tree_delta::overlay_map(&self.wt);
         self.swap_tree(root, Some(&branch))?;
         let after = crate::tree_delta::overlay_map(&self.wt);
-        crate::tree_delta::delta_of(self.store.as_ref(), &before, &after, &mut |p| {
+        let ops = crate::tree_delta::delta_of(self.store.as_ref(), &before, &after, &mut |p| {
             self.base_probe(p)
-        })
+        })?;
+        // The batched content side-channel: every content-carrying op's
+        // bytes + restore metadata into ONE synthetic file the guest reads
+        // in a single streamed read (collapsing the per-file control-plane
+        // fetches). Assemble fully BEFORE installing — a failed assembly
+        // withdraws any older pack (a stale one must never serve a newer
+        // manifest) and propagates like a delta_of failure (the swap
+        // already landed; the verb reports the error).
+        let pack = match self.assemble_rb_pack(&ops, &after) {
+            Ok(p) => p,
+            Err(e) => {
+                *self.rb_pack.lock().expect("rb_pack mutex poisoned") = None;
+                return Err(e);
+            }
+        };
+        *self.rb_pack.lock().expect("rb_pack mutex poisoned") = pack;
+        Ok(ops)
     }
 
     /// The tree_delta base probe: the RAFS entry's meta at a tree path, or
@@ -2403,6 +2531,240 @@ impl AgentVfs {
             uid: attr.uid,
             gid: attr.gid,
         }))
+    }
+
+    /// Assemble the rollback pack for a computed delta: every content-
+    /// carrying op's bytes (read HOST-locally — CAS blob for a swapped-in
+    /// overlay entry, RAFS read for a base-restore op) plus the restore
+    /// metadata the guest must set (mode/uid/gid/mtime/xattrs), serialized
+    /// per the `RB_PACK_NAME` wire format. Returns None when the delta
+    /// carries no content (delete-only: the guest applies locally from the
+    /// manifest, no pack served). Never touches the WorkingTree — the pack
+    /// is a serving-side buffer only.
+    fn assemble_rb_pack(
+        &self,
+        ops: &[crate::tree_delta::DeltaOp],
+        after: &BTreeMap<Vec<u8>, WtEntry>,
+    ) -> io::Result<Option<RbPack>> {
+        use crate::tree_delta::DeltaOp;
+        // entry_count is patched once the final count is known.
+        let mut data: Vec<u8> = 0u32.to_le_bytes().to_vec();
+        let mut count: u32 = 0;
+        for op in ops {
+            let (kind, path, mode, uid, gid, xattrs) = match op {
+                DeltaOp::File { path, mode, uid, gid, xattrs } => {
+                    (RB_PACK_KIND_FILE, path.as_bytes(), *mode, *uid, *gid, xattrs)
+                }
+                DeltaOp::Symlink { path, uid, gid, xattrs } => {
+                    // Symlinks carry no mode (the guest lchowns, never chmods).
+                    (RB_PACK_KIND_SYMLINK, path.as_bytes(), 0u32, *uid, *gid, xattrs)
+                }
+                DeltaOp::Mkdir { path, mode, uid, gid, xattrs } => {
+                    (RB_PACK_KIND_MKDIR, path.as_bytes(), *mode, *uid, *gid, xattrs)
+                }
+                // No content: the guest's rm -rf/unlink rides the manifest.
+                DeltaOp::Delete { .. } => continue,
+            };
+            // The wire is relative (no leading slash); the op's path rides
+            // the tree's `/a/b` form.
+            let rel = path
+                .strip_prefix(b"/".as_slice())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("agentvfs rb pack: unrooted delta path {path:?}"),
+                    )
+                })?;
+            if rel.len() > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agentvfs rb pack: path longer than the u16 wire field",
+                ));
+            }
+            let content = self.rb_pack_content(kind, path, after)?;
+            let (mtime_sec, mtime_nsec) = self.rb_pack_mtime(path, after)?;
+            count = count.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "agentvfs rb pack: entry_count overflow")
+            })?;
+            data.push(kind);
+            data.extend_from_slice(&(rel.len() as u16).to_le_bytes());
+            data.extend_from_slice(rel);
+            data.extend_from_slice(&mode.to_le_bytes());
+            data.extend_from_slice(&uid.to_le_bytes());
+            data.extend_from_slice(&gid.to_le_bytes());
+            data.extend_from_slice(&mtime_sec.to_le_bytes());
+            data.extend_from_slice(&mtime_nsec.to_le_bytes());
+            if xattrs.len() > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agentvfs rb pack: xattr_count longer than the u16 wire field",
+                ));
+            }
+            data.extend_from_slice(&(xattrs.len() as u16).to_le_bytes());
+            for (name, hexv) in xattrs {
+                // The op carries (name, hex); the pack wire is raw bytes.
+                let val = hex_decode(hexv).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("agentvfs rb pack: malformed xattr hex for {name:?}"),
+                    )
+                })?;
+                if name.len() > u16::MAX as usize {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "agentvfs rb pack: xattr name longer than the u16 wire field",
+                    ));
+                }
+                data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                data.extend_from_slice(name.as_bytes());
+                data.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                data.extend_from_slice(&val);
+            }
+            data.extend_from_slice(&(content.len() as u64).to_le_bytes());
+            data.extend_from_slice(&content);
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        data[..4].copy_from_slice(&count.to_le_bytes());
+        let gen = self
+            .rb_pack
+            .lock()
+            .expect("rb_pack mutex poisoned")
+            .as_ref()
+            .map(|p| p.gen)
+            .unwrap_or(0)
+            + 1;
+        Ok(Some(RbPack {
+            data: Arc::new(data),
+            gen,
+        }))
+    }
+
+    /// One pack entry's content bytes: the swapped-in overlay's CAS blob
+    /// when the post-rollback tree carries the path, else the RAFS base's
+    /// content (a base-restore op — the rollback exposed a base path).
+    fn rb_pack_content(
+        &self,
+        kind: u8,
+        path: &[u8],
+        after: &BTreeMap<Vec<u8>, WtEntry>,
+    ) -> io::Result<Vec<u8>> {
+        if kind == RB_PACK_KIND_MKDIR {
+            return Ok(Vec::new());
+        }
+        if let Some(e) = after.get(path) {
+            // delta_of only creates LIVE entries; a tombstone here is a
+            // daemon invariant break — loud, never a silent empty file.
+            if e.kind == EntryKind::Deleted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("agentvfs rb pack: tombstoned create path {path:?}"),
+                ));
+            }
+            // Files and symlinks both ride blob content (a symlink's blob
+            // is its target bytes).
+            return self.store.read_blob(&e.hash).map_err(map_cas);
+        }
+        let ino = match self.rafs_ino_at(path) {
+            Ok(i) => i,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "agentvfs rb pack: no content source for {} (absent from the \
+                         swapped-in tree AND the base)",
+                        String::from_utf8_lossy(path)
+                    ),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let inode = map_rafs!(self.sb.get_inode(ino, false))?;
+        match kind {
+            RB_PACK_KIND_FILE => {
+                if !inode.is_reg() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("agentvfs rb pack: base path {path:?} is not a regular file"),
+                    ));
+                }
+                // Streamed slice (the read_base_content CHUNK_SIZE-cap rule).
+                let mut w = VecWriter::default();
+                let size = inode.size();
+                let mut off = 0u64;
+                while off < size {
+                    let want = std::cmp::min(size - off, CHUNK_SIZE as u64) as u32;
+                    let n = self.read_base(ino, &mut w, want, off)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("agentvfs rb pack: short base read at {path:?}"),
+                        ));
+                    }
+                    off += n as u64;
+                }
+                Ok(w.0)
+            }
+            RB_PACK_KIND_SYMLINK => {
+                if !inode.is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("agentvfs rb pack: base path {path:?} is not a symlink"),
+                    ));
+                }
+                Ok(map_rafs!(inode.get_symlink())?.into_vec())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agentvfs rb pack: unexpected content kind",
+            )),
+        }
+    }
+
+    /// One pack entry's mtime: the overlay entry's attrs-block stamp (the
+    /// serve path's `agentvfs.mtime`, mount-time fallback — exactly what
+    /// `overlay_stat` reports), or the RAFS attr for a base-restore op
+    /// (`base_stat`'s rule). These are the values the pre-pack
+    /// control-plane copy (`copy2`) used to carry.
+    fn rb_pack_mtime(
+        &self,
+        path: &[u8],
+        after: &BTreeMap<Vec<u8>, WtEntry>,
+    ) -> io::Result<(i64, u32)> {
+        if let Some(e) = after.get(path) {
+            let block = self.read_attrs_opt(e)?;
+            return Ok(attrs_mtime(&block).unwrap_or((self.mount_time() as i64, 0)));
+        }
+        let ino = self.rafs_ino_at(path)?;
+        let attr = map_rafs!(self.sb.get_inode(ino, false))?.get_attr();
+        if attr.mtime == 0 {
+            return Ok((self.mount_time() as i64, 0));
+        }
+        Ok((attr.mtime as i64, attr.mtimensec))
+    }
+
+    /// Synthetic attr of the pack (regular file, 0o444, size = the current
+    /// pack length), plus the pack's generation — lookup/getattr share it.
+    /// None when no pack is present.
+    fn rb_pack_stat(&self) -> Option<(stat64, u64)> {
+        let (size, gen) = {
+            let guard = self.rb_pack.lock().expect("rb_pack mutex poisoned");
+            let pack = guard.as_ref()?;
+            (pack.data.len() as u64, pack.gen)
+        };
+        let mut st: stat64 = unsafe { std::mem::zeroed() };
+        st.st_ino = RB_PACK_INO;
+        st.st_mode = libc::S_IFREG | 0o444;
+        st.st_nlink = 1;
+        st.st_size = size as i64;
+        st.st_blocks = (size as i64 + 511) / 512;
+        st.st_blksize = 4096;
+        let t = self.mount_time() as i64;
+        st.st_atime = t;
+        st.st_ctime = t;
+        st.st_mtime = t;
+        Some((st, gen))
     }
 
     /// Branch-create: a new ref `name` pointing at `from` (default: the
@@ -5633,6 +5995,22 @@ impl FileSystem for AgentVfs {
     fn lookup(&self, _ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<Entry> {
         let _op_t = crate::census::time(crate::census::Op::Lookup);
         let name_b = name.to_bytes();
+        // The synthetic rollback pack: served from the side buffer, never
+        // through the inode table (the reserved id would ESTALE there).
+        // Root-level only — the name resolves nowhere else.
+        if parent == crate::inode_table::ROOT_ID && name_b == RB_PACK_NAME {
+            let (attr, gen) = self.rb_pack_stat().ok_or_else(|| io_err(libc::ENOENT))?;
+            return Ok(Entry {
+                inode: RB_PACK_INO,
+                generation: gen,
+                attr,
+                attr_flags: 0,
+                // Zero timeouts: the next rollback can replace or withdraw
+                // the pack; the guest re-resolves per apply anyway.
+                attr_timeout: Duration::ZERO,
+                entry_timeout: Duration::ZERO,
+            });
+        }
         // Defensive: the VFS resolves dot entries itself and never sends
         // them; answer cheaply if one ever arrives (".." without parent
         // tracking is unanswerable — root's ".." is root itself).
@@ -5658,6 +6036,9 @@ impl FileSystem for AgentVfs {
 
     fn forget(&self, _ctx: &Context, inode: Self::Inode, count: u64) {
         let _op_t = crate::census::time(crate::census::Op::Forget);
+        if inode == RB_PACK_INO {
+            return; // synthetic: no table ref, no scratch
+        }
         self.table.forget(inode, count);
         // Phase 21 §10: a drained scratch-backed node drops its scratch.
         self.maybe_drop_scratch(inode);
@@ -5666,6 +6047,9 @@ impl FileSystem for AgentVfs {
     fn batch_forget(&self, _ctx: &Context, requests: Vec<(Self::Inode, u64)>) {
         let _op_t = crate::census::time(crate::census::Op::BatchForget);
         for (inode, count) in requests {
+            if inode == RB_PACK_INO {
+                continue; // synthetic: no table ref, no scratch
+            }
             self.table.forget(inode, count);
             self.maybe_drop_scratch(inode);
         }
@@ -5678,6 +6062,11 @@ impl FileSystem for AgentVfs {
         _handle: Option<Self::Handle>,
     ) -> io::Result<(stat64, Duration)> {
         let _op_t = crate::census::time(crate::census::Op::Getattr);
+        if inode == RB_PACK_INO {
+            let (attr, _gen) = self.rb_pack_stat().ok_or_else(|| io_err(libc::ENOENT))?;
+            // Zero timeout: size follows the current pack (see lookup).
+            return Ok((attr, Duration::ZERO));
+        }
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         Ok((self.attr_for(&node)?, self.attr_timeout))
     }
@@ -5691,6 +6080,9 @@ impl FileSystem for AgentVfs {
         valid: SetattrValid,
     ) -> io::Result<(stat64, Duration)> {
         let _op_t = crate::census::time(crate::census::Op::Setattr);
+        if inode == RB_PACK_INO {
+            return Err(io_err(libc::EROFS)); // synthetic, read-only
+        }
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         if valid.contains(SetattrValid::SIZE) && attr.st_size > MAX_FILE_SIZE as i64 {
             return Err(io_err(libc::EFBIG));
@@ -6323,6 +6715,18 @@ impl FileSystem for AgentVfs {
         _fuse_flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
         let _op_t = crate::census::time(crate::census::Op::Open);
+        if inode == RB_PACK_INO {
+            // The synthetic pack: a reserved handle, no handle-map entry.
+            // Read-only — any write access is refused outright (the pack is
+            // a host-assembled side buffer).
+            if flags as i32 & libc::O_ACCMODE != libc::O_RDONLY {
+                return Err(io_err(libc::EROFS));
+            }
+            if self.rb_pack.lock().expect("rb_pack mutex poisoned").is_none() {
+                return Err(io_err(libc::ENOENT));
+            }
+            return Ok((Some(RB_PACK_HANDLE), OpenOptions::empty(), None));
+        }
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         if flags as i32 & libc::O_PATH != 0 {
             return Ok((None, OpenOptions::empty(), None));
@@ -6607,6 +7011,27 @@ impl FileSystem for AgentVfs {
         if size == 0 {
             return Ok(0);
         }
+        if handle == RB_PACK_HANDLE {
+            // The synthetic pack: slice the CURRENT side buffer directly —
+            // no handle-map, stage, or tree involvement. Snapshot the Arc
+            // and serve outside the lock.
+            let data = self
+                .rb_pack
+                .lock()
+                .expect("rb_pack mutex poisoned")
+                .as_ref()
+                .map(|p| p.data.clone())
+                .ok_or_else(|| io_err(libc::EBADF))?;
+            if offset >= data.len() as u64 {
+                return Ok(0);
+            }
+            let end = std::cmp::min(data.len() as u64, offset.saturating_add(size as u64));
+            w.write_all(
+                data.get(offset as usize..end as usize)
+                    .ok_or_else(|| io_err(libc::EINVAL))?,
+            )?;
+            return Ok((end - offset) as usize);
+        }
         let (node_id, fallback) = {
             let handles = self.handles_lock();
             let fh = handles.files.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
@@ -6730,6 +7155,9 @@ impl FileSystem for AgentVfs {
         _lock_owner: u64,
     ) -> io::Result<()> {
         let _op_t = crate::census::time(crate::census::Op::Flush);
+        if handle == RB_PACK_HANDLE {
+            return Ok(()); // synthetic: nothing to persist
+        }
         let mut handles = self.handles_lock();
         let fh = handles
             .files
@@ -6975,6 +7403,9 @@ impl FileSystem for AgentVfs {
         _lock_owner: Option<u64>,
     ) -> io::Result<()> {
         let _op_t = crate::census::time(crate::census::Op::Release);
+        if handle == RB_PACK_HANDLE {
+            return Ok(()); // synthetic: no handle-map entry, no node ref
+        }
         let taken = {
             let mut handles = self.handles_lock();
             handles.files.remove(&handle)

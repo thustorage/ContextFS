@@ -388,6 +388,12 @@ fn agentvfs_branch_json(branch: &str, head: &agentvfs::Hash) -> String {
 /// gains the `harvest` counters object (null on the fs arm).
 pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
     with_agentvfs_root(fs, |vfs| {
+        // Flush staged write state into the working tree BEFORE the commit —
+        // the same ordering as the DEVICE_STATE save path (flush -> commit).
+        // The fs arm's RAM-free checkpoint (Phase 32) rides this verb, so it
+        // must capture any still-staged guest data; a no-op on the block arm
+        // (the guest writes the upper image, never the FUSE working tree).
+        vfs.flush_all_dirty().map_err(agentvfs_io_error)?;
         let outcome = vfs
             .checkpoint_handle()
             .commit()

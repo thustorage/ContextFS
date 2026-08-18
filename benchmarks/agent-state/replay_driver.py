@@ -209,6 +209,38 @@ class Driver:
                             self._rb_chunks = []
                     return res
 
+    def apply_rb_manifest(self, b64):
+        """Phase 30: replay the rollback's tree_delta ops through the live
+        fs. The block arm's side-mounted control plane (/mnt/agentvfs, RO)
+        serves the rolled-back tree; every write a plain syscall
+        (kernel-coherent — no page-cache games, no host-side ext4 surgery).
+
+        Phase 31+ (rollback pack): when the daemon assembled a rollback
+        pack (one synthetic file at /mnt/agentvfs/.agentvfs-rbpack holding
+        every changed file's content + restore metadata), the content side
+        collapses to ONE streamed read of it — the manifest still drives
+        the op list/order (delete/mkdir included); per-op lookups only
+        remain as the fallback when the pack is absent (fs arm, or a
+        delete-only delta). Prints RBAPPLIED for the host's timing
+        endpoint. Any failure raises: a half-applied rollback is a
+        wrong-state bug, never silent."""
+        lines = [l for l in base64.b64decode(b64).decode().splitlines()
+                 if l.startswith("RB\t")]
+        pack = None
+        try:
+            with open("/mnt/agentvfs/.agentvfs-rbpack", "rb") as fh:
+                pack = self._rb_pack_parse(fh.read())
+        except FileNotFoundError:
+            pack = None
+        if pack is not None:
+            n = self._rb_apply_packed(lines, pack)
+        else:
+            n = self._rb_apply_percp(lines)
+        os.sync()
+        print(f"RBAPPLIED ops={n} pack={1 if pack is not None else 0}",
+              flush=True)
+        return n
+
     def _rb_xsync(self, path, csv_text, follow=True):
         """Set exactly the op's xattr set: rewrite/add the given pairs and
         remove user.* leftovers a bare copy would leave behind (the
@@ -222,19 +254,116 @@ class Driver:
             if name.startswith("user.") and name not in keep:
                 os.removexattr(path, name, follow_symlinks=follow)
 
-    def apply_rb_manifest(self, b64):
-        """Phase 30: replay the rollback's tree_delta ops through the live
-        fs. The block arm's side-mounted control plane (/mnt/agentvfs, RO)
-        serves the rolled-back tree — content and symlink targets read from
-        it; every write a plain syscall (kernel-coherent — no page-cache
-        games, no host-side ext4 surgery). Prints RBAPPLIED for the host's
-        timing endpoint. Any failure raises: a half-applied rollback is a
-        wrong-state bug, never silent."""
+    def _rb_xsync_pairs(self, path, pairs, follow=True):
+        """_rb_xsync over decoded name->bytes pairs (the pack wire carries
+        raw values, not hex)."""
+        for name, val in pairs.items():
+            os.setxattr(path, name, val, follow_symlinks=follow)
+        for name in os.listxattr(path, follow_symlinks=follow):
+            if name.startswith("user.") and name not in pairs:
+                os.removexattr(path, name, follow_symlinks=follow)
+
+    @staticmethod
+    def _rb_pack_parse(buf):
+        """Parse the daemon's rollback pack (the vfs.rs RB_PACK_NAME wire
+        format: u32 count; per entry kind u8, u16 path, u32 mode/uid/gid,
+        i64+u32 mtime, xattrs, u64 content). Strict bounds checks — a
+        malformed or truncated pack raises (a half-applied rollback is a
+        wrong-state bug). Returns {relpath: (kind, mode, uid, gid,
+        mtime_sec, mtime_nsec, xattrs, content)}."""
+        off = 0
+
+        def take(n):
+            nonlocal off
+            if off + n > len(buf):
+                raise RuntimeError(
+                    f"rb pack: truncated at {off}+{n} of {len(buf)}")
+            b = buf[off:off + n]
+            off += n
+            return b
+
+        count = int.from_bytes(take(4), "little")
+        entries = {}
+        for _ in range(count):
+            kind = take(1)[0]
+            path = take(int.from_bytes(take(2), "little")).decode()
+            mode = int.from_bytes(take(4), "little")
+            uid = int.from_bytes(take(4), "little")
+            gid = int.from_bytes(take(4), "little")
+            mtime_sec = int.from_bytes(take(8), "little", signed=True)
+            mtime_nsec = int.from_bytes(take(4), "little")
+            xa = {}
+            for _ in range(int.from_bytes(take(2), "little")):
+                name = take(int.from_bytes(take(2), "little")).decode()
+                xa[name] = take(int.from_bytes(take(4), "little"))
+            content = take(int.from_bytes(take(8), "little"))
+            entries[path] = (kind, mode, uid, gid, mtime_sec, mtime_nsec,
+                             xa, content)
+        if off != len(buf):
+            raise RuntimeError(f"rb pack: {len(buf) - off} trailing bytes")
+        return entries
+
+    def _rb_apply_packed(self, lines, pack):
+        """The batched apply: op list and order from the manifest, content
+        and metadata from the pack (already in hand from ONE streamed read
+        of the synthetic file)."""
+        n = 0
+        for line in lines:
+            f = line.split("\t")
+            op, rel = f[1], f[2]
+            dst = Path("/") / rel.lstrip("/")
+            if op == "delete":
+                if os.path.islink(dst) or dst.is_file():
+                    dst.unlink()
+                elif dst.is_dir():
+                    shutil.rmtree(dst)
+            elif op in ("file", "symlink", "mkdir"):
+                e = pack.get(rel.lstrip("/"))
+                if e is None:
+                    raise RuntimeError(
+                        f"rb pack: manifest op {op} {rel} has no pack entry")
+                _kind, mode, uid, gid, sec, nsec, xa, content = e
+                mtime_ns = sec * 10 ** 9 + nsec
+                if op == "mkdir":
+                    dst.mkdir(parents=True, exist_ok=True)
+                    os.chmod(dst, mode)
+                    os.chown(dst, uid, gid)
+                    os.utime(dst, ns=(mtime_ns, mtime_ns))
+                    self._rb_xsync_pairs(dst, xa)
+                elif op == "file":
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(dst, os.O_CREAT | os.O_WRONLY | os.O_TRUNC,
+                                 0o600)
+                    try:
+                        view = memoryview(content)
+                        while view:
+                            view = view[os.write(fd, view):]
+                    finally:
+                        os.close(fd)
+                    os.chmod(dst, mode)
+                    os.chown(dst, uid, gid)
+                    os.utime(dst, ns=(mtime_ns, mtime_ns))
+                    self._rb_xsync_pairs(dst, xa)
+                else:  # symlink: content = the target bytes
+                    if os.path.lexists(dst):
+                        dst.unlink()
+                    os.symlink(content, dst)
+                    os.lchown(dst, uid, gid)
+                    os.utime(dst, ns=(mtime_ns, mtime_ns),
+                             follow_symlinks=False)
+                    self._rb_xsync_pairs(dst, xa, follow=False)
+            else:
+                raise RuntimeError(f"rb apply: unknown op {op!r}")
+            n += 1
+        return n
+
+    def _rb_apply_percp(self, lines):
+        """The pre-pack per-op path (fallback when the pack is absent):
+        each file/symlink content fetch is its own control-plane round
+        trip (lookup+open+read)."""
         cp = Path("/mnt/agentvfs")
         n = 0
-        for line in base64.b64decode(b64).decode().splitlines():
-            if not line.startswith("RB\t"):
-                continue
+        for line in lines:
             f = line.split("\t")
             op, rel = f[1], f[2]
             src = cp / rel.lstrip("/")
@@ -262,8 +391,6 @@ class Driver:
             else:
                 raise RuntimeError(f"rb apply: unknown op {op!r}")
             n += 1
-        os.sync()
-        print(f"RBAPPLIED ops={n}", flush=True)
         return n
 
     def step_think(self, s):

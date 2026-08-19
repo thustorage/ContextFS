@@ -894,19 +894,56 @@ A/B against the §4f noise band before landing.
 
 Guest path (vhost-user): io_uring/splice/passthrough do not apply — the
 transport is already a shared-memory ring and DAX is its bypass mechanism
-(Phase 13). Untried op-elimination flags against the measured op mix (157k
-ops/step, lookup 25% / flush 14%, §4i; first-touch-bound, §4l):
+(Phase 13). Candidate op-elimination levers against the measured op mix
+(157k ops/step, lookup 25% / flush 14%, §4i; first-touch-bound, §4l) —
+mechanism verification LANDED 2026-08-19 (crate: vendored fuse-backend-rs
+0.14.0, `src/vendor/rust-vmm/fuse-backend-rs`; kernel: v6.17 fs/fuse/dir.c,
+shared byte-identical by virtio-fs):
 
-1. **no_open/no_opendir** — removes open/flush/release pairs on stateless
-   read paths instead of caching them (Phase 18 noted flush is not
-   cacheable). The one flag class not yet A/B'd.
-2. **Negative dentry caching** — pytest-style workloads issue many ENOENT
-   lookups (conftest probing, .pyc misses). Phase 18's TTL refutation covers
-   this ONLY IF ENOENT replies already carry entry_timeout — verify in
-   fuse-backend-rs first; if uncached, this is a separate, cheaper class than
-   the re-access caching refuted there.
-3. Kernel readdir cache / symlink cache — expected to fall under the §4l
+1. **Negative dentry caching — mechanism verified end-to-end; the A/B is
+   the remaining action.** Today `lookup` returns bare `Err(ENOENT)`
+   (vfs.rs:6127) = uncached negative: on the error reply the kernel's
+   fuse_lookup calls fuse_invalidate_entry_cache, so every re-lookup of a
+   missing name re-issues FUSE_LOOKUP (the 2023 `negative_dentry_timeout`
+   mount-option series never merged — the daemon reply shape is the only
+   route). The fix is config-grade: reply `Ok(Entry{inode:0,
+   entry_timeout})` — the vendored crate passes nodeid 0 + entry_valid
+   through untouched at every layer (sync/async dispatch, EntryOut
+   conversion, the Vfs router's "Do not hash negative dentry" branch), and
+   the kernel caches the negative dentry for entry_valid
+   (fuse_change_entry_timeout; revalidate sends nothing while the timeout
+   holds). Coherence: inherit the existing 1 s entry_timeout knob — the
+   Gate-5 envelope covers a wrongly-cached negative exactly like other
+   stale reads. Ceiling honestly bounded by §4l: all >1 s-interval
+   re-access is ≤3.4k ops/step (~2%), so the win is within-1s negative
+   re-probes (conftest/.pyc probing is bursty) — measured, not asserted.
+   Prerequisite LANDED 2026-08-19: the census had no errno dimension; three
+   count-only stage gauges added (`lookup.enoent_miss` /
+   `lookup.enoent_probe` / `getattr.enoent_probe`; hooks vfs.rs:6134/6159/
+   6166/6216) riding the existing stages channel — `census_join.py
+   --stages` prints them, zero format change; getattr-ENOENT ≈ probes only
+   (real misses are ESTALE), so the bar keys on lookup. 434/434 + clippy.
+2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
+   NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
+   (error-driven: an ENOSYS to OPEN sets fc->no_open; there is no
+   reads-only selectivity) — writable opens skip OPEN too, WRITE arrives
+   fh=0, RELEASE is never sent, and a fh=0 write path would need its own
+   copy_up — without it, `commit_content_hash` SILENTLY discards the write
+   (vfs.rs:4602-4611, the rollback-wins contract); ATOMIC_O_TRUNC must also
+   come off (O_TRUNC would be satisfied guest-side only). Wiring gates:
+   nydusd's AgentVfs branch sets no_open=false (fusedev.rs — per-handle
+   staged writes) and the router merge whitelist passes only DAX bits.
+3. **no_opendir-only — feasible, sized, parked.** Eliminates OPENDIR/
+   RELEASEDIR pairs + the per-opendir snapshot build (§4i: opendir 4.1k @
+   ~260 µs/step, ~2.7% of ops). Shape: readdir/readdirplus gain an fh==0
+   branch resolving from _inode, sourcing entries from the 17-O snapshot
+   cache graduated to mandatory; the per-handle nodeid pins (they exist
+   because of the measured lost-entry-per-page bug, vfs.rs:7810-7825) need
+   a pin-at-cache-install / unpin-at-invalidate replacement. Revisit only
+   if opendir re-measures hot.
+4. Kernel readdir cache (FOPEN_CACHE_DIR) — expected to fall under the §4l
    first-touch refutation; cheap to confirm with the permanent census.
+   (CACHE_SYMLINKS is already negotiated — vfs.rs `init`.)
 
 Host product path (/dev/fuse, C++ adapter): `fuse_adapter.cpp` runs the
 high-level API with direct_io=1 and all attr/entry/negative timeouts zeroed —

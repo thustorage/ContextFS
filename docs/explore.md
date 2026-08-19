@@ -666,6 +666,35 @@ design record.
   contract — recorded, not forced; 2× 43/43 incl. the FC finding-clean leg
   observed passing in situ (the QEMU clean leg stays rare; its branch is
   the same shape).
+- **Phase 40 — open-fd witness: the rollback verb NAMES the resurrection
+  vectors** (2026-08-19, lean): the Phase 39 recorded residual has no
+  honest fs-arm-side FIX — the notify channel does not exist, writeback-off
+  narrows without closing (MAP_SHARED still leaks), a guest drain is the
+  block arm's shape, and stale-write fencing needs the guest's dirty set,
+  which is fs-arm-invisible — but the RISK SET is enumerable, so the silent
+  defeat becomes a loud one. `rollback_with_delta` now walks the post-swap
+  handle table under the same control hold and returns
+  `delta.open_rewound`: every file with a WRITABLE handle riding the swap
+  (path, daemon fds, `rewound` flag — set when the file is itself in the
+  delta, i.e. the re-flush lands over REWOUND content); the plain
+  `rollback`/`branch_select` clear it. The definition took two
+  miscalibrations to land, both caught by spike-first evidence: (1)
+  intersecting with the delta missed the fpos boundary class ENTIRELY —
+  its ticks are guest-dirty, never staged, so the file is NOT in the
+  delta, which is exactly why it resurrects (live trace,
+  AGENTVFS_DEBUG_WITNESS: the handle table held h=8 writable
+  /p40/fpos.log with `hit=false` against `changed={seek,bash}`); (2)
+  asserting seek.log in the witness misread the guest's open pattern —
+  the seek ticker is per-tick open/close, so its fd legitimately does not
+  exist at the rollback instant (~0.2% mid-tick coincidence, reported not
+  gated). Final shape: ALL writable handles, `rewound`-flagged; read-only
+  handles excluded. Measured: unit cells ×2 (writable/read-only/
+  unchanged/release/clear matrix + the p40 subdir-append shape); p40
+  spike PASS — both rollbacks name `/p40/fpos.log fds=[8] rewound=false`
+  and correctly omit seek.log, seek+bash byte-contiguous across both
+  swaps; the witness enumerates RISK, the guest's dirty content stays
+  invisible, and the block arm's guest-side apply remains the structural
+  answer for stateful files.
 
 ## Decision Gates — Results
 
@@ -900,7 +929,10 @@ parse path; the control channel authenticates and enforces branch isolation.
   reconstruction); this class is what the window cannot reach — guest dirty
   pages are fs-arm-invisible (the block
   arm's guest-side apply is the structural answer; p40's fpos witness pins
-  the boundary). Formerly recorded here, **resolved 2026-08-19**: (1) gate4
+  the boundary). **Phase 40: the vectors are now NAMED — the rollback
+  verb's `delta.open_rewound` lists every file with a WRITABLE handle
+  riding the swap (path, daemon fds, `rewound` flag), so the caller can
+  restart the workload or pick the block arm; a witness, not a fix.** Formerly recorded here, **resolved 2026-08-19**: (1) gate4
   row5's unlogged-completed-checkpoint race — a check miscalibration, not
   a daemon bug: the spec's row-5 contract is "ref at a consistent previous
   value; store opens", and the daemon's commit-then-ack order (which row
@@ -923,7 +955,23 @@ parse path; the control channel authenticates and enforces branch isolation.
   spike-side: the exit report rides the ctl tmpfs fsync'd (now GATED in
   the verdict), the stop window polls for it (30 s), TICKDBG carries
   slp= per-sleep ms, and the alive-but-silent dump stays as true-wedge
-  forensics. 3/3 PASS with the final plumbing.
+  forensics. 3/3 PASS with the final plumbing. The p41 spike
+  (`scripts/spike/p41-fc-resume-oversleep.sh` + `p41probe.c`, 2026-08-19)
+  then tried to isolate the anomaly below p32's shape: pure-FC arm (no
+  devices, no nydusd) 8/8 CLEAN and the vhost-user arm (plain nydusd, no
+  agentvfs layer, virtiofs + light FUSE traffic across the pauses) 7/7
+  CLEAN — plain FC pause/resume + CLOCK_REALTIME nanosleep is NOT
+  sufficient, and neither is the device+traffic ingredient. Untested
+  ingredients in suspicion order: the sleepers' SERVED text pages (p32's
+  ticker rides the swap; p41's are initrd-resident), the agentvfs swap
+  DURING the pause, guest RAM, the probe storm. Mechanism open; the p32
+  poll window absorbs it deterministically.
+- **Recorded flake (2026-08-19)**: one unidentified `cargo test -p agentvfs`
+  unit-test failure (fail-fast truncated the aggregate at 238; the failing
+  binary's output was not preserved). 12 subsequent `--no-fail-fast` rounds
+  green at 444/444 each. Unreproduced; the chase protocol on recurrence is
+  repeated rounds with full logs kept (a mid-edit tree contaminated one
+  round with a compile error — never edit `src/` while suite rounds run).
 - **Hygiene**: gate11's dormant S3 arm had a latent capture-boundary bug —
   guarded mechanically 2026-08-19 (mapped-ram detected ⇒ SKIP + synthetic,
   never the broken arm; QEMU_BIN safe at any value); Gate 12 T1 supersedes
@@ -1195,6 +1243,7 @@ spike (boot / staleness envelope)                 [done]
 -> in-place default flip + gate24 re-baseline (37)[done — block default inplace; 6/6 post-freeze]
 -> fs-arm in-place swap continuity (38)           [done — precise invalidation + orphan sweep; 18/18 tickers]
 -> stale-write shrink window; gate9d d4 legs (39) [done — p40 3/3 + 2 demos; 444/444; digs 26/26 ×4; 2× 43/43]
+-> open-fd witness (40)                           [done — verb names the vectors; p40 PASS; 446/446 + clippy]
 -> optional: kata
 ```
 

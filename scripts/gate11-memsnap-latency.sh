@@ -44,10 +44,12 @@
 #                 the probe evidence + GATE11_PASS mapped_ram_synthetic
 #                 from `cargo test -p agentvfs --test memsnap_mapped`
 #                 (golden streams per the vendored 11.0.91 reader/writer).
-#                 Present -> the full live arm (capture with the
-#                 capability set, split, join full + light, children
-#                 restore + verify). Declared in the header: the live arm
-#                 is conditional and DORMANT on this host.
+#                 Present -> also GATE11_SKIP mapped_ram_live (guarded
+#                 2026-08-19): the live arm captured at the post-GO2
+#                 shell, violating this header's capture-ordering rule —
+#                 a restored child would never print VERIFY_OK (Gate 12
+#                 finding, 2026-08-05). Gate 12's T1 arm supersedes S3 for
+#                 the live mapped-ram claim.
 #   R1 readahead  the 9b lazy flow (join --light + memsnap serve) with
 #                 --readahead 0 vs 32 across two children from the SAME
 #                 snapshot/store (A/B): the STREAMED capture's manifest
@@ -878,11 +880,10 @@ JSON
 # the migration-identical machine config shared by parent and children;
 # QEMU_BIN overrides the binary (Phase 12 Track A). Unset = PATH lookup,
 # no behavior change.
-# WARNING (2026-08-05, Gate 12 finding): this script's dormant S3 arm
-# captures mapped-ram at the post-GO2 shell, so its restored child would
-# never print VERIFY_OK — do NOT run this script with QEMU_BIN set to a
-# mapped-ram-capable QEMU (≥9.0, e.g. the vendored 11.0.91 build); Gate
-# 12's T1 arm supersedes S3 for the live mapped-ram claim.
+# NOTE (2026-08-19): safe with any QEMU_BIN — the S3 live arm whose
+# capture landed at the post-GO2 shell (Gate 12 finding, 2026-08-05) is
+# now guarded off mechanically when mapped-ram is detected, instead of
+# relying on this comment; Gate 12's T1 arm carries the live claim.
 QEMU_BIN=${QEMU_BIN:-qemu-system-x86_64}
 QEMU_BASE=( -m 512 -smp 2 -display none -monitor none -no-reboot
   -enable-kvm -cpu host
@@ -1196,101 +1197,41 @@ s2s_bud=1
 if [[ $WARMUP != 1 ]]; then pyge "$(python3 -c "print(${S2_T[1]}*100/${S2_T[8]})")" "$B_S2_SPEEDUP_X100" || s2s_bud=0; fi
 judge s2_parallel_speedup 1 "$s2s_bud" "(t1=${S2_T[1]}ms t2=${S2_T[2]}ms t4=${S2_T[4]}ms t8=${S2_T[8]}ms — speedup ${S2_SPEEDUP}x >= $(bx "$B_S2_SPEEDUP_X100")x budget)"
 
-# --- S3: mapped-ram (conditional live arm; synthetic conformance always) ------------
+# --- S3: mapped-ram (guarded live arm; synthetic conformance always) ---------------
+# s3_synthetic: mapped-stream conformance suite, run on every host.
+s3_synthetic() {
+  local mt_out mt_n
+  mt_out=$(cargo test -p agentvfs --test memsnap_mapped --manifest-path "$ROOT/Cargo.toml" 2>&1 | grep -E '^test result' | tail -1)
+  mt_n=$(echo "$mt_out" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+')
+  ev S3_SYNTHETIC_TESTS "${mt_n:-0}"
+  if echo "$mt_out" | grep -q 'ok\.' && [[ ${mt_n:-0} -gt 0 ]]; then
+    judge mapped_ram_synthetic 1 1 "(cargo test -p agentvfs --test memsnap_mapped: ${mt_n} green — golden mapped streams per the vendored 11.0.91 reader/writer, split/join round-trip, legacy content equality, corrupt-stream loudness)"
+  else
+    judge mapped_ram_synthetic 0 0 "(cargo --test memsnap_mapped: $mt_out)"
+  fi
+}
 log "phase 4 (S3): query-migrate-capabilities probe"
 python3 "$QMPY" caps "$OUT/qmp11-parent.sock" > "$OUT/gate11-caps.json" 2>&1 || abort_run "caps probe failed"
 CAPS=$(sed -n 's/^CAPS_JSON=//p' "$OUT/gate11-caps.json" | head -1)
 echo "G11_S3 caps=$CAPS" >&2
 if echo "$CAPS" | grep -q mapped-ram; then
-  # --- live arm (DORMANT on this host — host QEMU 8.2.2 lacks the capability) ---
-  log "phase 4 (S3): mapped-ram present — live arm"
-  # enable on the parent, capture 3 to a file: URI (mapped-ram requires a
-  # seekable channel), split (auto-detects the fixed-offset format), join
-  # full + light (mapped framing), then the 9a + 9b check sets.
-  python3 - "$OUT/qmp11-parent.sock" <<'PYEOF' || abort_run "migrate-set-capabilities mapped-ram failed"
-import socket, json, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(30)
-s.connect(sys.argv[1]); f = s.makefile('rwb', buffering=0)
-f.readline()
-def ex(cmd, args=None):
-    f.write((json.dumps({'execute': cmd, 'arguments': args or {}}) + '\n').encode())
-    while True:
-        m = json.loads(f.readline().decode())
-        if 'return' in m: return m['return']
-        if 'error' in m: raise RuntimeError(m['error'])
-ex('qmp_capabilities')
-ex('migrate-set-capabilities', {'capabilities': [{'capability': 'mapped-ram', 'state': True}]})
-PYEOF
-  # the parent sits at its post-workload shell (exec /bin/sh after GO2): a
-  # plain stop/migrate file:/cont needs no GO line — reuse capture with a
-  # harmless extra GO (the shell ignores ttyS1 input until read)
-  fresh_store "$OUT/store11-mapped"
-  capm_out=$(python3 "$QMPY" capture "$OUT/qmp11-parent.sock" "file:$OUT/parent11-mapped.vmstate" "$OUT/tty11-parent.sock" "" 120) || capm_rc=1
-  capm_rc=${capm_rc:-0}
-  MIGM_ST=$(echo "$capm_out" | sed -n 's/^MIGRATE_STATUS=//p')
-  [[ $capm_rc = 0 && $MIGM_ST = completed ]] || abort_run "mapped-ram capture failed (rc=$capm_rc status=$MIGM_ST)"
-  MMAP_HASH=$("$memsnap" split "$OUT/parent11-mapped.vmstate" "$OUT/store11-mapped") \
-    || abort_run "mapped-ram split failed"
-  "$memsnap" join "$MMAP_HASH" "$OUT/store11-mapped" "$OUT/regen11-mapped.vmstate" \
-    || abort_run "mapped-ram join failed"
-  "$memsnap" join --light mem "$MMAP_HASH" "$OUT/store11-mapped" "$OUT/light11-mapped.vmstate" \
-    || abort_run "mapped-ram join --light failed"
-  # an eager child from the mapped join (the destination enables the
-  # capability over QMP before migrate-incoming)
-  start_daemon s3c1 "$OUT/store11-child-s3c1" "$STORE"; C_NY+=($LAST_DAEMON_PID)
-  "$QEMU_BIN" "${QEMU_BASE[@]}" \
-    -chardev socket,id=vfs,path="$OUT/vhost11-s3c1.sock" \
-    -serial "file:$OUT/gate11-guest-s3c1.log" \
-    -serial "unix:$OUT/tty11-s3c1.sock,server=on,wait=off" \
-    -qmp "unix:$OUT/qmp11-s3c1.sock,server=on,wait=off" \
-    -incoming defer -S \
-    > "$OUT/gate11-qemu-s3c1.err" 2>&1 &
-  QEMU_PID[s3c1]=$!
-  python3 - "$OUT/qmp11-s3c1.sock" "$OUT/regen11-mapped.vmstate" <<'PYEOF' || abort_run "mapped-ram incoming failed"
-import socket, json, sys, time
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(30)
-deadline = time.time() + 15
-while True:
-    try: s.connect(sys.argv[1]); break
-    except OSError:
-        if time.time() > deadline: raise
-        time.sleep(0.1); s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(30)
-f = s.makefile('rwb', buffering=0)
-f.readline()
-def ex(cmd, args=None):
-    f.write((json.dumps({'execute': cmd, 'arguments': args or {}}) + '\n').encode())
-    while True:
-        m = json.loads(f.readline().decode())
-        if 'return' in m: return m['return']
-        if 'error' in m: raise RuntimeError(m['error'])
-ex('qmp_capabilities')
-ex('migrate-set-capabilities', {'capabilities': [{'capability': 'mapped-ram', 'state': True}]})
-ex('migrate-incoming', {'uri': 'file:' + sys.argv[2]})
-deadline = time.time() + 120
-st = ''
-while time.time() < deadline and st != 'completed':
-    st = ex('query-migrate').get('status', '')
-    time.sleep(0.05)
-assert st == 'completed', st
-ex('cont')
-PYEOF
-  python3 "$QMPY" cont_go "$OUT/qmp11-s3c1.sock" "$OUT/tty11-s3c1.sock" "GO 31" > "$OUT/gate11-resume-s3c1.log" 2>&1 || true
-  wait_grep "$OUT/gate11-guest-s3c1.log" G9_VERIFY_OK 60 || abort_run "mapped-ram child never verified"
-  wait_grep "$OUT/gate11-guest-s3c1.log" 'G9_MARKER_OK' 60 || abort_run "mapped-ram child marker failed"
-  ev S3_LIVE 1
-  ok mapped_ram_live "(host QEMU has mapped-ram: capture/split/join full+light, child restored + marker verified)"
+  # mapped-ram present: DO NOT run the live arm. Its capture is taken at
+  # the post-GO2 shell, so a restored child resumes past the guest's
+  # verify path and never re-prints G9_VERIFY_OK — the capture-boundary
+  # class the header's capture-ordering rule exists to prevent (Gate 12
+  # finding, 2026-08-05); Gate 12's T1 arm supersedes S3 for the live
+  # mapped-ram claim. Guarded 2026-08-19: SKIP with the probe evidence
+  # instead of running an arm that can only fail.
+  log "phase 4 (S3): mapped-ram present — live arm guarded off (misplaced capture boundary; Gate 12 T1 supersedes)"
+  ev S3_LIVE 0
+  ev S3_CAPS "$CAPS"
+  skip mapped_ram_live "(mapped-ram present, but this arm captured at the post-GO2 shell — a restored child would never print VERIFY_OK (Gate 12 finding, 2026-08-05); Gate 12 T1 supersedes S3 for the live claim; arm guarded off 2026-08-19)"
+  s3_synthetic
 else
   ev S3_LIVE 0
   ev S3_CAPS "$CAPS"
   skip mapped_ram_live "(QEMU $("$QEMU_BIN" --version | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1), capability since 9.0 — probe: $(echo "$CAPS" | grep -o '"capability"' | wc -l) capabilities listed, mapped-ram absent)"
-  mt_out=$(cargo test -p agentvfs --test memsnap_mapped --manifest-path "$ROOT/Cargo.toml" 2>&1 | grep -E '^test result' | tail -1)
-  mt_n=$(echo "$mt_out" | grep -oE '[0-9]+ passed' | grep -oE '^[0-9]+')
-  ev S3_SYNTHETIC_TESTS "${mt_n:-0}"
-  if echo "$mt_out" | grep -q 'ok\.' && [[ ${mt_n:-0} -gt 0 ]]; then
-    judge mapped_ram_synthetic 1 1 "(cargo test -p agentvfs --test memsnap_mapped: ${mt_n} green — golden mapped streams per the vendored 11.0.91 reader/writer, split/join round-trip, legacy content equality, corrupt-stream loudness; the live arm self-activates on a QEMU >= 9.0 host)"
-  else
-    judge mapped_ram_synthetic 0 0 "(cargo --test memsnap_mapped: $mt_out)"
-  fi
+  s3_synthetic
 fi
 
 # --- R1: readahead A/B on the 9b lazy flow -------------------------------------------

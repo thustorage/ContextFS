@@ -104,8 +104,9 @@ competed with.
   (answered in Phase 1); host mutation guest-visible in ~2 s with a torn
   attr/data view.
 - **Kata**: nydusd integration exists for QEMU/Cloud Hypervisor only (no
-  Firecracker); SaveVM rides QMP migrate. Decision: QEMU directly; Kata remains
-  a later deployment target.
+  Firecracker); SaveVM rides QMP migrate. Decision: QEMU directly; Kata cleared
+  as a deployment target 2026-08-19 — QEMU and Firecracker are included
+  directly.
 - **AgentENV precedent**: 33k-line Rust reimplementation of the overlaybd LSMT
   format; `SandboxBackend` pause/snapshot/fork with a terminal-vs-recoverable
   capture-error distinction; rootfs via ublk. The model for the crate:
@@ -916,9 +917,6 @@ parse path; the control channel authenticates and enforces branch isolation.
 
 ## What Remains Open
 
-- **Kata as a deployment target** (QEMU or Cloud Hypervisor only — no
-  Firecracker in Kata's nydusd integration; SaveVM rides QMP migrate). The one
-  named progression item not done; orchestration work, not research.
 - **Recorded product gaps**: no cross-store merge (Gate 10 spike; merge is M3
   file-apply over vsock); all cross-host latencies loopback-stamped (byte
   counts topology-faithful, no real-network numbers); threat-model hardening
@@ -1253,7 +1251,7 @@ spike (boot / staleness envelope)                 [done]
 -> fs-arm in-place swap continuity (38)           [done — precise invalidation + orphan sweep; 18/18 tickers]
 -> stale-write shrink window; gate9d d4 legs (39) [done — p40 3/3 + 2 demos; 444/444; digs 26/26 ×4; 2× 43/43]
 -> open-fd witness (40)                           [done — verb names the vectors; p40 PASS; 446/446 + clippy]
--> optional: kata
+-> optional: kata                                 [cleared 2026-08-19 — QEMU and Firecracker included directly]
 ```
 
 ## References

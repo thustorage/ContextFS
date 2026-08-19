@@ -914,15 +914,42 @@ shared byte-identical by virtio-fs):
    (fuse_change_entry_timeout; revalidate sends nothing while the timeout
    holds). Coherence: inherit the existing 1 s entry_timeout knob — the
    Gate-5 envelope covers a wrongly-cached negative exactly like other
-   stale reads. Ceiling honestly bounded by §4l: all >1 s-interval
-   re-access is ≤3.4k ops/step (~2%), so the win is within-1s negative
-   re-probes (conftest/.pyc probing is bursty) — measured, not asserted.
-   Prerequisite LANDED 2026-08-19: the census had no errno dimension; three
+   stale reads. Prerequisite LANDED 2026-08-19: the census had no errno dimension; three
    count-only stage gauges added (`lookup.enoent_miss` /
    `lookup.enoent_probe` / `getattr.enoent_probe`; hooks vfs.rs:6134/6159/
    6166/6216) riding the existing stages channel — `census_join.py
    --stages` prints them, zero format change; getattr-ENOENT ≈ probes only
    (real misses are ESTALE), so the bar keys on lookup. 434/434 + clippy.
+   **First census dig LANDED 2026-08-19 (out/p39-enoent-count-1, fsdig8
+   linear, plain config, rc/oracle green):** ENOENT is **87.0% of
+   exec-phase lookups** (35,311/40,578) — 88.3% on the pytest step
+   (34,164/38,704), 92.7% on the loop step, 33.7% in verb windows; probes
+   0 everywhere; lookup total within +0.15% of the p16 landmark (run-to-run
+   noise). The §4l bound does NOT cover this class: the TTL arms only
+   extended POSITIVE caching — bare-ENOENT replies stayed uncacheable at
+   every TTL, so negatives were never in the refuted re-access budget. The
+   unknown the A/B prices: what share of the ~34k pytest-step misses repeat
+   the same (parent,name) within the 1 s window. **A/B LANDED
+   2026-08-19 (out/p39-negcache-on-1 vs p39-enoent-count-1, same fsdig8
+   linear dig, plain config, n=1 per arm, rc/oracle green):** the knob
+   (`AGENTVFS_NEG_ENTRY_CACHE` — reply shape only; the timeout still
+   follows the entry_timeout config, so FUSE_TIMEOUT=0 stays uncached)
+   cut exec-phase lookups 40,578 → 16,747 (**−58.7%**; pytest step
+   38,704 → 15,490, −60.0%) — **68.9% of genuine misses stopped reaching
+   the daemon** (35,311 → 10,983). Whole-run lookup 44,802 → 20,417
+   (−54.4%). Walls flat inside the §4f band (dig 73.0 → 72.9 s; pytest
+   step 18.99 → 19.99 s — no wall claim at n=1; the op-count delta is the
+   tight claim, op counts being rep-deterministic). Reading: most ENOENT
+   traffic is within-window repeat probing (Python import/namespace/.pyc
+   storms); absorption weakest on cold-dcache steps (collect 40.8%) and
+   strongest on repeated-path loops (84.6%). Probe sites stay bare-ENOENT
+   by design (a cached `.agentvfs-rbpack` negative would hide a
+   freshly-served pack mid-rollback); probe gauges 0 on both arms.
+   Follow-ups before any default-on: 3-rep dig for the wall read, a
+   reset-shape dig (rollback verbs exercise the envelope for cached
+   negatives), and the positive-eviction note (positive lookups rose
+   +9.4% — dentry LRU pressure from cached negatives, n=1 can't
+   establish). 436/436 + clippy.
 2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
    NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
    (error-driven: an ENOSYS to OPEN sets fc->no_open; there is no

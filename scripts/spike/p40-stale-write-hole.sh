@@ -22,7 +22,13 @@
 #                     a notify channel; the block arm's guest-side apply is
 #                     the structural answer). Reported as the boundary
 #                     witness: the scan must show seed + EVERY tick
-#                     (lines == 1 + ticks).
+#                     (lines == 1 + ticks). Phase 40: the verb now NAMES
+#                     the vector too — both rollbacks' open_rewound must
+#                     list /p40/fpos.log with rewound=false (guest-dirty
+#                     only, never staged — the boundary class). seek.log
+#                     must NOT be named (per-tick open/close: no kept-open
+#                     fd at the rollback instant — the shrink window's
+#                     hole class, not the kept-open class). GATED.
 # Post-stop the guest byte-audits all three logs (nul-scan): size, NUL
 # count, first NUL offset, line count.
 #
@@ -226,12 +232,15 @@ inplace_rollback() { # <root> — pause → verb → resume (the fs arm: no gues
     || { echo "rollback verb failed" >&2; exit 1; }
   fcapi PATCH /vm '{"state": "Resumed"}'
   t1=$(date +%s%N)
+  echo "$rep" >> "$OUT/rollback-responses.jsonl"
   echo "$rep" | python3 -c "
 import json, sys
 r = json.load(sys.stdin)
 assert r.get('head') == '$1', f'rollback head wrong: {r}'
 ops = r['delta']['ops']
-print('  rollback verb: head == target; delta ops=%d: %s' % (len(ops), ', '.join(f\"{o['op']}:{o['path']}\" for o in ops)))" \
+ow = r['delta'].get('open_rewound', [])
+print('  rollback verb: head == target; delta ops=%d: %s' % (len(ops), ', '.join(f\"{o['op']}:{o['path']}\" for o in ops)))
+print('  open-fd witness: %s' % (', '.join('%s(fds=%s%s)' % (e['path'], e['fds'], ',rewound' if e.get('rewound') else '') for e in ow) or 'none'))" \
     | tee -a "$OUT/summary.txt"
   echo "  rollback verb wall: $(( (t1 - t0) / 1000000 )) ms" | tee -a "$OUT/summary.txt"
 }
@@ -280,8 +289,8 @@ grep -E 'P40_(SCAN|TICK_ALIVE|SEEK_REPORT|FPOS_REPORT|TICK_DIED)' \
   grep -a 'P40_FPOSDBG' "$OUT/guest.log" | tail -3 ; } | sed 's/\r$//' | tee -a "$OUT/summary.txt"
 
 # --- the hole contract --------------------------------------------------------
-python3 - "$OUT/guest.log" "$EXPECT" "$SEED_SIZE" <<'PYEOF' | tee -a "$OUT/summary.txt"
-import re, sys
+python3 - "$OUT/guest.log" "$EXPECT" "$SEED_SIZE" "$OUT/rollback-responses.jsonl" <<'PYEOF' | tee -a "$OUT/summary.txt"
+import json, re, sys
 log, expect, seed_size = open(sys.argv[1], errors="replace").read(), sys.argv[2], int(sys.argv[3])
 bash_seed = 2  # "0\n"
 bad = []
@@ -310,6 +319,31 @@ if died:
     bad.append(f"a ticker took a fatal signal: sig={died[0]}")
 fpos_ticks = re.search(r"P40_FPOS_REPORT ticks=(\d+) fails=(\d+)", log)
 
+# the verb-side witness (Phase 40): BOTH rollbacks must NAME the kept-open
+# writable fds riding rewound files — the resurrection vectors, enumerable
+# by the caller (a witness, not a fix)
+responses = []
+try:
+    responses = [json.loads(l) for l in open(sys.argv[4], errors="replace") if l.strip()]
+except FileNotFoundError:
+    bad.append("no rollback-responses.jsonl (the verb responses were not captured)")
+if responses and len(responses) != 2:
+    bad.append(f"expected 2 rollback responses, found {len(responses)}")
+for n, r in enumerate(responses, 1):
+    ow = {e["path"]: e for e in r.get("delta", {}).get("open_rewound", [])}
+    # the kept-open vector MUST be named: fpos.log (kept-open writable fd,
+    # guest-dirty only — never staged, so not in the delta: rewound=false
+    # pins the boundary class). seek.log is the per-tick open/close class
+    # (the shrink window's hole class, not the kept-open class): at the
+    # rollback instant its fd is closed, so it must NOT be named — a
+    # mid-tick landing would be a ~0.2% coincidence, reported not gated.
+    if "/p40/fpos.log" not in ow:
+        bad.append(f"rollback #{n}: open-fd witness missing /p40/fpos.log (the kept-open resurrection vector must be NAMED)")
+    if ow.get("/p40/fpos.log", {}).get("rewound") is not False:
+        bad.append(f"rollback #{n}: /p40/fpos.log must be flagged rewound=false (guest-dirty only, never staged — the boundary class)")
+    if "/p40/seek.log" in ow:
+        print(f"note: rollback #{n}: seek.log caught mid-tick in the witness (~0.2% coincidence — per-tick open/close class): {ow['/p40/seek.log']}")
+
 if not bad and len(scans) == 3:
     seek, fpos, bash = scans["seek"], scans["fpos"], scans["bash"]
     # the boundary witness (both modes): the kept-open fd's dirty pages
@@ -333,9 +367,9 @@ if not bad and len(scans) == 3:
             bad.append(f"DEMO MISSED: bash log nul={bash['nul']} first={bash['first']} (want nul>0 at exactly the rewound end {bash_seed})")
 
 verdict = "FAIL — " + "; ".join(bad) if bad else (
-    "PASS (seek+bash classes byte-contiguous across two in-place rollbacks; fpos wholesale-resurrection residual witnessed)"
+    "PASS (seek+bash classes byte-contiguous across two in-place rollbacks; fpos wholesale-resurrection residual witnessed guest-side and NAMED in the verb's open_rewound)"
     if expect == "fixed" else
-    "PASS-DEMO (the rewound-log NUL hole reproduced in both per-tick classes: first NUL exactly at the rewound end; fpos wholesale-resurrection boundary witnessed)")
+    "PASS-DEMO (the rewound-log NUL hole reproduced in both per-tick classes: first NUL exactly at the rewound end; fpos wholesale-resurrection boundary witnessed and NAMED in open_rewound)")
 print(f"P40_VERDICT[{expect}]: {verdict}")
 sys.exit(1 if bad else 0)
 PYEOF

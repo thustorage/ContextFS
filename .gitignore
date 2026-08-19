@@ -7,6 +7,9 @@ build-*/
 *.ndjson
 *.sock
 
+# Local dig/spike evidence logs (out/p39-*, out/unit-flake-chase-*, ...)
+out/
+
 # Editor droppings
 *.swp
 *.swo
@@ -35,6 +38,7 @@ __pycache__/
 
 # Local-only benchmark corpora and reference papers; not shipped
 benchmarks/AgentBench/
+benchmarks/OSWorld-V2/
 benchmarks/RoadmapBench/
 benchmarks/SWE-bench/
 benchmarks/SWE-smith/

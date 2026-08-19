@@ -53,8 +53,36 @@
 #                 stays p32-shaped (4/7 there), absorbed spike-side by the
 #                 p32 poll window; mechanism open, recorded in
 #                 docs/explore.md.
+#   3           — v4: v3's full shape PLUS both remaining ingredients at
+#                 once: 2 GiB guest RAM (p32's mem_size_mib) and the
+#                 p32-shaped 7-probe storm crossing the pauses — mmap-keep
+#                 x4 (rewound big.bin, the deleted doomed.bin, 15 MB
+#                 libpython, /bin/true), cwd-sit, exec-loop (/bin/true 20/s
+#                 + conda python every 5th), and the 0.5 s ticker (its
+#                 TICKDBG slp= lines double as a second sleeper class).
+#                 Probes arm right after R1 and doomed.bin is born at MUT2,
+#                 so all seven cross pauses 2-5 — exactly p32's exposure.
+#                 Fills go through p32probe (p41probe has no fill
+#                 subcommand — v3's `p41probe fill` calls were silent
+#                 no-ops, so v3's checkpoint deltas were EMPTY; v4's are
+#                 real, one more delta over v3-as-run). A P41_SLWATCH
+#                 sampler polls the sleepers' State/SigPnd/wchan/syscall/
+#                 vCPU at 2 Hz (guest uptime-stamped) for post-hoc
+#                 forensics if the anomaly fires.
+#                 RESULT 2026-08-19: 7/7 CLEAN (pilot + 6 runs, host load
+#                 0.4-1.3 under the concurrent cargo-test loop) — BOTH
+#                 remaining ingredients together are not sufficient either:
+#                 29/29 across the ladder. Every isolable ingredient is now
+#                 refuted in p41's shape (plain FC; +device+traffic; +
+#                 served-text+swap-during-pause; +2 GiB+the full 7-probe
+#                 storm). The anomaly stays p32-shaped (4/7 there): its
+#                 trigger lives in p32's residual deltas (full rootfs
+#                 fixture vs p41's 3-file scratch — p32's served tree IS
+#                 the guest root; longer wall clock; the stop-window
+#                 context) or their exact conjunction; absorbed spike-side
+#                 by the p32 poll window; mechanism open, docs/explore.md.
 #
-# Usage: OUT=<dir> [VHOSTUSER=1|2] bash scripts/spike/p41-fc-resume-oversleep.sh
+# Usage: OUT=<dir> [VHOSTUSER=1|2|3] bash scripts/spike/p41-fc-resume-oversleep.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -81,6 +109,12 @@ trap cleanup EXIT
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
 gcc -static -O2 -Wall -Wextra -o "$OUT/p41probe" "$ROOT/scripts/spike/p41probe.c"
+if [[ $VHOSTUSER = 3 ]]; then
+  # v4's storm rides p32probe (mmap-keep/cwd-sit/exec-loop/ticker/fill —
+  # p41probe has none of those; in particular v3's `p41probe fill` was a
+  # silent no-op, so v4 fills through p32probe for real mutation churn)
+  gcc -static -O2 -Wall -Wextra -o "$OUT/p32probe" "$ROOT/scripts/spike/p32probe.c"
+fi
 
 # --- nydusd: v2 plain (NO agentvfs layer), v3 the agentvfs layer (v2 + the
 #     served-text/swap ingredients) ------------------------------------------------
@@ -95,8 +129,8 @@ if [[ $VHOSTUSER = 1 ]]; then
   "rafs":    { "mode": "direct", "validate": false, "enable_xattr": true }
 }
 JSON
-elif [[ $VHOSTUSER = 2 ]]; then
-  log "starting nydusd with the agentvfs layer (v3)"
+elif [[ $VHOSTUSER = 2 || $VHOSTUSER = 3 ]]; then
+  log "starting nydusd with the agentvfs layer (v3; v4 shares it)"
   cat > "$OUT/cfg.json" <<JSON
 {
   "version": 2,
@@ -124,6 +158,7 @@ PROBE=$OUT/irfs-p41
 rm -rf "$PROBE"; mkdir -p "$PROBE/bin" "$PROBE/proc" "$PROBE/dev" "$PROBE/mnt"
 cp "$(command -v busybox)" "$PROBE/bin/busybox"
 cp "$OUT/p41probe" "$PROBE/bin/p41probe"
+[[ $VHOSTUSER = 3 ]] && cp "$OUT/p32probe" "$PROBE/bin/p32probe"
 if [[ $VHOSTUSER != 0 ]]; then
   # the module must match the FIXTURE's vmlinuz, not the host's running
   # kernel (2026-08-19: the host /lib/modules copy insmods as "invalid
@@ -167,6 +202,84 @@ while :; do
     ARM)   arm ;;
     MUT2)  p41probe fill $P/big.bin 1048576 34; sync; echo P41_READY_M2 ;;
     MUT3)  p41probe fill $P/big.bin 1048576 68; sync; echo P41_READY_M3 ;;
+    P*|R*) read u _ < /proc/uptime; echo "P41_MARK $l up=$u" ;;
+    OFF)   break ;;
+  esac
+done
+poweroff -f
+EOF
+;;
+3) cat > "$PROBE/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t devtmpfs devtmpfs /dev || true
+insmod /lib/modules/virtiofs.ko
+mkdir -p /newroot
+mount -t virtiofs agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+mkdir -p /newroot/tmp/p41/ctl
+mount -t tmpfs tmpfs /newroot/tmp/p41/ctl || echo "ASRUN_FATAL: ctl tmpfs failed"
+R=/newroot
+P=$R/p41
+CTL=$R/tmp/p41/ctl
+LP=$(ls $R/opt/miniconda3/envs/*/lib/libpython3.9.so.1.0 2>/dev/null | head -1)
+[ -n "$LP" ] || echo "ASRUN_FATAL: libpython probe target missing"
+# v2's light FUSE traffic, kept so v4 = v3 + 2 GiB + the 7-probe storm
+( while :; do ls /newroot > /dev/null 2>&1; sleep 0.1; done ) &
+phase_a() {
+  mkdir -p $P/dir/sub
+  p32probe fill $P/big.bin 1048576 17     # v1 = 0x11 (REAL fill — p41probe has none)
+  echo 0 > $P/tick.log                     # committed at R1 → REWOUND (not deleted) by the rollbacks
+  cp /bin/p41probe $P/p41probe             # the SERVED sleepers (text rides the swaps)
+  cp /bin/p32probe $P/p32probe             # the SERVED storm probes (text rides the swaps)
+  sync
+  echo P41_READY_A
+}
+slwatch() {
+  # 2 Hz sampler over the sleepers: if the anomaly fires, the samples inside
+  # the over-sleep window (from the P41_SLP lines' at=/mono=) carry the
+  # State/SigPnd/wchan/syscall/vCPU forensics p32 captured by hand
+  while [ ! -e $CTL/stop ]; do
+    for pid in $(pidof p41probe 2>/dev/null); do
+      read u _ < /proc/uptime
+      echo "P41_SLWATCH up=$u pid=$pid state=$(awk '/^State:/{print $2}' /proc/$pid/status 2>/dev/null) sigpnd=$(awk '/^SigPnd:/{print $2}' /proc/$pid/status 2>/dev/null) wchan=$(cat /proc/$pid/wchan 2>/dev/null) syscall=$(cut -d' ' -f1 /proc/$pid/syscall 2>/dev/null) cpu=$(awk '{print $39}' /proc/$pid/stat 2>/dev/null)"
+    done
+    sleep 0.5
+  done
+}
+arm() {
+  # p32's storm minus doomed (born at MUT2, post-R1 — p32's phase_b shape):
+  # every probe crosses pauses 2-5, exactly p32's exposure
+  $P/p32probe mmap-keep $P/big.bin big $CTL &
+  $P/p32probe mmap-keep $LP libpy $CTL &
+  $P/p32probe mmap-keep $R/bin/true bintrue $CTL &
+  $P/p32probe cwd-sit $P/dir/sub $CTL &
+  $P/p32probe exec-loop $CTL &
+  $P/p32probe ticker $P/tick.log $CTL/hb $CTL &
+  $P/p41probe slp s500 500 90 &            # the instrument (served text)
+  $P/p41probe slp s50 50 700 &
+  slwatch &
+  echo P41_ARMED
+}
+storm_stop() {
+  touch $CTL/stop
+  # p32's lesson: poll for the ticker report — a ~10 s over-sleep IS the
+  # anomaly; a fixed window would race it
+  for _ in $(seq 60); do [ -s $CTL/tick.report ] && break; sleep 0.5; done
+  echo "P41_HB_TAIL_BEGIN"; tail -3 $CTL/hb 2>/dev/null; echo "P41_HB_TAIL_END"
+  echo "P41_TICK_REPORTFILE_BEGIN"; cat $CTL/tick.report 2>/dev/null; echo "P41_TICK_REPORTFILE_END"
+  echo P41_STORM_STOPPED
+}
+phase_a
+while :; do
+  read l < /dev/console
+  case "$l" in
+    ARM)   arm ;;
+    MUT2)  p32probe fill $P/big.bin 1048576 34; p32probe fill $P/doomed.bin 1048576 51; sync
+           $P/p32probe mmap-keep $P/doomed.bin doomed $CTL &   # deleted by both rollbacks
+           echo P41_READY_M2 ;;
+    MUT3)  p32probe fill $P/big.bin 1048576 68; p32probe fill $P/doomed2.bin 65536 85; sync; echo P41_READY_M3 ;;
+    STORMSTOP) storm_stop ;;
     P*|R*) read u _ < /proc/uptime; echo "P41_MARK $l up=$u" ;;
     OFF)   break ;;
   esac
@@ -232,7 +345,12 @@ pause_resume() { # <tag> <hold-s>
   echo "R$1" > "$OUT/fifo"
 }
 
-fcapi PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256}'
+if [[ $VHOSTUSER = 3 ]]; then
+  # v4: p32's RAM (2 GiB vs the ladder's 256 MiB)
+  fcapi PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 2048}'
+else
+  fcapi PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 256}'
+fi
 fcapi PUT /boot-source "{
   \"kernel_image_path\": \"$FIX/vmlinuz\",
   \"initrd_path\": \"$OUT/irfs-p41.cpio.gz\",
@@ -243,8 +361,8 @@ if [[ $VHOSTUSER != 0 ]]; then
 fi
 fcapi PUT /actions '{"action_type": "InstanceStart"}'
 
-if [[ $VHOSTUSER = 2 ]]; then
-  # --- v3: p32's REAL five pauses, daemon working through each -------------
+if [[ $VHOSTUSER = 2 || $VHOSTUSER = 3 ]]; then
+  # --- v3/v4: p32's REAL five pauses, daemon working through each -----------
   api() {
     curl -sS --unix-socket "$OUT/api.sock" -X "$1" \
       ${3:+-H 'Content-Type: application/json' -d "$3"} "http://localhost$2"
@@ -288,6 +406,12 @@ if [[ $VHOSTUSER = 2 ]]; then
   sleep 2
   log "in-place rollback #2 to R1"
   rollback 5 "$R1"
+  if [[ $VHOSTUSER = 3 ]]; then
+    sleep 3
+    log "stopping the probe storm (report poll — an over-sleep IS the anomaly)"
+    echo STORMSTOP > "$OUT/fifo"
+    wait_guest P41_STORM_STOPPED 120
+  fi
 else
   # --- v1/v2: four plain pauses in p32's rhythm -----------------------------
   wait_guest P41_INIT_DONE 60
@@ -328,6 +452,19 @@ for k in sorted({t[1:] for t in marks if t.startswith("P")}):
         pauses.append((k, marks[f"P{k}"], marks[f"R{k}"]))
 print("pauses: " + ", ".join(f"{t}={r-p:.0f}ms" for t, p, r in pauses))
 anomalies, odd = [], []
+# v4's second sleeper class: the p32-shaped ticker's 0.5 s sleeps. TICKDBG
+# carries no absolute start, so pause attribution is bounded by the longest
+# observed pause — anything beyond that excess is the same anomaly class.
+ticks = [(int(m.group(1)), int(m.group(2)))
+         for m in re.finditer(r"P32_TICKDBG i=(\d+).*? slp=(\d+)", logf)]
+if ticks:
+    longp = max((r - p for _, p, r in pauses), default=0)
+    worst_t = max(ticks, key=lambda t: t[1])
+    print(f"ticker: {len(ticks)} ticks, worst slp={worst_t[1]} ms (req=500) at i={worst_t[0]}")
+    for i, slp in ticks:
+        if slp - 500 - longp >= 2000:
+            anomalies.append(f"ticker i={i} (unattributable to pauses <= {longp:.0f} ms): "
+                             f"slp={slp} ms req=500 excess={slp-500-longp:.0f} ms")
 for tag, rs in rows.items():
     if not rs:
         odd.append(f"{tag}: no sleep lines"); continue

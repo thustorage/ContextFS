@@ -967,18 +967,37 @@ parse path; the control channel authenticates and enforces branch isolation.
   CLEAN, and the served-text arm (v2 + the agentvfs layer — sleepers
   exec'd FROM the served tree with their text pages riding the swaps,
   pauses being p32's real five with the daemon committing/swapping
-  through them) 7/7 CLEAN. 22/22 across the ladder: plain FC
-  pause/resume + CLOCK_REALTIME nanosleep is NOT sufficient, nor the
-  device+traffic, nor served-text+swaps. What remains is the 2 GiB guest
-  RAM, the 7-probe storm (mmap/exec/cwd crossing the pauses), or a
-  combination — the anomaly stays p32-shaped (4/7 there), absorbed
-  spike-side by the p32 poll window; mechanism open.
+  through them) 7/7 CLEAN. The v4 arm (VHOSTUSER=3, 2026-08-19) then
+  stacked BOTH remaining ingredients on v3's shape — 2 GiB guest RAM +
+  p32's full 7-probe storm (mmap-keep×4, cwd-sit, exec-loop, and the
+  0.5 s ticker scored as a second sleeper class) crossing pauses 2–5:
+  7/7 CLEAN (pilot + 6; only straddle extensions, storm integrity
+  verified per run) — the combination refuted and the single ingredients
+  refuted a fortiori; 29/29 across the ladder. v4 also exposed a v3
+  miscalibration: `p41probe.c` has no `fill` subcommand, so v3's
+  MUT2/MUT3 fills were silent no-ops (empty checkpoint deltas); v4 fills
+  via `p32probe fill` and verified real swaps (rewound content observed).
+  Plain FC pause/resume + CLOCK_REALTIME nanosleep is NOT sufficient,
+  nor the device+traffic, nor served-text+swaps, nor +RAM+storm. The
+  anomaly stays p32-shaped (4/7 there): its trigger lives in p32's
+  residual deltas from p41's shape — the served tree being the guest
+  root (full rootfs vs p41's 3-file scratch), the longer wall clock, or
+  their exact conjunction — absorbed spike-side by the p32 poll window;
+  mechanism open.
 - **Recorded flake (2026-08-19)**: one unidentified `cargo test -p agentvfs`
   unit-test failure (fail-fast truncated the aggregate at 238; the failing
   binary's output was not preserved). 12 subsequent `--no-fail-fast` rounds
-  green at 444/444 each. Unreproduced; the chase protocol on recurrence is
-  repeated rounds with full logs kept (a mid-edit tree contaminated one
-  round with a compile error — never edit `src/` while suite rounds run).
+  green at 444/444 each; chase round 2 same day: 12 further rounds green at
+  446/446 each (full logs `out/unit-flake-chase-2026-08-19/`) — 24 consecutive
+  green rounds against the one failure; more same-suite rounds are unlikely
+  to catch it (better odds: per-binary isolation, or looping the ~60 s
+  65-test integration binary under load). Protocol correction: `--no-fail-fast`
+  is a cargo flag and must PRECEDE the `--` (`cargo test -p agentvfs
+  --no-fail-fast`); the transcribed `-- --no-fail-fast` form is rejected by
+  libtest before any test runs, so the earlier rounds cannot have used it
+  either. Unreproduced; the chase protocol on recurrence is repeated rounds
+  with full logs kept (a mid-edit tree contaminated one round with a compile
+  error — never edit `src/` while suite rounds run).
 - **Hygiene**: gate11's dormant S3 arm had a latent capture-boundary bug —
   guarded mechanically 2026-08-19 (mapped-ram detected ⇒ SKIP + synthetic,
   never the broken arm; QEMU_BIN safe at any value); Gate 12 T1 supersedes

@@ -2749,6 +2749,78 @@ fn rollback_with_delta_reports_the_replay_ops() {
 }
 
 #[test]
+/// Phase 40 open-fd witness: the delta rollback names every file with a
+/// WRITABLE open handle riding the swap — kept-open fds whose guest may
+/// hold dirty pages the rollback can never see (the Phase 39 recorded
+/// residual). `rewound` marks files in the delta (the re-flush-over-
+/// rewound subset); read-only handles are not named; releasing the
+/// handles re-derives the empty set; a plain rollback clears the witness.
+fn rollback_with_delta_reports_open_rewound() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/log.txt", b"seed\ngrown\n").unwrap();
+    fs.commit().unwrap();
+    // kept-open handles across the rollback: writable + read-only on the
+    // rewound file, writable on the unchanged one
+    let e = lp(&fs, "/log.txt").unwrap();
+    let (hw, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let hw = hw.unwrap();
+    let (_hr, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    let k = lp(&fs, "/keep.txt").unwrap();
+    let (hk, _, _) = fs.open(&c, k.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let hk = hk.unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    let witness = fs.open_rewound();
+    assert_eq!(witness.len(), 2, "both writable-ridden files: {witness:?}");
+    assert_eq!(witness[0].path, "/keep.txt");
+    assert_eq!(witness[0].fds, vec![hk]);
+    assert!(!witness[0].rewound, "unchanged file: not in the delta");
+    assert_eq!(witness[1].path, "/log.txt");
+    assert_eq!(witness[1].fds, vec![hw]);
+    assert!(witness[1].rewound, "rewound file: in the delta");
+    // releasing the handles re-derives the empty set
+    fs.release(&c, e.inode, 0, hw, false, false, None).unwrap();
+    fs.release(&c, k.inode, 0, hk, false, false, None).unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    assert!(fs.open_rewound().is_empty());
+    // a plain rollback clears the witness
+    let (_hw2, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    write_file(&fs, "/log.txt", b"seed\ngrown again\n").unwrap();
+    fs.commit().unwrap();
+    fs.rollback(&r1).unwrap();
+    assert!(fs.open_rewound().is_empty());
+}
+
+#[test]
+/// Phase 40 witness, the p40 seek-ticker shape: a kept-open O_APPEND
+/// handle on a subdirectory file whose staged growth reached the tree is
+/// named with rewound=true.
+fn rollback_with_delta_witness_subdir_append() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("p40"), 0o755, 0).unwrap();
+    write_file(&fs, "/p40/seek.log", b"SEED\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    let e = lp(&fs, "/p40/seek.log").unwrap();
+    let (hw, _, _) = fs
+        .open(&c, e.inode, (libc::O_WRONLY | libc::O_APPEND) as u32, 0)
+        .unwrap();
+    let hw = hw.unwrap();
+    let mut r = SliceReader::new(b"1\n2\n".as_slice());
+    fs.write(&c, e.inode, hw, &mut r, 4, 5, None, false, 0, 0).unwrap();
+    fs.flush(&c, e.inode, hw, 0).unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    let witness = fs.open_rewound();
+    assert_eq!(witness.len(), 1, "{witness:?}");
+    assert_eq!(witness[0].path, "/p40/seek.log");
+    assert_eq!(witness[0].fds, vec![hw]);
+    assert!(witness[0].rewound);
+}
+
+#[test]
 /// Phase 39: a tree swap that REWINDS a file arms the stale-write shrink
 /// window until the guest's revalidation (LOOKUP/GETATTR evidence) or the
 /// backstop deadline. A gapped write inside the window (the guest's stale

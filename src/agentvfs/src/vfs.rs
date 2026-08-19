@@ -566,6 +566,23 @@ struct FileHandle {
     fallback_blob: Option<Hash>,
 }
 
+/// One open-fd witness entry (Phase 40): a file with at least one WRITABLE
+/// open handle when the last delta rollback landed — a kept-open fd whose
+/// guest may hold dirty (or mmap-dirty) pages that flush AFTER the swap.
+/// Those pages are fs-arm-invisible, so their content silently survives
+/// (or overwrites) the rollback: the Phase 39 recorded residual's
+/// wholesale-resurrection class. `rewound` marks the hot subset — the
+/// file is itself in the delta, so the re-flush lands over REWOUND
+/// content. A witness, not a fix: the fds that can resurrect are NAMED,
+/// so the caller can restart the workload or pick the block arm for
+/// stateful files. `fds` are daemon handle ids.
+#[derive(Clone, Debug, Serialize)]
+pub struct OpenRewound {
+    pub path: String,
+    pub fds: Vec<u64>,
+    pub rewound: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Phase 8.5 sparse chunked write stage
 // ---------------------------------------------------------------------------
@@ -1846,6 +1863,15 @@ pub struct AgentVfs {
     /// None outside a delta rollback or when the delta carries no
     /// content-carrying ops. Leaf lock (see the module-docs lock order).
     rb_pack: Mutex<Option<RbPack>>,
+    /// The last delta rollback's open-fd witness (see `OpenRewound`):
+    /// every WRITABLE handle that rode the swap, flagged by whether its
+    /// file was rewound — the kept-open-fd wholesale-resurrection risk
+    /// set (the Phase 39 recorded residual). A witness, not a fix: the
+    /// guest's dirty pages stay fs-arm-invisible, but the fds that can
+    /// still flush them are named. Recomputed by every
+    /// `rollback_with_delta`; cleared by the plain `rollback` /
+    /// `branch_select`. Leaf lock.
+    last_open_rewound: Mutex<Vec<OpenRewound>>,
     /// Phase 39 stale-write shrink window: node ids whose size DECREASED in
     /// the most recent tree swap (`swap_rebuild`), each with its REWOUND
     /// SIZE and backstop deadline — swap plus TWICE
@@ -2195,6 +2221,7 @@ impl AgentVfs {
             i_uid,
             i_gid,
             checkpoint_thread: Mutex::new(None),
+            last_open_rewound: Mutex::new(Vec::new()),
             dax_enabled: cfg.dax,
             dax_prefixes: cfg.dax_prefixes.clone(),
             dax_exclude_prefixes: cfg.dax_exclude_prefixes.clone(),
@@ -2296,6 +2323,7 @@ impl AgentVfs {
             i_uid,
             i_gid,
             checkpoint_thread: Mutex::new(None),
+            last_open_rewound: Mutex::new(Vec::new()),
             dax_enabled: false,
             dax_prefixes: Vec::new(),
             dax_exclude_prefixes: Vec::new(),
@@ -2551,7 +2579,22 @@ impl AgentVfs {
     pub fn rollback(&self, root: &Hash) -> io::Result<()> {
         let control = self.control_lock();
         let branch = control.branch.clone();
+        *self
+            .last_open_rewound
+            .lock()
+            .expect("open_rewound mutex poisoned") = Vec::new();
         self.swap_tree(root, Some(&branch))
+    }
+
+    /// The last delta rollback's open-fd witness (see `OpenRewound`):
+    /// every writable handle that rode the swap, flagged by whether its
+    /// file was rewound. Empty when no writable handle was open, or after
+    /// a plain `rollback` / `branch_select`.
+    pub fn open_rewound(&self) -> Vec<OpenRewound> {
+        self.last_open_rewound
+            .lock()
+            .expect("open_rewound mutex poisoned")
+            .clone()
     }
 
     /// Rollback with the replay manifest: same swap as `rollback`, plus the
@@ -2597,6 +2640,48 @@ impl AgentVfs {
                 .collect();
             self.table
                 .bump_generations(&|n: &Node| changed.contains(n.path.as_slice()));
+            // The open-fd witness (Phase 40): every WRITABLE handle riding
+            // the swap — a kept-open fd whose guest may hold dirty (or
+            // mmap-dirty) pages that flush AFTER it. Those pages are
+            // fs-arm-invisible, so their content silently survives (or
+            // overwrites) the rollback — the Phase 39 residual's
+            // wholesale-resurrection class. `rewound` marks the subset
+            // whose file is in the delta (the re-flush lands over REWOUND
+            // content). A witness, not a fix. Computed under the same
+            // control hold from the post-swap handle table; the plain
+            // `rollback` / `branch_select` clear it.
+            let mut by_path: BTreeMap<Vec<u8>, (Vec<u64>, bool)> = BTreeMap::new();
+            {
+                let handles = self.handles_lock();
+                for (id, fh) in &handles.files {
+                    if !fh.writable {
+                        continue;
+                    }
+                    let Some(node) = self.table.get(fh.node) else {
+                        continue;
+                    };
+                    let entry = by_path
+                        .entry(node.path.clone())
+                        .or_insert_with(|| (Vec::new(), changed.contains(node.path.as_slice())));
+                    entry.0.push(*id);
+                }
+            }
+            let mut witness: Vec<OpenRewound> = by_path
+                .into_iter()
+                .map(|(path, (mut fds, rewound))| {
+                    fds.sort_unstable();
+                    OpenRewound {
+                        path: String::from_utf8_lossy(&path).into_owned(),
+                        fds,
+                        rewound,
+                    }
+                })
+                .collect();
+            witness.sort_by(|a, b| a.path.cmp(&b.path));
+            *self
+                .last_open_rewound
+                .lock()
+                .expect("open_rewound mutex poisoned") = witness;
         }
         // The batched content side-channel: every content-carrying op's
         // bytes + restore metadata into ONE synthetic file the guest reads
@@ -2976,6 +3061,10 @@ impl AgentVfs {
                 )
             })?;
         self.swap_tree(&root, None)?;
+        *self
+            .last_open_rewound
+            .lock()
+            .expect("open_rewound mutex poisoned") = Vec::new();
         control.branch = name.to_string();
         Ok(root)
     }

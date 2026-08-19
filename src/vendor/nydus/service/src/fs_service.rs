@@ -517,6 +517,11 @@ pub fn agentvfs_api_tree_delta(
 /// computed in memory) — the block arm's in-place live rollback manifest.
 /// `pack_manifest` reports a v2 rollback pack is served (the op-order
 /// section rides the pack — the adapter skips the serial manifest channel).
+/// `open_rewound` is the Phase 40 open-fd witness: every file with a
+/// WRITABLE open handle riding the swap, flagged by whether it was
+/// rewound — kept-open fds whose guest may flush dirty pages the rollback
+/// can never see (the wholesale-resurrection risk set; a witness, not a
+/// fix).
 /// Responds `{"branch","head"}` (plus `"delta":{...}` when asked).
 pub fn agentvfs_api_rollback(
     fs: &Arc<dyn FsService>,
@@ -533,6 +538,7 @@ pub fn agentvfs_api_rollback(
                 "delta": {
                     "ops": ops,
                     "pack_manifest": vfs.rb_pack_present(),
+                    "open_rewound": vfs.open_rewound(),
                 },
             })
             .to_string())

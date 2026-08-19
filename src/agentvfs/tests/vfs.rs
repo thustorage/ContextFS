@@ -141,6 +141,36 @@ fn mount_at(store: &Path, cache: &Path, branch: &str) -> AgentVfs {
     AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
 }
 
+/// Phase 39: a fresh mount with explicit kernel cache timeouts (the shrink
+/// window's revalidation envelope rides max(entry, attr) + 250 ms; zeroed
+/// here so the envelope is slack-sized and tests can cross it).
+fn mount_timeouts(branch: &str, entry_secs: f64, attr_secs: f64) -> (tempfile::TempDir, AgentVfs) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let f = fixture();
+    let json = format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "{}", "entry_timeout_secs": {}, "attr_timeout_secs": {} }}
+}}"#,
+        f.blobs.display(),
+        cache.display(),
+        store.display(),
+        branch,
+        entry_secs,
+        attr_secs
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    let fs = AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new");
+    (tmp, fs)
+}
+
 /// Phase 23: a `mount` on a v4 store — the version file is PRE-SEEDED
 /// before AgentVfs::new (the creation env is not an option: lib tests
 /// share one process, the env would race — the memsnap_fc.rs caveat).
@@ -316,6 +346,30 @@ fn read_file(fs: &AgentVfs, path: &str) -> io::Result<Vec<u8>> {
     }
     fs.release(&c, e.inode, 0, h, false, false, None)?;
     fs.forget(&c, e.inode, 1);
+    Ok(out)
+}
+
+/// Phase 39: `read_file` by inode — like `write_at_ino`, this models the
+/// guest reading through a LIVE dentry (no LOOKUP issued, so the shrink
+/// window under test is not closed by the assertion itself).
+fn read_file_ino(fs: &AgentVfs, ino: u64) -> io::Result<Vec<u8>> {
+    let c = ctx();
+    let (h, _, _) = fs.open(&c, ino, libc::O_RDONLY as u32, 0)?;
+    let h = h.expect("handle");
+    let mut out = Vec::new();
+    loop {
+        let mut w = VecWriter::default();
+        let n = fs.read(&c, ino, h, &mut w, 1 << 20, out.len() as u64, None, 0)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&w.0[..n]);
+        if n < (1 << 20) {
+            break;
+        }
+    }
+    fs.release(&c, ino, 0, h, false, false, None)?;
+    fs.forget(&c, ino, 1);
     Ok(out)
 }
 
@@ -1780,6 +1834,22 @@ fn write_at(fs: &AgentVfs, path: &str, off: u64, data: &[u8]) {
     fs.forget(&c, e.inode, 1);
 }
 
+/// Phase 39: like `write_at` but opens BY INODE — the unit-scale model of
+/// the guest's cached-dentry open (a live dentry within entry_timeout
+/// issues NO LOOKUP, and a LOOKUP is the shrink window's revalidation
+/// evidence: `write_at`'s own lookup would close the window under test).
+fn write_at_ino(fs: &AgentVfs, ino: u64, off: u64, data: &[u8]) {
+    let c = ctx();
+    let (h, _, _) = fs.open(&c, ino, libc::O_WRONLY as u32, 0).unwrap();
+    let h = h.unwrap();
+    let mut r = SliceReader::new(data);
+    fs.write(&c, ino, h, &mut r, data.len() as u32, off, None, false, 0, 0)
+        .unwrap();
+    fs.flush(&c, ino, h, 0).unwrap();
+    fs.release(&c, ino, 0, h, false, false, None).unwrap();
+    fs.forget(&c, ino, 1);
+}
+
 fn verify_model(
     fs: &AgentVfs,
     model: &BTreeMap<String, M>,
@@ -2676,6 +2746,174 @@ fn rollback_with_delta_reports_the_replay_ops() {
     assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"hello v1\n");
     assert_eq!(read_file(&fs, "/gone.txt").unwrap(), b"gone\n");
     assert!(lp(&fs, "/new.txt").is_err());
+}
+
+#[test]
+/// Phase 39: a tree swap that REWINDS a file arms the stale-write shrink
+/// window until the guest's revalidation (LOOKUP/GETATTR evidence) or the
+/// backstop deadline. A gapped write inside the window (the guest's stale
+/// i_size / f_pos class — the p40 rewound-log NUL hole) collapses to the
+/// rewound end instead of zero-extending the gap; inside-length writes
+/// stay positional (writeback idempotency). The post-rollback writes open
+/// BY INODE — the unit-scale model of the guest's cached-dentry open.
+fn rollback_shrink_window_collapses_stale_offset_writes() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    // uncommitted growth — the class the in-place rollback rewinds
+    write_at_ino(&fs, ino, 5, b"012345678901234567890123456789");
+    fs.rollback_with_delta(&r1).unwrap();
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\n");
+    // the stale-offset write: guest state still points at the pre-rollback
+    // end (35); without the window this zero-extends [5, 35) with NULs
+    write_at_ino(&fs, ino, 35, b"t10\n");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\nt10\n");
+    // a second stale-offset write inside the window collapses too (the
+    // guest's i_size keeps running ahead until revalidation)
+    write_at_ino(&fs, ino, 50, b"t11\n");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\nt10\nt11\n");
+    // inside-length writes stay positional (the writeback re-flush contract)
+    write_at_ino(&fs, ino, 0, b"SEED");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"SEED\nt10\nt11\n");
+}
+
+#[test]
+/// Phase 39: past the backstop deadline the window is closed — gapped
+/// writes on a shrunk file return to plain positional semantics (sparse
+/// zero-extension), so legitimate sparse files are preserved. Zeroed
+/// timeouts shrink the backstop to the 250 ms slack; the 400 ms sleep
+/// crosses it.
+fn rollback_shrink_window_expiry_restores_sparse_writes() {
+    let (_t, fs) = mount_timeouts("main", 0.0, 0.0);
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    write_at_ino(&fs, ino, 5, b"012345678901234567890123456789");
+    fs.rollback_with_delta(&r1).unwrap();
+    // inside the slack-only window the stale offset still collapses
+    write_at_ino(&fs, ino, 35, b"t10\n");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\nt10\n");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // expired: a gapped write zero-extends again (sparse semantics back)
+    write_at_ino(&fs, ino, 20, b"tail");
+    let got = read_file(&fs, "/log.txt").unwrap();
+    let mut want = b"seed\nt10\n".to_vec();
+    want.resize(20, 0);
+    want.extend_from_slice(b"tail");
+    assert_eq!(got, want);
+}
+
+#[test]
+/// Phase 39 (writeback half): the p40 bash-ticker shape at unit scale — a
+/// post-swap full-file flush arrives at offset 0 with the guest's STALE
+/// i_size, its payload the rewound prefix + a zero run (the page cache's
+/// sparse middle) + the post-swap appends. Within the window the flush is
+/// reconstructed: the zero run is stripped and the suffix lands
+/// contiguously; the second flush re-states every tick (idempotent, no
+/// duplication).
+fn rollback_shrink_window_reconstructs_stale_full_flush() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/log.txt", b"0\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    write_at_ino(&fs, ino, 2, b"1\n2\n3\n4\n5\n6\n7\n8\n9\n"); // 20 B pre-swap tail
+    fs.rollback_with_delta(&r1).unwrap();
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"0\n");
+    // the guest's stale view: prefix "0\n", sparse middle (its page was
+    // re-faulted after the open invalidated it), ticks at the stale end
+    let mut payload = b"0\n".to_vec();
+    payload.resize(2 + 18, 0);
+    payload.extend_from_slice(b"10\n");
+    write_at_ino(&fs, ino, 0, &payload);
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"0\n10\n");
+    // the next flush re-states every tick — reconstruction is idempotent
+    let mut payload = b"0\n".to_vec();
+    payload.resize(2 + 18, 0);
+    payload.extend_from_slice(b"10\n11\n");
+    write_at_ino(&fs, ino, 0, &payload);
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"0\n10\n11\n");
+}
+
+#[test]
+/// Phase 39: a stale full flush whose suffix past the rewound prefix is
+/// ALL zeros loses nothing (zeros are a hole's free content) — the stage
+/// simply stays at the rewound size.
+fn rollback_shrink_window_flush_all_zero_suffix_is_dropped() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/log.txt", b"0\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    write_at_ino(&fs, ino, 2, b"1\n2\n3\n4\n5\n");
+    fs.rollback_with_delta(&r1).unwrap();
+    let mut payload = b"0\n".to_vec();
+    payload.resize(2 + 9, 0);
+    write_at_ino(&fs, ino, 0, &payload);
+    assert_eq!(read_file(&fs, "/log.txt").unwrap(), b"0\n");
+}
+
+#[test]
+/// Phase 39: the kept-open-fd resurrection class is NOT altered — a full
+/// flush whose suffix starts nonzero right at the prefix (the guest's
+/// never-invalidated page, or a genuine full rewrite) is honored as-is:
+/// nothing to strip.
+fn rollback_shrink_window_flush_real_suffix_honored() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/log.txt", b"0\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    write_at_ino(&fs, ino, 2, b"1\n2\n3\n");
+    fs.rollback_with_delta(&r1).unwrap();
+    write_at_ino(&fs, ino, 0, b"0\n1\n2\n3\n4\n");
+    assert_eq!(read_file(&fs, "/log.txt").unwrap(), b"0\n1\n2\n3\n4\n");
+}
+
+#[test]
+/// Phase 39: the lineage check guards plain semantics — a full flush whose
+/// first bytes do NOT match the rewound prefix is not the rewound lineage;
+/// it lands positionally.
+fn rollback_shrink_window_flush_prefix_mismatch_positional() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/log.txt", b"0\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    write_at_ino(&fs, ino, 2, b"1\n2\n3\n");
+    fs.rollback_with_delta(&r1).unwrap();
+    write_at_ino(&fs, ino, 0, b"XY\n1\n");
+    assert_eq!(read_file(&fs, "/log.txt").unwrap(), b"XY\n1\n");
+}
+
+#[test]
+/// Phase 39: the window's precision is per-file. A swap that leaves
+/// /log.txt untouched arms nothing for it (gapped writes keep sparse
+/// semantics), while /other.txt — shrunk by the same rollback — collapses
+/// its stale-offset writes.
+fn rollback_shrink_window_is_per_file() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    write_file(&fs, "/other.txt", b"v1\n").unwrap();
+    let other_ino = lp(&fs, "/other.txt").unwrap().inode;
+    fs.forget(&ctx(), other_ino, 1);
+    let r1 = fs.commit().unwrap();
+    // churn elsewhere: the swap happens but /log.txt is unchanged by it
+    write_file(&fs, "/other.txt", b"v2 longer\n").unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    // /log.txt unshrunk: gapped write zero-extends (sparse preserved)
+    write_at(&fs, "/log.txt", 20, b"tail");
+    let got = read_file(&fs, "/log.txt").unwrap();
+    let mut want = b"seed\n".to_vec();
+    want.resize(20, 0);
+    want.extend_from_slice(b"tail");
+    assert_eq!(got, want);
+    // /other.txt shrunk (10 -> 3): the stale offset collapses
+    write_at_ino(&fs, other_ino, 10, b"t\n");
+    assert_eq!(read_file(&fs, "/other.txt").unwrap(), b"v1\nt\n");
 }
 
 #[test]

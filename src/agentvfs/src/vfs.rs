@@ -109,6 +109,12 @@ fn default_timeout_secs() -> f64 {
     1.0
 }
 
+/// Phase 39 stale-write shrink window: slack added on top of the guest's
+/// revalidation envelope (`max(entry_timeout, attr_timeout)`) when arming
+/// the post-swap gapped-write collapse (see `AgentVfs::shrink_window`).
+/// Matches the p39 negative-dentry visibility envelope's +250 ms.
+const SHRINK_WINDOW_SLACK: Duration = Duration::from_millis(250);
+
 /// The `"agentvfs"` side key of the mount config JSON (same document as
 /// nydus `ConfigV2`, which ignores this key). Both timeouts default to
 /// 1.0 s and are set explicitly on every `Entry` reply — never inherited.
@@ -1840,6 +1846,29 @@ pub struct AgentVfs {
     /// None outside a delta rollback or when the delta carries no
     /// content-carrying ops. Leaf lock (see the module-docs lock order).
     rb_pack: Mutex<Option<RbPack>>,
+    /// Phase 39 stale-write shrink window: node ids whose size DECREASED in
+    /// the most recent tree swap (`swap_rebuild`), each with its REWOUND
+    /// SIZE and backstop deadline — swap plus TWICE
+    /// `max(entry_timeout, attr_timeout)` plus `SHRINK_WINDOW_SLACK`.
+    /// Within the window a write offset past the staged end derives from
+    /// PRE-SWAP guest state (cached i_size, a stale f_pos), never from
+    /// sparse intent, and collapses to the staged end; a whole-file flush
+    /// sharing the rewound prefix is reconstructed (see the write handler).
+    /// The window closes ONLY on the deadline — never on evidence: the dig
+    /// proved a GETATTR/LOOKUP reply does not always re-sync the guest's
+    /// i_size (WEVICT via=getattr fired and the next write still arrived at
+    /// the stale offset), so an evidence close can close the window while
+    /// staleness is still live. The deadline is sized past the guest's
+    /// worst-case revalidation (entry_timeout + one use interval of the
+    /// measured writers, ~1.5 s on the 0.5 s dig ticker); writers slower
+    /// than that are the recorded outer edge of the Gate-5 envelope.
+    /// Cleared and re-armed by every swap; `shrink_window_active` lets the
+    /// hot write path skip the map when no swap is in flight. Leaf lock.
+    shrink_window: Mutex<std::collections::HashMap<u64, (u64, std::time::Instant)>>,
+    /// Cheap gate for `shrink_window_rewound` (every write): false ⟺ the
+    /// map is empty, so the window check costs one relaxed atomic load per
+    /// write outside swap windows.
+    shrink_window_active: std::sync::atomic::AtomicBool,
 }
 
 enum ChildKind {
@@ -2185,6 +2214,8 @@ impl AgentVfs {
             neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
             block,
             rb_pack: Mutex::new(None),
+            shrink_window: Mutex::new(std::collections::HashMap::new()),
+            shrink_window_active: std::sync::atomic::AtomicBool::new(false),
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
         fs.start_defer_flusher();
@@ -2284,6 +2315,8 @@ impl AgentVfs {
             neg_entry_cache: false,
             block: None,
             rb_pack: Mutex::new(None),
+            shrink_window: Mutex::new(std::collections::HashMap::new()),
+            shrink_window_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -3272,6 +3305,24 @@ impl AgentVfs {
     /// invalidation policy rides on top (`swap_tree` bumps everything;
     /// `rollback_with_delta` bumps exactly the delta's paths).
     fn swap_rebuild(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+        // Phase 39 stale-write shrink window: snapshot every live regular
+        // file's size BEFORE the rebuild so the post-rebuild pass can name
+        // the files the swap SHRANK. A write offset computed from pre-swap
+        // guest state (cached i_size, a kept-open fd's f_pos) can point past
+        // the rewound EOF for up to the guest's revalidation envelope —
+        // stage_write would zero-extend the gap (the rewound-log NUL hole,
+        // the p40 spike). Scratch nodes are excluded: their sizes ride the
+        // Phase 21 DAX machinery (re-materialized below).
+        let pre_swap_sizes: Vec<(u64, u64)> = self
+            .table
+            .live_ids_matching(&|n: &Node| !n.scratch)
+            .into_iter()
+            .filter_map(|id| {
+                let node = self.table.get(id)?;
+                let st = self.attr_for(&node).ok()?;
+                ((st.st_mode & libc::S_IFMT) == libc::S_IFREG).then_some((id, st.st_size as u64))
+            })
+            .collect();
         let mut handles = self.handles_lock();
         rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
         for fh in handles.files.values_mut() {
@@ -3279,6 +3330,35 @@ impl AgentVfs {
             fh.dirty = false;
         }
         drop(handles);
+        {
+            let mut window = self
+                .shrink_window
+                .lock()
+                .expect("shrink_window mutex poisoned");
+            window.clear();
+            // The backstop covers the guest's worst-case revalidation
+            // (entry_timeout + one use interval of the measured writers);
+            // the evidence hooks close entries far earlier in practice.
+            let deadline = std::time::Instant::now()
+                + self.attr_timeout.max(self.entry_timeout) * 2
+                + SHRINK_WINDOW_SLACK;
+            for (id, old_size) in pre_swap_sizes {
+                let Some(node) = self.table.get(id) else {
+                    continue;
+                };
+                // A node the swap orphaned (rollback-deleted path, or a
+                // base-only restore the attr probe can no longer resolve)
+                // is not a shrink — the orphan sweep / ESTALE own those.
+                let Ok(st) = self.attr_for(&node) else {
+                    continue;
+                };
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && (st.st_size as u64) < old_size {
+                    window.insert(id, (st.st_size as u64, deadline));
+                }
+            }
+            self.shrink_window_active
+                .store(!window.is_empty(), Ordering::Relaxed);
+        }
         if let Some(branch) = advance_branch {
             self.store.write_ref(branch, root).map_err(map_cas)?;
         }
@@ -3296,6 +3376,31 @@ impl AgentVfs {
         // rebuild on next opendir).
         self.tree_epoch.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Phase 39: the node's REWOUND SIZE while it sits inside the post-swap
+    /// shrink window (the anchor for the stale-write collapse and the
+    /// stale-view flush reconstruction — see the `shrink_window` field
+    /// docs), None outside it. Lazily evicts the expired entry on a miss.
+    fn shrink_window_rewound(&self, node: u64) -> Option<u64> {
+        if !self.shrink_window_active.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut window = self
+            .shrink_window
+            .lock()
+            .expect("shrink_window mutex poisoned");
+        match window.get(&node) {
+            Some(&(rewound, deadline)) if std::time::Instant::now() < deadline => Some(rewound),
+            Some(_) => {
+                window.remove(&node);
+                if window.is_empty() {
+                    self.shrink_window_active.store(false, Ordering::Relaxed);
+                }
+                None
+            }
+            None => None,
+        }
     }
 
     /// Phase 38: a tree swap can orphan live nodes. An overlay-backed node
@@ -4466,7 +4571,7 @@ impl AgentVfs {
     fn stage_write(
         &self,
         stage: &mut ChunkedStage,
-        r: &mut dyn ZeroCopyReader,
+        r: &mut dyn io::Read,
         size: u64,
         start: u64,
     ) -> io::Result<()> {
@@ -7303,7 +7408,12 @@ impl FileSystem for AgentVfs {
         // (O_APPEND is resolved client-side to i_size), so the request
         // offset is authoritative EXCEPT when it points past the staged end
         // (guest i_size ahead of the stage — collapse the gap to the end,
-        // the historical behavior). Writes inside the staged length are
+        // the historical behavior). The same collapse covers the Phase 39
+        // shrink window: for the revalidation envelope after a swap that
+        // SHRANK this file, a past-end offset derives from pre-swap guest
+        // state (cached i_size, a stale f_pos), never from sparse intent —
+        // zero-extending it would write the rewound-log NUL hole (p40).
+        // Writes inside the staged length are
         // writeback re-flushes of already-staged content (full-page flush at
         // offset 0) and MUST stay positional: appending them re-adds bytes
         // the file already has (the agentvfs-fc uffd ticker-verify vals=0,0
@@ -7311,7 +7421,8 @@ impl FileSystem for AgentVfs {
         // re-flushes completions that were in the memory image, so the flush
         // has to be idempotent.
         let staged_len = fh.staged.as_ref().ok_or_else(|| io_err(libc::EIO))?.len;
-        let start = if fh.append && offset > staged_len {
+        let rewound = self.shrink_window_rewound(fh.node);
+        let start = if (fh.append || rewound.is_some()) && offset > staged_len {
             staged_len
         } else {
             offset
@@ -7323,7 +7434,58 @@ impl FileSystem for AgentVfs {
             return Err(io_err(libc::EFBIG));
         }
         let stage = fh.staged.as_mut().ok_or_else(|| io_err(libc::EIO))?;
-        self.stage_write(stage, r, size as u64, start)?;
+        // Phase 39 stale-view flush reconstruction (the writeback half of
+        // the shrink window): on this mount the guest flushes dirty pages
+        // WHOLE — a post-swap full-file flush arrives as (offset 0, len =
+        // the guest's STALE i_size), its payload the rewound prefix, a zero
+        // run (the page cache's sparse middle), then the post-swap appends.
+        // There is no past-end offset to collapse, and the zero run lands
+        // as the rewound-log NUL hole (p40's bash-ticker shape). Within the
+        // window, when the payload's first rewound-size bytes match the
+        // stage's rewound prefix (the lineage check, capped at 64 KiB), the
+        // flush is a stale VIEW, not new content: strip the zero run and
+        // land the nonzero suffix contiguously. Idempotent — the guest's
+        // view only grows, so each reconstruction re-states every tick; a
+        // suffix that is ALL zeros loses nothing (zeros are a hole's free
+        // content); the kept-open-fd resurrection class is untouched (its
+        // suffix starts nonzero AT the prefix — nothing to strip; the
+        // recorded fs-arm residual). The recorded ambiguity price: a
+        // DELIBERATE rewrite carrying real zeros past the prefix of a
+        // just-shrunk file inside the window gets them stripped (the
+        // Gate-5-envelope class — bounded, named, measured).
+        let mut done = false;
+        if let Some(rewound) = rewound {
+            if offset == 0 && size > 0 && end > staged_len && rewound <= staged_len {
+                let mut incoming = vec![0u8; size as usize];
+                r.read_exact(&mut incoming)?;
+                let probe = std::cmp::min(rewound as usize, 65536);
+                let mut prefix = vec![0u8; probe];
+                self.stage_read(stage, 0, &mut prefix)?;
+                if prefix == incoming[..probe] {
+                    let suffix_at = incoming[rewound as usize..]
+                        .iter()
+                        .position(|&b| b != 0)
+                        .map(|p| rewound as usize + p);
+                    self.stage_resize(stage, rewound)?;
+                    if let Some(k) = suffix_at {
+                        self.stage_write(
+                            stage,
+                            &mut &incoming[k..],
+                            (incoming.len() - k) as u64,
+                            rewound,
+                        )?;
+                    }
+                    done = true;
+                } else {
+                    // not the rewound lineage — plain positional semantics
+                    self.stage_write(stage, &mut &incoming[..], size as u64, start)?;
+                    done = true;
+                }
+            }
+        }
+        if !done {
+            self.stage_write(stage, r, size as u64, start)?;
+        }
         fh.dirty = true;
         if !fh.sync {
             return Ok(size as usize);

@@ -754,7 +754,36 @@ class Driver:
             ["pgrep", "-f", f"[a]gentstate-ticker-{tag}[.]log"],
             capture_output=True).returncode == 0
         p = Path(log)
-        lines = p.read_text().splitlines() if p.exists() else None
+        # bytes, not text: the Phase-39 rewound-log NUL-hole class (an
+        # in-place rollback + a stale-offset append zero-extends the gap)
+        # is invisible to line parsing — an interior "\x00" run between the
+        # rewound prefix and the post-swap ticks would PASS the survived
+        # checks below (first line "0", still growing). The byte scan must
+        # CONVERGE like the atomicity probe's 1.2 s re-check: at the
+        # rollback instant the guest's i_size is still stale, and the
+        # kernel zero-pads a read up to it (the Gate-5 staleness envelope
+        # on the READ side — measured: st_size=65 stale, =8 one second
+        # later). Only NULs that PERSIST past the attr window are a genuine
+        # daemon-side hole.
+        raw = p.read_bytes() if p.exists() else None
+        lines = raw.decode(errors="replace").splitlines() if raw is not None else None
+        nul = raw is not None and b"\x00" in raw
+        if nul and expect in ("alive", "survived"):
+            # converge past the guest's worst-case revalidation
+            # (entry_timeout + the writer's use interval, ~2 s on the 0.5 s
+            # ticker; 5 s poll budget): a stale i_size zero-pads every read
+            # transiently (the Gate-5 read-side envelope — the guest's
+            # page re-faults contiguous and the padding self-heals AT
+            # revalidation; measured nuldiag: st_size 65 stale, =8 one
+            # second later). Only NULs that PERSIST are a genuine
+            # daemon-side hole.
+            for _ in range(10):
+                time.sleep(0.5)
+                raw = p.read_bytes()
+                if b"\x00" not in raw:
+                    break
+            lines = raw.decode(errors="replace").splitlines()
+            nul = b"\x00" in raw
         seq = lines is not None and lines == [str(i) for i in range(len(lines))]
         growing = None
         if expect in ("alive", "survived") and proc and lines is not None:
@@ -762,10 +791,12 @@ class Driver:
             time.sleep(1.2)
             growing = len(p.read_text().splitlines()) > n0
         if expect == "alive":
-            ok = proc and lines is not None and seq and bool(growing)
+            ok = (proc and lines is not None and seq and bool(growing)
+                  and not nul)
         elif expect == "survived":
             ok = (proc and lines is not None
-                  and (not lines or lines[0] == "0") and bool(growing))
+                  and (not lines or lines[0] == "0") and bool(growing)
+                  and not nul)
         elif expect == "orphaned":
             ok = proc and (lines is None or not lines or lines[0] != "0")
         else:  # dead
@@ -774,12 +805,12 @@ class Driver:
         # [.., k, k] = an in-flight write applied on both sides of the
         # restore; a gap [.., k, k+2] = the fs behind the process; an
         # in-place survivor's [0, .., k<m] continuation = the counter
-        # outliving its log's rewind)
+        # outliving its log's rewind; nul=True = the Phase-39 hole class)
         vals = None if lines is None else ",".join(
             lines[:3] + (["…", lines[-1]] if len(lines) > 4 else lines[3:]))
         self._cov_emit("ticker-verify", tag, expect=expect, proc=proc,
                        file=("absent" if lines is None else
-                             f"{len(lines)}L seq={seq} growing={growing}"),
+                             f"{len(lines)}L seq={seq} growing={growing} nul={nul}"),
                        vals=vals,
                        ok=ok)
         return 0 if ok else 2

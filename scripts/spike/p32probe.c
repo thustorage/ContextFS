@@ -271,16 +271,38 @@ static int cmd_ticker(const char *logfile, const char *hbfile, const char *ctldi
             hbrc = write(hb, b, n);
         }
         {
-            char ob[160];
+            // the sleep's measured duration rides the line: the first
+            // ≥0.5 s sleep after the second FC pause/resume over-sleeps
+            // ~10 s (2026-08-19, 4 runs — self-reviving, not death)
+            long s0 = now_ms();
+            usleep(500000);
+            long slp = now_ms() - s0;
+            char ob[180];
             int on = snprintf(ob, sizeof ob,
-                "P32_TICKDBG i=%lu fd=%d(%d) wrc=%d crc=%d hbrc=%d ms=%ld\n",
-                i, fd, fd < 0 ? oerrno : 0, wrc, crc, hbrc, ms);
+                "P32_TICKDBG i=%lu fd=%d(%d) wrc=%d crc=%d hbrc=%d ms=%ld slp=%ld\n",
+                i, fd, fd < 0 ? oerrno : 0, wrc, crc, hbrc, ms, slp);
             if (write(1, ob, on) < 0) { /* console hiccup — keep ticking */ }
         }
         i++;
-        usleep(500000);
     }
     if (hb >= 0) close(hb);
+    // The report rides the ctl tmpfs FIRST (fsync'd); the console printf
+    // below stays best-effort. The ticker's post-stop sleep can over-sleep
+    // ~10 s past the fixed wait (2026-08-19: an FC pause/resume
+    // timekeeping anomaly, self-reviving — not death, not the fs), so
+    // init polls for THIS file and its own `cat` lands it in the log
+    // every run.
+    {
+        char rp[512], rb[96];
+        snprintf(rp, sizeof rp, "%s/tick.report", ctldir);
+        int n = snprintf(rb, sizeof rb, "P32_TICK_REPORT ticks=%lu fails=%lu\n", i, fails);
+        int rfd = open(rp, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (rfd >= 0) {
+            if (write(rfd, rb, n) != n) { /* ctl tmpfs hiccup */ }
+            fsync(rfd);
+            close(rfd);
+        }
+    }
     printf("P32_TICK_REPORT ticks=%lu fails=%lu\n", i, fails);
     fflush(stdout);
     return fails ? 45 : 0;

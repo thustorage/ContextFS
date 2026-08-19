@@ -19,12 +19,21 @@
 #   ticker               the dig's casualty, verbatim-ish: a SERVED-binary
 #                        process appending to a served log the rollbacks
 #                        keep rewinding. Its continuity contract = alive at
-#                        stop + clean per-tick op rc's (the TICKDBG lines);
-#                        its final report printf is NOT gated (the initrd
-#                        console/job-control interplay eats it ~half the
-#                        runs — a spike-plumbing artifact, recorded in §4ab:
-#                        daemon-side forensics (AGENTVFS_DEBUG_READ) showed
-#                        zero errored reads and a signal witness saw none)
+#                        stop + clean per-tick op rc's (the TICKDBG lines,
+#                        slp= per-sleep ms) + a present, clean exit report
+#                        (rides the ctl tmpfs, echoed by init). The recorded
+#                        "vanishes mid-exit ~half the runs" gremlin is
+#                        RE-DIAGNOSED 2026-08-19 (4 runs): NOT death and NOT
+#                        console/job-control — the first ≥0.5 s sleep after
+#                        the SECOND FC pause/resume over-sleeps ~10 s
+#                        (State S, hrtimer_nanosleep, no pending signals, on
+#                        EITHER vCPU; self-reviving). The old fixed 8 s
+#                        stop window ended before the over-sleep did, so the
+#                        report landed after init moved on. An FC
+#                        pause/resume timekeeping anomaly, NOT the fs arm
+#                        (zero fs involvement in the wedged state; §4ab's
+#                        forensics stand). Absorbed: the stop window polls
+#                        for the report file.
 #
 # The probe binary itself is served (committed at R1): the long-lived
 # probes' own text pages ride the swap. Probe STATE rides a tmpfs
@@ -160,20 +169,46 @@ stop_all() {
   fi
   touch $CTL/stop
   sleep 8     # probes sweep + report; the ticker exits its loop
+  # 2026-08-19: the first ≥0.5 s sleep after the SECOND FC pause/resume
+  # over-sleeps ~10 s (4 runs; self-reviving; State S, no pending signals,
+  # on EITHER vCPU — not death, not the fs, not a console artifact). The
+  # old fixed window ended before the over-sleep did — the historical
+  # "vanishes mid-exit ~half the runs". Poll for the report file; the
+  # alive-but-silent dump below stays as the forensic backstop.
+  for _ in $(seq 60); do
+    [ -s $CTL/tick.report ] && break
+    sleep 0.5
+  done
   echo "P32_HB_TAIL_BEGIN"; tail -15 $CTL/hb 2>/dev/null; echo "P32_HB_TAIL_END"
+  # the ticker's exit report, echoed by init from the ctl tmpfs (its own
+  # final console printf rides best-effort; init's cat lands always)
+  echo "P32_TICK_REPORTFILE_BEGIN"; cat $CTL/tick.report 2>/dev/null; echo "P32_TICK_REPORTFILE_END"
   if kill -0 $TICKER 2>/dev/null; then
-    # alive but silent: the /proc dump names where it sits — cmdline (is it
-    # really the ticker?), fds (does it hold tick.log open?), syscall +
-    # two stack samples 2 s apart (progressing or parked)
+    # alive past the report deadline — a TRUE wedge (the known ~10 s
+    # over-sleep is absorbed by the poll above). Forensics: State/Sig
+    # lines, wchan, last-CPU, per-vCPU LOC counters, syscall + stack
+    # samples across a taskset nudge (2026-08-19: the over-sleep shape
+    # was State S / hrtimer_nanosleep / no pending signals / either vCPU).
     echo "P32_TICK_FD_BEGIN"
     tr '\0' ' ' < /proc/$TICKER/cmdline; echo
-    ls -l /proc/$TICKER/fd 2>/dev/null
+    grep -E '^(State|SigQ|SigPnd|ShdPnd|SigBlk|SigCgt)' /proc/$TICKER/status 2>/dev/null
+    echo "wchan: $(cat /proc/$TICKER/wchan 2>/dev/null)"
+    awk '{print "last_cpu:", $39}' /proc/$TICKER/stat 2>/dev/null
+    grep -E '^( *CPU|LOC)' /proc/interrupts 2>/dev/null
+    echo "hb_head: $(tail -1 $CTL/hb 2>/dev/null)"
     echo "syscall: $(cat /proc/$TICKER/syscall 2>/dev/null)"
     cat /proc/$TICKER/stack 2>/dev/null
-    sleep 2
-    echo "--- second sample:"
-    cat /proc/$TICKER/stack 2>/dev/null
+    taskset -pc 0 $TICKER 2>/dev/null || taskset -p 1 $TICKER 2>/dev/null
+    echo "taskset rc=$? (pinned to vCPU0)"
+    sleep 3
+    echo "--- after taskset -pc 0:"
+    grep -E '^State' /proc/$TICKER/status 2>/dev/null
+    awk '{print "last_cpu:", $39}' /proc/$TICKER/stat 2>/dev/null
+    grep -E '^LOC' /proc/interrupts 2>/dev/null
+    echo "hb_head: $(tail -1 $CTL/hb 2>/dev/null)"
+    cat $CTL/tick.report 2>/dev/null
     echo "syscall: $(cat /proc/$TICKER/syscall 2>/dev/null)"
+    cat /proc/$TICKER/stack 2>/dev/null
     echo "P32_TICK_FD_END"
     kill -9 $TICKER 2>/dev/null
   else
@@ -323,13 +358,20 @@ if m:
 else:
     bad.append("exec-loop: NO REPORT (the probe died?)")
 # the ticker's continuity evidence = alive at stop + every tick's op rc's
-# clean (the TICKDBG cadence lines). The report line itself is NOT gated:
-# the initrd console/job-control interplay eats the exiting process's final
-# printf in about half the runs (a spike-plumbing artifact — the daemon
-# never errored a read under forensics; the death witness saw no signal).
+# clean (the TICKDBG cadence lines) + its exit report present and clean.
+# The report rides the ctl tmpfs (echoed by init between the
+# TICK_REPORTFILE markers) and the stop window polls for it: the first
+# ≥0.5 s sleep after the second FC pause/resume over-sleeps ~10 s
+# (2026-08-19, 4 runs — self-reviving; not death, not the fs), so a fixed
+# window raced the report.
 m = re.search(r"P32_TICK_ALIVE alive=(\d)", log)
 if not m or m.group(1) != "1":
     bad.append("ticker died across the swap")
+m = re.search(r"P32_TICK_REPORT ticks=(\d+) fails=(\d+)", log)
+if not m:
+    bad.append("ticker: NO REPORT (the loop never exited?)")
+elif int(m.group(2)):
+    bad.append(f"ticker: {m.group(2)} tick op failures of {m.group(1)} ticks")
 ticks = re.findall(r"P32_TICKDBG i=(\d+) fd=(-?\d+)\((\d+)\) wrc=(-?\d+) crc=(\d+)", log)
 if len(ticks) < 10:
     bad.append(f"ticker cadence: only {len(ticks)} ticks recorded")

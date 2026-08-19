@@ -1161,7 +1161,9 @@ class FcAgentvfsAdapter:
         the pack is the content side-channel (see _rb_tsv). Probe fds and
         the driver's process state ride through (the Gate-5 envelope the
         probe code was written for). The timing endpoint is the driver's
-        RBAPPLIED marker on the block arm, the GO write on the fs arm."""
+        RBAPPLIED marker on the block arm, the GO write on the fs arm.
+        The verb's open-fd witness (Phase 40) rides the returned record —
+        open_rewound/open_rewound_n in verbs-detail.jsonl."""
         root = self.ckpt_root[label]
         seq = extra["seq"]
         t0 = time.perf_counter()
@@ -1184,6 +1186,13 @@ class FcAgentvfsAdapter:
         rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
                                   {"root": root, "include_delta": True}) or "{}")
         ops = (rep.get("delta") or {}).get("ops")
+        # Phase 40: the verb's open-fd witness — every file with a WRITABLE
+        # handle riding the swap (path, daemon fds, rewound flag) — the
+        # kept-open-fd wholesale-resurrection risk set. Evidence, not a
+        # gate: the dig's tickers hold logs open by design, so a non-empty
+        # witness is expected; it makes the risk window enumerable in
+        # verbs-detail.jsonl instead of invisible.
+        open_rewound = (rep.get("delta") or {}).get("open_rewound") or []
         # Phase 34: a v2 pack carries the op-order section — the serial
         # manifest channel (RBCHUNK pacing + tty echo) is skipped entirely;
         # the guest applies from the pack alone.
@@ -1226,6 +1235,7 @@ class FcAgentvfsAdapter:
             # counters (copy/parse/apply; residual = commit+overhead)
             **({"tail_harvest": tail_harvest} if tail_harvest else {}),
             "delta_ops": len(ops), "pack_manifest": pack_manifest, "status": "ok",
+            "open_rewound": open_rewound, "open_rewound_n": len(open_rewound),
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
 

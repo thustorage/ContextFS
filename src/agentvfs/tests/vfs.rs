@@ -281,6 +281,12 @@ fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
     let mut entry = None;
     for comp in comps {
         let e = fs.lookup(&c, ino, &cstr(comp))?;
+        // The guest's path walk stops at a negative entry: a zero-inode
+        // lookup reply (the armed negative-dentry cache) renders as ENOENT
+        // to the caller, and the kernel never queries nodeid 0's children.
+        if e.inode == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
         if ino != ROOT_ID {
             fs.forget(&c, ino, 1);
         }
@@ -314,6 +320,8 @@ fn read_file(fs: &AgentVfs, path: &str) -> io::Result<Vec<u8>> {
 }
 
 /// Create (or truncate) a file and write `data` to it through the trait.
+/// A miss arrives from lp as ENOENT either way (lp renders the armed
+/// cache's zero-inode negatives as ENOENT).
 fn write_file(fs: &AgentVfs, path: &str, data: &[u8]) -> io::Result<()> {
     let c = ctx();
     match lp(fs, path) {
@@ -478,11 +486,17 @@ fn lookup_and_getattr_base() {
     let (st, _) = fs.getattr(&c, ROOT_ID, None).unwrap();
     assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFDIR);
 
-    // Negative lookups: ENOENT (uncached), not a zero-inode entry.
-    let miss = fs.lookup(&c, ROOT_ID, &cstr("nope")).unwrap_err();
-    assert_eq!(errno(&miss), libc::ENOENT);
-    let miss = lp(&fs, "/etc/nope").unwrap_err();
-    assert_eq!(errno(&miss), libc::ENOENT);
+    // Negative lookups (default ON): a zero-inode entry the kernel caches
+    // for the configured entry_timeout, not a bare ENOENT it re-asks. (lp
+    // renders the same miss as ENOENT — the guest's walk stops there.)
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("nope")).unwrap();
+    assert_eq!(miss.inode, 0);
+    assert_eq!(miss.entry_timeout, std::time::Duration::from_secs(1));
+    let etc = lp(&fs, "/etc").unwrap();
+    let miss = fs.lookup(&c, etc.inode, &cstr("nope")).unwrap();
+    assert_eq!(miss.inode, 0);
+    assert_eq!(miss.entry_timeout, std::time::Duration::from_secs(1));
+    fs.forget(&c, etc.inode, 1);
     // Not-a-directory traversal.
     let file = lp(&fs, "/hello.txt").unwrap();
     let e = fs.lookup(&c, file.inode, &cstr("child")).unwrap_err();
@@ -491,13 +505,13 @@ fn lookup_and_getattr_base() {
 }
 
 // ---------------------------------------------------------------------------
-// Negative-dentry caching (AGENTVFS_NEG_ENTRY_CACHE)
+// Negative-dentry caching (AGENTVFS_NEG_ENTRY_CACHE; default ON, =0 opts out)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn neg_entry_cache_genuine_miss_replies_zero_inode() {
-    let (_t, mut fs) = mount("main");
-    fs.set_neg_entry_cache_for_test(true);
+    // The default: no env, no setter call — armed out of the box.
+    let (_t, fs) = mount("main");
     let c = ctx();
     // Root-level miss: a zero-inode entry the kernel may cache, not an
     // error it re-asks on every lookup.
@@ -517,9 +531,21 @@ fn neg_entry_cache_genuine_miss_replies_zero_inode() {
 }
 
 #[test]
-fn neg_entry_cache_probes_stay_bare_enoent() {
+fn neg_entry_cache_opt_out_replies_bare_enoent() {
+    // AGENTVFS_NEG_ENTRY_CACHE=0 (via the setter): bit-for-bit the
+    // pre-knob behavior.
     let (_t, mut fs) = mount("main");
-    fs.set_neg_entry_cache_for_test(true);
+    fs.set_neg_entry_cache_for_test(false);
+    let c = ctx();
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("nope")).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    let miss = lp(&fs, "/etc/nope").unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+}
+
+#[test]
+fn neg_entry_cache_probes_stay_bare_enoent() {
+    let (_t, fs) = mount("main");
     let c = ctx();
     // The rollback-pack probe: a cached negative for the pack name would
     // hide a freshly-served pack mid-rollback, so it never converts.
@@ -893,9 +919,9 @@ fn unlink_enoent_and_deleted_but_open() {
     let (h, _, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
     let h = h.unwrap();
     fs.unlink(&c, lp(&fs, "/etc").unwrap().inode, &cstr("issue")).unwrap();
-    // Gone from the namespace.
-    let miss = fs.lookup(&c, lp(&fs, "/etc").unwrap().inode, &cstr("issue")).unwrap_err();
-    assert_eq!(errno(&miss), libc::ENOENT);
+    // Gone from the namespace: the armed cache answers a zero-inode miss.
+    let miss = fs.lookup(&c, lp(&fs, "/etc").unwrap().inode, &cstr("issue")).unwrap();
+    assert_eq!(miss.inode, 0);
     // ...but still readable through the open handle (deleted-but-open).
     let mut w = VecWriter::default();
     let n = fs.read(&c, e.inode, h, &mut w, 64, 0, None, 0).unwrap();
@@ -922,8 +948,9 @@ fn mkdir_rmdir_and_shadowed_emptiness() {
     fs.unlink(&c, etc.inode, &cstr("motd")).unwrap();
     fs.unlink(&c, etc.inode, &cstr("hello-link")).unwrap();
     fs.rmdir(&c, ROOT_ID, &cstr("etc")).unwrap();
-    let miss = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap_err();
-    assert_eq!(errno(&miss), libc::ENOENT);
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap();
+    assert_eq!(miss.inode, 0);
+    assert_eq!(miss.entry_timeout, std::time::Duration::from_secs(1));
     assert!(!entry_names(&dir_entries(&fs, "/").unwrap()).contains(&b"etc".to_vec()));
     // mkdir over the tombstoned base dir: the new dir is OPAQUE — the image's
     // children must not reappear.
@@ -992,9 +1019,9 @@ fn rename_base_populated_dir_prefix_rule() {
     // Shadow one base child before the rename (copy-up write).
     write_file(&fs, "/etc/issue", b"shadowed\n").unwrap();
     fs.rename(&c, ROOT_ID, &cstr("etc"), ROOT_ID, &cstr("etc2"), 0).unwrap();
-    // The old name is gone.
-    let miss = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap_err();
-    assert_eq!(errno(&miss), libc::ENOENT);
+    // The old name is gone: the armed cache answers a zero-inode miss.
+    let miss = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap();
+    assert_eq!(miss.inode, 0);
     assert!(!entry_names(&dir_entries(&fs, "/").unwrap()).contains(&b"etc".to_vec()));
     // The WT shadow moved; the unshadowed base children stay reachable
     // through the base prefix.
@@ -1789,7 +1816,9 @@ fn verify_model(
             _ => {}
         }
     }
-    // lookup-after-remove: every gone path is ENOENT.
+    // lookup-after-remove: every gone path is ENOENT (lp renders the
+    // armed cache's zero-inode negatives as ENOENT — the guest's walk
+    // stops there too).
     for p in gone {
         let e = lp(fs, p).unwrap_err();
         // Unresolvable is what matters: ENOENT for a missing name, ENOTDIR

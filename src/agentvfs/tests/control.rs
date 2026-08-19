@@ -245,6 +245,12 @@ fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
     let mut entry = None;
     for comp in comps {
         let e = fs.lookup(&c, ino, &cstr(comp))?;
+        // The guest's path walk stops at a negative entry: a zero-inode
+        // lookup reply (the armed negative-dentry cache) renders as ENOENT
+        // to the caller, and the kernel never queries nodeid 0's children.
+        if e.inode == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
         if ino != ROOT_ID {
             fs.forget(&c, ino, 1);
         }
@@ -291,6 +297,8 @@ fn write_file(fs: &AgentVfs, path: &str, data: &[u8]) -> io::Result<()> {
             fs.forget(&c, e.inode, 1);
             Ok(())
         }
+        // A miss reaches here as ENOENT either way (lp renders the armed
+        // cache's zero-inode negatives as ENOENT).
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
             let (parent, name) = split_parent(path);
             let pino = lp(fs, &parent)?.inode;
@@ -534,7 +542,8 @@ fn rollback_vanished_path_goes_stale() {
 
     fs.rollback(&r1).expect("rollback");
 
-    // The node is not force-deleted: resolution fails naturally.
+    // The node is not force-deleted: resolution fails naturally (lp
+    // renders the armed cache's zero-inode negative as ENOENT).
     let err = fs.getattr(&c, e.inode, None).expect_err("stale after rollback");
     assert_eq!(errno(&err), libc::ESTALE);
     let err = lp(&fs, "/newfile").expect_err("fresh lookup is ENOENT");

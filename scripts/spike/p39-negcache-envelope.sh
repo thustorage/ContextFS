@@ -84,9 +84,10 @@ cfg = {
 open(out + "/cfg.json", "w").write(json.dumps(cfg))
 PYEOF
 
-# The knob arms at AgentVfs::new from the daemon env (unset = OFF, bit-for-bit).
+# The knob arms at AgentVfs::new from the daemon env (default ON; =0 opts
+# out, bit-for-bit the bare-ENOENT reply shape).
 export AGENTVFS_CENSUS_DIR="$OUT/census"
-if [[ $NEG == 1 ]]; then export AGENTVFS_NEG_ENTRY_CACHE=1; else unset AGENTVFS_NEG_ENTRY_CACHE || true; fi
+if [[ $NEG == 1 ]]; then unset AGENTVFS_NEG_ENTRY_CACHE || true; else export AGENTVFS_NEG_ENTRY_CACHE=0; fi
 "$NYDUSD" virtiofs --sock "$OUT/vhost.sock" --rlimit-nofile 0 \
   --apisock "$OUT/api.sock" --log-file "$OUT/nydusd.log" \
   --config "$OUT/cfg.json" --bootstrap "$FIX/$IID/boot.rafs" &

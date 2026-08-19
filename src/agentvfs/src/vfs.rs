@@ -255,13 +255,13 @@ const ENV_DEFER_FSYNC_MS: &str = "AGENTVFS_DEFER_FSYNC_MS";
 /// identical hash. Unset/anything else = today's read-through path.
 const ENV_ATTRS_MEMO: &str = "AGENTVFS_ATTRS_MEMO";
 
-/// Negative-dentry caching (opt-in): "1" makes `lookup` answer GENUINE
+/// Negative-dentry caching (default ON, opt-out): `lookup` answers GENUINE
 /// misses with a zero-inode `Entry` the kernel caches for the configured
 /// entry_timeout, instead of a bare ENOENT it re-asks on every lookup.
-/// Unset/anything else = bare ENOENT, bit-for-bit. Internal probes (the
-/// rollback pack, defensive dot entries) stay bare ENOENT either way — a
-/// cached negative for the pack name would hide a freshly-served pack
-/// mid-rollback.
+/// `"0"` opts out (bare ENOENT, bit-for-bit the pre-knob behavior);
+/// unset or any other value = armed. Internal probes (the rollback pack,
+/// defensive dot entries) stay bare ENOENT either way — a cached negative
+/// for the pack name would hide a freshly-served pack mid-rollback.
 const ENV_NEG_ENTRY_CACHE: &str = "AGENTVFS_NEG_ENTRY_CACHE";
 
 /// 17-A memo bound (blocks average ~150 B; 4096 entries ~= 600 KB).
@@ -1824,10 +1824,10 @@ pub struct AgentVfs {
     /// immutable — no invalidation). Bounded by ATTRS_MEMO_CAP,
     /// clear-on-full. Not serialized anywhere (runtime-only).
     attrs_memo: Mutex<std::collections::HashMap<Hash, std::sync::Arc<AttrsBlock>>>,
-    /// Negative-dentry caching: armed by `AGENTVFS_NEG_ENTRY_CACHE=1`
-    /// (opt-in; unset = bare ENOENT on genuine misses, bit-for-bit).
-    /// Only the genuine-miss exit of `lookup` consults it — the internal
-    /// probe sites ignore it and always reply bare ENOENT.
+    /// Negative-dentry caching: armed by default; `AGENTVFS_NEG_ENTRY_CACHE=0`
+    /// opts out (bare ENOENT on genuine misses, bit-for-bit the pre-knob
+    /// behavior). Only the genuine-miss exit of `lookup` consults it — the
+    /// internal probe sites ignore it and always reply bare ENOENT.
     neg_entry_cache: bool,
     /// Phase 25 block-hybrid shared state (builder + harvest driver; the
     /// builder retains the mount/RAFS configs and bootstrap its views
@@ -2182,7 +2182,7 @@ impl AgentVfs {
             defer_flusher: Mutex::new(None),
             attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
-            neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() == Ok("1"),
+            neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
             block,
             rb_pack: Mutex::new(None),
         };
@@ -2333,8 +2333,9 @@ impl AgentVfs {
             .len()
     }
 
-    /// Negative-dentry caching: test-only arm (same env-race rationale;
-    /// production arming is `AGENTVFS_NEG_ENTRY_CACHE` at `new`).
+    /// Negative-dentry caching: test-only override (same env-race
+    /// rationale; production arming is `AGENTVFS_NEG_ENTRY_CACHE` at
+    /// `new`, default ON, `=0` to opt out).
     #[doc(hidden)]
     pub fn set_neg_entry_cache_for_test(&mut self, on: bool) {
         self.neg_entry_cache = on;

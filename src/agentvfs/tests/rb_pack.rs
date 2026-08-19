@@ -238,6 +238,12 @@ fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
     let mut entry = None;
     for comp in comps {
         let e = fs.lookup(&c, ino, &cstr(comp))?;
+        // The guest's path walk stops at a negative entry: a zero-inode
+        // lookup reply (the armed negative-dentry cache) renders as ENOENT
+        // to the caller, and the kernel never queries nodeid 0's children.
+        if e.inode == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
         if ino != ROOT_ID {
             fs.forget(&c, ino, 1);
         }
@@ -293,6 +299,8 @@ fn write_file(fs: &AgentVfs, path: &str, data: &[u8]) -> io::Result<()> {
             fs.forget(&c, e.inode, 1);
             Ok(())
         }
+        // A miss reaches here as ENOENT either way (lp renders the armed
+        // cache's zero-inode negatives as ENOENT).
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
             let (parent, name) = split_parent(path);
             let pino = lp(fs, &parent)?.inode;
@@ -651,10 +659,10 @@ fn rb_pack_assembled_and_served() {
         !names.contains(&RB_PACK_NAME.to_vec()),
         "the pack is synthetic — readdir never lists it"
     );
-    // The reserved name resolves nowhere but the root.
+    // The reserved name resolves nowhere but the root — a genuine miss
+    // away from root, so the armed cache answers a zero-inode negative.
     let etc = lp(&fs, "/etc").unwrap();
-    let err = fs.lookup(&ctx(), etc.inode, &pack_name()).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    assert_eq!(fs.lookup(&ctx(), etc.inode, &pack_name()).unwrap().inode, 0);
     fs.forget(&ctx(), etc.inode, 1);
 
     // -- read-only everywhere ---------------------------------------------

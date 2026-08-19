@@ -55,6 +55,7 @@ Knobs (all in `adapters_fc.py`; defaults = the record config):
 | `AGENTVFS_OPENDIR_CACHE` | off | `1` = Phase 17-O per-dir opendir snapshot cache (daemon env, inherited via the adapter's `_start_nydusd` env copy; §4j — perf-refuted on the real dig, stays opt-in) |
 | `AGENTVFS_DEFER_FSYNC_MS` | off | Phase 17-F2 deferred Tier 2: fsync-class ops return after the Tier-1 persist, flusher covers ≤N ms; 0/unset = synchronous bit-for-bit (§4j; design doc §4.2 rider) |
 | `AGENTVFS_ATTRS_MEMO` | off | `1` = Phase 17-A attrs-block memo (hash-keyed, content-addressed blocks — no invalidation; §4j) |
+| `AGENTVFS_NEG_ENTRY_CACHE` | on | kernel-cacheable negative dentry replies (`lookup` misses answer `Entry{inode:0}` cached for the configured entry_timeout; `0` opts out to bare-ENOENT replies; probe sites — `.agentvfs-rbpack`, dot entries — stay bare ENOENT always) |
 | `AGENTVFS_NYDUSD_BIN` | `target/release/nydusd` | record default since 2026-08-13 — the release race was rooted + fixed (§4d); debug via override |
 | `AGENTVFS_FC_BIN` / `AGENTVFS_FC_KERNEL` / `AGENTVFS_FC_INITRD` / `AGENTVFS_FC_KEEP` | — | binary/kernel/initrd overrides; keep sandboxes |
 

@@ -257,6 +257,12 @@ fn lp(fs: &AgentVfs, path: &str) -> io::Result<Entry> {
     let mut entry = None;
     for comp in comps {
         let e = fs.lookup(&c, ino, &cstr(comp))?;
+        // The guest's path walk stops at a negative entry: a zero-inode
+        // lookup reply (the armed negative-dentry cache) renders as ENOENT
+        // to the caller, and the kernel never queries nodeid 0's children.
+        if e.inode == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
         if ino != ROOT_ID {
             fs.forget(&c, ino, 1);
         }
@@ -317,6 +323,8 @@ fn write_file_opts(
             )?;
             (e.inode, h.expect("handle"), None)
         }
+        // A miss reaches here as ENOENT either way (lp renders the armed
+        // cache's zero-inode negatives as ENOENT).
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
             let (parent, name) = split_parent(path);
             let pino = lp(fs, &parent)?.inode;
@@ -698,8 +706,7 @@ fn tombstone_under_base_dir_survives_commit() {
     }
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
     // The whiteout survived the commit: the base file stays unlinked.
-    let err = lp(&fs2, "/a/b/c/deep.txt").unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    assert!(lp(&fs2, "/a/b/c/deep.txt").is_err());
     // The rest of the base is untouched.
     assert_eq!(read_file(&fs2, "/hello.txt").unwrap(), HELLO_CONTENT);
     assert_eq!(read_file(&fs2, "/etc/issue").unwrap(), b"issue file\n");

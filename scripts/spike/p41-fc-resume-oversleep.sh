@@ -38,8 +38,23 @@
 #                 2 GiB guests, the 7-probe storm. The anomaly stays
 #                 p32-shaped (4/7 there), absorbed spike-side by the p32
 #                 poll window; mechanism open, recorded in docs/explore.md.
+#   2           — v3: add the SERVED-TEXT + swap ingredients (v2's shape
+#                 plus the agentvfs layer): the sleepers exec FROM the
+#                 served tree (their text pages ride the swaps), and the
+#                 pauses are p32's REAL five — checkpoint R1, checkpoint
+#                 R2, rollback#1, checkpoint R3, rollback#2 — with the
+#                 daemon committing/swapping DURING each pause. Still one
+#                 sleeper pair, no probe storm, 256 MiB: the isolated
+#                 delta over v2 is served-text + swap-during-pause.
+#                 RESULT 2026-08-19: 7/7 CLEAN (pilot + 6 runs) — not
+#                 sufficient either. 22/22 across the ladder; what remains
+#                 is the 2 GiB guest RAM, the 7-probe storm (mmap/exec/cwd
+#                 crossing the pauses), or a COMBINATION — the anomaly
+#                 stays p32-shaped (4/7 there), absorbed spike-side by the
+#                 p32 poll window; mechanism open, recorded in
+#                 docs/explore.md.
 #
-# Usage: OUT=<dir> [VHOSTUSER=1] bash scripts/spike/p41-fc-resume-oversleep.sh
+# Usage: OUT=<dir> [VHOSTUSER=1|2] bash scripts/spike/p41-fc-resume-oversleep.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -49,12 +64,12 @@ FC=$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker
 NYDUSD=$ROOT/target/release/nydusd
 VHOSTUSER=${VHOSTUSER:-0}
 
-if pgrep -x firecracker >/dev/null || { [[ $VHOSTUSER = 1 ]] && pgrep -x nydusd >/dev/null; }; then
+if pgrep -x firecracker >/dev/null || { [[ $VHOSTUSER != 0 ]] && pgrep -x nydusd >/dev/null; }; then
   echo "leftover firecracker/nydusd processes — kill them first" >&2; exit 1
 fi
 [ -x "$FC" ] || { echo "missing $FC" >&2; exit 1; }
 [ -f "$FIX/vmlinuz" ] || { echo "missing $FIX/vmlinuz" >&2; exit 1; }
-if [[ $VHOSTUSER = 1 ]]; then
+if [[ $VHOSTUSER != 0 ]]; then
   [ -x "$NYDUSD" ] || { echo "missing $NYDUSD" >&2; exit 1; }
   [ -f "$FIX/pytest-dev__pytest-5631/boot.rafs" ] || { echo "fixture boot.rafs missing" >&2; exit 1; }
 fi
@@ -67,7 +82,8 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 
 gcc -static -O2 -Wall -Wextra -o "$OUT/p41probe" "$ROOT/scripts/spike/p41probe.c"
 
-# --- vhost-user arm: plain nydusd (NO agentvfs layer) on the fixture image --
+# --- nydusd: v2 plain (NO agentvfs layer), v3 the agentvfs layer (v2 + the
+#     served-text/swap ingredients) ------------------------------------------------
 if [[ $VHOSTUSER = 1 ]]; then
   log "starting plain nydusd (no agentvfs section)"
   cat > "$OUT/cfg.json" <<JSON
@@ -79,6 +95,21 @@ if [[ $VHOSTUSER = 1 ]]; then
   "rafs":    { "mode": "direct", "validate": false, "enable_xattr": true }
 }
 JSON
+elif [[ $VHOSTUSER = 2 ]]; then
+  log "starting nydusd with the agentvfs layer (v3)"
+  cat > "$OUT/cfg.json" <<JSON
+{
+  "version": 2,
+  "backend": { "type": "localfs", "localfs": { "dir": "$FIX/pytest-dev__pytest-5631/blobs" } },
+  "cache":   { "type": "blobcache", "compressed": false, "validate": false,
+               "filecache": { "work_dir": "$OUT/cache" } },
+  "rafs":    { "mode": "direct", "validate": false, "enable_xattr": true },
+  "agentvfs": { "store": "$OUT/store", "branch": "main",
+                "entry_timeout_secs": 1.0, "attr_timeout_secs": 1.0 }
+}
+JSON
+fi
+if [[ $VHOSTUSER != 0 ]]; then
   "$NYDUSD" virtiofs --sock "$OUT/vhost.sock" --rlimit-nofile 0 \
     --apisock "$OUT/api.sock" --log-file "$OUT/nydusd.log" \
     --config "$OUT/cfg.json" --bootstrap "$FIX/pytest-dev__pytest-5631/boot.rafs" &
@@ -87,20 +118,63 @@ JSON
   [ -S "$OUT/vhost.sock" ] || { tail -n 30 "$OUT/nydusd.log" >&2; echo "nydusd never came up" >&2; exit 1; }
 fi
 
-# --- minimal initrd: busybox + probe + init (virtiofs.ko only in the
-#     vhost-user arm — the pure-FC arm carries NO device by design) --------
+# --- minimal initrd: busybox + probe + init (virtiofs.ko in the vhost-user
+#     arms — the pure-FC arm carries NO device by design) -------------------
 PROBE=$OUT/irfs-p41
 rm -rf "$PROBE"; mkdir -p "$PROBE/bin" "$PROBE/proc" "$PROBE/dev" "$PROBE/mnt"
 cp "$(command -v busybox)" "$PROBE/bin/busybox"
 cp "$OUT/p41probe" "$PROBE/bin/p41probe"
-if [[ $VHOSTUSER = 1 ]]; then
+if [[ $VHOSTUSER != 0 ]]; then
   # the module must match the FIXTURE's vmlinuz, not the host's running
   # kernel (2026-08-19: the host /lib/modules copy insmods as "invalid
   # module format" in the guest)
   mkdir -p "$PROBE/lib/modules"
   cp "$FIX/irfs/lib/modules/virtiofs.ko" "$PROBE/lib/modules/virtiofs.ko"
 fi
-cat > "$PROBE/init" <<EOF
+case "$VHOSTUSER" in
+2) cat > "$PROBE/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t devtmpfs devtmpfs /dev || true
+insmod /lib/modules/virtiofs.ko
+mkdir -p /newroot
+mount -t virtiofs agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+mkdir -p /newroot/tmp/p41/ctl
+mount -t tmpfs tmpfs /newroot/tmp/p41/ctl || echo "ASRUN_FATAL: ctl tmpfs failed"
+R=/newroot
+P=$R/p41
+CTL=$R/tmp/p41/ctl
+# v2's light FUSE traffic, kept so v3 = v2 + served-text + swaps
+( while :; do ls /newroot > /dev/null 2>&1; sleep 0.1; done ) &
+phase_a() {
+  mkdir -p $P
+  p41probe fill $P/big.bin 1048576 17
+  echo SEED > $P/seed.log
+  cp /bin/p41probe $P/p41probe     # the SERVED sleepers (text rides the swaps)
+  sync
+  echo P41_READY_A
+}
+arm() {
+  $P/p41probe slp s500 500 90 &
+  $P/p41probe slp s50 50 700 &
+  echo P41_ARMED
+}
+phase_a
+while :; do
+  read l < /dev/console
+  case "$l" in
+    ARM)   arm ;;
+    MUT2)  p41probe fill $P/big.bin 1048576 34; sync; echo P41_READY_M2 ;;
+    MUT3)  p41probe fill $P/big.bin 1048576 68; sync; echo P41_READY_M3 ;;
+    P*|R*) read u _ < /proc/uptime; echo "P41_MARK $l up=$u" ;;
+    OFF)   break ;;
+  esac
+done
+poweroff -f
+EOF
+;;
+*) cat > "$PROBE/init" <<EOF
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mount -t proc proc /proc
@@ -123,6 +197,8 @@ while :; do
 done
 poweroff -f
 EOF
+;;
+esac
 chmod +x "$PROBE/init"
 ( cd "$PROBE" && find . | cpio -o -H newc --quiet | gzip ) > "$OUT/irfs-p41.cpio.gz"
 
@@ -162,22 +238,70 @@ fcapi PUT /boot-source "{
   \"initrd_path\": \"$OUT/irfs-p41.cpio.gz\",
   \"boot_args\": \"console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3\"
 }"
-if [[ $VHOSTUSER = 1 ]]; then
+if [[ $VHOSTUSER != 0 ]]; then
   fcapi PUT /fs/agentvfs "{\"fs_id\": \"agentvfs\", \"socket\": \"$OUT/vhost.sock\", \"tag\": \"agentvfs\"}"
 fi
 fcapi PUT /actions '{"action_type": "InstanceStart"}'
 
-wait_guest P41_INIT_DONE 60
-sleep 6                          # baseline
-log "cycle 1: checkpoint-like pause, then rollback-like"
-pause_resume 1 1
-sleep 4
-pause_resume 2 0.05
-sleep 6
-log "cycle 2: same pair again"
-pause_resume 3 1
-sleep 4
-pause_resume 4 0.05
+if [[ $VHOSTUSER = 2 ]]; then
+  # --- v3: p32's REAL five pauses, daemon working through each -------------
+  api() {
+    curl -sS --unix-socket "$OUT/api.sock" -X "$1" \
+      ${3:+-H 'Content-Type: application/json' -d "$3"} "http://localhost$2"
+  }
+  mark() { echo "$1" > "$OUT/fifo"; }
+  checkpoint() { # <pause-tag>; prints the root
+    mark "P$1"
+    fcapi PATCH /vm '{"state": "Paused"}'
+    local rep r
+    rep=$(api POST /api/v2/agentvfs/checkpoint) || { echo "checkpoint verb failed" >&2; exit 1; }
+    r=$(echo "$rep" | python3 -c "import json,sys; print(json.load(sys.stdin).get('root',''))")
+    [ -n "$r" ] || { echo "no root in checkpoint response: $rep" >&2; exit 1; }
+    fcapi PATCH /vm '{"state": "Resumed"}'
+    mark "R$1"
+    echo "$r"
+  }
+  rollback() { # <pause-tag> <root>
+    mark "P$1"
+    fcapi PATCH /vm '{"state": "Paused"}'
+    api POST /api/v2/agentvfs/rollback "{\"root\": \"$2\", \"include_delta\": true}" > /dev/null \
+      || { echo "rollback verb failed" >&2; exit 1; }
+    fcapi PATCH /vm '{"state": "Resumed"}'
+    mark "R$1"
+  }
+  wait_guest P41_READY_A 120
+  R1=$(checkpoint 1)
+  log "R1=$R1"
+  echo ARM > "$OUT/fifo"
+  wait_guest P41_ARMED 60
+  sleep 3
+  echo MUT2 > "$OUT/fifo"
+  wait_guest P41_READY_M2 60
+  checkpoint 2 > /dev/null
+  sleep 2
+  log "in-place rollback #1 to R1"
+  rollback 3 "$R1"
+  sleep 3
+  echo MUT3 > "$OUT/fifo"
+  wait_guest P41_READY_M3 60
+  checkpoint 4 > /dev/null
+  sleep 2
+  log "in-place rollback #2 to R1"
+  rollback 5 "$R1"
+else
+  # --- v1/v2: four plain pauses in p32's rhythm -----------------------------
+  wait_guest P41_INIT_DONE 60
+  sleep 6                          # baseline
+  log "cycle 1: checkpoint-like pause, then rollback-like"
+  pause_resume 1 1
+  sleep 4
+  pause_resume 2 0.05
+  sleep 6
+  log "cycle 2: same pair again"
+  pause_resume 3 1
+  sleep 4
+  pause_resume 4 0.05
+fi
 wait_guest 'P41_DONE s500' 90    # an over-sleep makes this late; 90 s headroom
 echo OFF > "$OUT/fifo"
 sleep 2

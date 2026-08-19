@@ -28,12 +28,15 @@
 #   GATE14_SKIP_RUN=1            assertions only, over an existing OUT tree
 #
 # Phase 0 regression: cargo test -p agentvfs (hard); gate9d (the FC machinery
-# the VM arms ride on) — the D4 hazard arms flap on kernel 7.0.0-28 (stamped
-# miscalibrations, gate9d header 2026-08-08; observed flapping across
-# d4_fc_set_exact / d4_fc_unset_hazard_detected / d4_qemu_unset_hazard_detected
-# with 43/43 clean runs interleaved — the family is timing-sensitive hazard
-# demonstration, not product-path regression). Tolerate d4_* ids only; any
-# other failure fails the gate.
+# the VM arms ride on) — the D4 hazard arms flapped on kernel 7.0.0-28 (the
+# 2026-08-08 stamped miscalibrations; observed across d4_fc_set_exact /
+# d4_fc_unset_hazard_detected / d4_qemu_unset_hazard_detected with 43/43 clean
+# runs interleaved — timing-sensitive hazard demonstration, not product-path
+# regression). 2026-08-19: both unset arms' 7.0 clean legs were aligned to
+# the FINDING contract in gate9d itself (recorded, not forced — the flap
+# source is gone; the r4 pin tracks the suite). The d4_* tolerance below
+# stays as the safety net for any FUTURE d4 presentation drift; any other
+# failure fails the gate.
 
 set -u -o pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

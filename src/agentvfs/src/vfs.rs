@@ -6131,7 +6131,14 @@ impl FileSystem for AgentVfs {
         // through the inode table (the reserved id would ESTALE there).
         // Root-level only — the name resolves nowhere else.
         if parent == crate::inode_table::ROOT_ID && name_b == RB_PACK_NAME {
-            let (attr, gen) = self.rb_pack_stat().ok_or_else(|| io_err(libc::ENOENT))?;
+            let (attr, gen) = match self.rb_pack_stat() {
+                Some(v) => v,
+                None => {
+                    // No pack served: an internal probe, not a genuine miss.
+                    crate::census::stage_gauge(crate::census::Stage::LookupEnoentProbe, 0);
+                    return Err(io_err(libc::ENOENT));
+                }
+            };
             return Ok(Entry {
                 inode: RB_PACK_INO,
                 generation: gen,
@@ -6149,13 +6156,24 @@ impl FileSystem for AgentVfs {
         if name_b == b"." || name_b == b".." {
             let node = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
             if name_b == b".." && node.id != crate::inode_table::ROOT_ID {
+                crate::census::stage_gauge(crate::census::Stage::LookupEnoentProbe, 0);
                 return Err(io_err(libc::ENOENT));
             }
             self.table.add_lookup(node.id);
             let node = self.table.get(node.id).ok_or_else(|| io_err(libc::ESTALE))?;
             return self.entry_for(&node);
         }
-        let node = self.resolve_node(parent, name_b, true)?;
+        // Census: the ENOENT exits here (tombstoned parent, absent-still,
+        // rare integrity escapes) are the genuine misses a negative-dentry
+        // cache would absorb; other errors pass through ungauged.
+        let node = match self.resolve_node(parent, name_b, true) {
+            Ok(n) => n,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                crate::census::stage_gauge(crate::census::Stage::LookupEnoentMiss, 0);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         match self.entry_for(&node) {
             Ok(e) => Ok(e),
             Err(e) => {
@@ -6195,7 +6213,13 @@ impl FileSystem for AgentVfs {
     ) -> io::Result<(stat64, Duration)> {
         let _op_t = crate::census::time(crate::census::Op::Getattr);
         if inode == RB_PACK_INO {
-            let (attr, _gen) = self.rb_pack_stat().ok_or_else(|| io_err(libc::ENOENT))?;
+            let (attr, _gen) = match self.rb_pack_stat() {
+                Some(v) => v,
+                None => {
+                    crate::census::stage_gauge(crate::census::Stage::GetattrEnoentProbe, 0);
+                    return Err(io_err(libc::ENOENT));
+                }
+            };
             // Zero timeout: size follows the current pack (see lookup).
             return Ok((attr, Duration::ZERO));
         }

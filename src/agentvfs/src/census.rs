@@ -126,9 +126,17 @@ pub enum Stage {
     /// Phase 17-A attrs memo: count-only hit/miss markers (ns unused).
     AttrsMemoHit,
     AttrsMemoMiss,
+    /// Negative-dentry A/B prep: count-only lookup/getattr ENOENT markers
+    /// (ns unused). `enoent_miss` counts the genuine missing-path lookup
+    /// exits (folded at the `lookup` main path); `_probe` marks internal or
+    /// defensive ENOENTs (rollback pack, dot entries) that negative caching
+    /// must not claim.
+    LookupEnoentMiss,
+    LookupEnoentProbe,
+    GetattrEnoentProbe,
 }
 
-const STAGE_NAMES: [&str; 11] = [
+const STAGE_NAMES: [&str; 14] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -140,6 +148,9 @@ const STAGE_NAMES: [&str; 11] = [
     "opendir.cache_miss",
     "attrs.memo_hit",
     "attrs.memo_miss",
+    "lookup.enoent_miss",
+    "lookup.enoent_probe",
+    "getattr.enoent_probe",
 ];
 
 #[derive(Default)]
@@ -185,7 +196,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 32],
-    stages: [OpEntry; 11],
+    stages: [OpEntry; 14],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -543,11 +554,17 @@ mod tests {
         c.record_stage(Stage::StorePersist, 900, 4096);
         c.record_stage(Stage::Tier2PendingObjs, 0, 17);
         c.record_stage(Stage::OpendirCacheHit, 0, 0);
+        c.record_stage(Stage::LookupEnoentMiss, 0, 0);
+        c.record_stage(Stage::LookupEnoentProbe, 0, 0);
+        c.record_stage(Stage::GetattrEnoentProbe, 0, 0);
         let line = c.snapshot_line();
         assert!(line.contains("\"store.tier2_fsync\":[2,8000,5000,0]"), "{line}");
         assert!(line.contains("\"store.persist\":[1,900,900,4096]"), "{line}");
         assert!(line.contains("\"store.tier2_pending_objs\":[1,0,0,17]"), "{line}");
         assert!(line.contains("\"opendir.cache_hit\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"lookup.enoent_miss\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"lookup.enoent_probe\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"getattr.enoent_probe\":[1,0,0,0]"), "{line}");
         assert!(!line.contains("opendir.merged"), "{line}");
         let _ = std::fs::remove_file(&path);
     }

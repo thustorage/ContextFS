@@ -17,6 +17,12 @@
 #   row 4  SIGUSR1 mid-load, more writes, kill -9 -> tree == SIGUSR1 boundary
 #   row 5  kill -9 during a checkpoint loop -> store opens; ref at a
 #                                             consistent completed checkpoint
+#                                             (2026-08-19: membership in the
+#                                             logged set is only a proxy — a
+#                                             kill in the ref->log window
+#                                             leaves a completed checkpoint
+#                                             unlogged; consistency is then
+#                                             proven by forward tree extension)
 #   row 6  fresh guest on the same store    -> sqlite integrity_check ok at
 #                                             the checkpoint state
 #
@@ -169,6 +175,26 @@ ckpt_count() { grep -c 'agentvfs checkpoint branch=' "$1" 2>/dev/null || true; }
 last_root() { grep 'agentvfs checkpoint branch=' "$1" | tail -1 | sed -E 's/.*root=([0-9a-f]+).*/\1/'; }
 store_root() { "$store_dump" "$STORE" --list 2>/dev/null | sed -n '1s/^branch=main root=//p'; }
 orphan_count() { "$store_dump" "$STORE" --orphans 2>/dev/null | sed -n 's/^orphans=//p'; }
+
+# tree_extends <base-root> <new-root>: every path in base's tree is present
+# in new's. Sound for this row's append-only workload: a LATER checkpoint
+# is a path superset, a backwards/corrupt ref is not. Content hashes are
+# NOT compared: a checkpoint can legitimately capture a file mid-creation
+# (the shell's `>` create lands before echo's write — observed 2026-08-19:
+# /r5-load-2989 size=0 in one checkpoint, size=8 in the next), so a hash
+# change is compatible with forward motion.
+tree_extends() {
+  local base=$1 new=$2 bl nl
+  bl=$("$store_dump" "$STORE" --root "$base" --list 2>/dev/null | awk '/^path=/ {print $1}' | sort) || return 1
+  nl=$("$store_dump" "$STORE" --root "$new"  --list 2>/dev/null | awk '/^path=/ {print $1}' | sort) || return 1
+  [[ -n $bl && -n $nl ]] || return 1
+  # paths in base but not in new -> not an extension. Capture, don't pipe
+  # into grep -q: under pipefail the reader's early exit SIGPIPEs comm and
+  # the pipeline reports 141, inverting the verdict (observed 2026-08-19).
+  local missing
+  missing=$(comm -23 <(printf '%s\n' "$bl") <(printf '%s\n' "$nl"))
+  [[ -z $missing ]]
+}
 
 wait_ckpt() { # <nlog> <prev-count> <timeout-s>: wait for one more checkpoint line
   local n=$2
@@ -365,6 +391,7 @@ if ! boot_guest r5 ROW5_DB_DONE 120; then
   bad "row5 (sqlite stage never finished; $GLOG)"
 else
   sleep 1   # write load is running
+  sr0=$(store_root)   # ref value entering the checkpoint loop
   for k in $(seq 1 15); do
     kill -USR1 "$NYDUS_PID" 2>/dev/null || true
     [[ $k = 8 ]] && kill -9 "$NYDUS_PID" 2>/dev/null || true
@@ -374,15 +401,39 @@ else
   kill_guest
   mapfile -t roots < <(grep 'agentvfs checkpoint branch=' "$NLOG" | sed -E 's/.*root=([0-9a-f]+).*/\1/')
   sr=$(store_root)
+  # The contract (spec row 5) is "ref at a consistent previous value; store
+  # opens". The daemon commits (objects -> ref) and only THEN logs the
+  # checkpoint line — commit-then-ack, which row 4's boundary assertion
+  # relies on — so a kill -9 landing in the ref->log window leaves the ref
+  # one commit ahead of the last flushed log line: a consistent previous
+  # value the logged set does not contain (observed as a one-off flake,
+  # version-independent). Logged-set membership is therefore only the
+  # common-case proxy; when sr is not logged, prove consistency directly:
+  # sr is either the pre-loop value (kill before the first commit's ref
+  # write) or a completed-but-unlogged checkpoint, whose tree must extend
+  # the last logged (or pre-loop) tree path-wise (append-only workload;
+  # hashes are not compared — mid-creation captures change, see
+  # tree_extends).
   in_set=1; is_last=1
   [[ ${#roots[@]} -gt 0 && $sr = "${roots[-1]}" ]] && is_last=0
   for r in "${roots[@]:-}"; do [[ -n $r && $sr = "$r" ]] && in_set=0; done
-  if "$store_dump" "$STORE" --list >/dev/null 2>&1 && [[ $in_set = 0 ]]; then
+  note=""
+  if [[ $in_set = 0 ]]; then
     note="root == last completed checkpoint"
-    [[ $is_last != 0 ]] && note="root == an earlier completed checkpoint (kill landed after the last log line?)"
+    [[ $is_last != 0 ]] && note="root == an earlier completed checkpoint"
+  elif [[ -n $sr && $sr = "$sr0" ]]; then
+    note="root == pre-loop value (kill landed before the first commit's ref write)"
+  elif [[ -n $sr ]]; then
+    base=$sr0
+    [[ ${#roots[@]} -gt 0 ]] && base=${roots[-1]}
+    if [[ -n $base ]] && tree_extends "$base" "$sr"; then
+      note="root == completed-but-unlogged checkpoint (kill in the ref->log window; tree extends ${base:0:12}…)"
+    fi
+  fi
+  if "$store_dump" "$STORE" --list >/dev/null 2>&1 && [[ -n $note ]]; then
     ok "row5 kill_during_checkpoint_loop (store opens; $note; ${#roots[@]} checkpoints logged)"
   else
-    bad "row5 (store_root=$sr logged_roots=${roots[*]:-none})"
+    bad "row5 (store_root=$sr pre_loop=$sr0 logged_roots=${roots[*]:-none})"
   fi
 fi
 stop_daemon

@@ -961,11 +961,21 @@ shared byte-identical by virtio-fs):
    (~24k fewer round trips × the ~100–200 µs guest-side per-op tax) but 3
    more pairs or a drift check would nail it. Reset dig PASS (26/26, 0 rc,
    45/45 coverage, 12/12 tickers; the rb_pack probe carve-out exercised
-   and benign) — with a RECORDED GAP: the frozen trajectory has zero
-   delete/move ops, so the pre-registered risk (path probed missing →
-   made existent by rollback within the 1 s envelope) is NOT exercised;
-   closing it needs a synthetic trajectory or a dedicated gate cell —
-   owner call before any default-on. 436/436 + clippy.
+   and benign). The recorded gap — the frozen trajectory has zero
+   delete/move ops, so the probe-missing → rollback-creates risk was not
+   exercised — CLOSED 2026-08-19 by a dedicated spike
+   (`scripts/spike/p39-negcache-envelope.sh` + out/p39-envelope-1; fs arm,
+   knob ON, IN-PLACE rollback — the exposed mode: restore rewinds the
+   guest dcache wholesale, and Phase 38's precise generation bumps cannot
+   reach inode-less negative dentries): 3/3 cycles PASS + off-arm control
+   — ~229 window probes absorbed down to 4 daemon misses (probe-level
+   absorption direct), the file visible with content verified at 601–622
+   ms from resume (envelope 1000+250 ms; control arm immediate at 18 ms);
+   rollback verb 8–17 ms. The lever is thereby: op-tight (−60% exec
+   lookups), envelope-proven on the exposed mode, wall-positive but
+   indecisive at n=3. Default-on remains an owner call; remaining
+   optional evidence = 3 more A/B pairs or a drift check for the wall
+   claim. 436/436 + clippy.
 2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
    NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
    (error-driven: an ENOSYS to OPEN sets fc->no_open; there is no

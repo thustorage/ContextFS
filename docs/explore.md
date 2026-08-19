@@ -949,7 +949,23 @@ shared byte-identical by virtio-fs):
    reset-shape dig (rollback verbs exercise the envelope for cached
    negatives), and the positive-eviction note (positive lookups rose
    +9.4% — dentry LRU pressure from cached negatives, n=1 can't
-   establish). 436/436 + clippy.
+   establish). **Evidence round LANDED 2026-08-19** (3×3 interleaved
+   linear digs out/p39-negcache-{off,on}-{2,3,4} + reset dig
+   out/p39-negcache-reset-1, knob ON): the op-count delta REPRODUCES
+   tight (exec lookups −60.1%, misses absorbed 69.4%, on-arm miss spread
+   0.7% across reps); the positive-lookup rise was n=1 noise (median
+   +0.1%). Walls EXCEED the §4f band in the beneficial direction but are
+   not decisive at n=3: pytest-step medians 22.65 → 18.74 s (−17.3%),
+   dig wall 76.3 → 73.0 s; within-arm trends run opposite and the rep-1
+   pair reversed sign (one-sided p≈0.10) — mechanistically plausible
+   (~24k fewer round trips × the ~100–200 µs guest-side per-op tax) but 3
+   more pairs or a drift check would nail it. Reset dig PASS (26/26, 0 rc,
+   45/45 coverage, 12/12 tickers; the rb_pack probe carve-out exercised
+   and benign) — with a RECORDED GAP: the frozen trajectory has zero
+   delete/move ops, so the pre-registered risk (path probed missing →
+   made existent by rollback within the 1 s envelope) is NOT exercised;
+   closing it needs a synthetic trajectory or a dedicated gate cell —
+   owner call before any default-on. 436/436 + clippy.
 2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
    NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
    (error-driven: an ENOSYS to OPEN sets fc->no_open; there is no

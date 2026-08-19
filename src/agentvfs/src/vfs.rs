@@ -255,6 +255,15 @@ const ENV_DEFER_FSYNC_MS: &str = "AGENTVFS_DEFER_FSYNC_MS";
 /// identical hash. Unset/anything else = today's read-through path.
 const ENV_ATTRS_MEMO: &str = "AGENTVFS_ATTRS_MEMO";
 
+/// Negative-dentry caching (opt-in): "1" makes `lookup` answer GENUINE
+/// misses with a zero-inode `Entry` the kernel caches for the configured
+/// entry_timeout, instead of a bare ENOENT it re-asks on every lookup.
+/// Unset/anything else = bare ENOENT, bit-for-bit. Internal probes (the
+/// rollback pack, defensive dot entries) stay bare ENOENT either way — a
+/// cached negative for the pack name would hide a freshly-served pack
+/// mid-rollback.
+const ENV_NEG_ENTRY_CACHE: &str = "AGENTVFS_NEG_ENTRY_CACHE";
+
 /// 17-A memo bound (blocks average ~150 B; 4096 entries ~= 600 KB).
 /// Clear-on-full: blunt, but the memo is a pure read cache of immutable
 /// records, so eviction policy carries no correctness weight.
@@ -1815,6 +1824,11 @@ pub struct AgentVfs {
     /// immutable — no invalidation). Bounded by ATTRS_MEMO_CAP,
     /// clear-on-full. Not serialized anywhere (runtime-only).
     attrs_memo: Mutex<std::collections::HashMap<Hash, std::sync::Arc<AttrsBlock>>>,
+    /// Negative-dentry caching: armed by `AGENTVFS_NEG_ENTRY_CACHE=1`
+    /// (opt-in; unset = bare ENOENT on genuine misses, bit-for-bit).
+    /// Only the genuine-miss exit of `lookup` consults it — the internal
+    /// probe sites ignore it and always reply bare ENOENT.
+    neg_entry_cache: bool,
     /// Phase 25 block-hybrid shared state (builder + harvest driver; the
     /// builder retains the mount/RAFS configs and bootstrap its views
     /// need). None on the fs arm (default).
@@ -2168,6 +2182,7 @@ impl AgentVfs {
             defer_flusher: Mutex::new(None),
             attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
+            neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() == Ok("1"),
             block,
             rb_pack: Mutex::new(None),
         };
@@ -2266,6 +2281,7 @@ impl AgentVfs {
             defer_flusher: Mutex::new(None),
             attrs_memo_on: false,
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
+            neg_entry_cache: false,
             block: None,
             rb_pack: Mutex::new(None),
         })
@@ -2315,6 +2331,13 @@ impl AgentVfs {
             .lock()
             .expect("attrs memo mutex poisoned")
             .len()
+    }
+
+    /// Negative-dentry caching: test-only arm (same env-race rationale;
+    /// production arming is `AGENTVFS_NEG_ENTRY_CACHE` at `new`).
+    #[doc(hidden)]
+    pub fn set_neg_entry_cache_for_test(&mut self, on: bool) {
+        self.neg_entry_cache = on;
     }
 
     /// Phase 21: test-only probes of the DAX scratch registry.
@@ -6170,6 +6193,19 @@ impl FileSystem for AgentVfs {
             Ok(n) => n,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                 crate::census::stage_gauge(crate::census::Stage::LookupEnoentMiss, 0);
+                if self.neg_entry_cache {
+                    // A negative dentry carries no inode, so rollback/branch
+                    // invalidation (generation bumps) cannot reach it — the
+                    // entry_timeout IS its only coherence mechanism, so it
+                    // must follow the configured timeout and never exceed it
+                    // (the Gate-5 staleness envelope; 0 leaves the miss
+                    // cached for no time at all).
+                    return Ok(Entry {
+                        inode: 0,
+                        entry_timeout: self.entry_timeout,
+                        ..Default::default()
+                    });
+                }
                 return Err(e);
             }
             Err(e) => return Err(e),

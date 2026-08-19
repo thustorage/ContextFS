@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use agentvfs::inode_table::ROOT_ID;
-use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
+use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc, RB_PACK_NAME};
 use agentvfs::working_tree::EntryKind;
 use agentvfs::{serialize_working_tree_v2, Backing, NodeKey};
 use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
@@ -487,6 +487,49 @@ fn lookup_and_getattr_base() {
     let file = lp(&fs, "/hello.txt").unwrap();
     let e = fs.lookup(&c, file.inode, &cstr("child")).unwrap_err();
     assert_eq!(errno(&e), libc::ENOTDIR);
+    fs.forget(&c, file.inode, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Negative-dentry caching (AGENTVFS_NEG_ENTRY_CACHE)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn neg_entry_cache_genuine_miss_replies_zero_inode() {
+    let (_t, mut fs) = mount("main");
+    fs.set_neg_entry_cache_for_test(true);
+    let c = ctx();
+    // Root-level miss: a zero-inode entry the kernel may cache, not an
+    // error it re-asks on every lookup.
+    let e = fs.lookup(&c, ROOT_ID, &cstr("nope")).unwrap();
+    assert_eq!(e.inode, 0, "a negative entry carries no inode");
+    assert_eq!(
+        e.entry_timeout,
+        std::time::Duration::from_secs(1),
+        "the cache lifetime IS the configured entry timeout"
+    );
+    // A nested miss (through a real parent) takes the same exit.
+    let etc = lp(&fs, "/etc").unwrap();
+    let e = fs.lookup(&c, etc.inode, &cstr("nope")).unwrap();
+    assert_eq!(e.inode, 0);
+    assert_eq!(e.entry_timeout, std::time::Duration::from_secs(1));
+    fs.forget(&c, etc.inode, 1);
+}
+
+#[test]
+fn neg_entry_cache_probes_stay_bare_enoent() {
+    let (_t, mut fs) = mount("main");
+    fs.set_neg_entry_cache_for_test(true);
+    let c = ctx();
+    // The rollback-pack probe: a cached negative for the pack name would
+    // hide a freshly-served pack mid-rollback, so it never converts.
+    let name = CString::new(RB_PACK_NAME).unwrap();
+    let miss = fs.lookup(&c, ROOT_ID, &name).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
+    // The defensive dot-entry branch (".." on a non-root inode) likewise.
+    let file = lp(&fs, "/hello.txt").unwrap();
+    let miss = fs.lookup(&c, file.inode, &cstr("..")).unwrap_err();
+    assert_eq!(errno(&miss), libc::ENOENT);
     fs.forget(&c, file.inode, 1);
 }
 

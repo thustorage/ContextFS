@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 38 (second condensed revision, 2026-08-19)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN) and p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO) landed 2026-08-19 (second condensed revision, 2026-08-19)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -936,7 +936,28 @@ parse path; the control channel authenticates and enforces branch isolation.
   the boundary). **Phase 40: the vectors are now NAMED — the rollback
   verb's `delta.open_rewound` lists every file with a WRITABLE handle
   riding the swap (path, daemon fds, `rewound` flag), so the caller can
-  restart the workload or pick the block arm; a witness, not a fix.** Formerly recorded here, **resolved 2026-08-19**: (1) gate4
+  restart the workload or pick the block arm; a witness, not a fix.**
+  **Phase 42 (2026-08-19): the class is CLOSED spike-side on the block
+  arm** — the guest-side drain (spec
+  `docs/superpowers/specs/2026-08-19-agentvfs-phase42-block-drain-design.md`):
+  stop-first quiesce (two-pass SIGSTOP sweep, all-T wait, dead-man
+  watchdog) BEFORE the FIFREEZE — emptying the thaw→apply release window
+  by construction — then replacement apply (mkstemp→metadata→rename per
+  File op: kept-open fds and MAP_SHARED mmaps are orphaned onto a dead
+  inode whose dirty pages flush to nowhere visible). p42 spike
+  (`scripts/spike/p42-block-drain.sh` + `p42probe.c` + `rbdrain-apply.c`):
+  3/3 `P42_VERDICT[fixed]` PASS — fpos+mmap byte-exactly the rewound
+  content across BOTH rollbacks, bash rewound and growing, tickers alive,
+  `open_rewound == []` on both verb responses, RBDRAIN `viol=0 ∧
+  held=orphaned+closed shared=0`, stop 0–20 ms / apply 2–4 ms, rollback
+  windows 225–426 ms inside the 279–407 ms pre-drain band — plus 1/1
+  `P42_VERDICT[off]` PASS-DEMO: the pre-drain residual reproduces
+  deterministically (fpos NUL-holed at exactly the rewound end,
+  `first_nul_off=5`; the mmap ticker's current record resurrected over
+  the rewound ring, `firstdiff=10`) — the A/B that makes the closure
+  claim honest. Production wiring (rbapply `--drain`, driver sequencing,
+  adapter gating, gate24 re-baseline) is Phases 43–44 per the spec; the
+  fs arm keeps the witness with its recorded advice. Formerly recorded here, **resolved 2026-08-19**: (1) gate4
   row5's unlogged-completed-checkpoint race — a check miscalibration, not
   a daemon bug: the spec's row-5 contract is "ref at a consistent previous
   value; store opens", and the daemon's commit-then-ack order (which row
@@ -1271,6 +1292,7 @@ spike (boot / staleness envelope)                 [done]
 -> stale-write shrink window; gate9d d4 legs (39) [done — p40 3/3 + 2 demos; 444/444; digs 26/26 ×4; 2× 43/43]
 -> open-fd witness (40)                           [done — verb names the vectors; p40 PASS; 446/446 + clippy]
 -> optional: kata                                 [cleared 2026-08-19 — QEMU and Firecracker included directly]
+-> block-drain spike (42)                         [done — stop-first quiesce + replacement apply closes the Phase 39 class spike-side on the block arm; p42 3/3 fixed PASS + 1/1 off PASS-DEMO; production wiring is Phases 43-44]
 ```
 
 ## References

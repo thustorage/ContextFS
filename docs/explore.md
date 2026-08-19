@@ -866,6 +866,67 @@ only (compact merged index → roadmap L0.2). Security rider: the doc's
 block-interface attack-surface argument adds weight to the recorded
 threat-model hardening gap.
 
+## External Technique Survey — FUSE optimization frontier (2026-08-19)
+
+Sources: cberner/fuser, zargony/fuse-rs (legacy — fuser forked from it),
+Sherlock-Holo/fuse3 (async; already exposes no_open/no_open_dir, readdirplus,
+async direct IO), docs.kernel.org's FUSE doc (queue model, splice,
+max_background/congestion backpressure), georgesims21's FUSE explainer.
+Structural finding: the userspace libraries differ in serve-loop ergonomics
+only — they cannot change which ops the kernel emits or what a round trip
+costs; with in-daemon serve at 12.7% of step wall (§4k), library swaps are a
+zero-ceiling move. The live work is kernel-side:
+
+- **FUSE_PASSTHROUGH (mainline 6.9)** — per-file backing-fd registration;
+  read/write/mmap bypass the daemon entirely.
+- **FUSE-over-io_uring (mainline 6.14, Schubert; perf work ongoing)** —
+  shared-ring request delivery + COMMIT_AND_FETCH batching; kills the per-op
+  read()/write() syscall half on /dev/fuse.
+- **Op-count reducers already in the protocol**: negative dentry caching
+  (entry_timeout on ENOENT replies — no kernel upgrade needed; a dedicated
+  `negative_dentry_timeout` mount option was proposed for FUSE+virtio-fs in
+  2023), kernel readdir cache (FOPEN_CACHE_DIR), CACHE_SYMLINKS,
+  no_open/no_opendir, ATOMIC_O_TRUNC, parallel dirops, writeback cache.
+- **fuse-bpf** — pre-mainline; watch item.
+
+Mapped onto the two transports. Candidates, NONE funded — each needs a census
+A/B against the §4f noise band before landing.
+
+Guest path (vhost-user): io_uring/splice/passthrough do not apply — the
+transport is already a shared-memory ring and DAX is its bypass mechanism
+(Phase 13). Untried op-elimination flags against the measured op mix (157k
+ops/step, lookup 25% / flush 14%, §4i; first-touch-bound, §4l):
+
+1. **no_open/no_opendir** — removes open/flush/release pairs on stateless
+   read paths instead of caching them (Phase 18 noted flush is not
+   cacheable). The one flag class not yet A/B'd.
+2. **Negative dentry caching** — pytest-style workloads issue many ENOENT
+   lookups (conftest probing, .pyc misses). Phase 18's TTL refutation covers
+   this ONLY IF ENOENT replies already carry entry_timeout — verify in
+   fuse-backend-rs first; if uncached, this is a separate, cheaper class than
+   the re-access caching refuted there.
+3. Kernel readdir cache / symlink cache — expected to fall under the §4l
+   first-touch refutation; cheap to confirm with the permanent census.
+
+Host product path (/dev/fuse, C++ adapter): `fuse_adapter.cpp` runs the
+high-level API with direct_io=1 and all attr/entry/negative timeouts zeroed —
+maximal round trips by design (rollback coherence). Levers in headroom order:
+
+1. **io_uring server backend (6.14+)** — kills the per-op syscall half without
+   touching semantics.
+2. **Passthrough for base-file reads (6.9+)** — constrained by the chunked CAS
+   layout (one backing file per FUSE file: whole-file objects or materialized
+   blobs only).
+3. **Metadata caching where the contract permits** — the zeroed timeouts are
+   a coherence choice, not a law; branch-scoped or read-only sessions could
+   negotiate nonzero timeouts safely.
+4. Writeback cache — measured out (§4j: 3320 ops / 6 ms / 1.4 MB per step —
+   nothing to aggregate); stays parked.
+
+Verdict: daemon-side FUSE work is spent; the block arm stays the structural
+answer on the guest side, and the kernel work above mostly validates that
+choice rather than undercutting it.
+
 ## Memory-Snapshot Path — Optimization Backlog (all four landed 2026-08-08)
 
 From the agent-state baselines warmup sweep (5 arms × 3 shapes,

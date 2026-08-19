@@ -694,7 +694,13 @@ design record.
   and correctly omit seek.log, seek+bash byte-contiguous across both
   swaps; the witness enumerates RISK, the guest's dirty content stays
   invisible, and the block arm's guest-side apply remains the structural
-  answer for stateful files.
+  answer for stateful files. The dig flow carries it too (2026-08-19):
+  `adapters_fc._rollback_inplace` records `open_rewound`/`open_rewound_n`
+  into `verbs-detail.jsonl` (host-side, no fixture re-bake); the
+  fs-inplace validation dig passed 26/26 with rc-unexpected 0 and all
+  three rollbacks witnessing n=0 — empty is the CORRECT evidence for the
+  dig's per-tick open/close tickers (the p40 seek/bash class), the
+  channel proven by the p40 spike's non-empty case.
 
 ## Decision Gates — Results
 
@@ -958,14 +964,17 @@ parse path; the control channel authenticates and enforces branch isolation.
   forensics. 3/3 PASS with the final plumbing. The p41 spike
   (`scripts/spike/p41-fc-resume-oversleep.sh` + `p41probe.c`, 2026-08-19)
   then tried to isolate the anomaly below p32's shape: pure-FC arm (no
-  devices, no nydusd) 8/8 CLEAN and the vhost-user arm (plain nydusd, no
+  devices, no nydusd) 8/8 CLEAN, the vhost-user arm (plain nydusd, no
   agentvfs layer, virtiofs + light FUSE traffic across the pauses) 7/7
-  CLEAN — plain FC pause/resume + CLOCK_REALTIME nanosleep is NOT
-  sufficient, and neither is the device+traffic ingredient. Untested
-  ingredients in suspicion order: the sleepers' SERVED text pages (p32's
-  ticker rides the swap; p41's are initrd-resident), the agentvfs swap
-  DURING the pause, guest RAM, the probe storm. Mechanism open; the p32
-  poll window absorbs it deterministically.
+  CLEAN, and the served-text arm (v2 + the agentvfs layer — sleepers
+  exec'd FROM the served tree with their text pages riding the swaps,
+  pauses being p32's real five with the daemon committing/swapping
+  through them) 7/7 CLEAN. 22/22 across the ladder: plain FC
+  pause/resume + CLOCK_REALTIME nanosleep is NOT sufficient, nor the
+  device+traffic, nor served-text+swaps. What remains is the 2 GiB guest
+  RAM, the 7-probe storm (mmap/exec/cwd crossing the pauses), or a
+  combination — the anomaly stays p32-shaped (4/7 there), absorbed
+  spike-side by the p32 poll window; mechanism open.
 - **Recorded flake (2026-08-19)**: one unidentified `cargo test -p agentvfs`
   unit-test failure (fail-fast truncated the aggregate at 238; the failing
   binary's output was not preserved). 12 subsequent `--no-fail-fast` rounds

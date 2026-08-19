@@ -594,9 +594,78 @@ design record.
   deleted-and-draining (DAX-scratch excluded — the Phase 21 machinery owns
   those). Measured: fs-arm in-place digs ×3 = 26/26, 0 rc, ticker probes
   18/18 (pre-fix 5/6 dead per dig), walls 35–48 ms (same class); block-arm
-  regression clean. Recorded, not fixed: rewound-log NUL holes — the 1 s
-  entry/attr window's stale-i_size appends (virtiofs has no notify channel in
-  this stack; `AGENTVFS_FC_FUSE_TIMEOUT=0` closes it at cache prices).
+  regression clean. Recorded then: rewound-log NUL holes — CLOSED by Phase
+  39 the next day (the shrink window's collapse + flush reconstruction; the
+  same probe named a second, wholesale-resurrection class — the structural
+  residual recorded there).
+- **Phase 39 — stale-write shrink window; the rewound-log NUL hole closed;
+  gate9d d4 clean legs aligned** (2026-08-19, lean): the p40 spike
+  (`scripts/spike/p40-stale-write-hole.sh` + `p40probe.c`, three ticker
+  shapes) reproduced the Phase-38-recorded hole and named the delivery
+  mechanism precisely — with a WRITEBACK_CACHE mount the guest flushes
+  dirty pages WHOLE. Per-tick writers (bash `>>`, the dig's production log
+  shape, and open+`lseek(SEEK_END)` alike) invalidate the page at each
+  open (no KEEP_CACHE), land the tick at the STALE cached i_size in a
+  fresh page, and flush `(offset 0, len = stale i_size)`: the payload is
+  the rewound prefix + a ZERO RUN (the page's sparse middle) + the new
+  ticks — the hole arrives INSIDE the payload, with no past-end offset to
+  collapse (WTRACE on the daemon's write path, out/p40-bashdiag-6: every
+  tick = `off=0, size=stale_i_size`). A kept-open fd (no per-tick open →
+  no invalidation) instead flushes its full STALE page: all pre-rollback
+  content silently RESURRECTS over the rewound tree — rollback defeated,
+  not holed (the fpos witness: seed + all 41 ticks survive both swaps;
+  fs-arm-side unfixable without a notify channel — guest dirty pages are
+  unreachable — the block arm's guest-side apply is the structural
+  answer). The fix, TWO arms behind the per-node shrink window
+  (`swap_rebuild` snapshots live regular-file sizes pre-rebuild; armed on
+  every shrink): (a) past-end collapse — a write offset
+  beyond the staged end derives from pre-swap guest state, never from
+  sparse intent (the direct-write path; generalizes the O_APPEND
+  collapse); (b) stale-view flush reconstruction — a full-file flush whose
+  first rewound-size bytes match the stage's rewound prefix (the lineage
+  check, 64 KiB cap) is a stale VIEW: strip the zero run, land the nonzero
+  suffix contiguously; idempotent (the guest's view only grows), all-zero
+  suffix dropped free (zeros are a hole's content), prefix-mismatch stays
+  positional, the fpos class untouched (its suffix starts nonzero AT the
+  prefix — nothing to strip). Inside-length writes stay positional (the
+  writeback idempotency contract). **The window closes ONLY on its
+  backstop deadline (2× max(entry, attr) + 250 ms — sized past the guest's
+  worst-case revalidation at entry_timeout + one use interval, ~1.5 s on
+  the 0.5 s dig ticker; slower writers are the envelope's recorded outer
+  edge) — never on evidence: an earlier evidence-close design (LOOKUP /
+  GETATTR reply = revalidated) was REFUTED by the dig's tagged trace
+  (WEVICT via=getattr — the driver's own post-GO stat — fired and the
+  ticker's next write still arrived at the stale offset; a reply reaching
+  the guest is not proof the guest applied it).** The recorded ambiguity
+  price: a DELIBERATE rewrite carrying real zeros past the prefix of a
+  just-shrunk file inside the window gets them stripped (Gate-5-envelope
+  class — bounded, named).
+  **The read side, separated by the dig (out/p40-nuldiag-dig + a WTRACE
+  daemon build): at the rollback instant the guest's i_size is still
+  STALE, and the kernel zero-pads a read up to it — a transient NUL VIEW
+  (the Gate-5 staleness envelope on the read side), never a daemon-side
+  hole: st_size 65 → 8 (the reconstructed size) one second later, the
+  ticker's own post-revalidation flushes small and contiguous. The dig's
+  tickers self-heal two ways — a busy guest drains the log's node pre-swap
+  (rewound=None on the trace: the post-swap re-LOOKUP re-mints at the true
+  size), a surviving node arms the window and the reconstruction carries
+  it (the spike's quiet-guest case). The dig probe's byte scan therefore
+  CONVERGES past the attr window (the atomicity probe's 1.2 s re-check
+  shape): only NULs that persist are failures.**
+  Measured: pre-fix demos ×2 (seek log's first NUL EXACTLY at the rewound
+  end: 118 B = 5 B seed + 71 NUL + 14 post-swap ticks; bash log "0\n" +
+  zeros + ticks); post-fix p40 3/3 PASS — seek AND bash byte-contiguous
+  across two swaps, the fpos boundary pinned; unit cells ×7 (both arms,
+  expiry, per-file precision, all-zero/real suffix, prefix-mismatch —
+  444/444 + clippy); fs-arm in-place reset digs ×3
+  26/26, tickers 18/18 with the driver's NEW convergence-checked byte scan
+  (its un-converged first form fired on the transient view — probe gap
+  closed, calibration corrected); block-arm regression dig 26/26.
+  gate9d rider: the d4_*_unset clean legs on kernel 7.0 (the guest's
+  uffd-served first touch wins the populate race) aligned to the FINDING
+  contract — recorded, not forced; 2× 43/43 incl. the FC finding-clean leg
+  observed passing in situ (the QEMU clean leg stays rare; its branch is
+  the same shape).
 
 ## Decision Gates — Results
 
@@ -714,7 +783,13 @@ Scripts in `scripts/`.
   bytes 3.6×, mem ~94.4 MB one-time vs 4×536.9 MB raw. Failure arms: loud
   activation failure, stall-no-fabrication, corrupt manifests rejected loudly.
   (Later runs: `d4_qemu_unset_hazard_detected` miscalibration loud and flaky
-  since 2026-08-08; r4 pin re-stamped across phases, now 434.)
+  since 2026-08-08 — FIXED 2026-08-19: the clean-completion leg on 7.0 (the
+  guest's uffd-served first touch wins the populate race) is the FINDING the
+  arm's own header contract always described — recorded, not forced; same
+  treatment for `d4_fc_unset_hazard_detected`'s clean leg (measured the same
+  day), 6.17 expectations verbatim, the no-registration/no-backend-stream
+  negatives mandatory in every pass branch; r4 pin re-stamped across phases,
+  now 444.)
 - **Gate 9e — FC cross-host serve. PASSED 2026-08-02, 20/20.** `--firecracker
   --fetch` puts 9.7's fault-driven fetch on the second VMM with no serve-loop
   change. Cold: resume through the fabric 6,905–7,157 ms ≤ 15,000 (warm ~310
@@ -812,11 +887,18 @@ parse path; the control channel authenticates and enforces branch isolation.
   (seccomp/namespaces, parser fuzzing) declared, not gated — the overlaybd
   survey's attack-surface rider (Kata #12203 page-accounting bypass) adds
   weight.
-- **Recorded, not fixed**: fs-arm in-place rollback rewound-log NUL holes
-  (Phase 38; the 1 s attr window's stale-i_size appends; virtiofs has no
-  notify channel — `AGENTVFS_FC_FUSE_TIMEOUT=0` closes it at cache prices);
-  gate9d `d4_qemu_unset_hazard_detected` miscalibration (loud, flaky since
-  2026-08-08); gate4 row5's unlogged-completed-checkpoint race (store head one
+- **Recorded residual (Phase 39)**: fs-arm in-place rollback guest-state
+  resurrection — a kept-open fd's dirty pages (or mmap dirty pages) re-flush
+  wholesale from offset 0 over the rewound tree (WRITEBACK_CACHE is
+  negotiated on this mount; virtio-fs has no notify channel), so unflushed
+  pre-rollback content silently RETURNS for that file — the rollback is
+  defeated, not holed. The complementary rewound-log NUL-hole CLASS is
+  closed (the Phase 39 shrink window: past-end collapse + stale-view flush
+  reconstruction); this class is what the window cannot reach — guest dirty
+  pages are fs-arm-invisible (the block
+  arm's guest-side apply is the structural answer; p40's fpos witness pins
+  the boundary). **Recorded, not fixed**:
+  gate4 row5's unlogged-completed-checkpoint race (store head one
   ref-write ahead of the last flushed log line at kill -9; one flake,
   version-independent). Spike-side gremlin: the p32 spike's own ticker
   vanishes mid-exit ~half the runs with no report — initrd console/job-control
@@ -1090,6 +1172,7 @@ spike (boot / staleness envelope)                 [done]
 -> incremental harvest + sparse copy (36)         [done — inplace AT/UNDER the restore floor]
 -> in-place default flip + gate24 re-baseline (37)[done — block default inplace; 6/6 post-freeze]
 -> fs-arm in-place swap continuity (38)           [done — precise invalidation + orphan sweep; 18/18 tickers]
+-> stale-write shrink window; gate9d d4 legs (39) [done — p40 3/3 + 2 demos; 444/444; digs 26/26 ×4; 2× 43/43]
 -> optional: kata
 ```
 

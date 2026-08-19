@@ -900,8 +900,8 @@ mechanism verification LANDED 2026-08-19 (crate: vendored fuse-backend-rs
 0.14.0, `src/vendor/rust-vmm/fuse-backend-rs`; kernel: v6.17 fs/fuse/dir.c,
 shared byte-identical by virtio-fs):
 
-1. **Negative dentry caching — mechanism verified end-to-end; the A/B is
-   the remaining action.** Today `lookup` returns bare `Err(ENOENT)`
+1. **Negative dentry caching — LANDED and default-on (owner call
+   2026-08-19).** Before this lever, `lookup` returned bare `Err(ENOENT)`
    (vfs.rs:6127) = uncached negative: on the error reply the kernel's
    fuse_lookup calls fuse_invalidate_entry_cache, so every re-lookup of a
    missing name re-issues FUSE_LOOKUP (the 2023 `negative_dentry_timeout`
@@ -971,11 +971,23 @@ shared byte-identical by virtio-fs):
    — ~229 window probes absorbed down to 4 daemon misses (probe-level
    absorption direct), the file visible with content verified at 601–622
    ms from resume (envelope 1000+250 ms; control arm immediate at 18 ms);
-   rollback verb 8–17 ms. The lever is thereby: op-tight (−60% exec
-   lookups), envelope-proven on the exposed mode, wall-positive but
-   indecisive at n=3. Default-on remains an owner call; remaining
-   optional evidence = 3 more A/B pairs or a drift check for the wall
-   claim. 436/436 + clippy.
+   rollback verb 8–17 ms. **Default FLIPPED 2026-08-19 (owner call):
+   default-on, opt-out `AGENTVFS_NEG_ENTRY_CACHE=0`; the p39 spike's
+   off-arm was caught silently re-arming (unset = on) and fixed to `=0`;
+   the knob is registered in baselines-config.md. Final evidence round:
+   7+7 interleaved linear reps — op delta CONFIRMED tight (median −59.3%
+   exec lookups, per-rep −58.2…−60.4%; misses absorbed ≈69%); the wall
+   claim did NOT meet its pre-registered rank bar — pytest-step medians
+   21.56 → 20.15 s (−6.5%) with heavy overlap (one-sided p=0.0265 at
+   7+7; 0.24 on the intended 4+4 subset) — recorded as suggestive,
+   unproven. WR cell PASS (WR_READBACK hash identical incl. the p20
+   reference; WR lookup share 68.1%, delta −36.0% — pre-registered
+   smaller than pytest-5631's). No-env reset regression PASS (26/26,
+   12/12 tickers — the flipped default is safe in the rollback shape in
+   situ). Correction stamped: the rbpack probe sites are exercised only
+   by unit tests — the fs-arm guest never looks up the pack name (that
+   channel is block-arm); an earlier phrasing claiming probe hits on
+   reset-1 was wrong (both reset digs read 0). 437/437 + clippy.
 2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
    NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
    (error-driven: an ENOSYS to OPEN sets fc->no_open; there is no

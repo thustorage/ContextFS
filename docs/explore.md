@@ -812,9 +812,12 @@ Scripts in `scripts/`.
   migrate-completed (vs serialized 841–902 ms). S2 parallel hashing:
   byte-identical manifests at 1/2/4/8 threads, speedup 1.11–1.32× (frozen
   low — parse/append-bound in the debug build). S3 mapped-ram: live arm
-  GATE11_SKIP on host QEMU 8.2.2; synthetic conformance green. **Do not run
-  gate11 with a mapped-ram-capable QEMU_BIN — the dormant S3 arm has a latent
-  capture-boundary bug; Gate 12 T1 supersedes it.** R1 fault readahead:
+  GATE11_SKIP on host QEMU 8.2.2; synthetic conformance green. The dormant
+  S3 arm's latent capture-boundary bug (captures at the post-GO2 shell — a
+  restored child would never print VERIFY_OK) is **guarded mechanically
+  2026-08-19**: mapped-ram detected ⇒ GATE11_SKIP mapped_ram_live + the
+  synthetic suite, never the broken arm; QEMU_BIN is safe at any value.
+  Gate 12 T1 supersedes S3 for the live claim. R1 fault readahead:
   identical results, 7.8–18× fewer fill ioctls, +16–19% overshoot (bound
   150%). R2 thint prefetch: hinted cold cross-host resume 37–59% faster
   (budget 25%), adopted bytes within 8.2%; a hint recorded against another
@@ -897,14 +900,33 @@ parse path; the control channel authenticates and enforces branch isolation.
   reconstruction); this class is what the window cannot reach — guest dirty
   pages are fs-arm-invisible (the block
   arm's guest-side apply is the structural answer; p40's fpos witness pins
-  the boundary). **Recorded, not fixed**:
-  gate4 row5's unlogged-completed-checkpoint race (store head one
-  ref-write ahead of the last flushed log line at kill -9; one flake,
-  version-independent). Spike-side gremlin: the p32 spike's own ticker
-  vanishes mid-exit ~half the runs with no report — initrd console/job-control
-  artifact, NOT the product (the dig's production-shape tickers are 18/18).
-- **Hygiene**: gate11's dormant S3 arm has a latent capture-boundary bug —
-  never run gate11 with a mapped-ram-capable `QEMU_BIN`; Gate 12 T1 supersedes
+  the boundary). Formerly recorded here, **resolved 2026-08-19**: (1) gate4
+  row5's unlogged-completed-checkpoint race — a check miscalibration, not
+  a daemon bug: the spec's row-5 contract is "ref at a consistent previous
+  value; store opens", and the daemon's commit-then-ack order (which row
+  4's boundary assertion relies on) can legitimately leave the ref one
+  commit ahead of the last flushed log line at kill -9. Row 5 now asserts
+  the contract: logged-set membership, or the pre-loop value, or a
+  completed-but-unlogged checkpoint proven by forward path-set extension
+  (`tree_extends`; hashes not compared — a checkpoint can capture a file
+  mid-create, size=0 → filled later). Validated 2× 6/6 PASS + four-case
+  standalone (forward/backward/same/bogus-root). (2) the p32 spike's
+  vanishing ticker — re-diagnosed: NOT death and NOT console/job-control.
+  The first ≥0.5 s sleep after the SECOND FC pause/resume over-sleeps
+  (4/7 runs fired: ≥8 s, reviving within the following ~3 s, so ~10–11 s
+  total; State S in hrtimer_nanosleep, no pending signals, reproduced on
+  EITHER vCPU, self-reviving; the other 3 runs clean at slp≈500 ms). The
+  old fixed 8 s stop window raced the over-sleep, so the report landed
+  after init moved on. An FC pause/resume guest-timekeeping anomaly —
+  zero fs involvement in the wedged state, NOT the product (§4ab's
+  forensics stand; the dig's production-shape tickers are 18/18). Fixed
+  spike-side: the exit report rides the ctl tmpfs fsync'd (now GATED in
+  the verdict), the stop window polls for it (30 s), TICKDBG carries
+  slp= per-sleep ms, and the alive-but-silent dump stays as true-wedge
+  forensics. 3/3 PASS with the final plumbing.
+- **Hygiene**: gate11's dormant S3 arm had a latent capture-boundary bug —
+  guarded mechanically 2026-08-19 (mapped-ram detected ⇒ SKIP + synthetic,
+  never the broken arm; QEMU_BIN safe at any value); Gate 12 T1 supersedes
   it. Fixture gotchas: the FC trajectory is baked into the image (new
   trajectories are new instances); `fc_fixture.sh` re-annotates when
   annotate.py or the frozen trajectory is newer than the baked steps.

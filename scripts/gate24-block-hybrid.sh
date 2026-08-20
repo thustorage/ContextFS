@@ -440,18 +440,30 @@ echo "== cell 7: store-bytes + build accounting $(date +%T)" | tee -a "$SUM"
 } | tee -a "$SUM" "$OUT/cell7.log"
 rok "cell7_accounting (recorded)"
 
-# sandbox cleanup (the KEEP=1 sandboxes served the tree compares)
+# sandbox cleanup (the KEEP=1 sandboxes served the tree compares). The glob
+# needs the instance-directory level — cells are c<cell>/<iid>.<adapter>.
+# <shape>/run/cfg.json (the old "c*/run/cfg.json" matched nothing: the
+# Phase 44 ENOSPC wart — cell sandboxes accumulated until hand-swept).
 python3 - "$OUT" <<'PYEOF'
 import glob, json, shutil, sys, os
-for cfg in glob.glob(sys.argv[1] + "/c*/run/cfg.json"):
+# the sandbox root; the env override exists ONLY for the synthetic-tree
+# exercise of this block (the gate never sets it)
+root = os.path.realpath(os.environ.get("GATE24_SANDBOX_ROOT", "/mnt/disk/asfc"))
+removed = []
+for cfg in glob.glob(sys.argv[1] + "/c*/*/run/cfg.json"):
     try:
         store = json.load(open(cfg))["agentvfs"]["store"]
     except Exception:
         continue
-    sandbox = os.path.dirname(store.rstrip("/"))
-    if sandbox.startswith("/mnt/disk/asfc/"):
+    sandbox = os.path.realpath(os.path.dirname(store.rstrip("/")))
+    # the rm -rf guard: only ever sweep a DIRECT child of the sandbox root
+    # (never the root itself, never deeper, never outside it)
+    if os.path.dirname(sandbox) == root and os.path.isdir(sandbox):
         shutil.rmtree(sandbox, ignore_errors=True)
-print("sandboxes cleaned")
+        removed.append(sandbox)
+print(f"sandboxes cleaned: {len(removed)}")
+for s in removed:
+    print(f"  swept {s}")
 PYEOF
 
 echo "GATE24_SUMMARY pass=$PASS_N fail=$FAIL_N" | tee -a "$SUM"

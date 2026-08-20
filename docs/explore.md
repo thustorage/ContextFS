@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN) and p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO) landed 2026-08-19 (second condensed revision, 2026-08-19)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19 (second condensed revision, 2026-08-19)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -955,9 +955,22 @@ parse path; the control channel authenticates and enforces branch isolation.
   deterministically (fpos NUL-holed at exactly the rewound end,
   `first_nul_off=5`; the mmap ticker's current record resurrected over
   the rewound ring, `firstdiff=10`) — the A/B that makes the closure
-  claim honest. Production wiring (rbapply `--drain`, driver sequencing,
-  adapter gating, gate24 re-baseline) is Phases 43–44 per the spec; the
-  fs arm keeps the witness with its recorded advice. Formerly recorded here, **resolved 2026-08-19**: (1) gate4
+  claim honest. Production wiring LANDED 2026-08-19 (Phase 43,
+  `benchmarks/agent-state/`): `rbapply --drain` (holder sweep +
+  replace-apply + orphan verification + the RBDRAIN line), the driver's
+  stop-first sequencing (two-pass sweep, all-T wait, /dev/shm watchdog,
+  thaw→apply→CONT, `asrbdrain=0` opt-out), and the adapter's gates A/B
+  (`open_rewound==[]` + `viol=0 ∧ held=orphaned+closed`, drain fields
+  into verbs-detail.jsonl) — default-ON on the block arm,
+  `AGENTVFS_FC_RBDRAIN=0` opts out; zero `src/` diff. 14/14 rbapply_test
+  cells; block reset digs ×3 26/26 drain-ON (rollback walls 280–371 ms
+  inside the 279–407 ms pre-drain band; drain cost stop 1–3 ms + apply
+  6–19 ms at dig scale; `open_rewound_n=0` on every rollback;
+  dead_slots=0), fs-arm dig 26/26 unchanged, drain-OFF control 26/26.
+  Honest note: `held=0` at the dig's quiescent verb points (gate B binds
+  0=0 — the p42 spike is the standing held≥2 class evidence). What
+  remains is Phase 44 (the gate24 re-baseline; per-iid fixture re-bakes
+  first). The fs arm keeps the witness with its recorded advice. Formerly recorded here, **resolved 2026-08-19**: (1) gate4
   row5's unlogged-completed-checkpoint race — a check miscalibration, not
   a daemon bug: the spec's row-5 contract is "ref at a consistent previous
   value; store opens", and the daemon's commit-then-ack order (which row
@@ -1293,6 +1306,7 @@ spike (boot / staleness envelope)                 [done]
 -> open-fd witness (40)                           [done — verb names the vectors; p40 PASS; 446/446 + clippy]
 -> optional: kata                                 [cleared 2026-08-19 — QEMU and Firecracker included directly]
 -> block-drain spike (42)                         [done — stop-first quiesce + replacement apply closes the Phase 39 class spike-side on the block arm; p42 3/3 fixed PASS + 1/1 off PASS-DEMO; production wiring is Phases 43-44]
+-> block-drain production wiring (43)             [done — rbapply --drain + driver stop-first sequencing + adapter gates A/B, default-ON block arm; 14/14 cells; block digs 26/26 x3 drain-ON (280-371 ms, in-band) + fs 26/26 + off control; zero src diff]
 ```
 
 ## References

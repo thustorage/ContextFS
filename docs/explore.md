@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19 (second condensed revision, 2026-08-19)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -968,9 +968,23 @@ parse path; the control channel authenticates and enforces branch isolation.
   6–19 ms at dig scale; `open_rewound_n=0` on every rollback;
   dead_slots=0), fs-arm dig 26/26 unchanged, drain-OFF control 26/26.
   Honest note: `held=0` at the dig's quiescent verb points (gate B binds
-  0=0 — the p42 spike is the standing held≥2 class evidence). What
-  remains is Phase 44 (the gate24 re-baseline; per-iid fixture re-bakes
-  first). The fs arm keeps the witness with its recorded advice. Formerly recorded here, **resolved 2026-08-19**: (1) gate4
+  0=0 — the p42 spike is the standing held≥2 class evidence). Phase 44
+  LANDED 2026-08-20: gate24 re-baselined drain-ON — PASS 6/6 ×2
+  (`gate24-p44-drain-v2` + `-v3` verification); budgets frozen pre-run
+  450/600 ms against Phase 43's dedicated-dig walls, the verify run
+  FAILED honestly (`C46_DRAIN_FAIL` med=494 max=623), attribution pinned
+  the elevation on the tail harvest's sparse `copy_ms` under back-to-back
+  cell I/O (205–233 ms in-gate vs 9–52 dedicated; the pre-drain in-gate
+  distribution 296–820 ms proves the swing pre-exists — not a drain
+  cost), budgets re-frozen 650/900 with the failed run stamped in the
+  gate header and baselines-config — never retconned. p42 promoted into
+  the standing spike battery alongside p40/p41 (baselines-config §4ac);
+  cargo 446/446 + clippy (CI shape) green — `-p agentvfs --all-targets`
+  carries 63 PRE-EXISTING test-target lints, CI doesn't gate it, recorded
+  not fixed; zero `src/` diff. **The class is CLOSED production-side on
+  the block arm** (drain default ON; `AGENTVFS_FC_RBDRAIN=0` /
+  `asrbdrain=0` is the continuity-control arm). The fs arm keeps the
+  witness with its recorded advice. Formerly recorded here, **resolved 2026-08-19**: (1) gate4
   row5's unlogged-completed-checkpoint race — a check miscalibration, not
   a daemon bug: the spec's row-5 contract is "ref at a consistent previous
   value; store opens", and the daemon's commit-then-ack order (which row
@@ -1038,6 +1052,11 @@ parse path; the control channel authenticates and enforces branch isolation.
   it. Fixture gotchas: the FC trajectory is baked into the image (new
   trajectories are new instances); `fc_fixture.sh` re-annotates when
   annotate.py or the frozen trajectory is newer than the baked steps.
+  Recorded wart (2026-08-20): gate24's sandbox-cleanup glob
+  (`c*/run/cfg.json`) is a no-op — it misses the instance-directory
+  level, so cell sandboxes (~23 GB each) accumulate until hand-swept;
+  surfaced as an ENOSPC mid-gate24 during Phase 44 (~1.1 TB hand-swept);
+  fix deferred (minimal-diff discipline), worth a follow-up.
 - **Deferred / unfunded levers** (each priced; revisit only on product need):
   - Guest page-cache elision from the RAM image — **REFUTED on economics**
     (2026-08-17 census, `scripts/spike/page-cache-census.sh` +
@@ -1307,6 +1326,7 @@ spike (boot / staleness envelope)                 [done]
 -> optional: kata                                 [cleared 2026-08-19 — QEMU and Firecracker included directly]
 -> block-drain spike (42)                         [done — stop-first quiesce + replacement apply closes the Phase 39 class spike-side on the block arm; p42 3/3 fixed PASS + 1/1 off PASS-DEMO; production wiring is Phases 43-44]
 -> block-drain production wiring (43)             [done — rbapply --drain + driver stop-first sequencing + adapter gates A/B, default-ON block arm; 14/14 cells; block digs 26/26 x3 drain-ON (280-371 ms, in-band) + fs 26/26 + off control; zero src diff]
+-> block-drain gate: gate24 re-baseline (44)      [done — PASS 6/6 x2 drain-ON; budgets 650/900 re-frozen with the miscalibration stamped (verify-run FAIL kept, never retconned); p42 in the battery; 446/446 + clippy; zero src diff]
 ```
 
 ## References

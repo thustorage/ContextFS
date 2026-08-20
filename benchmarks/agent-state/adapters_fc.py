@@ -32,6 +32,29 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 dump_us = the split (O(dirty) when incremental);
                 fs_us = the pause; snap_type + diff_pages (SEEK_DATA
                 extents of the Diff mem file) record the mode.
+                AGENTVFS_FC_LIVE=1 (Leg 2, p46; default OFF) switches the
+                RAM leg of every verb-path checkpoint to the live split:
+                the adapter (ancestor of both FC and memsnap — the only
+                role yama ptrace_scope=1 permits) pidfd_open+pidfd_getfd's
+                the paused FC process's guest_mem memfd and runs
+                `memsnap split --firecracker --live --memfd-fd ...` with
+                the fd passed down, INSIDE the pause (p46 proved 845 ms,
+                and the image must be consistent). FC's API still
+                requires mem_file_path, so the Diff write lands on a
+                fresh /dev/shm throwaway (never read, deleted at resume —
+                cheaper than the NVMe write+fsync+read-back it replaces;
+                a VMM patch to skip it entirely is deferred). Present
+                pages come from a mincore census on the brokered mapping.
+                LIVE metric fields: latency_us = the FULL pause window
+                (create + live split), live_hash_us = the live split
+                alone, dump_us = 0 (no post-verb dump leg), fs_us = the
+                pause, present_pages = the mincore census, diff_pages =
+                present_pages for Diffs. Any broker failure dies loudly —
+                never a silent file-path fallback. The prepare-time
+                baseline Full (_baseline_full) stays file-based: it is
+                off the verb path, so the tmpfs saving does not matter
+                there. CKPT=fs lineages skip RAM entirely and ignore the
+                knob.
   rollback k:   POST /api/v2/agentvfs/rollback {root} on the live daemon
                 (fs ref moves) → kill the active FC+daemon+serve → spawn
                 a fresh daemon on the same store (its RW-open recovery of
@@ -70,6 +93,42 @@ from pathlib import Path
 from adapters_git import wait_done_timeout_s
 
 import base64
+import ctypes
+
+# -- Leg-2 live split (p46): raw pidfd syscalls + mincore, ctypes only ------
+# x86_64 numbers (python's os has none of these); the ADAPTER (ancestor of
+# both FC and memsnap) is the only role yama ptrace_scope=1 permits to
+# pidfd_getfd — see _live_memfd.
+SYS_pidfd_open = 434
+SYS_pidfd_getfd = 438
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.syscall.restype = ctypes.c_long
+_libc.mmap.restype = ctypes.c_void_p
+_libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                       ctypes.c_int, ctypes.c_int, ctypes.c_ssize_t]
+_libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                          ctypes.POINTER(ctypes.c_ubyte)]
+_libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_U8 = ctypes.c_ubyte
+
+
+def _sys_pidfd_open(pid):
+    r = _libc.syscall(ctypes.c_long(SYS_pidfd_open), ctypes.c_long(pid),
+                      ctypes.c_long(0))
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), "pidfd_open")
+    return int(r)
+
+
+def _sys_pidfd_getfd(pidfd, fd):
+    ctypes.set_errno(0)
+    r = _libc.syscall(ctypes.c_long(SYS_pidfd_getfd), ctypes.c_long(pidfd),
+                      ctypes.c_long(fd), ctypes.c_long(0))
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), "pidfd_getfd")
+    return int(r)
 
 
 def _rb_tsv(ops):
@@ -750,7 +809,11 @@ class FcAgentvfsAdapter:
     def _baseline_full(self):
         """The one-time Full snapshot every Diff chain needs as its root,
         taken at prepare — off the verb path (the agentenv-fc alignment:
-        its diff baseline is sandbox creation). After this, EVERY verb-
+        its diff baseline is sandbox creation). NOTE (Leg 2): this stays
+        FILE-BASED even under AGENTVFS_FC_LIVE=1 — it is off the verb
+        path, so the live split's pause-window saving does not apply here,
+        and keeping it on the stock path means the live knob's blast
+        radius is exactly the verb-path RAM leg. After this, EVERY verb-
         path checkpoint of the fresh-booted VM is a Diff; the ~3 s Full
         no longer lands on c1 (the fanout shape's 2-checkpoint median had
         kept it visible — the v6 "checkpoint (fanout)" row). uffd chain
@@ -952,6 +1015,98 @@ class FcAgentvfsAdapter:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _live():
+        """Leg-2 live split (p46): AGENTVFS_FC_LIVE=1 makes RAM-bearing
+        checkpoints split straight from the paused FC process's guest_mem
+        memfd — no mem file is read back. Default OFF: unset keeps the
+        stock file path byte-identically."""
+        v = os.environ.get("AGENTVFS_FC_LIVE")
+        return v is not None and v not in ("0", "false", "off")
+
+    def _live_memfd(self):
+        """Broker the active FC process's guest_mem memfd (Leg 2, p46):
+        parse /proc/<fc-pid>/maps for the guest_mem regions (the tiling
+        rule — must cover [0, mem_size) exactly, one inode), then
+        pidfd_open+pidfd_getfd the memfd. The ADAPTER (ancestor of both
+        FC and memsnap) is the only role yama ptrace_scope=1 permits; a
+        sibling memsnap cannot do this itself (p46 Leg 0: sibling
+        pidfd_getfd → EPERM, /proc/mem → EACCES). Any failure dies loudly
+        — never a silent file-path fallback."""
+        assert self.fc_proc is not None and self.fc_proc.poll() is None
+        pid = self.fc_proc.pid
+        mem_size = self._machine_cfg()["mem_size_mib"] * 1024 * 1024
+        spans = []
+        for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+            cols = line.split()
+            if len(cols) < 6 or " ".join(cols[5:]) != "/memfd:guest_mem (deleted)":
+                continue
+            lo, hi = (int(x, 16) for x in cols[0].split("-"))
+            spans.append((int(cols[2], 16), hi - lo, int(cols[4])))
+        if not spans:
+            raise RuntimeError(
+                f"live split: no /memfd:guest_mem mappings in /proc/{pid}/maps "
+                "(guest RAM is not memfd-backed — no vhost-user device?)")
+        if len({s[2] for s in spans}) != 1:
+            raise RuntimeError("live split: guest_mem maps span multiple inodes")
+        spans.sort()
+        tiled = 0
+        for off, ln, _ in spans:
+            if off != tiled:
+                raise RuntimeError(
+                    f"live split: guest_mem regions do not tile [0, "
+                    f"{mem_size}) exactly (offset {off:#x}, want {tiled:#x})")
+            tiled += ln
+        if tiled != mem_size:
+            raise RuntimeError(
+                f"live split: guest_mem regions tile {tiled} bytes, "
+                f"expected mem_size {mem_size}")
+        fdno = None
+        for ent in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                if os.readlink(f"/proc/{pid}/fd/{ent}") == "/memfd:guest_mem (deleted)":
+                    fdno = int(ent)
+                    break
+            except OSError:
+                continue
+        if fdno is None:
+            raise RuntimeError(f"live split: no guest_mem fd in /proc/{pid}/fd")
+        pidfd = _sys_pidfd_open(pid)
+        try:
+            memfd = _sys_pidfd_getfd(pidfd, fdno)
+        except OSError as e:
+            raise RuntimeError(
+                f"live split: pidfd_getfd(fc={pid}, fd={fdno}) failed: "
+                f"{e}") from e
+        finally:
+            os.close(pidfd)
+        st = os.fstat(memfd)
+        if st.st_size != mem_size or st.st_ino != spans[0][2]:
+            os.close(memfd)
+            raise RuntimeError(
+                f"live split: brokered memfd mismatch (size {st.st_size}, "
+                f"ino {st.st_ino}; want {mem_size}, {spans[0][2]})")
+        return memfd
+
+    @staticmethod
+    def _live_present_pages(memfd, mem_size):
+        """mincore census over a RO MAP_SHARED mapping of the brokered
+        memfd (the live walk's present set — Leg 2's diff_pages analogue;
+        read-only, so the guest's memory is untouched)."""
+        prot, flags = 1, 1            # PROT_READ, MAP_SHARED
+        page = 4096
+        addr = _libc.mmap(None, mem_size, prot, flags, memfd, 0)
+        if addr in (None, -1):
+            raise RuntimeError("live census: mmap failed")
+        try:
+            n = mem_size // page
+            vec = (_U8 * n)()
+            if _libc.mincore(ctypes.c_void_p(addr), mem_size, vec) != 0:
+                raise RuntimeError("live census: mincore failed")
+            return sum(1 for b in vec if b & 1)
+        finally:
+            _libc.munmap(ctypes.c_void_p(addr), mem_size)
+
     def _checkpoint(self, label, seq):
         if self.ckpt_fs_only:
             return self._checkpoint_fs_only(label, seq)
@@ -969,6 +1124,7 @@ class FcAgentvfsAdapter:
         # present in the Diff. FC's dirty tracking (KVM log / mincore) is
         # a superset of truly-dirty, so inheritance is content-correct.
         full = self.mem_base is None or not uffd
+        live = self._live() and uffd
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         t1 = time.perf_counter()
@@ -986,12 +1142,19 @@ class FcAgentvfsAdapter:
                 raise RuntimeError(f"block checkpoint verb failed: {resp}")
             harvest = resp.get("harvest") or {}
             harvest["verb_wall_ms"] = int((time.perf_counter() - tH) * 1e3)
+        # Leg-2 live mode: FC's API still requires mem_file_path, so the
+        # mem leg lands on a fresh throwaway under /dev/shm (never read);
+        # the split reads the brokered memfd instead and must finish
+        # INSIDE the pause for a consistent image (p46: 845 ms). The
+        # vmstate still comes from FC — it embeds DEVICE_STATE (the
+        # memory/fs pairing) and cannot be read live.
+        mem = (Path("/dev/shm") / f"live-{label}-{os.getpid()}.mem") if live \
+            else self.sandbox / f"snap-{label}.mem"
         self.fc("PUT", "/snapshot/create", {
             "snapshot_path": str(self.sandbox / f"snap-{label}.vmstate"),
-            "mem_file_path": str(self.sandbox / f"snap-{label}.mem"),
+            "mem_file_path": str(mem),
             "snapshot_type": "Full" if full else "Diff"})
         t_snap = (time.perf_counter() - t1) * 1e6
-        self.fc("PATCH", "/vm", {"state": "Resumed"})
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
@@ -1001,36 +1164,87 @@ class FcAgentvfsAdapter:
         if block_root is not None and block_root != fs_root:
             raise RuntimeError(
                 f"block checkpoint: verb root {block_root} != store ref {fs_root}")
-        mem = self.sandbox / f"snap-{label}.mem"
-        diff_pages = self._sparse_pages(mem) if not full else None
-        t2 = time.perf_counter()
-        split_cmd = [MEMSNAP, "split", "--firecracker",
-                     "--mem-file", str(mem),
-                     "--vmstate", str(self.sandbox / f"snap-{label}.vmstate"),
-                     "--store", str(self._store()),
-                     "--fs-root", fs_root]
-        if not full:
-            split_cmd += ["--incremental", "--parent-manifest", self.mem_base]
-        manifest = sh_out(split_cmd)
-        t_split = (time.perf_counter() - t2) * 1e6
+        if live:
+            # the split runs while Paused: mem_base inheritance, the
+            # manifest commit, and the present-page census all see the
+            # same frozen instant the snapshot saw.
+            memfd = self._live_memfd()
+            try:
+                t2 = time.perf_counter()
+                split_cmd = [MEMSNAP, "split", "--firecracker",
+                             "--live", "--pid", str(self.fc_proc.pid),
+                             "--memfd-fd", str(memfd),
+                             "--mem-size",
+                             str(self._machine_cfg()["mem_size_mib"]
+                                 * 1024 * 1024),
+                             "--vmstate", str(self.sandbox / f"snap-{label}.vmstate"),
+                             "--store", str(self._store()),
+                             "--fs-root", fs_root]
+                if not full:
+                    split_cmd += ["--incremental",
+                                  "--parent-manifest", self.mem_base]
+                # loud on failure (sh_out would return "" silently): a
+                # failed live split must abort the checkpoint, never hand
+                # an empty manifest to mem_base.
+                r = subprocess.run(split_cmd, pass_fds=(memfd,),
+                                   capture_output=True, text=True, check=False)
+                if r.returncode != 0 or not r.stdout.strip():
+                    raise RuntimeError(
+                        f"live memsnap split failed (rc={r.returncode}): "
+                        f"{r.stderr.strip()[:500]}")
+                manifest = r.stdout
+                t_split = (time.perf_counter() - t2) * 1e6
+                present_pages = self._live_present_pages(
+                    memfd, self._machine_cfg()["mem_size_mib"] * 1024 * 1024)
+            finally:
+                os.close(memfd)
+            self.fc("PATCH", "/vm", {"state": "Resumed"})
+            mem.unlink(missing_ok=True)   # the throwaway (never read)
+            diff_pages = None if full else present_pages
+        else:
+            diff_pages = self._sparse_pages(mem) if not full else None
+            t2 = time.perf_counter()
+            split_cmd = [MEMSNAP, "split", "--firecracker",
+                         "--mem-file", str(mem),
+                         "--vmstate", str(self.sandbox / f"snap-{label}.vmstate"),
+                         "--store", str(self._store()),
+                         "--fs-root", fs_root]
+            if not full:
+                split_cmd += ["--incremental", "--parent-manifest", self.mem_base]
+            manifest = sh_out(split_cmd)
+            t_split = (time.perf_counter() - t2) * 1e6
+            self.fc("PATCH", "/vm", {"state": "Resumed"})
         self.ckpt_root[label] = fs_root
         self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
         self.ckpt_manifest[label] = manifest.strip()
         self.mem_base = manifest.strip()   # newest memory state on this VM
-        if uffd:
+        if uffd and not live:
             # opt 3: the raw mem file is redundant once the split lands
-            # (rollback/fork ride the memserve path); kept in file mode
-            mem.unlink()
+            # (rollback/fork ride the memserve path); kept in file mode.
+            # (live mode already unlinked its throwaway above)
+            mem.unlink(missing_ok=True)
         store_bytes = int(sh_out(["du", "-sb", str(self._store())]).split()[0])
         m = {
             "verb": "checkpoint", "label": label,
-            "latency_us": int(t_snap),
-            "dump_us": int(t_split), "fs_us": int((t1 - t0) * 1e6),
+            # metric fields (perop.csv carries latency_us; the A/B compares
+            # pause-window totals and verb walls): file mode — latency_us
+            # = the FC create call, dump_us = the post-verb split, fs_us =
+            # the pause; live mode — latency_us covers the FULL pause
+            # window (create + live split, which must stay inside it),
+            # live_hash_us = the live split alone, dump_us = 0 (there is
+            # no post-verb dump leg), fs_us = the pause as before.
+            "latency_us": int(t_snap + (t_split if live else 0)),
+            "dump_us": 0 if live else int(t_split),
+            "fs_us": int((t1 - t0) * 1e6),
             "snap_type": "Full" if full else "Diff",
+            "live": live,
             "diff_pages": diff_pages,
             "status": "ok", "fs_root": fs_root, "manifest": manifest.strip(),
             "store_bytes_delta": store_bytes,
         }
+        if live:
+            m["live_hash_us"] = int(t_split)
+            m["present_pages"] = present_pages
         if harvest is not None:
             m["harvest"] = harvest
         return m

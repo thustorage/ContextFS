@@ -13,7 +13,7 @@
 //!             original sequential path). A file input advertising the
 //!             mapped-ram capability is split by the fixed-offset codec
 //!             (Phase 11 Design item 3); stdin is legacy streams only
-//!        memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>]
+//!        memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]
 //!          -> Phase 9d: split a raw Firecracker mem file (headerless guest
 //!             RAM) into the store; prints the manifest hash. --fs-root
 //!             names the paired FS tree; 'none' records an explicit
@@ -23,14 +23,14 @@
 //!             --parent-manifest's snapshot — a complete manifest, equal to
 //!             a full split of the merged memory contents; without a parent
 //!             the split degenerates to a full one (holes are zero pages).
-//!             --live (p46 spike) reads guest RAM straight from a paused
+//!             --live (p46/Leg-2) reads guest RAM straight from a paused
 //!             FC process's guest_mem memfd instead of a mem file: the fd
 //!             arrives inherited (--memfd-fd; the adapter brokered it via
 //!             pidfd_open/pidfd_getfd — siblings cannot, under yama=1),
 //!             --pid names the FC process whose /proc maps the regions
 //!             come from, --mem-size the guest RAM size; present =
 //!             mincore on this split's own RO mapping. --mem-file is not
-//!             read in this mode
+//!             given in this mode (the memfd is the page source)
 //!        memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>
 //!          -> writes the regenerated migration stream (--light: page-less,
 //!             for the Phase 9b uffd-served restore). Output format defaults
@@ -177,7 +177,7 @@ use agentvfs::{CasError, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
-         \x20      memsnap split --firecracker --mem-file <path> --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>]\n\
+         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
@@ -361,11 +361,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         }
         (false, _, _, _) => return Err(fc_bad_usage("--pid/--memfd-fd/--mem-size require --live")),
     };
-    let (mem_file, vmstate, store) = (
-        // In --live mode the file is never opened (pages come from the
-        // brokered memfd); the flag stays required as the split's
-        // canonical page-source argument.
-        mem_file.ok_or_else(|| fc_bad_usage("missing --mem-file"))?,
+    let (vmstate, store) = (
         vmstate.ok_or_else(|| fc_bad_usage("missing --vmstate"))?,
         store.ok_or_else(|| fc_bad_usage("missing --store"))?,
     );
@@ -410,8 +406,14 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         println!("{h}");
         return Ok(());
     }
-    let f = std::fs::File::open(&mem_file)
-        .map_err(|e| CasError::InvalidInput(format!("open {}: {e}", mem_file.display())))?;
+    // The file page source: present unless --live replaced it with the
+    // brokered memfd (handled above).
+    let f = match mem_file {
+        Some(p) => std::fs::File::open(&p).map_err(|e| {
+            CasError::InvalidInput(format!("open {}: {e}", p.display()))
+        })?,
+        None => return Err(fc_bad_usage("missing --mem-file (or --live for the memfd source)")),
+    };
     let mem_size = f.metadata().map_err(CasError::Io)?.len();
     let h = if incremental {
         split_firecracker_incremental(

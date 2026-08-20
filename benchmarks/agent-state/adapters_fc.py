@@ -687,7 +687,12 @@ class FcAgentvfsAdapter:
                          # Phase 34: asrbapply=0 A/Bs the compiled rollback
                          # apply helper against the driver's python apply
                          # (guest-side RBAPPLY_SPLIT lines on both paths)
-                         + (" asrbapply=0" if os.environ.get("AGENTVFS_FC_RBAPPLY") == "0" else "")})
+                         + (" asrbapply=0" if os.environ.get("AGENTVFS_FC_RBAPPLY") == "0" else "")
+                         # Phase 43: asrbdrain=0 A/Bs the guest-side drain
+                         # (the block arm's drained rollback — default ON;
+                         # AGENTVFS_FC_RBDRAIN=0 is the continuity-control
+                         # arm, reproducing the pre-drain residual)
+                         + (" asrbdrain=0" if os.environ.get("AGENTVFS_FC_RBDRAIN") == "0" else "")})
         fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
         if self._dax():
             # the FC fork's DAX window: a shared-memory BAR carved into the
@@ -1193,6 +1198,15 @@ class FcAgentvfsAdapter:
         # witness is expected; it makes the risk window enumerable in
         # verbs-detail.jsonl instead of invisible.
         open_rewound = (rep.get("delta") or {}).get("open_rewound") or []
+        # Phase 43 gate A (the drain's precondition): the block arm's
+        # control plane is mounted READ-ONLY — a non-empty witness means a
+        # guest wrote through it, the harvest-reconciliation constraint is
+        # broken, and the drain's closure proof is void. Fail loudly. The
+        # fs arm keeps the witness as evidence (the p40 boundary class).
+        if self._block() and open_rewound:
+            raise RuntimeError(
+                f"block-arm in-place rollback: open_rewound must be [] "
+                f"(RO control plane), got {open_rewound}")
         # Phase 34: a v2 pack carries the op-order section — the serial
         # manifest channel (RBCHUNK pacing + tty echo) is skipped entirely;
         # the guest applies from the pack alone.
@@ -1225,12 +1239,17 @@ class FcAgentvfsAdapter:
         os.write(self.fifo_fd,
                  f"GO {seq} {resume if resume is not None else '-'}"
                  f" lin:inplace{self._restore_n}{' rb' if rb_ready else ''}\n".encode())
-        apply_us = self._wait_rb_applied() if self._block() else 0
+        apply_us, drain = self._wait_rb_applied() if self._block() else (0, None)
         return {
             "verb": "rollback", "label": label, "inplace": True,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "tail_us": int(tail_us), "verb_us": int(t_verb),
             "apply_us": int(apply_us),
+            # Phase 43: the drain's RBDRAIN fields + the guest-measured
+            # drain cost (stop sweep + apply), when armed
+            **({"drain": drain,
+                "drain_us": int((drain["stop_ms"] + drain["apply_ms"]) * 1000)}
+               if drain else {}),
             # Phase 34 tail breakdown: the tail checkpoint's harvest stage
             # counters (copy/parse/apply; residual = commit+overhead)
             **({"tail_harvest": tail_harvest} if tail_harvest else {}),
@@ -1239,16 +1258,58 @@ class FcAgentvfsAdapter:
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
 
+    def _rbdrain_enabled(self):
+        """Phase 43: the guest-side drain — default ON on the block arm
+        (the driver arms by verb when block_sync); AGENTVFS_FC_RBDRAIN=0
+        rides asrbdrain=0 in the boot args (the continuity-control A/B).
+        Requires the compiled helper (asrbapply=0 disables both — the
+        python apply has no drain mode)."""
+        return (self._block()
+                and os.environ.get("AGENTVFS_FC_RBDRAIN") != "0"
+                and os.environ.get("AGENTVFS_FC_RBAPPLY") != "0")
+
+    @staticmethod
+    def _parse_rbdrain(line):
+        """"RBDRAIN ops=N stop_ms=… held=H orphaned=O closed=C inplace=I
+        shared=S viol=V apply_ms=…" → {field: int}."""
+        out = {}
+        for tok in line.split()[1:]:
+            k, _, v = tok.partition("=")
+            out[k] = int(v)
+        return out
+
     def _wait_rb_applied(self, timeout_s=180):
         """Honest timing endpoint: the driver's RBAPPLIED marker in
-        guest.log (counted — earlier rollbacks' markers are baseline)."""
+        guest.log (counted — earlier rollbacks' markers are baseline).
+        Phase 43: with the drain armed, the RBDRAIN line ahead of it is
+        parsed and gate B asserted (viol == 0 ∧ held == orphaned + closed —
+        the holder sweep is real and every recorded holder was orphaned or
+        closed); returns (apply_us, drain-dict|None)."""
         log = self.sandbox / "guest.log"
         have = log.read_text(errors="replace").count("RBAPPLIED")
+        have_drain = log.read_text(errors="replace").count("RBDRAIN ops=")
         t0 = time.perf_counter()
         while time.perf_counter() - t0 < timeout_s:
             time.sleep(0.05)
             if log.read_text(errors="replace").count("RBAPPLIED") > have:
-                return (time.perf_counter() - t0) * 1e6
+                apply_us = (time.perf_counter() - t0) * 1e6
+                drain = None
+                if self._rbdrain_enabled():
+                    text = log.read_text(errors="replace")
+                    lines = [l for l in text.splitlines()
+                             if l.startswith("RBDRAIN ops=")]
+                    new = lines[have_drain:]
+                    if not new:
+                        raise RuntimeError(
+                            "drain armed but no RBDRAIN line ahead of RBAPPLIED")
+                    drain = self._parse_rbdrain(new[0])
+                    if drain["viol"] != 0 or \
+                            drain["held"] != drain["orphaned"] + drain["closed"]:
+                        raise RuntimeError(f"RBDRAIN gate B failed: {drain}")
+                    if "RBDRAIN_WATCHDOG" in text:
+                        raise RuntimeError(
+                            "the drain's dead-man watchdog fired")
+                return apply_us, drain
         raise TimeoutError("RBAPPLIED never appeared in guest.log")
 
     def _rollback_file(self, label, extra):

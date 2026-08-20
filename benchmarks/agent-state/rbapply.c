@@ -29,8 +29,42 @@
 // Static-linked; baked into the fixture rootfs at /opt/agentstate/rbapply
 // by fc_fixture.sh (the driver falls back to its python apply when the
 // binary is absent — older fixtures and the fs arm unchanged).
+//
+// --drain [stop_ms] (Phase 43; spec
+// docs/superpowers/specs/2026-08-19-agentvfs-phase42-block-drain-design.md):
+// the block arm's guest-side DRAIN mode, closing the Phase 39 recorded
+// residual (kept-open-fd / MAP_SHARED resurrection) on the block arm.
+// The driver stops every userspace writer (SIGSTOP sweep) BEFORE freezing
+// the upper; this mode then runs post-thaw with every holder still
+// stopped, and changes File-op semantics from in-place O_TRUNC to INODE
+// REPLACEMENT so a kept-open fd or MAP_SHARED mapping on a rewound file is
+// orphaned onto the old inode instead of resurrecting over the rewound
+// tree:
+//   1. HOLDER SWEEP: /proc/<pid>/fd readlinks + /proc/<pid>/maps matched
+//      against the delta op path set, recording (pid, fd|map, path) — the
+//      guest-side witness; entries already suffixed " (deleted)" are
+//      flagged pre-orphaned. Self is excluded.
+//   2. REPLACE-APPLY per File op: same-dir mkstemp → write the pack
+//      content → fchmod/fchown/futimens + the lossless xattr stamp on the
+//      temp → rename(2). Atomic per file; the rewound file gets a fresh
+//      inode and fresh page-cache identity. nlink > 1 files fall back to
+//      the in-place apply with a `shared` count (hardlink groups can't be
+//      re-identified through one path — recorded residual). Symlink ops
+//      already replace; Mkdir/Delete unchanged.
+//   3. POST-APPLY VERIFICATION: every recorded holder must now resolve to
+//      " (deleted)" (orphaned) or ENOENT (closed mid-window, e.g.
+//      OOM-killed — SIGKILL wakes stopped tasks to die; tolerated). A
+//      live-path resolution is a violation, exit 2.
+//   4. Report: "RBDRAIN ops=N stop_ms=… held=H orphaned=O closed=C
+//      inplace=I shared=S viol=V apply_ms=…" ahead of the usual RBAPPLIED
+//      line. stop_ms is the driver's sweep wall (argv); apply_ms is the
+//      helper's own sweep+apply+verify wall (pre-sync — the sync tail
+//      rides RBAPPLY_SPLIT as before). Drain mode needs the v2 pack (the
+//      op section) whenever there are ops — it is the only pack the daemon
+//      assembles; an empty delta applies zero ops and reports zeros.
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -57,6 +91,15 @@ static const char *cp_prefix(void)
 {
     const char *p = getenv("RBAPPLY_CP");
     return p ? p : "/mnt/agentvfs";
+}
+
+// The holder sweep's /proc root (Phase 43): overridable ONLY for the
+// host-side synthetic-/proc tests (rbapply_test.py); the driver never
+// sets it.
+static const char *proc_root(void)
+{
+    const char *p = getenv("RBAPPLY_PROC");
+    return p ? p : "/proc";
 }
 
 static void die(const char *what, const char *path)
@@ -501,6 +544,307 @@ static void op_file_percp(const char *path, struct xpair *xa, int nxa)
     xattr_sync(path, xa, nxa, 1);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 43 drain mode: the holder sweep, the replace-apply, and the
+// post-apply orphan verification (ported from the p42 spike's
+// rbdrain-apply.c — scripts/spike/rbdrain-apply.c).
+// ---------------------------------------------------------------------------
+static int g_drain;             // --drain on argv
+static const char *g_stop_ms = "0";
+static int g_inplace, g_shared; // in-place fallbacks (shared: nlink > 1)
+
+// A failed replace must not leak its temp into the applied tree.
+static void die_tmp(const char *what, const char *tmp)
+{
+    int e = errno;
+    unlink(tmp);
+    errno = e;
+    die(what, tmp);
+}
+
+// The drain's File semantics: INODE REPLACEMENT — a full metadata-stamped
+// temp renamed over the path; atomic; the rewound file gets a fresh inode
+// and fresh page-cache identity, so every kept-open fd and every
+// MAP_SHARED mapping now points at an ORPHANED inode whose dirty pages
+// flush to nowhere visible (and the orphan keeps its full size — no
+// SIGBUS). nlink > 1 falls back to the in-place apply with a `shared`
+// count (hardlink groups can't be re-identified through one path — a
+// kept-open fd on a hardlinked file can still hole that one file:
+// recorded residual, reported openly).
+static void op_file_pack_drained(const char *path, struct pent *e)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0 && !S_ISLNK(st.st_mode) && st.st_nlink > 1) {
+        op_file_pack(path, e);
+        g_inplace++;
+        g_shared++;
+        return;
+    }
+    mkdir_parents(path);
+    // same-dir mkstemp: the rename must stay on one filesystem (the
+    // overlay's upper — an intra-dir rename is a plain upper rename).
+    char tmp[4096];
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path + strlen(path) - 1 ||
+        snprintf(tmp, sizeof tmp, "%.*s/.rbapply-tmp-XXXXXX",
+                 (int)(slash - path), path) >= (int)sizeof tmp) {
+        fprintf(stderr, "rbapply: path too long: %s\n", path);
+        exit(1);
+    }
+    int fd = mkstemp(tmp);
+    if (fd < 0)
+        die("mkstemp", tmp);
+    {
+        const uint8_t *buf = e->content;
+        size_t left = e->clen;
+        while (left) {
+            ssize_t w = write(fd, buf, left);
+            if (w < 0)
+                die_tmp("write", tmp);
+            buf += w;
+            left -= w;
+        }
+    }
+    if (fchmod(fd, e->mode))
+        die_tmp("fchmod", tmp);
+    if (fchown(fd, e->uid, e->gid))
+        die_tmp("fchown", tmp);
+    {
+        struct timespec ts[2] = {
+            { .tv_sec = e->msec, .tv_nsec = (long)e->mnsec },
+            { .tv_sec = e->msec, .tv_nsec = (long)e->mnsec },
+        };
+        if (futimens(fd, ts))
+            die_tmp("futimens", tmp);
+    }
+    if (close(fd))
+        die_tmp("close", tmp);
+    xattr_sync(tmp, e->xa, e->nxa, 1);
+    if (rename(tmp, path))
+        die_tmp("rename", tmp);
+}
+
+struct holder {
+    pid_t pid;
+    int fd;      // -1 => a maps entry
+    char *path;  // the absolute delta op path it matched
+    int pre;     // readlink/maps already said " (deleted)" at the sweep
+};
+
+static struct holder *g_holders;
+static size_t g_nholders, g_capholders;
+
+static void holder_add(pid_t pid, int fd, const char *path, int pre)
+{
+    for (size_t i = 0; i < g_nholders; i++)
+        if (g_holders[i].pid == pid && g_holders[i].fd == fd &&
+            !strcmp(g_holders[i].path, path))
+            return; // one record per (pid, fd|map, path)
+    if (g_nholders == g_capholders) {
+        g_capholders = g_capholders ? g_capholders * 2 : 16;
+        g_holders = realloc(g_holders, g_capholders * sizeof(*g_holders));
+        if (!g_holders) {
+            fprintf(stderr, "rbapply: out of memory (holders)\n");
+            exit(1);
+        }
+    }
+    g_holders[g_nholders].pid = pid;
+    g_holders[g_nholders].fd = fd;
+    g_holders[g_nholders].path = strdup(path);
+    g_holders[g_nholders].pre = pre;
+    g_nholders++;
+}
+
+// Match a readlink target / maps pathname against the op path set.
+// Returns the matched op path or NULL; *pre set when the target is
+// already " (deleted)".
+static const char *opath_match(char **opaths, uint32_t nops, const char *target,
+                               int *pre)
+{
+    size_t tl = strlen(target);
+    for (uint32_t i = 0; i < nops; i++) {
+        size_t pl = strlen(opaths[i]);
+        if (tl == pl && !strcmp(target, opaths[i])) {
+            *pre = 0;
+            return opaths[i];
+        }
+        if (tl == pl + 10 && !strncmp(target, opaths[i], pl) &&
+            !strcmp(target + pl, " (deleted)")) {
+            *pre = 1;
+            return opaths[i];
+        }
+    }
+    return NULL;
+}
+
+static void sweep_pid(char **opaths, uint32_t nops, pid_t pid)
+{
+    char p[4096];
+    // /proc/<pid>/fd readlinks
+    snprintf(p, sizeof p, "%s/%d/fd", proc_root(), pid);
+    DIR *d = opendir(p);
+    if (d) {
+        struct dirent *de;
+        char link[4096];
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.')
+                continue;
+            char *end = NULL;
+            long fdn = strtol(de->d_name, &end, 10);
+            if (!end || *end)
+                continue;
+            char fp[4096];
+            snprintf(fp, sizeof fp, "%s/%d/fd/%ld", proc_root(), pid, fdn);
+            ssize_t n = readlink(fp, link, sizeof link - 1);
+            if (n < 0)
+                continue;
+            link[n] = 0;
+            int pre = 0;
+            const char *m = opath_match(opaths, nops, link, &pre);
+            if (m)
+                holder_add(pid, (int)fdn, m, pre);
+        }
+        closedir(d);
+    }
+    // /proc/<pid>/maps pathnames
+    snprintf(p, sizeof p, "%s/%d/maps", proc_root(), pid);
+    FILE *m = fopen(p, "r");
+    if (m) {
+        char line[4608];
+        while (fgets(line, sizeof line, m)) {
+            // fields: address perms offset dev inode pathname
+            char *s = line;
+            for (int f = 0; f < 5 && s; f++) {
+                s = strchr(s, ' ');
+                if (s)
+                    while (*s == ' ')
+                        s++;
+            }
+            if (!s || *s != '/')
+                continue;
+            char *nl = strchr(s, '\n');
+            if (nl)
+                *nl = 0;
+            int pre = 0;
+            const char *mm = opath_match(opaths, nops, s, &pre);
+            if (mm)
+                holder_add(pid, -1, mm, pre);
+        }
+        fclose(m);
+    }
+}
+
+// The pre-apply holder sweep: every holder of a delta op path, while every
+// writer is stopped (the set is stable across the apply). Self excluded.
+static void holder_sweep(char **opaths, uint32_t nops)
+{
+    char pr[4096];
+    snprintf(pr, sizeof pr, "%s", proc_root());
+    DIR *d = opendir(pr);
+    if (!d)
+        die("opendir", pr);
+    pid_t self = getpid();
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        char *end = NULL;
+        long pid = strtol(de->d_name, &end, 10);
+        if (!end || *end || pid == self)
+            continue;
+        sweep_pid(opaths, nops, (pid_t)pid);
+    }
+    closedir(d);
+}
+
+// Post-apply: every recorded holder must resolve to " (deleted)" (the
+// replace-apply orphaned it) or be gone (closed mid-window — SIGKILL wakes
+// stopped tasks to die; tolerated, counted). A live-path resolution is a
+// violation: the replacement failed to orphan a recorded handle.
+static void holder_verify(long *orphaned, long *closed, long *viol)
+{
+    for (size_t i = 0; i < g_nholders; i++) {
+        struct holder *h = &g_holders[i];
+        size_t pl = strlen(h->path);
+        if (h->fd >= 0) {
+            char fp[4096], link[4096];
+            snprintf(fp, sizeof fp, "%s/%d/fd/%d", proc_root(), h->pid, h->fd);
+            ssize_t n = readlink(fp, link, sizeof link - 1);
+            if (n < 0) {
+                (*closed)++; // pid or fd gone
+                continue;
+            }
+            link[n] = 0;
+            size_t tl = strlen(link);
+            if (tl == pl + 10 && !strncmp(link, h->path, pl) &&
+                !strcmp(link + pl, " (deleted)"))
+                (*orphaned)++;
+            else
+                (*viol)++;
+        } else {
+            char mp[4096];
+            snprintf(mp, sizeof mp, "%s/%d/maps", proc_root(), h->pid);
+            FILE *m = fopen(mp, "r");
+            if (!m) {
+                (*closed)++; // pid gone
+                continue;
+            }
+            int live = 0, del = 0;
+            char line[4608];
+            while (fgets(line, sizeof line, m)) {
+                char *s = line;
+                for (int f = 0; f < 5 && s; f++) {
+                    s = strchr(s, ' ');
+                    if (s)
+                        while (*s == ' ')
+                            s++;
+                }
+                if (!s || *s != '/')
+                    continue;
+                char *nl = strchr(s, '\n');
+                if (nl)
+                    *nl = 0;
+                size_t tl = strlen(s);
+                if (tl == pl && !strcmp(s, h->path))
+                    live = 1;
+                else if (tl == pl + 10 && !strncmp(s, h->path, pl) &&
+                         !strcmp(s + pl, " (deleted)"))
+                    del = 1;
+            }
+            fclose(m);
+            if (live)
+                (*viol)++;
+            else if (del)
+                (*orphaned)++;
+            else
+                (*closed)++; // unmapped mid-window
+        }
+    }
+}
+
+// The RBDRAIN report: verification, then the line (apply_ms is the
+// helper's own sweep+apply+verify wall, pre-sync). A violation exits 2 —
+// a replacement that failed to orphan a recorded handle is a wrong-state
+// bug, never silent.
+static int drain_report(uint64_t n, int64_t t_start)
+{
+    long held = (long)g_nholders, orphaned = 0, closed = 0, viol = 0;
+    holder_verify(&orphaned, &closed, &viol);
+    struct timespec te;
+    clock_gettime(CLOCK_MONOTONIC, &te);
+    int64_t ams = (te.tv_sec * 1000 + te.tv_nsec / 1000000) - t_start;
+    printf("RBDRAIN ops=%" PRIu64 " stop_ms=%s held=%ld orphaned=%ld closed=%ld"
+           " inplace=%d shared=%d viol=%ld apply_ms=%lld\n",
+           n, g_stop_ms, held, orphaned, closed, g_inplace, g_shared, viol,
+           (long long)ams);
+    fflush(stdout);
+    if (viol) {
+        fprintf(stderr, "rbapply: %ld holder(s) still live post-apply\n", viol);
+        return 2;
+    }
+    return 0;
+}
+
 static void op_symlink(const char *path, const uint8_t *target, size_t tlen,
                        uint32_t uid, uint32_t gid, int64_t msec,
                        uint32_t mnsec, int have_mtime, struct xpair *xa,
@@ -541,9 +885,12 @@ static void apply_pack_op(struct pack *pk, uint8_t kind, const char *rel)
         fprintf(stderr, "rbapply: op %d %s has no pack entry\n", kind, rel);
         exit(1);
     }
-    if (kind == 0)
-        op_file_pack(path, e);
-    else if (kind == 1)
+    if (kind == 0) {
+        if (g_drain)
+            op_file_pack_drained(path, e);
+        else
+            op_file_pack(path, e);
+    } else if (kind == 1)
         op_symlink(path, e->content, e->clen, e->uid, e->gid,
                    e->msec, e->mnsec, 1, e->xa, e->nxa);
     else
@@ -552,11 +899,24 @@ static void apply_pack_op(struct pack *pk, uint8_t kind, const char *rel)
 }
 
 // ---------------------------------------------------------------------------
-int main(void)
+int main(int argc, char **argv)
 {
     struct timespec t0_mono;
     clock_gettime(CLOCK_MONOTONIC, &t0_mono);
     int64_t t_start = t0_mono.tv_sec * 1000 + t0_mono.tv_nsec / 1000000;
+
+    // argv: [--drain [stop_ms]] — the driver's drained-rollback mode
+    // (stop_ms is its sweep wall, carried into the RBDRAIN report).
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--drain")) {
+            g_drain = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                g_stop_ms = argv[++i];
+        } else {
+            fprintf(stderr, "rbapply: unknown argument %s\n", argv[i]);
+            return 64;
+        }
+    }
 
     // Manifest first (stdin), then the pack (if any).
     char *man = NULL;
@@ -589,11 +949,26 @@ int main(void)
     if (have_pack && pk.version == 2) {
         // v2: the pack's op section drives (stdin is empty — the adapter
         // sends no serial manifest when the pack self-describes).
+        if (g_drain) {
+            // the holder sweep, BEFORE any op applies, with every writer
+            // still stopped: /proc fd readlinks + maps matched against
+            // the absolute op path set.
+            char **opaths = xmalloc((pk.n_ops ? pk.n_ops : 1) * sizeof(char *));
+            for (uint32_t i = 0; i < pk.n_ops; i++) {
+                size_t len = strlen(pk.op_path[i]) + 2;
+                opaths[i] = xmalloc(len);
+                snprintf(opaths[i], len, "/%s", pk.op_path[i]);
+            }
+            holder_sweep(opaths, pk.n_ops);
+        }
         uint64_t n = 0;
         for (uint32_t i = 0; i < pk.n_ops; i++) {
             apply_pack_op(&pk, pk.opk[i], pk.op_path[i]);
             n++;
         }
+        int drc = 0;
+        if (g_drain)
+            drc = drain_report(n, t_start); // verification BEFORE the sync
         {
             struct timespec a, b;
             clock_gettime(CLOCK_MONOTONIC, &a);
@@ -606,7 +981,25 @@ int main(void)
         }
         printf("RBAPPLIED ops=%" PRIu64 " pack=1\n", n);
         fflush(stdout);
-        return 0;
+        return drc;
+    }
+
+    // The manifest path (empty delta or a no-v2 fallback): the drain
+    // needs the v2 op section whenever there is work — an empty delta is
+    // the only drained zero-op apply.
+    if (g_drain) {
+        uint64_t ops = 0;
+        for (char *p = man; p && *p;) {
+            if (!strncmp(p, "RB\t", 3))
+                ops++;
+            char *nl = strchr(p, '\n');
+            p = nl ? nl + 1 : NULL;
+        }
+        if (ops) {
+            fprintf(stderr,
+                    "rbapply: --drain needs the v2 pack (the op section)\n");
+            return 1;
+        }
     }
 
     uint64_t n = 0;
@@ -721,6 +1114,9 @@ int main(void)
         }
         line = next;
     }
+    int drc = 0;
+    if (g_drain)
+        drc = drain_report(n, t_start); // the zero-op drained apply reports zeros
     {
         // The guest-side split that decides the apply's next lever: op
         // apply vs the trailing sync (the upper's writeback over
@@ -736,5 +1132,5 @@ int main(void)
     }
     printf("RBAPPLIED ops=%" PRIu64 " pack=%d\n", n, have_pack);
     fflush(stdout);
-    return 0;
+    return drc;
 }

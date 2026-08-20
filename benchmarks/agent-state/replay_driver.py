@@ -48,6 +48,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -99,6 +100,15 @@ class Driver:
         # GO that follows the rollback. Ticker probes resolve their
         # expect_inplace against it.
         self._rb_inplace = False
+        # Phase 43: the guest-side DRAIN (block arm, in-place rollback) —
+        # quiesce userspace (SIGSTOP sweep) BEFORE the freeze, apply with
+        # inode replacement (rbapply --drain), then CONT. _drain_armed
+        # marks the live drain window; _drain_stopped is the CONT set;
+        # _drain_stop_ms rides the helper's RBDRAIN report.
+        self._drain_armed = False
+        self._drain_stopped = []
+        self._drain_stop_ms = 0
+        self._drain_watchdog = None
         self.log_rows = []
         self.verb_seq = 0
         self.probe_fds = {}
@@ -174,6 +184,186 @@ class Driver:
         finally:
             os.close(fd)
 
+    # ------------------------------------------------------ Phase 43 drain
+    # The guest-side drain (spec docs/superpowers/specs/2026-08-19-agentvfs-
+    # phase42-block-drain-design.md): the block arm's answer to the Phase 39
+    # recorded residual (kept-open-fd / MAP_SHARED resurrection). Key
+    # ordering: quiesce processes BEFORE freezing the fs, never the reverse
+    # — a task reaches state T only after its in-flight syscalls complete,
+    # so at FIFREEZE there are zero in-flight writes and zero blocked
+    # writers, and FITHAW releases nothing. The freeze's role narrows to
+    # the jbd2 checkpoint the host harvest needs (Phase 34), plus a
+    # tripwire. Scope: the drain rides the rollback ATVERB only;
+    # checkpoint/fork stay freeze-only (they discard nothing and must not
+    # pay a stop). On the restore path (AGENTVFS_FC_ROLLBACK=restore) the
+    # drain arms harmlessly — the stopped tasks die with the VM.
+    _DRAIN_CANCEL = "/dev/shm/drain-cancel"  # tmpfs — writable under the freeze
+
+    # The dead-man watchdog: 30 s of GUEST-LIVE time (an FC pause stops the
+    # guest clock) without the cancel file → best-effort FITHAW + CONT-all.
+    # A misfire is harmless (CONT on a running task is a no-op; FITHAW on
+    # an unfrozen sb errors and is ignored). Sleeps in-process — no shell
+    # children for the sweep to chase.
+    _DRAIN_WATCHDOG_SRC = (
+        "import os, sys, time, fcntl, signal\n"
+        "cancel = '/dev/shm/drain-cancel'\n"
+        "t0 = time.monotonic()\n"
+        "while time.monotonic() - t0 < 30.0:\n"
+        "    if os.path.exists(cancel):\n"
+        "        sys.exit(0)\n"
+        "    time.sleep(0.1)\n"
+        "try:\n"
+        "    fd = os.open('/mnt/rwupper', os.O_RDONLY | os.O_DIRECTORY)\n"
+        "    try:\n"
+        "        fcntl.ioctl(fd, 0xC0045878)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    os.close(fd)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "me = os.getpid()\n"
+        "for name in os.listdir('/proc'):\n"
+        "    if not name.isdigit():\n"
+        "        continue\n"
+        "    pid = int(name)\n"
+        "    if pid in (1, 2, me):\n"
+        "        continue\n"
+        "    try:\n"
+        "        os.kill(pid, signal.SIGCONT)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('RBDRAIN_WATCHDOG fired=1', flush=True)\n")
+
+    def _drain_enabled(self):
+        """Default ON on the block arm (wait_go arms only for verb ==
+        rollback when block_sync); asrbdrain=0 on the cmdline opts out (the
+        AGENTVFS_FC_RBDRAIN=0 A/B continuity arm — mirrors asrbapply=0).
+        Requires the compiled helper: the python apply has no drain mode,
+        so asrbapply=0 (or an absent helper) disables both."""
+        if "asrbdrain=0" in self._cmdline:
+            return False
+        return self._rb_helper_ok()
+
+    def _drain_arm_watchdog(self):
+        try:
+            os.unlink(self._DRAIN_CANCEL)
+        except OSError:
+            pass
+        self._drain_watchdog = subprocess.Popen(
+            ["setsid", "python3", "-c", self._DRAIN_WATCHDOG_SRC,
+             "agentvfs-drain-watchdog"],
+            stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+
+    def _drain_stop_all(self):
+        """The two-pass SIGSTOP sweep + the all-T wait; returns the stop
+        wall in ms. Exclusions: self (the driver), PID 1, kthreadd (2),
+        kernel threads (ppid 2), the watchdog (pid + cmdline marker).
+        ≤100 ms polls inside a 30 s budget (the p32/p41 lesson: a 10 s
+        over-sleep delays but never wedges or falsely fails); a timeout is
+        a loud failure naming the unstoppable pids (the watchdog
+        un-wedges)."""
+        t0 = time.monotonic()
+        excluded = {os.getpid(), 1, 2}
+        if self._drain_watchdog is not None:
+            excluded.add(self._drain_watchdog.pid)
+
+        def targets():
+            out = []
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid in excluded:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/stat") as fh:
+                        stat = fh.read()
+                    with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                        cmd = fh.read()
+                except OSError:
+                    continue
+                if b"agentvfs-drain-watchdog" in cmd:
+                    continue
+                rest = stat[stat.rfind(")") + 2:].split()
+                state, ppid = rest[0], int(rest[1])
+                if ppid == 2:
+                    continue
+                out.append((pid, state))
+            return out
+
+        stopped = []
+        for _pass in range(20):
+            new = 0
+            for pid, state in targets():
+                if state in ("R", "S", "D"):
+                    try:
+                        os.kill(pid, signal.SIGSTOP)
+                        stopped.append(pid)
+                        new += 1
+                    except OSError:
+                        pass
+            if not new:   # a full pass found no new unstopped pid (fork races absorbed)
+                break
+        deadline = t0 + 30.0
+        while True:
+            not_t = []
+            for pid in stopped:
+                try:
+                    with open(f"/proc/{pid}/stat") as fh:
+                        stat = fh.read()
+                except OSError:
+                    continue   # gone mid-window (OOM-kill wakes stopped tasks to die)
+                state = stat[stat.rfind(")") + 2:].split()[0]
+                if state not in ("T", "t"):
+                    not_t.append(f"{pid}:{state}")
+            if not not_t:
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"drain sweep: pids never reached T: {not_t}")
+            time.sleep(0.1)
+        self._drain_stopped = stopped
+        stop_ms = int((time.monotonic() - t0) * 1000)
+        print(f"RBDRAIN_SWEPT n={len(stopped)} stop_ms={stop_ms}", flush=True)
+        return stop_ms
+
+    def _drain_arm(self):
+        """ATVERB(rollback) on the block arm: the watchdog, then the sweep
+        (wait_go's sync+FIFREEZE follows — quiesce processes BEFORE
+        freezing the fs, never the reverse)."""
+        self._drain_arm_watchdog()
+        self._drain_armed = True
+        try:
+            self._drain_stop_ms = self._drain_stop_all()
+        except Exception:
+            self._drain_cleanup()
+            raise
+
+    def _drain_cleanup(self):
+        """CONT the sweep set (ESRCH-tolerant) + cancel the watchdog.
+        Idempotent: rides the GO rb path (post-apply) and the
+        _wait_go_serial finally — any exit from the wait must leave the
+        guest running and unfrozen (the watchdog is the 30 s backstop)."""
+        if not self._drain_armed:
+            return
+        self._drain_armed = False
+        for pid in self._drain_stopped:
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except OSError:
+                pass
+        self._drain_stopped = []
+        try:
+            Path(self._DRAIN_CANCEL).touch()
+        except OSError:
+            pass
+        wd, self._drain_watchdog = self._drain_watchdog, None
+        if wd is not None:
+            try:
+                wd.wait(timeout=5)
+            except Exception:
+                pass
+
     def wait_go(self, verb, extra):
         # Phase 25/26 block-hybrid: the block arm's checkpoint harvest reads
         # the paused VM's upper image host-side. On the guest kernel
@@ -199,12 +389,26 @@ class Driver:
         # FIFREEZE the upper sb (sync implied by freeze_super) and thaw on
         # the GO.
         if self.block_sync and verb in ("checkpoint", "fork", "rollback"):
+            # Phase 43: a rollback ATVERB arms the DRAIN first — quiesce
+            # processes BEFORE freezing the fs, never the reverse. Today's
+            # freeze-first order had a release window: writers blocked at
+            # sb_start_write during the freeze are released by FITHAW and
+            # complete between thaw and apply — onto delta files (holed by
+            # the kept-open fd) or non-delta files (an uncoverable
+            # resurrection). SIGSTOP-first empties the window by
+            # construction. checkpoint/fork stay freeze-only — they
+            # discard nothing and must not pay a stop.
+            if verb == "rollback" and self._drain_enabled():
+                self._drain_arm()
             os.sync()
             # Phase 34: then FREEZE the upper sb — the sync commits journal
             # transactions but leaves home blocks stale; the freeze forces
             # the full checkpoint the host-side harvest requires. A failure
             # is loud: a stale harvest is a wrong-state bug, never silent.
-            # Thawed on the GO (before any rollback apply).
+            # Thawed on the GO (before any rollback apply). Phase 43: with
+            # the drain armed the freeze is instant (no active writers,
+            # none blocked) and its role narrows to the jbd2 checkpoint the
+            # host harvest needs — plus a tripwire.
             self._upper_frozen_fd = self._freeze_upper()
         self.verb_seq += 1
         seq = self.verb_seq
@@ -239,8 +443,11 @@ class Driver:
         finally:
             # Any exit from the wait (GO, timeout, apply failure) must
             # leave the upper writable — a forgotten freeze wedges the
-            # guest on its next write.
+            # guest on its next write. Phase 43: and the guests' tasks
+            # CONT'd with the watchdog cancelled — a forgotten stop wedges
+            # the workload.
             self._thaw_upper()
+            self._drain_cleanup()
 
     def _wait_go_serial_loop(self, verb, seq, t0, buf):
         while True:
@@ -282,6 +489,7 @@ class Driver:
                             # apply the accumulated RBCHUNK manifest through
                             # the overlay mount BEFORE the resume jump
                             # (kernel-coherent, no VM restore envelope).
+                            was_draining = self._drain_armed
                             res["rb_ops"] = self.apply_rb_manifest(
                                 "".join(self._rb_chunks))
                             self._rb_chunks = []
@@ -293,6 +501,16 @@ class Driver:
                                   % (int((t_thawed - t_go) * 1000),
                                      int((time.monotonic() - t_thawed) * 1000)),
                                   flush=True)
+                            # Phase 43: CONT only AFTER the drained apply —
+                            # the replace-apply's orphan guarantee holds
+                            # while every recorded holder is stopped.
+                            if was_draining:
+                                t_cont = time.monotonic()
+                                self._drain_cleanup()
+                                print("RBDRAIN_SPLIT stop_ms=%d cont_ms=%d"
+                                      % (self._drain_stop_ms,
+                                         int((time.monotonic() - t_cont) * 1000)),
+                                      flush=True)
                     return res
 
     def apply_rb_manifest(self, b64):
@@ -322,10 +540,17 @@ class Driver:
         residual it exposed is the manifest's serial transport (~1.1 s of
         RBCHUNK pacing+echo at 424 ops — the manifest-over-pack lever).
         Absent helper → the python paths below, unchanged (older fixtures,
-        fs arm)."""
+        fs arm).
+
+        Phase 43: with the drain armed (block-sync rollback, helper
+        present, asrbdrain!=0) the helper runs --drain — the holder sweep,
+        the replace-apply, the RBDRAIN report. The python paths below stay
+        pre-drain (they never run drained: _drain_enabled requires the
+        helper)."""
         tsv = base64.b64decode(b64)
         if self._rb_helper_ok():
-            return self._rb_apply_helper(tsv)
+            return self._rb_apply_helper(
+                tsv, drain=self._drain_armed, stop_ms=self._drain_stop_ms)
         pack_ops = pack = None
         try:
             with open("/mnt/agentvfs/.agentvfs-rbpack", "rb") as fh:
@@ -364,12 +589,19 @@ class Driver:
             return False
         return os.path.exists(self._RB_HELPER)
 
-    def _rb_apply_helper(self, tsv):
+    def _rb_apply_helper(self, tsv, drain=False, stop_ms=0):
         """Run the compiled helper: manifest on stdin, pack read by the
         helper itself (it prints the RBAPPLIED endpoint line, re-printed
-        here verbatim so the host's watch keeps one shape)."""
-        proc = subprocess.run([self._RB_HELPER], input=tsv,
-                              capture_output=True)
+        here verbatim so the host's watch keeps one shape). Phase 43: cwd
+        is "/" (not the inherited /testbed — a stopped process cwd'd into
+        a delete-op dir sees getcwd ENOENT post-CONT, the recorded Phase
+        38 class; the apply must not pin a delta dir through its own cwd),
+        and --drain rides argv with the sweep's stop_ms — the helper then
+        prints its RBDRAIN line ahead of RBAPPLIED, both relayed here."""
+        argv = [self._RB_HELPER]
+        if drain:
+            argv += ["--drain", str(stop_ms)]
+        proc = subprocess.run(argv, input=tsv, capture_output=True, cwd="/")
         out = proc.stdout.decode(errors="replace").strip()
         err = proc.stderr.decode(errors="replace").strip()
         if proc.returncode != 0:
@@ -379,15 +611,25 @@ class Driver:
         # console so the guest.log keeps them
         if err:
             print(err, flush=True)
-        parts = out.split()
-        if (len(parts) != 3 or parts[0] != "RBAPPLIED"
-                or not parts[1].startswith("ops=")
+        lines = out.splitlines()
+        rbdrain = [l for l in lines if l.startswith("RBDRAIN ops=")]
+        rbapplied = [l for l in lines if l.startswith("RBAPPLIED ops=")]
+        if len(rbapplied) != 1:
+            raise RuntimeError(f"rbapply helper bad output: {out!r}")
+        parts = rbapplied[0].split()
+        if (len(parts) != 3 or not parts[1].startswith("ops=")
                 or parts[2] not in ("pack=0", "pack=1")):
             raise RuntimeError(f"rbapply helper bad output: {out!r}")
+        if drain and len(rbdrain) != 1:
+            raise RuntimeError(
+                f"rbapply helper: drain armed but no RBDRAIN line: {out!r}")
+        # the RBDRAIN line first (the host's gate-B parse), then the usuals
+        for line in rbdrain:
+            print(line, flush=True)
         # which apply ran must be unambiguous in the record (the python and
         # C paths print the same RBAPPLIED shape by design)
         print(f"RBAPPLY helper=1", flush=True)
-        print(out, flush=True)
+        print(rbapplied[0], flush=True)
         return int(parts[1][4:])
 
     def _rb_xsync(self, path, csv_text, follow=True):

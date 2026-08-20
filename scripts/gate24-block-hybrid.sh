@@ -78,8 +78,8 @@ rok() { echo "GATE24_PASS $1" | tee -a "$SUM"; PASS_N=$((PASS_N + 1)); }
 rbad() { echo "GATE24_FAIL $1" | tee -a "$SUM"; FAIL_N=$((FAIL_N + 1)); }
 
 [ -x "$ROOT/target/release/nydusd" ] || { echo "build the release daemon first: cargo build --release -p nydusd" >&2; exit 1; }
-[ -x "$ROOT/target/debug/memsnap" ] && [ -x "$ROOT/target/debug/store_dump" ] \
-  || { echo "build the debug tools: cargo build -p agentvfs" >&2; exit 1; }
+[ -x "$ROOT/target/release/memsnap" ] && [ -x "$ROOT/target/release/store_dump" ] \
+  || { echo "build the release tools: cargo build --release -p agentvfs" >&2; exit 1; }
 if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null || pgrep -x memsnap >/dev/null; then
   echo "leftover firecracker/nydusd/memsnap processes — kill them first" >&2
   exit 1
@@ -124,7 +124,7 @@ store_of() { python3 -c "import json; print(json.load(open('$1/run/cfg.json'))['
 cmp_trees() {  # <store_a> <store_b>
   python3 - "$1" "$2" <<'PYEOF'
 import subprocess, sys
-SD = "/home/zzh/agentvfs-public/target/debug/store_dump"
+SD = "/home/zzh/agentvfs-public/target/release/store_dump"
 def load(store):
     out = subprocess.run([SD, store, "--list"], capture_output=True, text=True).stdout
     m = {}

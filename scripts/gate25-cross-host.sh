@@ -31,7 +31,7 @@ SUM="$OUT/summary.txt"
 
 NYDUSD=$ROOT/target/release/nydusd
 FC=$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker
-STORE_DUMP=$ROOT/target/debug/store_dump
+STORE_DUMP=$ROOT/target/release/store_dump
 for b in "$NYDUSD" "$FC" "$STORE_DUMP"; do
   [ -x "$b" ] || { echo "missing $b" >&2; exit 1; }
 done

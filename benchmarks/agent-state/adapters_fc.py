@@ -109,8 +109,16 @@ NYDUSD = os.environ.get(
     # st_ino eviction + guest-mtime clobber pair — baselines-config.md §4d;
     # gate14 v13final sphinx subset 8/8 PASS on this binary).
     "/home/zzh/agentvfs-public/target/release/nydusd")
-MEMSNAP = "/home/zzh/agentvfs-public/target/debug/memsnap"
-STORE_DUMP = "/home/zzh/agentvfs-public/target/debug/store_dump"
+MEMSNAP = os.environ.get(
+    "AGENTVFS_MEMSNAP_BIN",
+    # RELEASE since 2026-08-20 (§4ad): every recorded split/dump_us baseline
+    # was a debug build — the Gate-11 S2 "parse/append-bound" verdict was a
+    # debug property; release splits the 4 GiB full-resident shape 3-6x
+    # faster with byte-identical manifests.
+    "/home/zzh/agentvfs-public/target/release/memsnap")
+STORE_DUMP = os.environ.get(
+    "AGENTVFS_STORE_DUMP_BIN",
+    "/home/zzh/agentvfs-public/target/release/store_dump")
 FIX = Path("/mnt/disk/agentstate/fc-fixture")
 
 

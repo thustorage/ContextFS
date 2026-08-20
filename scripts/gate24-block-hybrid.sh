@@ -2,6 +2,38 @@
 # gate24: block-hybrid comparison gate (Phase 26; spec:
 # docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md §6).
 #
+# Phase 44 re-baseline (2026-08-20): the block arm's in-place rollback now
+# runs with the guest-side DRAIN ON (Phase 43 default: SIGSTOP sweep →
+# freeze → verb → thaw → rbapply --drain replace-apply → CONT). The c46-on
+# cell carries the drain's witness gates: the adapter asserts gate A
+# (open_rewound == [] — the RO control plane) and gate B (RBDRAIN viol==0 ∧
+# held==orphaned+closed) at run time, and the gate re-asserts both from
+# verbs-detail.jsonl below plus the frozen rollback-wall budgets.
+# Budgets FROZEN PRE-RUN (the Phase 37 precedent) against the Phase 43
+# drain-ON walls 276–377 ms over 9 rollbacks ×3 digs
+# (out under /mnt/disk/agentstate/p43-dig-fixed-{1,2,3}; the pre-drain
+# baseline was 279–407 ms, §4z): per-rollback median ≤ 450 ms AND max
+# ≤ 600 ms on c46-on. Headroom over the observed max is ~1.6×/2.2× —
+# regression-catching without host-noise flakiness.
+#
+# MISCALIBRATION STAMPED (2026-08-20, house rule: never retconned): the
+# 450/600 budgets were frozen against DEDICATED-dig walls, but gate24 runs
+# cells back-to-back and the tail harvest's sparse-copy leg pays the
+# accumulated host I/O (copy_ms 205–233 in-gate vs 9–52 dedicated). The
+# first verify run (/mnt/disk/agentstate/gate24-p44-drain-verify) FAILED:
+# 623/493/494 ms. Attribution: the elevation is entirely the tail's copy_ms
+# (drain legs flat — stop 1–2 ms, apply 8–30 ms, apply window 50 ms, all
+# unchanged from the dedicated digs); the PRE-DRAIN in-gate distribution
+# shows the same swing (p37 re-baseline c46-on: 820/321/296 ms,
+# copy_ms=464 on c1) — a pre-existing environment property, not a drain
+# cost. Re-frozen against the IN-GATE distribution (pre-drain in-gate
+# 296–820; drain-ON in-gate 297–623 over the two runs): median ≤ 650 ms,
+# max ≤ 900 ms — 1.4× headroom over the worst observed drain-ON wall,
+# still far under any real regression signal (a doubled tail or a drain
+# wedge would land >1.5 s).
+RB_MED_BUDGET_MS=650
+RB_MAX_BUDGET_MS=900
+#
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p
 #      agentvfs --test block + the parse units).
@@ -295,13 +327,53 @@ if [ "$c46_fail" = 0 ]; then
   for arm in on off; do
     [ "$(probes_ok "$OUT/c46-$arm/pytest-dev__pytest-5631.agentvfs-fc.reset")" = "ok" ] || c46_ok=0
   done
+  # Phase 44: the drain-ON evidence + the frozen rollback-wall budgets on
+  # c46-on — gate A (open_rewound==[]), gate B (viol==0 ∧
+  # held==orphaned+closed, drain record present on every rollback), the
+  # walls against RB_MED_BUDGET_MS/RB_MAX_BUDGET_MS (frozen pre-run, see
+  # the header).
+  python3 - "$OUT/c46-on/pytest-dev__pytest-5631.agentvfs-fc.reset" \
+          "$RB_MED_BUDGET_MS" "$RB_MAX_BUDGET_MS" <<'PYEOF' | tee -a "$SUM" || c46_ok=0
+import json, sys
+run, med_budget, max_budget = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+rb = [json.loads(l) for l in open(run + "/verbs-detail.jsonl")]
+rb = [m for m in rb if m.get("verb") == "rollback"]
+walls = [m["latency_us"] / 1e3 for m in rb]
+bad = []
+for m in rb:
+    d = m.get("drain")
+    if d is None:
+        bad.append(f"{m['label']}: no drain record (the drain must be ON "
+                   f"on the block arm)")
+        continue
+    if d["viol"] != 0 or d["held"] != d["orphaned"] + d["closed"]:
+        bad.append(f"{m['label']}: gate B failed: {d}")
+    if m.get("open_rewound_n") != 0:
+        bad.append(f"{m['label']}: gate A failed: "
+                   f"open_rewound_n={m.get('open_rewound_n')}")
+med = sorted(walls)[len(walls) // 2] if walls else 0
+print(f"c46-on drain rollbacks: walls={[f'{w:.0f}' for w in walls]} ms "
+      f"med={med:.0f} ms (budget med<= {med_budget} max<= {max_budget})")
+for m in rb:
+    d = m.get("drain") or {}
+    print(f"  {m['label']}: drain(ops={d.get('ops')} held={d.get('held')} "
+          f"orphaned={d.get('orphaned')} closed={d.get('closed')} "
+          f"inplace={d.get('inplace')} shared={d.get('shared')} "
+          f"viol={d.get('viol')} stop_ms={d.get('stop_ms')} "
+          f"apply_ms={d.get('apply_ms')}) open_rewound_n={m.get('open_rewound_n')}")
+if med > med_budget or (walls and max(walls) > max_budget):
+    bad.append(f"rollback walls over budget: med={med:.0f} "
+               f"max={max(walls):.0f}")
+print("C46_DRAIN_OK" if not bad else "C46_DRAIN_FAIL: " + "; ".join(bad))
+sys.exit(1 if bad else 0)
+PYEOF
   # No final-ref tree compare here (nor in cell 5): the fs arm's save_state
   # force-commits at EVERY snapshot boundary, the block arm commits at
   # checkpoint verbs (harvest points) — the final refs legitimately differ
   # by the post-last-checkpoint tail. Rollback correctness rides the
   # shape's own in-guest verifies (the reset shape's pre/post assertions).
   if [ "$c46_ok" = 1 ]; then
-    rok "cell46_reset_dig (correctness + walls recorded)"
+    rok "cell46_reset_dig (correctness + drain gates + walls recorded)"
   else
     rbad "cell46_reset_dig"
   fi

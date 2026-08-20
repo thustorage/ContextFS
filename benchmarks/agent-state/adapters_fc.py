@@ -39,9 +39,10 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 the paused FC process's guest_mem memfd and runs
                 `memsnap split --firecracker --live --memfd-fd ...` with
                 the fd passed down, INSIDE the pause (p46 proved 845 ms,
-                and the image must be consistent). Requires the PATCHED
-                vendored FC (fc-state-only-snapshot.patch, applied at
-                build time): snapshot/create runs WITHOUT mem_file_path —
+                and the image must be consistent). Requires the vendored
+                FC at a6d4e8f7 or later (state-only snapshots, on the
+                fork's virtio-fs-device branch — gitlink-pinned):
+                snapshot/create runs WITHOUT mem_file_path —
                 a state-only create, no memory file written at all. An
                 UNPATCHED FC answers that call with an API error and the
                 adapter dies loudly (never a file-path fallback). The
@@ -1168,8 +1169,8 @@ class FcAgentvfsAdapter:
             # the missing mem_file_path. Die loudly, never fall back.
             raise RuntimeError(
                 f"live checkpoint: state-only snapshot/create failed "
-                f"(is the vendored FC patched + rebuilt? see "
-                f"benchmarks/agent-state/fc-state-only-snapshot.patch): "
+                f"(is the vendored FC rebuilt at the state-only-snapshot "
+                f"commit a6d4e8f7? cargo build in thirdparty/firecracker): "
                 f"{resp_create[:300]}")
         t_snap = (time.perf_counter() - t1) * 1e6
         self.ckpt_seq = getattr(self, "ckpt_seq", {})

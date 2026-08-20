@@ -29,7 +29,23 @@
 //! previous snapshot, so the split walks present extents
 //! (SEEK_DATA/SEEK_HOLE) instead of every page and completes the manifest
 //! by inheriting hole slots from the parent snapshot's manifest.
+//!
+//! The live split (split_firecracker_live, the p46 spike) is the no-file
+//! form: with any vhost-user device attached — always, in the agentvfs
+//! shape — Firecracker backs guest RAM with one memfd named `guest_mem`
+//! (vstate/memory.rs:memfd_backed/create_memfd, MAP_SHARED, sealed
+//! shrink/grow), whose cumulative region offsets are exactly this
+//! manifest's linear page space (memory.rs:create's running `offset`;
+//! slot p == memfd offset p*4096). The split mmaps that memfd READ-ONLY
+//! MAP_SHARED at each region's file offset and takes the present set
+//! from mincore(2) on its OWN mapping — the same page-cache residency
+//! Firecracker's own Diff fallback consults (vstate/vm.rs:
+//! mincore_bitmap). The adapter (an ancestor of both Firecracker and
+//! memsnap, the only role yama ptrace_scope=1 permits) brokers the fd
+//! with pidfd_open/pidfd_getfd and passes it down, so no Diff mem file
+//! is ever written to disk.
 
+use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
@@ -282,6 +298,37 @@ pub fn split_firecracker_incremental(
     hash_threads: usize,
     parent: Option<&Hash>,
 ) -> Result<Hash> {
+    if f.metadata().map_err(CasError::Io)?.len() < mem_size {
+        return Err(corrupt("mem file shorter than its declared size"));
+    }
+    split_present_pages(
+        mem_size,
+        vmstate,
+        fs_root,
+        store,
+        hash_threads,
+        parent,
+        |visit| walk_present_pages(f, mem_size, visit),
+    )
+}
+
+/// The shared body of the present-page splits (the incremental file walk
+/// and the p46 live memfd walk): everything but the page source —
+/// validation, parent-manifest inheritance, zero-chunk priming, the
+/// sequential/hash-pool hashing arms, the present-over-parent assembly,
+/// and commit_split. `walk` reports every present page as (slot, bytes)
+/// in slot order and returns the present-slot set; absent slots inherit
+/// `parent`'s chunk (or the zero chunk with no parent — the full split's
+/// hole read).
+fn split_present_pages(
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+    mut walk: impl FnMut(&mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<Vec<bool>>,
+) -> Result<Hash> {
     if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
         return Err(CasError::InvalidInput(format!(
             "mem file size {mem_size} is not a non-zero multiple of {PAGE_SIZE}"
@@ -289,9 +336,6 @@ pub fn split_firecracker_incremental(
     }
     if vmstate.is_empty() {
         return Err(CasError::InvalidInput("empty vmstate file".into()));
-    }
-    if f.metadata().map_err(CasError::Io)?.len() < mem_size {
-        return Err(corrupt("mem file shorter than its declared size"));
     }
 
     let parent_slots: Option<Vec<Hash>> = match parent {
@@ -322,7 +366,7 @@ pub fn split_firecracker_incremental(
     let page_count = (mem_size / PAGE_SIZE) as usize;
     let (present, walked) = if hash_threads <= 1 {
         let mut walked = vec![zero; page_count];
-        let present = walk_present_pages(f, mem_size, |slot, page| {
+        let present = walk(&mut |slot, page| {
             if page.iter().all(|b| *b == 0) {
                 walked[slot] = zero;
             } else {
@@ -345,7 +389,7 @@ pub fn split_firecracker_incremental(
             // sink's in-place writes; the pool applies slots on the writer
             // thread instead.
             let scratch: &mut [BlockManifest] = &mut [];
-            let present = walk_present_pages(f, mem_size, |slot, page| {
+            let present = walk(&mut |slot, page| {
                 if page.iter().all(|b| *b == 0) {
                     sink.zero(scratch, 0, slot)?;
                 } else {
@@ -374,6 +418,233 @@ pub fn split_firecracker_incremental(
         }
     }
     commit_split(store, mem_size, vmstate, fs_root, page_hashes)
+}
+
+// -- p46: the live (no-file) split — guest RAM read from the memfd itself ----
+
+/// One guest-RAM region of a live Firecracker's `guest_mem` memfd: the
+/// read-only mapping this split takes its pages (and their mincore
+/// residency) from. `file_off` is the region's cumulative offset inside
+/// the memfd — exactly the manifest's linear page space (slot p == memfd
+/// offset p*4096, the arithmetic of the uffd handshake and
+/// walk_present_pages alike).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveRegion {
+    pub file_off: u64,
+    pub len: u64,
+}
+
+/// How `/memfd:guest_mem (deleted)` shows in /proc/<fc-pid>/maps: one
+/// MAP_SHARED line per guest-RAM region of the single sealed memfd
+/// (vstate/memory.rs:memfd_backed → create's running file offset).
+const GUEST_MEM_MAPS_PATH: &str = "/memfd:guest_mem (deleted)";
+
+/// Parse `/proc/<pid>/maps` for the guest-RAM regions and require them to
+/// tile [0, mem_size) EXACTLY: every `/memfd:guest_mem (deleted)` line,
+/// sorted by file offset, must start where the previous ended and cover
+/// the whole declared size — nothing else is accepted, the same
+/// never-a-guess discipline as seek_extent. This holds for the agentvfs
+/// shape (a vhost-user fs device always attached → memfd-backed guest
+/// RAM); an anonymous-memory Firecracker (no vhost-user device) has no
+/// guest_mem lines at all and fails loudly here.
+pub fn parse_guest_mem_maps(pid: u32, mem_size: u64) -> Result<Vec<LiveRegion>> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).map_err(|e| {
+        CasError::InvalidInput(format!("read /proc/{pid}/maps: {e}"))
+    })?;
+    parse_guest_mem_maps_str(&maps, mem_size)
+}
+
+/// The maps-parse core over synthetic text (the unit-test seam):
+/// [(file_off, len)] for every guest_mem line, validated to tile
+/// [0, mem_size) exactly, sorted by offset.
+fn parse_guest_mem_maps_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegion>> {
+    // addr perms off dev ino pathname — the pathname column is the filter.
+    // The pathname itself contains a space ("... (deleted)"), so the line
+    // splits into at most 6 whitespace-run fields: everything past the
+    // inode is the name (splitn(6) alone would cut at each space).
+    let mut spans: Vec<(u64, u64, u64)> = Vec::new(); // (file_off, len, ino)
+    for line in maps.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[5..].join(" ") != GUEST_MEM_MAPS_PATH {
+            continue;
+        }
+        let (start, end) = cols[0]
+            .split_once('-')
+            .ok_or_else(|| corrupt(format!("unparsable maps address range {}", cols[0])))?;
+        let Ok(start) = u64::from_str_radix(start, 16) else {
+            return Err(corrupt(format!("unparsable maps start {start}")));
+        };
+        let Ok(end) = u64::from_str_radix(end, 16) else {
+            return Err(corrupt(format!("unparsable maps end {end}")));
+        };
+        let Ok(off) = u64::from_str_radix(cols[2], 16) else {
+            return Err(corrupt(format!("unparsable maps offset {}", cols[2])));
+        };
+        let Ok(ino) = cols[4].parse::<u64>() else {
+            return Err(corrupt(format!("unparsable maps inode {}", cols[4])));
+        };
+        spans.push((off, end.saturating_sub(start), ino));
+    }
+    if spans.is_empty() {
+        return Err(CasError::InvalidInput(format!(
+            "no {GUEST_MEM_MAPS_PATH} mappings in /proc maps — guest RAM is not \
+             memfd-backed (no vhost-user device attached?)"
+        )));
+    }
+    // One memfd: all lines name the same inode.
+    if spans.iter().any(|&(_, _, ino)| ino != spans[0].2) {
+        return Err(corrupt(
+            "guest_mem maps lines span more than one inode — not a single memfd",
+        ));
+    }
+    spans.sort_by_key(|&(off, _, _)| off);
+    let mut want = 0u64;
+    for &(off, len, _) in &spans {
+        if off != want || off % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
+            return Err(CasError::InvalidInput(format!(
+                "guest_mem region at file offset {off:#x} (len {len:#x}) does not \
+                 continue the tile at {want:#x} — the regions do not tile \
+                 [0, {mem_size:#x}) exactly"
+            )));
+        }
+        want += len;
+    }
+    if want != mem_size {
+        return Err(CasError::InvalidInput(format!(
+            "guest_mem regions tile {want:#x} bytes, expected the declared \
+             mem_size {mem_size:#x}"
+        )));
+    }
+    Ok(spans
+        .into_iter()
+        .map(|(off, len, _)| LiveRegion { file_off: off, len })
+        .collect())
+}
+
+/// A read-only MAP_SHARED mapping of one region of the memfd, unmapped on
+/// drop. mincore(2) reports residency only for the caller's OWN mappings,
+/// so the live split maps each region itself instead of asking about
+/// Firecracker's mapping — the page cache behind a shmem file is shared,
+/// so residency is the same set Firecracker's own Diff fallback would
+/// consult (vstate/vm.rs:mincore_bitmap).
+struct LiveMapping {
+    addr: *mut u8,
+    len: usize,
+}
+
+impl LiveMapping {
+    fn map(memfd: &File, file_off: u64, len: u64) -> Result<LiveMapping> {
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                memfd.as_raw_fd(),
+                file_off as libc::off_t,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(CasError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(LiveMapping {
+            addr: addr.cast(),
+            len: len as usize,
+        })
+    }
+
+    /// One page's bytes at `page_off` inside this mapping.
+    fn page(&self, page_off: u64) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.addr.add(page_off as usize), PAGE_SIZE as usize) }
+    }
+}
+
+impl Drop for LiveMapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.addr.cast(), self.len) };
+    }
+}
+
+/// Walk the present (mincore-resident) pages of the live memfd within
+/// `regions`, reading every present page and handing (slot, bytes) to
+/// `visit` in slot order; return the present-slot set. The RO mapping
+/// never writes, so the guest's memory content is untouched; a hole page
+/// (an unplugged slot, or one never materialized) reads as zero — same
+/// as the file walk's seek-holes. Each region's mapping is taken and
+/// dropped inside its own loop iteration — `visit` runs under the
+/// mapping's lifetime, never after it.
+fn walk_live_pages(
+    memfd: &File,
+    regions: &[LiveRegion],
+    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<Vec<bool>> {
+    let pages: usize = regions.iter().map(|r| (r.len / PAGE_SIZE) as usize).sum();
+    let mut present = vec![false; pages];
+    let mut slot_base = 0usize;
+    for region in regions {
+        let map = LiveMapping::map(memfd, region.file_off, region.len)?;
+        let n = (region.len / PAGE_SIZE) as usize;
+        let mut vec = vec![0u8; n];
+        let r = unsafe { libc::mincore(map.addr.cast(), map.len, vec.as_mut_ptr()) };
+        if r != 0 {
+            return Err(CasError::Io(std::io::Error::last_os_error()));
+        }
+        for (i, resident) in vec.iter().enumerate() {
+            if resident & 1 != 0 {
+                let slot = slot_base + i;
+                present[slot] = true;
+                visit(slot, map.page((i as u64) * PAGE_SIZE))?;
+            }
+        }
+        slot_base += n;
+    }
+    Ok(present)
+}
+
+/// The live (no-file) split, the p46 spike's page source for
+/// split_present_pages: guest RAM read directly from a paused
+/// Firecracker's `guest_mem` memfd (mmap READ-ONLY MAP_SHARED at each
+/// region's file offset; present = mincore-resident on that mapping)
+/// instead of pread of a Diff mem file Firecracker wrote to disk
+/// (present = SEEK_DATA extents). `memfd` is the brokered fd — an
+/// ancestor of both processes (the adapter) pidfd_open+pidfd_getfd'd it
+/// under yama ptrace_scope=1 and passed it down; `regions` came from
+/// parse_guest_mem_maps. Everything else — validation, inheritance,
+/// zero-collapse, commit — is the incremental split verbatim.
+///
+/// One caveat that matters for equivalence: mincore residency is the
+/// page-cache residency of the memfd, a SUPERSET of KVM's dirty bitmap
+/// (a page faulted in but not dirtied is resident-but-clean), so a live
+/// split against a parent hashes a superset of the Diff's pages. That is
+/// content-correct — same chunks or fresher ones — and identical when
+/// the live split carries no parent (the full form): absent slots read
+/// as zero, exactly the file walk's holes.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
+pub fn split_firecracker_live(
+    memfd: &File,
+    regions: &[LiveRegion],
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+) -> Result<Hash> {
+    let tiled: u64 = regions.iter().map(|r| r.len).sum();
+    if tiled != mem_size || regions.iter().any(|r| r.file_off >= mem_size) {
+        return Err(CasError::InvalidInput(format!(
+            "live regions tile {tiled:#x} bytes, expected the declared mem_size {mem_size:#x}"
+        )));
+    }
+    split_present_pages(
+        mem_size,
+        vmstate,
+        fs_root,
+        store,
+        hash_threads,
+        parent,
+        |visit| walk_live_pages(memfd, regions, visit),
+    )
 }
 
 /// Regenerate a mem file from a Firecracker manifest: `set_len` to the
@@ -412,4 +683,314 @@ pub fn join_firecracker(store: &MemStore, manifest: &Hash, out: &std::fs::File) 
         base += blk.used_length;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod live_maps_tests {
+    //! p46: parse_guest_mem_maps's tiling rule over synthetic /proc maps
+    //! text — the two-region 4 GiB agentvfs shape, and every way the tile
+    //! can break (never a guess).
+    use super::*;
+
+    /// One guest_mem maps line: VA span [va, va+len), file offset off.
+    fn mkline(va: u64, len: u64, off: u64) -> String {
+        format!(
+            "{:016x}-{:016x} rw-s {:08x} 00:05 55885        /memfd:guest_mem (deleted)\n",
+            va,
+            va + len,
+            off
+        )
+    }
+
+    /// The real 4 GiB shape: guest-physical [0,3 GiB) at memfd offset 0
+    /// and [4 GiB,5 GiB) at offset 3 GiB (the MMIO32 hole), one inode.
+    fn two_region_maps() -> String {
+        let mut s = String::new();
+        s.push_str("7f0e00000000-7f0e00001000 rw-p 00000000 00:01 4242   /usr/bin/firecracker\n");
+        s.push_str(&mkline(0x7f1000000000, 3 << 30, 0));
+        s.push_str("7f1c00000000-7f1c00002000 rw-p 00000000 00:01 4242   /usr/bin/firecracker\n");
+        s.push_str(&mkline(0x7f2000000000, 1 << 30, 3 << 30));
+        s
+    }
+
+    #[test]
+    fn parses_the_two_region_tiling() {
+        let regions = parse_guest_mem_maps_str(&two_region_maps(), 4 << 30).unwrap();
+        assert_eq!(
+            regions,
+            vec![
+                LiveRegion { file_off: 0, len: 3 << 30 },
+                LiveRegion { file_off: 3 << 30, len: 1 << 30 },
+            ]
+        );
+    }
+
+    #[test]
+    fn one_region_tiling_is_fine_too() {
+        // mem_size_mib under 3 GiB (or aarch64): a single region.
+        let s = "0000000100000000-0000000200000000 rw-s 00000000 00:05 7        /memfd:guest_mem (deleted)\n";
+        let regions = parse_guest_mem_maps_str(s, 1 << 32).unwrap();
+        assert_eq!(regions, vec![LiveRegion { file_off: 0, len: 1 << 32 }]);
+    }
+
+    #[test]
+    fn rejects_every_broken_tile() {
+        let four_gib = 4u64 << 30;
+        // no guest_mem lines at all (anonymous-memory Firecracker)
+        let anon = "7f0e00000000-7f0e00001000 rw-p 00000000 00:01 4242   /usr/bin/fc\n";
+        assert!(parse_guest_mem_maps_str(anon, four_gib).is_err());
+        // two inodes is not one memfd (replacen: only region 0's inode)
+        let two_inodes = two_region_maps().replacen(" 55885 ", " 55886 ", 1);
+        assert!(parse_guest_mem_maps_str(&two_inodes, four_gib).is_err());
+        // a gap in the tile: region 1's file offset starts past the
+        // cumulative end of region 0 (built directly — the offset column's
+        // hex also appears inside region 0's end VA, so string surgery
+        // would corrupt both).
+        let gapped = format!(
+            "{}{}",
+            mkline(0x7f1000000000, 3 << 30, 0),
+            mkline(0x7f2000000000, 1 << 30, (3 << 30) + PAGE_SIZE),
+        );
+        assert!(parse_guest_mem_maps_str(&gapped, four_gib).is_err());
+        // wrong declared size (tile covers 4 GiB, caller says 2 GiB)
+        assert!(parse_guest_mem_maps_str(&two_region_maps(), 2 << 30).is_err());
+        // unpage-aligned region length
+        let odd = format!(
+            "0000000100000000-0000000100001000 rw-s {:08x} 00:05 7        /memfd:guest_mem (deleted)\n",
+            3u64 * 1024 * 1024 * 1024 + 512
+        );
+        assert!(parse_guest_mem_maps_str(&odd, 4 * PAGE_SIZE).is_err());
+    }
+}
+
+#[cfg(test)]
+mod live_split_tests {
+    //! p46: split_firecracker_live vs the file split — a memfd built in
+    //! the FC shape (two regions, cumulative offsets, PUNCH_HOLE stretches,
+    //! FC's seals) and an IDENTICAL mem file on disk must split to
+    //! byte-identical manifests: full, incremental-unchanged, and
+    //! incremental-with-dirt. mincore residency stands in for the Diff's
+    //! dirty set: punched (never-materialized) pages are the holes.
+    use super::*;
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::FromRawFd;
+
+    const VMSTATE: &[u8] = b"p46 live-split vmstate";
+
+    fn fs_root() -> Hash {
+        crate::hash::object_hash(b"blob", b"p46-live-split-root")
+    }
+
+    /// A fresh pack-layout store root (MemStore::open requires one).
+    fn init_store(dir: &std::path::Path) {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+    }
+
+    /// A memfd in the two-region FC shape, `pages` total 4 KiB slots with
+    /// region 0 holding the first 3/4 (the scaled MMIO32-hole layout), the
+    /// given (slot, fill) pages written and the given slots punched back
+    /// out; sealed like FC's create_memfd.
+    fn fc_memfd(pages: u64, writes: &[(u64, u8)], punched: &[u64]) -> File {
+        // MFD_ALLOW_SEALING (0x2) — without it F_ADD_SEALS is EPERM; FC's
+        // MemfdOptions::allow_sealing sets the same flag.
+        const MFD_ALLOW_SEALING: u32 = 0x2;
+        let fd = unsafe {
+            libc::syscall(libc::SYS_memfd_create, c"guest_mem".as_ptr(), MFD_ALLOW_SEALING)
+        };
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: fresh fd from the syscall above, owned from here on.
+        let f = unsafe { File::from_raw_fd(fd as i32) };
+        f.set_len(pages * PAGE_SIZE).expect("memfd set_len");
+        for (slot, fill) in writes {
+            f.write_all_at(&[*fill; PAGE_SIZE as usize], slot * PAGE_SIZE)
+                .expect("memfd write");
+        }
+        for slot in punched {
+            let r = unsafe {
+                libc::fallocate(
+                    f.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    (*slot * PAGE_SIZE) as libc::off_t,
+                    PAGE_SIZE as libc::off_t,
+                )
+            };
+            assert_eq!(r, 0, "punch hole: {}", std::io::Error::last_os_error());
+        }
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, seals) };
+        assert_eq!(r, 0, "F_ADD_SEALS shrink+grow: {}", std::io::Error::last_os_error());
+        let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SEAL) };
+        assert_eq!(r, 0, "F_ADD_SEALS seal: {}", std::io::Error::last_os_error());
+        f
+    }
+
+    /// The same content as a sparse mem FILE (holes where the memfd was
+    /// punched): the incremental file split's input.
+    fn mem_file(dir: &std::path::Path, pages: u64, writes: &[(u64, u8)]) -> std::path::PathBuf {
+        let path = dir.join("mem-file");
+        let f = std::fs::File::create(&path).expect("create mem file");
+        f.set_len(pages * PAGE_SIZE).expect("file set_len");
+        for (slot, fill) in writes {
+            f.write_all_at(&[*fill; PAGE_SIZE as usize], slot * PAGE_SIZE)
+                .expect("file write");
+        }
+        path
+    }
+
+    /// The two-region decomposition the maps parse would produce for
+    /// `pages` total slots in the scaled 3:1 shape.
+    fn regions(pages: u64) -> Vec<LiveRegion> {
+        let r0 = (pages * 3 / 4) * PAGE_SIZE;
+        vec![
+            LiveRegion { file_off: 0, len: r0 },
+            LiveRegion { file_off: r0, len: pages * PAGE_SIZE - r0 },
+        ]
+    }
+
+    fn split_live(
+        dir: &std::path::Path,
+        memfd: &File,
+        pages: u64,
+        parent: Option<&Hash>,
+        threads: usize,
+    ) -> Hash {
+        let mut mem = MemStore::open(dir).expect("MemStore::open");
+        split_firecracker_live(
+            memfd,
+            &regions(pages),
+            pages * PAGE_SIZE,
+            VMSTATE,
+            fs_root(),
+            &mut mem,
+            threads,
+            parent,
+        )
+        .expect("live split")
+    }
+
+    /// The headline equivalence: the live (memfd) split and the file split
+    /// of the same content produce the IDENTICAL manifest — full form,
+    /// incremental-unchanged (must equal full), and incremental-with-dirt
+    /// (holes present in the parent, novel/dedup/zero pages present now).
+    #[test]
+    fn live_split_matches_the_file_split() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        let pages = 64u64;
+        let writes: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (31, 0x99), (63, 0xEE)];
+        let punched = vec![31u64]; // 31 written then punched: a hole again
+
+        let memfd = fc_memfd(pages, &writes, &punched);
+        // the file twin: identical content (slot 31 is a hole in both)
+        let path = mem_file(dir.path(), pages, &[(0, 0x11), (5, 0x55), (63, 0xEE)]);
+
+        // full: no parent — the live split's absent slots are zeros, the
+        // file's holes are zeros, one manifest.
+        let m_file_full = {
+            let f = std::fs::File::open(&path).expect("open mem file");
+            let mut r = std::io::BufReader::new(f);
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_firecracker_with(&mut r, pages * PAGE_SIZE, VMSTATE, fs_root(), &mut mem, 1)
+                .expect("full file split")
+        };
+        assert_eq!(
+            split_live(dir.path(), &memfd, pages, None, 1),
+            m_file_full,
+            "live full split == file full split"
+        );
+        // hash-pool width does not change it
+        assert_eq!(
+            split_live(dir.path(), &memfd, pages, None, 4),
+            m_file_full,
+            "live split: same manifest at any hash-pool width"
+        );
+
+        // incremental-unchanged: the same content against its own parent —
+        // must equal the full split byte-for-byte (every chunk dedups).
+        assert_eq!(
+            split_live(dir.path(), &memfd, pages, Some(&m_file_full), 1),
+            m_file_full,
+            "live incremental (unchanged) == full"
+        );
+
+        // incremental-with-dirt: a fresh memfd with the same base content
+        // plus novel/zero-dirtied pages — the Diff file's dirty set is the
+        // memfd's still-resident set; the two paths see the same present
+        // pages, so one manifest.
+        let dirty_writes: Vec<(u64, u8)> = vec![
+            (0, 0x11),
+            (5, 0x55),
+            (63, 0xEE),
+            (20, 0xD4), // novel page over a hole
+            (2, 0x00),  // dirtied back to zeros
+        ];
+        let memfd2 = fc_memfd(pages, &dirty_writes, &[]);
+        let dirty_file_writes: Vec<(u64, u8)> =
+            vec![(5, 0x55), (63, 0xEE), (20, 0xD4), (2, 0x00)];
+        let m_live_inc = split_live(dir.path(), &memfd2, pages, Some(&m_file_full), 1);
+        let path2 = mem_file(dir.path(), pages, &dirty_file_writes);
+        let m_file_inc = {
+            let f = std::fs::File::open(&path2).expect("open diff file");
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_firecracker_incremental(
+                &f,
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&m_file_full),
+            )
+            .expect("file incremental split")
+        };
+        assert_eq!(
+            m_live_inc, m_file_inc,
+            "live incremental (with dirt) == file incremental split"
+        );
+
+        // Slot-level sanity on the dirt arm: novel page over a hole is not
+        // its parent's (zero) entry; the zero-dirtied page IS the zero chunk.
+        let mem = MemStore::open(dir.path()).expect("reopen");
+        let im = decode_manifest(&mem.read_record(MMAN_TAG, &m_live_inc).expect("mman")).unwrap();
+        let pm = decode_manifest(&mem.read_record(MMAN_TAG, &m_file_full).expect("parent")).unwrap();
+        assert_ne!(im.blocks[0].page_hashes[20], pm.blocks[0].page_hashes[20]);
+        assert_eq!(im.blocks[0].page_hashes[2], zero_chunk_hash());
+        assert_eq!(im.blocks[0].page_hashes[31], zero_chunk_hash(), "hole stays zero");
+    }
+
+    /// A live split whose regions do not tile mem_size is a loud error,
+    /// never a mis-split (the same discipline as the maps parse).
+    #[test]
+    fn live_split_rejects_a_broken_tiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        let pages = 16u64;
+        let memfd = fc_memfd(pages, &[(1, 0x11)], &[]);
+        let mut mem = MemStore::open(dir.path()).expect("open");
+        let short = vec![LiveRegion { file_off: 0, len: 8 * PAGE_SIZE }];
+        assert!(
+            split_firecracker_live(
+                &memfd, &short, pages * PAGE_SIZE, VMSTATE, fs_root(), &mut mem, 1, None
+            )
+            .is_err(),
+            "regions not tiling mem_size must fail"
+        );
+        // and the wrong page-space parent is refused as in the file split
+        let mut mem2 = MemStore::open(dir.path()).expect("open2");
+        let bogus = crate::hash::object_hash(b"mman", b"not a snapshot");
+        assert!(
+            split_firecracker_live(
+                &memfd,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem2,
+                1,
+                Some(&bogus)
+            )
+            .is_err(),
+            "absent parent must fail"
+        );
+    }
 }

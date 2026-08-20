@@ -1056,7 +1056,15 @@ parse path; the control channel authenticates and enforces branch isolation.
   (`c*/run/cfg.json`) is a no-op — it misses the instance-directory
   level, so cell sandboxes (~23 GB each) accumulate until hand-swept;
   surfaced as an ENOSPC mid-gate24 during Phase 44 (~1.1 TB hand-swept);
-  fix deferred (minimal-diff discipline), worth a follow-up.
+  FIXED 2026-08-20: glob `c*/*/run/cfg.json` (the instance-directory
+  level) + the rm -rf guard tightened to `dirname(realpath(sandbox)) ==
+  root` (only a DIRECT child of the sandbox root can ever be swept —
+  never the root itself, never deeper, never outside it) + per-sandbox
+  sweep reporting; validated print-only against a real OUT (old glob
+  matched 0, new matches 16/16) and on a synthetic tree (root itself,
+  outside-the-root, two-levels-deep, invalid-JSON, non-`c*` all
+  correctly NOT swept); gate25's cfg.json consumer is a different,
+  already-correct guarded shape — gate24 was the only carrier.
 - **Deferred / unfunded levers** (each priced; revisit only on product need):
   - Guest page-cache elision from the RAM image — **REFUTED on economics**
     (2026-08-17 census, `scripts/spike/page-cache-census.sh` +

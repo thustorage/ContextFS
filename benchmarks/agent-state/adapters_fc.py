@@ -39,12 +39,15 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 the paused FC process's guest_mem memfd and runs
                 `memsnap split --firecracker --live --memfd-fd ...` with
                 the fd passed down, INSIDE the pause (p46 proved 845 ms,
-                and the image must be consistent). FC's API still
-                requires mem_file_path, so the Diff write lands on a
-                fresh /dev/shm throwaway (never read, deleted at resume —
-                cheaper than the NVMe write+fsync+read-back it replaces;
-                a VMM patch to skip it entirely is deferred). Present
-                pages come from a mincore census on the brokered mapping.
+                and the image must be consistent). Requires the PATCHED
+                vendored FC (fc-state-only-snapshot.patch, applied at
+                build time): snapshot/create runs WITHOUT mem_file_path —
+                a state-only create, no memory file written at all. An
+                UNPATCHED FC answers that call with an API error and the
+                adapter dies loudly (never a file-path fallback). The
+                vmstate still comes from FC — it embeds DEVICE_STATE (the
+                memory/fs pairing) and cannot be read live. Present pages
+                come from a mincore census on the brokered mapping.
                 LIVE metric fields: latency_us = the FULL pause window
                 (create + live split), live_hash_us = the live split
                 alone, dump_us = 0 (no post-verb dump leg), fs_us = the
@@ -1142,18 +1145,32 @@ class FcAgentvfsAdapter:
                 raise RuntimeError(f"block checkpoint verb failed: {resp}")
             harvest = resp.get("harvest") or {}
             harvest["verb_wall_ms"] = int((time.perf_counter() - tH) * 1e3)
-        # Leg-2 live mode: FC's API still requires mem_file_path, so the
-        # mem leg lands on a fresh throwaway under /dev/shm (never read);
-        # the split reads the brokered memfd instead and must finish
-        # INSIDE the pause for a consistent image (p46: 845 ms). The
-        # vmstate still comes from FC — it embeds DEVICE_STATE (the
-        # memory/fs pairing) and cannot be read live.
-        mem = (Path("/dev/shm") / f"live-{label}-{os.getpid()}.mem") if live \
-            else self.sandbox / f"snap-{label}.mem"
-        self.fc("PUT", "/snapshot/create", {
-            "snapshot_path": str(self.sandbox / f"snap-{label}.vmstate"),
-            "mem_file_path": str(mem),
-            "snapshot_type": "Full" if full else "Diff"})
+        # Leg-2/3 live mode: with the patched vendored FC, snapshot/create
+        # runs WITHOUT mem_file_path (STATE-ONLY — the vmstate file is the
+        # whole FC artifact; no memory file is written at all) and the
+        # memory image is the in-pause memsnap --live split off the
+        # brokered guest_mem memfd (must finish inside the pause for a
+        # consistent image; p46: 845 ms). The vmstate still comes from FC
+        # — it embeds DEVICE_STATE (the memory/fs pairing) and cannot be
+        # read live. Stock mode keeps mem_file_path exactly as before.
+        create_body = {"snapshot_path": str(self.sandbox / f"snap-{label}.vmstate")}
+        if live:
+            # state-only: snapshot_type's memory implication is ignored by
+            # the patch (kept for API shape); no mem_file_path at all.
+            create_body["snapshot_type"] = "Diff"
+        else:
+            create_body["snapshot_type"] = "Full" if full else "Diff"
+            create_body["mem_file_path"] = str(self.sandbox / f"snap-{label}.mem")
+        resp_create = self.fc("PUT", "/snapshot/create", create_body)
+        if live and resp_create.strip():
+            # the patched FC returns an empty body on success (204); a body
+            # means an error — almost certainly an UNPATCHED FC rejecting
+            # the missing mem_file_path. Die loudly, never fall back.
+            raise RuntimeError(
+                f"live checkpoint: state-only snapshot/create failed "
+                f"(is the vendored FC patched + rebuilt? see "
+                f"benchmarks/agent-state/fc-state-only-snapshot.patch): "
+                f"{resp_create[:300]}")
         t_snap = (time.perf_counter() - t1) * 1e6
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
@@ -1199,9 +1216,9 @@ class FcAgentvfsAdapter:
             finally:
                 os.close(memfd)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
-            mem.unlink(missing_ok=True)   # the throwaway (never read)
             diff_pages = None if full else present_pages
         else:
+            mem = self.sandbox / f"snap-{label}.mem"
             diff_pages = self._sparse_pages(mem) if not full else None
             t2 = time.perf_counter()
             split_cmd = [MEMSNAP, "split", "--firecracker",
@@ -1221,7 +1238,7 @@ class FcAgentvfsAdapter:
         if uffd and not live:
             # opt 3: the raw mem file is redundant once the split lands
             # (rollback/fork ride the memserve path); kept in file mode.
-            # (live mode already unlinked its throwaway above)
+            # (live mode writes no mem file at all)
             mem.unlink(missing_ok=True)
         store_bytes = int(sh_out(["du", "-sb", str(self._store())]).split()[0])
         m = {

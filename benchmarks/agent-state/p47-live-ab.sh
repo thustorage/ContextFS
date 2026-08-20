@@ -70,11 +70,15 @@ for arm in ("live", "stock"):
         det = [json.loads(l) for l in
                open(d / "verbs-detail.jsonl")] if (d / "verbs-detail.jsonl").exists() else []
         ckdet = [m for m in det if m.get("verb") == "checkpoint"]
+        assert len(ckdet) == len(ck), \
+            f"checkpoint detail/perop mismatch: {len(ckdet)} vs {len(ck)}"
         pause = [int(o["latency_us"]) for o in ck]
-        dump = [int(o["dump_us"]) for o in ck]
+        # dump_us lives in verbs-detail.jsonl, not perop.csv (harness.py:
+        # perop carries latency_us; the split rides the detail record)
+        dump = [int(m.get("dump_us", 0)) for m in ckdet]
         live_hash = [int(m["live_hash_us"]) for m in ckdet if "live_hash_us" in m]
         present = [m.get("present_pages") for m in ckdet if "present_pages" in m]
-        verb_e2e = [int(o["latency_us"]) + int(o["dump_us"]) for o in ck]
+        verb_e2e = [int(o["latency_us"]) + d for o, d in zip(ck, dump)]
         rows.append({
             "cell": f"{arm}-{i}", "wall_s": s["wall_s"],
             "rc_unexp": s["rc_validation"]["unexpected"],

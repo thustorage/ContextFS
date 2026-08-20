@@ -1,0 +1,160 @@
+# Vendored-Firecracker state-only snapshot patch (agentvfs p46/Leg-3).
+# Applies to the thirdparty/firecracker submodule at pin 03d5418
+# (branch virtio-fs-device). APPLIED AT BUILD TIME: the checked-in patch is
+# the record; after any submodule re-clone, apply it with
+#   git -C thirdparty/firecracker apply ../../benchmarks/agent-state/fc-state-only-snapshot.patch
+# and rebuild (cargo build inside thirdparty/firecracker — output lands at
+# build/cargo_target/debug/firecracker).
+# Effect: PUT /snapshot/create without mem_file_path creates a STATE-ONLY
+# snapshot (vmstate file, no memory dump). Callers passing mem_file_path
+# behave byte-identically. Precedent: benchmarks/agent-state/branchfs-patches.patch.
+diff --git a/src/firecracker/src/api_server/mod.rs b/src/firecracker/src/api_server/mod.rs
+index ecc6a7217..e7effffa1 100644
+--- a/src/firecracker/src/api_server/mod.rs
++++ b/src/firecracker/src/api_server/mod.rs
+@@ -276,7 +276,7 @@ mod tests {
+             Box::new(VmmAction::CreateSnapshot(CreateSnapshotParams {
+                 snapshot_type: SnapshotType::Diff,
+                 snapshot_path: PathBuf::new(),
+-                mem_file_path: PathBuf::new(),
++                mem_file_path: Some(PathBuf::new()),
+             })),
+             start_time_us,
+         );
+@@ -289,7 +289,7 @@ mod tests {
+             Box::new(VmmAction::CreateSnapshot(CreateSnapshotParams {
+                 snapshot_type: SnapshotType::Diff,
+                 snapshot_path: PathBuf::new(),
+-                mem_file_path: PathBuf::new(),
++                mem_file_path: Some(PathBuf::new()),
+             })),
+             start_time_us,
+         );
+diff --git a/src/firecracker/src/api_server/request/snapshot.rs b/src/firecracker/src/api_server/request/snapshot.rs
+index e6640ac33..28e0f6e91 100644
+--- a/src/firecracker/src/api_server/request/snapshot.rs
++++ b/src/firecracker/src/api_server/request/snapshot.rs
+@@ -146,7 +146,7 @@ mod tests {
+         let expected_config = CreateSnapshotParams {
+             snapshot_type: SnapshotType::Diff,
+             snapshot_path: PathBuf::from("foo"),
+-            mem_file_path: PathBuf::from("bar"),
++            mem_file_path: Some(PathBuf::from("bar")),
+         };
+         assert_eq!(
+             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+@@ -160,7 +160,22 @@ mod tests {
+         let expected_config = CreateSnapshotParams {
+             snapshot_type: SnapshotType::Full,
+             snapshot_path: PathBuf::from("foo"),
+-            mem_file_path: PathBuf::from("bar"),
++            mem_file_path: Some(PathBuf::from("bar")),
++        };
++        assert_eq!(
++            vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
++            VmmAction::CreateSnapshot(expected_config)
++        );
++
++        // State-only create: no mem_file_path at all.
++        let body = r#"{
++            "snapshot_path": "foo",
++            "snapshot_type": "Diff"
++        }"#;
++        let expected_config = CreateSnapshotParams {
++            snapshot_type: SnapshotType::Diff,
++            snapshot_path: PathBuf::from("foo"),
++            mem_file_path: None,
+         };
+         assert_eq!(
+             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+diff --git a/src/firecracker/swagger/firecracker.yaml b/src/firecracker/swagger/firecracker.yaml
+index 8b0265e8c..2865aac8a 100644
+--- a/src/firecracker/swagger/firecracker.yaml
++++ b/src/firecracker/swagger/firecracker.yaml
+@@ -1687,12 +1687,14 @@ definitions:
+   SnapshotCreateParams:
+     type: object
+     required:
+-      - mem_file_path
+       - snapshot_path
+     properties:
+       mem_file_path:
+         type: string
+-        description: Path to the file that will contain the guest memory.
++        description: >
++          Path to the file that will contain the guest memory. Optional:
++          when absent, the snapshot is state-only (no memory dump; the
++          memory image is taken externally off the live guest_mem memfd).
+       snapshot_path:
+         type: string
+         description: Path to the file that will contain the microVM state.
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 0e6b064c7..b03c0c13a 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -184,7 +184,17 @@ pub fn create_snapshot(
+             "snapshot requires KVM".into(),
+         ))
+     })?;
+-    kvm_vm.snapshot_memory_to_file(&params.mem_file_path, params.snapshot_type)?;
++    // State-only snapshot: no mem_file_path means no memory dump at all —
++    // the vmstate file is the whole snapshot, memory being read by an
++    // external consumer off the live guest_mem memfd instead (agentvfs
++    // live split). The dirty state is left unconsumed: with
++    // track_dirty_pages=false (the mincore Diff regime) there is no
++    // bitmap to reset — reset_dirty is a no-op — and with tracking on,
++    // bits accumulate into the next memory-bearing Diff (a superset, so
++    // content-correct). mark_virtio_queue_memory_dirty below still runs.
++    if let Some(mem_file_path) = &params.mem_file_path {
++        kvm_vm.snapshot_memory_to_file(mem_file_path, params.snapshot_type)?;
++    }
+ 
+     // We need to mark queues as dirty again for all activated devices. The reason we
+     // do it here is that we don't mark pages as dirty during runtime
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 015f8cf95..cbbb86882 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -1268,7 +1268,7 @@ mod tests {
+             CreateSnapshotParams {
+                 snapshot_type: SnapshotType::Full,
+                 snapshot_path: PathBuf::new(),
+-                mem_file_path: PathBuf::new(),
++                mem_file_path: Some(PathBuf::new()),
+             },
+         )));
+         #[cfg(target_arch = "x86_64")]
+diff --git a/src/vmm/src/vmm_config/snapshot.rs b/src/vmm/src/vmm_config/snapshot.rs
+index 4f312f88f..773380062 100644
+--- a/src/vmm/src/vmm_config/snapshot.rs
++++ b/src/vmm/src/vmm_config/snapshot.rs
+@@ -43,8 +43,14 @@ pub struct CreateSnapshotParams {
+     pub snapshot_type: SnapshotType,
+     /// Path to the file that will contain the microVM state.
+     pub snapshot_path: PathBuf,
+-    /// Path to the file that will contain the guest memory.
+-    pub mem_file_path: PathBuf,
++    /// Path to the file that will contain the guest memory. When absent,
++    /// the snapshot is STATE-ONLY: no guest memory is dumped at all (the
++    /// memory image is taken by an external reader off the live memfd —
++    /// the agentvfs live-split flow). `snapshot_type`'s memory
++    /// implication is meaningless in that case (kept for API
++    /// compatibility); loading such a snapshot still needs a memory
++    /// backend from somewhere (File or Uffd), supplied by the loader.
++    pub mem_file_path: Option<PathBuf>,
+ }
+ 
+ /// Allows for changing the mapping between tap devices and host devices
+diff --git a/src/vmm/tests/integration_tests.rs b/src/vmm/tests/integration_tests.rs
+index 7936a0a08..c5f47bfe6 100644
+--- a/src/vmm/tests/integration_tests.rs
++++ b/src/vmm/tests/integration_tests.rs
+@@ -247,7 +247,7 @@ fn verify_create_snapshot(
+     let snapshot_params = CreateSnapshotParams {
+         snapshot_type,
+         snapshot_path: snapshot_file.as_path().to_path_buf(),
+-        mem_file_path: memory_file.as_path().to_path_buf(),
++        mem_file_path: Some(memory_file.as_path().to_path_buf()),
+     };
+ 
+     controller

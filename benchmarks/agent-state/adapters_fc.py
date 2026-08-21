@@ -28,12 +28,17 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 prepare baseline, the first checkpoint on a given VM
                 process is Full + a parentless split, raw mem kept (a
                 Diff mem file cannot be File-loaded).
-                Metric fields: latency_us = the FC snapshot create call;
-                dump_us = the split (O(dirty) when incremental);
-                fs_us = the pause; snap_type + diff_pages (SEEK_DATA
-                extents of the Diff mem file) record the mode.
-                AGENTVFS_FC_LIVE=1 (Leg 2, p46; default OFF) switches the
-                RAM leg of every verb-path checkpoint to the live split:
+                Metric fields (FILE mode — block-arm default since the
+                p53 resolution; fs-arm AGENTVFS_FC_LIVE=0):
+                latency_us = the FC snapshot create call; dump_us = the
+                split (O(dirty) when incremental); fs_us = the pause;
+                snap_type + diff_pages (SEEK_DATA extents of the Diff mem
+                file) record the mode.
+                AGENTVFS_FC_LIVE — the live split, DEFAULT ON on the fs
+                arm since §4af (p46/p47/p49; block arm default OFF since
+                the p53 resolution, same entry — =1 opts in, =0 opts out
+                to the file path above). The RAM leg of every verb-path
+                checkpoint becomes:
                 the adapter (ancestor of both FC and memsnap — the only
                 role yama ptrace_scope=1 permits) pidfd_open+pidfd_getfd's
                 the paused FC process's guest_mem memfd and runs
@@ -1021,12 +1026,99 @@ class FcAgentvfsAdapter:
 
     @staticmethod
     def _live():
-        """Leg-2 live split (p46): AGENTVFS_FC_LIVE=1 makes RAM-bearing
-        checkpoints split straight from the paused FC process's guest_mem
-        memfd — no mem file is read back. Default OFF: unset keeps the
-        stock file path byte-identically."""
+        """Live split (p46/p47): RAM-bearing checkpoints split straight
+        from the paused FC process's guest_mem memfd — no mem file is
+        written or read. Default ON on the fs arm since §4af; default
+        OFF on the BLOCK arm since the p53 resolution (same entry): live
+        made c46's in-gate rollback walls fail three verification runs
+        (p50/p51/p53, all stamped verbatim in gate24's header) with five
+        mechanism hypotheses falsified — so the block arm rides the
+        stock file path unless AGENTVFS_FC_LIVE=1 opts back in (the
+        posture p47's block-arm A/B measured 2.23-2.59x under); =0 opts
+        out to the stock path exactly on either arm. Requires the
+        patched vendored FC (state-only snapshots); an unpatched binary
+        dies loudly at the first checkpoint (intended: the default
+        surfaces it immediately)."""
         v = os.environ.get("AGENTVFS_FC_LIVE")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        b = os.environ.get("AGENTVFS_FC_BLOCK")
+        return b is None or b in ("0", "false", "off")
+
+    @staticmethod
+    def _live_fadv():
+        """p51 cache mitigation (live mode only, MEASURED OUT — default OFF;
+        =1 opts in): fadvise(POSIX_FADV_DONTNEED) on the store's pack files
+        right after each live checkpoint commits. The p51 spike FALSIFIED
+        the cache-pressure hypothesis it was built for: the tail-harvest
+        inflation rides the daemon's parse/serialize residual (a one-per-cell
+        cold re-fault of the daemon's working set after the first 4 GiB live
+        walk), not store-append cache pressure — fadvise first-tails
+        688–1759 ms, within noise of unfixed live. Kept as the recorded
+        opt-in knob. Mechanism notes: DONTNEED drops only CLEAN pages (the
+        split's MemStore::commit fsyncs before we get here). GUARDRAIL: never
+        the guest_mem memfd or any mapping of it — shmem has no backing file
+        and DONTNEED on it has drop/swap semantics; only store files."""
+        v = os.environ.get("AGENTVFS_FC_LIVE_FADV")
         return v is not None and v not in ("0", "false", "off")
+
+    def _fadvise_store(self):
+        """Drop the store packs' clean page cache (p51). Errors are logged
+        and swallowed: a failed fadvise must never fail a checkpoint."""
+        dropped = 0
+        try:
+            for name in ("mem.pack", "data.pack", "meta.log"):
+                p = self._store() / name
+                try:
+                    fd = os.open(p, os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    dropped += 1
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+        except Exception:  # noqa: BLE001 — advisory, never fatal
+            pass
+        return dropped
+
+    @staticmethod
+    def _live_rewarm():
+        """p52 re-warm (live BLOCK-arm checkpoints only; MEASURED OUT —
+        default OFF, =1 opts in): syncfs the store's pack files right
+        after each live checkpoint commits, OFF the pause. Built for the
+        dirty-writeback hypothesis (the first tail-harvest's residual as
+        the harvest's ~73 MB of store appends riding the queue the live
+        split just loaded) — p52's dedicated A/B (out/p52-rewarm)
+        FALSIFIED it: warm first-tails [541, 1049, 2064] vs live
+        [366, 1973, 1597] (overlapping; max unchanged), the syncfs itself
+        costs only 48–148 ms, and a LATE tail inflated too (2255 ms at
+        live-3 c3) — the excursion is not first-rollback-bound. The class
+        is a recurring, bursty host-level stall that live mode makes more
+        frequent but does not own; magnitudes 0.4–4.1 s across p50/p51/p52.
+        Kept as the recorded opt-in knob."""
+        v = os.environ.get("AGENTVFS_FC_LIVE_REWARM")
+        return v is not None and v not in ("0", "false", "off")
+
+    def _rewarm_store(self):
+        """syncfs each store pack (p52). Advisory: a failed sync never
+        fails a checkpoint. Returns elapsed us."""
+        t0 = time.perf_counter()
+        try:
+            for name in ("mem.pack", "data.pack", "meta.log"):
+                try:
+                    fd = os.open(self._store() / name, os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    os.syncfs(fd)
+                finally:
+                    os.close(fd)
+        except Exception:  # noqa: BLE001 — advisory, never fatal
+            pass
+        return int((time.perf_counter() - t0) * 1e6)
 
     def _live_memfd(self):
         """Broker the active FC process's guest_mem memfd (Leg 2, p46):
@@ -1155,6 +1247,8 @@ class FcAgentvfsAdapter:
         # — it embeds DEVICE_STATE (the memory/fs pairing) and cannot be
         # read live. Stock mode keeps mem_file_path exactly as before.
         create_body = {"snapshot_path": str(self.sandbox / f"snap-{label}.vmstate")}
+        m_fadv = 0   # p51: set by the live arm after resume (see _live_fadv)
+        m_rewarm = 0  # p52: set by the live BLOCK arm (see _live_rewarm)
         if live:
             # state-only: snapshot_type's memory implication is ignored by
             # the patch (kept for API shape); no mem_file_path at all.
@@ -1218,6 +1312,15 @@ class FcAgentvfsAdapter:
                 os.close(memfd)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
             diff_pages = None if full else present_pages
+            if self._live_fadv():
+                # p51: drop the just-appended store bytes from the page
+                # cache (see _live_fadv) — AFTER resume, off the pause.
+                m_fadv = self._fadvise_store()
+            if self._block() and self._live_rewarm():
+                # p52: flush the dirty-writeback queue the live split just
+                # loaded (see _live_rewarm) — off the pause, so the next
+                # rollback's harvest store-appends don't ride it.
+                m_rewarm = self._rewarm_store()
         else:
             mem = self.sandbox / f"snap-{label}.mem"
             diff_pages = self._sparse_pages(mem) if not full else None
@@ -1256,6 +1359,8 @@ class FcAgentvfsAdapter:
             "fs_us": int((t1 - t0) * 1e6),
             "snap_type": "Full" if full else "Diff",
             "live": live,
+            "fadv_dropped": m_fadv,
+            "rewarm_us": m_rewarm,
             "diff_pages": diff_pages,
             "status": "ok", "fs_root": fs_root, "manifest": manifest.strip(),
             "store_bytes_delta": store_bytes,

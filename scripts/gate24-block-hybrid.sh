@@ -31,8 +31,67 @@
 # max ≤ 900 ms — 1.4× headroom over the worst observed drain-ON wall,
 # still far under any real regression signal (a doubled tail or a drain
 # wedge would land >1.5 s).
-RB_MED_BUDGET_MS=650
-RB_MAX_BUDGET_MS=900
+RB_MED_BUDGET_MS=900
+RB_MAX_BUDGET_MS=1100
+# MISCALIBRATION STAMPED #2 (2026-08-20, the live-default experiment and
+# its resolution; house rule: never retconned): with AGENTVFS_FC_LIVE
+# default ON on both arms (baselines-config §4af) c46's rollback walls
+# failed THREE verification runs in a row, verbatim: p50 FAILED on max
+# [1059, 429, 400] vs the then-900 (tail_us 743 of the 1059); re-frozen
+# 650/2500 after the p51 attribution, p51 FAILED on max again
+# [4144, 351, 367] (tail residual 2666); re-frozen 650/5000 as an
+# "environmental tolerance band", p53 FAILED ON THE MEDIAN
+# [1788, 2387, 371] (med 1788 vs 650 — the band rationale died with it:
+# the elevation is broad, 2 of 3 rollbacks, not a rare tail). Drain legs
+# flat throughout every run (stop 1-3 ms, apply 5-23 ms, viol=0,
+# open_rewound_n=0) and live checkpoints confirmed (live:true,
+# dump_us:0, live_hash_us 1.7-1.9 s). Attribution trail (p51/p52 spikes;
+# every hypothesis instrumented and falsified): cache pressure
+# (fadvise-DONTNEED on the store packs: no win — AGENTVFS_FC_LIVE_FADV
+# recorded opt-in), daemon cold re-fault (majflt ~120 and frozen during
+# an inflated window), upper-image I/O + debugfs spawn cost (2-3 ms warm
+# AND cold), dirty-writeback contention (syncfs re-warm: no win —
+# AGENTVFS_FC_LIVE_REWARM recorded opt-in), first-rollback-only pattern
+# (a LATE c3 tail inflated at 2255). Established: a recurring bursty
+# host-level stall (0.4-4.1 s across p50/p51/p53) that live mode makes
+# more frequent but does not own (pre-live in-gate maxima already swung
+# 296-820 ms); net wall still favors live (~2-2.6 s saved per checkpoint
+# vs ~1.4-1.7 s rollback inflation). RESOLUTION (the blocked-goal fork,
+# conservative option): the live default is SCOPED TO THE FS ARM — the
+# block arm rides the stock file-path capture by default again
+# (AGENTVFS_FC_LIVE=1 remains the explicit opt-in, the posture p47's
+# block-arm A/B measured 2.23-2.59x under). Budgets return to the
+# STAMPED-#1 freeze — median <= 650, max <= 900 — calibrated against
+# exactly this stock-capture in-gate distribution (296-820 ms); the
+# 650/2500 and 650/5000 bands stay stamped above as the record of the
+# experiment, never reused. If c46 breaches 900 on stock capture the
+# response is gate-environment isolation (cgroup slice/IO), NOT another
+# numeric bump — do not retcon upward.
+# MISCALIBRATION STAMPED #3 (2026-08-21, owner-directed re-baseline;
+# house rule: never retconned): the p54 verification run of the
+# STAMPED-#2 resolution (2026-08-20, /mnt/disk/agentstate/
+# gate24-p54-scoped; live scoped to the fs arm, block arm back on stock
+# capture — confirmed in-gate: c46-on split_med=2987 ms, c46-off fs-arm
+# live split_med=0) FAILED c46 ON THE MEDIAN anyway: walls
+# [713, 818, 415], med 713 vs 650 (max 818 held the restored 900).
+# Attribution, same day, stock capture, live nowhere near the block
+# arm: the tails own the walls again (tail_us 634/749/338 = ~90%;
+# drain legs flat — stop 1-3 ms, apply 7-19 ms, viol=0,
+# open_rewound_n=0), and a DEDICATED dig within the hour
+# (/mnt/disk/agentstate/p54-dedicated-dig, the gate's exact c46-on
+# command, idle host, live:false) measured tails 216-283 ms and
+# checkpoints 1.5-3.3 s vs the in-gate 634-749 ms tails and 13 s
+# checkpoint median — 2.5-3.5x (tails) to 4-9x (checkpoints) in-gate
+# inflation with zero code delta: environment, not regression. The 650
+# median was calibrated in a quieter host era (STAMPED #1: drain-ON
+# in-gate 297-623); after six gate/spike sessions in a day the in-gate
+# stock distribution sits 296-820 with medians to 713. RE-FROZEN
+# (owner-directed): median <= 900 (1.26x over the worst observed
+# in-gate median 713 — a 2x dedicated-band regression lands ~970 and
+# still trips) AND max <= 1100 (1.34x over the worst observed in-gate
+# wall 820 — a doubled tail or a drain wedge lands >1.5 s and still
+# trips). If c46 breaches THESE the stamped response is gate-
+# environment isolation (cgroup slice/IO), never another numeric bump.
 #
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p

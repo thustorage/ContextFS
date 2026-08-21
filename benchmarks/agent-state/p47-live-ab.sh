@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # p47 — LIVE-SPLIT A/B (Leg 2 of the p46 live-memfd spike; the evidence leg).
 #
-# AGENTVFS_FC_LIVE=1 vs unset (stock), agentvfs-fc adapter, RESET dig,
+# AGENTVFS_FC_LIVE=1 vs =0 (stock), agentvfs-fc adapter, RESET dig,
 # instance pytest-dev__pytest-5631, 3+3 interleaved (the §4f single-run-noise
 # rule). The reset shape is the strongest functional oracle for the
 # incremental-with-parent question: its rollbacks do uffd-restores FROM
@@ -53,7 +53,13 @@ run_cell() { # <arm: live|stock> <i>
   local -a cmd=(python3 harness.py --adapter agentvfs-fc \
       --instance pytest-dev__pytest-5631 --shape reset --out-dir "$OUT/$arm-$i")
   [ "$ARM" = block ] && cmd=(env AGENTVFS_FC_BLOCK=1 "${cmd[@]}")
-  [ "$arm" = live ] && cmd=(env AGENTVFS_FC_LIVE=1 "${cmd[@]}")
+  # §4af: live is the adapter DEFAULT now — the arms pin BOTH sides so
+  # the A/B stays an A/B regardless of the default
+  if [ "$arm" = live ]; then
+    cmd=(env AGENTVFS_FC_LIVE=1 "${cmd[@]}")
+  else
+    cmd=(env AGENTVFS_FC_LIVE=0 "${cmd[@]}")
+  fi
   "${cmd[@]}"
 }
 

@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md); p56 (pre-fault stale-safe live capture) landed 2026-08-21 — the p49 oracle's prefault arm reads FRESH where live and stock read STALE; A/B regression PASS 6/6 + cost run 6/6 (baselines-config §4ag)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -1290,7 +1290,7 @@ Owner direction, six points, in one spec
 (`docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md`;
 one capture variable per gate run, the c46-saga house rule):
 
-1. **Pre-fault port closing the p49 stale-inherit hole [spec'd, p56]** —
+1. **Pre-fault port closing the p49 stale-inherit hole [landed 2026-08-21, p56]** —
    port `KVM_PRE_FAULT_MEMORY` from the kvcache-ai FC fork (`dcb1186c`,
    clone `/tmp/kvc-fc`) into `thirdparty/firecracker` (virtio-fs-device @
    `a6d4e8f7`, adapt — the target is v1.16.0-dev, not a cherry-pick); wire
@@ -1383,7 +1383,7 @@ spike (boot / staleness envelope)                 [done]
 -> block-drain spike (42)                         [done — stop-first quiesce + replacement apply closes the Phase 39 class spike-side on the block arm; p42 3/3 fixed PASS + 1/1 off PASS-DEMO; production wiring is Phases 43-44]
 -> block-drain production wiring (43)             [done — rbapply --drain + driver stop-first sequencing + adapter gates A/B, default-ON block arm; 14/14 cells; block digs 26/26 x3 drain-ON (280-371 ms, in-band) + fs 26/26 + off control; zero src diff]
 -> block-drain gate: gate24 re-baseline (44)      [done — PASS 6/6 x2 drain-ON; budgets 650/900 re-frozen with the miscalibration stamped (verify-run FAIL kept, never retconned); p42 in the battery; 446/446 + clippy; zero src diff]
--> pre-fault stale-safe live capture (56)           [spec'd 2026-08-21 — port KVM_PRE_FAULT_MEMORY in-pause; p49 oracle arm must flip STALE-PROVEN]
+-> pre-fault stale-safe live capture (56)           [done 2026-08-21 — oracle ARM4 FRESH vs live/stock STALE; A/B 6/6 + cost 6/6; gate abstains on 2.7 GiB scopes; p56b swap-evidence gate owner-directed]
 -> block-arm async harvest (57)                     [spec'd 2026-08-21 — freeze-copy in-verb, land post-verb; CAPTURED→LANDED watermark]
 -> isolated gate + block-arm live re-baseline (58)  [spec'd 2026-08-21 — cgroup scope isolation; flip criteria; never another numeric bump]
 ```

@@ -58,7 +58,20 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 (create + live split), live_hash_us = the live split
                 alone, dump_us = 0 (no post-verb dump leg), fs_us = the
                 pause, present_pages = the mincore census, diff_pages =
-                present_pages for Diffs. Any broker failure dies loudly —
+                present_pages for Diffs. p56 AGENTVFS_FC_LIVE_PREFAULT
+                (default OFF, live Diffs only) adds an in-pause pre-fault
+                leg between create and the split — `memsnap
+                prefault-plan` (the safe absent set: mincore-absent ∩
+                pagemap-swapped, GPA-translated, size-gated) then
+                PUT /vm/pre-fault-memory on the patched FC
+                (KVM_PRE_FAULT_MEMORY); the split's own mincore walk is
+                the re-walk. Closes the p49 stale-inherit hole (absent
+                slots inherit stale parent chunk bytes). Any failure —
+                absent capability, unpatched binary, tripped size gate —
+                records prefault_skipped and proceeds with today's
+                capture (never die, never silent); prefault_us rides
+                inside latency_us, prefault_ranges / prefault_pages /
+                prefault_skipped ride the verb record. Any broker failure dies loudly —
                 never a silent file-path fallback. The prepare-time
                 baseline Full (_baseline_full) stays file-based: it is
                 off the verb path, so the tmpfs saving does not matter
@@ -1120,6 +1133,97 @@ class FcAgentvfsAdapter:
             pass
         return int((time.perf_counter() - t0) * 1e6)
 
+    @staticmethod
+    def _live_prefault():
+        """p56 in-pause pre-fault (live Diffs only; default OFF, =1 opts
+        in — the LIVE_FADV/REWARM opt-in family): close the p49
+        stale-inherit hole. A guest page re-dirtied then swapped out
+        before the pause is mincore-absent at the split, and absent slots
+        inherit the parent manifest's chunk hash — the child silently
+        carries STALE parent bytes. With the knob on, the live checkpoint
+        runs `memsnap prefault-plan` (the safe absent set: mincore-absent
+        ∩ pagemap-swapped, memfd-offset→GPA translated, size-gated) and
+        asks the patched FC to fault it resident via
+        PUT /vm/pre-fault-memory (KVM_PRE_FAULT_MEMORY) BETWEEN the
+        state-only create and the split; the split's own walk_live_pages
+        mincore is then the re-walk. NOT to be confused with the §10
+        guest-side AGENTVFS_FC_PREFAULT (asprefault) knob — different
+        layer, different lever."""
+        v = os.environ.get("AGENTVFS_FC_LIVE_PREFAULT")
+        return v is not None and v not in ("0", "false", "off")
+
+    def _prefault_live(self, memfd):
+        """p56: run the pre-fault leg (see _live_prefault). Census
+        (`memsnap prefault-plan`, diagnostics on stderr) →, when the plan
+        names any range, PUT /vm/pre-fault-memory on the same curl
+        channel snapshot/create uses. The census runs as the ADAPTER's
+        child = FC's SIBLING: under yama=1 it can neither pidfd_getfd the
+        memfd nor open /proc/<pid>/pagemap, so the adapter brokers BOTH —
+        the memfd already brokered by _live_memfd, the pagemap opened
+        here (the ancestor may) — passing them with pass_fds, the same
+        brokering shape the live split itself uses. NEVER raises — the
+        §4af operating-bound posture: a tripped size gate or failed
+        census (plan exit != 0), an absent KVM capability or FC built
+        before the pre-fault patch (the API answers with the Error
+        envelope instead of the empty 204) — recorded in
+        prefault_skipped, the capture proceeds exactly as today. Loud,
+        never die, never silent. Returns the verb-record fields;
+        prefault_us spans census + PUT."""
+        t0 = time.perf_counter()
+        ranges = []
+        skipped = None
+        pagemap = None
+        try:
+            pagemap = os.open(f"/proc/{self.fc_proc.pid}/pagemap",
+                              os.O_RDONLY)
+            r = subprocess.run(
+                [MEMSNAP, "prefault-plan", "--firecracker",
+                 "--pid", str(self.fc_proc.pid),
+                 "--memfd-fd", str(memfd),
+                 "--mem-size",
+                 str(self._machine_cfg()["mem_size_mib"] * 1024 * 1024),
+                 "--pagemap-fd", str(pagemap),
+                 # the parent union: the p56 measured divergence — EPT-
+                 # dirtied pages reclaim to a CLEAN FC-PTE unmap (no bit
+                 # 62), so the parent's non-zero chunks must scope them.
+                 # Only reached when mem_base exists (the not-full guard
+                 # at the call site).
+                 "--parent-manifest", self.mem_base,
+                 "--store", str(self._store())],
+                pass_fds=(memfd, pagemap),
+                capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                # nonzero = the size gate tripped or the census failed —
+                # the loud-fallback contract (current behavior continues)
+                skipped = f"plan-exit-{r.returncode}: {r.stderr.strip()[:200]}"
+            else:
+                try:
+                    ranges = json.loads(r.stdout).get("ranges") or []
+                except ValueError:
+                    skipped = f"plan-not-json: {r.stdout.strip()[:200]}"
+        except Exception as e:  # noqa: BLE001 — never fail a checkpoint
+            skipped = f"plan-failed: {e}"
+        finally:
+            if pagemap is not None:
+                try:
+                    os.close(pagemap)
+                except OSError:
+                    pass
+        if skipped is None and ranges:
+            resp = self.fc("PUT", "/vm/pre-fault-memory",
+                           {"ranges": ranges})
+            if resp.strip():
+                # 204 is empty on success; ANY body is the Error envelope
+                # — CapabilityMissing, NotGuestRam, or the unknown path on
+                # an unpatched binary. Loud, then continue with the split.
+                skipped = f"api-error: {resp.strip()[:200]}"
+        return {
+            "prefault_us": int((time.perf_counter() - t0) * 1e6),
+            "prefault_ranges": len(ranges),
+            "prefault_pages": sum(x.get("size", 0) for x in ranges) // 4096,
+            "prefault_skipped": skipped,
+        }
+
     def _live_memfd(self):
         """Broker the active FC process's guest_mem memfd (Leg 2, p46):
         parse /proc/<fc-pid>/maps for the guest_mem regions (the tiling
@@ -1249,6 +1353,7 @@ class FcAgentvfsAdapter:
         create_body = {"snapshot_path": str(self.sandbox / f"snap-{label}.vmstate")}
         m_fadv = 0   # p51: set by the live arm after resume (see _live_fadv)
         m_rewarm = 0  # p52: set by the live BLOCK arm (see _live_rewarm)
+        m_pf = None   # p56: set by the live arm IN-pause (see _prefault_live)
         if live:
             # state-only: snapshot_type's memory implication is ignored by
             # the patch (kept for API shape); no mem_file_path at all.
@@ -1282,6 +1387,13 @@ class FcAgentvfsAdapter:
             # same frozen instant the snapshot saw.
             memfd = self._live_memfd()
             try:
+                if self._live_prefault() and not full:
+                    # p56: pre-fault the safe absent set BEFORE the split —
+                    # the split's own walk_live_pages mincore is then the
+                    # re-walk (faulted pages hash fresh; the swapped page is
+                    # gone). Parentless fulls skip: no parent manifest → no
+                    # inheritance → no staleness to fix (see _prefault_live).
+                    m_pf = self._prefault_live(memfd)
                 t2 = time.perf_counter()
                 split_cmd = [MEMSNAP, "split", "--firecracker",
                              "--live", "--pid", str(self.fc_proc.pid),
@@ -1354,7 +1466,11 @@ class FcAgentvfsAdapter:
             # window (create + live split, which must stay inside it),
             # live_hash_us = the live split alone, dump_us = 0 (there is
             # no post-verb dump leg), fs_us = the pause as before.
-            "latency_us": int(t_snap + (t_split if live else 0)),
+            # p56: the pre-fault leg runs inside the pause (between create
+            # and the split) — its cost belongs in the window
+            "latency_us": int(t_snap + (t_split
+                                        + (m_pf["prefault_us"] if m_pf else 0)
+                                        if live else 0)),
             "dump_us": 0 if live else int(t_split),
             "fs_us": int((t1 - t0) * 1e6),
             "snap_type": "Full" if full else "Diff",
@@ -1368,6 +1484,11 @@ class FcAgentvfsAdapter:
         if live:
             m["live_hash_us"] = int(t_split)
             m["present_pages"] = present_pages
+            if m_pf is not None:
+                # p56: the pre-fault leg's fields — present only when the
+                # knob armed the leg, so the default-off A/B arms' records
+                # stay byte-identical
+                m.update(m_pf)
         if harvest is not None:
             m["harvest"] = harvest
         return m

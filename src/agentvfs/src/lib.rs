@@ -18,6 +18,7 @@ pub mod inode_table;
 pub mod memsnap;
 pub mod memsnap_fc;
 pub mod memsnap_mapped;
+pub mod memsnap_prefault;
 pub mod memserve;
 pub mod memserve_fc;
 pub mod object_store;

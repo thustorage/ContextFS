@@ -29,6 +29,13 @@ Protocol (fs arm, 4 GiB agentvfs-shape VM, patched FC a6d4e8f7):
                    --incremental --parent M0` → M1_live   (must NOT fault S)
        ARM2 stock: FC Diff create (mem file, mincore fallback) + file
                    incremental split → M1_stock            (the twin)
+       ARM4 prefault (p56): the fix itself — `memsnap prefault-plan`
+                   (safe absent set, size-gated) → PUT /vm/pre-fault-memory
+                   → S re-verifies PRESENT → live incremental split →
+                   M1_prefault (must be FRESH). AFTER ARM2 so both STALE
+                   references capture the pristine absent-S instant;
+                   BEFORE ARM3 — the pread faults S in, voiding the
+                   reproduction.
        ARM3 pread: fix emulation — build a mem file by preading EVERY
                    slot off the memfd (a swapped slot faults in WITH ITS
                    CORRECT CONTENT; a shmem hole reads zeros without
@@ -211,6 +218,16 @@ def slot_vaddr(slot, spans):
         if off <= off_target < off + ln:
             return vbase + (off_target - off)
     raise AssertionError(f"slot {slot} outside the tiling")
+
+
+def slot_gpa(slot):
+    """memfd-offset slot → guest-physical address for this spike's x86_64
+    two-region shape (MEM_MIB 4096: region 0 = GPA [0, 3 GiB) at memfd
+    offset 0, region 1 = GPA [4 GiB, 5 GiB) at offset 3 GiB — the
+    arch_memory_regions rule; the [3 GiB, 4 GiB) MMIO32 hole sits between).
+    The prefault API speaks GPAs; the census slots are memfd offsets."""
+    off = slot * PAGE
+    return off if off < 3 * 1024 ** 3 else off + 1024 ** 3
 
 
 class Hog:
@@ -660,6 +677,98 @@ def main():
         r = note("after-ARM2-stock-split")
         results["stock_S_mincore_after_dump"] = r["S_mincore"]
 
+        # ARM4 prefault (p56): the fix itself, still on the SAME paused
+        # instant — `memsnap prefault-plan` (the safe absent set:
+        # mincore-absent ∩ pagemap-swapped, offset→GPA translated,
+        # size-gated) → PUT /vm/pre-fault-memory → S must re-verify
+        # PRESENT → the live incremental split. Runs AFTER ARM2 (ARM1/ARM2
+        # must capture the pristine absent-S instant for their STALE
+        # references) and BEFORE ARM3 (the pread faults S in — after it
+        # the reproduction is void). A missing prefault-plan subcommand or
+        # an API error body (FC built before the pre-fault patch /
+        # capability absent) SKIPS the arm loudly — the reference arms
+        # still run and report.
+        t = time.perf_counter()
+        # the census runs as this spike's child = FC's SIBLING: under
+        # yama=1 it can neither pidfd_getfd the memfd nor open
+        # /proc/<pid>/pagemap — broker BOTH with pass_fds, the same shape
+        # the split arms use for the memfd (the pagemap fd is the
+        # oracle's own, opened by the ancestor at Pagemap.__init__).
+        # --parent-manifest arms the parent-chunk-non-zero union (p56's
+        # measured divergence: the EPT-dirtied S is pagemap-UNMAPPED, no
+        # bit 62 — the parent's non-zero chunk for S is what names it).
+        plan = subprocess.run(
+            [str(MEMSNAP), "prefault-plan", "--firecracker",
+             "--pid", str(fc.pid),
+             "--memfd-fd", str(memfd),
+             "--mem-size", str(MEM_SIZE),
+             "--pagemap-fd", str(pm.fd),
+             "--parent-manifest", M0, "--store", str(store)],
+            pass_fds=(memfd, pm.fd),
+            capture_output=True, text=True)
+        t_pf_plan = time.perf_counter() - t
+        t_pf_put = t_pf_split = 0.0
+        pf_ranges = []
+        pf_skip = None
+        if plan.returncode != 0:
+            pf_skip = f"plan-exit-{plan.returncode}: {plan.stderr.strip()[:200]}"
+        else:
+            try:
+                pf_ranges = json.loads(plan.stdout).get("ranges") or []
+            except ValueError:
+                pf_skip = f"plan-not-json: {plan.stdout.strip()[:200]}"
+        S_gpa = slot_gpa(S_slot)
+        if pf_skip is None and not any(
+                r.get("gpa", 0) <= S_gpa < r.get("gpa", 0) + r.get("size", 0)
+                for r in pf_ranges):
+            # the census MUST name S (absent set ⊇ {S}) — a miss means the
+            # reproduction is already void (something faulted S) or the
+            # plan's scope diverges; either way, honest void, not a run.
+            pf_skip = (f"plan-ranges-miss-S: {len(pf_ranges)} ranges, "
+                       f"S gpa {S_gpa:#x} not covered (S mincore="
+                       f"{pm.mcore(S_slot)})")
+        if pf_skip is None:
+            t = time.perf_counter()
+            resp = fcapi("PUT", "/vm/pre-fault-memory", {"ranges": pf_ranges})
+            t_pf_put = time.perf_counter() - t
+            if resp.strip():
+                # 204 is empty; ANY body is the Error envelope — unknown
+                # path (FC pre-patch), CapabilityMissing, NotGuestRam…
+                pf_skip = f"api-error: {resp.strip()[:200]}"
+        M1_prefault = None
+        pf_after_put = None
+        if pf_skip is None:
+            r = note("after-ARM4-put")
+            pf_after_put = r["S_mincore"]
+            if not pf_after_put:
+                # the PUT returned 204 but S stayed absent — the split runs
+                # anyway: an honest STALE verdict here refutes the fix,
+                # which is exactly what the oracle is for.
+                log("ARM4 WARNING: S still mincore-absent after the "
+                    "pre-fault PUT — the split runs as honest refutation")
+            # the split reuses s1.vmstate (ARM1's create): same paused
+            # instant, the device state did not change between arms.
+            t = time.perf_counter()
+            M1_prefault = run_split(
+                ["split", "--firecracker", "--live",
+                 "--pid", str(fc.pid), "--memfd-fd", str(memfd),
+                 "--mem-size", str(MEM_SIZE),
+                 "--vmstate", str(out / "s1.vmstate"),
+                 "--store", str(store), "--fs-root", "none",
+                 "--incremental", "--parent-manifest", M0],
+                pass_fds=(memfd,))
+            t_pf_split = time.perf_counter() - t
+            note("after-ARM4-prefault-split")
+        results["prefault_arm"] = {
+            "skip": pf_skip,
+            "plan_exit": plan.returncode,
+            "ranges": len(pf_ranges),
+            "pages": sum(r.get("size", 0) for r in pf_ranges) // PAGE,
+            "S_mincore_after_put": pf_after_put,
+        }
+        if pf_skip is not None:
+            log(f"ARM4 prefault SKIPPED: {pf_skip}")
+
         # ARM3 pread-fix emulation: pread EVERY slot off the memfd into a
         # sparse mem file (swapped slots fault in WITH CORRECT CONTENT;
         # shmem holes read zeros without instantiating), then the stock
@@ -689,13 +798,18 @@ def main():
             "live_split_s": round(t_live, 3),
             "stock_create_s": round(t_stock_create, 3),
             "stock_split_s": round(t_stock_split, 3),
+            "pf_plan_s": round(t_pf_plan, 3),
+            "pf_put_s": round(t_pf_put, 3),
+            "pf_split_s": round(t_pf_split, 3),
             "pread_build_s": round(t_pread_build, 3),
             "pread_split_s": round(t_pread_split, 3),
             "pread_nonzero_pages": nonzero,
         }
         log(f"walls: live {t_live:.2f}s | stock create {t_stock_create:.2f}s "
-            f"+ split {t_stock_split:.2f}s | pread build {t_pread_build:.2f}s "
-            f"({nonzero} non-zero pages) + split {t_pread_split:.2f}s")
+            f"+ split {t_stock_split:.2f}s | prefault plan {t_pf_plan:.2f}s "
+            f"+ put {t_pf_put:.2f}s + split {t_pf_split:.2f}s | pread build "
+            f"{t_pread_build:.2f}s ({nonzero} non-zero pages) + split "
+            f"{t_pread_split:.2f}s")
 
         fcapi("PATCH", "/vm", {"state": "Resumed"})
 
@@ -713,6 +827,9 @@ def main():
 
         results["M1_live"] = verdict("join-M1-live.mem", M1_live, B, A)
         results["M1_stock"] = verdict("join-M1-stock.mem", M1_stock, B, A)
+        if M1_prefault is not None:
+            results["M1_prefault"] = verdict("join-M1-prefault.mem",
+                                             M1_prefault, B, A)
         results["M1_pread"] = verdict("join-M1-pread.mem", M1_pread, B, A)
 
         # the triangle: the live memory held B all along
@@ -732,6 +849,9 @@ def main():
         results["verdict"] = {
             "live": results["M1_live"]["S_verdict"],
             "stock": results["M1_stock"]["S_verdict"],
+            "prefault_fix": (results["M1_prefault"]["S_verdict"]
+                             if M1_prefault is not None else
+                             f"SKIPPED({results['prefault_arm']['skip']})"),
             "pread_fix": results["M1_pread"]["S_verdict"],
         }
         pm.close()

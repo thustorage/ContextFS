@@ -31,6 +31,23 @@
 //!             come from, --mem-size the guest RAM size; present =
 //!             mincore on this split's own RO mapping. --mem-file is not
 //!             given in this mode (the memfd is the page source)
+//!        memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--parent-manifest <hex> --store <dir>]
+//!          -> Phase 56: the pre-fault census over a PAUSED FC process —
+//!             the safe pre-fault set for the stale-safe live split:
+//!             mincore-absent ∩ pagemap-bit-62-swapped (pages the split
+//!             would miss that hold real guest dirt in swap), translated
+//!             memfd-offset→GPA (the 3–4 GiB MMIO32 hole skipped) and
+//!             coalesced. Prints EXACTLY {"ranges":[{"gpa":<int>,
+//!             "size":<int>},...]} on stdout (empty set = {"ranges":[]});
+//!             diagnostics on stderr only. --memfd-fd/--mem-size are the
+//!             live split's broker flags (the adapter pidfd-brokered the
+//!             memfd); --pagemap-fd <n> is the same brokering for
+//!             /proc/<fc-pid>/pagemap — required when memsnap runs as a
+//!             sibling of FC (yama=1 denies it PTRACE_MODE_READ; the
+//!             adapter, FC's ancestor, can). The size gate
+//!             AGENTVFS_PREFAULT_MAX_MIB (default 256) is a loud nonzero
+//!             exit when exceeded, never a silent empty plan; a parentless
+//!             live split has nothing to inherit and needs no plan at all.
 //!        memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>
 //!          -> writes the regenerated migration stream (--light: page-less,
 //!             for the Phase 9b uffd-served restore). Output format defaults
@@ -163,8 +180,11 @@ use agentvfs::memsnap::{
     split_stream_with, CurlSource, Manifest, Thint, MMAN_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{
-    join_firecracker, parse_guest_mem_maps, split_firecracker_incremental,
+    join_firecracker, parse_guest_mem_maps, parse_guest_mem_maps_va, split_firecracker_incremental,
     split_firecracker_live, split_firecracker_with,
+};
+use agentvfs::memsnap_prefault::{
+    prefault_census, prefault_max_bytes_from_env, PREFAULT_MAX_MIB_ENV,
 };
 use agentvfs::memsnap_mapped::{
     join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
@@ -178,6 +198,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
          \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
+         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
@@ -430,6 +451,131 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         split_firecracker_with(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store, threads)?
     };
     println!("{h}");
+    Ok(())
+}
+
+/// Phase 56 prefault-plan: flag pairs in any order. All three live flags
+/// are the split's own (--pid/--memfd-fd/--mem-size); --pagemap-fd adds
+/// the adapter-brokered /proc/<fc-pid>/pagemap fd for the sibling case
+/// (yama=1 denies a sibling PTRACE_MODE_READ on FC — the ancestor
+/// brokers). --parent-manifest + --store supply the split's parent for
+/// the parent-chunk-non-zero union (the measured-divergence fallback —
+/// see the module header); omitted for a parentless full, where bit-62
+/// alone scopes. FC MUST be paused: the census photographs the pause
+/// instant the pre-fault runs against (a running VM's residency is a
+/// moving target and the plan would be stale by construction).
+fn prefault_plan_cmd(args: &[String]) -> Result<()> {
+    let (mut pid, mut memfd_fd, mut mem_size, mut pagemap_fd) = (None, None, None, None);
+    let (mut parent_hex, mut store_dir) = (None, None);
+    let mut i = 3; // args[1] = "prefault-plan", args[2] = "--firecracker"
+    while i < args.len() {
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1)
+                .ok_or_else(|| fc_bad_usage("flag missing its value"))
+        };
+        match args[i].as_str() {
+            "--pid" => {
+                pid = Some(val(i)?.parse().map_err(|_| fc_bad_usage("--pid: not a number"))?);
+                i += 2;
+            }
+            "--memfd-fd" => {
+                memfd_fd =
+                    Some(val(i)?.parse().map_err(|_| fc_bad_usage("--memfd-fd: not a number"))?);
+                i += 2;
+            }
+            "--mem-size" => {
+                mem_size =
+                    Some(val(i)?.parse().map_err(|_| fc_bad_usage("--mem-size: not a number"))?);
+                i += 2;
+            }
+            "--pagemap-fd" => {
+                pagemap_fd = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--pagemap-fd: not a number"))?,
+                );
+                i += 2;
+            }
+            "--parent-manifest" => {
+                parent_hex = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--store" => {
+                store_dir = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let pid = pid.ok_or_else(|| fc_bad_usage("missing --pid <fc-pid>"))?;
+    let fd = memfd_fd.ok_or_else(|| fc_bad_usage("missing --memfd-fd <n>"))?;
+    let mem_size = mem_size.ok_or_else(|| fc_bad_usage("missing --mem-size <bytes>"))?;
+    if pid == 0 || fd < 0 || mem_size == 0 || mem_size % PAGE_SIZE != 0 {
+        return Err(fc_bad_usage("--pid/--memfd-fd/--mem-size out of range"));
+    }
+    // The parent union: read the parent manifest's one block of per-slot
+    // chunk hashes (read-only; MemStore::open's layout guard applies).
+    let parent = match (&parent_hex, &store_dir) {
+        (None, None) => None,
+        (Some(hex), Some(dir)) => {
+            let ph = hex_to_hash_strict(hex)
+                .ok_or_else(|| fc_bad_usage("--parent-manifest: invalid hash hex"))?;
+            let store = MemStore::open(dir)?;
+            let pm = decode_manifest(&store.read_record(MMAN_TAG, &ph)?)
+                .map_err(|e| fc_bad_usage(&format!("--parent-manifest: {e}")))?;
+            if pm.blocks.len() != 1 {
+                return Err(fc_bad_usage(
+                    "--parent-manifest: expected the firecracker single-block shape",
+                ));
+            }
+            Some(pm.blocks.into_iter().next().expect("len checked").page_hashes)
+        }
+        _ => {
+            return Err(fc_bad_usage(
+                "--parent-manifest and --store come together (both, or neither)",
+            ))
+        }
+    };
+    let max_bytes = prefault_max_bytes_from_env()?;
+    // The census never faults a page (mincore + pagemap only), so it can
+    // run before the pause without moving residency — but the adapter
+    // runs it in-pause by design (the photographed instant is the one
+    // the pre-fault and the split's re-walk see).
+    let spans = parse_guest_mem_maps_va(pid, mem_size)?;
+    // SAFETY: both fds arrive inherited from the adapter (pidfd_getfd),
+    // owned from here on. pagemap falls back to the direct path for the
+    // ancestor case; a masked-bits pagemap is caught loudly in the
+    // census, not silently here.
+    let memfd = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+    let pagemap = match pagemap_fd {
+        Some(p) if p >= 0 => unsafe {
+            <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(p)
+        },
+        _ => std::fs::File::open(format!("/proc/{pid}/pagemap")).map_err(|e| {
+            fc_bad_usage(&format!(
+                "open /proc/{pid}/pagemap: {e} — a sibling cannot read it under yama=1; \
+                 have the adapter broker it and pass --pagemap-fd"
+            ))
+        })?,
+    };
+    let census = prefault_census(&pagemap, &memfd, &spans, mem_size, max_bytes, parent.as_deref())?;
+    let s = &census.stats;
+    eprintln!(
+        "PREFAULT-PLAN regions={} present(mincore)={} absent(mincore)={} \
+         present(pagemap)={} swapped(pagemap)={} scoped={} of-which-parent={} \
+         ranges={} bytes={} gate={}MiB ({PREFAULT_MAX_MIB_ENV})",
+        spans.len(),
+        s.mincore_present_pages,
+        s.mincore_absent_pages,
+        s.pagemap_present_pages,
+        s.pagemap_swapped_pages,
+        s.scoped_pages,
+        s.parent_residual_pages,
+        s.ranges,
+        s.bytes,
+        max_bytes / (1 << 20),
+    );
+    println!("{}", serde_json::to_string(&census.plan).map_err(|e| CasError::Io(e.into()))?);
     Ok(())
 }
 
@@ -1688,6 +1834,9 @@ fn main() -> ExitCode {
     }
     let result = match args[1].as_str() {
         "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
+        "prefault-plan" if args.len() > 2 && args[2] == "--firecracker" => {
+            prefault_plan_cmd(&args)
+        }
         "join" if args.len() > 2 && args[2] == "--firecracker" => fc_join_cmd(&args),
         "split" => split_cmd(&args),
         "join" => join_cmd(&args),

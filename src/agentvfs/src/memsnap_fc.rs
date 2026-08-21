@@ -434,6 +434,18 @@ pub struct LiveRegion {
     pub len: u64,
 }
 
+/// One guest-RAM region as Firecracker ITSELF maps it: the region plus
+/// the FC process's mapping base. The p56 pre-fault census
+/// (`memsnap_prefault`) reads `/proc/<pid>/pagemap` at FC's own VAs —
+/// the PTE view belongs to the process that owns the guest memory; this
+/// process's fresh mappings carry no PTEs to read — so the VA column of
+/// the same maps lines is load-bearing there (the split path ignores it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveRegionVa {
+    pub region: LiveRegion,
+    pub vbase: u64,
+}
+
 /// How `/memfd:guest_mem (deleted)` shows in /proc/<fc-pid>/maps: one
 /// MAP_SHARED line per guest-RAM region of the single sealed memfd
 /// (vstate/memory.rs:memfd_backed → create's running file offset).
@@ -455,14 +467,15 @@ pub fn parse_guest_mem_maps(pid: u32, mem_size: u64) -> Result<Vec<LiveRegion>> 
 }
 
 /// The maps-parse core over synthetic text (the unit-test seam):
-/// [(file_off, len)] for every guest_mem line, validated to tile
-/// [0, mem_size) exactly, sorted by offset.
-fn parse_guest_mem_maps_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegion>> {
+/// [(file_off, len, ino, vbase)] for every guest_mem line, validated to
+/// tile [0, mem_size) exactly, sorted by offset — the plain parse drops
+/// the VA, the VA parse keeps it.
+fn parse_guest_mem_spans_str(maps: &str, mem_size: u64) -> Result<Vec<(u64, u64, u64, u64)>> {
     // addr perms off dev ino pathname — the pathname column is the filter.
     // The pathname itself contains a space ("... (deleted)"), so the line
     // splits into at most 6 whitespace-run fields: everything past the
     // inode is the name (splitn(6) alone would cut at each space).
-    let mut spans: Vec<(u64, u64, u64)> = Vec::new(); // (file_off, len, ino)
+    let mut spans: Vec<(u64, u64, u64, u64)> = Vec::new(); // (file_off, len, ino, vbase)
     for line in maps.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 6 || cols[5..].join(" ") != GUEST_MEM_MAPS_PATH {
@@ -483,7 +496,7 @@ fn parse_guest_mem_maps_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegion>
         let Ok(ino) = cols[4].parse::<u64>() else {
             return Err(corrupt(format!("unparsable maps inode {}", cols[4])));
         };
-        spans.push((off, end.saturating_sub(start), ino));
+        spans.push((off, end.saturating_sub(start), ino, start));
     }
     if spans.is_empty() {
         return Err(CasError::InvalidInput(format!(
@@ -492,14 +505,14 @@ fn parse_guest_mem_maps_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegion>
         )));
     }
     // One memfd: all lines name the same inode.
-    if spans.iter().any(|&(_, _, ino)| ino != spans[0].2) {
+    if spans.iter().any(|&(_, _, ino, _)| ino != spans[0].2) {
         return Err(corrupt(
             "guest_mem maps lines span more than one inode — not a single memfd",
         ));
     }
-    spans.sort_by_key(|&(off, _, _)| off);
+    spans.sort_by_key(|&(off, _, _, _)| off);
     let mut want = 0u64;
-    for &(off, len, _) in &spans {
+    for &(off, len, _, _) in &spans {
         if off != want || off % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
             return Err(CasError::InvalidInput(format!(
                 "guest_mem region at file offset {off:#x} (len {len:#x}) does not \
@@ -515,10 +528,43 @@ fn parse_guest_mem_maps_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegion>
              mem_size {mem_size:#x}"
         )));
     }
-    Ok(spans
+    Ok(spans)
+}
+
+/// The spans core mapped to the split's region form: [(file_off, len)],
+/// tiling validated.
+fn parse_guest_mem_maps_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegion>> {
+    Ok(parse_guest_mem_spans_str(maps, mem_size)?
         .into_iter()
-        .map(|(off, len, _)| LiveRegion { file_off: off, len })
+        .map(|(off, len, _, _)| LiveRegion {
+            file_off: off,
+            len,
+        })
         .collect())
+}
+
+/// The spans core mapped to the census's VA-keeping form (the
+/// unit-test seam behind parse_guest_mem_maps_va).
+fn parse_guest_mem_maps_va_str(maps: &str, mem_size: u64) -> Result<Vec<LiveRegionVa>> {
+    Ok(parse_guest_mem_spans_str(maps, mem_size)?
+        .into_iter()
+        .map(|(off, len, _, vbase)| LiveRegionVa {
+            region: LiveRegion {
+                file_off: off,
+                len,
+            },
+            vbase,
+        })
+        .collect())
+}
+
+/// parse_guest_mem_maps plus the FC-side mapping base of every region —
+/// the p56 pre-fault census form (pagemap walks FC's VAs).
+pub fn parse_guest_mem_maps_va(pid: u32, mem_size: u64) -> Result<Vec<LiveRegionVa>> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).map_err(|e| {
+        CasError::InvalidInput(format!("read /proc/{pid}/maps: {e}"))
+    })?;
+    parse_guest_mem_maps_va_str(&maps, mem_size)
 }
 
 /// A read-only MAP_SHARED mapping of one region of the memfd, unmapped on
@@ -563,6 +609,23 @@ impl Drop for LiveMapping {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.addr.cast(), self.len) };
     }
+}
+
+/// The per-region mincore residency vector (one byte per page, bit 0 =
+/// resident), via a private RO MAP_SHARED mapping of the memfd — the
+/// same page-cache view walk_live_pages takes the split's present set
+/// from. pub(crate) so the p56 pre-fault census (memsnap_prefault)
+/// computes the split's miss set with the IDENTICAL view: absent for the
+/// census and absent for the split can never drift apart.
+pub(crate) fn mincore_region(memfd: &File, region: &LiveRegion) -> Result<Vec<u8>> {
+    let map = LiveMapping::map(memfd, region.file_off, region.len)?;
+    let n = (region.len / PAGE_SIZE) as usize;
+    let mut vec = vec![0u8; n];
+    let r = unsafe { libc::mincore(map.addr.cast(), map.len, vec.as_mut_ptr()) };
+    if r != 0 {
+        return Err(CasError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(vec)
 }
 
 /// Walk the present (mincore-resident) pages of the live memfd within
@@ -723,6 +786,32 @@ mod live_maps_tests {
                 LiveRegion { file_off: 3 << 30, len: 1 << 30 },
             ]
         );
+    }
+
+    /// The p56 census form keeps the FC-side mapping base of the same
+    /// spans (pagemap walks FC's VAs, not this process's).
+    #[test]
+    fn va_parse_keeps_the_fc_mapping_bases() {
+        let spans = parse_guest_mem_maps_va_str(&two_region_maps(), 4 << 30).unwrap();
+        assert_eq!(
+            spans,
+            vec![
+                LiveRegionVa {
+                    region: LiveRegion { file_off: 0, len: 3 << 30 },
+                    vbase: 0x7f1000000000,
+                },
+                LiveRegionVa {
+                    region: LiveRegion { file_off: 3 << 30, len: 1 << 30 },
+                    vbase: 0x7f2000000000,
+                },
+            ]
+        );
+        // and it rejects the same broken tiles as the plain parse
+        assert!(parse_guest_mem_maps_va_str(
+            &two_region_maps().replacen(" 55885 ", " 55886 ", 1),
+            4 << 30
+        )
+        .is_err());
     }
 
     #[test]

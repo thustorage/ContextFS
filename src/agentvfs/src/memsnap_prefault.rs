@@ -1,0 +1,923 @@
+//! Phase 56: the pre-fault census — `memsnap prefault-plan`, the
+//! absent-set half of the stale-safe live capture. Spec:
+//! docs/superpowers/specs/
+//! 2026-08-21-agentvfs-phase56-capture-arc-design.md (Leg 1, "The
+//! scoping decision").
+//!
+//! The hole this closes: a guest page re-dirtied, then swapped out, then
+//! captured at a pause is mincore-absent, and the live split's absent
+//! slots INHERIT the parent manifest's chunk (`memsnap_fc.rs`
+//! split_present_pages) — the split silently records the parent's stale
+//! bytes (p49, STALE-PROVEN). The fix: in-pause, pre-fault exactly those
+//! pages resident again via FC's `PUT /vm/pre-fault-memory`
+//! (KVM_PRE_FAULT_MEMORY), so the split's own mincore re-walk sees them.
+//! This census computes that set; it never faults or reads a page.
+//!
+//! TWO views, both needed — the p49 oracle's own measured finding
+//! (`scripts/spike/p49-stale-inherit-oracle.py`, Pagemap class):
+//! - mincore(2) on this process's own RO mapping of the brokered memfd
+//!   (`memsnap_fc::mincore_region` — the same call walk_live_pages
+//!   makes): the PAGE-CACHE view. Absent here = the slot the split will
+//!   miss and inherit. This is the view that DEFINES the danger set.
+//! - /proc/<fc-pid>/pagemap bits 63/62 over FC's own guest_mem mappings:
+//!   FC's PTE view. Neither call faults a page (p49's fault-free oracle
+//!   property; content reads are what fault).
+//!
+//! The two diverge on shmem (p49 measured): a clean-dropped page is
+//! pagemap-absent but mincore-PRESENT (dontneed → pagemap F, mincore T),
+//! and a swapped-out page is pagemap bit-62 with no page-cache page.
+//! The census therefore intersects: **mincore-absent ∩ (pagemap-bit-62 ∪
+//! parent-chunk-non-zero)** — pages the split will miss whose miss is
+//! DANGEROUS. Why bit 62 counts: a swap entry is PTE evidence the page
+//! once existed with real content FC previously mapped; the miss then
+//! hands the split stale parent bytes. Everything else mincore-absent
+//! with a zero parent chunk is either mincore-present (no miss at all),
+//! or PTE-unmapped with nothing to lose — never-touched anon slots and
+//! the thin post-restore mass (~4 GiB of never-materialized pages at
+//! the adapter's shape), which pre-faulting would materialize inside
+//! the pause at the exact cost the fix exists to avoid (p49's pread
+//! arm: 6.7–12× there).
+//!
+//! THE MEASURED DIVERGENCE (p56 oracle run, 2026-08-21): bit-62 alone
+//! scoped EMPTY on the real reproduction — S stayed pagemap-UNMAPPED
+//! (bit 63 clear, bit 62 clear) through the whole pressure→pause→arms
+//! timeline while mincore-absent and provably carrying re-dirtied
+//! content (ARM1/ARM2 inherited STALE parent bytes; the oracle's
+//! plan-must-name-S assertion tripped with 0 ranges). Guest writes land
+//! through KVM's EPT mappings of the memfd, not FC's userspace PTEs;
+//! reclaim then unmaps FC's PTE cleanly with no swap entry, so bit 62
+//! never appears. The fallback the header doc below pre-recorded for
+//! exactly this ("union with parent chunk non-zero") is therefore
+//! IMPLEMENTED, not residual: a parent-manifest slot holding a non-zero
+//! chunk is content the split would silently re-inherit — a miss there
+//! is dangerous regardless of PTE state. The caller supplies the
+//! parent's per-slot chunks with --parent-manifest/--store.
+//!
+//! ACCEPTED RESIDUAL (updated, recorded so it is not rediscovered): a
+//! re-dirtied, evicted page whose PARENT chunk is the zero chunk — dirt
+//! newer than the parent snapshot itself — still escapes: the split
+//! inherits the zero chunk and the child reads zeros for real dirt.
+//! Closing it means pre-faulting the raw absent set, the blowup the
+//! scoping decision exists to avoid.
+//!
+//! Output contract (pinned, the adapter codes against it): the plan
+//! serializes to EXACTLY `{"ranges":[{"gpa":<int>,"size":<int>},...]}` —
+//! guest-physical, page-aligned, coalesced, ascending; diagnostics go
+//! to stderr only. Exceeding the size gate is a loud nonzero exit,
+//! never a silent empty plan.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
+use crate::error::{CasError, Result};
+use crate::hash::Hash;
+use crate::memsnap::{zero_chunk_hash, PAGE_SIZE};
+use crate::memsnap_fc::{mincore_region, LiveRegionVa};
+
+/// One coalesced pre-fault range, in guest-physical space — the exact
+/// element shape the FC API's `PUT /vm/pre-fault-memory` body carries
+/// (`{"ranges":[{"gpa":…,"size":…}]}`), so the adapter passes the plan
+/// through verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PrefaultRange {
+    pub gpa: u64,
+    pub size: u64,
+}
+
+/// The pre-fault plan: coalesced GPA ranges, ascending by memfd offset
+/// (== ascending GPA for the x86_64 layout; the region gap only ever
+/// widens it). Serializes to the pinned JSON shape and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PrefaultPlan {
+    pub ranges: Vec<PrefaultRange>,
+}
+
+/// The census's own accounting, printed to stderr by the CLI — the
+/// absent-vs-prefault residual the adapter records in its checkpoint
+/// metrics (`absent_pages`, `prefault_pages`, spec Leg 1 wiring).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PrefaultStats {
+    /// mincore-resident (page-cache view): pages the split's walk WILL
+    /// hash — these are never in the plan.
+    pub mincore_present_pages: u64,
+    /// mincore-absent: the slots the split would inherit from the
+    /// parent (the whole hole, before scoping).
+    pub mincore_absent_pages: u64,
+    /// pagemap bit 63 set over the guest_mem tiling (FC PTE view).
+    pub pagemap_present_pages: u64,
+    /// pagemap bit 62 set (FC PTE view) — the once-existed-then-swapped
+    /// set, before the mincore intersect.
+    pub pagemap_swapped_pages: u64,
+    /// Pages scoped ONLY through the parent-chunk-non-zero union (p56's
+    /// measured-divergence fallback): mincore-absent, not bit-62, parent
+    /// chunk non-zero. Zero when no parent manifest was supplied.
+    pub parent_residual_pages: u64,
+    /// The intersection: pages in the emitted plan.
+    pub scoped_pages: u64,
+    /// Ranges after coalescing.
+    pub ranges: usize,
+    /// Total scoped bytes.
+    pub bytes: u64,
+}
+
+/// A census result: the plan plus the stats it was built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefaultCensus {
+    pub plan: PrefaultPlan,
+    pub stats: PrefaultStats,
+}
+
+/// The size-gate env knob (MiB). Unset → DEFAULT_PREFAULT_MAX_MIB;
+/// the value must be a number ≥ 1.
+pub const PREFAULT_MAX_MIB_ENV: &str = "AGENTVFS_PREFAULT_MAX_MIB";
+
+/// The default size-gate ceiling, 256 MiB = 1/16 of the adapter's 4 GiB
+/// guest (`mem_size_mib: 4096`, adapters_fc.py:371) — the spec's "a
+/// fraction of mem_size" shape. The arithmetic, from the recorded
+/// evidence:
+/// - What the gate must make impossible: pre-faulting the raw absent set
+///   on the thin post-restore shape (~57k present of 1,048,576 pages ≈
+///   4 GiB, §4af) — the blowup p49's pread arm measured at 6.7–12×.
+///   256 MiB is ~16× under it.
+/// - What the gate must let through: the operating set. It is tiny by
+///   construction — scoped pages must be held swapped through the pause,
+///   which p49's operating bound puts at ~27 GiB of competing host-anon
+///   pressure, never observed in any 6-cell A/B (the swapped-set size
+///   itself was never recorded — UNVERIFIED; re-measure in the p56
+///   spike).
+/// - The cost when the gate does bind: 256 MiB of swap-in at a
+///   conservative 2 GiB/s device read is ~128 ms (this host's bench
+///   NVMe throughput is UNMEASURED — leg-3 open question), inside the
+///   fs-arm live pause window (345 ms §4p; c46 STAMPED #3 median ≤ 900 /
+///   max ≤ 1100 ms) and far inside the blowup it prevents. PTE
+///   population alone measured ~16 ms/GiB (§4af mlock).
+///
+/// A house default to re-freeze with the spike's measured numbers, not a
+/// law; exceeding it is always a loud failure (size_gate), never a
+/// silent skip.
+pub const DEFAULT_PREFAULT_MAX_MIB: u64 = 256;
+
+const MIB: u64 = 1 << 20;
+
+/// pagemap entries per pread (the p49 oracle's census chunk; 8 MiB of
+/// pagemap for a 4 GiB guest, zero faults).
+const PAGEMAP_CHUNK_ENTRIES: usize = 65536;
+
+/// FC's PTE view of one page, from an 8-byte pagemap entry: bit 63
+/// present, bit 62 swapped (mutually exclusive in practice; present wins
+/// when both are set — the p49 oracle's entry() uses the same
+/// precedence). Unmapped = no PTE: never touched, or dropped without a
+/// swap entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PteState {
+    Present,
+    Swapped,
+    Unmapped,
+}
+
+fn pte_state(entry: u64) -> PteState {
+    if entry >> 63 & 1 == 1 {
+        PteState::Present
+    } else if entry >> 62 & 1 == 1 {
+        PteState::Swapped
+    } else {
+        PteState::Unmapped
+    }
+}
+
+/// Mirror of Firecracker's x86_64 `arch_memory_regions` (thirdparty/
+/// firecracker src/vmm/src/arch/x86_64/mod.rs:116): guest RAM below the
+/// 32-bit MMIO hole, then above it, then above the 64-bit hole — MMIO32
+/// = [3 GiB, 4 GiB) (`MMIO32_MEM_SIZE` 1 GiB ending at 4 GiB,
+/// layout.rs:98-100), MMIO64 = [256 GiB, 512 GiB) (layout.rs:124-126).
+/// The adapter's 4 GiB shape yields the two regions the census walks:
+/// GPA [0, 3 GiB) at memfd offset 0, GPA [4 GiB, 5 GiB) at offset
+/// 3 GiB — memfd offsets are the CUMULATIVE length sum (the same
+/// arithmetic memsnap_fc's split documents), which is exactly what
+/// region_gpas cross-checks against the observed tiling.
+pub fn arch_dram_regions_x86_64(mem_size: u64) -> Vec<(u64, u64)> {
+    const MMIO32_START: u64 = 3 << 30;
+    const MMIO32_LEN: u64 = 1 << 30;
+    const MMIO64_START: u64 = 256 << 30;
+    const MMIO64_LEN: u64 = 256 << 30;
+    let mut regions = Vec::new();
+    let mut cursor = 0u64; // GPA cursor; holes advance it past each gap
+    let mut remaining = mem_size;
+    for (gap_start, gap_len) in [(MMIO32_START, MMIO32_LEN), (MMIO64_START, MMIO64_LEN)] {
+        let before_gap = gap_start - cursor;
+        if remaining <= before_gap {
+            regions.push((cursor, remaining));
+            return regions;
+        }
+        regions.push((cursor, before_gap));
+        remaining -= before_gap;
+        cursor = gap_start + gap_len;
+    }
+    regions.push((cursor, remaining));
+    regions
+}
+
+/// The GPA base of every memfd region: the arch mirror recomputed
+/// host-side and CROSS-CHECKED against the observed guest_mem tiling —
+/// if FC's mappings do not match the computed Dram layout exactly, the
+/// GPAs would be guesses, and the census refuses (the spec's
+/// loud-never-guess rule). The agentvfs fork has no guest-memory-regions
+/// API to ask for the layout (verified absent in its parsed_request.rs /
+/// rpc_interface.rs); the cross-checked mirror is the honest substitute.
+fn region_gpas(spans: &[LiveRegionVa], mem_size: u64) -> Result<Vec<(&LiveRegionVa, u64)>> {
+    let mirror = arch_dram_regions_x86_64(mem_size);
+    if mirror.len() != spans.len() {
+        return Err(CasError::InvalidInput(format!(
+            "guest_mem tiling has {} regions but the x86_64 arch_memory_regions mirror \
+             for {mem_size:#x} bytes computes {} — refusing to guess GPAs \
+             (aarch64 or a custom layout?)",
+            spans.len(),
+            mirror.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    let mut want_off = 0u64;
+    for ((gpa, len), span) in mirror.iter().zip(spans) {
+        if span.region.file_off != want_off
+            || span.region.len != *len
+            || span.vbase % PAGE_SIZE != 0
+        {
+            return Err(CasError::InvalidInput(format!(
+                "guest_mem region at file offset {:#x} (len {:#x}) does not match the \
+                 arch mirror region GPA {gpa:#x} (len {len:#x}) at offset {want_off:#x} — \
+                 refusing to guess GPAs",
+                span.region.file_off, span.region.len
+            )));
+        }
+        out.push((span, *gpa));
+        want_off += len;
+    }
+    Ok(out)
+}
+
+/// Run-length encode a per-region page-selection bitmap: (first_page,
+/// run_len) for every maximal true run. Runs never span regions — each
+/// region is encoded separately, and a region boundary is a GPA gap (the
+/// 3–4 GiB MMIO hole) anyway, so cross-region adjacency is not GPA
+/// adjacency.
+fn page_runs(sel: &[bool]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < sel.len() {
+        if !sel[i] {
+            i += 1;
+            continue;
+        }
+        let first = i;
+        while i < sel.len() && sel[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// One region's scoped pages as GPA ranges: the memfd-offset→GPA
+/// translation itself (region base + in-region page offset).
+fn scoped_ranges(gpa_base: u64, scoped: &[bool]) -> Vec<PrefaultRange> {
+    page_runs(scoped)
+        .into_iter()
+        .map(|(first, count)| PrefaultRange {
+            gpa: gpa_base + (first as u64) * PAGE_SIZE,
+            size: (count as u64) * PAGE_SIZE,
+        })
+        .collect()
+}
+
+/// The pause-window guard: a scoped set larger than the ceiling is a
+/// loud failure, never a silent empty plan — the caller decides
+/// skip-vs-die (the adapter records the residual and proceeds with
+/// today's behavior, the §4af operating-bound posture).
+fn size_gate(bytes: u64, max_bytes: u64) -> Result<()> {
+    if bytes > max_bytes {
+        return Err(CasError::InvalidInput(format!(
+            "scoped pre-fault set {bytes} bytes ({} MiB) exceeds the {PREFAULT_MAX_MIB_ENV} \
+             ceiling {max_bytes} bytes ({} MiB) — refusing to emit a plan that would \
+             blow the pause window (raise the knob or record the residual)",
+            bytes / MIB,
+            max_bytes / MIB
+        )));
+    }
+    Ok(())
+}
+
+/// Parse the env knob's value (None = unset → the default). Pure so the
+/// rules are unit-testable without env races between parallel tests.
+pub fn parse_prefault_max_mib(val: Option<&str>) -> Result<u64> {
+    match val {
+        None => Ok(DEFAULT_PREFAULT_MAX_MIB),
+        Some(s) => {
+            let mib = s.trim().parse::<u64>().map_err(|_| {
+                CasError::InvalidInput(format!("{PREFAULT_MAX_MIB_ENV}: {s:?} is not a MiB count"))
+            })?;
+            if mib == 0 {
+                return Err(CasError::InvalidInput(format!(
+                    "{PREFAULT_MAX_MIB_ENV}: a 0 MiB ceiling can never pass — unset it \
+                     for the {DEFAULT_PREFAULT_MAX_MIB} MiB default"
+                )));
+            }
+            Ok(mib)
+        }
+    }
+}
+
+/// The size-gate ceiling in bytes, from the environment.
+pub fn prefault_max_bytes_from_env() -> Result<u64> {
+    let mib = match std::env::var(PREFAULT_MAX_MIB_ENV) {
+        Ok(v) => parse_prefault_max_mib(Some(&v))?,
+        Err(std::env::VarError::NotPresent) => parse_prefault_max_mib(None)?,
+        Err(std::env::VarError::NotUnicode(v)) => {
+            parse_prefault_max_mib(Some(&v.to_string_lossy()))?
+        }
+    };
+    mib.checked_mul(MIB).ok_or_else(|| {
+        CasError::InvalidInput(format!("{PREFAULT_MAX_MIB_ENV}: {mib} MiB overflows u64 bytes"))
+    })
+}
+
+/// The census: over the brokered memfd's guest_mem regions, the safe
+/// pre-fault set = mincore-absent ∩ (pagemap-bit-62 ∪
+/// parent-chunk-non-zero), translated to guest-physical ranges and
+/// size-gated. `pagemap` is FC's
+/// /proc/<fc-pid>/pagemap (opened directly or brokered — reading it
+/// needs PTRACE_MODE_READ on FC, which a sibling does not have under
+/// yama=1; an ancestor passes it with --pagemap-fd); `spans` came from
+/// parse_guest_mem_maps_va; `max_bytes` from prefault_max_bytes_from_env;
+/// `parent` is the split's --parent-manifest per-slot chunk space (None =
+/// parentless full: no inheritance, no staleness, bit-62 alone scopes —
+/// see the measured-divergence note above). The parent union needs no
+/// page reads either (hash comparisons only), so the census still cannot
+/// change the residency it reports.
+pub fn prefault_census(
+    pagemap: &File,
+    memfd: &File,
+    spans: &[LiveRegionVa],
+    mem_size: u64,
+    max_bytes: u64,
+    parent: Option<&[Hash]>,
+) -> Result<PrefaultCensus> {
+    if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
+        return Err(CasError::InvalidInput(format!(
+            "mem size {mem_size} is not a non-zero multiple of {PAGE_SIZE}"
+        )));
+    }
+    let page_count = (mem_size / PAGE_SIZE) as usize;
+    if let Some(p) = parent {
+        if p.len() != page_count {
+            return Err(CasError::InvalidInput(format!(
+                "parent manifest has {} pages, the tiling {page_count} — the plan \
+                 would scope the wrong snapshot",
+                p.len()
+            )));
+        }
+    }
+    let zero = zero_chunk_hash();
+    let regions = region_gpas(spans, mem_size)?;
+    let mut stats = PrefaultStats::default();
+    let mut ranges: Vec<PrefaultRange> = Vec::new();
+    for (span, gpa_base) in regions {
+        // The split's view: absent here is the miss the census scopes.
+        let resident = mincore_region(memfd, &span.region)?;
+        let n = resident.len();
+        // FC's view, chunked like the p49 oracle's census.
+        let first_entry = span.vbase / PAGE_SIZE;
+        let mut swapped = vec![false; n];
+        let mut got = 0usize;
+        while got < n {
+            let chunk = PAGEMAP_CHUNK_ENTRIES.min(n - got);
+            let mut buf = vec![0u8; chunk * 8];
+            pagemap
+                .read_exact_at(&mut buf, (first_entry + got as u64) * 8)
+                .map_err(|e| {
+                    CasError::InvalidInput(format!(
+                        "read pagemap entry {:#x}: {e}",
+                        first_entry + got as u64
+                    ))
+                })?;
+            for (i, e) in buf.chunks_exact(8).enumerate() {
+                match pte_state(u64::from_le_bytes(e.try_into().expect("chunks_exact(8)"))) {
+                    PteState::Present => stats.pagemap_present_pages += 1,
+                    PteState::Swapped => {
+                        stats.pagemap_swapped_pages += 1;
+                        swapped[got + i] = true;
+                    }
+                    PteState::Unmapped => {}
+                }
+            }
+            got += chunk;
+        }
+        // The intersect-and-union and the accounting. The parent's page
+        // space is linear over the memfd (slot == file_off/4096 + i), the
+        // same arithmetic split_present_pages inherits by.
+        let base_slot = (span.region.file_off / PAGE_SIZE) as usize;
+        let scoped: Vec<bool> = (0..n)
+            .map(|i| {
+                let danger = swapped[i]
+                    || parent.is_some_and(|p| p[base_slot + i] != zero);
+                danger && resident[i] & 1 == 0
+            })
+            .collect();
+        for i in 0..n {
+            if resident[i] & 1 != 0 {
+                stats.mincore_present_pages += 1;
+            } else {
+                stats.mincore_absent_pages += 1;
+                if scoped[i] {
+                    stats.scoped_pages += 1;
+                    if !swapped[i] {
+                        stats.parent_residual_pages += 1;
+                    }
+                }
+            }
+        }
+        ranges.extend(scoped_ranges(gpa_base, &scoped));
+    }
+    stats.ranges = ranges.len();
+    stats.bytes = ranges.iter().map(|r| r.size).sum();
+    // A pagemap that reads ALL-zero while the page cache holds resident
+    // pages is not a live state (a loaded guest always leaves some FC
+    // PTE behind) — it is bit masking or the wrong fd, and an empty plan
+    // built on it would be silently wrong. Loud, never a guess.
+    if stats.pagemap_present_pages == 0
+        && stats.pagemap_swapped_pages == 0
+        && stats.mincore_present_pages > 0
+    {
+        return Err(CasError::InvalidInput(format!(
+            "pagemap reads all-zero over {} guest_mem pages while mincore shows {} \
+             resident — the entry bits are masked or the fd is wrong; the adapter \
+             (FC's ancestor) must broker /proc/<fc-pid>/pagemap via --pagemap-fd",
+            stats.mincore_present_pages + stats.mincore_absent_pages,
+            stats.mincore_present_pages
+        )));
+    }
+    size_gate(stats.bytes, max_bytes)?;
+    Ok(PrefaultCensus {
+        plan: PrefaultPlan { ranges },
+        stats,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The p56 census's pure cores — region mirror, pagemap
+    //! classification, coalescing, GPA translation, the size gate, the
+    //! env knob, the pinned JSON — plus one plumbing test over a REAL
+    //! memfd + this process's own /proc maps and pagemap (swapped pages
+    //! cannot be produced in a unit test; the bit-62 arm is covered by
+    //! the classification tests).
+    use super::*;
+
+    #[test]
+    fn arch_mirror_matches_the_recorded_shapes() {
+        let single = |mib: u64| vec![(0u64, mib * MIB)];
+        // ≤ 3 GiB: one identity region (mem_size_mib under the hole).
+        assert_eq!(arch_dram_regions_x86_64(2 * MIB * 1024), single(2048));
+        assert_eq!(arch_dram_regions_x86_64(3 << 30), single(3072));
+        // the adapter's 4 GiB shape: the spec's pinned two regions
+        assert_eq!(
+            arch_dram_regions_x86_64(4 << 30),
+            vec![(0, 3 << 30), (4 << 30, 1 << 30)]
+        );
+        // larger guests continue above the hole, one region per gap
+        assert_eq!(
+            arch_dram_regions_x86_64(6 << 30),
+            vec![(0, 3 << 30), (4 << 30, 3 << 30)]
+        );
+        // past the 64-bit MMIO hole at [256 GiB, 512 GiB)
+        assert_eq!(
+            arch_dram_regions_x86_64(258 << 30),
+            vec![(0, 3 << 30), (4 << 30, 252 << 30), (512 << 30, 3 << 30)]
+        );
+        // every shape tiles exactly, page-aligned
+        for mib in [2u64, 2048, 3072, 4096, 6144, 264192] {
+            let size = mib * MIB;
+            assert_eq!(size % PAGE_SIZE, 0);
+            assert_eq!(
+                arch_dram_regions_x86_64(size).iter().map(|r| r.1).sum::<u64>(),
+                size,
+                "{mib} MiB shape must tile exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn pte_state_reads_the_pagemap_bits() {
+        assert_eq!(pte_state(0), PteState::Unmapped);
+        // PFN bits alone (what an unprivileged-but-ptrace-allowed reader
+        // sees masked) are unmapped, not swapped
+        assert_eq!(pte_state(0x0000_00ff_ffff_f000), PteState::Unmapped);
+        assert_eq!(pte_state(1 << 62), PteState::Swapped);
+        // bit 62 + soft-dirty/file bits still reads swapped
+        assert_eq!(pte_state((1 << 62) | (1 << 55) | (1 << 61)), PteState::Swapped);
+        // present wins when both are set (the oracle's precedence)
+        assert_eq!(pte_state(1 << 63), PteState::Present);
+        assert_eq!(pte_state((1 << 63) | (1 << 62)), PteState::Present);
+    }
+
+    #[test]
+    fn page_runs_coalesces_adjacent_pages() {
+        assert_eq!(page_runs(&[]), vec![]);
+        assert_eq!(page_runs(&[false; 8]), vec![]);
+        assert_eq!(page_runs(&[true; 8]), vec![(0, 8)]);
+        assert_eq!(page_runs(&[true, true, false, true, true, true]), vec![(0, 2), (3, 3)]);
+        assert_eq!(
+            page_runs(&[false, true, false, true, false, true]),
+            vec![(1, 1), (3, 1), (5, 1)]
+        );
+    }
+
+    #[test]
+    fn translation_maps_offsets_to_gpas_per_region() {
+        let spans = [
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion {
+                    file_off: 0,
+                    len: 3 << 30,
+                },
+                vbase: 0x7f1000000000,
+            },
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion {
+                    file_off: 3 << 30,
+                    len: 1 << 30,
+                },
+                vbase: 0x7f2000000000,
+            },
+        ];
+        let regions = region_gpas(&spans, 4 << 30).unwrap();
+        assert_eq!(regions[0].1, 0, "region 0 is identity");
+        assert_eq!(regions[1].1, 4 << 30, "region 1 jumps the 3–4 GiB hole");
+        // in-region runs translate by the region base; a run ending
+        // region 0 and one starting region 1 stay two ranges (the MMIO
+        // hole is between them — cross-region adjacency is not GPA
+        // adjacency)
+        let r0 = scoped_ranges(0, &[
+            false, // 0x0
+            true, true, true, // [0x1000, 0x4000)
+            false, false, true, false,
+        ]);
+        assert_eq!(
+            r0,
+            vec![
+                PrefaultRange { gpa: 0x1000, size: 3 * PAGE_SIZE },
+                PrefaultRange { gpa: 0x6000, size: PAGE_SIZE },
+            ]
+        );
+        let r1 = scoped_ranges(4 << 30, &[true]);
+        assert_eq!(r1, vec![PrefaultRange { gpa: 4 << 30, size: PAGE_SIZE }]);
+        // a tiling that does not match the mirror is refused, never
+        // guessed (here: the second region is one page short)
+        let short = [
+            spans[0],
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion {
+                    file_off: 3 << 30,
+                    len: (1 << 30) - PAGE_SIZE,
+                },
+                vbase: 0x7f2000000000,
+            },
+        ];
+        assert!(region_gpas(&short, 4 << 30).is_err());
+    }
+
+    #[test]
+    fn size_gate_trips_loudly() {
+        assert!(size_gate(0, 0).is_ok());
+        assert!(size_gate(256 * MIB, 256 * MIB).is_ok());
+        let err = size_gate(256 * MIB + PAGE_SIZE, 256 * MIB).unwrap_err().to_string();
+        assert!(err.contains("256 MiB"), "message shows the set: {err}");
+        assert!(err.contains(PREFAULT_MAX_MIB_ENV), "message names the knob: {err}");
+    }
+
+    #[test]
+    fn knob_parsing_rules() {
+        assert_eq!(parse_prefault_max_mib(None).unwrap(), DEFAULT_PREFAULT_MAX_MIB);
+        assert_eq!(parse_prefault_max_mib(Some("512")).unwrap(), 512);
+        assert_eq!(parse_prefault_max_mib(Some(" 64 ")).unwrap(), 64);
+        for bad in ["0", "", "abc", "-1", "1.5"] {
+            assert!(parse_prefault_max_mib(Some(bad)).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn json_shape_is_pinned() {
+        assert_eq!(serde_json::to_string(&PrefaultPlan { ranges: vec![] }).unwrap(),
+            r#"{"ranges":[]}"#);
+        assert_eq!(
+            serde_json::to_string(&PrefaultPlan {
+                ranges: vec![
+                    PrefaultRange { gpa: 0, size: 2 * PAGE_SIZE },
+                    PrefaultRange { gpa: 4 << 30, size: PAGE_SIZE },
+                ]
+            })
+            .unwrap(),
+            r#"{"ranges":[{"gpa":0,"size":8192},{"gpa":4294967296,"size":4096}]}"#
+        );
+    }
+
+    /// The end-to-end census over a synthetic pagemap: swapped pages
+    /// cannot be produced against a real process in a unit test, so the
+    /// FC PTE view is a crafted file (bit 62 exactly where the test
+    /// wants it) and the page-cache view is a real memfd in the 4 GiB
+    /// two-region shape. Proves the intersect (swapped-but-resident is
+    /// excluded), the coalescing, the hole-jumping GPA translation, the
+    /// stats, and the gate firing inside prefault_census.
+    #[test]
+    fn census_scopes_bit62_against_mincore_with_a_synthetic_pagemap() {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::FromRawFd;
+        const MEM_SIZE: u64 = 4 << 30;
+        let r0_pages: u64 = (3 << 30) / PAGE_SIZE;
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"prefault-synth".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: fresh fd from the syscall above, owned from here on.
+        // Named prefault-synth, NOT guest_mem: this test runs beside the
+        // real-maps test in one process, and any /memfd:guest_mem lines
+        // it leaves in /proc/self/maps would break that parse's tiling.
+        let memfd = unsafe { File::from_raw_fd(fd as i32) };
+        memfd.set_len(MEM_SIZE).expect("memfd set_len");
+        // page-cache-resident pages: region 0 slot 4 (PTE-unmapped) and
+        // region 1 slot 1 (also swapped in the synthetic view — the
+        // intersect must exclude it).
+        let page = [9u8; PAGE_SIZE as usize];
+        memfd.write_at(&page, 4 * PAGE_SIZE).expect("write r0");
+        memfd.write_at(&page, (r0_pages + 1) * PAGE_SIZE).expect("write r1");
+
+        // the synthetic FC view at a far-away, page-aligned vbase: bit 62
+        // on region 0 slots 1-3 and region 1 slot 0, bit 63 on region 1
+        // slot 1, everything else no PTE.
+        let vbase0: u64 = 0x5000_0000_0000;
+        let vbase1: u64 = 0x6000_0000_0000;
+        let mut pm = tempfile::tempfile().expect("pagemap tempfile");
+        // the real /proc pagemap covers the whole VA span; a synthetic one
+        // must be sized to match or the chunked reads run off the end.
+        pm.set_len((vbase1 / PAGE_SIZE + (1 << 30) / PAGE_SIZE) * 8)
+            .expect("pagemap set_len");
+        let entry = |pm: &mut File, vbase: u64, idx: u64, bits: u64| {
+            pm.write_all_at(&bits.to_le_bytes(), ((vbase / PAGE_SIZE) + idx) * 8)
+                .expect("pagemap entry");
+        };
+        entry(&mut pm, vbase0, 1, 1 << 62);
+        entry(&mut pm, vbase0, 2, 1 << 62);
+        entry(&mut pm, vbase0, 3, 1 << 62);
+        entry(&mut pm, vbase1, 0, 1 << 62);
+        entry(&mut pm, vbase1, 1, 1 << 63);
+
+        let spans = [
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion { file_off: 0, len: 3 << 30 },
+                vbase: vbase0,
+            },
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion { file_off: 3 << 30, len: 1 << 30 },
+                vbase: vbase1,
+            },
+        ];
+        // 4 scoped pages = 16 KiB; a 12 KiB ceiling must refuse loudly.
+        let ceiling = 3 * PAGE_SIZE;
+        let err = prefault_census(&pm, &memfd, &spans, MEM_SIZE, ceiling, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "gate message: {err}");
+        // and the same census under a roomy ceiling emits the exact plan:
+        // region 0 slots 1-3 coalesce to one range at GPA 0x1000; region
+        // 1 slot 0 lands at GPA 4 GiB (the 3-4 GiB hole jumped); slot 1
+        // (swapped BUT resident) and slot 4 (resident, no PTE) stay out.
+        let census = prefault_census(
+            &pm, &memfd, &spans, MEM_SIZE, DEFAULT_PREFAULT_MAX_MIB * MIB, None,
+        )
+        .expect("census");
+        assert_eq!(
+            census.plan,
+            PrefaultPlan {
+                ranges: vec![
+                    PrefaultRange { gpa: PAGE_SIZE, size: 3 * PAGE_SIZE },
+                    PrefaultRange { gpa: 4 << 30, size: PAGE_SIZE },
+                ]
+            }
+        );
+        assert_eq!(census.stats.pagemap_swapped_pages, 4);
+        assert_eq!(census.stats.pagemap_present_pages, 1);
+        assert_eq!(census.stats.scoped_pages, 4);
+        assert_eq!(census.stats.ranges, 2);
+        assert_eq!(census.stats.bytes, 4 * PAGE_SIZE);
+        assert_eq!(census.stats.mincore_present_pages, 2);
+        // a pagemap that reads all-zero while pages are resident is the
+        // masked-bits failure — loud, never an empty plan.
+        let zeros = tempfile::tempfile().expect("zero pagemap");
+        zeros
+            .set_len((vbase1 / PAGE_SIZE + (1 << 30) / PAGE_SIZE) * 8)
+            .expect("zero pagemap set_len");
+        let err = prefault_census(&zeros, &memfd, &spans, MEM_SIZE, u64::MAX, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("masked or the fd is wrong"), "guard message: {err}");
+    }
+
+    /// The p56 measured-divergence fallback: the p49 reproduction's S is
+    /// pagemap-UNMAPPED (no bit 62 — the EPT-dirtied, cleanly-unmapped
+    /// path) while its PARENT manifest slot holds a non-zero chunk. The
+    /// parent union must scope exactly that page, and ONLY absent ones:
+    /// a parent-nonzero slot that is mincore-resident stays out (the
+    /// split will hash it fresh anyway). A parent space that disagrees
+    /// with the tiling is refused loudly, never scoped by a wrong map.
+    #[test]
+    fn parent_union_scopes_the_ept_dirtied_evicted_page() {
+        use std::os::unix::io::FromRawFd;
+        const MEM_SIZE: u64 = 4 << 30;
+        let r0_pages: u64 = (3 << 30) / PAGE_SIZE;
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"prefault-parent".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: fresh fd from the syscall above, owned from here on.
+        // Named prefault-parent, not guest_mem, to keep this process's
+        // own /memfd:guest_mem tiling (sibling tests) intact.
+        let memfd = unsafe { File::from_raw_fd(fd as i32) };
+        memfd.set_len(MEM_SIZE).expect("memfd set_len");
+        // resident page (parent-nonzero TOO — must stay OUT: the split
+        // hashes it fresh) and an absent page (punched).
+        let page = [5u8; PAGE_SIZE as usize];
+        memfd.write_at(&page, 2 * PAGE_SIZE).expect("write resident");
+        memfd.write_at(&page, 5 * PAGE_SIZE).expect("write then punch");
+        memfd
+            .write_at(&page, (r0_pages + 1) * PAGE_SIZE)
+            .expect("write r1 resident");
+        let r = unsafe {
+            libc::fallocate(
+                fd as i32,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                (5 * PAGE_SIZE) as libc::off_t,
+                PAGE_SIZE as libc::off_t,
+            )
+        };
+        assert_eq!(r, 0, "punch: {}", std::io::Error::last_os_error());
+        // an all-pagemap-zero view would trip the masked-bits guard (the
+        // writes above left page-cache residents), so seed one present
+        // entry per region to keep the view honest; no bit 62 anywhere —
+        // this test IS the no-swap-entry reproduction.
+        let vbase0: u64 = 0x7000_0000_0000;
+        let vbase1: u64 = 0x8000_0000_0000;
+        let mut pm = tempfile::tempfile().expect("pagemap tempfile");
+        pm.set_len((vbase1 / PAGE_SIZE + (1 << 30) / PAGE_SIZE) * 8)
+            .expect("pagemap set_len");
+        let entry = |pm: &mut File, vbase: u64, idx: u64, bits: u64| {
+            pm.write_all_at(&bits.to_le_bytes(), ((vbase / PAGE_SIZE) + idx) * 8)
+                .expect("pagemap entry");
+        };
+        entry(&mut pm, vbase0, 2, 1 << 63);
+        entry(&mut pm, vbase1, 1, 1 << 63);
+        let spans = [
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion { file_off: 0, len: 3 << 30 },
+                vbase: vbase0,
+            },
+            LiveRegionVa {
+                region: crate::memsnap_fc::LiveRegion { file_off: 3 << 30, len: 1 << 30 },
+                vbase: vbase1,
+            },
+        ];
+        let zero = zero_chunk_hash();
+        let nz = crate::hash::Hash([7u8; 32]);
+        let mut parent = vec![zero; (MEM_SIZE / PAGE_SIZE) as usize];
+        // S analogue: parent chunk non-zero, page absent, PTE unmapped.
+        parent[5] = nz;
+        // the resident-but-parent-nonzero page (slot 2): must stay out.
+        parent[2] = nz;
+        let census =
+            prefault_census(&pm, &memfd, &spans, MEM_SIZE, DEFAULT_PREFAULT_MAX_MIB * MIB, Some(&parent))
+                .expect("census");
+        assert_eq!(
+            census.plan,
+            PrefaultPlan {
+                ranges: vec![PrefaultRange { gpa: 5 * PAGE_SIZE, size: PAGE_SIZE }]
+            },
+            "exactly the parent-nonzero ABSENT page — the EPT-dirtied S",
+        );
+        assert_eq!(census.stats.parent_residual_pages, 1);
+        assert_eq!(census.stats.scoped_pages, 1);
+        assert_eq!(census.stats.pagemap_swapped_pages, 0, "no bit 62 anywhere");
+        // a parent naming a different page space is refused, never guessed
+        let short: Vec<Hash> = parent[..parent.len() - 1].to_vec();
+        let err = prefault_census(&pm, &memfd, &spans, MEM_SIZE, u64::MAX, Some(&short))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("page"), "mismatch message: {err}");
+    }
+
+    /// The plumbing test: a real `guest_mem` memfd in the agentvfs
+    /// two-region shape, mapped by THIS process (standing in for FC),
+    /// censused through the real /proc/self/maps + /proc/self/pagemap +
+    /// mincore paths — the same calls the production path makes against
+    /// the paused FC. Nothing can be swapped in a unit test (that needs
+    /// host swap pressure), so the plan must be EMPTY; the assertions
+    /// that matter are the view counts: pages touched through the
+    /// mapping count as pagemap-present (the VA walk is aimed right),
+    /// pwrite-only pages are mincore-present but PTE-unmapped (the
+    /// KVM-dirtied analogue), and a punched page is mincore-absent.
+    #[test]
+    fn census_reads_a_real_memfd_and_this_process_pagemap() {
+        use std::os::unix::io::FromRawFd;
+        const MEM_SIZE: u64 = 4 << 30; // the adapter's shape: 3 GiB + 1 GiB
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"guest_mem".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: fresh fd from the syscall above, owned from here on.
+        let f = unsafe { File::from_raw_fd(fd as i32) };
+        f.set_len(MEM_SIZE).expect("memfd set_len");
+
+        // "FC" mappings of the two regions, rw shared like the real ones.
+        let map = |off: u64, len: u64| unsafe {
+            let a = libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd as i32,
+                off as libc::off_t,
+            );
+            assert!(a != libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+            a.cast::<u8>()
+        };
+        let r0 = map(0, 3 << 30);
+        let r1 = map(3 << 30, 1 << 30);
+        // resident + FC-mapped: read region 0's first pages THROUGH the
+        // mapping (installs this process's PTEs — pagemap's view). A
+        // volatile sum so the reads are not optimized away.
+        let mut seen = 0u8;
+        for p in 0..3u64 {
+            seen ^= unsafe { std::ptr::read_volatile(r0.add((p * PAGE_SIZE) as usize)) };
+        }
+        assert_eq!(seen, 0, "fresh memfd pages read as zero");
+        // resident + PTE-unmapped (the KVM-dirtied analogue): pwrite two
+        // pages without touching the mapping, then punch one back out.
+        let page = [7u8; PAGE_SIZE as usize];
+        f.write_at(&page, 3 * PAGE_SIZE).expect("pwrite untouched");
+        f.write_at(&page, 4 * PAGE_SIZE).expect("pwrite then punch");
+        let r = unsafe {
+            libc::fallocate(
+                fd as i32,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                (4 * PAGE_SIZE) as libc::off_t,
+                PAGE_SIZE as libc::off_t,
+            )
+        };
+        assert_eq!(r, 0, "punch: {}", std::io::Error::last_os_error());
+
+        // The sibling live-split tests map their own guest_mem memfds
+        // while they run; a guest_mem line from THEM here breaks this
+        // process's tiling parse. Bounded retry, then hard fail.
+        let spans = {
+            let mut last = String::new();
+            let mut spans = None;
+            for _ in 0..50 {
+                match crate::memsnap_fc::parse_guest_mem_maps_va(std::process::id(), MEM_SIZE) {
+                    Ok(s) => {
+                        spans = Some(s);
+                        break;
+                    }
+                    Err(e) => last = e.to_string(),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            spans.unwrap_or_else(|| panic!("parse own maps: {last}"))
+        };
+        assert_eq!(spans.len(), 2, "the two-region agentvfs shape");
+        let pagemap = File::open("/proc/self/pagemap").expect("own pagemap");
+        let census =
+            prefault_census(
+                &pagemap,
+                &f,
+                &spans,
+                MEM_SIZE,
+                DEFAULT_PREFAULT_MAX_MIB * MIB,
+                None,
+            )
+            .expect("census");
+        assert_eq!(census.stats.pagemap_swapped_pages, 0, "no swap in a test");
+        assert!(
+            census.stats.pagemap_present_pages >= 3,
+            "the mapping-touched pages must read pagemap-present: {:?}",
+            census.stats
+        );
+        assert!(
+            census.stats.mincore_present_pages > census.stats.pagemap_present_pages,
+            "the pwrite-only page is page-cache-resident without a PTE: {:?}",
+            census.stats
+        );
+        assert!(
+            census.stats.mincore_absent_pages > 1_000_000,
+            "the never-materialized thin mass is mincore-absent: {:?}",
+            census.stats
+        );
+        assert_eq!(census.stats.scoped_pages, 0);
+        assert!(census.plan.ranges.is_empty());
+        // housekeeping: drop the mappings explicitly (File drops the fd)
+        unsafe {
+            libc::munmap(r0.cast(), (3 << 30) as usize);
+            libc::munmap(r1.cast(), (1 << 30) as usize);
+        }
+    }
+}

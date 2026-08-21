@@ -1383,7 +1383,7 @@ spike (boot / staleness envelope)                 [done]
 -> block-drain spike (42)                         [done — stop-first quiesce + replacement apply closes the Phase 39 class spike-side on the block arm; p42 3/3 fixed PASS + 1/1 off PASS-DEMO; production wiring is Phases 43-44]
 -> block-drain production wiring (43)             [done — rbapply --drain + driver stop-first sequencing + adapter gates A/B, default-ON block arm; 14/14 cells; block digs 26/26 x3 drain-ON (280-371 ms, in-band) + fs 26/26 + off control; zero src diff]
 -> block-drain gate: gate24 re-baseline (44)      [done — PASS 6/6 x2 drain-ON; budgets 650/900 re-frozen with the miscalibration stamped (verify-run FAIL kept, never retconned); p42 in the battery; 446/446 + clippy; zero src diff]
--> pre-fault stale-safe live capture (56)           [done 2026-08-21 — oracle ARM4 FRESH vs live/stock STALE; A/B 6/6 + cost 6/6; gate abstains on 2.7 GiB scopes; p56b swap-evidence gate owner-directed]
+-> pre-fault stale-safe live capture (56)           [done 2026-08-21 — oracle ARM4 FRESH vs live/stock STALE; A/B 6/6 + cost 6/6; p56b/p56c swap-evidence gates landed same day: guest-scoped proven-safe skips 9/9, prefault_us 8.4-9.7 ms]
 -> block-arm async harvest (57)                     [spec'd 2026-08-21 — freeze-copy in-verb, land post-verb; CAPTURED→LANDED watermark]
 -> isolated gate + block-arm live re-baseline (58)  [spec'd 2026-08-21 — cgroup scope isolation; flip criteria; never another numeric bump]
 ```

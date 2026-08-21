@@ -610,26 +610,35 @@ def main():
         # GLOBAL counter first. This control (S resident, no pressure)
         # verifies the decision matches the counter, whichever way the
         # host reads: clean (≤ floor, default 0) → the sanctioned empty
-        # plan + proof=swap-clean; in use → the census runs and emits
-        # ranges. A synthetic clean /proc (AGENTVFS_PREFAULT_PROC_ROOT,
+        # plan + proof=swap-clean scope=…; in use → the census runs and
+        # emits ranges. p56c: the guest-scoped refinement — on THIS host the
+        # global counter is always dirty (~4 GiB of standing daemon
+        # swap), so the live assertion is scope=guest: the guest's own
+        # smaps sum (S resident → 0 kB) must fire the empty plan where
+        # global alone would NOT have (the whole point of p56c). A
+        # synthetic clean /proc (AGENTVFS_PREFAULT_PROC_ROOT,
         # the RBAPPLY_PROC house pattern — test-only override, set for
-        # this ONE subprocess) then proves the wiring fires on a host
-        # whose standing daemon swap defeats the real-counter proof.
+        # this ONE subprocess) still proves the global wiring fires.
         # Finally a split at this instant: with S resident the split is
         # FRESH with or without the pre-fault leg — abstention is safe.
         def run_plan(extra_env=None):
             env = dict(os.environ)
             if extra_env:
                 env.update(extra_env)
-            return subprocess.run(
-                [str(MEMSNAP), "prefault-plan", "--firecracker",
-                 "--pid", str(fc.pid),
-                 "--memfd-fd", str(memfd),
-                 "--mem-size", str(MEM_SIZE),
-                 "--pagemap-fd", str(pm.fd),
-                 "--parent-manifest", M0b, "--store", str(store)],
-                pass_fds=(memfd, pm.fd),
-                capture_output=True, text=True, env=env)
+            smaps_fd = os.open(f"/proc/{fc.pid}/smaps", os.O_RDONLY)
+            try:
+                return subprocess.run(
+                    [str(MEMSNAP), "prefault-plan", "--firecracker",
+                     "--pid", str(fc.pid),
+                     "--memfd-fd", str(memfd),
+                     "--mem-size", str(MEM_SIZE),
+                     "--pagemap-fd", str(pm.fd),
+                     "--smaps-fd", str(smaps_fd),
+                     "--parent-manifest", M0b, "--store", str(store)],
+                    pass_fds=(memfd, pm.fd, smaps_fd),
+                    capture_output=True, text=True, env=env)
+            finally:
+                os.close(smaps_fd)
         fcapi("PATCH", "/vm", {"state": "Paused"})
         try:
             ctrl = swap_state(fc.pid)
@@ -639,16 +648,42 @@ def main():
             plan0 = run_plan()
             check(plan0.returncode == 0,
                   f"no-pressure control plan failed: {plan0.stderr[:300]}")
-            clean0 = "proof=swap-clean" in plan0.stderr
+            clean_global = "proof=swap-clean scope=global" in plan0.stderr
+            clean_guest = "proof=swap-clean scope=guest" in plan0.stderr
             in_use0 = "proof=swap-in-use" in plan0.stderr
-            check(clean0 != in_use0, f"plan stderr proves one way: {plan0.stderr[:300]}")
-            check(clean0 == (ctrl["meminfo_used_kb"] <= floor_kb),
-                  "the proof decision must match the counter "
-                  f"(used {ctrl['meminfo_used_kb']} kB, clean={clean0})")
+            check((clean_global + clean_guest + in_use0) == 1,
+                  f"plan stderr proves exactly one way: {plan0.stderr[:300]}")
+            # the decision must match the counters: global clean →
+            # scope=global; global dirty but the guest's own sum clean →
+            # scope=guest (p56c — the daemon swap is not the guest's);
+            # guest dirty too → swap-in-use and the census runs
+            global_clean = ctrl["meminfo_used_kb"] <= floor_kb
+            guest_clean = ctrl["smaps_guest_swap_kb"] <= floor_kb
+            check(clean_global == global_clean,
+                  f"scope=global must fire iff the global counter is clean "
+                  f"(used {ctrl['meminfo_used_kb']} kB)")
+            check(clean_guest == (not global_clean and guest_clean),
+                  "the guest-scoped proof must fire iff global is dirty "
+                  f"and the guest sum is clean (global "
+                  f"{ctrl['meminfo_used_kb']} kB, guest smaps "
+                  f"{ctrl['smaps_guest_swap_kb']} kB)")
+            check(in_use0 == (not global_clean and not guest_clean),
+                  "swap-in-use must mean BOTH counters read dirty")
             ranges0 = json.loads(plan0.stdout).get("ranges") or []
-            if clean0:
-                check(not ranges0, "swap-clean must emit the empty plan")
-            # the synthetic-clean wiring check: proof fires, empty plan
+            if clean_global or clean_guest:
+                check(not ranges0, "a swap-clean proof must emit the empty plan")
+            # p56c's live payoff assertion: on this host the global alone
+            # would NOT have fired (standing daemon swap), so the
+            # guest-scoped proof firing IS the refinement under test
+            if not global_clean:
+                check(clean_guest,
+                      "THE p56c assertion: the no-pressure control must "
+                      "fire scope=guest — the guest's smaps sum is clean "
+                      f"({ctrl['smaps_guest_swap_kb']} kB, S resident) "
+                      "while the global counter is not "
+                      f"({ctrl['meminfo_used_kb']} kB of daemon swap)")
+            # the synthetic-clean wiring check: the GLOBAL proof fires,
+            # empty plan
             synth = Path(out) / "synthetic-proc"
             synth.mkdir(exist_ok=True)
             (synth / "meminfo").write_text(
@@ -656,7 +691,7 @@ def main():
                 f"SwapFree: 8388604 kB\n")
             plan_s = run_plan({"AGENTVFS_PREFAULT_PROC_ROOT": str(synth)})
             check(plan_s.returncode == 0
-                  and "proof=swap-clean" in plan_s.stderr
+                  and "proof=swap-clean scope=global" in plan_s.stderr
                   and json.loads(plan_s.stdout) == {"ranges": []},
                   f"synthetic-clean wiring: rc={plan_s.returncode} "
                   f"stdout={plan_s.stdout[:100]} stderr={plan_s.stderr[:200]}")
@@ -673,14 +708,17 @@ def main():
         finally:
             fcapi("PATCH", "/vm", {"state": "Resumed"})
         results["p56b_no_pressure_control"] = {
-            "swap": ctrl, "proof": "swap-clean" if clean0 else "swap-in-use",
+            "swap": ctrl, "proof": ("swap-clean-global" if clean_global else
+                                    "swap-clean-guest" if clean_guest else
+                                    "swap-in-use"),
             "ranges": len(ranges0),
             "pages": sum(x.get("size", 0) for x in ranges0) // PAGE,
             "synthetic_clean_wiring": "proof-fires-empty-plan",
         }
-        log(f"p56b control: swap-used {ctrl['meminfo_used_kb']} kB "
+        log(f"p56b/p56c control: swap-used {ctrl['meminfo_used_kb']} kB "
             f"(swaps {ctrl['swaps_used_kb']}, VmSwap {ctrl['vm_swap_kb']}, "
-            f"smaps {ctrl['smaps_guest_swap_kb']}) → {results['p56b_no_pressure_control']['proof']}"
+            f"smaps {ctrl['smaps_guest_swap_kb']}) → "
+            f"{results['p56b_no_pressure_control']['proof']}"
             f", {len(ranges0)} ranges; split {M_ctrl[:16]}")
 
         # -- 4. pressure until MINCORE says S is OUT (the split's view) ----
@@ -824,26 +862,38 @@ def main():
         # fire — S's content is in a swap slot here, so the global
         # counter reads > 0 and the census must run (a swap-clean verdict
         # here would prove the gate WRONGLY abstains under the very
-        # pressure it exists for).
+        # pressure it exists for). p56c: the guest-scoped proof must not
+        # fire EITHER — S's slot is IN the guest's own smaps sum (~840
+        # MiB measured under this pressure), so per-VM scoping must
+        # refuse exactly where the stale page is live (the gate's whole
+        # reason to exist); the smaps fd is brokered beside the pagemap.
         pf_swap = swap_state(fc.pid)
         check(pf_swap["meminfo_used_kb"] > 0,
               f"ARM4 needs swap in use (S's content lives in a slot); "
               f"meminfo reads {pf_swap['meminfo_used_kb']} kB — the "
               "reproduction did not build")
-        plan = subprocess.run(
-            [str(MEMSNAP), "prefault-plan", "--firecracker",
-             "--pid", str(fc.pid),
-             "--memfd-fd", str(memfd),
-             "--mem-size", str(MEM_SIZE),
-             "--pagemap-fd", str(pm.fd),
-             "--parent-manifest", M0, "--store", str(store)],
-            pass_fds=(memfd, pm.fd),
-            capture_output=True, text=True)
+        smaps_fd = os.open(f"/proc/{fc.pid}/smaps", os.O_RDONLY)
+        try:
+            plan = subprocess.run(
+                [str(MEMSNAP), "prefault-plan", "--firecracker",
+                 "--pid", str(fc.pid),
+                 "--memfd-fd", str(memfd),
+                 "--mem-size", str(MEM_SIZE),
+                 "--pagemap-fd", str(pm.fd),
+                 "--smaps-fd", str(smaps_fd),
+                 "--parent-manifest", M0, "--store", str(store)],
+                pass_fds=(memfd, pm.fd, smaps_fd),
+                capture_output=True, text=True)
+        finally:
+            os.close(smaps_fd)
         t_pf_plan = time.perf_counter() - t
-        check("proof=swap-clean" not in plan.stderr,
-              f"ARM4: swap-clean proof FIRED under pressure — the gate "
+        check("proof=swap-clean scope=global" not in plan.stderr
+              and "proof=swap-clean scope=guest" not in plan.stderr,
+              f"ARM4: a swap-clean proof FIRED under pressure — the gate "
               f"would abstain on a live stale page (swap in use "
-              f"{pf_swap['meminfo_used_kb']} kB): {plan.stderr[:300]}")
+              f"{pf_swap['meminfo_used_kb']} kB global, "
+              f"{pf_swap['smaps_guest_swap_kb']} kB guest smaps): "
+              f"{plan.stderr[:300]}")
         if plan.returncode == 0:
             check("proof=swap-in-use" in plan.stderr,
                   f"ARM4: census path must carry proof=swap-in-use: "
@@ -907,6 +957,11 @@ def main():
             "pages": sum(r.get("size", 0) for r in pf_ranges) // PAGE,
             "S_mincore_after_put": pf_after_put,
             "swap_at_plan": pf_swap,
+            # p56c: the plan's own guest-scope read at this instant (the
+            # census-path diagnostics carry guest-swap=…; here it is the
+            # swap_state measurement at the same pause) — the value the
+            # guest-scoped proof refused on
+            "guest_smaps_swap_kb": pf_swap["smaps_guest_swap_kb"],
         }
         if pf_skip is not None:
             log(f"ARM4 prefault SKIPPED: {pf_skip}")

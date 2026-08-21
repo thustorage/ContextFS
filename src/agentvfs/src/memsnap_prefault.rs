@@ -88,14 +88,48 @@
 //! read). The global counter stays the sound signal: one read, no
 //! per-VMA parse, no brokering.
 //!
+//! p56c (the per-VM refinement): the p56b global proof never fired on
+//! this host — it carries ~4 GiB of STANDING daemon swap, so the
+//! floor-0 counter reads dirty at every instant the adapter plans, and
+//! the armed fix abstained as an accepted-risk skip on the live
+//! checkpoints (the p56b A/B, out/p56b-live-prefault-ab: the size gate
+//! refused at 2685–2748 MiB scoped on 6/9). But the p56b run also
+//! recorded the refinement path above: the guest_mem VMA's smaps
+//! `Swap:` sum tracked the evicted GUEST mass exactly (0 → 840 MiB
+//! under the oracle's pressure; −4 kB on the control page's one-page
+//! fault-back; −~100 MiB on ARM4's 25k-page pre-fault) — the swap slot
+//! is accounted to the shmem VMA even though the EPT-dirtied page left
+//! no host PTE for the per-process counters. p56c makes the proof
+//! per-VM, in decision order: (a) global clean stays the fast path
+//! (scope=global — one meminfo read, unchanged); (b) global dirty now
+//! reads the guest_mem VMAs' smaps `Swap:` sum, and THAT ≤ floor fires
+//! the same empty-plan proof with scope=guest — the daemon's slots are
+//! not the guest's, so the stale-inherit class is provably empty for
+//! THIS VM regardless of the host's other swap; (c) guest dirty keeps
+//! today's census + size gate untouched (a swapped guest page IS in the
+//! guest's sum, so guest-dirty must refuse). The floor knob binds both
+//! scopes. The smaps read needs PTRACE_MODE_READ on FC (yama=1: a
+//! sibling gets EPERM, same as pagemap/memfd), so the adapter brokers
+//! /proc/<fc-pid>/smaps via --smaps-fd exactly like the pagemap fd; the
+//! guest_mem lines inside it are identified and tiling-validated by the
+//! SAME maps parse the census aims at (parse_guest_mem_spans_str — no
+//! new heuristics), and AGENTVFS_PREFAULT_PROC_ROOT remaps both reads
+//! (<root>/meminfo, <root>/<pid>/smaps) for the synthetic tests.
+//! ACCEPTED RESIDUAL (recorded): the guest sum counts the VM's slots,
+//! not pages-with-parent-content — the p56 residual (dirt newer than
+//! the parent, zero parent chunk) is untouched by scoping, and a
+//! floor > 0 weakens BOTH scopes from proof to bound, unchanged.
+//!
 //! Output contract (pinned, the adapter codes against it): the plan
 //! serializes to EXACTLY `{"ranges":[{"gpa":<int>,"size":<int>},...]}` —
 //! guest-physical, page-aligned, coalesced, ascending; diagnostics go
 //! to stderr only. Exceeding the size gate is a loud nonzero exit,
 //! never a silent empty plan. The one sanctioned empty plan is the
-//! swap-clean proof: stdout `{"ranges":[]}`, stderr `proof=swap-clean`,
-//! exit 0 — a proven-safe abstention, distinct from the size gate's
-//! accepted-risk refusal (whose stderr carries no proof= marker).
+//! swap-clean proof: stdout `{"ranges":[]}`, stderr `proof=swap-clean
+//! scope=global|guest` (p56c: the scope distinguishes the counter that
+//! proved it), exit 0 — a proven-safe abstention, distinct from the
+//! size gate's accepted-risk refusal (whose stderr carries no clean
+//! proof= marker).
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -410,7 +444,7 @@ impl SwapEvidence {
     /// re-dirtied guest page is still in RAM and the stale-inherit class
     /// is empty.
     pub fn proven_clean(&self, floor_mib: u64) -> bool {
-        self.used_kib() as u128 * 1024 <= floor_mib as u128 * MIB as u128
+        swap_kib_within_floor(self.used_kib(), floor_mib)
     }
 }
 
@@ -461,6 +495,187 @@ pub fn read_swap_evidence(proc_root: &std::path::Path) -> Result<SwapEvidence> {
     let text = std::fs::read_to_string(&path)
         .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", path.display())))?;
     parse_swap_evidence(&text)
+}
+
+/// p56c: the guest-scoped swap evidence at one instant — the smaps
+/// `Swap:` sum over the guest_mem VMAs, the per-VM form of
+/// SwapEvidence. Measured (the p56b oracle timeline): this sum tracked
+/// the evicted GUEST mass exactly (0 → 840 MiB under the pressure pass;
+/// −4 kB on the control page's fault-back; −~100 MiB on ARM4's
+/// 25k-page pre-fault) while FC's own VmSwap stayed flat — the
+/// EPT-dirtied page leaves no host PTE for the per-process counters,
+/// but its swap slot is accounted to the shmem VMA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestSwapEvidence {
+    /// The guest_mem VMAs' `Swap:` sum, KiB.
+    pub swap_kib: u64,
+    /// guest_mem VMAs summed (diagnostics; the tiling's region count).
+    pub vmas: usize,
+}
+
+/// Parse the guest-scoped swap evidence out of a `/proc/<pid>/smaps`
+/// text: sum the `Swap:` field of every guest_mem VMA. The VMA headers
+/// are identified and validated by the SAME parse the census aims with
+/// — every guest_mem header line (identical maps line shape) is
+/// collected and run through parse_guest_mem_spans_str (single inode,
+/// exact tiling of [0, mem_size)) — so the guest scope is exactly the
+/// VMAs the plan would pre-fault, no second heuristic. Block boundaries
+/// are the smaps header lines (first token `hex-hex`); the p49 oracle's
+/// looser `len>=6` test would misattribute the fields of a PATHLESS
+/// (5-column) anonymous VMA to the VMA above it, so this parse does not
+/// use it. Missing smaps content, a guest VMA whose block carries no
+/// `Swap:` line, a non-numeric value, or a sum that overflows is LOUD —
+/// the empty-plan proof must never fire on a guess about what was not
+/// read.
+pub fn parse_guest_smaps_swap(smaps: &str, mem_size: u64) -> Result<GuestSwapEvidence> {
+    let mut headers = String::new();
+    let mut in_guest = false;
+    let mut block_had_swap = false;
+    let mut swap_kib = 0u64;
+    for line in smaps.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let is_header = cols.len() >= 5
+            && cols[0].split_once('-').is_some_and(|(lo, hi)| {
+                !lo.is_empty()
+                    && !hi.is_empty()
+                    && lo.chars().all(|c| c.is_ascii_hexdigit())
+                    && hi.chars().all(|c| c.is_ascii_hexdigit())
+            });
+        if is_header {
+            if in_guest && !block_had_swap {
+                return Err(CasError::InvalidInput(
+                    "smaps: a guest_mem VMA block carries no Swap: line — not a live \
+                     /proc/<pid>/smaps"
+                        .into(),
+                ));
+            }
+            in_guest = cols[5..].join(" ") == crate::memsnap_fc::GUEST_MEM_MAPS_PATH;
+            if in_guest {
+                headers.push_str(line);
+                headers.push('\n');
+                block_had_swap = false;
+            }
+            continue;
+        }
+        if in_guest && cols.first().copied() == Some("Swap:") {
+            let kb = cols
+                .get(1)
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    CasError::InvalidInput(format!(
+                        "smaps: Swap: value {:?} is not a KiB count",
+                        cols.get(1)
+                    ))
+                })?;
+            swap_kib = swap_kib.checked_add(kb).ok_or_else(|| {
+                CasError::InvalidInput("smaps: the guest_mem Swap: sum overflows u64".into())
+            })?;
+            block_had_swap = true;
+        }
+    }
+    if in_guest && !block_had_swap {
+        return Err(CasError::InvalidInput(
+            "smaps: a guest_mem VMA block carries no Swap: line — not a live \
+             /proc/<pid>/smaps"
+                .into(),
+        ));
+    }
+    let vmas = crate::memsnap_fc::parse_guest_mem_spans_str(&headers, mem_size)?.len();
+    Ok(GuestSwapEvidence { swap_kib, vmas })
+}
+
+/// Read the guest-scoped swap evidence from an open smaps file — the
+/// fd the adapter brokered (it opened /proc/<fc-pid>/smaps as FC's
+/// ancestor; yama=1 denies the sibling plan process the open) or the
+/// AGENTVFS_PREFAULT_PROC_ROOT test path. One seq_file read, no page of
+/// the target is ever touched.
+pub fn read_guest_smaps_swap(smaps: &File, mem_size: u64) -> Result<GuestSwapEvidence> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    let mut f = smaps;
+    f.read_to_string(&mut text)
+        .map_err(|e| CasError::InvalidInput(format!("read smaps: {e}")))?;
+    parse_guest_smaps_swap(&text, mem_size)
+}
+
+/// The smaps path under a /proc root — `<root>/<pid>/smaps`. The
+/// p56c test seam beside read_swap_evidence's `<root>/meminfo`:
+/// AGENTVFS_PREFAULT_PROC_ROOT remaps both, so a synthetic root drives
+/// the whole decision without a live FC.
+pub fn guest_smaps_path(proc_root: &std::path::Path, pid: u32) -> std::path::PathBuf {
+    proc_root.join(format!("{pid}/smaps"))
+}
+
+/// The KiB-vs-floor compare both scopes share (u128: the floor is
+/// env-supplied and must not overflow the decision; the boundary is
+/// inclusive — used == floor fires).
+pub fn swap_kib_within_floor(kib: u64, floor_mib: u64) -> bool {
+    kib as u128 * 1024 <= floor_mib as u128 * MIB as u128
+}
+
+/// The p56c gate decision, in order: (a) the p56b global fast path; (b)
+/// the per-VM refinement — global dirty, but the guest_mem smaps sum is
+/// ≤ floor; (c) neither, so today's census + size gate run. `guest` is
+/// None until the global check has NOT fired (the CLI reads smaps
+/// lazily — the fast path stays one meminfo read), so a dirty global
+/// with no guest evidence is decision (c), never a silent guest-clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapProof {
+    /// Global swap-in-use ≤ floor: no swap content anywhere, the class
+    /// is empty for every VM on the host.
+    CleanGlobal,
+    /// Global dirty but the guest's own sum ≤ floor: the in-use slots
+    /// are not this VM's, the class is empty for THIS VM.
+    CleanGuest,
+    /// Neither proof: the census + size gate decide (accepted-risk
+    /// abstention shape unchanged).
+    InUse,
+}
+
+/// The pure decision core over both evidences (unit-testable without
+/// env races; the CLI calls it after reading what the order requires).
+pub fn decide_swap_proof(
+    global: &SwapEvidence,
+    guest: Option<&GuestSwapEvidence>,
+    floor_mib: u64,
+) -> SwapProof {
+    if global.proven_clean(floor_mib) {
+        SwapProof::CleanGlobal
+    } else if guest.is_some_and(|g| swap_kib_within_floor(g.swap_kib, floor_mib)) {
+        SwapProof::CleanGuest
+    } else {
+        SwapProof::InUse
+    }
+}
+
+impl SwapProof {
+    /// The stderr marker the plan prints — the exact tokens the adapter
+    /// greps and the oracle asserts: `proof=swap-clean scope=global` /
+    /// `proof=swap-clean scope=guest` for the two empty-plan proofs,
+    /// `proof=swap-in-use` for the census path. p56b's marker was the
+    /// scope-less `proof=swap-clean`; the clean arm now always carries a
+    /// scope, or the guest refinement would be indistinguishable in the
+    /// record (the adapter maps scope=guest to its own distinct
+    /// prefault_proof value).
+    pub fn marker(&self) -> &'static str {
+        match self {
+            SwapProof::CleanGlobal => "proof=swap-clean scope=global",
+            SwapProof::CleanGuest => "proof=swap-clean scope=guest",
+            SwapProof::InUse => "proof=swap-in-use",
+        }
+    }
+}
+
+/// Parse a plan stderr's proof marker back — the executable grammar the
+/// adapter and the p49 oracle grep: the first line carrying a proof=
+/// token decides. A clean marker without a scope (the p56b shape, no
+/// emitter produces it anymore), an unknown proof value, or no marker
+/// at all is None — never a guess.
+pub fn parse_proof_marker(stderr: &str) -> Option<SwapProof> {
+    let line = stderr.lines().find(|l| l.contains("proof="))?;
+    [SwapProof::CleanGuest, SwapProof::CleanGlobal, SwapProof::InUse]
+        .into_iter()
+        .find(|p| line.contains(p.marker()))
 }
 
 /// Parse the floor knob (None = unset → 0). Pure, like
@@ -626,8 +841,10 @@ pub fn prefault_census(
 mod tests {
     //! The p56 census's pure cores — region mirror, pagemap
     //! classification, coalescing, GPA translation, the size gate, the
-    //! env knob, the pinned JSON — plus one plumbing test over a REAL
-    //! memfd + this process's own /proc maps and pagemap (swapped pages
+    //! env knob, the pinned JSON — the p56b/p56c swap-evidence cores
+    //! (meminfo, the guest-smaps parse, the scoped decision and its
+    //! markers) — plus one plumbing test over a REAL memfd + this
+    //! process's own /proc maps and pagemap (swapped pages
     //! cannot be produced in a unit test; the bit-62 arm is covered by
     //! the classification tests).
     use super::*;
@@ -876,6 +1093,206 @@ mod tests {
         let empty = tempfile::tempdir().expect("tempdir 2");
         let err = read_swap_evidence(empty.path()).unwrap_err().to_string();
         assert!(err.contains("meminfo"), "{err}");
+    }
+
+    /// A smaps text in the FC shape: unrelated VMAs (a pathless anon
+    /// block, whose `Swap:` must NOT be attributed to the guest just
+    /// because it follows a guest VMA), then the two guest_mem blocks
+    /// with their `Swap:` fields. `guest_kb` sets each guest block's
+    /// Swap: line, `other_kb` the anon block's.
+    fn synthetic_smaps(guest_kb: u64, other_kb: u64) -> String {
+        format!(
+            "7f0000000000-7f0000001000 rw-p 00000000 00:00 0\n\
+             Size:                  4 kB\n\
+             Swap:                  {other_kb} kB\n\
+             500000000000-5000c0000000 rw-s 00000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+             Size:             3145728 kB\n\
+             Swap:              {guest_kb} kB\n\
+             600000000000-600040000000 rw-s c0000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+             Size:             1048576 kB\n\
+             Swap:              {guest_kb} kB\n"
+        )
+    }
+
+    /// p56c: the guest-scope parse — only the guest_mem VMAs' Swap:
+    /// counts, identified through the SAME tiling validation the census
+    /// aims at, loud on every malformation.
+    #[test]
+    fn guest_smaps_swap_parses_only_the_guest_vmas() {
+        // this host's standing shape: the guest clean while 4 GiB of
+        // daemon swap sits elsewhere (the anon block here) — the exact
+        // case the per-VM proof exists for
+        let g = parse_guest_smaps_swap(&synthetic_smaps(0, 4 * 1024 * 1024), 4 << 30)
+            .expect("guest-clean smaps");
+        assert_eq!(g.swap_kib, 0);
+        assert_eq!(g.vmas, 2, "the two guest_mem regions");
+        // the oracle's measured pressure shape: the guest sum carries
+        // the evicted mass (840 MiB = 860160 kB), split across regions
+        let g = parse_guest_smaps_swap(&synthetic_smaps(430_080, 4 * 1024 * 1024), 4 << 30)
+            .expect("guest-dirty smaps");
+        assert_eq!(g.swap_kib, 860_160, "both guest VMAs sum");
+        // the smaps path under a /proc root (the synthetic test seam)
+        assert_eq!(
+            guest_smaps_path(std::path::Path::new("/proc"), 4242),
+            std::path::Path::new("/proc/4242/smaps")
+        );
+        // the same fixture through the file path: read_guest_smaps_swap
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("s"), synthetic_smaps(0, 1)).expect("fixture");
+        let f = std::fs::File::open(tmp.path().join("s")).expect("open");
+        let g = read_guest_smaps_swap(&f, 4 << 30).expect("via file");
+        assert_eq!(g.swap_kib, 0);
+        // this process's own smaps is NOT asserted here: the sibling
+        // census tests map a REAL guest_mem memfd in this same process,
+        // so a concurrent /proc/self/smaps read legitimately contains
+        // guest VMAs — the no-guest-lines guard is covered by the empty
+        // text case below instead
+        // missing Swap: line inside a guest block is loud — the p49
+        // oracle's looser header test (cols>=6) would instead silently
+        // attribute the NEXT block's fields
+        let missing = "500000000000-5000c0000000 rw-s 00000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+                       Size:             3145728 kB\n\
+                       600000000000-600040000000 rw-s c0000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+                       Size:             1048576 kB\n\
+                       Swap:                   8 kB\n";
+        let err = parse_guest_smaps_swap(missing, 4 << 30).unwrap_err().to_string();
+        assert!(err.contains("no Swap: line"), "{err}");
+        // a malformed Swap: value is loud, never 0
+        let bad_val = "500000000000-5000c0000000 rw-s 00000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+                       Swap:              x kB\n\
+                       600000000000-600040000000 rw-s c0000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+                       Swap:                   8 kB\n";
+        assert!(parse_guest_smaps_swap(bad_val, 4 << 30).is_err());
+        // a non-numeric "value" on a header-shaped line is loud, not a
+        // skipped guest block
+        let bad_addr = synthetic_smaps(0, 0).replacen(
+            "500000000000-5000c0000000",
+            "500000000000-zzzzzzzzzzzz",
+            1,
+        );
+        assert!(parse_guest_smaps_swap(&bad_addr, 4 << 30).is_err());
+        // empty text is loud (no guest VMA at all)
+        let err = parse_guest_smaps_swap("", 4 << 30).unwrap_err().to_string();
+        assert!(err.contains("no /memfd:guest_mem"), "{err}");
+        // the guest scope must tile: two VMAs naming only 3 GiB of the
+        // declared 4 GiB is refused (the same never-a-guess rule as the
+        // census's own region_gpas)
+        let short = "500000000000-5000c0000000 rw-s 00000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+                     Swap:                   0 kB\n\
+                     600000000000-600030000000 rw-s c0000000 00:05 55885        /memfd:guest_mem (deleted)\n\
+                     Swap:                   0 kB\n";
+        assert!(parse_guest_smaps_swap(short, 4 << 30).is_err());
+    }
+
+    /// p56c: the scoped decision — the order, the floor semantics on
+    /// both counters, and the absent-guest case.
+    #[test]
+    fn swap_proof_scopes_in_order() {
+        // this host's no-pressure shape: ~4 GiB daemon swap global, the
+        // guest itself clean — the global alone must NOT fire, the guest
+        // scope must (THE p56c case)
+        let dirty_global = parse_swap_evidence(
+            "SwapTotal:  8388604 kB\nSwapFree:  4190568 kB\n", // used 4198036
+        )
+        .unwrap();
+        let clean_guest = GuestSwapEvidence { swap_kib: 0, vmas: 2 };
+        assert!(!dirty_global.proven_clean(0), "global alone is dirty");
+        assert_eq!(
+            decide_swap_proof(&dirty_global, Some(&clean_guest), 0),
+            SwapProof::CleanGuest,
+            "guest-clean fires despite the daemon swap",
+        );
+        // the oracle's pressure shape: the guest sum carries ~840 MiB —
+        // neither proof may fire (the census must run)
+        let dirty_guest = GuestSwapEvidence { swap_kib: 860_160, vmas: 2 };
+        assert_eq!(
+            decide_swap_proof(&dirty_global, Some(&dirty_guest), 0),
+            SwapProof::InUse,
+        );
+        // global clean wins before the guest is even read (the fast
+        // path; the CLI passes None there)
+        let clean_global = parse_swap_evidence(
+            "SwapTotal:  8388604 kB\nSwapFree:  8388604 kB\n",
+        )
+        .unwrap();
+        assert_eq!(
+            decide_swap_proof(&clean_global, None, 0),
+            SwapProof::CleanGlobal,
+        );
+        // and it outranks a DIRTY guest too (global 0 means no swap
+        // content anywhere — a nonzero guest sum there would be a
+        // counter inconsistency, but the order is still global-first)
+        assert_eq!(
+            decide_swap_proof(&clean_global, Some(&dirty_guest), 0),
+            SwapProof::CleanGlobal,
+        );
+        // global dirty, no guest evidence: decision (c), never a silent
+        // guest-clean (the CLI reads smaps before deciding, so this
+        // shape means "not supplied" — loud at the read, InUse here)
+        assert_eq!(
+            decide_swap_proof(&dirty_global, None, 0),
+            SwapProof::InUse,
+        );
+        // the floor binds BOTH counters: 100 MiB of guest swap fires
+        // under a 100 MiB floor (inclusive boundary) but not under 99,
+        // and a global counter at exactly 100 MiB used fires on the
+        // global path alone
+        let guest_100 = GuestSwapEvidence { swap_kib: 100 * 1024, vmas: 2 };
+        assert_eq!(
+            decide_swap_proof(&dirty_global, Some(&guest_100), 100),
+            SwapProof::CleanGuest,
+        );
+        assert_eq!(
+            decide_swap_proof(&dirty_global, Some(&guest_100), 99),
+            SwapProof::InUse,
+        );
+        let global_100 = parse_swap_evidence("SwapTotal: 200000 kB\nSwapFree: 97600 kB\n")
+            .unwrap(); // used 102400 kB = 100 MiB exactly
+        assert_eq!(
+            decide_swap_proof(&global_100, Some(&dirty_guest), 100),
+            SwapProof::CleanGlobal,
+        );
+        assert_eq!(
+            decide_swap_proof(&global_100, Some(&dirty_guest), 99),
+            SwapProof::InUse,
+        );
+        // a floor large enough to overflow u64 MiB→bytes still decides
+        assert!(swap_kib_within_floor(u64::MAX, u64::MAX), "u128 math");
+        assert!(!swap_kib_within_floor(u64::MAX, 1 << 10));
+    }
+
+    /// p56c: the marker grammar — the adapter and the oracle parse the
+    /// plan's stderr with parse_proof_marker; the scope is what tells
+    /// the two clean proofs apart.
+    #[test]
+    fn proof_markers_round_trip() {
+        assert_eq!(SwapProof::CleanGlobal.marker(), "proof=swap-clean scope=global");
+        assert_eq!(SwapProof::CleanGuest.marker(), "proof=swap-clean scope=guest");
+        assert_eq!(SwapProof::InUse.marker(), "proof=swap-in-use");
+        for p in [SwapProof::CleanGlobal, SwapProof::CleanGuest, SwapProof::InUse] {
+            let line = format!("PREFAULT-PLAN {} swap-used=1KiB floor=0MiB — …", p.marker());
+            assert_eq!(parse_proof_marker(&line), Some(p), "{line}");
+        }
+        // multi-line stderr: the first proof= line decides
+        assert_eq!(
+            parse_proof_marker("noise\nPREFAULT-PLAN proof=swap-clean scope=guest x\nmore"),
+            Some(SwapProof::CleanGuest),
+        );
+        // the CLEAN markers are distinct tokens — scope=guest must not
+        // parse as the global proof and vice versa
+        assert_ne!(
+            parse_proof_marker(&format!("x {} x", SwapProof::CleanGuest.marker())),
+            Some(SwapProof::CleanGlobal),
+        );
+        assert_ne!(
+            parse_proof_marker(&format!("x {} x", SwapProof::CleanGlobal.marker())),
+            Some(SwapProof::CleanGuest),
+        );
+        // no marker, an unknown proof value, or a scope-less clean (the
+        // p56b shape, no longer emitted) is None — never a guess
+        assert_eq!(parse_proof_marker("size gate tripped"), None);
+        assert_eq!(parse_proof_marker("proof=swap-banana"), None);
+        assert_eq!(parse_proof_marker("proof=swap-clean\n"), None);
     }
 
     #[test]

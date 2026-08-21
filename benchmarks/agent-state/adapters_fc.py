@@ -73,7 +73,15 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 leave RAM via swap) and the plan short-circuits to
                 {"ranges":[]} with proof=swap-clean on stderr; the record
                 then carries prefault_proof="swap-clean" with
-                prefault_skipped null (proven-safe abstention). Any
+                prefault_skipped null (proven-safe abstention). p56c:
+                a dirty GLOBAL counter (this host's standing ~4 GiB of
+                daemon swap) no longer ends the proof — the plan also
+                reads the guest_mem VMAs' smaps Swap: sum (the adapter
+                brokers /proc/<fc-pid>/smaps beside the pagemap fd) and
+                guest-clean fires the same empty-plan proof as
+                prefault_proof="swap-clean-guest" (distinct from the
+                global "swap-clean": the daemon's slots are not the
+                guest's); guest-dirty keeps the census + size gate. Any
                 failure — absent capability, unpatched binary, tripped
                 size gate — records prefault_skipped and proceeds with
                 today's capture (never die, never silent); prefault_us
@@ -1169,7 +1177,10 @@ class FcAgentvfsAdapter:
         memfd nor open /proc/<pid>/pagemap, so the adapter brokers BOTH —
         the memfd already brokered by _live_memfd, the pagemap opened
         here (the ancestor may) — passing them with pass_fds, the same
-        brokering shape the live split itself uses. NEVER raises — the
+        brokering shape the live split itself uses. p56c: the smaps fd is
+        brokered the same way (the per-VM swap gate reads the guest_mem
+        VMAs' Swap: sum out of /proc/<pid>/smaps — yama=1 denies the
+        sibling the open there too). NEVER raises — the
         §4af operating-bound posture: a tripped size gate or failed
         census (plan exit != 0), an absent KVM capability or FC built
         before the pre-fault patch (the API answers with the Error
@@ -1182,9 +1193,12 @@ class FcAgentvfsAdapter:
         skipped = None
         proof = None
         pagemap = None
+        smaps = None
         try:
             pagemap = os.open(f"/proc/{self.fc_proc.pid}/pagemap",
                               os.O_RDONLY)
+            smaps = os.open(f"/proc/{self.fc_proc.pid}/smaps",
+                            os.O_RDONLY)
             r = subprocess.run(
                 [MEMSNAP, "prefault-plan", "--firecracker",
                  "--pid", str(self.fc_proc.pid),
@@ -1192,6 +1206,7 @@ class FcAgentvfsAdapter:
                  "--mem-size",
                  str(self._machine_cfg()["mem_size_mib"] * 1024 * 1024),
                  "--pagemap-fd", str(pagemap),
+                 "--smaps-fd", str(smaps),
                  # the parent union: the p56 measured divergence — EPT-
                  # dirtied pages reclaim to a CLEAN FC-PTE unmap (no bit
                  # 62), so the parent's non-zero chunks must scope them.
@@ -1199,7 +1214,7 @@ class FcAgentvfsAdapter:
                  # at the call site).
                  "--parent-manifest", self.mem_base,
                  "--store", str(self._store())],
-                pass_fds=(memfd, pagemap),
+                pass_fds=(memfd, pagemap, smaps),
                 capture_output=True, text=True, check=False)
             if r.returncode != 0:
                 # nonzero = the size gate tripped or the census failed —
@@ -1210,23 +1225,28 @@ class FcAgentvfsAdapter:
                     ranges = json.loads(r.stdout).get("ranges") or []
                 except ValueError:
                     skipped = f"plan-not-json: {r.stdout.strip()[:200]}"
-                # p56b: the plan's stderr carries the swap-evidence proof —
-                # proof=swap-clean (empty plan, exit 0) means the global
-                # swap counter was at/below the floor: no re-dirtied guest
-                # page can be out of RAM, so abstaining is PROVEN-safe
-                # (prefault_skipped stays None, the proof field records
-                # why). Anything else (census ran: proof=swap-in-use, or
-                # no marker at all) keeps the old field semantics.
-                if skipped is None and "proof=swap-clean" in r.stderr:
+                # p56b/p56c: the plan's stderr carries the swap-evidence
+                # proof — proof=swap-clean scope=<global|guest> (empty
+                # plan, exit 0) means that counter was at/below the
+                # floor: no re-dirtied guest page can be out of RAM, so
+                # abstaining is PROVEN-safe (prefault_skipped stays
+                # None, the proof field records why, the scope kept as
+                # swap-clean vs swap-clean-guest). Anything else (census
+                # ran: proof=swap-in-use, or no marker at all) keeps the
+                # old field semantics.
+                if skipped is None and "proof=swap-clean scope=global" in r.stderr:
                     proof = "swap-clean"
+                elif skipped is None and "proof=swap-clean scope=guest" in r.stderr:
+                    proof = "swap-clean-guest"
         except Exception as e:  # noqa: BLE001 — never fail a checkpoint
             skipped = f"plan-failed: {e}"
         finally:
-            if pagemap is not None:
-                try:
-                    os.close(pagemap)
-                except OSError:
-                    pass
+            for fd in (pagemap, smaps):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         if skipped is None and ranges:
             resp = self.fc("PUT", "/vm/pre-fault-memory",
                            {"ranges": ranges})
@@ -1240,9 +1260,13 @@ class FcAgentvfsAdapter:
             "prefault_ranges": len(ranges),
             "prefault_pages": sum(x.get("size", 0) for x in ranges) // 4096,
             "prefault_skipped": skipped,
-            # null unless the p56b swap-clean proof fired (distinct from a
-            # None skipped: proven-safe abstention vs armed-and-faulted vs
-            # accepted-risk skip, which keeps prefault_skipped set)
+            # null unless a p56b/p56c swap-clean proof fired (distinct
+            # from a None skipped: proven-safe abstention vs
+            # armed-and-faulted vs accepted-risk skip, which keeps
+            # prefault_skipped set); "swap-clean" = the global counter,
+            # "swap-clean-guest" = the guest_mem VMAs' own smaps sum
+            # (p56c, this host's standing daemon swap makes this the
+            # one that fires here)
             "prefault_proof": proof,
         }
 

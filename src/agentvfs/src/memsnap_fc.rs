@@ -449,7 +449,7 @@ pub struct LiveRegionVa {
 /// How `/memfd:guest_mem (deleted)` shows in /proc/<fc-pid>/maps: one
 /// MAP_SHARED line per guest-RAM region of the single sealed memfd
 /// (vstate/memory.rs:memfd_backed → create's running file offset).
-const GUEST_MEM_MAPS_PATH: &str = "/memfd:guest_mem (deleted)";
+pub(crate) const GUEST_MEM_MAPS_PATH: &str = "/memfd:guest_mem (deleted)";
 
 /// Parse `/proc/<pid>/maps` for the guest-RAM regions and require them to
 /// tile [0, mem_size) EXACTLY: every `/memfd:guest_mem (deleted)` line,
@@ -466,11 +466,14 @@ pub fn parse_guest_mem_maps(pid: u32, mem_size: u64) -> Result<Vec<LiveRegion>> 
     parse_guest_mem_maps_str(&maps, mem_size)
 }
 
-/// The maps-parse core over synthetic text (the unit-test seam):
-/// [(file_off, len, ino, vbase)] for every guest_mem line, validated to
-/// tile [0, mem_size) exactly, sorted by offset — the plain parse drops
-/// the VA, the VA parse keeps it.
-fn parse_guest_mem_spans_str(maps: &str, mem_size: u64) -> Result<Vec<(u64, u64, u64, u64)>> {
+/// The maps-parse core over synthetic text (the unit-test seam, and the
+/// p56c smaps guest-scope seam): [(file_off, len, ino, vbase)] for every
+/// guest_mem line, validated to tile [0, mem_size) exactly, sorted by
+/// offset — the plain parse drops the VA, the VA parse keeps it.
+/// parse_guest_smaps_swap feeds it the guest_mem header lines lifted
+/// out of a smaps text (identical line shape), so the guest scope is
+/// identified by THIS parse, not a second heuristic.
+pub(crate) fn parse_guest_mem_spans_str(maps: &str, mem_size: u64) -> Result<Vec<(u64, u64, u64, u64)>> {
     // addr perms off dev ino pathname — the pathname column is the filter.
     // The pathname itself contains a space ("... (deleted)"), so the line
     // splits into at most 6 whitespace-run fields: everything past the

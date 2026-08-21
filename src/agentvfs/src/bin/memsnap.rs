@@ -31,7 +31,7 @@
 //!             come from, --mem-size the guest RAM size; present =
 //!             mincore on this split's own RO mapping. --mem-file is not
 //!             given in this mode (the memfd is the page source)
-//!        memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--parent-manifest <hex> --store <dir>]
+//!        memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]
 //!          -> Phase 56: the pre-fault census over a PAUSED FC process —
 //!             the safe pre-fault set for the stale-safe live split:
 //!             mincore-absent ∩ pagemap-bit-62-swapped (pages the split
@@ -184,9 +184,9 @@ use agentvfs::memsnap_fc::{
     split_firecracker_live, split_firecracker_with,
 };
 use agentvfs::memsnap_prefault::{
-    prefault_census, prefault_max_bytes_from_env, prefault_proc_root,
-    prefault_swap_floor_mib_from_env, read_swap_evidence, PREFAULT_MAX_MIB_ENV,
-    PREFAULT_SWAP_FLOOR_MIB_ENV,
+    decide_swap_proof, guest_smaps_path, prefault_census, prefault_max_bytes_from_env,
+    prefault_proc_root, prefault_swap_floor_mib_from_env, read_guest_smaps_swap,
+    read_swap_evidence, SwapProof, PREFAULT_MAX_MIB_ENV, PREFAULT_SWAP_FLOOR_MIB_ENV,
 };
 use agentvfs::memsnap_mapped::{
     join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
@@ -200,7 +200,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
          \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
-         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
+         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
@@ -468,12 +468,20 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
 /// moving target and the plan would be stale by construction).
 /// p56b: BEFORE the census, the global swap evidence gates the whole
 /// leg — swap-in-use ≤ AGENTVFS_PREFAULT_SWAP_FLOOR_MIB short-circuits
-/// to the sanctioned empty plan with `proof=swap-clean` on stderr (the
-/// stale-inherit class is provably empty; see the module header); swap
-/// in use keeps today's census + size gate, with `proof=swap-in-use`
-/// riding the census diagnostics.
+/// to the sanctioned empty plan with `proof=swap-clean scope=global` on
+/// stderr (the stale-inherit class is provably empty; see the module
+/// header); swap in use keeps today's census + size gate, with
+/// `proof=swap-in-use` riding the census diagnostics.
+/// p56c: a global refusal is not the end — the guest_mem VMAs' own
+/// smaps `Swap:` sum is read next (brokered like the pagemap fd via
+/// --smaps-fd; this host's ~4 GiB of standing daemon swap keeps the
+/// global counter over any floor, and the daemon's slots are not the
+/// guest's) and ≤ floor short-circuits the same way with `proof=
+/// swap-clean scope=guest`. Both floors are the same knob; the guest
+/// read is loud on any failure, never a silent weaker proof.
 fn prefault_plan_cmd(args: &[String]) -> Result<()> {
-    let (mut pid, mut memfd_fd, mut mem_size, mut pagemap_fd) = (None, None, None, None);
+    let (mut pid, mut memfd_fd, mut mem_size, mut pagemap_fd, mut smaps_fd) =
+        (None, None, None, None, None);
     let (mut parent_hex, mut store_dir) = (None, None);
     let mut i = 3; // args[1] = "prefault-plan", args[2] = "--firecracker"
     while i < args.len() {
@@ -504,6 +512,14 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
                 );
                 i += 2;
             }
+            "--smaps-fd" => {
+                smaps_fd = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--smaps-fd: not a number"))?,
+                );
+                i += 2;
+            }
             "--parent-manifest" => {
                 parent_hex = Some(val(i)?.clone());
                 i += 2;
@@ -527,18 +543,61 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     // p56b: the swap evidence FIRST — one meminfo read, and a clean
     // counter proves the stale-inherit class empty without the census's
     // parent-manifest read + mincore/pagemap walk (the sanctioned empty
-    // plan: proof=swap-clean on stderr, exit 0 — the module header's
-    // output contract).
+    // plan: proof=swap-clean scope=global on stderr, exit 0 — the module
+    // header's output contract).
     let floor_mib = prefault_swap_floor_mib_from_env()?;
     let swap = read_swap_evidence(&prefault_proc_root())?;
     if swap.proven_clean(floor_mib) {
         eprintln!(
-            "PREFAULT-PLAN proof=swap-clean swap-used={}KiB swap-total={}KiB \
-             floor={floor_mib}MiB ({PREFAULT_SWAP_FLOOR_MIB_ENV}) — no swap in use: a \
-             re-dirtied guest page cannot be out of RAM, the stale-inherit class is \
-             provably empty",
+            "PREFAULT-PLAN {} swap-used={}KiB swap-total={}KiB floor={floor_mib}MiB \
+             ({PREFAULT_SWAP_FLOOR_MIB_ENV}) — no swap in use anywhere: a re-dirtied \
+             guest page cannot be out of RAM, the stale-inherit class is provably \
+             empty",
+            SwapProof::CleanGlobal.marker(),
             swap.used_kib(),
             swap.total_kib,
+        );
+        println!("{{\"ranges\":[]}}");
+        return Ok(());
+    }
+    // p56c: the per-VM refinement. The global counter is dirty — on this
+    // host it always is (~4 GiB of standing daemon swap, p56b measured)
+    // — but the daemon's slots are not the guest's: the guest_mem VMAs'
+    // own smaps `Swap:` sum is the per-VM counter, and when THAT is ≤
+    // floor the stale-inherit class is provably empty for THIS VM. Read
+    // lazily (the global fast path above stays one meminfo read) and
+    // loudly: the open needs PTRACE_MODE_READ on FC — yama=1 denies a
+    // sibling, so the adapter brokers /proc/<fc-pid>/smaps via
+    // --smaps-fd exactly like the pagemap fd — and a missing or
+    // malformed file is an error, never a silent fall-through to a
+    // weaker proof.
+    let smaps = match smaps_fd {
+        Some(s) if s >= 0 => unsafe {
+            <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(s)
+        },
+        _ => {
+            let path = guest_smaps_path(&prefault_proc_root(), pid);
+            std::fs::File::open(&path).map_err(|e| {
+                fc_bad_usage(&format!(
+                    "open {}: {e} — a sibling cannot read it under yama=1; have the \
+                     adapter broker it and pass --smaps-fd",
+                    path.display()
+                ))
+            })?
+        }
+    };
+    let guest = read_guest_smaps_swap(&smaps, mem_size)?;
+    drop(smaps);
+    if decide_swap_proof(&swap, Some(&guest), floor_mib) == SwapProof::CleanGuest {
+        eprintln!(
+            "PREFAULT-PLAN {} swap-used={}KiB guest-swap={}KiB guest-vmas={} \
+             floor={floor_mib}MiB ({PREFAULT_SWAP_FLOOR_MIB_ENV}) — the swap in use \
+             is not this VM's: no guest_mem page can be out of RAM, the \
+             stale-inherit class is provably empty for THIS VM",
+            SwapProof::CleanGuest.marker(),
+            swap.used_kib(),
+            guest.swap_kib,
+            guest.vmas,
         );
         println!("{{\"ranges\":[]}}");
         return Ok(());
@@ -590,11 +649,13 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     let census = prefault_census(&pagemap, &memfd, &spans, mem_size, max_bytes, parent.as_deref())?;
     let s = &census.stats;
     eprintln!(
-        "PREFAULT-PLAN proof=swap-in-use swap-used={}KiB floor={floor_mib}MiB \
+        "PREFAULT-PLAN {} swap-used={}KiB guest-swap={}KiB floor={floor_mib}MiB \
          ({PREFAULT_SWAP_FLOOR_MIB_ENV}) regions={} present(mincore)={} absent(mincore)={} \
          present(pagemap)={} swapped(pagemap)={} scoped={} of-which-parent={} \
          ranges={} bytes={} gate={}MiB ({PREFAULT_MAX_MIB_ENV})",
+        SwapProof::InUse.marker(),
         swap.used_kib(),
+        guest.swap_kib,
         spans.len(),
         s.mincore_present_pages,
         s.mincore_absent_pages,

@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -1284,6 +1284,54 @@ sole RW owner — exactly the rollback's discard semantics; a pre-spawned daemon
 on the live store would either recover-truncate the active daemon's unfsynced
 appends or break the commit chain past one restore).
 
+## Next Arc — Capture and Block-Arm Improvements (decided 2026-08-21)
+
+Owner direction, six points, in one spec
+(`docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md`;
+one capture variable per gate run, the c46-saga house rule):
+
+1. **Pre-fault port closing the p49 stale-inherit hole [spec'd, p56]** —
+   port `KVM_PRE_FAULT_MEMORY` from the kvcache-ai FC fork (`dcb1186c`,
+   clone `/tmp/kvc-fc`) into `thirdparty/firecracker` (virtio-fs-device @
+   `a6d4e8f7`, adapt — the target is v1.16.0-dev, not a cherry-pick); wire
+   pause → census → pre-fault the pagemap-bit-62-scoped absent set (size
+   gate: naive ~4 GiB full-absent pre-fault blows the pause window; pread
+   measured 6.7–12× there) → re-walk split via the adapter's curl FC
+   channel; the p49 oracle's new prefault arm must flip STALE-PROVEN to
+   fresh-reads.
+2. **Block-arm async harvest [spec'd, p57]** — freeze-point sparse copy
+   in-verb (9–52 ms), parse/apply/commit land post-verb while the guest
+   runs (~155–295 ms/verb off the 1114 ms-class wall; the RAM half
+   dominates, no fs-arm parity promised); CAPTURED→LANDED durability
+   watermark replaces triple-durable-at-return; rollback walls land
+   synchronously by design.
+3. **Gate isolation + block-arm live re-baseline toward flipping the p53
+   opt-in [spec'd, p58]** — `sudo systemd-run --scope` (AllowedCPUs/
+   IOWeight/IO caps on nvme0n1p1/MemoryHigh+Max, then `sudo -u zzh`
+   inside; no user manager, password sudo); protocol freeze 900/1100 →
+   isolated control gate (must converge toward the 216–283 ms dedicated
+   tails, else STOP) → isolated p47 block A/B (≥2× must reproduce) →
+   isolated gate24 block-live-ON ×2 → flip criteria (all-pass, new stamp
+   with tripwire arithmetic, net-wall accounting, consumer sweep incl.
+   gate25/p27, owner approval). Under clean isolation a c46 breach becomes
+   regression evidence — the environment excuse expires.
+4. **PARKED, design input only**: AgentENV-style shared read-only base
+   image + per-child CoW overlay for fork fanout — their ublk refcounted
+   template sharing is the one axis their design beats ours; our store
+   economics (1–16 MB/fork) already beat their 0–581 MB dedup-thermal.
+5. **FUSE reducers** (io_uring backend / passthrough base reads /
+   branch-scoped metadata caching) **stay unfunded** — re-evaluate only if
+   the fs arm remains default after p57.
+6. **Comparison-record note**: AgentENV ≥ v0.1.3 is stale-safe by default
+   via KVM dirty tracking — every recorded agentenv-fc number (§3b, the
+   7.41 s frame) describes pin 07933a6 + mincore; a future re-baseline
+   measures a different baseline on both axes (correctness fixed, tracking
+   tax added).
+
+Audit provenance: kvcache-ai/firecracker fork verified at `dcb1186c`
+(clone `/tmp/kvc-fc`; endpoint follows the tracking knob, vm.rs:329-340);
+aenv-deps release = `90288c39`, predating the pre-fault API.
+
 ## Expected Progression
 
 ```text
@@ -1335,6 +1383,9 @@ spike (boot / staleness envelope)                 [done]
 -> block-drain spike (42)                         [done — stop-first quiesce + replacement apply closes the Phase 39 class spike-side on the block arm; p42 3/3 fixed PASS + 1/1 off PASS-DEMO; production wiring is Phases 43-44]
 -> block-drain production wiring (43)             [done — rbapply --drain + driver stop-first sequencing + adapter gates A/B, default-ON block arm; 14/14 cells; block digs 26/26 x3 drain-ON (280-371 ms, in-band) + fs 26/26 + off control; zero src diff]
 -> block-drain gate: gate24 re-baseline (44)      [done — PASS 6/6 x2 drain-ON; budgets 650/900 re-frozen with the miscalibration stamped (verify-run FAIL kept, never retconned); p42 in the battery; 446/446 + clippy; zero src diff]
+-> pre-fault stale-safe live capture (56)           [spec'd 2026-08-21 — port KVM_PRE_FAULT_MEMORY in-pause; p49 oracle arm must flip STALE-PROVEN]
+-> block-arm async harvest (57)                     [spec'd 2026-08-21 — freeze-copy in-verb, land post-verb; CAPTURED→LANDED watermark]
+-> isolated gate + block-arm live re-baseline (58)  [spec'd 2026-08-21 — cgroup scope isolation; flip criteria; never another numeric bump]
 ```
 
 ## References

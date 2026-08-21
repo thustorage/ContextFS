@@ -156,6 +156,44 @@ impl EndpointHandler for AgentVfsCheckpointHandlerV2 {
     }
 }
 
+/// Phase 57 block mode: the async-harvest capture half — the freeze-point
+/// sparse copy of the paused upper (the CAPTURED watermark).
+pub struct AgentVfsBlockCaptureHandlerV2 {}
+impl EndpointHandler for AgentVfsBlockCaptureHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, None) => {
+                let r = kicker(ApiRequest::AgentVfsBlockCapture);
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Phase 57 block mode: the async-harvest land half — complete the pending
+/// capture into CAS (the LANDED watermark; the root exists only now).
+pub struct AgentVfsBlockLandHandlerV2 {}
+impl EndpointHandler for AgentVfsBlockLandHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, None) => {
+                let r = kicker(ApiRequest::AgentVfsBlockLand);
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
 /// Roll back the mounted AgentVfs layer to a committed root hash.
 pub struct AgentVfsRollbackHandlerV2 {}
 impl EndpointHandler for AgentVfsRollbackHandlerV2 {
@@ -535,6 +573,40 @@ mod agentvfs_tests {
         let (result, captured) = kick_capturing(&AgentVfsCheckpointHandlerV2 {}, &req);
         assert!(matches!(captured, Some(ApiRequest::AgentVfsCheckpoint)));
         assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_block_capture_handler_post() {
+        let raw = b"POST http://localhost/api/v2/agentvfs/block/capture HTTP/1.0\r\n\r\n";
+        let req = Request::try_from(raw.as_slice(), None).unwrap();
+        let (result, captured) = kick_capturing(&AgentVfsBlockCaptureHandlerV2 {}, &req);
+        assert!(matches!(captured, Some(ApiRequest::AgentVfsBlockCapture)));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_block_capture_handler_bad_method() {
+        let handler = AgentVfsBlockCaptureHandlerV2 {};
+        let req = get_req("http://localhost/api/v2/agentvfs/block/capture");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_block_land_handler_post() {
+        let raw = b"POST http://localhost/api/v2/agentvfs/block/land HTTP/1.0\r\n\r\n";
+        let req = Request::try_from(raw.as_slice(), None).unwrap();
+        let (result, captured) = kick_capturing(&AgentVfsBlockLandHandlerV2 {}, &req);
+        assert!(matches!(captured, Some(ApiRequest::AgentVfsBlockLand)));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_block_land_handler_bad_method() {
+        let handler = AgentVfsBlockLandHandlerV2 {};
+        let req = put_req("http://localhost/api/v2/agentvfs/block/land");
+        let result = handler.handle_request(&req, &|_| ok_info());
+        assert!(matches!(result, Err(HttpError::BadRequest)));
     }
 
     #[test]

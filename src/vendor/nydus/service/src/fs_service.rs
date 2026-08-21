@@ -398,7 +398,16 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
             .checkpoint_handle()
             .commit()
             .map_err(agentvfs_io_error)?;
-        Ok(serde_json::json!({
+        agentvfs_checkpoint_json(&outcome)
+    })
+}
+
+/// The checkpoint-family response body (`{"root","objects","harvest",...}`),
+/// shared by the sync verb and the Phase 57 land verb.
+fn agentvfs_checkpoint_json(
+    outcome: &agentvfs::vfs::CommitOutcome,
+) -> nydus_api::ApiResult<String> {
+    serde_json::to_string(&serde_json::json!({
             "root": agentvfs::hash_to_hex(&outcome.root),
             "objects": outcome.objects,
             "ingested": outcome.ingest.ingested,
@@ -422,8 +431,50 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
                 "copy_ms": h.copy_ms,
                 "apply_ms": h.apply_ms,
             })),
+        }))
+        .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+}
+
+/// `POST /api/v2/agentvfs/block/capture`: Phase 57 async-harvest capture
+/// half — the freeze-point sparse copy of the paused VM's upper, inside the
+/// adapter's pause+freeze window, NOTHING else. Responds
+/// `{"seq","copy_ms","watermark":"captured"}`: the CAPTURED watermark
+/// (durable-as-a-copy; CAS not advanced; not rollback-able until
+/// `/block/land` completes it). Block arm only.
+pub fn agentvfs_api_block_capture(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        vfs.flush_all_dirty().map_err(agentvfs_io_error)?;
+        let receipt = vfs.checkpoint_handle().capture().map_err(agentvfs_io_error)?;
+        serde_json::to_string(&serde_json::json!({
+            "seq": receipt.seq,
+            "copy_ms": receipt.copy_ms,
+            "watermark": "captured",
+        }))
+        .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+    })
+}
+
+/// `POST /api/v2/agentvfs/block/land`: Phase 57 async-harvest land half —
+/// parse + apply + serialize + `write_ref` + `finish_checkpoint` for the
+/// pending capture (the adapter's post-verb trigger; any tree-mutating verb
+/// force-lands through the same path under the control mutex). Responds
+/// with the checkpoint shape plus `"watermark":"landed"` — the honest
+/// root-exists-only-now surface. NotFound with nothing pending.
+pub fn agentvfs_api_block_land(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        let outcome = vfs
+            .checkpoint_handle()
+            .land()
+            .map_err(agentvfs_io_error)?;
+        let body = agentvfs_checkpoint_json(&outcome)?;
+        // splice the watermark marker into the shared checkpoint body
+        let mut v: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e))
+        })?;
+        v["watermark"] = serde_json::json!("landed");
+        serde_json::to_string(&v).map_err(|e| {
+            nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e))
         })
-        .to_string())
     })
 }
 
@@ -636,7 +687,14 @@ pub fn agentvfs_device_state_save(
 ) -> std::io::Result<()> {
     with_agentvfs_vfs(vfs, |avfs| {
         avfs.flush_all_dirty()?;
-        avfs.commit()?;
+        // Phase 57: the INTERNAL commit, not `commit` — this runs inside
+        // FC's synchronous snapshot/create (vmm lock held), right after
+        // the adapter's /block/capture under the async-harvest knob. A
+        // force-land here would put the whole land back inside the pause
+        // window (the p57-val deterministic failure); `commit_internal`
+        // coexists with the pending capture and is byte-identical to
+        // `commit` whenever nothing is pending.
+        avfs.commit_internal()?;
         let blob = avfs.save_state()?;
         file.write_all(&blob)
     })

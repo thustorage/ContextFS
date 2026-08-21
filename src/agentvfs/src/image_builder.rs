@@ -35,6 +35,18 @@
 //! logged, never fatal to the checkpoint that already committed; the
 //! synchronous `build_one` (the ensure-image verb) reports them.
 //!
+//! Phase 57 (async harvest, default-off adapter knob): the checkpoint
+//! harvest splits at the freeze point. `capture_upper` (in-verb, inside
+//! the adapter's pause+freeze window) takes only the durable sparse copy —
+//! the CAPTURED watermark; `land_harvest` + the caller's serialize/
+//! `write_ref`/`finish_checkpoint` (post-verb, while the guest runs)
+//! complete the land — LANDED. The parse only ever reads the COPY, so
+//! content safety is by construction; the ordering hazards (a racing
+//! rollback/fork/branch_select/next commit) are closed by the control-
+//! mutex force-land guard in `vfs.rs`. Crash between capture and land =
+//! the checkpoint never existed: CAS untouched, no ref moved, and the
+//! orphaned `.copy-*` is loudly discarded at the next daemon start.
+//!
 //! Paths under images_dir (daemon-owned artifacts):
 //!   base-<hex>.img          content-keyed base images
 //!   uppers/upper-<hex>.img  per-checkpoint sparse upper copies (state triple)
@@ -94,14 +106,56 @@ pub(crate) struct BlockShared {
     cfg: BlockConfig,
     builder: ImageBuilder,
     /// The staging upper copy awaiting its commit's root hash (set by
-    /// harvest_checkpoint, consumed by finish_checkpoint).
-    pending_copy: Mutex<Option<PathBuf>>,
+    /// capture_upper, consumed by finish_checkpoint). Phase 57: the slot
+    /// IS the CAPTURED watermark — a durable freeze-point copy whose CAS
+    /// land has not run (async harvest) or is mid-verb (the sync path's
+    /// transient hold between capture and land). At most one: latest-only,
+    /// a second capture force-lands the first.
+    pending: Mutex<Option<PendingCapture>>,
+    /// Phase 57 round-3: the last async-harvest land this daemon COMPLETED
+    /// (capture seq + landed root) — the status verb's disambiguator for a
+    /// transport-class land failure (the adapter's land POST died; the
+    /// daemon finished the land anyway): a probe that finds
+    /// `pending_capture: None` can tell "landed by the daemon" (seq match
+    /// → re-base) from "discarded/restarted" (the real vanished case).
+    /// Sync-path commits do not record here (their root returns in the
+    /// verb response; no probe reads it), so a remembered capture seq can
+    /// only ever match its own land. Process state — resets on restart,
+    /// which is exactly the restarted half of the vanished case.
+    last_landed: Mutex<Option<(u64, String)>>,
     /// Phase 36: the incremental-harvest baseline (the last committed
     /// harvest's change keys + content hashes). Consulted only when the
     /// live upper's host (dev, ino) matches — a rebound/forked upper drops
     /// to a full harvest — and dropped on any harvest failure.
     baseline: Mutex<Option<upper_harvest::HarvestBaseline>>,
 }
+
+/// Phase 57: one freeze-point capture (the CAPTURED watermark's payload).
+/// The copy is durable (`sparse_copy` sync_all()s); the CAS has NOT
+/// advanced — the checkpoint does not exist as a rollback target until
+/// `land_harvest` + the caller's `write_ref` complete it.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCapture {
+    /// The staging copy (`uppers/.copy-<pid>`), named by the new root at
+    /// `finish_checkpoint`.
+    copy: PathBuf,
+    /// The live upper's host identity at capture time — the Phase 36
+    /// baseline's consult key (a rebind/fork repoints it).
+    upper_dev: u64,
+    upper_ino: u64,
+    /// Monotone per-daemon capture sequence (the watermark's id).
+    seq: u64,
+    copy_ms: u64,
+}
+
+/// The capture verb's payload (Phase 57, async harvest).
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct CaptureReceipt {
+    pub seq: u64,
+    pub copy_ms: u64,
+}
+
+static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl BlockShared {
     pub(crate) fn new(
@@ -121,6 +175,27 @@ impl BlockShared {
                 images_dir.join(d)
             })?;
         }
+        // Phase 57 crash drill: an unlanded capture must be detectable and
+        // loudly discarded at restart. A `.copy-*` left behind by a dead
+        // daemon cannot be landed by its successor (the CAS land needs the
+        // capturing daemon's tree state; crash-in-CAPTURED means the
+        // checkpoint never existed — the spec's watermark semantics), and
+        // the name is GC-safe by construction. The store stays consistent:
+        // nothing was committed, no ref moved.
+        for ent in std::fs::read_dir(images_dir.join("uppers"))? {
+            let ent = ent?;
+            let name = ent.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(".copy-") {
+                log::warn!(
+                    "agentvfs block: discarding unlanded capture staging \
+                     {} (the daemon died between capture and land — the \
+                     checkpoint never existed; CAS untouched)",
+                    ent.path().display()
+                );
+                std::fs::remove_file(ent.path())?;
+            }
+        }
         Ok(Arc::new(Self {
             builder: ImageBuilder::new(
                 mount_cfg.clone(),
@@ -129,7 +204,8 @@ impl BlockShared {
                 cfg.clone(),
             ),
             cfg,
-            pending_copy: Mutex::new(None),
+            pending: Mutex::new(None),
+            last_landed: Mutex::new(None),
             baseline: Mutex::new(None),
         }))
     }
@@ -142,6 +218,9 @@ impl BlockShared {
     /// (the adapter has the VM paused): sparse-copy the live upper, harvest
     /// it, and state-merge it into the working tree. The copy lingers under
     /// a staging name until `finish_checkpoint` names it by the new root.
+    /// Phase 57: literally the two async-harvest halves back-to-back —
+    /// `capture_upper` + `land_harvest` — so the sync (default) path and
+    /// the split path cannot diverge.
     pub(crate) fn harvest_checkpoint(
         &self,
         wt: &crate::working_tree::WorkingTree,
@@ -149,6 +228,17 @@ impl BlockShared {
         table: &crate::inode_table::InodeTable,
         ctx: &crate::vfs::ScratchIngestCtx,
     ) -> io::Result<HarvestStats> {
+        let _receipt = self.capture_upper()?;
+        self.land_harvest(wt, store, table, ctx)
+    }
+
+    /// Phase 57 capture half (in-verb, inside the pause+freeze window):
+    /// metadata check + the freeze-point sparse copy of the live upper.
+    /// Measured cost 9–52 ms (§4z); the copy `sync_all()`s, so CAPTURED
+    /// is durable-as-a-copy the moment this returns — but the CAS has not
+    /// advanced and no ref moved. Sets the CAPTURED watermark slot
+    /// (latest-only: the caller force-lands any previous capture first).
+    pub(crate) fn capture_upper(&self) -> io::Result<CaptureReceipt> {
         let dir = self.images_dir();
         let live = dir.join("upper.img");
         let meta = std::fs::metadata(&live).map_err(|e| {
@@ -184,9 +274,76 @@ impl BlockShared {
             )
         })?;
         let copy_ms = t_copy.elapsed().as_millis() as u64;
+        use std::os::unix::fs::MetadataExt;
+        let cap = PendingCapture {
+            copy,
+            upper_dev: meta.dev(),
+            upper_ino: meta.ino(),
+            seq: CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+            copy_ms,
+        };
+        let receipt = CaptureReceipt {
+            seq: cap.seq,
+            copy_ms: cap.copy_ms,
+        };
+        *self.pending.lock().expect("pending capture poisoned") = Some(cap);
+        Ok(receipt)
+    }
+
+    /// Phase 57 land half (post-verb, while the guest runs): parse the COPY
+    /// + state-merge it into the working tree + install the next baseline.
+    ///
+    /// Runs under the caller's control mutex; the caller completes the land
+    /// with serialize/`write_ref`/`finish_checkpoint` (`commit_tail`). Any
+    /// failure discards the capture loudly — never fabricate a LANDED
+    /// watermark, and never let a stale copy wedge the next verb (the next
+    /// harvest re-captures fresh; crash-in-CAPTURED = the checkpoint never
+    /// existed).
+    pub(crate) fn land_harvest(
+        &self,
+        wt: &crate::working_tree::WorkingTree,
+        store: &crate::object_store::ObjectStore,
+        table: &crate::inode_table::InodeTable,
+        ctx: &crate::vfs::ScratchIngestCtx,
+    ) -> io::Result<HarvestStats> {
+        let cap = self
+            .pending
+            .lock()
+            .expect("pending capture poisoned")
+            .clone()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "block: land with no pending capture (it already landed, or \
+                     the daemon restarted before land — crash-in-CAPTURED means \
+                     the checkpoint never existed; see the .copy-* discard)",
+                )
+            })?;
+        match self.land_harvest_cap(&cap, wt, store, table, ctx) {
+            Ok(stats) => Ok(stats),
+            Err(e) => {
+                // Loud discard: the slot clears so the next verb proceeds
+                // fresh (a deterministic parse failure must not wedge the
+                // lineage into an unlandable state).
+                self.discard_pending(&cap, &format!("land failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// `land_harvest` minus the pending-slot bookkeeping (the sync path
+    /// shares it through `harvest_checkpoint` with the slot freshly set).
+    fn land_harvest_cap(
+        &self,
+        cap: &PendingCapture,
+        wt: &crate::working_tree::WorkingTree,
+        store: &crate::object_store::ObjectStore,
+        table: &crate::inode_table::InodeTable,
+        ctx: &crate::vfs::ScratchIngestCtx,
+    ) -> io::Result<HarvestStats> {
         // Harvest the COPY: it is the artifact the state triple keeps, so
         // it is exactly what must be parsed.
-        let work = dir.join(".harvest-work");
+        let work = self.images_dir().join(".harvest-work");
         std::fs::remove_dir_all(&work).or_else(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Ok(())
@@ -199,11 +356,9 @@ impl BlockShared {
         // upper is the SAME host file it was built from (a rebind/fork
         // repoints it — the old baseline drops to a full harvest). Take it
         // now: any failure below leaves the slot empty (conservative).
-        use std::os::unix::fs::MetadataExt;
-        let (hdev, hino) = (meta.dev(), meta.ino());
         let prior = self.baseline.lock().expect("baseline poisoned").take();
-        let consult = prior.filter(|b| b.upper_dev == hdev && b.upper_ino == hino);
-        let (harvest, seed) = upper_harvest::parse_upper(&copy, UPPER_DIR, &work, consult.as_ref())
+        let consult = prior.filter(|b| b.upper_dev == cap.upper_dev && b.upper_ino == cap.upper_ino);
+        let (harvest, seed) = upper_harvest::parse_upper(&cap.copy, UPPER_DIR, &work, consult.as_ref())
             .map_err(|e| io::Error::new(e.kind(), format!("block: parse upper: {e}")))?;
         let t_apply = std::time::Instant::now();
         let mut hashes = std::collections::BTreeMap::new();
@@ -211,17 +366,66 @@ impl BlockShared {
             upper_harvest::apply(&harvest, ctx, wt, store, table, &mut hashes)
                 .map_err(|e| io::Error::new(e.kind(), format!("block: apply: {e}")))?;
         stats.apply_ms = t_apply.elapsed().as_millis() as u64;
-        stats.copy_ms = copy_ms;
+        stats.copy_ms = cap.copy_ms;
         stats.wall_ms += harvest.wall.as_millis() as u64;
         // Only a fully merged harvest becomes the next baseline.
         *self.baseline.lock().expect("baseline poisoned") = Some(seed.into_baseline(
-            hdev,
-            hino,
+            cap.upper_dev,
+            cap.upper_ino,
             hashes,
         ));
-        let mut pending = self.pending_copy.lock().expect("pending_copy poisoned");
-        *pending = Some(copy);
         Ok(stats)
+    }
+
+    /// Drop a pending capture (a failed land, or superseded cleanup): clear
+    /// the slot when it still names `cap` and remove the staging copy.
+    fn discard_pending(&self, cap: &PendingCapture, why: &str) {
+        let mut pending = self.pending.lock().expect("pending capture poisoned");
+        if pending.as_ref().map(|p| p.seq) == Some(cap.seq) {
+            *pending = None;
+            drop(pending);
+            log::warn!(
+                "agentvfs block: discarding unlanded capture #{} ({}): {}",
+                cap.seq,
+                why,
+                cap.copy.display()
+            );
+            let _ = std::fs::remove_file(&cap.copy);
+        }
+    }
+
+    /// Phase 57 watermark queries (under the caller's control mutex by
+    /// convention; the slot itself is a leaf lock).
+    pub(crate) fn has_pending_capture(&self) -> bool {
+        self.pending
+            .lock()
+            .expect("pending capture poisoned")
+            .is_some()
+    }
+
+    /// The CAPTURED capture's sequence id, for the status verb's honest
+    /// unlanded-state surface.
+    pub(crate) fn pending_capture_seq(&self) -> Option<u64> {
+        self.pending
+            .lock()
+            .expect("pending capture poisoned")
+            .as_ref()
+            .map(|c| c.seq)
+    }
+
+    /// Phase 57 round-3: remember a completed land (called from
+    /// `land_locked`'s success arm — every async land path funnels there).
+    pub(crate) fn record_landed(&self, seq: u64, root: &Hash) {
+        *self.last_landed.lock().expect("last landed poisoned") =
+            Some((seq, hash_to_hex(root)));
+    }
+
+    /// The last completed land's `(seq, hex root)`, for the status verb.
+    pub(crate) fn last_landed(&self) -> Option<(u64, String)> {
+        self.last_landed
+            .lock()
+            .expect("last landed poisoned")
+            .clone()
     }
 
     /// After the commit's `write_ref` lands: name the upper copy by the new
@@ -229,13 +433,13 @@ impl BlockShared {
     pub(crate) fn finish_checkpoint(&self, root: &Hash) -> io::Result<()> {
         let hex = hash_to_hex(root);
         let pending = self
-            .pending_copy
+            .pending
             .lock()
-            .expect("pending_copy poisoned")
+            .expect("pending capture poisoned")
             .take();
-        if let Some(copy) = pending {
+        if let Some(cap) = pending {
             let finalp = self.images_dir().join("uppers").join(format!("upper-{hex}.img"));
-            std::fs::rename(&copy, &finalp)?;
+            std::fs::rename(&cap.copy, &finalp)?;
             fsync_dir(&finalp.parent().map(Path::to_path_buf).unwrap_or_default())?;
         }
         self.builder.kick(*root);

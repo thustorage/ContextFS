@@ -28,9 +28,10 @@ use crate::DAEMON_CONTROLLER;
 
 // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
 use nydus::{
-    agentvfs_api_block_ensure_image, agentvfs_api_block_gc_images, agentvfs_api_block_restore_path,
-    agentvfs_api_branch_create, agentvfs_api_branch_select, agentvfs_api_checkpoint,
-    agentvfs_api_rollback, agentvfs_api_status, agentvfs_api_tree_delta,
+    agentvfs_api_block_capture, agentvfs_api_block_ensure_image, agentvfs_api_block_gc_images,
+    agentvfs_api_block_land, agentvfs_api_block_restore_path, agentvfs_api_branch_create,
+    agentvfs_api_branch_select, agentvfs_api_checkpoint, agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_api_tree_delta,
 };
 
 // === AGENTVFS LOCAL CHANGE END ===
@@ -78,6 +79,8 @@ impl ApiServer {
             ApiRequest::DeleteBlobFile(blob_id) => self.blob_cache_gc(blob_id),
             // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
             ApiRequest::AgentVfsCheckpoint => self.agentvfs_checkpoint(),
+            ApiRequest::AgentVfsBlockCapture => self.agentvfs_block_capture(),
+            ApiRequest::AgentVfsBlockLand => self.agentvfs_block_land(),
             ApiRequest::AgentVfsRollback(root, include_delta) => {
                 self.agentvfs_rollback(&root, include_delta)
             }
@@ -382,6 +385,16 @@ impl ApiServer {
     fn agentvfs_checkpoint(&self) -> ApiResponse {
         let fs = self.get_default_fs_service()?;
         agentvfs_api_checkpoint(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_block_capture(&self) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_block_capture(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_block_land(&self) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_block_land(&fs).map(ApiResponsePayload::AgentVfsInfo)
     }
 
     fn agentvfs_rollback(&self, root: &str, include_delta: bool) -> ApiResponse {

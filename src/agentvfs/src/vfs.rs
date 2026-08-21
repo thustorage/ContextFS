@@ -226,6 +226,25 @@ pub struct AgentVfsStatus {
     pub entry_timeout_secs: f64,
     /// Kernel attr-cache timeout in seconds.
     pub attr_timeout_secs: f64,
+    /// Phase 57: the block arm's pending (CAPTURED, not yet LANDED)
+    /// capture sequence id, when an async-harvest capture is unlanded —
+    /// the honest unlanded-state surface (crash-window detection: a
+    /// non-None value at a boundary means the last checkpoint's root is
+    /// durable-as-a-copy only). None on the fs arm and after every land.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_capture: Option<u64>,
+    /// Phase 57 round-3: the last async-harvest land this daemon completed
+    /// (capture seq) — with `last_landed_root`, the disambiguator a
+    /// transport-failed land's probe reads: `pending_capture: None` plus a
+    /// seq match means the daemon finished the land the adapter's POST
+    /// lost ("landed by the daemon", re-base), not discarded/restarted
+    /// (the vanished case — both fields absent after a restart). Absent
+    /// on the fs arm and until the first land; sync commits never set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_landed_seq: Option<u64>,
+    /// The root that land committed (hex), paired with `last_landed_seq`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_landed_root: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,6 +1655,69 @@ impl CheckpointHandle {
     /// outcome carries the harvest counters.
     pub fn commit(&self) -> io::Result<CommitOutcome> {
         let control = self.control.lock().expect("control mutex poisoned");
+        // Phase 57 ordering guard (next-commit site): a pending capture
+        // (the async-harvest knob's CAPTURED watermark) lands first,
+        // synchronously — identical cost to today at this boundary, and
+        // the tree-mutating verbs never interleave with an unlanded
+        // capture.
+        if let Some(b) = &self.block {
+            if b.has_pending_capture() {
+                self.land_locked(&control.branch)?;
+            }
+        }
+        self.commit_locked(&control.branch)
+    }
+
+    /// Phase 57 capture half of the async-harvest checkpoint verb: metadata
+    /// check + the freeze-point sparse copy of the live upper, NOTHING
+    /// else. In-verb by design (the adapter holds the pause+freeze window);
+    /// the outcome is a CAPTURED watermark — durable-as-a-copy, CAS not
+    /// advanced, no ref moved. Latest-only: a previous unlanded capture is
+    /// force-landed here (capture k+1 must never overwrite an unlanded k).
+    /// InvalidInput on the fs arm (async harvest is block-arm only).
+    pub fn capture(&self) -> io::Result<crate::image_builder::CaptureReceipt> {
+        let control = self.control.lock().expect("control mutex poisoned");
+        let Some(b) = &self.block else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: capture on a non-block mount (async harvest is block-arm only)",
+            ));
+        };
+        if b.has_pending_capture() {
+            self.land_locked(&control.branch)?;
+        }
+        b.capture_upper()
+    }
+
+    /// Phase 57 land half: parse + apply + serialize + `write_ref` +
+    /// `finish_checkpoint` for the pending capture — the post-verb
+    /// completion while the guest runs (the adapter's post_verb land
+    /// trigger, or any force-land site). Returns the checkpoint-shaped
+    /// outcome; the harvest counters (copy_ms threaded from the capture)
+    /// arrive HERE, not at capture time. NotFound with nothing pending —
+    /// never fabricate a LANDED watermark.
+    pub fn land(&self) -> io::Result<CommitOutcome> {
+        let control = self.control.lock().expect("control mutex poisoned");
+        let Some(b) = &self.block else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: land on a non-block mount (async harvest is block-arm only)",
+            ));
+        };
+        if !b.has_pending_capture() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "agentvfs: no pending capture to land — it already landed, or the \
+                 daemon restarted before land (crash-in-CAPTURED: the checkpoint \
+                 never existed; see the .copy-* discard in the daemon log)",
+            ));
+        }
+        self.land_locked(&control.branch)
+    }
+
+    /// `commit` minus the force-land guard: the sync harvest + tail, under
+    /// an already-held control mutex.
+    fn commit_locked(&self, branch: &str) -> io::Result<CommitOutcome> {
         // Phase 25 block mode: harvest the paused VM's upper image into the
         // working tree BEFORE serializing (the adapter pauses the VM around
         // the verb — an unpaused upper would be a torn copy). The harvest
@@ -1650,6 +1732,55 @@ impl CheckpointHandle {
             )?),
             None => None,
         };
+        self.commit_tail(branch, harvest, true)
+    }
+
+    /// Phase 57: the checkpoint pipeline's OWN internal commit — the
+    /// vhost `SET_DEVICE_STATE_FD` save inside FC's synchronous
+    /// `snapshot/create` (`agentvfs_device_state_save`), which runs in the
+    /// adapter's pause window right after `/block/capture`. It is NOT a
+    /// racing boundary; it is the event whose ref becomes the split's
+    /// `--fs-root` pairing under the prior-root watermark scheme — so it
+    /// COEXISTS with the pending capture instead of force-landing it:
+    /// with a capture pending it harvests nothing (the capture owns the
+    /// harvest; landing here would put the whole land back inside the
+    /// pause — the p57-val deterministic failure), names nothing
+    /// (`finish_checkpoint` would rename the pending `.copy-*` by a root
+    /// that does not exist yet), and serializes the working tree AS IT
+    /// STANDS — content-identical to the ref the last tree-mutating verb
+    /// left (a land's root, OR a rollback swap's target root: across a
+    /// rollback the tree is NOT unchanged since the last land — the
+    /// p57-val2 lesson), so the `write_ref` is idempotent and this
+    /// standing ref is the fact the adapter's PRE-PAUSE pairing check
+    /// reads against its re-based tracker. With nothing pending it is
+    /// exactly `commit` (the knob-off block arm's second, idempotent
+    /// in-create harvest — today's behavior — and the fs arm's only
+    /// commit shape, byte-identical).
+    pub fn commit_internal(&self) -> io::Result<CommitOutcome> {
+        let control = self.control.lock().expect("control mutex poisoned");
+        let pending = self
+            .block
+            .as_ref()
+            .map(|b| b.has_pending_capture())
+            .unwrap_or(false);
+        if pending {
+            return self.commit_tail(&control.branch, None, false);
+        }
+        self.commit_locked(&control.branch)
+    }
+
+    /// The commit/land shared tail (the sync path and the async land reach
+    /// it from the same inputs, so the roots are byte-identical by
+    /// construction). `finish == false` skips the block-arm triple naming
+    /// (`finish_checkpoint`) — the internal-commit-with-pending shape,
+    /// where the pending copy belongs to the deferred land and its root
+    /// does not exist yet.
+    fn commit_tail(
+        &self,
+        branch: &str,
+        harvest: Option<crate::upper_harvest::HarvestStats>,
+        finish: bool,
+    ) -> io::Result<CommitOutcome> {
         let ingest = ingest_dirty_dax_scratches(
             &self.wt,
             &self.store,
@@ -1663,14 +1794,17 @@ impl CheckpointHandle {
         let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
             .map_err(map_cas)?;
         self.store
-            .write_ref(&control.branch, &root)
+            .write_ref(branch, &root)
             .map_err(map_cas)?;
-        if let Some(b) = &self.block {
-            // Names the upper copy by the new root (the state triple's third
-            // leg) and kicks the async image builder. A failure here fails
-            // the verb loudly; the ref has advanced, the tree is committed,
-            // and the next checkpoint re-harvests idempotently.
-            b.finish_checkpoint(&root)?;
+        if finish {
+            if let Some(b) = &self.block {
+                // Names the upper copy by the new root (the state triple's
+                // third leg) and kicks the async image builder. A failure
+                // here fails the verb loudly; the ref has advanced, the
+                // tree is committed, and the next checkpoint re-harvests
+                // idempotently.
+                b.finish_checkpoint(&root)?;
+            }
         }
         Ok(CommitOutcome {
             root,
@@ -1678,6 +1812,42 @@ impl CheckpointHandle {
             ingest,
             harvest,
         })
+    }
+
+    /// The land proper (pending capture -> parse/apply -> commit tail),
+    /// under an already-held control mutex. Shared by the land verb, the
+    /// capture verb's latest-only guard, and every force-land site.
+    fn land_locked(&self, branch: &str) -> io::Result<CommitOutcome> {
+        let Some(b) = &self.block else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: land on a non-block mount",
+            ));
+        };
+        let harvest = b.land_harvest(&self.wt, &self.store, &self.table, &self.ingest_ctx)?;
+        let seq = b.pending_capture_seq();
+        let out = self.commit_tail(branch, Some(harvest), true);
+        match &out {
+            Ok(o) => {
+                if let Some(seq) = seq {
+                    log::info!(
+                        "agentvfs block: landed capture #{} -> {}",
+                        seq,
+                        hash_to_hex(&o.root)
+                    );
+                    // Phase 57 round-3: the completed-land disambiguator a
+                    // transport-failed land's probe reads (see
+                    // `BlockShared::last_landed`).
+                    b.record_landed(seq, &o.root);
+                }
+            }
+            Err(_) => {
+                if let Some(seq) = seq {
+                    log::warn!("agentvfs block: capture #{} land failed", seq);
+                }
+            }
+        }
+        out
     }
 
     /// The branch ref this handle currently advances.
@@ -2457,9 +2627,47 @@ impl AgentVfs {
     /// mounted branch ref; after this returns, restart state equals
     /// checkpoint state exactly. Atomic with respect to filesystem mutation
     /// (the serialization boundary is a single WorkingTree lock hold), and
-    /// callable while mounted. Returns the new root hash.
+    /// callable while mounted. Returns the new root hash. Phase 57: an
+    /// EXTERNAL commit (adapter verb, auto-checkpoint, signal hook) — it
+    /// force-lands a pending async capture first; the checkpoint
+    /// pipeline's own in-pause commit is `commit_internal`.
     pub fn commit(&self) -> io::Result<Hash> {
         self.checkpoint_handle().commit().map(|o| o.root)
+    }
+
+    /// Phase 57: the DEVICE_STATE-save commit — the checkpoint pipeline's
+    /// own internal commit (see `CheckpointHandle::commit_internal`).
+    /// Coexists with a pending async capture; identical to `commit` with
+    /// nothing pending (the fs arm always, the knob-off block arm always).
+    pub fn commit_internal(&self) -> io::Result<Hash> {
+        self.checkpoint_handle().commit_internal().map(|o| o.root)
+    }
+
+    /// Phase 57: force-land any pending block capture under the control
+    /// mutex (locking form — `block_ensure_image` and other entry points
+    /// that do not already hold it). No-op with nothing pending.
+    fn force_land(&self) -> io::Result<()> {
+        let control = self.control_lock();
+        self.force_land_locked(&control.branch)
+    }
+
+    /// Phase 57 ordering guard, shared body: every tree-mutating verb
+    /// (rollback, rollback_with_delta, branch_select, the next commit) and
+    /// every generation-boundary image verb force-lands a pending capture
+    /// FIRST, synchronously, under the already-held control mutex —
+    /// identical cost to today at those boundaries (the capture's parse/
+    /// apply/serialize rides the boundary instead of the checkpoint verb
+    /// that shed it), correctness unchanged: the rollback's before-map and
+    /// the fork's triple artifacts must see the LANDED tree.
+    fn force_land_locked(&self, branch: &str) -> io::Result<()> {
+        let Some(b) = &self.block else {
+            return Ok(());
+        };
+        if !b.has_pending_capture() {
+            return Ok(());
+        }
+        self.checkpoint_handle().land_locked(branch)?;
+        Ok(())
     }
 
     /// A checkpoint handle for the control plane: the auto-checkpoint
@@ -2481,12 +2689,15 @@ impl AgentVfs {
     /// Phase 25: the block-mode ensure-image verb (adapter, generation
     /// boundaries). Synchronously build-or-reuse the base image for `root`;
     /// `fresh_upper` also mints a new upper image. InvalidInput on the fs
-    /// arm.
+    /// arm. Phase 57: a pending capture is force-landed first (hazard 6 —
+    /// `ensure_image` at generation boundaries must see the LANDED tree's
+    /// triple artifacts).
     pub fn block_ensure_image(
         &self,
         root: &Hash,
         fresh_upper: bool,
     ) -> io::Result<crate::image_builder::EnsureReport> {
+        self.force_land()?;
         match &self.block {
             Some(b) => b.ensure_image(root, fresh_upper),
             None => Err(io::Error::new(
@@ -2536,6 +2747,24 @@ impl AgentVfs {
                 for h in keep_roots {
                     keep.insert(hash_to_hex(h));
                 }
+                // Phase 57 belt-and-braces (hazard 6): a sweep between
+                // capture and land must never delete content a capture is
+                // about to make a ref head. The pending capture's root is
+                // not yet knowable (CAS has not advanced), but the sweep
+                // can only delete positively-identified CONTENT-KEYED
+                // names whose key is absent from every live ref — and a
+                // pending capture is about to create a new head whose key
+                // is new. Pin nothing content-keyed beyond the ref heads:
+                // instead, simply refuse to sweep while a capture is
+                // unlanded (the sweep is advisory and reruns; correctness
+                // never depends on it).
+                if b.has_pending_capture() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: gc_images refused — a capture is pending land \
+                         (force-land or land first; the sweep reruns)",
+                    ));
+                }
                 b.gc_images(&keep)
             }
             None => Err(io::Error::new(
@@ -2579,6 +2808,9 @@ impl AgentVfs {
     pub fn rollback(&self, root: &Hash) -> io::Result<()> {
         let control = self.control_lock();
         let branch = control.branch.clone();
+        // Phase 57 ordering guard (rollback site): force-land any pending
+        // capture before the swap — the target tree must be the LANDED one.
+        self.force_land_locked(&branch)?;
         *self
             .last_open_rewound
             .lock()
@@ -2621,6 +2853,11 @@ impl AgentVfs {
     pub fn rollback_with_delta(&self, root: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
         let control = self.control_lock();
         let branch = control.branch.clone();
+        // Phase 57 ordering guard (rollback_with_delta site): the in-place
+        // rollback's before-map MUST see the LANDED tree — the adapter's
+        // tail pre-checkpoint normally lands the capture itself, but the
+        // ordering is the daemon's to guarantee, not the caller's.
+        self.force_land_locked(&branch)?;
         let before = crate::tree_delta::overlay_map(&self.wt);
         self.swap_rebuild(root, Some(&branch))?;
         let after = crate::tree_delta::overlay_map(&self.wt);
@@ -3060,6 +3297,9 @@ impl AgentVfs {
                     format!("agentvfs: no such branch (or never committed): {name}"),
                 )
             })?;
+        // Phase 57 ordering guard (branch_select site): force-land before
+        // the tree swap — the guard's call set (spec p57 hazards 2-3).
+        self.force_land_locked(&control.branch)?;
         self.swap_tree(&root, None)?;
         *self
             .last_open_rewound
@@ -3075,6 +3315,11 @@ impl AgentVfs {
         let control = self.control_lock();
         let head = self.store.read_ref(&control.branch).map_err(map_cas)?;
         let refs = self.store.list_refs().map_err(map_cas)?;
+        let (last_landed_seq, last_landed_root) = self
+            .block
+            .as_ref()
+            .and_then(|b| b.last_landed())
+            .map_or((None, None), |(s, r)| (Some(s), Some(r)));
         Ok(AgentVfsStatus {
             branch: control.branch.clone(),
             head: head.map(|h| hash_to_hex(&h)),
@@ -3087,6 +3332,12 @@ impl AgentVfs {
             pending_objects: self.store.pending_snapshot().len(),
             entry_timeout_secs: self.entry_timeout.as_secs_f64(),
             attr_timeout_secs: self.attr_timeout.as_secs_f64(),
+            pending_capture: self
+                .block
+                .as_ref()
+                .and_then(|b| b.pending_capture_seq()),
+            last_landed_seq,
+            last_landed_root,
         })
     }
 

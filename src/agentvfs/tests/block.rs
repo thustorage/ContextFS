@@ -13,7 +13,7 @@
 //! `debugfs -w` fixup pass for what -d cannot express (whiteout char 0:0
 //! devices via `cd`+`mknod`, ns mtime pins via i_mtime_extra, uid/gid pins).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1229,4 +1229,823 @@ fn block_mode_rejections() {
         .err()
         .expect("block+dax must fail");
     assert!(format!("{e}").contains("mutually exclusive"), "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 57: async harvest — capture/land split, watermark, force-land,
+// crash-window detection (spec:
+// docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md
+// Leg 2 §"The split"/§Hazards)
+// ---------------------------------------------------------------------------
+
+/// The p57-val regression, pinned: the checkpoint pipeline's OWN internal
+/// commit — the vhost `SET_DEVICE_STATE_FD` save inside FC's synchronous
+/// `snapshot/create`, which always follows `/block/capture` in the
+/// adapter's pause window — must COEXIST with the pending capture. The
+/// internal commit (`commit_internal`) neither force-lands (the land would
+/// ride the pause window again — the deterministic verb-tax failure) nor
+/// harvests nor names the staging copy; it serializes the working tree as
+/// it stands, which re-derives the LAST LANDED root (the store-ref ==
+/// last-landed-root invariant the adapter's `--fs-root` pairing check
+/// reads). The post-verb land then happens exactly once, AFTER the
+/// internal commit, producing the R_k that includes the capture. Also
+/// pins: `commit_internal` with nothing pending is the sync commit (the
+/// knob-off block arm's in-create harvest — today's behavior).
+#[test]
+fn async_harvest_internal_commit_coexists() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+
+    // Nothing-pending leg FIRST: commit_internal == the sync commit (the
+    // knob-off block arm's DEVICE_STATE-save shape — harvest + tail).
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = h.commit_internal().expect("commit_internal (no pending)");
+    let h1 = o1.harvest.expect("the no-pending internal commit harvests");
+    assert_eq!(h1.reused, 0, "first harvest: {h1:?}");
+    let tree_k1 = committed(&store, "main");
+    assert!(tree_k1.contains_key(b"/newdir/f1".as_slice()));
+
+    // Guest delta for k2 (the capture's content): a fresh upper file.
+    let host_f5 = tmp.path().join("f5");
+    std::fs::write(&host_f5, b"the async capture payload\n").expect("f5");
+    let cmds = [format!("write {} /upper/payload.txt", host_f5.display())];
+    let cf = tmp.path().join("k2.cmds");
+    std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("k2 edit");
+    assert!(out.status.success(), "k2 edit failed");
+
+    // CAPTURED, then the pipeline's internal commit (snapshot/create).
+    let receipt = h.capture().expect("capture k2");
+    let oi = h
+        .commit_internal()
+        .expect("the internal commit coexists with the pending capture");
+    // (a) no force-land: the capture SURVIVED the internal commit
+    assert_eq!(
+        serde_json::to_value(fs.status().expect("status"))
+            .expect("status json")
+            .get("pending_capture")
+            .and_then(|v| v.as_u64()),
+        Some(receipt.seq),
+        "the internal commit must not land the pending capture"
+    );
+    // (b) no harvest: the outcome carries no harvest stats
+    assert!(
+        oi.harvest.is_none(),
+        "the internal commit with pending harvests nothing: {oi:?}"
+    );
+    // (c) the ref re-derives the LAST LANDED root (the WT is unchanged
+    // since land k1 — content-addressed identity), and the committed tree
+    // still LACKS the capture's payload: this is the root the adapter
+    // pairs the RAM split's --fs-root with.
+    assert_eq!(
+        oi.root, o1.root,
+        "the internal commit's ref == the last landed root (pairing invariant)"
+    );
+    let tree_mid = committed(&store, "main");
+    assert_eq!(tree_mid, tree_k1);
+    assert!(
+        !tree_mid.contains_key(b"/payload.txt".as_slice()),
+        "the capture's content must NOT be in the tree before the land"
+    );
+    // (d) no naming: the staging copy is still a .copy-*, no
+    // upper-<internal-root>.img was minted for it
+    let staging_copies = |dir: &Path| -> usize {
+        std::fs::read_dir(dir.join("uppers"))
+            .expect("read uppers")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".copy-"))
+            .count()
+    };
+    assert_eq!(staging_copies(&images), 1, "the pending copy stays staged");
+
+    // The post-verb land: exactly once, AFTER the internal commit, and it
+    // produces the R_k that includes the capture (the label's root — the
+    // adapter's ckpt_root[c_k]). Also pins the round-3 disambiguator: the
+    // land's completion is recorded (seq + root) in the status verb —
+    // what a transport-failed land's probe matches against — while the
+    // earlier SYNC commit (o1) recorded nothing (no probe reads it).
+    let st_json = |fs: &AgentVfs| {
+        serde_json::to_value(fs.status().expect("status")).expect("status json")
+    };
+    assert!(
+        st_json(&fs).get("last_landed_seq").is_none(),
+        "the sync commit must not record a land (no seq to match)"
+    );
+    let o2 = h.land().expect("land k2");
+    assert_ne!(o2.root, o1.root, "the land advances past the pairing root");
+    let st = st_json(&fs);
+    assert_eq!(
+        st.get("last_landed_seq").and_then(|v| v.as_u64()),
+        Some(receipt.seq),
+        "the completed land records its capture seq (the probe's match key)"
+    );
+    let hex_land = hash_to_hex(&o2.root);
+    assert_eq!(
+        st.get("last_landed_root").and_then(|v| v.as_str()),
+        Some(hex_land.as_str()),
+        "the completed land records its root (the probe's re-base value)"
+    );
+    let tree_k2 = committed(&store, "main");
+    assert!(
+        tree_k2.contains_key(b"/payload.txt".as_slice()),
+        "the landed tree includes the capture's content"
+    );
+    assert_eq!(
+        serde_json::to_value(fs.status().expect("status"))
+            .expect("status json")
+            .get("pending_capture"),
+        None,
+        "LANDED: no pending capture remains"
+    );
+    assert_eq!(staging_copies(&images), 0, "the copy was named at land");
+    let hex_k2 = hash_to_hex(&o2.root);
+    assert!(
+        images.join("uppers").join(format!("upper-{hex_k2}.img")).exists(),
+        "the LANDED triple's upper leg is named by R_k"
+    );
+    // exactly once: a second land refuses loudly, never fabricates
+    let e = h.land().expect_err("land must refuse when nothing is pending");
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+
+    // Steady state: the NEXT checkpoint's internal commit re-derives the
+    // last landed root (R_k), so the pairing invariant holds at every k.
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-R")
+        .arg(format!("write {} /upper/payload2.txt", host_f5.display()))
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("k3 edit");
+    assert!(out.status.success());
+    let r3c = h.capture().expect("capture k3");
+    let oi3 = h.commit_internal().expect("internal commit k3");
+    assert_eq!(oi3.root, o2.root, "pairing invariant at k3: ref == last landed root");
+    let r3 = h.land().expect("land k3");
+    assert_ne!(r3.root, o2.root);
+    // the recording tracks the LATEST completed land's own capture (the
+    // exact seq, not an arithmetic guess — the counter is process-global
+    // and parallel tests race it)
+    let st3 = st_json(&fs);
+    assert_eq!(
+        st3.get("last_landed_seq").and_then(|v| v.as_u64()),
+        Some(r3c.seq),
+        "the recording names the latest land's own capture seq"
+    );
+    assert_eq!(
+        st3.get("last_landed_root").and_then(|v| v.as_str()),
+        Some(hash_to_hex(&r3.root).as_str()),
+        "the recording's root is the latest land's"
+    );
+    assert!(
+        committed(&store, "main").contains_key(b"/payload2.txt".as_slice()),
+        "k3's payload landed"
+    );
+}
+
+/// The p57-val2 regression, pinned: a rollback between two async
+/// checkpoints heads the branch ref at the ROLLBACK TARGET root
+/// (swap_tree's write_ref) — "the tree is unchanged since the last land"
+/// is FALSE across a rollback by design, so the pairing invariant is "ref
+/// == the root the last tree-mutating verb left" and the adapter's
+/// pre-pause check re-bases across rollbacks. This pins the daemon side
+/// of the dig's verb-3 composition: the rollback's tail pre-capture lands
+/// synchronously (its root briefly heads the ref), the swap then heads
+/// the ref at the target, and the NEXT checkpoint's internal commit
+/// (with its own capture pending) re-derives the TARGET root — never the
+/// tail land root (the miscompare that killed verb 3 of every reset dig).
+/// The land then happens exactly once and names the triple by R_k; the
+/// plain-rollback (restore-envelope fs half) variant rides the same
+/// asserts.
+#[test]
+fn async_harvest_rollback_moved_pairing_ref() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+    let head = || {
+        ObjectStore::new_pack_read_only(&store)
+            .expect("store ro")
+            .read_ref("main")
+            .expect("ref")
+            .expect("head")
+    };
+    let edit_upper = |cmdsfile: &str, cmds: &[String]| {
+        let cf = tmp.path().join(cmdsfile);
+        std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+        let out = Command::new("debugfs")
+            .arg("-w")
+            .arg("-f")
+            .arg(&cf)
+            .arg(images.join("upper.img"))
+            .output()
+            .expect("upper edit");
+        assert!(out.status.success(), "{} failed", cmdsfile);
+    };
+
+    // The baseline Full (the harness prepare): sync commit, the ref's
+    // starting point.
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o0 = h.commit().expect("baseline commit");
+
+    // Verb 1 — async checkpoint c1: CAPTURED, internal commit (pairs the
+    // split at the standing ref), LANDED at R_1 (the rollback target).
+    let host_f5 = tmp.path().join("f5");
+    std::fs::write(&host_f5, b"the async capture payload\n").expect("f5");
+    edit_upper(
+        "c1.cmds",
+        &[format!("write {} /upper/payload.txt", host_f5.display())],
+    );
+    h.capture().expect("capture c1");
+    let oi1 = h.commit_internal().expect("internal commit c1 (pending)");
+    assert_eq!(
+        oi1.root, o0.root,
+        "the internal commit re-derives the standing ref (idempotent write_ref)"
+    );
+    let o1 = h.land().expect("land c1");
+    assert_ne!(o1.root, o0.root);
+    let tree_c1 = committed(&store, "main");
+    assert!(tree_c1.contains_key(b"/payload.txt".as_slice()));
+
+    // Verb 2 — in-place rollback: the tail pre-capture lands SYNCHRONOUSLY
+    // in-verb (spec hazard 8), so its root briefly heads the ref; the swap
+    // then heads the ref at the TARGET root c1 — the rollback-moved ref.
+    let host_tail = tmp.path().join("tail");
+    std::fs::write(&host_tail, b"the dirty tail\n").expect("tail");
+    edit_upper(
+        "tail.cmds",
+        &[format!("write {} /upper/tail.txt", host_tail.display())],
+    );
+    h.capture().expect("tail pre-capture");
+    let o_tail = h.land().expect("the tail land is synchronous, in-verb");
+    assert_eq!(head(), o_tail.root, "the tail land heads the ref (briefly)");
+    assert_ne!(o_tail.root, o1.root);
+    fs.rollback_with_delta(&o1.root)
+        .expect("in-place rollback to c1");
+    assert_eq!(
+        head(),
+        o1.root,
+        "the swap heads the ref at the ROLLBACK TARGET root"
+    );
+    assert_eq!(committed(&store, "main"), tree_c1);
+
+    // Verb 3 — async checkpoint c2: the guest replayed the pack (tail.txt
+    // is gone from the upper) and wrote fresh content. The internal
+    // commit, with c2's capture pending, must re-derive the TARGET root —
+    // NOT the tail land root (the p57-val2 miscompare).
+    edit_upper(
+        "c2.cmds",
+        &[
+            "rm /upper/tail.txt".to_string(),
+            format!("write {} /upper/payload2.txt", host_f5.display()),
+        ],
+    );
+    let receipt = h.capture().expect("capture c2");
+    let oi2 = h.commit_internal().expect("internal commit c2 (pending)");
+    assert_eq!(
+        oi2.root, o1.root,
+        "the internal commit re-derives the ROLLBACK TARGET root (the \
+         re-based pairing invariant), never the tail land root {}",
+        hash_to_hex(&o_tail.root)
+    );
+    assert_eq!(
+        serde_json::to_value(fs.status().expect("status"))
+            .expect("status json")
+            .get("pending_capture")
+            .and_then(|v| v.as_u64()),
+        Some(receipt.seq),
+        "the internal commit must not land the pending capture"
+    );
+
+    // The land: exactly once, R_k naming, the rolled-back file stays
+    // rolled back in the landed tree.
+    let o2 = h.land().expect("land c2");
+    assert_ne!(o2.root, o1.root, "the land advances past the pairing root");
+    assert_ne!(o2.root, o_tail.root);
+    let tree_c2 = committed(&store, "main");
+    assert!(tree_c2.contains_key(b"/payload2.txt".as_slice()));
+    assert!(
+        !tree_c2.contains_key(b"/tail.txt".as_slice()),
+        "the rolled-back tail must stay rolled back after c2's land"
+    );
+    let hex_c2 = hash_to_hex(&o2.root);
+    assert!(
+        images.join("uppers").join(format!("upper-{hex_c2}.img")).exists(),
+        "the LANDED triple's upper leg is named by R_c2"
+    );
+    let e = h.land().expect_err("land must refuse when nothing is pending");
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+
+    // The restore-envelope variant (plain rollback — the fs half of a
+    // VM-restore rollback): the ref moves to the target the same way and
+    // the live upper is REBOUND to the target's triple artifact (the
+    // fresh copy of uppers/upper-<target>.img the restore envelope
+    // makes); the next armed checkpoint's internal commit re-derives the
+    // target root identically.
+    fs.rollback(&o1.root).expect("plain rollback (restore flavor)");
+    assert_eq!(head(), o1.root, "the restore-flavor swap heads at the target");
+    let hex_o1 = hash_to_hex(&o1.root);
+    std::fs::copy(
+        images.join("uppers").join(format!("upper-{hex_o1}.img")),
+        images.join("upper.img"),
+    )
+    .expect("rebind the live upper to the target's artifact");
+    h.capture().expect("capture c3 (pending)");
+    let oi3 = h.commit_internal().expect("internal commit c3 (pending)");
+    assert_eq!(
+        oi3.root, o1.root,
+        "the restore-flavor rollback's target root is re-derived too"
+    );
+    let o3 = h.land().expect("land c3");
+    assert_eq!(
+        o3.root, o1.root,
+        "no net tree change: the content-addressed identity re-derives R_c1"
+    );
+}
+
+/// The fs arm is untouched by p57 (the knob is block-only): the capture
+/// verb rejects InvalidInput, and the DEVICE_STATE commit shape (flush +
+/// commit) is the plain idempotent commit — the same root twice, no
+/// watermark machinery anywhere.
+#[test]
+fn async_harvest_fs_arm_untouched() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store-fs");
+    let fs = mount_at(&store, &tmp.path().join("cache-fs"), None);
+    // the split verbs reject on the fs arm
+    let e = fs
+        .checkpoint_handle()
+        .capture()
+        .expect_err("capture must reject on the fs arm");
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    let e = fs
+        .checkpoint_handle()
+        .land()
+        .expect_err("land must reject on the fs arm");
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    // the DEVICE_STATE-save shape: flush + commit — byte-identical to the
+    // plain commit, and idempotent (same content, same root).
+    fs.flush_all_dirty().expect("flush");
+    let r1 = fs.commit_internal().expect("internal commit (fs arm)");
+    fs.flush_all_dirty().expect("flush 2");
+    let r2 = fs.commit().expect("plain commit (fs arm)");
+    assert_eq!(r1, r2, "fs arm: internal == plain commit, idempotent");
+    // no watermark state exists to observe
+    let st = serde_json::to_value(fs.status().expect("status")).expect("status json");
+    assert!(st.get("pending_capture").is_none(), "{st}");
+}
+
+/// The sync (default) path and the split path produce BYTE-IDENTICAL roots
+/// and identical committed trees from the same upper: the split must be a
+/// pure re-timing of the same operations. Also checks the watermark
+/// transitions (CAPTURED: root absent from the ref; LANDED: ref advanced,
+/// upper named) and the baseline continuity (the split run's reused count
+/// matches the sync run's).
+#[test]
+fn async_harvest_split_matches_sync() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let sync = one_lineage_two_checkpoints(None);
+    let split = one_lineage_two_checkpoints(Some(()));
+
+    // byte-identical roots, checkpoint by checkpoint
+    assert_eq!(sync.roots, split.roots, "split roots must equal sync roots");
+    // identical committed trees (normalized)
+    assert_eq!(sync.tree_k1, split.tree_k1, "k1 trees must match");
+    assert_eq!(sync.tree_k2, split.tree_k2, "k2 trees must match");
+    // baseline continuity: reused counts match the sync run (the async land
+    // consults the same baseline the sync harvest would)
+    assert_eq!(sync.reused_k2, split.reused_k2);
+    // watermark semantics: both arms end with the state triple named
+    for r in &split.roots {
+        let hex = hash_to_hex(r);
+        assert!(
+            split.images.join("uppers").join(format!("upper-{hex}.img")).exists(),
+            "the LANDED triple's upper leg must exist for {hex}"
+        );
+    }
+}
+
+/// One block-arm lineage of two checkpoints, sync or split (p57's capture/
+/// land pair). Returns the roots, the committed trees after each, and the
+/// second checkpoint's reused count.
+fn one_lineage_two_checkpoints(split: Option<()>) -> LineageResult {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let h = fs.checkpoint_handle();
+    let (o1, h1) = match split {
+        None => {
+            let o = h.commit().expect("sync commit k1");
+            (o, o.harvest.expect("harvest k1"))
+        }
+        Some(()) => {
+            // CAPTURED: durable copy exists, CAS not advanced
+            let receipt = h.capture().expect("capture k1");
+            assert!(receipt.seq > 0, "capture seq");
+            let pre = ObjectStore::new_pack_read_only(&store)
+                .expect("store ro")
+                .read_ref("main")
+                .expect("read ref");
+            assert!(
+                pre.is_none(),
+                "CAPTURED must not advance the ref (crash window = the checkpoint never existed)"
+            );
+            let o = h.land().expect("land k1");
+            (o, o.harvest.expect("land harvest k1"))
+        }
+    };
+    assert_eq!(h1.reused, 0, "first harvest has no baseline: {h1:?}");
+    let tree_k1 = committed(&store, "main");
+
+    // upper edits for k2 (same shape as two_checkpoint_accumulation)
+    let host_v2 = tmp.path().join("f1v2");
+    std::fs::write(&host_v2, b"p25 f1 content v2\n").expect("v2");
+    let host_f3 = tmp.path().join("f3");
+    std::fs::write(&host_f3, b"f3 fresh\n").expect("f3");
+    let k2cmds = vec![
+        "rm /upper/newdir/f1".to_string(),
+        format!("write {} /upper/newdir/f1", host_v2.display()),
+        "sif /upper/newdir/f1 i_mode 0100640".to_string(),
+        "sif /upper/newdir/f1 i_uid 0".to_string(),
+        "sif /upper/newdir/f1 i_gid 0".to_string(),
+        "sif /upper/newdir/f1 i_mtime 1700000000".to_string(),
+        "sif /upper/newdir/f1 i_mtime_extra 493827156".to_string(),
+        "ea_set /upper/newdir/f1 user.p25 \"one\"".to_string(),
+        "rm /upper/newdir/l1".to_string(),
+        format!("write {} /upper/newdir/f3", host_f3.display()),
+        "sif /upper/newdir/f3 i_uid 0".to_string(),
+        "sif /upper/newdir/f3 i_gid 0".to_string(),
+        "sif /upper/newdir/f3 i_mtime 1700000044".to_string(),
+        "sif /upper/newdir/f3 i_mtime_extra 396".to_string(),
+    ];
+    let cf = tmp.path().join("k2.cmds");
+    std::fs::write(&cf, k2cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("k2 edits");
+    assert!(
+        out.status.success(),
+        "k2 edits: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let (o2, h2) = match split {
+        None => {
+            let o = h.commit().expect("sync commit k2");
+            (o, o.harvest.expect("harvest k2"))
+        }
+        Some(()) => {
+            h.capture().expect("capture k2");
+            let o = h.land().expect("land k2");
+            (o, o.harvest.expect("land harvest k2"))
+        }
+    };
+    assert_eq!(h2.stale_erased, 1, "l1 erased by reconcile: {h2:?}");
+    let tree_k2 = committed(&store, "main");
+    LineageResult {
+        roots: vec![o1.root, o2.root],
+        tree_k1,
+        tree_k2,
+        reused_k2: h2.reused,
+        images: images.clone(),
+        _store: store,
+        _tmp: tmp,
+    }
+}
+
+struct LineageResult {
+    roots: Vec<agentvfs::Hash>,
+    tree_k1: BTreeMap<Vec<u8>, NormEntry>,
+    tree_k2: BTreeMap<Vec<u8>, NormEntry>,
+    reused_k2: u64,
+    images: PathBuf,
+    _store: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+/// The force-land protocol (spec hazard 2/3): every tree-mutating verb
+/// lands a pending capture FIRST, synchronously, under the control mutex —
+/// the rollback's before-map must see the LANDED tree. Verified on all
+/// three surfaces: `rollback_with_delta` (the in-place rollback), plain
+/// `rollback`, and `branch_select`; plus the next-commit site and the
+/// latest-only guard (a second capture force-lands the first).
+#[test]
+fn async_harvest_force_land_ordering() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+
+    // k1 LANDED (the rollback target), then a k2 CAPTURED-but-unlanded
+    // guest delta (fresh file in the upper).
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = h.commit().expect("commit k1");
+    let tree_k1 = committed(&store, "main");
+
+    let host_f4 = tmp.path().join("f4");
+    std::fs::write(&host_f4, b"the dirty tail\n").expect("f4");
+    let cmds = [format!("write {} /upper/tail.txt", host_f4.display())];
+    let cf = tmp.path().join("tail.cmds");
+    std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("tail edit");
+    assert!(out.status.success(), "tail edit failed");
+    let receipt = h.capture().expect("capture k2 (pending)");
+    assert!(receipt.seq > 0);
+
+    // FORCE-LAND site 1: rollback_with_delta — the pending capture must
+    // land BEFORE the swap (the before-map sees the tail), so the delta
+    // from the LANDED tail tree back to k1 names tail.txt as a delete.
+    let ops = fs.rollback_with_delta(&o1.root).expect("rollback_with_delta");
+    let tail_ops: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            agentvfs::tree_delta::DeltaOp::Delete { path } => {
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tail_ops.iter().any(|p| p.contains("tail.txt")),
+        "the force-landed tail must be in the delta's deletes: {tail_ops:?}"
+    );
+    // the rollback moved the ref to k1 and the committed tree equals k1's
+    // (a fresh commit would re-harvest the untouched live upper — not the
+    // check here; the ref and the tree are the truth)
+    let sro = ObjectStore::new_pack_read_only(&store).expect("store ro");
+    assert_eq!(
+        sro.read_ref("main").expect("ref").expect("head"),
+        o1.root,
+        "rollback_with_delta must head at the target"
+    );
+    assert_eq!(committed(&store, "main"), tree_k1);
+
+    // FORCE-LAND site 2: the next commit. Re-capture a delta and commit —
+    // the commit's force-land absorbs it, the tree reflects it.
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-R")
+        .arg(format!("write {} /upper/next.txt", host_f4.display()))
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("next edit");
+    assert!(out.status.success());
+    let _r2 = h.capture().expect("capture k3 (pending)");
+    let o3 = h.commit().expect("commit k3 force-lands k3's capture");
+    let tree_k3 = committed(&store, "main");
+    assert!(tree_k3.contains_key(b"/next.txt".as_slice()));
+    assert_ne!(o3.root, o1.root);
+
+    // FORCE-LAND site 3: the latest-only guard — a second capture while
+    // one is pending force-lands the first (capture k+1 must never
+    // overwrite an unlanded k).
+    h.capture().expect("capture k4 (pending)");
+    let store_ro = || ObjectStore::new_pack_read_only(&store).expect("store ro");
+    assert_eq!(
+        store_ro().read_ref("main").expect("ref").expect("head"),
+        o3.root,
+        "precondition: the ref still heads at o3 (the k4 capture is unlanded)"
+    );
+    // plain rollback to o1 now: force-lands the k4 capture first, then
+    // swaps — the end state is o1's tree.
+    fs.rollback(&o1.root).expect("plain rollback force-lands first");
+    assert_eq!(
+        store_ro().read_ref("main").expect("ref").expect("head"),
+        o1.root
+    );
+    assert_eq!(committed(&store, "main"), tree_k1);
+
+    // FORCE-LAND site 4: branch_select.
+    fs.branch_create("alt", Some(&o1.root)).expect("branch alt");
+    h.capture().expect("capture k5 (pending)");
+    let sel = fs.branch_select("alt").expect("branch_select force-lands");
+    assert_eq!(sel, o1.root);
+    assert_eq!(fs.branch(), "alt");
+    assert_eq!(
+        ObjectStore::new_pack_read_only(&store)
+            .expect("store ro")
+            .read_ref("alt")
+            .expect("ref alt")
+            .expect("head"),
+        o1.root
+    );
+}
+
+/// The crash window (spec hazard 4 + validation item 1's "drop between
+/// capture and land"): with a capture unlanded, the CAS ref is unchanged
+/// (the checkpoint never existed), a restart discards the orphaned
+/// `.copy-*` loudly, and the land verb after the drop fails loudly (never
+/// fabricates a LANDED watermark).
+#[test]
+fn async_harvest_crash_window_detection() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+
+    // k1 LANDED (its ref is the comparison anchor).
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = h.commit().expect("commit k1");
+
+    // k2 captured, then the daemon "crashes" (drop the daemon object; the
+    // images dir keeps the orphaned staging copy, as a SIGKILL would).
+    let host_f4 = tmp.path().join("f4");
+    std::fs::write(&host_f4, b"lost in the crash window\n").expect("f4");
+    let cmds = [format!("write {} /upper/lost.txt", host_f4.display())];
+    let cf = tmp.path().join("lost.cmds");
+    std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("lost edit");
+    assert!(out.status.success());
+    let _receipt = h.capture().expect("capture k2");
+
+    // CAPTURED: the ref still heads at k1 — crash here = the checkpoint
+    // never existed.
+    let store_ro = ObjectStore::new_pack_read_only(&store).expect("store ro");
+    assert_eq!(
+        store_ro.read_ref("main").expect("ref").expect("head"),
+        o1.root,
+        "CAPTURED must not advance the ref"
+    );
+
+    // The orphaned staging copy exists under uppers/ (the .copy- name the
+    // sweep never touches, and the restart discards loudly).
+    let uppers = images.join("uppers");
+    let orphan: Vec<_> = std::fs::read_dir(&uppers)
+        .expect("read uppers")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".copy-"))
+        .collect();
+    assert_eq!(orphan.len(), 1, "the capture's staging copy: {orphan:?}");
+
+    // A restart (a fresh daemon over the same images dir) discards it and
+    // the store stays consistent (the ref is unchanged).
+    drop(fs);
+    let fs2 = mount_at(&store, &tmp.path().join("cache2"), Some((&images, 64)));
+    // p57 round-3: the last-landed recording is process state — absent on
+    // the fresh daemon, so a transport-failed land's probe against a
+    // RESTARTED daemon cannot seq-match and falls to the honest
+    // "vanished" classification (never a false landed-by-daemon).
+    let st2 = serde_json::to_value(fs2.status().expect("status"))
+        .expect("status json");
+    assert!(st2.get("last_landed_seq").is_none(), "{st2}");
+    assert!(st2.get("last_landed_root").is_none(), "{st2}");
+    let after: Vec<_> = std::fs::read_dir(&uppers)
+        .expect("read uppers")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".copy-"))
+        .collect();
+    assert!(after.is_empty(), "restart discards the orphan: {after:?}");
+    assert_eq!(
+        ObjectStore::new_pack_read_only(&store)
+            .expect("store ro")
+            .read_ref("main")
+            .expect("ref")
+            .expect("head"),
+        o1.root,
+        "the store must remain consistent across the crash + restart"
+    );
+
+    // The land verb on the restarted daemon fails LOUDLY (NotFound) — it
+    // never fabricates a LANDED watermark for a capture it does not hold.
+    let e = fs2
+        .checkpoint_handle()
+        .land()
+        .expect_err("land after restart must fail");
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    // and the fs arm rejects the split outright.
+    let fs_plain = mount_at(&tmp.path().join("store-fs"), &tmp.path().join("cache-fs"), None);
+    assert_eq!(
+        fs_plain
+            .checkpoint_handle()
+            .capture()
+            .expect_err("capture on fs arm")
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+/// Knob-off is byte-identical BY CONSTRUCTION (the sync verb composes the
+/// same two halves) — asserted as: the sync commit's ref equals the
+/// split's, the pending slot is empty after every sync verb, and gc_images
+/// refuses while a capture is pending (hazard 6) but sweeps after.
+#[test]
+fn async_harvest_knob_off_identity_and_gc_guard() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+
+    // sync commit (the knob-off path): composes capture+land internally.
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = h.commit().expect("sync commit");
+    assert!(o1.harvest.is_some(), "the sync verb still reports harvest");
+    // no watermark residue: the pending slot is empty
+    let st = serde_json::to_value(fs.status().expect("status")).expect("status json");
+    assert!(
+        st.get("pending_capture").is_none(),
+        "status must not carry an unlanded capture after a sync commit: {st}"
+    );
+    // the same inputs through the split produce the same root (the
+    // byte-identity claim, at the root level)
+    let store2 = tmp.path().join("store2");
+    let images2 = tmp.path().join("images2");
+    std::fs::create_dir_all(&images2).expect("mkdir images2");
+    let fs2 = mount_at(&store2, &tmp.path().join("cache2"), Some((&images2, 64)));
+    let (staging2, fixups2) = battery_upper_staging();
+    build_upper_image(staging2.path(), &fixups2, &images2);
+    let h2 = fs2.checkpoint_handle();
+    h2.capture().expect("capture");
+    let o2 = h2.land().expect("land");
+    assert_eq!(o1.root, o2.root, "knob-off and split must be byte-identical");
+    drop(fs2);
+
+    // gc guard: a pending capture makes the sweep refuse (WouldBlock);
+    // after the land it proceeds.
+    let host_f4 = tmp.path().join("f4");
+    std::fs::write(&host_f4, b"gc guard\n").expect("f4");
+    let cmds = [format!("write {} /upper/gc.txt", host_f4.display())];
+    let cf = tmp.path().join("gc.cmds");
+    std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("gc edit");
+    assert!(out.status.success());
+    h.capture().expect("capture (pending)");
+    let e = fs
+        .block_gc_images(&[])
+        .expect_err("gc must refuse while a capture is pending");
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+    h.land().expect("land");
+    fs.block_gc_images(&[]).expect("gc proceeds after the land");
 }

@@ -276,6 +276,21 @@ class FcAgentvfsAdapter:
                 "AGENTVFS_FC_ROLLBACK=inplace — a pure-inplace lineage: a "
                 "RAM-free checkpoint can only be an in-place rollback "
                 "target, never a VM-restore or fork source")
+        # p57 async harvest: the pending (CAPTURED, unlanded) checkpoint
+        # label + the last LANDED root. pending_land is None exactly when
+        # the daemon has nothing pending (the watermark the status verb
+        # surfaces as pending_capture); labels in pending_land are NOT in
+        # ckpt_root until landed. landed_root is the pairing EXPECTATION
+        # (the pre-flight check's state (a)): re-based at every land and
+        # across every rollback/restore — the swap heads the branch ref at
+        # the TARGET root, so "tree unchanged since the last land" is
+        # false across a rollback by design (the p57-val2 lesson).
+        # pending_capture_seq is the pending label's capture seq — the
+        # failed-land probe's disambiguator (last_landed_seq match = the
+        # daemon completed the land the POST lost; see _land_pending).
+        self.pending_land = None
+        self.pending_capture_seq = None
+        self.landed_root = None
 
     def _store(self):
         """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
@@ -909,8 +924,15 @@ class FcAgentvfsAdapter:
             time.sleep(0.1)
 
     def respond(self, req, ok, extra=None):
-        if req["verb"] == "rollback":
+        if req["verb"] == "rollback" and ok:
             return  # at_verb responds after the restore, with resume_step
+        # p57-val3 never-strand fix: a FAILED rollback raised before its
+        # own GO (e.g. the pre-pause label guard on a vanished CAPTURED
+        # label) — post the bare GO here, mirroring every other verb's
+        # failure path, so the guest never blocks in wait_go. The rollback
+        # did not happen; the failed verb row is the record. (Checkpoint
+        # and fork failures always fell through to this GO — rollback was
+        # the one no-op asymmetry.)
         line = f"GO {req['seq']} -\n".encode()
         os.write(self.fifo_fd, line)
 
@@ -921,7 +943,27 @@ class FcAgentvfsAdapter:
         """Off-verb pool work: after a checkpoint, pre-arm the serve for
         it (its store-open cost leaves the rollback path); after a
         rollback, replenish the warm FC pool. Failures only make the next
-        claim colder."""
+        claim colder. p57: after an async-harvest checkpoint (knob-armed),
+        LAND the pending capture — the post-verb parse/apply/serialize/
+        write_ref while the guest runs (the shed ~155-295 ms). NEVER
+        raises: post_verb runs OUTSIDE watch_verbs' exception fence
+        (harness.py), so an exception would kill the watcher and strand
+        the guest (the p57-val failure) — a land failure lands in the verb
+        record (land_error) and the label resolves per _land_pending. On a
+        FAILED verb row (at_verb died after the capture) the land still
+        runs — the store advances either way — but is stamped
+        land_reason:"post-failure-land" so the record says what happened:
+        the verb failed and the capture it left behind was landed after
+        the failure (never a bare watermark:"landed" on a failed row)."""
+        if self._block() and req["verb"] == "checkpoint" \
+                and self.pending_land == req.get("label"):
+            try:
+                m.update(self._land_pending(
+                    "post-failure-land"
+                    if m.get("status") == "failed" else None) or {})
+            except Exception as e:  # noqa: BLE001 — absolute never-strand fence
+                m["land_error"] = f"{type(e).__name__}: {e}"
+                m["watermark"] = "captured"
         if not self.pool_size:
             return
         t0 = time.perf_counter()
@@ -1270,6 +1312,206 @@ class FcAgentvfsAdapter:
             "prefault_proof": proof,
         }
 
+    @staticmethod
+    def _async_harvest():
+        """p57 block-arm async harvest (default OFF, =1 opts in — the
+        LIVE_FADV/REWARM/PREFAULT opt-in family): split the block arm's
+        checkpoint verb at the freeze point. In-verb (pause+freeze window)
+        = POST /agentvfs/block/capture only — the durable sparse copy (the
+        CAPTURED watermark; measured 9-52 ms). Post-verb, while the guest
+        runs = POST /agentvfs/block/land (parse+apply+serialize+write_ref+
+        finish — the LANDED watermark), driven by the post_verb hook. The
+        spec's honest accounting: the verb sheds ~155-295 ms (parse 129-206
+        + apply 10-59 + verb-proper 16-31); rollback walls do NOT improve
+        (the tail's harvest is capture+land-inside-the-verb by design —
+        the delta needs the landed before-tree). Durability semantics
+        weaken knowingly (spec p57 hazard 4): between CAPTURED and LANDED
+        a checkpoint label is durable-as-a-copy but not rollback-able; the
+        daemon force-lands under the control mutex at every rollback/fork/
+        branch_select/next-commit boundary (hazard 2/3), and a host crash
+        in the window means the checkpoint never existed (CAS untouched;
+        the orphaned .copy-* is loudly discarded at daemon restart). The
+        verb record carries watermark fields ONLY when the knob is armed,
+        so default-off records stay byte-identical."""
+        v = os.environ.get("AGENTVFS_FC_ASYNC_HARVEST")
+        return v is not None and v not in ("0", "false", "off")
+
+    def _land_pending(self, note=None):
+        """p57: land the pending capture (CAPTURED -> LANDED) via the
+        daemon verb — parse/apply/serialize/write_ref/finish under the
+        daemon's control mutex. Promotes the label's ckpt_root entry (set
+        only at LANDED, per the watermark contract). Returns the land
+        fields, or None when nothing is pending (idempotent).
+
+        NEVER raises (the p57-val lesson): post_verb runs OUTSIDE the
+        harness watcher's exception fence, so an exception here kills the
+        watcher and strands the guest mid-dig. A failed land resolves the
+        label honestly instead — probe the status verb, which serializes
+        BEHIND the in-flight land on the daemon's control mutex (so it
+        observes the land's COMPLETED state, never a torn one):
+        pending_capture set = a transport-class failure with the capture
+        still held — keep the label pending, the next boundary force-lands;
+        pending gone + last_landed_seq == this label's capture seq = the
+        daemon COMPLETED the land the POST lost (the p57-val3 stress race)
+        — re-base the trackers off the daemon's truth, the label IS
+        landed (land_state:"landed-by-daemon"); anything else (probe
+        empty, seq mismatch, both fields absent after a restart) = the
+        capture was discarded or the daemon restarted — crash-in-CAPTURED:
+        the checkpoint never existed, drop the label loudly. Worst case =
+        a failed verb record; the guest always gets its GO."""
+        if not self.pending_land:
+            return None
+        label = self.pending_land
+        t0 = time.perf_counter()
+        try:
+            rep = json.loads(self.api(
+                "POST", "/api/v2/agentvfs/block/land") or "{}")
+            root = rep.get("root")
+            if not root:
+                raise RuntimeError(f"async-harvest land verb failed: {rep}")
+        except Exception as e:  # noqa: BLE001 — never raise out of post_verb
+            try:
+                st = json.loads(self.api(
+                    "GET", "/api/v2/agentvfs/status") or "{}")
+            except Exception:  # noqa: BLE001 — diagnostics only
+                st = {}
+            out = {
+                "land_error": f"{type(e).__name__}: {str(e)[:300]}",
+                # the verb record's watermark stays honest: the label is
+                # CAPTURED until a land provably completed
+                "watermark": "captured",
+                "land_us": int((time.perf_counter() - t0) * 1e6),
+            }
+            if note:
+                out["land_reason"] = note
+            seq = self.pending_capture_seq
+            if st.get("pending_capture") is not None:
+                # the daemon still holds a pending capture (transport-class
+                # failure) — keep the label pending; the next boundary
+                # force-lands (or fails loudly inside the verb fence)
+                out["land_state"] = (
+                    f"daemon-pending (seq {st.get('pending_capture')}); "
+                    "the next boundary force-lands")
+            elif seq is not None and st.get("last_landed_seq") == seq \
+                    and st.get("last_landed_root"):
+                # p57-val3 fix: the daemon COMPLETED this label's land —
+                # the transport died, the land didn't. The probe ran after
+                # the land (control-mutex serialization), so
+                # pending_capture is already None; the seq match against
+                # the daemon's own last_landed recording is the proof.
+                # Re-base every tracker off the daemon's truth.
+                root = st["last_landed_root"]
+                self.pending_land = None
+                self.pending_capture_seq = None
+                self.landed_root = root
+                self.ckpt_root[label] = root
+                out.update({
+                    "watermark": "landed",
+                    "land_root": root,
+                    "land_state": (
+                        f"landed-by-daemon (the land POST failed after the "
+                        f"daemon completed capture #{seq}'s land — seq "
+                        "match; trackers re-based off the daemon status)"),
+                })
+            else:
+                # nothing pending daemon-side and no seq match: the capture
+                # was discarded (failed land) or the daemon restarted (the
+                # last_landed recording is process state — absent on a
+                # fresh daemon) — the checkpoint never existed. Drop the
+                # label loudly; a rollback targeting it fails at the
+                # pre-pause verb fence, and the failed verb still gets its
+                # GO (respond's never-strand fence, the p57-val3 fix).
+                self.pending_land = None
+                self.pending_capture_seq = None
+                out["land_state"] = (
+                    "vanished (nothing pending daemon-side and no "
+                    "last-landed seq match — discarded by a failed land or "
+                    "a restart; the checkpoint never existed)")
+            return out
+        self.pending_land = None
+        self.pending_capture_seq = None
+        self.landed_root = root
+        self.ckpt_root[label] = root
+        out = {
+            "land_us": int((time.perf_counter() - t0) * 1e6),
+            "land_root": root,
+            "watermark": "landed",
+        }
+        if note:
+            out["land_reason"] = note
+        if rep.get("harvest"):
+            out["land_harvest"] = rep["harvest"]
+        return out
+
+    def _force_land(self, note):
+        """p57: adapter-side force-land (racing rollback/fork paths): land
+        the pending capture BEFORE the boundary proceeds. The daemon also
+        force-lands under its control mutex (belt and braces — the
+        adapter-side land keeps the label bookkeeping truthful and the
+        land_us metric attributed to the right verb record); a no-op when
+        nothing is pending. Returns the land fields for the record or
+        None."""
+        if not self.pending_land:
+            return None
+        return self._land_pending(note)
+
+    def _async_pairing_preflight(self):
+        """p57 round-2 fix (p57-val2, verb 3 of every reset dig): the
+        hazard-4 pairing/watermark check, run BEFORE the checkpoint verb
+        pauses the VM. Both facts it compares are pre-pause facts — the
+        store ref (no verb of ours has touched the tree since the last
+        one completed) and the tracker — so raising here leaves the VM
+        RUNNING: the watcher's fence records the failed verb and respond
+        still posts the guest's GO (never a paused-guest strand, the
+        round-2 violation). Three honest states:
+        (a) ref == the last landed root (the tree is unchanged since the
+            last land) — proceed;
+        (b) ref == a root this adapter recorded at some label's own land —
+            a rollback/restore to c_k heads the branch ref at c_k's root
+            BY CONSTRUCTION (swap_tree's write_ref), so this is accounted
+            history, not a lost land: re-base the tracker and proceed
+            (the rollback paths re-base eagerly; this is the self-healing
+            net for any path that does not);
+        (c) anything else — the genuine land-lost alarm stays LOUD.
+        Returns {"rebase": root|None, "land_retry": fields|None} for the
+        verb record (the outcomes are visible, never silent)."""
+        out = {"rebase": None, "land_retry": None}
+        if self.pending_land:
+            # a leftover CAPTURED label (a transport-failed land with the
+            # daemon still holding the capture) must resolve HERE: the
+            # capture verb's latest-only guard would force-land it blind
+            # to the adapter and the label's ckpt_root would never promote
+            # (a later rollback to it would be blind). Pre-pause, so a
+            # refusal strands nothing.
+            out["land_retry"] = self._land_pending("checkpoint-retry")
+            if out["land_retry"].get("land_error") and self.pending_land:
+                raise RuntimeError(
+                    f"async checkpoint: label {self.pending_land} is still "
+                    "CAPTURED daemon-side after a land retry — refusing to "
+                    "capture over it (the next boundary force-lands): "
+                    f"{out['land_retry']['land_error']}")
+        if self.landed_root is None:
+            return out  # nothing landed on this lineage yet — nothing to pair
+        ref = json.loads(self.api(
+            "GET", "/api/v2/agentvfs/status") or "{}").get("head")
+        if ref is None:
+            raise RuntimeError(
+                "async checkpoint: the daemon status carries no head to "
+                "pair against (daemon down or malformed status)")
+        if ref == self.landed_root:
+            return out  # (a) the tree is unchanged since the last land
+        if ref in self.ckpt_root.values():
+            # (b) re-base: the ref is a root this adapter itself recorded
+            # at a label's land — the rollback/restore target
+            self.landed_root = ref
+            out["rebase"] = ref
+            return out
+        # (c) the genuine land-lost alarm (spec hazard 4) — loud, pre-pause
+        raise RuntimeError(
+            f"async checkpoint: store ref {ref} is neither the last landed "
+            f"root {self.landed_root} nor any recorded checkpoint root "
+            "(a land was lost)")
+
     def _live_memfd(self):
         """Broker the active FC process's guest_mem memfd (Leg 2, p46):
         parse /proc/<fc-pid>/maps for the guest_mem regions (the tiling
@@ -1371,23 +1613,60 @@ class FcAgentvfsAdapter:
         # a superset of truly-dirty, so inheritance is content-correct.
         full = self.mem_base is None or not uffd
         live = self._live() and uffd
+        pf = None   # p57: the pre-pause pairing preflight (knob-armed only)
+        if self._block() and self._async_harvest():
+            # p57 round-2 fix: the hazard-4 pairing check runs BEFORE the
+            # pause — both facts it compares are pre-pause facts, and a
+            # raise here leaves the VM running (never a paused-guest
+            # strand). See _async_pairing_preflight for the three states.
+            pf = self._async_pairing_preflight()
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         t1 = time.perf_counter()
         harvest = None
         block_root = None
+        m_ah = None   # p57: the async-harvest capture fields (knob-armed only)
         if self._block():
             # Phase 25: harvest + commit the paused VM's upper BEFORE the
             # RAM snapshot (the state triple is taken at one paused instant:
             # upper copy, CAS root, RAM image). The verb's root is the
             # memsnap split's --fs-root.
-            tH = time.perf_counter()
-            resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
-            block_root = resp.get("root")
-            if not block_root:
-                raise RuntimeError(f"block checkpoint verb failed: {resp}")
-            harvest = resp.get("harvest") or {}
-            harvest["verb_wall_ms"] = int((time.perf_counter() - tH) * 1e3)
+            # p57 async harvest (AGENTVFS_FC_ASYNC_HARVEST=1): in-verb =
+            # CAPTURE only (the durable freeze-point copy — 9-52 ms); the
+            # parse/apply/serialize/write_ref land runs post-verb via
+            # post_verb's /block/land (see _land_pending). The label is NOT
+            # rollback-able until landed; the daemon force-lands at every
+            # rollback/fork/branch_select/next-commit boundary under the
+            # control mutex (see _force_land).
+            if self._async_harvest():
+                tH = time.perf_counter()
+                resp = json.loads(self.api(
+                    "POST", "/api/v2/agentvfs/block/capture") or "{}")
+                if not resp.get("seq") or resp.get("watermark") != "captured":
+                    raise RuntimeError(f"async capture verb failed: {resp}")
+                self.pending_land = label
+                # the failed-land probe's disambiguator: a last_landed_seq
+                # match after a transport-class land failure proves the
+                # daemon completed THIS label's land (see _land_pending)
+                self.pending_capture_seq = resp["seq"]
+                m_ah = {"async_harvest": True, "watermark": "captured",
+                        "capture_seq": resp["seq"],
+                        "capture_ms": resp.get("copy_ms", 0),
+                        "capture_us": int((time.perf_counter() - tH) * 1e6)}
+                if pf["rebase"] is not None or pf["land_retry"] is not None:
+                    # the pre-pause pairing preflight's visible outcome —
+                    # the re-base (state b) and/or a leftover label's land
+                    # retry, recorded, never silent
+                    m_ah["pairing_preflight"] = {
+                        k: v for k, v in pf.items() if v is not None}
+            else:
+                tH = time.perf_counter()
+                resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+                block_root = resp.get("root")
+                if not block_root:
+                    raise RuntimeError(f"block checkpoint verb failed: {resp}")
+                harvest = resp.get("harvest") or {}
+                harvest["verb_wall_ms"] = int((time.perf_counter() - tH) * 1e3)
         # Leg-2/3 live mode: with the patched vendored FC, snapshot/create
         # runs WITHOUT mem_file_path (STATE-ONLY — the vmstate file is the
         # whole FC artifact; no memory file is written at all) and the
@@ -1424,6 +1703,15 @@ class FcAgentvfsAdapter:
         # fs root comes from the committed store (DEVICE_STATE save commits)
         fs_root = sh_out([STORE_DUMP, str(self._store()), "--list"])
         fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
+        # p57 async harvest (spec Q1, option a): the only root at split time
+        # is the PRIOR committed root — the verb's own root exists only at
+        # land. The manifest's fs_root is pairing metadata (grep found no
+        # restore-path consumer); the pairing/watermark proof itself moved
+        # PRE-PAUSE (_async_pairing_preflight, the p57-val2 fix) — the
+        # store ref and the tracker are both pre-pause facts, and the
+        # internal commit re-derives the standing ref idempotently (pinned
+        # in block.rs), so raising mid-pause bought nothing but strand risk.
+        # The knob-off arm's verb-root == store-ref check stays here.
         if block_root is not None and block_root != fs_root:
             raise RuntimeError(
                 f"block checkpoint: verb root {block_root} != store ref {fs_root}")
@@ -1493,9 +1781,18 @@ class FcAgentvfsAdapter:
             manifest = sh_out(split_cmd)
             t_split = (time.perf_counter() - t2) * 1e6
             self.fc("PATCH", "/vm", {"state": "Resumed"})
-        self.ckpt_root[label] = fs_root
-        self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
-        self.ckpt_manifest[label] = manifest.strip()
+        if self.pending_land == label:
+            # p57: the label is CAPTURED, not LANDED — ckpt_root (the
+            # rollback target) stays at the PRIOR landed checkpoint's value
+            # until the land completes (post_verb promotes it). The RAM
+            # half (ckpt_snap/ckpt_manifest/mem_base) lands now: it is
+            # durable and immutable the moment the split commits.
+            self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
+            self.ckpt_manifest[label] = manifest.strip()
+        else:
+            self.ckpt_root[label] = fs_root
+            self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
+            self.ckpt_manifest[label] = manifest.strip()
         self.mem_base = manifest.strip()   # newest memory state on this VM
         if uffd and not live:
             # opt 3: the raw mem file is redundant once the split lands
@@ -1535,6 +1832,12 @@ class FcAgentvfsAdapter:
                 # knob armed the leg, so the default-off A/B arms' records
                 # stay byte-identical
                 m.update(m_pf)
+        if m_ah is not None:
+            # p57: the async-harvest watermark fields — knob-armed records
+            # only (default-off records stay byte-identical). The land
+            # metrics (land_us/land_root/watermark=landed) are stamped by
+            # post_verb AFTER the guest resumes.
+            m.update(m_ah)
         if harvest is not None:
             m["harvest"] = harvest
         return m
@@ -1583,16 +1886,35 @@ class FcAgentvfsAdapter:
             return self._rollback_file(label, extra)
         if self._rollback_inplace_enabled():
             return self._rollback_inplace(label, extra)
-        root = self.ckpt_root[label]
         if label not in self.ckpt_snap:
             raise RuntimeError(
                 f"checkpoint {label} is RAM-free (AGENTVFS_FC_CKPT=fs): only "
                 "in-place rollback can target it (no RAM image to restore)")
+        if self.pending_land:
+            # p57: the label must be LANDED before the restore envelope
+            # consumes its triple (this also promotes ckpt_root[label], so
+            # the target read below sees it: rebound upper + rolled-back
+            # CAS).
+            self._force_land("rollback-restore")
+        if label not in self.ckpt_root:
+            # p57: a vanished CAPTURED label (see _land_pending's
+            # land_state) — fail loudly at the verb fence; the failed row
+            # still gets its GO (respond's never-strand fence).
+            raise RuntimeError(
+                f"rollback target {label} has no landed root (the label "
+                "never landed, or its capture vanished in a failed land — "
+                "see the checkpoint record's land_state)")
+        root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         manifest = self.ckpt_manifest[label]
         t0 = time.perf_counter()
         resp = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_fs = (time.perf_counter() - t0) * 1e6
+        # p57: the rollback verb heads the branch ref at the TARGET root
+        # (swap_tree's write_ref) — re-base the pairing tracker eagerly so
+        # the next armed checkpoint's pre-flight check expects it (a
+        # rollback to c_k makes the ref c_k's root by construction).
+        self.landed_root = root
         t1 = time.perf_counter()
         self._kill_active()
         entry = self._pool_claim()
@@ -1681,10 +2003,36 @@ class FcAgentvfsAdapter:
         RBAPPLIED marker on the block arm, the GO write on the fs arm.
         The verb's open-fd witness (Phase 40) rides the returned record —
         open_rewound/open_rewound_n in verbs-detail.jsonl."""
-        root = self.ckpt_root[label]
         seq = extra["seq"]
+        forced = None   # p57: the force-land fields, merged into the record
+        if self._block() and self.pending_land:
+            # p57: a CAPTURED label is not rollback-able — force-land it
+            # BEFORE the pause (pure host-side CAS work: the capture is an
+            # already-frozen copy; the pause below exists for the TAIL
+            # pre-capture + the swap). This also promotes the label's
+            # ckpt_root entry, or classifies it (landed-by-daemon /
+            # vanished — see _land_pending), so the guard below decides
+            # with the truth in hand and a raise leaves the VM RUNNING
+            # (the p57-val3 never-strand lesson). The daemon's control
+            # mutex force-lands too; the adapter-side land keeps the label
+            # bookkeeping and metrics truthful. Healthy runs never take
+            # this branch (post_verb lands complete first), so rollback
+            # walls are unchanged.
+            forced = self._force_land("rollback-inplace")
+        if label not in self.ckpt_root:
+            # p57: a rollback target whose root never landed (a vanished
+            # CAPTURED label — see _land_pending's land_state) fails HERE,
+            # pre-pause: never a KeyError with the VM paused (strand). A
+            # PENDING label does not trip this — the force-land above just
+            # promoted it (or classified it; the classify-and-vanish case
+            # lands here).
+            raise RuntimeError(
+                f"rollback target {label} has no landed root (the label "
+                "never landed, or its capture vanished in a failed land — "
+                "see the checkpoint record's land_state)")
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
+        root = self.ckpt_root[label]
         tail_us = 0
         tail_harvest = None
         if self._block():
@@ -1695,9 +2043,28 @@ class FcAgentvfsAdapter:
             # in-place apply must SEE them to undo them — checkpoint first
             # (materialize the tail), then roll back. The fs arm's CAS is
             # op-synchronous: no tail, no pre-checkpoint.
-            rep = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
-            if not rep.get("root"):
-                raise RuntimeError(f"inplace pre-checkpoint failed: {rep}")
+            # p57: under the async-harvest knob this stays SYNCHRONOUS by
+            # design (spec hazard 8 — the delta needs the landed
+            # before-tree; rollback walls do not improve): capture then
+            # land in the same pause. The daemon's capture verb
+            # force-lands the prior capture first (latest-only).
+            if self._async_harvest():
+                rep = json.loads(self.api(
+                    "POST", "/api/v2/agentvfs/block/capture") or "{}")
+                if not rep.get("seq"):
+                    raise RuntimeError(f"inplace pre-capture failed: {rep}")
+                landed = json.loads(self.api(
+                    "POST", "/api/v2/agentvfs/block/land") or "{}")
+                if not landed.get("root"):
+                    raise RuntimeError(f"inplace pre-capture land failed: {landed}")
+                rep = landed
+                self.pending_land = None
+                self.pending_capture_seq = None
+                self.landed_root = landed.get("root")
+            else:
+                rep = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+                if not rep.get("root"):
+                    raise RuntimeError(f"inplace pre-checkpoint failed: {rep}")
             tail_harvest = rep.get("harvest")
             tail_us = (time.perf_counter() - t0) * 1e6
         rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
@@ -1725,6 +2092,10 @@ class FcAgentvfsAdapter:
         pack_manifest = bool((rep.get("delta") or {}).get("pack_manifest"))
         if rep.get("head") != root or ops is None:
             raise RuntimeError(f"inplace rollback verb failed: {rep}")
+        # p57: the swap headed the branch ref at the TARGET root — re-base
+        # the pairing tracker (the tail pre-capture's land root is history;
+        # the next armed checkpoint's pre-flight check expects the target).
+        self.landed_root = root
         t_verb = (time.perf_counter() - t0) * 1e6
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         rb_ready = False
@@ -1757,6 +2128,9 @@ class FcAgentvfsAdapter:
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "tail_us": int(tail_us), "verb_us": int(t_verb),
             "apply_us": int(apply_us),
+            # p57: the force-land fields when a CAPTURED label raced the
+            # rollback (the synchronous land the spec requires), else absent
+            **(forced or {}),
             # Phase 43: the drain's RBDRAIN fields + the guest-measured
             # drain cost (stop sweep + apply), when armed
             **({"drain": drain,
@@ -1827,12 +2201,18 @@ class FcAgentvfsAdapter:
     def _rollback_file(self, label, extra):
         """Pre-opt eager path (AGENTVFS_FC_RESTORE=file): fresh daemon+FC
         on the same store, File-backend load of the raw mem file."""
+        if self.pending_land:
+            # p57: force-land first (promotes ckpt_root[label]).
+            self._force_land("rollback-file")
         root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         mem = self.sandbox / f"snap-{label}.mem"
         t0 = time.perf_counter()
         resp = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_fs = (time.perf_counter() - t0) * 1e6
+        # p57: the rollback verb heads the branch ref at the TARGET root —
+        # re-base the pairing tracker (same as the uffd restore flavor).
+        self.landed_root = root
         t1 = time.perf_counter()
         self._kill_active()
         self.nydusd_proc = self._start_nydusd(self.sandbox)
@@ -1886,6 +2266,13 @@ class FcAgentvfsAdapter:
             raise RuntimeError(
                 "fork needs a RAM-bearing checkpoint; AGENTVFS_FC_CKPT=fs "
                 "checkpoints are fs-only (a pure-inplace lineage never forks)")
+        if self.pending_land:
+            # p57: the fork's per-child upper copies read
+            # uppers/upper-<proot>.img and the root — the triple artifacts
+            # must be LANDED (named + committed) before the copies; the
+            # artifacts are immutable once named, so the copies after the
+            # force-land are safe to proceed in parallel with nothing.
+            self._force_land("fork")
         vmstate = self.ckpt_snap[parent_ckpt]
         manifest = self.ckpt_manifest[parent_ckpt]
         use_uffd = self.restore_mode != "file"

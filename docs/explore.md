@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md); p56 (pre-fault stale-safe live capture) landed 2026-08-21 — the p49 oracle's prefault arm reads FRESH where live and stock read STALE; A/B regression PASS 6/6 + cost run 6/6 (baselines-config §4ag)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md); p56 (pre-fault stale-safe live capture) landed 2026-08-21 — the p49 oracle's prefault arm reads FRESH where live and stock read STALE; A/B regression PASS 6/6 + cost run 6/6 (baselines-config §4ag); p57 (block-arm async harvest) landed 2026-08-21 — validation PASS after three stamped-and-fixed rounds (§4aj)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -1299,7 +1299,7 @@ one capture variable per gate run, the c46-saga house rule):
    measured 6.7–12× there) → re-walk split via the adapter's curl FC
    channel; the p49 oracle's new prefault arm must flip STALE-PROVEN to
    fresh-reads.
-2. **Block-arm async harvest [spec'd, p57]** — freeze-point sparse copy
+2. **Block-arm async harvest [landed 2026-08-21, p57]** — freeze-point sparse copy
    in-verb (9–52 ms), parse/apply/commit land post-verb while the guest
    runs (~155–295 ms/verb off the 1114 ms-class wall; the RAM half
    dominates, no fs-arm parity promised); CAPTURED→LANDED durability
@@ -1384,7 +1384,7 @@ spike (boot / staleness envelope)                 [done]
 -> block-drain production wiring (43)             [done — rbapply --drain + driver stop-first sequencing + adapter gates A/B, default-ON block arm; 14/14 cells; block digs 26/26 x3 drain-ON (280-371 ms, in-band) + fs 26/26 + off control; zero src diff]
 -> block-drain gate: gate24 re-baseline (44)      [done — PASS 6/6 x2 drain-ON; budgets 650/900 re-frozen with the miscalibration stamped (verify-run FAIL kept, never retconned); p42 in the battery; 446/446 + clippy; zero src diff]
 -> pre-fault stale-safe live capture (56)           [done 2026-08-21 — oracle ARM4 FRESH vs live/stock STALE; A/B 6/6 + cost 6/6; p56b/p56c swap-evidence gates landed same day: guest-scoped proven-safe skips 9/9, prefault_us 8.4-9.7 ms]
--> block-arm async harvest (57)                     [spec'd 2026-08-21 — freeze-copy in-verb, land post-verb; CAPTURED→LANDED watermark]
+-> block-arm async harvest (57)                     [done 2026-08-21 — knob AGENTVFS_FC_ASYNC_HARVEST default OFF; shed 170-190 ms in-band; three failed rounds stamped + fixed (commit_internal / pre-pause pairing preflight / failure-path never-strand); 475/0 + TREES_MATCH x5]
 -> isolated gate + block-arm live re-baseline (58)  [spec'd 2026-08-21 — cgroup scope isolation; flip criteria; never another numeric bump]
 ```
 

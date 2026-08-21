@@ -129,6 +129,14 @@ pub enum ApiRequest {
 
     /// Checkpoint the mounted AgentVfs layer (Phase 5 control verb).
     AgentVfsCheckpoint,
+    /// Phase 57 block mode: the async-harvest CAPTURE half — the
+    /// freeze-point sparse copy of the paused upper, nothing else (the
+    /// CAPTURED watermark; `/block/land` completes it).
+    AgentVfsBlockCapture,
+    /// Phase 57 block mode: the async-harvest LAND half — parse/apply/
+    /// serialize/write_ref/finish for the pending capture (the LANDED
+    /// watermark; the checkpoint's root exists only now).
+    AgentVfsBlockLand,
     /// Roll back the mounted AgentVfs layer to a committed root hash (hex);
     /// the bool asks for the tree_delta replay ops in the response.
     AgentVfsRollback(String, bool),

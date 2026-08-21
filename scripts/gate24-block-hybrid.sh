@@ -92,6 +92,33 @@ RB_MAX_BUDGET_MS=1100
 # wall 820 — a doubled tail or a drain wedge lands >1.5 s and still
 # trips). If c46 breaches THESE the stamped response is gate-
 # environment isolation (cgroup slice/IO), never another numeric bump.
+# MISCALIBRATION STAMPED #4 (2026-08-21, the p58 certified-window
+# attempt; house rule: never retconned): with the p56/p57 legs landed
+# (both knobs OFF = p55 posture) the p58 protocol ran control -> A/B ->
+# live-ON. The CONTROL (/mnt/disk/agentstate/gate24-p58-control,
+# noise-watch certified shared-but-idle: docker tenants 0.00-0.01 MB/s,
+# activity FAILs decomposed to gate-self I/O) PASSED 6/6 with c46 walls
+# [551, 451, 403] med 451 — directional convergence toward the 216-283
+# dedicated band. The block-arm live A/B reproduced the section-4ae win
+# at 3.55-3.95x (bar 2x; out/p58-live-block-ab). Then the LIVE-ON run
+# (/mnt/disk/agentstate/gate24-p58-liveon-v1, AGENTVFS_FC_LIVE=1, block
+# arm live:true confirmed in-gate) FAILED c46 ON THE MAX: walls
+# [3854, 376, 435] — med 435 PASS (0.48x), max 3854 = 3.50x the frozen
+# 1100, tail_us 3566 = 92.7% of the first rollback's wall. Drain gates
+# clean (viol=0, open_rewound_n=0, stop 1-2 ms, apply 7-30 ms). THE
+# ENVIRONMENT EXCUSE EXPIRED HERE: external tenants were I/O-idle at the
+# failing instant (docker 0.00 MB/s; other-tenant bench-io 6-13.5 MB/s),
+# and the same-class burst (io.some ~24%, dirty 1.2-3.3 GiB of gate-self
+# accumulation) was absorbed by the stock control at 551 ms two hours
+# earlier — same environment, stock 551 vs live 3854: the ~7x tail
+# sensitivity is the POSTURE, not the host. Mechanism OPEN (why live
+# capture makes the rollback tail burst-sensitive is not attributed —
+# the p32-shaped class). The STAMPED-#2/#3 resolution STANDS — the block
+# arm rides stock capture, AGENTVFS_FC_LIVE=1 stays opt-in — now on
+# regression-class rather than environment-class evidence. Budgets
+# untouched (900/1100); v2 not run per the protocol's stop rule. The
+# chase path is true cgroup isolation (scripts/gate-isolate.sh, needs
+# owner sudo), never a numeric bump.
 #
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p

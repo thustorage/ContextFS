@@ -184,7 +184,9 @@ use agentvfs::memsnap_fc::{
     split_firecracker_live, split_firecracker_with,
 };
 use agentvfs::memsnap_prefault::{
-    prefault_census, prefault_max_bytes_from_env, PREFAULT_MAX_MIB_ENV,
+    prefault_census, prefault_max_bytes_from_env, prefault_proc_root,
+    prefault_swap_floor_mib_from_env, read_swap_evidence, PREFAULT_MAX_MIB_ENV,
+    PREFAULT_SWAP_FLOOR_MIB_ENV,
 };
 use agentvfs::memsnap_mapped::{
     join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
@@ -464,6 +466,12 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
 /// alone scopes. FC MUST be paused: the census photographs the pause
 /// instant the pre-fault runs against (a running VM's residency is a
 /// moving target and the plan would be stale by construction).
+/// p56b: BEFORE the census, the global swap evidence gates the whole
+/// leg — swap-in-use ≤ AGENTVFS_PREFAULT_SWAP_FLOOR_MIB short-circuits
+/// to the sanctioned empty plan with `proof=swap-clean` on stderr (the
+/// stale-inherit class is provably empty; see the module header); swap
+/// in use keeps today's census + size gate, with `proof=swap-in-use`
+/// riding the census diagnostics.
 fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     let (mut pid, mut memfd_fd, mut mem_size, mut pagemap_fd) = (None, None, None, None);
     let (mut parent_hex, mut store_dir) = (None, None);
@@ -513,6 +521,28 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     if pid == 0 || fd < 0 || mem_size == 0 || mem_size % PAGE_SIZE != 0 {
         return Err(fc_bad_usage("--pid/--memfd-fd/--mem-size out of range"));
     }
+    // Both knobs parse before any check so a malformed value is always
+    // loud, whichever way the swap counter reads.
+    let max_bytes = prefault_max_bytes_from_env()?;
+    // p56b: the swap evidence FIRST — one meminfo read, and a clean
+    // counter proves the stale-inherit class empty without the census's
+    // parent-manifest read + mincore/pagemap walk (the sanctioned empty
+    // plan: proof=swap-clean on stderr, exit 0 — the module header's
+    // output contract).
+    let floor_mib = prefault_swap_floor_mib_from_env()?;
+    let swap = read_swap_evidence(&prefault_proc_root())?;
+    if swap.proven_clean(floor_mib) {
+        eprintln!(
+            "PREFAULT-PLAN proof=swap-clean swap-used={}KiB swap-total={}KiB \
+             floor={floor_mib}MiB ({PREFAULT_SWAP_FLOOR_MIB_ENV}) — no swap in use: a \
+             re-dirtied guest page cannot be out of RAM, the stale-inherit class is \
+             provably empty",
+            swap.used_kib(),
+            swap.total_kib,
+        );
+        println!("{{\"ranges\":[]}}");
+        return Ok(());
+    }
     // The parent union: read the parent manifest's one block of per-slot
     // chunk hashes (read-only; MemStore::open's layout guard applies).
     let parent = match (&parent_hex, &store_dir) {
@@ -536,7 +566,6 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
             ))
         }
     };
-    let max_bytes = prefault_max_bytes_from_env()?;
     // The census never faults a page (mincore + pagemap only), so it can
     // run before the pause without moving residency — but the adapter
     // runs it in-pause by design (the photographed instant is the one
@@ -561,9 +590,11 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     let census = prefault_census(&pagemap, &memfd, &spans, mem_size, max_bytes, parent.as_deref())?;
     let s = &census.stats;
     eprintln!(
-        "PREFAULT-PLAN regions={} present(mincore)={} absent(mincore)={} \
+        "PREFAULT-PLAN proof=swap-in-use swap-used={}KiB floor={floor_mib}MiB \
+         ({PREFAULT_SWAP_FLOOR_MIB_ENV}) regions={} present(mincore)={} absent(mincore)={} \
          present(pagemap)={} swapped(pagemap)={} scoped={} of-which-parent={} \
          ranges={} bytes={} gate={}MiB ({PREFAULT_MAX_MIB_ENV})",
+        swap.used_kib(),
         spans.len(),
         s.mincore_present_pages,
         s.mincore_absent_pages,

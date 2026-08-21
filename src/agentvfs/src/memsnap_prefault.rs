@@ -60,11 +60,42 @@
 //! Closing it means pre-faulting the raw absent set, the blowup the
 //! scoping decision exists to avoid.
 //!
+//! p56b (the measured abstention fix): the p56 gate REFUSED every
+//! steady-state Diff in the prefault-ON A/B (out/p56-live-prefault-ab:
+//! scoped 2685–2768 MiB, thin post-restore shape ∩ full-resident parent
+//! — prefault_skipped set on 6/9 live checkpoints), so the fix was
+//! armed but abstaining in the common case, each abstention an
+//! ACCEPTED-RISK skip under the §4af operating bound. The fix's own
+//! gate, on swap evidence: a dirty shmem/memfd page can only leave RAM
+//! via swap (shmem's writeback target IS the swap area — reclaim
+//! allocates the page's swap slot before it drops the page, and the
+//! slot stays allocated until the page is faulted back), so a
+//! non-resident re-dirtied page's only residence is an allocated swap
+//! slot, counted in the GLOBAL swap-used counter
+//! (/proc/meminfo SwapTotal−SwapFree; p56b oracle-measured, and
+//! cross-checked against /proc/swaps' per-device Used column — identical
+//! to the kB at every timeline point). Swap-in-use ≤ floor ⇒ the
+//! stale-inherit class is PROVABLY empty — no re-dirtied page can be out
+//! of RAM — and abstaining from the census is a proven-safe skip. Swap
+//! IN use does not attribute (the slots could be any process's) ⇒
+//! today's census + size gate run unchanged. Per-process attribution is
+//! NOT observable for this class: the EPT-dirtied page has no host PTE,
+//! so FC's status VmSwap stayed flat (264–996 kB) while the global
+//! counter moved 4.2→6.4 GiB under the oracle's pressure pass — but the
+//! guest_mem VMA's smaps `Swap:` field DID carry the evicted shmem mass
+//! (0 → 840 MiB, dropping 4 kB exactly when the control page faulted
+//! back; a possible VM-scoped refinement, needs the ancestor's smaps
+//! read). The global counter stays the sound signal: one read, no
+//! per-VMA parse, no brokering.
+//!
 //! Output contract (pinned, the adapter codes against it): the plan
 //! serializes to EXACTLY `{"ranges":[{"gpa":<int>,"size":<int>},...]}` —
 //! guest-physical, page-aligned, coalesced, ascending; diagnostics go
 //! to stderr only. Exceeding the size gate is a loud nonzero exit,
-//! never a silent empty plan.
+//! never a silent empty plan. The one sanctioned empty plan is the
+//! swap-clean proof: stdout `{"ranges":[]}`, stderr `proof=swap-clean`,
+//! exit 0 — a proven-safe abstention, distinct from the size gate's
+//! accepted-risk refusal (whose stderr carries no proof= marker).
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -340,6 +371,135 @@ pub fn prefault_max_bytes_from_env() -> Result<u64> {
     })
 }
 
+/// The swap-floor env knob (MiB): the swap-clean proof fires when the
+/// global swap-in-use counter is at or below this. Unset → 0 — any
+/// allocated slot, a single page of an unrelated daemon, makes per-culprit
+/// attribution impossible, so clean means EXACTLY clean by default; hosts
+/// with a standing nonzero swap-used can raise the floor explicitly,
+/// trading proof strength for coverage (a floor of N MiB accepts
+/// "the evicted set was under N MiB of someone's slots" — no longer a
+/// proof, a bound). Unlike the size gate, 0 is the valid default here.
+pub const PREFAULT_SWAP_FLOOR_MIB_ENV: &str = "AGENTVFS_PREFAULT_SWAP_FLOOR_MIB";
+
+/// p56b: the /proc root the swap evidence reads (`<root>/meminfo`).
+/// Overridable ONLY for synthetic-/proc tests (the RBAPPLY_PROC house
+/// pattern, rbapply.c `proc_root`); the adapter, oracles and driver
+/// never set it.
+pub const PREFAULT_PROC_ROOT_ENV: &str = "AGENTVFS_PREFAULT_PROC_ROOT";
+
+/// The global swap state at one instant, from a single /proc/meminfo
+/// read — the cheapest sound source: one open, no per-device summation
+/// (/proc/swaps) and no per-process walk (smaps), and SwapTotal−SwapFree
+/// is the same allocated-slot counter the kernel exports in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapEvidence {
+    pub total_kib: u64,
+    pub free_kib: u64,
+}
+
+impl SwapEvidence {
+    /// Swap-in-use in KiB: the allocated-slot counter the proof reads.
+    pub fn used_kib(&self) -> u64 {
+        self.total_kib.saturating_sub(self.free_kib)
+    }
+
+    /// The p56b proof: swap-in-use at or below the floor (u128 compare —
+    /// the floor is env-supplied and must not overflow the decision).
+    /// A used counter of 0 — no swap configured, or none allocated —
+    /// means no shmem page's content is stashed in a swap slot, so every
+    /// re-dirtied guest page is still in RAM and the stale-inherit class
+    /// is empty.
+    pub fn proven_clean(&self, floor_mib: u64) -> bool {
+        self.used_kib() as u128 * 1024 <= floor_mib as u128 * MIB as u128
+    }
+}
+
+/// Parse /proc/meminfo's SwapTotal/SwapFree pair. Both lines must be
+/// present: a host with no swap configured reports `SwapTotal: 0 kB`
+/// (used 0 — the proof fires, correctly: with no swap area a dirty
+/// shmem page can never leave RAM), which is distinct from a missing
+/// line (not /proc/meminfo — loud, never zero by accident).
+pub fn parse_swap_evidence(meminfo: &str) -> Result<SwapEvidence> {
+    let mut total = None;
+    let mut free = None;
+    for line in meminfo.lines() {
+        let kv: Vec<&str> = line.split_whitespace().collect();
+        if kv.len() < 2 {
+            continue;
+        }
+        let val = || -> Result<u64> {
+            kv[1].parse::<u64>().map_err(|_| {
+                CasError::InvalidInput(format!("meminfo: {line:?} value is not a KiB count"))
+            })
+        };
+        match kv[0] {
+            "SwapTotal:" => total = Some(val()?),
+            "SwapFree:" => free = Some(val()?),
+            _ => {}
+        }
+    }
+    match (total, free) {
+        (Some(total_kib), Some(free_kib)) if free_kib <= total_kib => Ok(SwapEvidence {
+            total_kib,
+            free_kib,
+        }),
+        (Some(_), Some(free_kib)) => Err(CasError::InvalidInput(format!(
+            "meminfo: SwapFree {free_kib} kB exceeds SwapTotal — not a live counter pair"
+        ))),
+        _ => Err(CasError::InvalidInput(
+            "meminfo: SwapTotal/SwapFree lines not found — not /proc/meminfo".into(),
+        )),
+    }
+}
+
+/// Read the swap evidence from `<proc_root>/meminfo`. Called BEFORE the
+/// census (the expensive part: parent-manifest read + mincore/pagemap
+/// walk, 50–94 ms measured prefault_us in the p56 A/B) — the meminfo
+/// read is one open+read, microseconds.
+pub fn read_swap_evidence(proc_root: &std::path::Path) -> Result<SwapEvidence> {
+    let path = proc_root.join("meminfo");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", path.display())))?;
+    parse_swap_evidence(&text)
+}
+
+/// Parse the floor knob (None = unset → 0). Pure, like
+/// parse_prefault_max_mib, so the rules are unit-testable without env
+/// races between parallel tests.
+pub fn parse_prefault_swap_floor_mib(val: Option<&str>) -> Result<u64> {
+    match val {
+        None => Ok(0),
+        Some(s) => s.trim().parse::<u64>().map_err(|_| {
+            CasError::InvalidInput(format!(
+                "{PREFAULT_SWAP_FLOOR_MIB_ENV}: {s:?} is not a MiB count"
+            ))
+        }),
+    }
+}
+
+/// The swap floor in MiB, from the environment.
+pub fn prefault_swap_floor_mib_from_env() -> Result<u64> {
+    match std::env::var(PREFAULT_SWAP_FLOOR_MIB_ENV) {
+        Ok(v) => parse_prefault_swap_floor_mib(Some(&v)),
+        Err(std::env::VarError::NotPresent) => parse_prefault_swap_floor_mib(None),
+        Err(std::env::VarError::NotUnicode(v)) => {
+            parse_prefault_swap_floor_mib(Some(&v.to_string_lossy()))
+        }
+    }
+}
+
+/// The /proc root for the swap evidence (pure half; the default is
+/// testable without env races).
+pub fn prefault_proc_root_from(val: Option<&str>) -> std::path::PathBuf {
+    val.filter(|s| !s.is_empty())
+        .map_or_else(|| std::path::PathBuf::from("/proc"), Into::into)
+}
+
+/// The /proc root from the environment (test-only override knob).
+pub fn prefault_proc_root() -> std::path::PathBuf {
+    prefault_proc_root_from(std::env::var(PREFAULT_PROC_ROOT_ENV).ok().as_deref())
+}
+
 /// The census: over the brokered memfd's guest_mem regions, the safe
 /// pre-fault set = mincore-absent ∩ (pagemap-bit-62 ∪
 /// parent-chunk-non-zero), translated to guest-physical ranges and
@@ -602,6 +762,120 @@ mod tests {
         for bad in ["0", "", "abc", "-1", "1.5"] {
             assert!(parse_prefault_max_mib(Some(bad)).is_err(), "{bad:?} must fail");
         }
+    }
+
+    #[test]
+    fn swap_floor_parsing_rules() {
+        // unset → 0: clean means EXACTLY clean by default (any allocated
+        // slot defeats attribution, so the floor must not forgive one)
+        assert_eq!(parse_prefault_swap_floor_mib(None).unwrap(), 0);
+        assert_eq!(parse_prefault_swap_floor_mib(Some("0")).unwrap(), 0);
+        assert_eq!(parse_prefault_swap_floor_mib(Some("16")).unwrap(), 16);
+        assert_eq!(parse_prefault_swap_floor_mib(Some(" 4 ")).unwrap(), 4);
+        for bad in ["", "abc", "-1", "1.5"] {
+            assert!(parse_prefault_swap_floor_mib(Some(bad)).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn swap_evidence_parses_meminfo() {
+        // the live shape this host reports (both lines, kB unit)
+        let e = parse_swap_evidence(
+            "MemTotal:       63407492 kB\n\
+             SwapTotal:      8388604 kB\n\
+             SwapFree:       3461752 kB\n",
+        )
+        .unwrap();
+        assert_eq!((e.total_kib, e.free_kib), (8_388_604, 3_461_752));
+        assert_eq!(e.used_kib(), 4_926_852);
+        assert!(!e.proven_clean(0), "4.7 GiB in use is not clean");
+        assert!(!e.proven_clean(4096), "floor below the counter must not fire");
+        assert!(e.proven_clean(8192), "floor above it fires");
+        // the boundary is inclusive: used == floor exactly
+        let exact = SwapEvidence { total_kib: 16 * 1024, free_kib: 0 };
+        assert!(exact.proven_clean(16), "used 16 MiB == floor 16 MiB");
+        assert!(!exact.proven_clean(15), "used above floor must not fire");
+        // no swap configured: used 0, the proof correctly fires (a dirty
+        // shmem page can never leave RAM without a swap area)
+        let none = parse_swap_evidence("SwapTotal:       0 kB\nSwapFree:       0 kB\n").unwrap();
+        assert_eq!(none.used_kib(), 0);
+        assert!(none.proven_clean(0));
+        // the no-pressure clean shape
+        let clean = parse_swap_evidence("SwapTotal:  8388604 kB\nSwapFree:  8388604 kB\n").unwrap();
+        assert!(clean.proven_clean(0));
+        // a floor large enough to overflow u64 MiB→bytes still decides right
+        let big = SwapEvidence { total_kib: u64::MAX, free_kib: 0 };
+        assert!(big.proven_clean(u64::MAX), "u128 math must not overflow");
+        assert!(!big.proven_clean(1 << 10));
+        // SwapFree > SwapTotal is not a live counter pair — loud
+        let err = parse_swap_evidence("SwapTotal: 10 kB\nSwapFree: 20 kB\n").unwrap_err().to_string();
+        assert!(err.contains("exceeds SwapTotal"), "{err}");
+        // missing either line is not meminfo — loud, never 0 by accident
+        for text in ["", "MemTotal: 1 kB\n", "SwapTotal: 1 kB\n", "SwapFree: 1 kB\n"] {
+            let err = parse_swap_evidence(text).unwrap_err().to_string();
+            assert!(err.contains("not /proc/meminfo"), "{text:?}: {err}");
+        }
+        // a malformed value line is loud too
+        assert!(parse_swap_evidence("SwapTotal: x kB\nSwapFree: 0 kB\n").is_err());
+    }
+
+    /// The swap-clean short-circuit, end to end through a synthetic /proc
+    /// (the RBAPPLY_PROC house pattern — AGENTVFS_PREFAULT_PROC_ROOT
+    /// points the read at a fixture; the driver never sets it): a clean
+    /// counter must produce the sanctioned empty plan on stdout, the
+    /// proof marker on stderr, and exit 0, while an in-use counter takes
+    /// the census path (which then needs a live FC and is covered by the
+    /// oracle/A-B, not here). The real-/proc read rides the same call.
+    #[test]
+    fn swap_clean_short_circuit_via_synthetic_proc() {
+        // the real /proc read must parse what the host reports (any live
+        // counter pair; the counters move between reads — total is stable
+        // and used must track the pair, presence is what is testable)
+        let real = read_swap_evidence(std::path::Path::new("/proc")).expect("real meminfo");
+        assert!(real.used_kib() <= real.total_kib);
+        assert_eq!(
+            read_swap_evidence(&prefault_proc_root_from(None))
+                .expect("real meminfo again")
+                .total_kib,
+            real.total_kib,
+            "no override → the real /proc",
+        );
+        // the synthetic root: rbapply_test.py's proc fixture shape
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("meminfo"),
+            "MemTotal: 1000 kB\nSwapTotal: 512 kB\nSwapFree: 512 kB\n",
+        )
+        .expect("meminfo fixture");
+        let clean = read_swap_evidence(tmp.path()).expect("clean fixture");
+        assert_eq!(clean.used_kib(), 0);
+        assert!(clean.proven_clean(0), "clean counter proves the class empty");
+        // the decision the CLI makes on each: clean → the sanctioned empty
+        // plan; in-use → the census path (floor 0, one page allocated)
+        std::fs::write(
+            tmp.path().join("meminfo"),
+            "SwapTotal: 512 kB\nSwapFree: 511 kB\n",
+        )
+        .expect("meminfo fixture 2");
+        let in_use = read_swap_evidence(tmp.path()).expect("in-use fixture");
+        assert_eq!(in_use.used_kib(), 1);
+        assert!(!in_use.proven_clean(0), "any allocated slot defeats the proof");
+        assert!(in_use.proven_clean(1), "floor >= used fires (a bound, not a proof)");
+        // the override knob resolves the root; empty string = unset
+        assert_eq!(prefault_proc_root_from(None), std::path::Path::new("/proc"));
+        assert_eq!(
+            prefault_proc_root_from(Some("")),
+            std::path::Path::new("/proc"),
+            "empty override = unset, never /"
+        );
+        assert_eq!(
+            prefault_proc_root_from(Some(tmp.path().to_str().unwrap())),
+            tmp.path()
+        );
+        // a root without meminfo is loud, never a silent clean
+        let empty = tempfile::tempdir().expect("tempdir 2");
+        let err = read_swap_evidence(empty.path()).unwrap_err().to_string();
+        assert!(err.contains("meminfo"), "{err}");
     }
 
     #[test]

@@ -66,12 +66,20 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 PUT /vm/pre-fault-memory on the patched FC
                 (KVM_PRE_FAULT_MEMORY); the split's own mincore walk is
                 the re-walk. Closes the p49 stale-inherit hole (absent
-                slots inherit stale parent chunk bytes). Any failure —
-                absent capability, unpatched binary, tripped size gate —
-                records prefault_skipped and proceeds with today's
-                capture (never die, never silent); prefault_us rides
-                inside latency_us, prefault_ranges / prefault_pages /
-                prefault_skipped ride the verb record. Any broker failure dies loudly —
+                slots inherit stale parent chunk bytes). p56b: the plan
+                first reads the global swap counter — swap-in-use ≤
+                AGENTVFS_PREFAULT_SWAP_FLOOR_MIB (default 0) proves the
+                stale-inherit class empty (a dirty shmem page can only
+                leave RAM via swap) and the plan short-circuits to
+                {"ranges":[]} with proof=swap-clean on stderr; the record
+                then carries prefault_proof="swap-clean" with
+                prefault_skipped null (proven-safe abstention). Any
+                failure — absent capability, unpatched binary, tripped
+                size gate — records prefault_skipped and proceeds with
+                today's capture (never die, never silent); prefault_us
+                rides inside latency_us, prefault_ranges / prefault_pages
+                / prefault_skipped / prefault_proof ride the verb record.
+                Any broker failure dies loudly —
                 never a silent file-path fallback. The prepare-time
                 baseline Full (_baseline_full) stays file-based: it is
                 off the verb path, so the tmpfs saving does not matter
@@ -1172,6 +1180,7 @@ class FcAgentvfsAdapter:
         t0 = time.perf_counter()
         ranges = []
         skipped = None
+        proof = None
         pagemap = None
         try:
             pagemap = os.open(f"/proc/{self.fc_proc.pid}/pagemap",
@@ -1201,6 +1210,15 @@ class FcAgentvfsAdapter:
                     ranges = json.loads(r.stdout).get("ranges") or []
                 except ValueError:
                     skipped = f"plan-not-json: {r.stdout.strip()[:200]}"
+                # p56b: the plan's stderr carries the swap-evidence proof —
+                # proof=swap-clean (empty plan, exit 0) means the global
+                # swap counter was at/below the floor: no re-dirtied guest
+                # page can be out of RAM, so abstaining is PROVEN-safe
+                # (prefault_skipped stays None, the proof field records
+                # why). Anything else (census ran: proof=swap-in-use, or
+                # no marker at all) keeps the old field semantics.
+                if skipped is None and "proof=swap-clean" in r.stderr:
+                    proof = "swap-clean"
         except Exception as e:  # noqa: BLE001 — never fail a checkpoint
             skipped = f"plan-failed: {e}"
         finally:
@@ -1222,6 +1240,10 @@ class FcAgentvfsAdapter:
             "prefault_ranges": len(ranges),
             "prefault_pages": sum(x.get("size", 0) for x in ranges) // 4096,
             "prefault_skipped": skipped,
+            # null unless the p56b swap-clean proof fired (distinct from a
+            # None skipped: proven-safe abstention vs armed-and-faulted vs
+            # accepted-risk skip, which keeps prefault_skipped set)
+            "prefault_proof": proof,
         }
 
     def _live_memfd(self):

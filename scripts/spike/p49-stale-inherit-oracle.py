@@ -288,6 +288,46 @@ def vm_swap_kb(pid):
     return 0
 
 
+def swap_state(pid):
+    """p56b swap-accounting evidence, all views at one instant:
+    - global: /proc/meminfo SwapTotal−SwapFree (allocated swap slots)
+      and /proc/swaps' per-device Used sum — the counter the proof reads
+      (measured identical to the kB at every timeline point);
+    - per-process: /proc/<pid>/status VmSwap and the guest_mem VMAs'
+      smaps Swap: sum — the attribution views. Measured (p56b run):
+      VmSwap stays ~flat (264–996 kB) while the global counter moves
+      4.2→6.4 GiB — the EPT-dirtied class has no host PTE, so per-
+      process counters cannot name it — while smaps' guest_mem Swap:
+      field DOES carry the evicted shmem mass (0 → 840 MiB, −4 kB on
+      the control fault-back; a possible VM-scoped refinement, needs
+      the ancestor's smaps read). The GLOBAL counter stays the sound
+      signal: one read, no per-VMA parse, no brokering."""
+    total = free = None
+    for l in open("/proc/meminfo"):
+        if l.startswith("SwapTotal:"):
+            total = int(l.split()[1])
+        elif l.startswith("SwapFree:"):
+            free = int(l.split()[1])
+    used = (total or 0) - (free or 0)
+    devs = []
+    for l in open("/proc/swaps").read().splitlines()[1:]:
+        cols = l.split()
+        if len(cols) >= 4:
+            devs.append((cols[0], cols[1], cols[2], int(cols[3])))  # file,type,sizeK,usedK
+    smaps_swap = 0
+    in_guest = False
+    for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+        cols = line.split()
+        if cols and "-" in cols[0] and len(cols) >= 6:
+            # a mapping header line — the next Swap: lines belong to it
+            in_guest = "guest_mem" in line
+        elif in_guest and line.startswith("Swap:"):
+            smaps_swap += int(line.split()[1])
+    return {"meminfo_used_kb": used, "meminfo_total_kb": total,
+            "swaps_used_kb": sum(d[3] for d in devs),
+            "vm_swap_kb": vm_swap_kb(pid), "smaps_guest_swap_kb": smaps_swap}
+
+
 def mem_avail_mib():
     for l in open("/proc/meminfo"):
         if l.startswith("MemAvailable:"):
@@ -463,7 +503,9 @@ def main():
 
         def note(what):
             # both views per step: pagemap (PTE view: did it swap out?) and
-            # mcore (page-cache view: what will the split SEE?)
+            # mcore (page-cache view: what will the split SEE?) — plus the
+            # p56b swap-accounting views (global counter vs per-process
+            # attribution; see swap_state)
             p, sw = s_state(S_slot) if S_slot is not None else (None, None)
             c, cw = s_state(S2_slot) if S2_slot is not None else (None, None)
             sm = pm.mcore(S_slot) if S_slot is not None else None
@@ -472,9 +514,12 @@ def main():
                    "S2_present": c, "S2_swapped": cw,
                    "S_mincore": sm, "S2_mincore": cm,
                    "vm_swap_kb": vm_swap_kb(fc.pid)}
+            row.update(swap_state(fc.pid))
             results["timeline"].append(row)
             log(f"{what}: S(pagemap={p},mincore={sm}) "
-                f"S2(pagemap={c},mincore={cm}) VmSwap={row['vm_swap_kb']}kB")
+                f"S2(pagemap={c},mincore={cm}) VmSwap={row['vm_swap_kb']}kB "
+                f"swap: global={row['meminfo_used_kb']}kB "
+                f"swaps={row['swaps_used_kb']}kB smaps={row['smaps_guest_swap_kb']}kB")
             return row
 
         # -- 2. markers + parent checkpoint M0 ----------------------------
@@ -559,6 +604,84 @@ def main():
         check(r["S_mincore"] and r["S2_mincore"],
               "file pages not mincore-present after the mass dirty "
               "(tmpfs pages should be stable)")
+
+        # -- 3b. p56b NO-PRESSURE CONTROL (the swap-evidence proof) -------
+        # The stale-inherit hazard requires swap; the p56b plan reads the
+        # GLOBAL counter first. This control (S resident, no pressure)
+        # verifies the decision matches the counter, whichever way the
+        # host reads: clean (≤ floor, default 0) → the sanctioned empty
+        # plan + proof=swap-clean; in use → the census runs and emits
+        # ranges. A synthetic clean /proc (AGENTVFS_PREFAULT_PROC_ROOT,
+        # the RBAPPLY_PROC house pattern — test-only override, set for
+        # this ONE subprocess) then proves the wiring fires on a host
+        # whose standing daemon swap defeats the real-counter proof.
+        # Finally a split at this instant: with S resident the split is
+        # FRESH with or without the pre-fault leg — abstention is safe.
+        def run_plan(extra_env=None):
+            env = dict(os.environ)
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(
+                [str(MEMSNAP), "prefault-plan", "--firecracker",
+                 "--pid", str(fc.pid),
+                 "--memfd-fd", str(memfd),
+                 "--mem-size", str(MEM_SIZE),
+                 "--pagemap-fd", str(pm.fd),
+                 "--parent-manifest", M0b, "--store", str(store)],
+                pass_fds=(memfd, pm.fd),
+                capture_output=True, text=True, env=env)
+        fcapi("PATCH", "/vm", {"state": "Paused"})
+        try:
+            ctrl = swap_state(fc.pid)
+            floor_kb = 0  # AGENTVFS_PREFAULT_SWAP_FLOOR_MIB unset → 0
+            check("AGENTVFS_PREFAULT_SWAP_FLOOR_MIB" not in os.environ,
+                  "oracle floor must be the 0 default")
+            plan0 = run_plan()
+            check(plan0.returncode == 0,
+                  f"no-pressure control plan failed: {plan0.stderr[:300]}")
+            clean0 = "proof=swap-clean" in plan0.stderr
+            in_use0 = "proof=swap-in-use" in plan0.stderr
+            check(clean0 != in_use0, f"plan stderr proves one way: {plan0.stderr[:300]}")
+            check(clean0 == (ctrl["meminfo_used_kb"] <= floor_kb),
+                  "the proof decision must match the counter "
+                  f"(used {ctrl['meminfo_used_kb']} kB, clean={clean0})")
+            ranges0 = json.loads(plan0.stdout).get("ranges") or []
+            if clean0:
+                check(not ranges0, "swap-clean must emit the empty plan")
+            # the synthetic-clean wiring check: proof fires, empty plan
+            synth = Path(out) / "synthetic-proc"
+            synth.mkdir(exist_ok=True)
+            (synth / "meminfo").write_text(
+                f"MemTotal: 63000000 kB\nSwapTotal: 8388604 kB\n"
+                f"SwapFree: 8388604 kB\n")
+            plan_s = run_plan({"AGENTVFS_PREFAULT_PROC_ROOT": str(synth)})
+            check(plan_s.returncode == 0
+                  and "proof=swap-clean" in plan_s.stderr
+                  and json.loads(plan_s.stdout) == {"ranges": []},
+                  f"synthetic-clean wiring: rc={plan_s.returncode} "
+                  f"stdout={plan_s.stdout[:100]} stderr={plan_s.stderr[:200]}")
+            # the split at this instant (S resident): FRESH regardless —
+            # the proof's abstention changes nothing when the class is
+            # empty/resident. Parent M0b = the adapter's mem_base here.
+            M_ctrl = run_split(["split", "--firecracker", "--live",
+                                "--pid", str(fc.pid), "--memfd-fd", str(memfd),
+                                "--mem-size", str(MEM_SIZE),
+                                "--vmstate", str(out / "s0b.vmstate"),
+                                "--store", str(store), "--fs-root", "none",
+                                "--incremental", "--parent-manifest", M0b],
+                               pass_fds=(memfd,))
+        finally:
+            fcapi("PATCH", "/vm", {"state": "Resumed"})
+        results["p56b_no_pressure_control"] = {
+            "swap": ctrl, "proof": "swap-clean" if clean0 else "swap-in-use",
+            "ranges": len(ranges0),
+            "pages": sum(x.get("size", 0) for x in ranges0) // PAGE,
+            "synthetic_clean_wiring": "proof-fires-empty-plan",
+        }
+        log(f"p56b control: swap-used {ctrl['meminfo_used_kb']} kB "
+            f"(swaps {ctrl['swaps_used_kb']}, VmSwap {ctrl['vm_swap_kb']}, "
+            f"smaps {ctrl['smaps_guest_swap_kb']}) → {results['p56b_no_pressure_control']['proof']}"
+            f", {len(ranges0)} ranges; split {M_ctrl[:16]}")
 
         # -- 4. pressure until MINCORE says S is OUT (the split's view) ----
         # The stale-inherit scenario requires S absent from the PAGE CACHE
@@ -697,6 +820,16 @@ def main():
         # --parent-manifest arms the parent-chunk-non-zero union (p56's
         # measured divergence: the EPT-dirtied S is pagemap-UNMAPPED, no
         # bit 62 — the parent's non-zero chunk for S is what names it).
+        # p56b: swap evidence at the pause instant, and the proof must NOT
+        # fire — S's content is in a swap slot here, so the global
+        # counter reads > 0 and the census must run (a swap-clean verdict
+        # here would prove the gate WRONGLY abstains under the very
+        # pressure it exists for).
+        pf_swap = swap_state(fc.pid)
+        check(pf_swap["meminfo_used_kb"] > 0,
+              f"ARM4 needs swap in use (S's content lives in a slot); "
+              f"meminfo reads {pf_swap['meminfo_used_kb']} kB — the "
+              "reproduction did not build")
         plan = subprocess.run(
             [str(MEMSNAP), "prefault-plan", "--firecracker",
              "--pid", str(fc.pid),
@@ -707,6 +840,14 @@ def main():
             pass_fds=(memfd, pm.fd),
             capture_output=True, text=True)
         t_pf_plan = time.perf_counter() - t
+        check("proof=swap-clean" not in plan.stderr,
+              f"ARM4: swap-clean proof FIRED under pressure — the gate "
+              f"would abstain on a live stale page (swap in use "
+              f"{pf_swap['meminfo_used_kb']} kB): {plan.stderr[:300]}")
+        if plan.returncode == 0:
+            check("proof=swap-in-use" in plan.stderr,
+                  f"ARM4: census path must carry proof=swap-in-use: "
+                  f"{plan.stderr[:300]}")
         t_pf_put = t_pf_split = 0.0
         pf_ranges = []
         pf_skip = None
@@ -765,6 +906,7 @@ def main():
             "ranges": len(pf_ranges),
             "pages": sum(r.get("size", 0) for r in pf_ranges) // PAGE,
             "S_mincore_after_put": pf_after_put,
+            "swap_at_plan": pf_swap,
         }
         if pf_skip is not None:
             log(f"ARM4 prefault SKIPPED: {pf_skip}")
@@ -831,6 +973,9 @@ def main():
             results["M1_prefault"] = verdict("join-M1-prefault.mem",
                                              M1_prefault, B, A)
         results["M1_pread"] = verdict("join-M1-pread.mem", M1_pread, B, A)
+        # the p56b no-pressure control's split (S was resident there — the
+        # abstention-safe case): FRESH with or without the pre-fault leg
+        results["M1_ctrl"] = verdict("join-M1-ctrl.mem", M_ctrl, B, A)
 
         # the triangle: the live memory held B all along
         addr = libc.mmap(None, PAGE, 1, 1, memfd, S_slot * PAGE)
@@ -853,6 +998,9 @@ def main():
                              if M1_prefault is not None else
                              f"SKIPPED({results['prefault_arm']['skip']})"),
             "pread_fix": results["M1_pread"]["S_verdict"],
+            # p56b: the no-pressure control's split verdict (S resident →
+            # FRESH; the swap-evidence abstention changes nothing there)
+            "no_pressure_ctrl": results["M1_ctrl"]["S_verdict"],
         }
         pm.close()
         os.close(memfd)

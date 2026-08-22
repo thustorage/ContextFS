@@ -1,8 +1,18 @@
 # Phase 60 design: the tail-storm endgame — async triple-leg materialization, builder writeback pacing, build debounce
 
 - Date: 2026-08-22
-- Status: design for owner direction (three legs, sequenced; leg 1 changes a
-  durability contract and needs explicit owner sign-off)
+- Status: leg p60a implemented + MEASURED OUT 2026-08-22 (the prediction
+  falsified on its own runs: pacing cut build-window Dirty −33% but left
+  io.some unchanged and stretched build walls +46% (9.1→13.3 s), RAISING
+  deep-exposure legs 0/9→4/9; the exposure law held 4/4 under pacing —
+  baselines-config §4an); leg p60b implemented + MEASURED OUT 2026-08-22
+  (the coalescing works — storms −31%/run, 15 kicks skipped over 3 runs —
+  but the sizing premise is false: the live ck→rb gap is 3.76–6.32 s, not
+  ~2 s, so the hold expires pre-rollback and the ck's own build still spans
+  it; a ≥6.5 s window pushes storms into the next burst and prices a
+  mid-hold fork at a full 6.3–10.1 s sync build — §4ao); only p60c (the
+  durability-contract change) remains, and it still needs explicit owner
+  sign-off
 - Inputs: baselines-config §4ak (p58), §4al (p59 mechanism + capture_dir),
   §4am (p59-v2 double failure); gate24 header STAMPED #4–#6; p59c/p59d
   injected-backlog reports (`/mnt/disk/agentstate/p59c-dig-report.md`,

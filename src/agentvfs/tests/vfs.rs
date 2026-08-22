@@ -516,6 +516,36 @@ fn block_capture_dir_serde_defaults_and_explicit() {
     );
 }
 
+/// p60a: the block `build_pacer` knob parses explicitly and defaults to
+/// false — knob-off is today's unpaced builder, byte-identical.
+#[test]
+fn block_build_pacer_serde_defaults_and_explicit() {
+    let base = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64 } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(base).expect("block without build_pacer");
+    let b = doc.agentvfs.block.expect("block");
+    assert_eq!(b.images_dir, "/i");
+    assert_eq!(b.upper_mb, 64);
+    assert!(!b.build_pacer, "default: the knob is off");
+    let explicit = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64, "build_pacer": true } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(explicit).expect("explicit build_pacer");
+    assert!(doc.agentvfs.block.expect("block").build_pacer);
+}
+
+/// p60b: the block `build_debounce_ms` knob parses explicitly and defaults
+/// to 0 — knob-off is today's immediate-kick builder, byte-identical.
+#[test]
+fn block_build_debounce_serde_defaults_and_explicit() {
+    let base = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64 } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(base).expect("block without build_debounce_ms");
+    let b = doc.agentvfs.block.expect("block");
+    assert_eq!(b.images_dir, "/i");
+    assert_eq!(b.upper_mb, 64);
+    assert_eq!(b.build_debounce_ms, 0, "default: the knob is off");
+    let explicit = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64, "build_debounce_ms": 2000 } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(explicit).expect("explicit build_debounce_ms");
+    assert_eq!(doc.agentvfs.block.expect("block").build_debounce_ms, 2000);
+}
+
 #[test]
 fn new_rejects_bad_timeouts() {
     let tmp = tempfile::tempdir().unwrap();

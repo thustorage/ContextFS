@@ -35,6 +35,15 @@
 //! logged, never fatal to the checkpoint that already committed; the
 //! synchronous `build_one` (the ensure-image verb) reports them.
 //!
+//! Phase 60b (build debounce, default-off `build_debounce_ms` knob): the
+//! worker holds a pending kick for a quiesce window before starting its
+//! build — a kick landing during the hold replaces the root and resets the
+//! quiet clock, so a commit burst produces ONE build of the last root,
+//! started only after the stream goes quiet. Intermediate roots are never
+//! started (the same drop-on-overwrite that already handles supersession;
+//! `ensure_image` rebuilds on demand). The hold rides the speculative kick
+//! path ONLY: `build_one` (the synchronous consumer) never debounces.
+//!
 //! Phase 57 (async harvest, default-off adapter knob): the checkpoint
 //! harvest splits at the freeze point. `capture_upper` (in-verb, inside
 //! the adapter's pause+freeze window) takes only the durable sparse copy —
@@ -687,6 +696,69 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// p60a pacing primitive: kick writeback of every dirty page in `path`
+/// NOW (`SYNC_FILE_RANGE_WRITE` alone — the async flush; never the WAIT
+/// halves, which would re-couple the builder to writeback depth) so the
+/// builder's output enters writeback immediately instead of accumulating
+/// into the GiB-scale standing Dirty that stalls concurrent verbs'
+/// fsync-class calls behind the writeback queue. Best-effort by design:
+/// pacing is a hint, not a durability step — a host/fs without
+/// `sync_file_range` just runs today's unpaced behavior (debug-logged).
+fn pace_writeback(path: &Path) {
+    use std::os::unix::io::AsRawFd;
+    // O_WRONLY (never truncate): sync_file_range wants a writable fd on
+    // some kernels; we own every path this is called on.
+    let f = std::fs::OpenOptions::new().write(true).open(path);
+    match f {
+        Ok(f) => {
+            // nbytes=0 extends the range to end-of-file; the WRITE flag
+            // flushes only DIRTY pages, so holes in a sparse image cost
+            // nothing.
+            let rc =
+                unsafe { libc::sync_file_range(f.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+            if rc != 0 {
+                log::debug!(
+                    "agentvfs block: pacer sync_file_range {}: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                );
+            }
+        }
+        Err(e) => log::debug!(
+            "agentvfs block: pacer open {}: {}",
+            path.display(),
+            e
+        ),
+    }
+}
+
+/// p60a pacing primitive: drop `path`'s CLEAN pages from the cache
+/// (`POSIX_FADV_DONTNEED`). Only ever called on staging AFTER mke2fs -d
+/// has consumed the tree (evict-then-reread would ADD device reads) —
+/// the just-front-loaded pages have entered writeback, so the sweep lets
+/// the subsequent rm reclaim without churn. Best-effort, same as above.
+fn drop_clean_pages(path: &Path) {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::open(path);
+    match f {
+        Ok(f) => {
+            let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            if rc != 0 {
+                log::debug!(
+                    "agentvfs block: pacer fadvise(DONTNEED) {}: {}",
+                    path.display(),
+                    io::Error::from_raw_os_error(rc)
+                );
+            }
+        }
+        Err(e) => log::debug!(
+            "agentvfs block: pacer open {}: {}",
+            path.display(),
+            e
+        ),
+    }
+}
+
 /// Zero-block-skipping file copy (sparse upper images are mostly holes):
 /// 1 MiB windows, all-zero windows never written; the tail ftruncate keeps
 /// the logical size exact. Returns the logical size.
@@ -790,9 +862,16 @@ pub(crate) struct ImageBuilder {
 }
 
 struct BuilderInner {
-    slot: Mutex<Option<Hash>>,
+    /// p60b: the latest-wins slot now stamps each kick's arrival — the
+    /// worker's hold reads its age against the debounce window.
+    slot: Mutex<Option<(Hash, Instant)>>,
     cv: Condvar,
     stop: AtomicBool,
+    /// p60b: kicks overwritten in the slot while still pending (dropped
+    /// unbuilt — superseded by a newer kick). Swapped to 0 at each build
+    /// start so the built line's `skipped=M` reports the kicks THIS build
+    /// coalesced; the sum over lines is the run's skipped-storm count.
+    skipped: AtomicU64,
     /// One build at a time per daemon (async worker and the sync ensure
     /// verb share the same staging path convention; the queue's
     /// latest-only shape makes concurrent builds pointless anyway).
@@ -814,6 +893,7 @@ impl ImageBuilder {
             slot: Mutex::new(None),
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
+            skipped: AtomicU64::new(0),
             build_lock: Mutex::new(()),
             mount_cfg,
             rafs_cfg,
@@ -830,10 +910,14 @@ impl ImageBuilder {
 
     /// Point the queue at `root` (a later kick replaces an unstarted older
     /// request; an in-flight build finishes — its image is content-keyed and
-    /// always valid).
+    /// always valid). p60b: each kick stamps its arrival; one that
+    /// overwrites a still-pending kick counts it skipped (dropped unbuilt —
+    /// the supersession today's slot already performs).
     fn kick(&self, root: Hash) {
         let mut slot = self.inner.slot.lock().expect("builder slot poisoned");
-        *slot = Some(root);
+        if slot.replace((root, Instant::now())).is_some() {
+            self.inner.skipped.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.cv.notify_one();
     }
 
@@ -886,20 +970,45 @@ impl Drop for ImageBuilder {
 
 fn builder_loop(weak: std::sync::Weak<BuilderInner>) {
     loop {
-        let root = {
+        // p60b acquire: take the pending root only once its last kick's
+        // age has reached the debounce window — waiting WITHOUT taking
+        // the slot, so a kick landing during the hold replaces the root
+        // AND resets the quiet clock: only the last root of a burst ever
+        // starts, ~the window after the stream goes quiet (the overwrite
+        // drop is today's supersession; ensure_image rebuilds on demand).
+        // Window 0 (default) saturates to an immediate take — today's
+        // behavior, byte-identical.
+        let (root, held_ms, skipped) = {
             let inner = match weak.upgrade() {
                 Some(i) => i,
                 None => return,
             };
             let mut slot = inner.slot.lock().expect("builder slot poisoned");
+            let window = std::time::Duration::from_millis(inner.cfg.build_debounce_ms);
             loop {
                 if inner.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(r) = slot.take() {
-                    break r;
+                if let Some((r, at)) = *slot {
+                    let rest = window.saturating_sub(at.elapsed());
+                    if rest.is_zero() {
+                        let held_ms = at.elapsed().as_millis() as u64;
+                        let skipped = inner.skipped.swap(0, Ordering::Relaxed);
+                        slot.take();
+                        break (r, held_ms, skipped);
+                    }
+                    // A kick during the wait replaces the slot (new root,
+                    // fresh clock); the re-check below re-reads it. The
+                    // worker holds NO build lock here — the synchronous
+                    // ensure path never queues behind a hold.
+                    slot = inner
+                        .cv
+                        .wait_timeout(slot, rest)
+                        .expect("builder slot poisoned")
+                        .0;
+                } else {
+                    slot = inner.cv.wait(slot).expect("builder slot poisoned");
                 }
-                slot = inner.cv.wait(slot).expect("builder slot poisoned");
             }
         };
         let Some(inner) = weak.upgrade() else { return };
@@ -913,9 +1022,22 @@ fn builder_loop(weak: std::sync::Weak<BuilderInner>) {
         );
         drop(_g);
         match r {
+            // p60a: the `paced=1` marker rides the line when the knob is
+            // on. p60b: the debounce knobs add the slot hold time + the
+            // kicks this build coalesced away (the skipped-storm count) —
+            // the validation round greps these `block: built` lines.
             Ok(rep) if rep.built => log::info!(
-                "agentvfs block: built {} ({} files, {} bytes, {} ms)",
-                rep.image, rep.files, rep.bytes, rep.wall_ms
+                "agentvfs block: built {} ({} files, {} bytes, {} ms{}{})",
+                rep.image,
+                rep.files,
+                rep.bytes,
+                rep.wall_ms,
+                if inner.cfg.build_pacer { ", paced=1" } else { "" },
+                if inner.cfg.build_debounce_ms > 0 {
+                    format!(", held_ms={held_ms}, skipped={skipped}")
+                } else {
+                    String::new()
+                }
             ),
             Ok(_) => {}
             Err(e) => log::warn!(
@@ -956,10 +1078,11 @@ fn build_image(
     std::fs::create_dir_all(&staging)?;
 
     // The pinned view at `root`, with the builder's own blobcache (never
-    // the live daemon's filecache work dir).
+    // the live daemon's filecache work dir). p60a: the materialize loop
+    // paces writeback per staged file when the knob is on.
     let view_cfg = builder_rafs_cfg(rafs_cfg, &dir.join(".cache"))?;
     let view = AgentVfs::new_view(mount_cfg, view_cfg, bootstrap, root)?;
-    let walk = materialize_view(&view, &staging)?;
+    let walk = materialize_view(&view, &staging, cfg.build_pacer)?;
 
     // Size heuristic: content × 4/3 + 64 MiB, 256 MiB granularity, floor
     // 512 MiB (S-c: 3.01 GB content in a 4 GiB image = ratio 1.33).
@@ -985,10 +1108,25 @@ fn build_image(
             tmp_img.display().to_string(),
         ],
     )?;
+    // p60a: front-load the fresh image's writeback right after mke2fs
+    // wrote it (async kick, never a wait) so the rename's fsync_dir below
+    // doesn't queue behind a dirty multi-GiB image.
+    if cfg.build_pacer {
+        pace_writeback(&tmp_img);
+    }
 
     // uid/gid re-stamp: mke2fs -d copies the staging files' ownership (the
     // daemon's euid/egid); fix every entry that disagrees with the view.
     let sif_cmds = fix_ownership(&tmp_img, &walk)?;
+    // p60a: staging's last reader (mke2fs) is done — drop the now-clean
+    // staging pages from the carried file list (no re-walk) so the rm
+    // below doesn't churn reclaim. NEVER before this point: evicting
+    // pages mke2fs hasn't read yet would add device reads.
+    if cfg.build_pacer {
+        for p in &walk.staged {
+            drop_clean_pages(p);
+        }
+    }
     std::fs::remove_dir_all(&staging)?;
     std::fs::rename(&tmp_img, &final_img)?;
     fsync_dir(&dir)?;
@@ -1132,6 +1270,10 @@ struct WalkStats {
     /// Deferred dir mtimes (children writes bump dir mtimes — applied
     /// after the walk, deepest-first).
     dir_mtimes: Vec<(PathBuf, i64, i64)>,
+    /// p60a: every staged regular file's path — carried while the knob is
+    /// on so the post-mke2fs DONTNEED pass needs no re-walk. Left empty
+    /// knob-off (byte-identical behavior).
+    staged: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -1187,8 +1329,9 @@ fn set_mtime(path: &Path, sec: i64, nsec: i64) {
 }
 
 /// Materialize the view's merged committed view into `dest` (which must be
-/// empty). See the module docs for the fidelity contract.
-fn materialize_view(view: &AgentVfs, dest: &Path) -> io::Result<WalkStats> {
+/// empty). See the module docs for the fidelity contract. `paced` (p60a
+/// knob): kick writeback per staged file so Dirty never stands deep.
+fn materialize_view(view: &AgentVfs, dest: &Path, paced: bool) -> io::Result<WalkStats> {
     let mut st = WalkStats {
         files: 0,
         dirs: 0,
@@ -1196,6 +1339,7 @@ fn materialize_view(view: &AgentVfs, dest: &Path) -> io::Result<WalkStats> {
         bytes: 0,
         fixes: Vec::new(),
         dir_mtimes: Vec::new(),
+        staged: Vec::new(),
     };
     let euid = unsafe { libc::geteuid() };
     let egid = unsafe { libc::getegid() };
@@ -1208,7 +1352,7 @@ fn materialize_view(view: &AgentVfs, dest: &Path) -> io::Result<WalkStats> {
     }
     // st_ino -> first staged path (hardlink re-linking).
     let mut links: std::collections::HashMap<u64, PathBuf> = std::collections::HashMap::new();
-    walk_dir(view, ROOT_ID, dest, dest, &mut st, &mut links, euid, egid)?;
+    walk_dir(view, ROOT_ID, dest, dest, &mut st, &mut links, euid, egid, paced)?;
     // Dir mtimes last, deepest-first (children writes already landed).
     st.dir_mtimes.sort_by(|a, b| b.0.cmp(&a.0));
     for (p, sec, nsec) in &st.dir_mtimes {
@@ -1227,6 +1371,7 @@ fn walk_dir(
     links: &mut std::collections::HashMap<u64, PathBuf>,
     euid: libc::uid_t,
     egid: libc::gid_t,
+    paced: bool,
 ) -> io::Result<()> {
     let c = Context::default();
     let (h, _) = fs.opendir(&c, ino, 0)?;
@@ -1281,7 +1426,7 @@ fn walk_dir(
             st.dirs += 1;
             st.dir_mtimes
                 .push((child_dest.clone(), e.attr.st_mtime, e.attr.st_mtime_nsec));
-            walk_dir(fs, e.inode, &child_dest, root, st, links, euid, egid)?;
+            walk_dir(fs, e.inode, &child_dest, root, st, links, euid, egid, paced)?;
         } else if tyi == libc::DT_LNK as i32 {
             let target = fs.readlink(&c, e.inode)?;
             // SAFETY: readlink returns raw target bytes; OsString on
@@ -1320,6 +1465,15 @@ fn walk_dir(
                     std::os::unix::fs::PermissionsExt::from_mode(mode),
                 )?;
                 set_mtime(&child_dest, e.attr.st_mtime, e.attr.st_mtime_nsec);
+                // p60a per-file granularity (37–39k cheap open+kick
+                // pairs): the just-staged file's dirty pages enter
+                // writeback NOW (async) instead of joining a standing
+                // GiB backlog. No DONTNEED here — mke2fs -d re-reads the
+                // staging tree right after the walk.
+                if paced {
+                    pace_writeback(&child_dest);
+                    st.staged.push(child_dest.clone());
+                }
                 st.bytes += out.len() as u64;
                 st.files += 1;
                 links.insert(e.attr.st_ino, child_dest.clone());

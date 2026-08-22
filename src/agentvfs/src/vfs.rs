@@ -214,6 +214,40 @@ pub struct BlockConfig {
     /// byte-identical.
     #[serde(default)]
     pub capture_dir: Option<String>,
+    /// p60a: opt-in writeback pacing for the per-commit async image
+    /// builder — the gate's dominant dirty-page generator (2.6–3.2 GiB
+    /// staging materialize + mke2fs -d per build). Its GiB-scale standing
+    /// Dirty makes the verbs' fsync-class calls stall behind the writeback
+    /// queue (measured law, p59c: build overlap ≥1.2 s or io.some ≥50 ⇒
+    /// 5–15× tail inflation). When set, the builder issues
+    /// `sync_file_range(WRITE)` per staged file and on the finished image
+    /// (front-load writeback — never the blocking WAIT halves, never
+    /// DONTNEED before mke2fs -d re-reads staging) and fadvise(DONTNEED)s
+    /// the staging pages once mke2fs has consumed them. Purely a pacing
+    /// hint: no fsync semantics change anywhere. Default off = today's
+    /// exact behavior.
+    #[serde(default)]
+    pub build_pacer: bool,
+    /// p60b: opt-in debounce (quiesce window, milliseconds) for the async
+    /// image builder's speculative kicks — frequency reduction, not a
+    /// contract change. Every commit (checkpoint land AND rollback tail
+    /// land) kicks the builder; under a verb burst the worker runs at
+    /// ~100% duty building roots the next kick supersedes anyway (the
+    /// latest-wins slot drops the pending one — the work between kick and
+    /// drop is pure storm; measured dig rhythm: a checkpoint verb and its
+    /// following rollback land ~2 s apart, each kicking). When set, the
+    /// worker holds the slot until the last kick's age reaches this
+    /// window — a kick landing during the hold replaces the root AND
+    /// resets the quiet clock — so only the last root of a burst builds,
+    /// ~the window after the burst goes quiet. Correctness is untouched:
+    /// builds are speculative, the slot's drop-on-overwrite semantics are
+    /// unchanged, and the synchronous ensure-image path NEVER debounces
+    /// (a consumer that names the root still gets an immediate build —
+    /// the pre-builder status quo ante; the priced side effect is that
+    /// fork-readiness inside a window pays that synchronous build).
+    /// Default 0 = off = today's immediate-kick behavior, byte-identical.
+    #[serde(default)]
+    pub build_debounce_ms: u64,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to

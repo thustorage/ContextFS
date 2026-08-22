@@ -398,6 +398,33 @@ class FcAgentvfsAdapter:
         return os.environ.get("AGENTVFS_FC_CAPTURE_DIR") or None
 
     @staticmethod
+    def _build_pacer():
+        # p60a builder writeback pacing (AGENTVFS_FC_BUILD_PACER=1): the
+        # daemon's per-commit async image builder front-loads its dirty
+        # pages (sync_file_range per staged file + the finished image,
+        # fadvise(DONTNEED) on staging after mke2fs) so its GiB-scale
+        # materialize never stands deep in Dirty — the rollback/
+        # checkpoint verbs' fsync-class calls stop stalling behind the
+        # writeback queue. Default OFF (unset) = today's unpaced builder.
+        v = os.environ.get("AGENTVFS_FC_BUILD_PACER")
+        return v is not None and v not in ("0", "false", "off")
+
+    @staticmethod
+    def _build_debounce_ms():
+        # p60b build debounce (AGENTVFS_FC_BUILD_DEBOUNCE_MS=<ms>): the
+        # daemon's async image builder holds each speculative kick for a
+        # quiesce window — a kick landing during the hold replaces the
+        # pending root and resets the quiet clock, so a checkpoint/
+        # rollback verb burst produces ONE build of the last root, ~the
+        # window after the burst goes quiet (fewer, later storms; the
+        # builder INFO line gains held_ms/skipped for the validator).
+        # The synchronous ensure-image path never debounces; the priced
+        # side effect is fork-readiness lag up to the window. Default 0
+        # (unset) = today's immediate-kick builder.
+        v = os.environ.get("AGENTVFS_FC_BUILD_DEBOUNCE_MS")
+        return int(v) if v else 0
+
+    @staticmethod
     def _request_queues():
         # virtio-fs multi-queue serving (Phase 15): N request queues + N
         # daemon worker threads (hiprio folded into worker 0). Default 1 —
@@ -467,6 +494,7 @@ class FcAgentvfsAdapter:
 
     def _write_cfg(self, dir, store=None):
         capture_dir = self._capture_dir()
+        debounce_ms = self._build_debounce_ms()
         cfg = {
             "version": 2,
             "backend": {"type": "localfs",
@@ -499,10 +527,19 @@ class FcAgentvfsAdapter:
                          # children get their own (written inline in _fork).
                          # p59c: AGENTVFS_FC_CAPTURE_DIR relocates the
                          # harvest copy + scratch when set (default off).
+                         # p60a: AGENTVFS_FC_BUILD_PACER paces the
+                         # builder's writeback when set (default off).
+                         # p60b: AGENTVFS_FC_BUILD_DEBOUNCE_MS holds
+                         # speculative build kicks for a quiesce window
+                         # when nonzero (default off).
                          **({"block": {"images_dir": str(self.sandbox / "images"),
                                        "upper_mb": self._block_upper_mb(),
                                        **({"capture_dir": capture_dir}
-                                          if capture_dir else {})}}
+                                          if capture_dir else {}),
+                                       **({"build_pacer": True}
+                                          if self._build_pacer() else {}),
+                                       **({"build_debounce_ms": debounce_ms}
+                                          if debounce_ms else {})}}
                             if self._block() else {})},
         }
         (dir / "cfg.json").write_text(json.dumps(cfg))
@@ -2322,11 +2359,19 @@ class FcAgentvfsAdapter:
                              # p59c: the capture relocation knob applies
                              # here too — each child daemon pid-namespaces
                              # its own run subdir under the shared
-                             # AGENTVFS_FC_CAPTURE_DIR.
+                             # AGENTVFS_FC_CAPTURE_DIR. p60a: the builder
+                             # writeback pacer applies here too (each
+                             # child daemon builds its own images). p60b:
+                             # so does the build-debounce window.
                              **({"block": {"images_dir": str(cdir / "images"),
                                            "upper_mb": self._block_upper_mb(),
                                            **({"capture_dir": self._capture_dir()}
-                                              if self._capture_dir() else {})}}
+                                              if self._capture_dir() else {}),
+                                           **({"build_pacer": True}
+                                              if self._build_pacer() else {}),
+                                           **({"build_debounce_ms":
+                                               self._build_debounce_ms()}
+                                              if self._build_debounce_ms() else {})}}
                                 if self._block() else {})},
             }
             (cdir / "cfg.json").write_text(json.dumps(cfg))

@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use agentvfs::inode_table::ROOT_ID;
 use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
@@ -164,6 +165,65 @@ fn mount_at_capture(
         images.display(),
         upper_mb,
         capture.display()
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+/// p60a: mount with the block `build_pacer` knob set — the builder paces
+/// its staging/image writeback (`sync_file_range` front-load + post-mke2fs
+/// staging DONTNEED). Same double-parse as `mount_at`.
+fn mount_at_pacer(store: &Path, cache: &Path, images: &Path, upper_mb: u64) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "main", "block": {{ "images_dir": "{}", "upper_mb": {}, "build_pacer": true }} }}
+}}"#,
+        f.blobs.display(),
+        cache.display(),
+        store.display(),
+        images.display(),
+        upper_mb
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+/// p60b: mount with the block `build_debounce_ms` knob set — the async
+/// builder holds each speculative kick for the quiesce window (a kick
+/// landing inside the hold replaces the root and resets the quiet clock);
+/// the synchronous ensure-image path is never debounced. Same double-parse
+/// as `mount_at`.
+fn mount_at_debounce(
+    store: &Path,
+    cache: &Path,
+    images: &Path,
+    upper_mb: u64,
+    debounce_ms: u64,
+) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "main", "block": {{ "images_dir": "{}", "upper_mb": {}, "build_debounce_ms": {} }} }}
+}}"#,
+        f.blobs.display(),
+        cache.display(),
+        store.display(),
+        images.display(),
+        upper_mb,
+        debounce_ms
     );
     let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
     let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
@@ -2338,4 +2398,259 @@ fn capture_dir_restart_sweep() {
         .land()
         .expect_err("land after restart must fail");
     assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// p60a: builder writeback pacing (default off; knob-off identity is the
+// existing suite above, unweakened)
+// ---------------------------------------------------------------------------
+
+/// Knob-ON build: with `build_pacer` set, the paced build completes, the
+/// content-keyed image exists and is consumable (debugfs content oracle,
+/// the builder_roundtrip_oracle shapes), no `.staging-*` residue is left —
+/// and the committed CAS root/tree are byte-identical to a knob-off run
+/// over the same fixture upper (pacing re-times writeback, never content).
+#[test]
+fn build_pacer_knob_on_identity() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+
+    // Knob-ON mount: the same battery upper + commit shape as the oracle
+    // test — only the builder's writeback timing differs.
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at_pacer(&store, &tmp.path().join("cache"), &images, 64);
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o = fs.checkpoint_handle().commit().expect("commit");
+    let root_hex = hash_to_hex(&o.root);
+    let rep = fs
+        .block_ensure_image(&o.root, false)
+        .expect("ensure_image (paced)");
+    let img = images.join(format!("base-{root_hex}.img"));
+    // The commit already kicked the paced async builder; either THIS call
+    // or the racing async build produced the artifact (the oracle checks
+    // content — the same leniency as builder_roundtrip_oracle).
+    assert!(
+        rep.build.built || img.exists(),
+        "first paced build (or the async builder won the race)"
+    );
+    assert_eq!(rep.build.image, img.display().to_string());
+    assert!(
+        !images.join(format!(".staging-{root_hex}")).exists(),
+        "no staging residue after the paced build"
+    );
+    // Consumable: the image's content answers the debugfs oracle.
+    let dumped = tmp.path().join("paced-f1.dump");
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("dump /newdir/f1 {}", dumped.display()))
+        .arg(&img)
+        .output()
+        .expect("debugfs dump");
+    assert!(
+        out.status.success(),
+        "dump: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&dumped).expect("read dump"),
+        b"p25 f1 content\n",
+        "the paced build's image is byte-faithful"
+    );
+
+    // Knob-off identity: the same upper content through the plain mount
+    // lands the SAME root and committed tree — the pacer never touches
+    // content (CAS is the truth; the image is derived either way).
+    let store2 = tmp.path().join("store2");
+    let images2 = tmp.path().join("images2");
+    std::fs::create_dir_all(&images2).expect("mkdir images2");
+    let fs2 = mount_at(&store2, &tmp.path().join("cache2"), Some((&images2, 64)));
+    let (staging2, fixups2) = battery_upper_staging();
+    build_upper_image(staging2.path(), &fixups2, &images2);
+    let o2 = fs2.checkpoint_handle().commit().expect("commit (knob off)");
+    assert_eq!(o.root, o2.root, "pacing must not change the committed root");
+    assert_eq!(committed(&store, "main"), committed(&store2, "main"));
+}
+
+// ---------------------------------------------------------------------------
+// p60b: build debounce (default 0 = off; knob-off identity is the existing
+// suite above, unweakened)
+// ---------------------------------------------------------------------------
+
+/// Poll until `img` exists (the builder lands its content-keyed artifact by
+/// atomic rename), bounded at 60 s — one debounce hold plus one
+/// small-fixture build, generous under test-thread contention.
+fn wait_until_exists(img: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !img.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "builder never produced {}",
+            img.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Coalescing: two commits (kicks) inside the window ⇒ only the LAST root
+/// builds. Kick A is superseded inside the hold and never starts (base-A
+/// absent — deterministic while the kick-to-kick gap stays under the
+/// window, asserted as the test's precondition), and root B's build starts
+/// only after the quiet clock runs out: base-B lands at least the window
+/// after commit B returned (kick B strictly precedes that return, so the
+/// wall measurement is a true lower bound of the hold).
+#[test]
+fn build_debounce_coalesces_burst() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    const WINDOW_MS: u64 = 300;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at_debounce(&store, &tmp.path().join("cache"), &images, 64, WINDOW_MS);
+
+    // Kick A: generation A's commit drops root A into the held slot.
+    let sta = tempfile::tempdir().expect("staging A");
+    let ua = sta.path().join("upper");
+    std::fs::create_dir_all(&ua).expect("mkdir upper A");
+    std::fs::write(ua.join("a.txt"), b"gen A\n").expect("a.txt");
+    build_upper_image(sta.path(), &[], &images);
+    let root_a = fs.checkpoint_handle().commit().expect("commit A").root;
+    let t_kick_a = Instant::now();
+
+    // Kick B, INSIDE the window (the dig rhythm — a checkpoint verb and
+    // its following rollback ~2 s apart — compressed): replaces the held
+    // root A and resets the quiet clock. The precondition keeps the test
+    // honest: past the window, today's semantics would let A start and
+    // the coalescing claim would be vacuous.
+    let stb = tempfile::tempdir().expect("staging B");
+    let ub = stb.path().join("upper");
+    std::fs::create_dir_all(&ub).expect("mkdir upper B");
+    std::fs::write(ub.join("b.txt"), b"gen B\n").expect("b.txt");
+    build_upper_image(stb.path(), &[], &images);
+    let root_b = fs.checkpoint_handle().commit().expect("commit B").root;
+    let t_kick_b = Instant::now();
+    assert_ne!(root_a, root_b, "the generations must differ");
+    assert!(
+        t_kick_a.elapsed() < Duration::from_millis(WINDOW_MS),
+        "test precondition: kick B landed inside the window (gap {} ms)",
+        t_kick_a.elapsed().as_millis()
+    );
+
+    let img_a = images.join(format!("base-{}.img", hash_to_hex(&root_a)));
+    let img_b = images.join(format!("base-{}.img", hash_to_hex(&root_b)));
+    assert!(
+        !img_a.exists(),
+        "root A's kick is still held — it must not have started"
+    );
+    // Only B ever builds; A's kick was overwritten unbuilt.
+    wait_until_exists(&img_b);
+    assert!(
+        !img_a.exists(),
+        "root A was superseded inside the hold — its image must never exist"
+    );
+    assert!(
+        t_kick_b.elapsed() >= Duration::from_millis(WINDOW_MS),
+        "the build must start only after the quiesce window ({} ms)",
+        t_kick_b.elapsed().as_millis()
+    );
+}
+
+/// Quiet-start: a single kick with the knob on still builds — after the
+/// hold — and the artifact is consumable (the debugfs content oracle, the
+/// builder_roundtrip_oracle shapes) with no staging residue.
+#[test]
+fn build_debounce_quiet_start() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    const WINDOW_MS: u64 = 150;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at_debounce(&store, &tmp.path().join("cache"), &images, 64, WINDOW_MS);
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o = fs.checkpoint_handle().commit().expect("commit");
+    let root_hex = hash_to_hex(&o.root);
+    let t_kick = Instant::now();
+
+    let img = images.join(format!("base-{root_hex}.img"));
+    wait_until_exists(&img);
+    assert!(
+        t_kick.elapsed() >= Duration::from_millis(WINDOW_MS),
+        "the lone kick must still wait out the window ({} ms)",
+        t_kick.elapsed().as_millis()
+    );
+    assert!(
+        !images.join(format!(".staging-{root_hex}")).exists(),
+        "no staging residue after the debounced build"
+    );
+    // Consumable: the image's content answers the debugfs oracle.
+    let dumped = tmp.path().join("debounced-f1.dump");
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("dump /newdir/f1 {}", dumped.display()))
+        .arg(&img)
+        .output()
+        .expect("debugfs dump");
+    assert!(
+        out.status.success(),
+        "dump: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&dumped).expect("read dump"),
+        b"p25 f1 content\n",
+        "the debounced build's image is byte-faithful"
+    );
+}
+
+/// The synchronous on-demand path NEVER debounces: with a window far
+/// beyond the test's life (the async kick stays held the whole time),
+/// `block_ensure_image` builds immediately and returns the artifact — a
+/// consumer naming the root never waits out the window (the priced side
+/// effect of the knob never lands on the consumer path).
+#[test]
+fn build_debounce_ensure_image_immediate() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    const WINDOW_MS: u64 = 30_000;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at_debounce(&store, &tmp.path().join("cache"), &images, 64, WINDOW_MS);
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o = fs.checkpoint_handle().commit().expect("commit");
+    let root_hex = hash_to_hex(&o.root);
+    let img = images.join(format!("base-{root_hex}.img"));
+
+    let t0 = Instant::now();
+    let rep = fs
+        .block_ensure_image(&o.root, false)
+        .expect("ensure_image (debounced mount)");
+    let took = t0.elapsed();
+    // The async kick is still inside its 30 s hold, so THIS call is the
+    // one and only builder of the artifact.
+    assert!(rep.build.built, "the on-demand path built: {rep:?}");
+    assert!(img.exists(), "the image is there the moment ensure returns");
+    assert!(
+        took < Duration::from_millis(WINDOW_MS),
+        "the on-demand path must never wait out the debounce window ({} ms)",
+        took.as_millis()
+    );
 }

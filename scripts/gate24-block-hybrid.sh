@@ -147,6 +147,30 @@ RB_MAX_BUDGET_MS=1100
 # inflated knob-ON tails). Budgets still untouched (900/1100); the
 # land-residual fix is the open p60 candidate (spec territory: async
 # copy-back changes the state-triple durability contract).
+# KNOB-ON LIVE-ON v2 STAMPED (2026-08-22, the p58 protocol's v2 cell,
+# armed; house rule: never retconned): with AGENTVFS_FC_LIVE=1 +
+# AGENTVFS_FC_CAPTURE_DIR=/dev/shm/agentvfs-p59v2 (verified in-run:
+# cfg.json block.capture_dir set, live:true/dump_us:0 on every block
+# checkpoint; watch-certified window, external tenants idle) the gate
+# FAILED c46 on BOTH budgets in BOTH runs — run 1
+# (/mnt/disk/agentstate/gate24-p59-liveon-v2-1, 1150 s): walls
+# [3180, 1758, 874], med 1758 / max 3180; run 2 (gate24-p59-liveon-v2-2,
+# 1416 s): walls [3102, 1527, 2765], med 2765 / max 3102 (run 2 worse).
+# The mitigation worked exactly as built — copy 17-32 ms + parse
+# 103-172 ms flat on ALL 6 legs (the p59d band; p58-v1's failing legs
+# were 1834/1396) — and every inflated tail decomposes to the ON-DEVICE
+# LAND COPY-BACK residual (the upper-<hex>.img copy-back + sync_all +
+# fsync_dir + serialize/ref/finish): 675-2651 ms = 85-94% of every
+# inflated tail. In-gate knob-ON is HARSHER than the p59d injection
+# (tail medians 1625/2094 vs 371-451; Dirty peaks 5.7-6.2 GiB at the
+# rollback instants, builder walls 12.5-21.9 s at ~30% duty). The p59
+# exposure law held 6/6 (overlap >=1.2 s => inflated; run-1 rb c3's
+# in-budget 874 ms had ~7 ms overlap — phase luck, not mitigation).
+# Drain gates clean throughout (viol=0, open_rewound_n=0). Verdict: the
+# block-arm live flip stays VETOED — the knob cures copy+parse and the
+# land residual still breaches; p60 (async copy-back = durability-
+# contract change, and/or builder-side storm reduction) is the blocking
+# spec. Budgets untouched (900/1100), never a numeric bump.
 #
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p

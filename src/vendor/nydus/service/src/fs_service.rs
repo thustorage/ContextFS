@@ -439,8 +439,11 @@ fn agentvfs_checkpoint_json(
 /// half — the freeze-point sparse copy of the paused VM's upper, inside the
 /// adapter's pause+freeze window, NOTHING else. Responds
 /// `{"seq","copy_ms","watermark":"captured"}`: the CAPTURED watermark
-/// (durable-as-a-copy; CAS not advanced; not rollback-able until
-/// `/block/land` completes it). Block arm only.
+/// (durable-as-a-copy on the images_dir device — or, with the block
+/// `capture_dir` knob set, tmpfs-class: survives daemon restarts, dies on
+/// host reboot, the same lifetime class as the paused VM whose upper it
+/// snapshots; CAS not advanced; not rollback-able until `/block/land`
+/// completes it). Block arm only.
 pub fn agentvfs_api_block_capture(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
     with_agentvfs_root(fs, |vfs| {
         vfs.flush_all_dirty().map_err(agentvfs_io_error)?;

@@ -38,7 +38,8 @@
 //! Phase 57 (async harvest, default-off adapter knob): the checkpoint
 //! harvest splits at the freeze point. `capture_upper` (in-verb, inside
 //! the adapter's pause+freeze window) takes only the durable sparse copy —
-//! the CAPTURED watermark; `land_harvest` + the caller's serialize/
+//! the CAPTURED watermark (on-device by default; tmpfs-class when the p59c
+//! capture_dir knob relocates it); `land_harvest` + the caller's serialize/
 //! `write_ref`/`finish_checkpoint` (post-verb, while the guest runs)
 //! complete the land — LANDED. The parse only ever reads the COPY, so
 //! content safety is by construction; the ordering hazards (a racing
@@ -56,6 +57,12 @@
 //!   .cache/                 the builder views' own blobcache (never the
 //!                           live daemon's filecache — one cache dir, two
 //!                           readers, is not a supported nydus shape)
+//! p59c relocation (block `capture_dir` knob, default off): the harvest
+//!   staging copy (`uppers/.copy-<pid>`) and the `.harvest-work/` scratch
+//!   move to a per-run `<capture_dir>/agentvfs-<pid>/` on another
+//!   filesystem (typically tmpfs) — off the saturated images_dir device.
+//!   The state triple's `uppers/upper-<hex>.img` leg NEVER moves:
+//!   `finish_checkpoint` renames on-device, or sparse-copies back on EXDEV.
 //! Adapter-owned (the daemon only ever READS through these symlinks):
 //!   upper.img               -> the running VM's current upper
 //!   base.ext4               -> the current generation's base image
@@ -104,13 +111,21 @@ pub struct BuildReport {
 /// mount config / RAFS config / bootstrap its views need.
 pub(crate) struct BlockShared {
     cfg: BlockConfig,
+    /// p59c: the per-run capture relocation root
+    /// (`<capture_dir>/agentvfs-<pid>`), None when the knob is off. Holds
+    /// this daemon's `uppers/.copy-*` staging and `.harvest-work/`
+    /// scratch; pid-namespaced so a shared capture_dir (typically
+    /// /dev/shm) never has one daemon's restart sweep touching another
+    /// daemon's live staging.
+    capture_root: Option<PathBuf>,
     builder: ImageBuilder,
     /// The staging upper copy awaiting its commit's root hash (set by
     /// capture_upper, consumed by finish_checkpoint). Phase 57: the slot
-    /// IS the CAPTURED watermark — a durable freeze-point copy whose CAS
-    /// land has not run (async harvest) or is mid-verb (the sync path's
-    /// transient hold between capture and land). At most one: latest-only,
-    /// a second capture force-lands the first.
+    /// IS the CAPTURED watermark — a durable freeze-point copy (on-device;
+    /// tmpfs-class under the p59c capture_dir knob) whose CAS land has not
+    /// run (async harvest) or is mid-verb (the sync path's transient hold
+    /// between capture and land). At most one: latest-only, a second
+    /// capture force-lands the first.
     pending: Mutex<Option<PendingCapture>>,
     /// Phase 57 round-3: the last async-harvest land this daemon COMPLETED
     /// (capture seq + landed root) — the status verb's disambiguator for a
@@ -131,13 +146,20 @@ pub(crate) struct BlockShared {
 }
 
 /// Phase 57: one freeze-point capture (the CAPTURED watermark's payload).
-/// The copy is durable (`sparse_copy` sync_all()s); the CAS has NOT
-/// advanced — the checkpoint does not exist as a rollback target until
-/// `land_harvest` + the caller's `write_ref` complete it.
+/// The copy is durable on the images_dir device (`sparse_copy`
+/// sync_all()s); with the p59c `capture_dir` knob set it lives on the
+/// capture filesystem instead — tmpfs-class lifetime: it survives a
+/// daemon restart (the restart sweep still applies) and dies on host
+/// reboot, the same lifetime class as the paused VM whose upper it
+/// snapshots. Either way the CAS has NOT advanced — the checkpoint does
+/// not exist as a rollback target until `land_harvest` + the caller's
+/// `write_ref` complete it; the land's durability watermark stays the CAS
+/// apply + `write_ref` + the on-device triple naming.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingCapture {
-    /// The staging copy (`uppers/.copy-<pid>`), named by the new root at
-    /// `finish_checkpoint`.
+    /// The staging copy (`uppers/.copy-<pid>` under images_dir, or the
+    /// same name under the p59c capture root's own `uppers/` when the
+    /// knob is set), named by the new root at `finish_checkpoint`.
     copy: PathBuf,
     /// The live upper's host identity at capture time — the Phase 36
     /// baseline's consult key (a rebind/fork repoints it).
@@ -175,26 +197,53 @@ impl BlockShared {
                 images_dir.join(d)
             })?;
         }
+        // p59c relocation: the per-run capture root mirrors the uppers/ +
+        // .harvest-work layout on the configured capture filesystem. The
+        // sweep below only ever covers THIS daemon's own root — a shared
+        // capture_dir (typically /dev/shm across fork children) must never
+        // have one daemon discarding another's live staging; a dead OTHER
+        // daemon's root is left alone, its residue bounded by the capture
+        // filesystem's own lifetime (host reboot clears tmpfs).
+        let capture_root = cfg
+            .capture_dir
+            .as_ref()
+            .map(|c| Path::new(c).join(format!("agentvfs-{}", std::process::id())));
+        if let Some(root) = &capture_root {
+            for d in ["uppers", ".harvest-work"] {
+                std::fs::create_dir_all(root.join(d))?;
+            }
+        }
         // Phase 57 crash drill: an unlanded capture must be detectable and
         // loudly discarded at restart. A `.copy-*` left behind by a dead
         // daemon cannot be landed by its successor (the CAS land needs the
         // capturing daemon's tree state; crash-in-CAPTURED means the
         // checkpoint never existed — the spec's watermark semantics), and
         // the name is GC-safe by construction. The store stays consistent:
-        // nothing was committed, no ref moved.
-        for ent in std::fs::read_dir(images_dir.join("uppers"))? {
-            let ent = ent?;
-            let name = ent.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with(".copy-") {
-                log::warn!(
-                    "agentvfs block: discarding unlanded capture staging \
-                     {} (the daemon died between capture and land — the \
-                     checkpoint never existed; CAS untouched)",
-                    ent.path().display()
-                );
-                std::fs::remove_file(ent.path())?;
+        // nothing was committed, no ref moved. p59c: BOTH staging dirs are
+        // swept — images_dir's uppers/ (the knob-off location) and the
+        // capture root's own (an in-process remount re-derives the same
+        // per-run root; a fresh process's new pid never touches the dead
+        // daemon's root — see the capture_root note above).
+        let sweep_copies = |uppers: &Path| -> io::Result<()> {
+            for ent in std::fs::read_dir(uppers)? {
+                let ent = ent?;
+                let name = ent.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.starts_with(".copy-") {
+                    log::warn!(
+                        "agentvfs block: discarding unlanded capture staging \
+                         {} (the daemon died between capture and land — the \
+                         checkpoint never existed; CAS untouched)",
+                        ent.path().display()
+                    );
+                    std::fs::remove_file(ent.path())?;
+                }
             }
+            Ok(())
+        };
+        sweep_copies(&images_dir.join("uppers"))?;
+        if let Some(root) = &capture_root {
+            sweep_copies(&root.join("uppers"))?;
         }
         Ok(Arc::new(Self {
             builder: ImageBuilder::new(
@@ -204,6 +253,7 @@ impl BlockShared {
                 cfg.clone(),
             ),
             cfg,
+            capture_root,
             pending: Mutex::new(None),
             last_landed: Mutex::new(None),
             baseline: Mutex::new(None),
@@ -234,10 +284,14 @@ impl BlockShared {
 
     /// Phase 57 capture half (in-verb, inside the pause+freeze window):
     /// metadata check + the freeze-point sparse copy of the live upper.
-    /// Measured cost 9–52 ms (§4z); the copy `sync_all()`s, so CAPTURED
-    /// is durable-as-a-copy the moment this returns — but the CAS has not
-    /// advanced and no ref moved. Sets the CAPTURED watermark slot
-    /// (latest-only: the caller force-lands any previous capture first).
+    /// Measured cost 9–52 ms (§4z); the copy `sync_all()`s — CAPTURED is
+    /// durable-as-a-copy on the images_dir device the moment this returns
+    /// (with the p59c `capture_dir` knob set the copy is tmpfs-class
+    /// instead: it survives daemon restarts and dies on host reboot, the
+    /// same lifetime class as the paused VM whose upper it snapshots) —
+    /// but the CAS has not advanced and no ref moved. Sets the CAPTURED
+    /// watermark slot (latest-only: the caller force-lands any previous
+    /// capture first).
     pub(crate) fn capture_upper(&self) -> io::Result<CaptureReceipt> {
         let dir = self.images_dir();
         let live = dir.join("upper.img");
@@ -257,7 +311,13 @@ impl BlockShared {
                 format!("agentvfs block: live upper {} is not a non-empty file", live.display()),
             ));
         }
-        let uppers = dir.join("uppers");
+        // p59c: stage the copy on the capture root's own uppers/ when the
+        // knob is set (off the saturated images_dir device), else
+        // images_dir's — the knob-off shape, byte-identical.
+        let uppers = match &self.capture_root {
+            Some(root) => root.join("uppers"),
+            None => dir.join("uppers"),
+        };
         std::fs::create_dir_all(&uppers).map_err(|e| {
             io::Error::new(e.kind(), format!("block: mkdir {}: {e}", uppers.display()))
         })?;
@@ -342,8 +402,13 @@ impl BlockShared {
         ctx: &crate::vfs::ScratchIngestCtx,
     ) -> io::Result<HarvestStats> {
         // Harvest the COPY: it is the artifact the state triple keeps, so
-        // it is exactly what must be parsed.
-        let work = self.images_dir().join(".harvest-work");
+        // it is exactly what must be parsed. p59c: the scratch rides the
+        // capture root when the knob is set — the debugfs content dumps
+        // and cmdfiles leave the images_dir device too.
+        let work = match &self.capture_root {
+            Some(root) => root.join(".harvest-work"),
+            None => self.images_dir().join(".harvest-work"),
+        };
         std::fs::remove_dir_all(&work).or_else(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Ok(())
@@ -430,6 +495,12 @@ impl BlockShared {
 
     /// After the commit's `write_ref` lands: name the upper copy by the new
     /// root (the state triple's third leg) and kick the async builder.
+    /// p59c: with the capture relocated onto another filesystem the
+    /// same-device rename fails EXDEV; the fallback sparse-copies the leg
+    /// back on-device — sync_all + parent fsync — so the triple is durable
+    /// on the images_dir device BEFORE this returns, then unlinks the
+    /// tmpfs staging (best effort: a leftover is swept at the next
+    /// restart).
     pub(crate) fn finish_checkpoint(&self, root: &Hash) -> io::Result<()> {
         let hex = hash_to_hex(root);
         let pending = self
@@ -438,9 +509,18 @@ impl BlockShared {
             .expect("pending capture poisoned")
             .take();
         if let Some(cap) = pending {
-            let finalp = self.images_dir().join("uppers").join(format!("upper-{hex}.img"));
-            std::fs::rename(&cap.copy, &finalp)?;
-            fsync_dir(&finalp.parent().map(Path::to_path_buf).unwrap_or_default())?;
+            let uppers = self.images_dir().join("uppers");
+            let finalp = uppers.join(format!("upper-{hex}.img"));
+            if let Err(e) = std::fs::rename(&cap.copy, &finalp) {
+                if e.raw_os_error() != Some(libc::EXDEV) {
+                    return Err(e);
+                }
+                sparse_copy(&cap.copy, &finalp)?;
+                fsync_dir(&uppers)?;
+                let _ = std::fs::remove_file(&cap.copy);
+            } else {
+                fsync_dir(&uppers)?;
+            }
         }
         self.builder.kick(*root);
         Ok(())

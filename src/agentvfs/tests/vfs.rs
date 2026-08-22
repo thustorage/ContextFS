@@ -498,6 +498,24 @@ fn config_side_key_double_parse() {
     assert_eq!(doc.agentvfs.entry_timeout_secs, 2.5);
 }
 
+/// p59c: the block `capture_dir` knob parses explicitly and defaults to
+/// None — knob-off is today's on-device harvest staging, byte-identical.
+#[test]
+fn block_capture_dir_serde_defaults_and_explicit() {
+    let base = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64 } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(base).expect("block without capture_dir");
+    let b = doc.agentvfs.block.expect("block");
+    assert_eq!(b.images_dir, "/i");
+    assert_eq!(b.upper_mb, 64);
+    assert!(b.capture_dir.is_none(), "default: the knob is off");
+    let explicit = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64, "capture_dir": "/dev/shm" } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(explicit).expect("explicit capture_dir");
+    assert_eq!(
+        doc.agentvfs.block.expect("block").capture_dir.as_deref(),
+        Some("/dev/shm")
+    );
+}
+
 #[test]
 fn new_rejects_bad_timeouts() {
     let tmp = tempfile::tempdir().unwrap();

@@ -194,6 +194,26 @@ pub struct BlockConfig {
     /// Size in MiB for freshly minted upper images (the ensure-image verb's
     /// `fresh_upper`). The daemon never resizes a live upper.
     pub upper_mb: u64,
+    /// p59c: opt-in relocation of the checkpoint harvest's staging copy
+    /// (`.copy-*`) and scratch dir (`.harvest-work`) onto another
+    /// filesystem — typically tmpfs `/dev/shm` — so the capture copy and
+    /// the debugfs parse legs stop competing with the CAS store and the
+    /// async builder's GiB-scale staging on the saturated images_dir
+    /// device (measured 10–15× leg inflation under host writeback
+    /// pressure, p59c). When set, the daemon uses a per-run
+    /// `<capture_dir>/agentvfs-<pid>/` mirroring the `uppers/` +
+    /// `.harvest-work` layout (pid-namespaced: a SHARED capture_dir must
+    /// never have one daemon's restart sweep touching another's staging),
+    /// and `finish_checkpoint`'s rename falls back to an on-device sparse
+    /// copy-back on EXDEV so the state triple's upper leg still lands on
+    /// images_dir, durable, before the land reports completion. CAPTURED's
+    /// copy then carries the capture filesystem's lifetime (tmpfs:
+    /// survives daemon restart — the restart sweep still applies; dies on
+    /// host reboot — the same class as the paused VM whose upper it
+    /// snapshots). Default absent = today's on-device layout,
+    /// byte-identical.
+    #[serde(default)]
+    pub capture_dir: Option<String>,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
@@ -230,7 +250,9 @@ pub struct AgentVfsStatus {
     /// capture sequence id, when an async-harvest capture is unlanded —
     /// the honest unlanded-state surface (crash-window detection: a
     /// non-None value at a boundary means the last checkpoint's root is
-    /// durable-as-a-copy only). None on the fs arm and after every land.
+    /// durable-as-a-copy only — on the images_dir device, or tmpfs-class
+    /// when the block capture_dir knob relocates it). None on the fs arm
+    /// and after every land.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_capture: Option<u64>,
     /// Phase 57 round-3: the last async-harvest land this daemon completed
@@ -1671,10 +1693,12 @@ impl CheckpointHandle {
     /// Phase 57 capture half of the async-harvest checkpoint verb: metadata
     /// check + the freeze-point sparse copy of the live upper, NOTHING
     /// else. In-verb by design (the adapter holds the pause+freeze window);
-    /// the outcome is a CAPTURED watermark — durable-as-a-copy, CAS not
-    /// advanced, no ref moved. Latest-only: a previous unlanded capture is
-    /// force-landed here (capture k+1 must never overwrite an unlanded k).
-    /// InvalidInput on the fs arm (async harvest is block-arm only).
+    /// the outcome is a CAPTURED watermark — durable-as-a-copy (on the
+    /// images_dir device; tmpfs-class when the p59c block `capture_dir`
+    /// knob relocates it), CAS not advanced, no ref moved. Latest-only: a
+    /// previous unlanded capture is force-landed here (capture k+1 must
+    /// never overwrite an unlanded k). InvalidInput on the fs arm (async
+    /// harvest is block-arm only).
     pub fn capture(&self) -> io::Result<crate::image_builder::CaptureReceipt> {
         let control = self.control.lock().expect("control mutex poisoned");
         let Some(b) = &self.block else {

@@ -1,6 +1,6 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md); p56 (pre-fault stale-safe live capture) landed 2026-08-21 — the p49 oracle's prefault arm reads FRESH where live and stock read STALE; A/B regression PASS 6/6 + cost run 6/6 (baselines-config §4ag); p57 (block-arm async harvest) landed 2026-08-21 — validation PASS after three stamped-and-fixed rounds (§4aj); p58 (certified-window re-baseline) landed 2026-08-21 — control PASS 6/6, live A/B 3.55–3.95×, the live-ON gate FAILED c46 on max with the environment excuse expired; the block-arm live opt-in STANDS on regression-class evidence (§4ak, gate24 STAMPED #4)
+- Status: research sequence complete through Phase 40; p41 isolation ladder (29/29 CLEAN), p42 block-drain spike (3/3 fixed PASS + 1/1 off PASS-DEMO), and Phase 43 production drain wiring (block digs 26/26 ×3 drain-ON) landed 2026-08-19; Phase 44 gate24 re-baseline (drain-ON PASS 6/6 ×2) landed 2026-08-20 (second condensed revision, 2026-08-19); the p56–p58 capture arc spec'd 2026-08-21 (spec docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md); p56 (pre-fault stale-safe live capture) landed 2026-08-21 — the p49 oracle's prefault arm reads FRESH where live and stock read STALE; A/B regression PASS 6/6 + cost run 6/6 (baselines-config §4ag); p57 (block-arm async harvest) landed 2026-08-21 — validation PASS after three stamped-and-fixed rounds (§4aj); p58 (certified-window re-baseline) landed 2026-08-21 — control PASS 6/6, live A/B 3.55–3.95×, the live-ON gate FAILED c46 on max with the environment excuse expired; the block-arm live opt-in STANDS on regression-class evidence (§4ak, gate24 STAMPED #4); p59 (tail-storm mechanism) landed 2026-08-21 — posture fragility REFUTED by the injected-backlog A/B (both postures inflate 1.1–2.9 s under a held 2–4 GiB backlog; the law is builder-storm overlap ≥1.2 s or io.some ≥50 ⇒ inflated, exposure ≤0.5 s ⇒ flat; posture shifts exposure probability only), the `AGENTVFS_FC_CAPTURE_DIR` harvest relocation landed opt-in (copy/parse legs cured under saturation; the on-device land copy-back residual is the p60 candidate) (§4al, gate24 STAMPED #5)
 - Branch baseline: `explore` at `4f0ff56`
 - Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed
   revision 2026-08-16; full text of both in git history
@@ -1314,6 +1314,24 @@ one capture variable per gate run, the c46-saga house rule):
    with tripwire arithmetic, net-wall accounting, consumer sweep incl.
    gate25/p27, owner approval). Under clean isolation a c46 breach becomes
    regression evidence — the environment excuse expires.
+   **p59 follow-up (landed 2026-08-21, mechanism CLOSED, mitigation opt-in):**
+   the "~7× posture sensitivity" reading is refuted — under a held 2–4 GiB
+   writeback backlog BOTH postures inflate into the same 1.1–2.9 s tail class
+   (p59c: live rb-c1 346/2070/2879, stock 334/1980/1657; the separating law
+   over 18 legs: async image-builder overlap ≥1.2 s or residual storm
+   io.some ≥50 ⇒ inflated 7/7, exposure ≤0.5 s ⇒ flat 11/11). Posture shifts
+   EXPOSURE PROBABILITY only (live's 1.9–2.2 s checkpoint cadence lands rb-c1
+   mid-build 5/5; stock's long checkpoint + in-pause dump sync_all usually
+   pushes past the storm) — the p58 stock control's 551 was a phase-luck
+   draw. The storm source is the per-commit async image builder (2.6–3.2 GiB
+   staging + mke2fs per commit, duty 29–32% of gate wall; rollbacks kick
+   builds too). Mitigation: `AGENTVFS_FC_CAPTURE_DIR` relocates the harvest
+   copy + parse scratch off-device (p59d knob-ON: parse 108–172 / copy
+   16–77 ms on every leg vs p59c's 484–1991 / 290–1355 inflated); the
+   on-device land copy-back residual (0.6–1.9 s under storm) is the open
+   p60 candidate (async copy-back = state-triple durability contract change
+   = spec territory; builder-side storm reduction trades fork-readiness =
+   owner call). Full record: baselines-config §4al; gate24 STAMPED #5.
 4. **PARKED, design input only**: AgentENV-style shared read-only base
    image + per-child CoW overlay for fork fanout — their ublk refcounted
    template sharing is the one axis their design beats ours; our store
@@ -1385,6 +1403,7 @@ spike (boot / staleness envelope)                 [done]
 -> pre-fault stale-safe live capture (56)           [done 2026-08-21 — oracle ARM4 FRESH vs live/stock STALE; A/B 6/6 + cost 6/6; p56b/p56c swap-evidence gates landed same day: guest-scoped proven-safe skips 9/9, prefault_us 8.4-9.7 ms]
 -> block-arm async harvest (57)                     [done 2026-08-21 — knob AGENTVFS_FC_ASYNC_HARVEST default OFF; shed 170-190 ms in-band; three failed rounds stamped + fixed (commit_internal / pre-pause pairing preflight / failure-path never-strand); 475/0 + TREES_MATCH x5]
 -> isolated gate + block-arm live re-baseline (58)  [done 2026-08-21 — isolation tooling + noise preflight shipped; control PASS 6/6 (c46 med 451, convergence directional); live A/B 3.55-3.95x; live-ON gate FAIL c46 max 3854 vs 1100 — environment excuse expired, the p53 opt-in STANDS on regression-class evidence; gate24 STAMPED #4; mechanism open]
+-> tail-storm mechanism + capture_dir knob (59)      [done 2026-08-21 — posture fragility REFUTED (p59c injected backlog: both postures inflate 1.1-2.9 s; law = builder-overlap >=1.2 s or io.some >=50; posture = exposure probability only); AGENTVFS_FC_CAPTURE_DIR landed opt-in (p59d: parse 108-172 / copy 16-77 ms under saturation; land copy-back residual open = p60 candidate); 479/0; gate24 STAMPED #5]
 ```
 
 ## References

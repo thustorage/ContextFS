@@ -119,6 +119,34 @@ RB_MAX_BUDGET_MS=1100
 # untouched (900/1100); v2 not run per the protocol's stop rule. The
 # chase path is true cgroup isolation (scripts/gate-isolate.sh, needs
 # owner sudo), never a numeric bump.
+# MECHANISM RESOLVED (2026-08-21, p59 arc — STAMPED #5; never retconned):
+# the STAMPED-#4 "the ~7x tail sensitivity is the POSTURE" reading is
+# REFUTED by the injected-backlog A/B (/mnt/disk/agentstate/p59c-*, report
+# p59c-dig-report.md): under a held 2-4 GiB Dirty backlog BOTH postures
+# inflate into the same 1.1-2.9 s tail class (live rb-c1 346/2070/2879,
+# stock rb-c1 334/1980/1657 — stock once with ZERO build overlap, in the
+# post-build drain at io.some 54). The law over 18 legs: async image-
+# builder window overlap >=1.2 s OR residual storm io.some >=50 ⇒
+# inflated 7/7; exposure <=0.5 s ⇒ flat 11/11. Posture shifts EXPOSURE
+# PROBABILITY (live's 1.9-2.2 s checkpoint cadence lands rb-c1 mid-build
+# 5/5; stock's 12.5-16.9 s checkpoints usually — not always — push the
+# rollback past the build), never per-event sensitivity (live inflated at
+# io 5-13, below stock's flat legs at io 26-49). The p58 control's 551 ms
+# was a phase-luck draw, not stock immunity; the live opt-in stands on
+# the probability story, not on a posture-fragility mechanism. The storm
+# source is the per-commit async image builder (2.6-3.2 GiB staging +
+# mke2fs, 4.8-27.8 s walls, duty 29-32% of gate wall; rollbacks kick
+# builds too — each rollback sows the next verb's storm; latest-wins slot
+# drops 5 kicks in liveon vs 0 in control). Mitigation landed opt-in:
+# AGENTVFS_FC_CAPTURE_DIR (baselines-config §4al) relocates the harvest
+# copy + parse scratch off-device — knob-ON injected A/B
+# (/mnt/disk/agentstate/p59d-*): parse 108-172 ms and copy 16-77 ms on
+# ALL 18 legs (p59c inflated: parse 484-1991, copy 290-1355), but the
+# on-device land copy-back (the state-triple upper-<hex>.img leg)
+# re-inflates the tail to 1.1-2.0 s under the same storm (66-93% of
+# inflated knob-ON tails). Budgets still untouched (900/1100); the
+# land-residual fix is the open p60 candidate (spec territory: async
+# copy-back changes the state-triple durability contract).
 #
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p

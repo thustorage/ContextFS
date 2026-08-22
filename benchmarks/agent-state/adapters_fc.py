@@ -386,6 +386,18 @@ class FcAgentvfsAdapter:
         return int(os.environ.get("AGENTVFS_FC_BLOCK_UPPER_MB", "512"))
 
     @staticmethod
+    def _capture_dir():
+        # p59c harvest relocation (AGENTVFS_FC_CAPTURE_DIR=/dev/shm): move
+        # the block checkpoint's capture copy (.copy-*) and harvest scratch
+        # (.harvest-work) onto another filesystem so those legs stop
+        # competing with the CAS store + builder staging on the saturated
+        # images_dir device. The daemon pid-namespaces a per-run subdir
+        # under it (safe to share across fork-child daemons) and copies the
+        # state-triple upper leg back on-device (EXDEV fallback). Default
+        # OFF (unset) = today's on-device layout.
+        return os.environ.get("AGENTVFS_FC_CAPTURE_DIR") or None
+
+    @staticmethod
     def _request_queues():
         # virtio-fs multi-queue serving (Phase 15): N request queues + N
         # daemon worker threads (hiprio folded into worker 0). Default 1 —
@@ -454,6 +466,7 @@ class FcAgentvfsAdapter:
         return r.stdout
 
     def _write_cfg(self, dir, store=None):
+        capture_dir = self._capture_dir()
         cfg = {
             "version": 2,
             "backend": {"type": "localfs",
@@ -484,8 +497,12 @@ class FcAgentvfsAdapter:
                          # Phase 25 block mode: one images dir per RUN (the
                          # sandbox), stable across rollback respawns; fork
                          # children get their own (written inline in _fork).
+                         # p59c: AGENTVFS_FC_CAPTURE_DIR relocates the
+                         # harvest copy + scratch when set (default off).
                          **({"block": {"images_dir": str(self.sandbox / "images"),
-                                       "upper_mb": self._block_upper_mb()}}
+                                       "upper_mb": self._block_upper_mb(),
+                                       **({"capture_dir": capture_dir}
+                                          if capture_dir else {})}}
                             if self._block() else {})},
         }
         (dir / "cfg.json").write_text(json.dumps(cfg))
@@ -2302,8 +2319,14 @@ class FcAgentvfsAdapter:
                              # Phase 25: fork children get their own
                              # images_dir; their upper is a per-child copy
                              # of the fork checkpoint's (bound below).
+                             # p59c: the capture relocation knob applies
+                             # here too — each child daemon pid-namespaces
+                             # its own run subdir under the shared
+                             # AGENTVFS_FC_CAPTURE_DIR.
                              **({"block": {"images_dir": str(cdir / "images"),
-                                           "upper_mb": self._block_upper_mb()}}
+                                           "upper_mb": self._block_upper_mb(),
+                                           **({"capture_dir": self._capture_dir()}
+                                              if self._capture_dir() else {})}}
                                 if self._block() else {})},
             }
             (cdir / "cfg.json").write_text(json.dumps(cfg))

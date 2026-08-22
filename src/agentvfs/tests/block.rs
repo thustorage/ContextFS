@@ -139,6 +139,56 @@ fn mount_at(store: &Path, cache: &Path, block: Option<(&Path, u64)>) -> AgentVfs
     AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
 }
 
+/// p59c: mount with the block `capture_dir` knob set — the harvest copy +
+/// scratch relocate onto `capture`. Same double-parse as `mount_at`.
+fn mount_at_capture(
+    store: &Path,
+    cache: &Path,
+    images: &Path,
+    upper_mb: u64,
+    capture: &Path,
+) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "main", "block": {{ "images_dir": "{}", "upper_mb": {}, "capture_dir": "{}" }} }}
+}}"#,
+        f.blobs.display(),
+        cache.display(),
+        store.display(),
+        images.display(),
+        upper_mb,
+        capture.display()
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+/// `.copy-*` staging files under a dir (a missing dir counts 0 — the
+/// capture root's uppers/ always exists once mounted, so leniency hides
+/// nothing here).
+fn staging_copies(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".copy-"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The daemon's per-run capture root (`<capture_dir>/agentvfs-<pid>`); the
+/// in-test mount IS the daemon, so the pid is the test process's.
+fn capture_run_root(capture: &Path) -> PathBuf {
+    capture.join(format!("agentvfs-{}", std::process::id()))
+}
+
 // ---------------------------------------------------------------------------
 // Trait-call helpers (tests/vfs.rs shapes)
 // ---------------------------------------------------------------------------
@@ -2048,4 +2098,244 @@ fn async_harvest_knob_off_identity_and_gc_guard() {
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
     h.land().expect("land");
     fs.block_gc_images(&[]).expect("gc proceeds after the land");
+}
+
+// ---------------------------------------------------------------------------
+// p59c: capture_dir relocation — off-device harvest staging (default off;
+// knob-off identity is the existing suite above, unweakened)
+// ---------------------------------------------------------------------------
+
+/// A capture dir on a DIFFERENT filesystem than the images dir (tmpfs
+/// /dev/shm when its st_dev differs), or None when the host offers no
+/// second device — the EXDEV fallback cannot be constructed there.
+fn cross_device_capture_dir(images: &Path) -> Option<tempfile::TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let img_dev = std::fs::metadata(images).ok()?.dev();
+    let shm = Path::new("/dev/shm");
+    let meta = std::fs::metadata(shm).ok()?;
+    if !meta.is_dir() || meta.dev() == img_dev {
+        return None;
+    }
+    tempfile::tempdir_in(shm).ok()
+}
+
+/// Relocation: with capture_dir set, the capture stages `.copy-*` under
+/// the per-run capture root (never images_dir/uppers), the harvest scratch
+/// rides the capture root, the land still names the state triple's upper
+/// leg under images_dir/uppers, no `.copy-*` residue remains anywhere —
+/// and the landed root/tree are byte-identical to a knob-off run over the
+/// same upper content (relocation is a pure re-placement).
+#[test]
+fn capture_dir_relocation_and_identity() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let capture = tempfile::tempdir().expect("capture dir");
+    let fs = mount_at_capture(&store, &tmp.path().join("cache"), &images, 64, capture.path());
+    let h = fs.checkpoint_handle();
+
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    h.capture().expect("capture");
+    let run = capture_run_root(capture.path());
+    assert_eq!(
+        staging_copies(&run.join("uppers")),
+        1,
+        "the staging copy lives under the capture root"
+    );
+    assert_eq!(
+        staging_copies(&images.join("uppers")),
+        0,
+        "nothing stages under images_dir/uppers while the knob is on"
+    );
+    let o = h.land().expect("land");
+    let hex = hash_to_hex(&o.root);
+    assert!(
+        images.join("uppers").join(format!("upper-{hex}.img")).exists(),
+        "the LANDED triple's upper leg stays under images_dir"
+    );
+    assert_eq!(
+        staging_copies(&run.join("uppers")),
+        0,
+        "no .copy-* residue in the capture root"
+    );
+    assert_eq!(
+        staging_copies(&images.join("uppers")),
+        0,
+        "no .copy-* residue under images_dir"
+    );
+    assert!(
+        run.join(".harvest-work").exists(),
+        "the harvest scratch rode the capture root"
+    );
+
+    // Knob-off identity: the same upper content through the plain split
+    // path lands the SAME root and tree (the same cross-mount invariant
+    // async_harvest_knob_off_identity pins for sync vs split).
+    let store2 = tmp.path().join("store2");
+    let images2 = tmp.path().join("images2");
+    std::fs::create_dir_all(&images2).expect("mkdir images2");
+    let fs2 = mount_at(&store2, &tmp.path().join("cache2"), Some((&images2, 64)));
+    let (staging2, fixups2) = battery_upper_staging();
+    build_upper_image(staging2.path(), &fixups2, &images2);
+    let h2 = fs2.checkpoint_handle();
+    h2.capture().expect("capture (knob off)");
+    let o2 = h2.land().expect("land (knob off)");
+    assert_eq!(o.root, o2.root, "relocation must not change the landed root");
+    assert_eq!(committed(&store, "main"), committed(&store2, "main"));
+}
+
+/// Cross-device finish: the capture staged on another filesystem makes
+/// finish_checkpoint's rename fail EXDEV; the copy-back fallback lands the
+/// triple leg ON-DEVICE (same st_dev as images_dir), byte-faithful (debugfs
+/// content oracle), with the capture-root staging cleaned up. Skips loudly
+/// when the host offers no capture filesystem on a second device.
+#[test]
+fn capture_dir_cross_device_exdev_copy_back() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let Some(capture) = cross_device_capture_dir(&images) else {
+        eprintln!(
+            "skip: no capture filesystem on a second device \
+             (need /dev/shm on a different st_dev than {})",
+            images.display()
+        );
+        return;
+    };
+    let fs = mount_at_capture(&store, &tmp.path().join("cache"), &images, 64, capture.path());
+    let h = fs.checkpoint_handle();
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    h.capture().expect("capture");
+    let run = capture_run_root(capture.path());
+    assert_eq!(staging_copies(&run.join("uppers")), 1);
+    let o = h.land().expect("land across the EXDEV boundary");
+    let hex = hash_to_hex(&o.root);
+    let leg = images.join("uppers").join(format!("upper-{hex}.img"));
+    assert!(leg.exists(), "the EXDEV copy-back landed the triple leg");
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).expect("stat").dev();
+    assert_eq!(
+        dev(&leg),
+        dev(&images),
+        "the triple leg lives on the images_dir device"
+    );
+    assert_eq!(
+        staging_copies(&run.join("uppers")),
+        0,
+        "the off-device staging was unlinked after the copy-back"
+    );
+    // Content oracle: the copied-back leg carries the harvested upper's
+    // bytes, not just its length.
+    let dumped = tmp.path().join("leg-f1.dump");
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("dump /upper/newdir/f1 {}", dumped.display()))
+        .arg(&leg)
+        .output()
+        .expect("debugfs dump");
+    assert!(
+        out.status.success(),
+        "dump: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&dumped).expect("read dump"),
+        b"p25 f1 content\n",
+        "the copied-back leg is byte-faithful"
+    );
+}
+
+/// The p59c crash window: an orphaned `.copy-*` under the capture root is
+/// loudly discarded at restart (the sweep covers BOTH staging dirs), the
+/// store stays consistent, and the restarted daemon's land verb refuses
+/// loudly — the same watermark semantics as on-device staging.
+#[test]
+fn capture_dir_restart_sweep() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let capture = tempfile::tempdir().expect("capture dir");
+    let fs = mount_at_capture(&store, &tmp.path().join("cache"), &images, 64, capture.path());
+    let h = fs.checkpoint_handle();
+
+    // k1 LANDED (the comparison anchor) — even the sync path stages through
+    // the capture root and finishes back on-device.
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = h.commit().expect("commit k1");
+
+    // k2 captured, then the daemon "crashes" (drop the daemon object; the
+    // capture root keeps the orphaned staging, as a SIGKILL would).
+    let host_f4 = tmp.path().join("f4");
+    std::fs::write(&host_f4, b"lost in the crash window\n").expect("f4");
+    let cmds = [format!("write {} /upper/lost.txt", host_f4.display())];
+    let cf = tmp.path().join("lost.cmds");
+    std::fs::write(&cf, cmds.join("\n") + "\n").expect("cmdfile");
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&cf)
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("lost edit");
+    assert!(out.status.success());
+    h.capture().expect("capture k2");
+    let run = capture_run_root(capture.path());
+    assert_eq!(
+        staging_copies(&run.join("uppers")),
+        1,
+        "the orphaned capture copy sits under the capture root"
+    );
+    assert_eq!(staging_copies(&images.join("uppers")), 0);
+    assert_eq!(
+        ObjectStore::new_pack_read_only(&store)
+            .expect("store ro")
+            .read_ref("main")
+            .expect("ref")
+            .expect("head"),
+        o1.root,
+        "CAPTURED must not advance the ref"
+    );
+
+    // A restart (fresh daemon over the same store/images/capture dir — the
+    // in-process remount re-derives the same per-run root) discards the
+    // orphan and the store stays consistent.
+    drop(fs);
+    let fs2 = mount_at_capture(&store, &tmp.path().join("cache2"), &images, 64, capture.path());
+    assert_eq!(
+        staging_copies(&run.join("uppers")),
+        0,
+        "restart discards the capture-root orphan"
+    );
+    assert_eq!(
+        ObjectStore::new_pack_read_only(&store)
+            .expect("store ro")
+            .read_ref("main")
+            .expect("ref")
+            .expect("head"),
+        o1.root,
+        "the store stays consistent across the crash + restart"
+    );
+    let e = fs2
+        .checkpoint_handle()
+        .land()
+        .expect_err("land after restart must fail");
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
 }

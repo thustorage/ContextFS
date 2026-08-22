@@ -248,6 +248,25 @@ pub struct BlockConfig {
     /// Default 0 = off = today's immediate-kick behavior, byte-identical.
     #[serde(default)]
     pub build_debounce_ms: u64,
+    /// p61: opt-in lazy build — suppress the per-commit async image-builder
+    /// kick entirely (the ONE kick site: `finish_checkpoint`, reached from
+    /// every commit/land tail). The builds are speculative — only a
+    /// fork/restore naming the root consumes their output, and the
+    /// synchronous ensure-image path (`build_one`) is the standing
+    /// correctness floor, untouched by this knob: a consumer naming the
+    /// root pays the synchronous build (6.3–10.1 s measured) explicitly,
+    /// CAS stays the sole source of truth, and gc_images/keep semantics
+    /// are unchanged. Rationale: the builder's per-commit 2.6–3.2 GiB
+    /// staging materialize + mke2fs is the gate's writeback storm (the
+    /// p59/p60 arc), and pacing (§4an) and debounce (§4ao) both MEASURED
+    /// OUT — a deployment that never forks gets a quiet images_dir instead.
+    /// The builder worker stays alive and idle (a future kick path still
+    /// works; drop semantics unchanged), and `build_debounce_ms` is moot
+    /// under this knob (no kicks ⇒ nothing to hold). Each suppressed kick
+    /// debug-logs. Default false = today's eager per-commit kick,
+    /// byte-identical.
+    #[serde(default)]
+    pub lazy_build: bool,
 }
 
 /// Full-document wrapper: the mount config JSON carries `"agentvfs"` next to
@@ -1857,9 +1876,11 @@ impl CheckpointHandle {
         if finish {
             if let Some(b) = &self.block {
                 // Names the upper copy by the new root (the state triple's
-                // third leg) and kicks the async image builder. A failure
-                // here fails the verb loudly; the ref has advanced, the
-                // tree is committed, and the next checkpoint re-harvests
+                // third leg) and kicks the async image builder (the p61
+                // `lazy_build` knob suppresses that kick; the synchronous
+                // ensure-image path is the standing floor either way). A
+                // failure here fails the verb loudly; the ref has advanced,
+                // the tree is committed, and the next checkpoint re-harvests
                 // idempotently.
                 b.finish_checkpoint(&root)?;
             }

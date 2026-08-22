@@ -425,6 +425,21 @@ class FcAgentvfsAdapter:
         return int(v) if v else 0
 
     @staticmethod
+    def _lazy_build():
+        # p61 lazy build (AGENTVFS_FC_LAZY_BUILD=1): suppress the daemon's
+        # per-commit async image-builder kicks entirely — the speculative
+        # builds are the gate's writeback storm (pacing and debounce both
+        # MEASURED OUT, §4an/§4ao), and only a fork/restore naming the root
+        # ever consumes their output. The images_dir stays quiet (the
+        # validator reads laziness as the ABSENCE of `built` lines in
+        # nydusd.log); the fork path pays the synchronous ensure_image
+        # build (6.3–10.1 s measured) explicitly. Moot combination with
+        # AGENTVFS_FC_BUILD_DEBOUNCE_MS: no kicks, nothing to hold. Default
+        # OFF (unset) = today's eager per-commit builder.
+        v = os.environ.get("AGENTVFS_FC_LAZY_BUILD")
+        return v is not None and v not in ("0", "false", "off")
+
+    @staticmethod
     def _request_queues():
         # virtio-fs multi-queue serving (Phase 15): N request queues + N
         # daemon worker threads (hiprio folded into worker 0). Default 1 —
@@ -532,6 +547,10 @@ class FcAgentvfsAdapter:
                          # p60b: AGENTVFS_FC_BUILD_DEBOUNCE_MS holds
                          # speculative build kicks for a quiesce window
                          # when nonzero (default off).
+                         # p61: AGENTVFS_FC_LAZY_BUILD suppresses the
+                         # speculative build kicks entirely when set
+                         # (default off; debounce is moot under it —
+                         # ensure_image builds on demand).
                          **({"block": {"images_dir": str(self.sandbox / "images"),
                                        "upper_mb": self._block_upper_mb(),
                                        **({"capture_dir": capture_dir}
@@ -539,7 +558,9 @@ class FcAgentvfsAdapter:
                                        **({"build_pacer": True}
                                           if self._build_pacer() else {}),
                                        **({"build_debounce_ms": debounce_ms}
-                                          if debounce_ms else {})}}
+                                          if debounce_ms else {}),
+                                       **({"lazy_build": True}
+                                          if self._lazy_build() else {})}}
                             if self._block() else {})},
         }
         (dir / "cfg.json").write_text(json.dumps(cfg))
@@ -2362,7 +2383,8 @@ class FcAgentvfsAdapter:
                              # AGENTVFS_FC_CAPTURE_DIR. p60a: the builder
                              # writeback pacer applies here too (each
                              # child daemon builds its own images). p60b:
-                             # so does the build-debounce window.
+                             # so does the build-debounce window. p61: so
+                             # does the lazy-build kick suppression.
                              **({"block": {"images_dir": str(cdir / "images"),
                                            "upper_mb": self._block_upper_mb(),
                                            **({"capture_dir": self._capture_dir()}
@@ -2371,7 +2393,9 @@ class FcAgentvfsAdapter:
                                               if self._build_pacer() else {}),
                                            **({"build_debounce_ms":
                                                self._build_debounce_ms()}
-                                              if self._build_debounce_ms() else {})}}
+                                              if self._build_debounce_ms() else {}),
+                                           **({"lazy_build": True}
+                                              if self._lazy_build() else {})}}
                                 if self._block() else {})},
             }
             (cdir / "cfg.json").write_text(json.dumps(cfg))

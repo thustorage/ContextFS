@@ -230,6 +230,32 @@ fn mount_at_debounce(
     AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
 }
 
+/// p61: mount with the block `lazy_build` knob set — the per-commit async
+/// builder kick is suppressed at `finish_checkpoint` (the worker stays
+/// alive and idle; the synchronous ensure-image path still builds on
+/// demand). Same double-parse as `mount_at`.
+fn mount_at_lazy(store: &Path, cache: &Path, images: &Path, upper_mb: u64) -> AgentVfs {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = format!(
+        r#"{{
+  "version": 2,
+  "backend": {{ "type": "localfs", "localfs": {{ "dir": "{}" }} }},
+  "cache": {{ "type": "blobcache", "compressed": false, "validate": false, "filecache": {{ "work_dir": "{}" }} }},
+  "rafs": {{ "mode": "direct", "validate": false, "enable_xattr": true }},
+  "agentvfs": {{ "store": "{}", "branch": "main", "block": {{ "images_dir": "{}", "upper_mb": {}, "lazy_build": true }} }}
+}}"#,
+        f.blobs.display(),
+        cache.display(),
+        store.display(),
+        images.display(),
+        upper_mb
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
 /// `.copy-*` staging files under a dir (a missing dir counts 0 — the
 /// capture root's uppers/ always exists once mounted, so leniency hides
 /// nothing here).
@@ -2653,4 +2679,177 @@ fn build_debounce_ensure_image_immediate() {
         "the on-demand path must never wait out the debounce window ({} ms)",
         took.as_millis()
     );
+}
+
+// ---------------------------------------------------------------------------
+// p61: lazy build (default off; knob-off identity is the existing builder
+// suite above, unweakened — the eager per-commit kick is exactly what it
+// exercises)
+// ---------------------------------------------------------------------------
+
+/// Count images_dir entries whose name starts with `prefix` (the builder's
+/// async-path observables: `base-` images, `.staging-` dirs, `.build-`
+/// in-flight images).
+fn count_prefixed(images: &Path, prefix: &str) -> usize {
+    std::fs::read_dir(images)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Lazy = no async builds: with the knob on, a commit sequence that today
+/// kicks the builder on every land produces NO async artifact — no
+/// `base-<hex>.img`, no `.staging-*`/`.build-*` residue — while the
+/// committed root/tree is byte-identical to a knob-off run (laziness never
+/// touches content; CAS is the truth, images are derived).
+#[test]
+fn build_lazy_knob_on_no_async_builds() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at_lazy(&store, &tmp.path().join("cache"), &images, 64);
+
+    // Two commits over the battery upper (the dig rhythm: a checkpoint and
+    // its follow-up land — each returns through finish_checkpoint, today a
+    // kick site; the second commit re-harvests the same upper idempotently,
+    // landing the SAME root).
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = fs.checkpoint_handle().commit().expect("commit 1");
+    let o2 = fs.checkpoint_handle().commit().expect("commit 2");
+    assert_eq!(o1.root, o2.root, "the idempotent re-commit lands the same root");
+    let root_hex = hash_to_hex(&o1.root);
+
+    // Grace window: a kick that slipped through would be taken by the
+    // worker immediately (debounce 0) and its `.staging-<hex>` would appear
+    // within milliseconds — half a second makes the absence observably
+    // meaningful, not just vacuously true.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        count_prefixed(&images, "base-"),
+        0,
+        "lazy: no async build may produce a base image"
+    );
+    assert_eq!(
+        count_prefixed(&images, ".staging-"),
+        0,
+        "lazy: no async build staging residue"
+    );
+    assert_eq!(
+        count_prefixed(&images, ".build-"),
+        0,
+        "lazy: no in-flight async build image"
+    );
+    // The state triple's upper leg still landed (the knob suppresses only
+    // the build kick, never the triple naming).
+    assert!(
+        images
+            .join("uppers")
+            .join(format!("upper-{root_hex}.img"))
+            .exists(),
+        "the triple's upper leg is still named by the root"
+    );
+
+    // Knob-off identity: the same upper content through the plain mount
+    // lands the SAME root and committed tree — laziness never touches
+    // content.
+    let store2 = tmp.path().join("store2");
+    let images2 = tmp.path().join("images2");
+    std::fs::create_dir_all(&images2).expect("mkdir images2");
+    let fs2 = mount_at(&store2, &tmp.path().join("cache2"), Some((&images2, 64)));
+    let (staging2, fixups2) = battery_upper_staging();
+    build_upper_image(staging2.path(), &fixups2, &images2);
+    let o_knob_off = fs2.checkpoint_handle().commit().expect("commit (knob off)");
+    assert_eq!(
+        o1.root, o_knob_off.root,
+        "lazy must not change the committed root"
+    );
+    assert_eq!(committed(&store, "main"), committed(&store2, "main"));
+}
+
+/// On-demand intact: with the knob on, the synchronous consumer path
+/// (`block_ensure_image` → `build_one`) still builds — built=true proves no
+/// async build won the race — and the image is consumable (the debugfs
+/// content oracle, the builder_roundtrip_oracle shapes) with no staging
+/// residue; a second ensure reuses the content-keyed artifact (built=false,
+/// the fork/restore naming the root pays the build exactly once).
+#[test]
+fn build_lazy_knob_ensure_image_on_demand() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at_lazy(&store, &tmp.path().join("cache"), &images, 64);
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o = fs.checkpoint_handle().commit().expect("commit");
+    let root_hex = hash_to_hex(&o.root);
+    assert!(
+        !images.join(format!("base-{root_hex}.img")).exists(),
+        "precondition: the suppressed kick produced nothing"
+    );
+
+    // The consumer names the root — the synchronous build is the standing
+    // floor, paid explicitly here.
+    let t0 = Instant::now();
+    let rep = fs
+        .block_ensure_image(&o.root, false)
+        .expect("ensure_image (lazy mount)");
+    let took = t0.elapsed();
+    let img = images.join(format!("base-{root_hex}.img"));
+    assert!(
+        rep.build.built,
+        "the on-demand path built (no async build raced it): {rep:?}"
+    );
+    assert!(
+        img.exists(),
+        "the image is there the moment ensure returns"
+    );
+    assert!(
+        took < Duration::from_secs(60),
+        "the synchronous build completes in test time ({} ms)",
+        took.as_millis()
+    );
+    assert!(
+        !images.join(format!(".staging-{root_hex}")).exists(),
+        "no staging residue after the on-demand build"
+    );
+    // Consumable: the image's content answers the debugfs oracle.
+    let dumped = tmp.path().join("lazy-f1.dump");
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("dump /newdir/f1 {}", dumped.display()))
+        .arg(&img)
+        .output()
+        .expect("debugfs dump");
+    assert!(
+        out.status.success(),
+        "dump: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&dumped).expect("read dump"),
+        b"p25 f1 content\n",
+        "the on-demand build's image is byte-faithful"
+    );
+
+    // Reuse: the content key is present — a fork/restore naming the same
+    // root again pays nothing.
+    let rep2 = fs
+        .block_ensure_image(&o.root, false)
+        .expect("ensure_image (reuse)");
+    assert!(!rep2.build.built, "the second ensure reuses: {rep2:?}");
+    assert_eq!(rep2.build.image, img.display().to_string());
 }

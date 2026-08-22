@@ -10,9 +10,13 @@
   but the sizing premise is false: the live ck→rb gap is 3.76–6.32 s, not
   ~2 s, so the hold expires pre-rollback and the ck's own build still spans
   it; a ≥6.5 s window pushes storms into the next burst and prices a
-  mid-hold fork at a full 6.3–10.1 s sync build — §4ao); only p60c (the
-  durability-contract change) remains, and it still needs explicit owner
-  sign-off
+  mid-hold fork at a full 6.3–10.1 s sync build — §4ao); **resolved
+  2026-08-22 by p61 (`lazy_build`, opt-in) instead of p60c**: suppressing
+  the speculative builder kick removed the storm at the source — the armed
+  gate v3 (live + capture_dir + lazy) PASSED c46 in both runs (med 455/534
+  vs 900, max 652/629 vs 1100; §4ap, gate24 STAMPED #7); p60c (the
+  durability-contract change) is shelved unless eager fork-readiness must
+  coexist with live capture on the block arm
 - Inputs: baselines-config §4ak (p58), §4al (p59 mechanism + capture_dir),
   §4am (p59-v2 double failure); gate24 header STAMPED #4–#6; p59c/p59d
   injected-backlog reports (`/mnt/disk/agentstate/p59c-dig-report.md`,

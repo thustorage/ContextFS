@@ -44,6 +44,14 @@
 //! `ensure_image` rebuilds on demand). The hold rides the speculative kick
 //! path ONLY: `build_one` (the synchronous consumer) never debounces.
 //!
+//! Phase 61 (lazy build, default-off `lazy_build` knob): the speculative
+//! kick itself is suppressed at its one site (`finish_checkpoint`) — no
+//! async build ever starts, the worker stays parked, and a fork/restore
+//! naming the root pays the synchronous `build_one` explicitly. Correctness
+//! is untouched by construction: builds were always speculative (CAS is the
+//! truth, images are derived), and `build_debounce_ms` is moot here (no
+//! kicks ⇒ nothing to hold). Each suppressed kick debug-logs.
+//!
 //! Phase 57 (async harvest, default-off adapter knob): the checkpoint
 //! harvest splits at the freeze point. `capture_upper` (in-verb, inside
 //! the adapter's pause+freeze window) takes only the durable sparse copy —
@@ -510,6 +518,14 @@ impl BlockShared {
     /// on the images_dir device BEFORE this returns, then unlinks the
     /// tmpfs staging (best effort: a leftover is swept at the next
     /// restart).
+    ///
+    /// p61 lazy build: the kick (this is the daemon's only speculative-kick
+    /// site — every commit/land tail funnels here) is suppressed when the
+    /// knob is on; the triple's upper leg still lands durably above, CAS is
+    /// still the truth, and the synchronous `ensure_image`/`build_one`
+    /// consumer path still builds on demand. One DEBUG line per suppressed
+    /// kick is the observability; `build_debounce_ms` is moot (no kick ⇒
+    /// nothing to hold).
     pub(crate) fn finish_checkpoint(&self, root: &Hash) -> io::Result<()> {
         let hex = hash_to_hex(root);
         let pending = self
@@ -531,7 +547,14 @@ impl BlockShared {
                 fsync_dir(&uppers)?;
             }
         }
-        self.builder.kick(*root);
+        if self.cfg.lazy_build {
+            log::debug!(
+                "agentvfs block: lazy_build suppressed the speculative build \
+                 kick for {hex} (ensure_image builds on demand)"
+            );
+        } else {
+            self.builder.kick(*root);
+        }
         Ok(())
     }
 

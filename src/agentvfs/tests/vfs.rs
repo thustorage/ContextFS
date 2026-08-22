@@ -546,6 +546,22 @@ fn block_build_debounce_serde_defaults_and_explicit() {
     assert_eq!(doc.agentvfs.block.expect("block").build_debounce_ms, 2000);
 }
 
+/// p61: the block `lazy_build` knob parses explicitly and defaults to
+/// false — knob-off is today's eager per-commit builder kick,
+/// byte-identical.
+#[test]
+fn block_lazy_build_serde_defaults_and_explicit() {
+    let base = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64 } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(base).expect("block without lazy_build");
+    let b = doc.agentvfs.block.expect("block");
+    assert_eq!(b.images_dir, "/i");
+    assert_eq!(b.upper_mb, 64);
+    assert!(!b.lazy_build, "default: the knob is off");
+    let explicit = r#"{ "agentvfs": { "store": "/s", "block": { "images_dir": "/i", "upper_mb": 64, "lazy_build": true } } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(explicit).expect("explicit lazy_build");
+    assert!(doc.agentvfs.block.expect("block").lazy_build);
+}
+
 #[test]
 fn new_rejects_bad_timeouts() {
     let tmp = tempfile::tempdir().unwrap();

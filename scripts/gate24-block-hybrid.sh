@@ -171,6 +171,31 @@ RB_MAX_BUDGET_MS=1100
 # land residual still breaches; p60 (async copy-back = durability-
 # contract change, and/or builder-side storm reduction) is the blocking
 # spec. Budgets untouched (900/1100), never a numeric bump.
+# ARMED v3 PASS STAMPED (2026-08-22, p61; house rule: never retconned):
+# with ALL THREE knobs armed (AGENTVFS_FC_LIVE=1 + AGENTVFS_FC_CAPTURE_DIR
+# + AGENTVFS_FC_LAZY_BUILD=1 — the async builder kick suppressed: zero
+# build windows, zero overlap) the gate PASSED c46 in BOTH runs under
+# watch-certified windows — v3-1 (/mnt/disk/agentstate/
+# gate24-p61-liveon-v3-1): walls [652, 435, 455], med 455 (0.51x), max
+# 652 (0.59x); v3-2b (gate24-p61-liveon-v3-2b): walls [629, 505, 534],
+# med 534 (0.59x), max 629 (0.57x); all 5 verdict cells GATE24_PASS x2.
+# Land residual collapsed 5-9x (224-375 ms vs v2's 675-2651); rollbacks
+# stayed flat INSIDE the v1/v2 inflation regime (Dirty 1.2-1.5 GiB,
+# io.some 13-21 at the instants, 1 Hz sampler) — the storm source was the
+# builder, full stop. Fastest live-ON configuration ever recorded: net
+# wall 1010/1048 s (vs ~1200 stock control, 1095 liveon-v1, 1150/1416
+# v2); c46-on checkpoint medians 2.7-5.5x quieter than v2 (2220/3225 vs
+# 6114/8602). The priced trade: every block-arm dig pays ONE synchronous
+# ensure_image build at prepare (6.8-15.6 s) and a fork to an unbuilt
+# root pays a full sync build; c5-on walls unmoved vs v2 (70.7/76.4 vs
+# 70.2/77.9 — the sync prepare is off the fork-verb path). The first
+# v3-2 run died ENOSPC (infrastructure, recorded, re-run as v3-2b).
+# GATE-SCRIPT DEFECT FIXED THIS STAMP: cell 7's async-built grep aborted
+# under set -euo pipefail when lazy mode yielded zero matches — the
+# verdict print AND the sandbox sweep were skipped (that skip ENOSPC'd
+# v3-2). Budgets untouched (900/1100); the p58 flip criteria's gate leg
+# is SATISFIED on evidence; remaining legs per the protocol: the consumer
+# sweep (gate25/p27 under the armed config) and owner approval.
 #
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p
@@ -573,7 +598,11 @@ echo "== cell 7: store-bytes + build accounting $(date +%T)" | tee -a "$SUM"
   echo "cell7 block build walls:"
   grep -h '"wall_ms"' "$OUT"/c2-on-*/fsdig8__pytest-5631.agentvfs-fc.linear/run/block-prepare.json 2>/dev/null | sed 's/^/  c2 prepare /'
   grep -h '"wall_ms"' "$OUT"/c3-on-*/fsdig8wr__pytest-5631.agentvfs-fc.linear/run/block-prepare.json 2>/dev/null | sed 's/^/  c3 prepare /'
-  grep -h 'agentvfs block: built' "$OUT"/c2-on-*/fsdig8__pytest-5631.agentvfs-fc.linear/run/nydusd.log 2>/dev/null | sed 's/^/  c2 async /'
+  grep -h 'agentvfs block: built' "$OUT"/c2-on-*/fsdig8__pytest-5631.agentvfs-fc.linear/run/nydusd.log 2>/dev/null | sed 's/^/  c2 async /' || true
+  # ^ zero matches under AGENTVFS_FC_LAZY_BUILD=1 (p61: the async kick is
+  # suppressed) — without `|| true` the empty grep aborts the script under
+  # set -euo pipefail and the verdict print + sandbox sweep below are
+  # skipped (the p61-v3-2 ENOSPC defect, §4ap).
   for i in 1 2 3; do verb_walls "$OUT/c2-on-$i/fsdig8__pytest-5631.agentvfs-fc.linear" "c2-on-$i"; verb_walls "$OUT/c2-off-$i/fsdig8__pytest-5631.agentvfs-fc.linear" "c2-off-$i"; done
 } | tee -a "$SUM" "$OUT/cell7.log"
 rok "cell7_accounting (recorded)"

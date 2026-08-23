@@ -262,6 +262,10 @@ RB_MAX_BUDGET_MS=1100
 #
 # Usage: OUT=<dir> bash scripts/gate24-block-hybrid.sh
 # Host must be otherwise idle; no leftover firecracker/nydusd/memsnap.
+# p62: a 1 Hz Dirty/Writeback//proc/pressure/io sampler rides every run
+# ($OUT/sampler.log; GATE24_SAMPLER=0 disables) — the p59c harness pattern
+# folded into the driver, closing the 15 s watch-cadence gap the p59-v2/v3
+# evidence had to close by hand.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -282,6 +286,20 @@ rbad() { echo "GATE24_FAIL $1" | tee -a "$SUM"; FAIL_N=$((FAIL_N + 1)); }
 if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null || pgrep -x memsnap >/dev/null; then
   echo "leftover firecracker/nydusd/memsnap processes — kill them first" >&2
   exit 1
+fi
+
+# p62: the 1 Hz sampler (the p59c harness pattern, folded in) — Dirty +
+# Writeback from /proc/meminfo and /proc/pressure/io, one sample per
+# second for the whole gate, so every run carries its own exposure-law
+# evidence. Stopped by the EXIT trap; GATE24_SAMPLER=0 disables.
+SAMPLER_PID=
+if [ "${GATE24_SAMPLER:-1}" != "0" ]; then
+  ( while sleep 1; do
+      { date +%H:%M:%S; grep -E '^(Dirty|Writeback):' /proc/meminfo;
+        cat /proc/pressure/io; echo; } >> "$OUT/sampler.log" 2>/dev/null
+    done ) &
+  SAMPLER_PID=$!
+  trap 'kill "$SAMPLER_PID" 2>/dev/null || true' EXIT
 fi
 [ -f "$FIX/irfs-block-overlay.cpio.gz" ] || bash "$ROOT/benchmarks/agent-state/block-overlay-initrd.sh" > "$OUT/initrd.log" 2>&1
 [ "$ROOT/benchmarks/agent-state/block-overlay-initrd.sh" -nt "$FIX/irfs-block-overlay.cpio.gz" ] \

@@ -211,7 +211,11 @@ pub struct BlockConfig {
     /// survives daemon restart — the restart sweep still applies; dies on
     /// host reboot — the same class as the paused VM whose upper it
     /// snapshots). Default absent = today's on-device layout,
-    /// byte-identical.
+    /// byte-identical — the harness adapter has sent it by DEFAULT since
+    /// the p62 armed-bundle flip (§4ar); the daemon default stays off,
+    /// and the p62 capacity guard (image_builder prepare_capture_root)
+    /// falls back to the on-device layout, loudly, when the capture fs
+    /// is unusable or holds < 2x the upper.
     #[serde(default)]
     pub capture_dir: Option<String>,
     /// p60a: opt-in writeback pacing for the per-commit async image

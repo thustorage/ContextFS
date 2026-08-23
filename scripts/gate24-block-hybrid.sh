@@ -196,6 +196,42 @@ RB_MAX_BUDGET_MS=1100
 # v3-2). Budgets untouched (900/1100); the p58 flip criteria's gate leg
 # is SATISFIED on evidence; remaining legs per the protocol: the consumer
 # sweep (gate25/p27 under the armed config) and owner approval.
+# DEFAULT-FLIP CERTIFICATION STAMPED #8 (2026-08-23, p62; the tripwire is
+# frozen PRE-RUN; house rule: never retconned): the owner approved the
+# armed-bundle flip (option A) — AGENTVFS_FC_LIVE, AGENTVFS_FC_LAZY_BUILD,
+# and AGENTVFS_FC_CAPTURE_DIR=/dev/shm/agentvfs-capture all default ON
+# (adapter-side defaults; the daemon's serde defaults are untouched) with
+# the new p62 daemon capacity guard (capture fs unusable or < 2x upper =>
+# loud on-device fallback, never a mount failure). The certification cell:
+# this gate with ZERO knob env — the default posture IS the armed posture
+# — x2 consecutive, watch-certified windows. TRIPWIRE (frozen pre-run):
+# c46-on breach = med > 900 or max > 1100 (the standing frozen budgets;
+# never a numeric bump); early warning = any rollback wall > 800 (the
+# armed v3 distribution was {435,455,505,534,629,652}, med-of-runs
+# 455/534, land residual now 224-375 ms); a breach triggers the same-hour
+# dedicated-dig protocol, never a budget change. Expectation: identical
+# to the armed v3 modulo noise — the defaults ARE the v3 config.
+# RESULTS (2026-08-23, post-run, never retconned): CERTIFIED x2 — both
+# zero-env runs GATE24_VERDICT: PASS (RC=0, all 6 cells GATE24_PASS).
+# v1 (/mnt/disk/agentstate/gate24-p62-default-v1, net wall 914 s):
+# c46-on walls [453,468,351] med 453 (0.50x), max 468 (0.43x); v2
+# (gate24-p62-default-v2, 939 s): [492,387,308] med 387 (0.43x), max
+# 492 (0.45x). No tripwire touch; no early-warning wall (max observed
+# 492 vs the 800 line). Defaults verified in-gate: block cfg.json
+# capture_dir=/dev/shm/agentvfs-capture + lazy_build:true; live:true /
+# dump_us:0 on every block checkpoint; zero `built` lines in every
+# on-arm nydusd.log; drain gates clean x6 (viol=0, open_rewound_n=0).
+# The capacity guard never fired (zero fallback WARNs; /dev/shm 31G).
+# Rollback instants: Dirty 1.05-1.20 GiB, io.some 1.1-10.8 (1 Hz
+# sampler) — flat inside the pre-flip inflation regime, matching the
+# armed v3; the c46-window extremes (Dirty 5.3-5.4 GiB, io.some 14-21)
+# are gate-self I/O with NO builder (lazy). c46-on cell walls 67.0/69.6
+# s vs c46-off fs-arm 102.7/106.0 s; cell2 block median 7.04 s (bar
+# 10). Net walls 914/939 s — faster than the armed v3 (1010/1048) and
+# the p58 stock control (~1200 s): the flipped default is the fastest
+# configuration ever recorded through this gate. /dev/shm/agentvfs-
+# capture residue 2.3 MiB across 32 pid dirs for both runs (swept
+# post-run; the restart-sweep + reboot lifetime stands).
 #
 # Cells (pre-registered):
 #   1. harvest-fidelity oracle: the shipped Phase 25 tests (cargo test -p

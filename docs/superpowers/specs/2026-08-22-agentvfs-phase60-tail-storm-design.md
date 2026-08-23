@@ -14,9 +14,16 @@
   2026-08-22 by p61 (`lazy_build`, opt-in) instead of p60c**: suppressing
   the speculative builder kick removed the storm at the source — the armed
   gate v3 (live + capture_dir + lazy) PASSED c46 in both runs (med 455/534
-  vs 900, max 652/629 vs 1100; §4ap, gate24 STAMPED #7); p60c (the
+  vs 900, max 652/629 vs 1100; §4ap, gate24 STAMPED #7); the consumer
+  sweep is GREEN 2026-08-22 (§4aq: gate25 + p27 armed PASS, zero `built`
+  lines, the sync mint intact) — the flip's only remaining leg is owner
+  approval; p60c (the
   durability-contract change) is shelved unless eager fork-readiness must
-  coexist with live capture on the block arm
+  coexist with live capture on the block arm. **The flip LANDED
+  2026-08-23 as p62** (owner-approved option A: the triple is the
+  block-arm DEFAULT, adapter-side, + the p62 capacity guard; zero-env
+  certification PASS ×2 — c46 med 453/387, max 468/492, net 914/939 s,
+  the fastest ever through gate24; §4ar, gate24 STAMPED #8)
 - Inputs: baselines-config §4ak (p58), §4al (p59 mechanism + capture_dir),
   §4am (p59-v2 double failure); gate24 header STAMPED #4–#6; p59c/p59d
   injected-backlog reports (`/mnt/disk/agentstate/p59c-dig-report.md`,

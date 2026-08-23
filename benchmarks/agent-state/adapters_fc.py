@@ -28,16 +28,17 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 prepare baseline, the first checkpoint on a given VM
                 process is Full + a parentless split, raw mem kept (a
                 Diff mem file cannot be File-loaded).
-                Metric fields (FILE mode — block-arm default since the
-                p53 resolution; fs-arm AGENTVFS_FC_LIVE=0):
+                Metric fields (FILE mode — the AGENTVFS_FC_LIVE=0
+                opt-out on either arm since the p62 flip, §4ar):
                 latency_us = the FC snapshot create call; dump_us = the
                 split (O(dirty) when incremental); fs_us = the pause;
                 snap_type + diff_pages (SEEK_DATA extents of the Diff mem
                 file) record the mode.
                 AGENTVFS_FC_LIVE — the live split, DEFAULT ON on the fs
-                arm since §4af (p46/p47/p49; block arm default OFF since
-                the p53 resolution, same entry — =1 opts in, =0 opts out
-                to the file path above). The RAM leg of every verb-path
+                arm since §4af (p46/p47/p49) and on the block arm since
+                the p62 armed-bundle flip (§4ar — the gate-certified
+                posture: c46 PASS ×2, consumer sweep green; =0 opts out
+                to the file path above on either arm). The RAM leg of every verb-path
                 checkpoint becomes:
                 the adapter (ancestor of both FC and memsnap — the only
                 role yama ptrace_scope=1 permits) pidfd_open+pidfd_getfd's
@@ -394,8 +395,16 @@ class FcAgentvfsAdapter:
         # images_dir device. The daemon pid-namespaces a per-run subdir
         # under it (safe to share across fork-child daemons) and copies the
         # state-triple upper leg back on-device (EXDEV fallback). Default
-        # OFF (unset) = today's on-device layout.
-        return os.environ.get("AGENTVFS_FC_CAPTURE_DIR") or None
+        # /dev/shm/agentvfs-capture since the p62 armed-bundle flip (§4ar);
+        # ="" / =0 / =off opt out to the on-device layout, and the daemon's
+        # p62 capacity guard falls back on-device (loudly, never failing
+        # the mount) when the capture fs can't hold 2x the upper.
+        v = os.environ.get("AGENTVFS_FC_CAPTURE_DIR")
+        if v is None:
+            return "/dev/shm/agentvfs-capture"
+        if v.strip().lower() in ("", "0", "false", "off", "none"):
+            return None
+        return v
 
     @staticmethod
     def _build_pacer():
@@ -426,7 +435,7 @@ class FcAgentvfsAdapter:
 
     @staticmethod
     def _lazy_build():
-        # p61 lazy build (AGENTVFS_FC_LAZY_BUILD=1): suppress the daemon's
+        # p61 lazy build (AGENTVFS_FC_LAZY_BUILD): suppress the daemon's
         # per-commit async image-builder kicks entirely — the speculative
         # builds are the gate's writeback storm (pacing and debounce both
         # MEASURED OUT, §4an/§4ao), and only a fork/restore naming the root
@@ -435,9 +444,10 @@ class FcAgentvfsAdapter:
         # nydusd.log); the fork path pays the synchronous ensure_image
         # build (6.3–10.1 s measured) explicitly. Moot combination with
         # AGENTVFS_FC_BUILD_DEBOUNCE_MS: no kicks, nothing to hold. Default
-        # OFF (unset) = today's eager per-commit builder.
+        # ON since the p62 armed-bundle flip (§4ar — the gate-certified
+        # posture); =0 opts back into the eager per-commit builder.
         v = os.environ.get("AGENTVFS_FC_LAZY_BUILD")
-        return v is not None and v not in ("0", "false", "off")
+        return v is None or v not in ("0", "false", "off")
 
     @staticmethod
     def _request_queues():
@@ -541,15 +551,20 @@ class FcAgentvfsAdapter:
                          # sandbox), stable across rollback respawns; fork
                          # children get their own (written inline in _fork).
                          # p59c: AGENTVFS_FC_CAPTURE_DIR relocates the
-                         # harvest copy + scratch when set (default off).
+                         # harvest copy + scratch (default
+                         # /dev/shm/agentvfs-capture since the p62 flip,
+                         # §4ar; =off opts out; the daemon's p62 capacity
+                         # guard falls back on-device when the fs can't
+                         # hold 2x the upper).
                          # p60a: AGENTVFS_FC_BUILD_PACER paces the
                          # builder's writeback when set (default off).
                          # p60b: AGENTVFS_FC_BUILD_DEBOUNCE_MS holds
                          # speculative build kicks for a quiesce window
                          # when nonzero (default off).
                          # p61: AGENTVFS_FC_LAZY_BUILD suppresses the
-                         # speculative build kicks entirely when set
-                         # (default off; debounce is moot under it —
+                         # speculative build kicks entirely (default ON
+                         # since the p62 flip, §4ar; =0 re-arms the eager
+                         # builder; debounce is moot under it —
                          # ensure_image builds on demand).
                          **({"block": {"images_dir": str(self.sandbox / "images"),
                                        "upper_mb": self._block_upper_mb(),
@@ -1174,22 +1189,23 @@ class FcAgentvfsAdapter:
     def _live():
         """Live split (p46/p47): RAM-bearing checkpoints split straight
         from the paused FC process's guest_mem memfd — no mem file is
-        written or read. Default ON on the fs arm since §4af; default
-        OFF on the BLOCK arm since the p53 resolution (same entry): live
-        made c46's in-gate rollback walls fail three verification runs
-        (p50/p51/p53, all stamped verbatim in gate24's header) with five
-        mechanism hypotheses falsified — so the block arm rides the
-        stock file path unless AGENTVFS_FC_LIVE=1 opts back in (the
-        posture p47's block-arm A/B measured 2.23-2.59x under); =0 opts
-        out to the stock path exactly on either arm. Requires the
-        patched vendored FC (state-only snapshots); an unpatched binary
-        dies loudly at the first checkpoint (intended: the default
-        surfaces it immediately)."""
+        written or read. Default ON on the fs arm since §4af; default ON
+        on the BLOCK arm since the p62 armed-bundle flip (§4ar): the
+        bundle (live + capture_dir + lazy_build) passed gate24 c46 twice
+        on evidence (med 455/534 vs the frozen 900, max 652/629 vs 1100;
+        net wall 1010/1048 s — the fastest live-ON ever recorded) with
+        the consumer sweep green (gate25/p27 armed PASS, §4aq) — closing
+        the p53 resolution's veto (its three failed live-default runs and
+        five falsified mechanisms stay stamped verbatim in gate24's
+        header, never retconned). =0 opts out to the stock file path
+        exactly on either arm. Requires the patched vendored FC
+        (state-only snapshots); an unpatched binary dies loudly at the
+        first checkpoint (intended: the default surfaces it
+        immediately)."""
         v = os.environ.get("AGENTVFS_FC_LIVE")
         if v is not None:
             return v not in ("0", "false", "off")
-        b = os.environ.get("AGENTVFS_FC_BLOCK")
-        return b is None or b in ("0", "false", "off")
+        return True
 
     @staticmethod
     def _live_fadv():

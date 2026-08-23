@@ -196,6 +196,41 @@ pub struct CaptureReceipt {
 
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// p62 capacity-guard decision (unit-tested): is `avail_bytes` of
+/// capture-filesystem headroom enough for this daemon's capture set? The
+/// set peaks at one upper-sized staging copy plus harvest scratch; 2x the
+/// upper covers one concurrent fork child's own pid-namespaced copy on a
+/// SHARED capture filesystem (typically /dev/shm).
+fn capture_headroom_ok(avail_bytes: u64, upper_bytes: u64) -> bool {
+    avail_bytes >= upper_bytes.saturating_mul(2)
+}
+
+/// p62: create the per-run capture root and verify the capture
+/// filesystem's headroom before it is trusted with the capture set. Any
+/// failure (uncreatable root, unstatable fs, headroom under the floor)
+/// is the caller's signal to fall back to the on-device layout — with
+/// capture_dir a harness default since the armed-bundle flip (§4ar), a
+/// bad capture fs must never fail the mount.
+fn prepare_capture_root(root: &Path, upper_mb: u64) -> io::Result<()> {
+    for d in ["uppers", ".harvest-work"] {
+        std::fs::create_dir_all(root.join(d))?;
+    }
+    let c_path = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let avail = st.f_bavail.saturating_mul(st.f_frsize);
+    let upper_bytes = upper_mb.saturating_mul(1024 * 1024);
+    if !capture_headroom_ok(avail, upper_bytes) {
+        return Err(io::Error::other(format!(
+            "capture fs headroom {avail} B < 2x upper {upper_bytes} B"
+        )));
+    }
+    Ok(())
+}
+
 impl BlockShared {
     pub(crate) fn new(
         mount_cfg: &AgentVfsMountConfig,
@@ -224,12 +259,22 @@ impl BlockShared {
         let capture_root = cfg
             .capture_dir
             .as_ref()
-            .map(|c| Path::new(c).join(format!("agentvfs-{}", std::process::id())));
-        if let Some(root) = &capture_root {
-            for d in ["uppers", ".harvest-work"] {
-                std::fs::create_dir_all(root.join(d))?;
-            }
-        }
+            .map(|c| Path::new(c).join(format!("agentvfs-{}", std::process::id())))
+            .and_then(|root| match prepare_capture_root(&root, cfg.upper_mb) {
+                Ok(()) => Some(root),
+                Err(e) => {
+                    // p62 capacity guard: capture_dir is the harness DEFAULT
+                    // since the armed-bundle flip (§4ar), so an unusable or
+                    // undersized capture filesystem must never fail the
+                    // mount — fall back to the on-device layout, loudly.
+                    log::warn!(
+                        "agentvfs block: capture root {} unusable ({e}); \
+                         falling back to the on-device layout",
+                        root.display()
+                    );
+                    None
+                }
+            });
         // Phase 57 crash drill: an unlanded capture must be detectable and
         // loudly discarded at restart. A `.copy-*` left behind by a dead
         // daemon cannot be landed by its successor (the CAS land needs the
@@ -1582,4 +1627,44 @@ fn fix_ownership(img: &Path, walk: &WalkStats) -> io::Result<u64> {
         ));
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_headroom_boundary() {
+        let upper = 512 * 1024 * 1024u64;
+        assert!(!capture_headroom_ok(0, upper));
+        assert!(!capture_headroom_ok(2 * upper - 1, upper));
+        assert!(capture_headroom_ok(2 * upper, upper));
+        assert!(capture_headroom_ok(3 * upper, upper));
+        // saturating: 2x a huge upper pins the floor at u64::MAX, so any
+        // real avail still refuses (never wraps into a pass)
+        assert!(!capture_headroom_ok(u64::MAX - 1, u64::MAX / 2 + 1));
+        // a zero upper needs zero headroom (degenerate-true; upper_mb > 0
+        // is enforced at mount, so this case is unreachable in practice)
+        assert!(capture_headroom_ok(0, 0));
+    }
+
+    #[test]
+    fn prepare_capture_root_creates_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agentvfs-test");
+        prepare_capture_root(&root, 512).unwrap();
+        assert!(root.join("uppers").is_dir());
+        assert!(root.join(".harvest-work").is_dir());
+    }
+
+    #[test]
+    fn prepare_capture_root_uncreatable_is_err() {
+        // a root under a regular FILE can never be created — the guard's
+        // Err is what flips the daemon to the on-device fallback (never
+        // a mount failure).
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("a-file");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(prepare_capture_root(&f.join("sub"), 512).is_err());
+    }
 }

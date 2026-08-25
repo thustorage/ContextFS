@@ -43,12 +43,40 @@
 //! mincore_bitmap). The adapter (an ancestor of both Firecracker and
 //! memsnap, the only role yama ptrace_scope=1 permits) brokers the fd
 //! with pidfd_open/pidfd_getfd and passes it down, so no Diff mem file
-//! is ever written to disk.
+//! is ever written to disk. On the hash-pool path the feed is
+//! zero-copy (p64): the mappings stay up for the whole split, the walk
+//! sends one slot reference per present page, and the hashers read and
+//! hash the bytes in place — only dedup misses are ever copied.
+//!
+//! The dirty-bitmap contract (split_firecracker_live_dirty, the TRACK
+//! arm): the present set may come from the vendored FC's
+//! GET /vm/guest-dirty-log instead of mincore. The contract the bitmap
+//! must uphold: it names a SUPERSET of the pages whose content changed
+//! since the parent snapshot — and KVM's log does NOT, by itself,
+//! guarantee that on this stack: it records only writes that faulted
+//! through the guest's write-protected NPT/EPT (vCPU stores). Pages the
+//! HOST writes into guest RAM on the guest's behalf — a vhost-user/DAX
+//! backend (nydusd) copying file data through its own mapping of the
+//! same memfd, or vring used-ring updates — never fault and never enter
+//! the log, while mincore DOES see them (the page cache holds them).
+//! Measured (2026-08-25, dc-pytest-reset-t1): a dirty-restricted live
+//! split restores a VM whose first post-restore virtio-fs operation
+//! deadlocks on a stale page — the reset cell wedges; the mincore split
+//! under the same tracking config passes. So a bitmap-driven split is
+//! ONLY sound when every host-side writer is covered by some other dirty
+//! source (e.g. FC's DAX-window log unioned in), or when the lineage
+//! never restores. A superset IS always content-correct (a clean page
+//! named dirty just re-hashes into the chunk it already dedups to); a
+//! bitmap MISSING a changed page silently inherits a stale chunk — the
+//! observed failure mode — so the parse rejects anything not shaped
+//! exactly like the API's output, and callers must not assume the log
+//! alone is sufficient.
 
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
@@ -312,14 +340,16 @@ pub fn split_firecracker_incremental(
     )
 }
 
-/// The shared body of the present-page splits (the incremental file walk
-/// and the p46 live memfd walk): everything but the page source —
-/// validation, parent-manifest inheritance, zero-chunk priming, the
-/// sequential/hash-pool hashing arms, the present-over-parent assembly,
+/// The shared body of the file-backed present-page splits (the full
+/// `--mem-file` walk and the incremental one): everything but the page
+/// source — validation, parent-manifest inheritance, zero-chunk priming,
+/// the sequential/hash-pool hashing arms, the present-over-parent assembly,
 /// and commit_split. `walk` reports every present page as (slot, bytes)
 /// in slot order and returns the present-slot set; absent slots inherit
 /// `parent`'s chunk (or the zero chunk with no parent — the full split's
-/// hole read).
+/// hole read). The live (memfd) split has its own sibling of this body,
+/// split_present_pages_live, whose pool arm feeds slot references instead
+/// of page bytes (the p64 zero-copy feed).
 fn split_present_pages(
     mem_size: u64,
     vmstate: &[u8],
@@ -411,6 +441,117 @@ fn split_present_pages(
     // (an all-zero present page the zero chunk — never the parent entry);
     // hole slots inherit the parent's chunk (or the zero chunk when there
     // is no parent, matching the full split's hole read).
+    let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
+    for (slot, is_present) in present.iter().enumerate() {
+        if *is_present {
+            page_hashes[slot] = walked[slot];
+        }
+    }
+    commit_split(store, mem_size, vmstate, fs_root, page_hashes)
+}
+
+/// The live (memfd) sibling of split_present_pages (p64): same validation,
+/// parent inheritance, zero-chunk priming, present-over-parent assembly and
+/// commit, but the page source is `pages` — the split's own RO mappings of
+/// the paused VM's guest RAM — and on the pool path NOTHING is copied per
+/// page: the feed sends one slot reference per present page, the hashers
+/// read and hash the bytes in place through the PageSource, and only dedup
+/// MISSES build a chunk body. The serial arm (hash_threads <= 1) stays the
+/// copy-per-page shape — it is the equivalence oracle the pool arm is
+/// measured against, and its per-page store round-trip is not the hot path.
+fn split_present_pages_live(
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+    pages: &Arc<LivePages>,
+    dirty: Option<Vec<bool>>,
+) -> Result<Hash> {
+    if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
+        return Err(CasError::InvalidInput(format!(
+            "mem file size {mem_size} is not a non-zero multiple of {PAGE_SIZE}"
+        )));
+    }
+    if vmstate.is_empty() {
+        return Err(CasError::InvalidInput("empty vmstate file".into()));
+    }
+
+    let parent_slots: Option<Vec<Hash>> = match parent {
+        None => None,
+        Some(ph) => {
+            let pm = decode_manifest(&store.read_record(MMAN_TAG, ph)?)?;
+            if pm.version != MANIFEST_VERSION_FC {
+                return Err(CasError::InvalidInput(
+                    "parent manifest is not a firecracker snapshot".into(),
+                ));
+            }
+            let parent_pages: u64 = pm.blocks.iter().map(|b| b.used_length / PAGE_SIZE).sum();
+            if pm.blocks.len() != 1 || parent_pages != mem_size / PAGE_SIZE {
+                return Err(CasError::InvalidInput(format!(
+                    "parent manifest page space ({parent_pages} pages) does not match this mem file's ({} pages)",
+                    mem_size / PAGE_SIZE
+                )));
+            }
+            Some(pm.blocks.into_iter().next().expect("len checked").page_hashes)
+        }
+    };
+
+    let zero = zero_chunk_hash();
+    store.write_record(CHUNK_TAG, &zero_chunk_body())?;
+
+    let page_count = (mem_size / PAGE_SIZE) as usize;
+    let present = match dirty {
+        // The contract: the bitmap's set bits are exactly the present set
+        // (see dirty_log_present_set — a superset of truly-dirty is all the
+        // contract needs; here it is KVM's own log, so it IS the dirty set).
+        Some(bitmap) => bitmap,
+        None => pages.present_set()?,
+    };
+    let walked: Vec<Hash> = if hash_threads <= 1 {
+        let mut walked = vec![zero; page_count];
+        for (slot, is_present) in present.iter().enumerate() {
+            if !is_present {
+                continue;
+            }
+            let page = pages.page_bytes(slot);
+            if page.iter().all(|b| *b == 0) {
+                walked[slot] = zero;
+            } else {
+                let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                body.extend_from_slice(page);
+                walked[slot] = store.write_record(CHUNK_TAG, &body)?;
+            }
+        }
+        walked
+    } else {
+        let source = Arc::clone(pages) as Arc<dyn crate::memsnap::PageSource>;
+        let ((), block_hashes) = crate::memsnap::hash_pool_live(hash_threads, store, source, |sink| {
+            let mut blk = BlockManifest {
+                name: FC_BLOCK_NAME.to_vec(),
+                used_length: mem_size,
+                page_hashes: Vec::new(),
+            };
+            sink.declare(&mut blk)?;
+            // As in the file splits: the blocks slice exists for the inline
+            // sink's in-place writes; the pool applies slots on the writer
+            // thread instead. The zero check lives in the hasher now — a
+            // zero page ships as a bare slot ref and collapses there.
+            let scratch: &mut [BlockManifest] = &mut [];
+            for (slot, is_present) in present.iter().enumerate() {
+                if *is_present {
+                    sink.page_ref(scratch, 0, slot)?;
+                }
+            }
+            Ok(())
+        })?;
+        if block_hashes.len() != 1 {
+            return Err(corrupt("hash pool: expected exactly one firecracker block"));
+        }
+        block_hashes.into_iter().next().expect("len checked")
+    };
+
     let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
     for (slot, is_present) in present.iter().enumerate() {
         if *is_present {
@@ -581,6 +722,13 @@ struct LiveMapping {
     len: usize,
 }
 
+// SAFETY: the mapping is PROT_READ MAP_SHARED — no thread can mutate
+// through it, and the VM is paused for the split's whole duration, so the
+// bytes it exposes are immutable while the hash pool reads them from any
+// thread. Otherwise a raw mmap address is a plain shared read-only buffer.
+unsafe impl Send for LiveMapping {}
+unsafe impl Sync for LiveMapping {}
+
 impl LiveMapping {
     fn map(memfd: &File, file_off: u64, len: u64) -> Result<LiveMapping> {
         let addr = unsafe {
@@ -614,9 +762,71 @@ impl Drop for LiveMapping {
     }
 }
 
+/// The live split's whole page space: every region's mapping held for the
+/// split's entire lifetime (NOT dropped per region as the walk goes) — the
+/// hash pool's hasher threads read pages straight out of these mappings
+/// (the p64 zero-copy feed: no per-page Vec on the hash path), which is
+/// sound because the VM is paused and the mappings are PROT_READ. `bases`
+/// is the cumulative per-region slot base (`bases[i]` = first slot of
+/// region i, `bases[len]` = total pages), so slot → page is the same
+/// cumulative-offset arithmetic the manifest's linear page space uses.
+struct LivePages {
+    maps: Vec<LiveMapping>,
+    bases: Vec<usize>,
+}
+
+impl LivePages {
+    fn map(memfd: &File, regions: &[LiveRegion]) -> Result<LivePages> {
+        let mut maps = Vec::with_capacity(regions.len());
+        let mut bases = Vec::with_capacity(regions.len() + 1);
+        bases.push(0);
+        for r in regions {
+            maps.push(LiveMapping::map(memfd, r.file_off, r.len)?);
+            bases.push(bases.last().expect("seeded") + (r.len / PAGE_SIZE) as usize);
+        }
+        Ok(LivePages { maps, bases })
+    }
+
+    /// One page's bytes, read in place from the mapping (no copy).
+    fn page_bytes(&self, slot: usize) -> &[u8] {
+        // bases is strictly increasing with bases[0] = 0: the last region
+        // whose base is <= slot owns the slot.
+        let r = self.bases.partition_point(|&b| b <= slot) - 1;
+        self.maps[r].page(((slot - self.bases[r]) as u64) * PAGE_SIZE)
+    }
+
+    /// The present (mincore-resident) slot set, one bool per page, taken
+    /// over LivePages' own mappings — the same page-cache view Firecracker's
+    /// Diff fallback consults. Computed once up front so both hashing arms
+    /// (and the pool's zero-copy feed) share one present set.
+    fn present_set(&self) -> Result<Vec<bool>> {
+        let mut present = vec![false; *self.bases.last().expect("regions")];
+        for (r, map) in self.maps.iter().enumerate() {
+            let n = self.bases[r + 1] - self.bases[r];
+            let mut vec = vec![0u8; n];
+            let res = unsafe { libc::mincore(map.addr.cast(), map.len, vec.as_mut_ptr()) };
+            if res != 0 {
+                return Err(CasError::Io(std::io::Error::last_os_error()));
+            }
+            for (i, resident) in vec.iter().enumerate() {
+                if resident & 1 != 0 {
+                    present[self.bases[r] + i] = true;
+                }
+            }
+        }
+        Ok(present)
+    }
+}
+
+impl crate::memsnap::PageSource for LivePages {
+    fn page(&self, slot: usize) -> &[u8] {
+        self.page_bytes(slot)
+    }
+}
+
 /// The per-region mincore residency vector (one byte per page, bit 0 =
 /// resident), via a private RO MAP_SHARED mapping of the memfd — the
-/// same page-cache view walk_live_pages takes the split's present set
+/// same page-cache view LivePages::present_set takes the split's present
 /// from. pub(crate) so the p56 pre-fault census (memsnap_prefault)
 /// computes the split's miss set with the IDENTICAL view: absent for the
 /// census and absent for the split can never drift apart.
@@ -631,52 +841,122 @@ pub(crate) fn mincore_region(memfd: &File, region: &LiveRegion) -> Result<Vec<u8
     Ok(vec)
 }
 
-/// Walk the present (mincore-resident) pages of the live memfd within
-/// `regions`, reading every present page and handing (slot, bytes) to
-/// `visit` in slot order; return the present-slot set. The RO mapping
-/// never writes, so the guest's memory content is untouched; a hole page
-/// (an unplugged slot, or one never materialized) reads as zero — same
-/// as the file walk's seek-holes. Each region's mapping is taken and
-/// dropped inside its own loop iteration — `visit` runs under the
-/// mapping's lifetime, never after it.
-fn walk_live_pages(
-    memfd: &File,
+// -- the dirty-bitmap contract: KVM's log as the present set --------------
+
+/// Parse the `GET /vm/guest-dirty-log` JSON body and map its set bits to
+/// the split's linear page space (the memfd/manifest space, which skips the
+/// MMIO32 hole the GPAs do not). The correspondence: the vendored FC builds
+/// guest RAM as ONE KVM slot per memfd region from the same arch region
+/// list (vstate/memory.rs `dram_from_mmap_region`), so the JSON's slots,
+/// sorted by GPA, pair with `regions` in memfd order — a pair whose sizes
+/// disagree is a loud error, never a guess. See the contract on
+/// split_firecracker_live_dirty.
+pub(crate) fn dirty_log_present_set(
+    body: &[u8],
     regions: &[LiveRegion],
-    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+    mem_size: u64,
 ) -> Result<Vec<bool>> {
-    let pages: usize = regions.iter().map(|r| (r.len / PAGE_SIZE) as usize).sum();
-    let mut present = vec![false; pages];
-    let mut slot_base = 0usize;
-    for region in regions {
-        let map = LiveMapping::map(memfd, region.file_off, region.len)?;
-        let n = (region.len / PAGE_SIZE) as usize;
-        let mut vec = vec![0u8; n];
-        let r = unsafe { libc::mincore(map.addr.cast(), map.len, vec.as_mut_ptr()) };
-        if r != 0 {
-            return Err(CasError::Io(std::io::Error::last_os_error()));
+    #[derive(serde::Deserialize)]
+    struct Slot {
+        slot_id: u32,
+        base_gpa: u64,
+        size: u64,
+        bitmap_hex: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Log {
+        slots: Vec<Slot>,
+        page_size: usize,
+    }
+
+    let log: Log = serde_json::from_slice(body).map_err(|e| {
+        CasError::InvalidInput(format!("dirty log: not the guest-dirty-log JSON: {e}"))
+    })?;
+    if log.page_size != PAGE_SIZE as usize {
+        return Err(CasError::InvalidInput(format!(
+            "dirty log: page_size {} is not {PAGE_SIZE}",
+            log.page_size
+        )));
+    }
+    let mut slots = log.slots;
+    slots.sort_by_key(|s| s.base_gpa);
+    if slots.len() != regions.len() {
+        return Err(CasError::InvalidInput(format!(
+            "dirty log: {} slots for {} guest-RAM regions — not the one-slot-per-region shape",
+            slots.len(),
+            regions.len()
+        )));
+    }
+
+    let mut present = vec![false; (mem_size / PAGE_SIZE) as usize];
+    let mut base = 0usize; // this region's first slot in the manifest's space
+    for (slot, region) in slots.iter().zip(regions) {
+        let slot_pages = (slot.size / PAGE_SIZE) as usize;
+        if slot.base_gpa % PAGE_SIZE != 0
+            || slot.size % PAGE_SIZE != 0
+            || slot.size != region.len
+        {
+            return Err(CasError::InvalidInput(format!(
+                "dirty log: slot {} GPA range [{:#x}, {:#x}) does not pair with the \
+                 {:#x}-byte guest-RAM region at memfd offset {:#x}",
+                slot.slot_id,
+                slot.base_gpa,
+                slot.base_gpa + slot.size,
+                region.len,
+                region.file_off
+            )));
         }
-        for (i, resident) in vec.iter().enumerate() {
-            if resident & 1 != 0 {
-                let slot = slot_base + i;
-                present[slot] = true;
-                visit(slot, map.page((i as u64) * PAGE_SIZE))?;
+        let bitmap = crate::dax_dirty::decode_hex_words(&slot.bitmap_hex).map_err(|e| {
+            CasError::InvalidInput(format!(
+                "dirty log: slot {}: {e}",
+                slot.slot_id
+            ))
+        })?;
+        if bitmap.len() != slot_pages.div_ceil(64) {
+            return Err(CasError::InvalidInput(format!(
+                "dirty log: slot {} bitmap is {} words for {slot_pages} pages",
+                slot.slot_id,
+                bitmap.len()
+            )));
+        }
+        for (word_i, word) in bitmap.iter().enumerate() {
+            let mut w = *word;
+            while w != 0 {
+                let page = word_i * 64 + w.trailing_zeros() as usize;
+                w &= w - 1;
+                if page >= slot_pages {
+                    return Err(CasError::InvalidInput(format!(
+                        "dirty log: slot {} names page {page} past its own {slot_pages}",
+                        slot.slot_id
+                    )));
+                }
+                present[base + page] = true;
             }
         }
-        slot_base += n;
+        base += slot_pages;
     }
+    debug_assert_eq!(base, present.len());
     Ok(present)
 }
 
+
 /// The live (no-file) split, the p46 spike's page source for
-/// split_present_pages: guest RAM read directly from a paused
+/// split_present_pages_live: guest RAM read directly from a paused
 /// Firecracker's `guest_mem` memfd (mmap READ-ONLY MAP_SHARED at each
-/// region's file offset; present = mincore-resident on that mapping)
+/// region's file offset; present = mincore-resident on those mappings)
 /// instead of pread of a Diff mem file Firecracker wrote to disk
 /// (present = SEEK_DATA extents). `memfd` is the brokered fd — an
 /// ancestor of both processes (the adapter) pidfd_open+pidfd_getfd'd it
 /// under yama ptrace_scope=1 and passed it down; `regions` came from
 /// parse_guest_mem_maps. Everything else — validation, inheritance,
 /// zero-collapse, commit — is the incremental split verbatim.
+///
+/// On the hash-pool path (`--hash-threads >= 2`, p64) the feed is
+/// zero-copy end to end: the walk sends one 24-byte slot reference per
+/// present page (no page bytes cross a channel), the hashers read the
+/// bytes straight out of the shared mappings and hash them in place, and
+/// only dedup MISSES — classified against the store's key set snapshotted
+/// at split start — are copied into a chunk body at all.
 ///
 /// One caveat that matters for equivalence: mincore residency is the
 /// page-cache residency of the memfd, a SUPERSET of KVM's dirty bitmap
@@ -702,14 +982,58 @@ pub fn split_firecracker_live(
             "live regions tile {tiled:#x} bytes, expected the declared mem_size {mem_size:#x}"
         )));
     }
-    split_present_pages(
+    let pages = Arc::new(LivePages::map(memfd, regions)?);
+    split_present_pages_live(mem_size, vmstate, fs_root, store, hash_threads, parent, &pages, None)
+}
+
+/// The dirty-bitmap-contract variant of the live split: `dirty_log` is the
+/// JSON body of the vendored FC's `GET /vm/guest-dirty-log` (fetch-and-clear
+/// per-slot KVM dirty bitmaps; the adapter fetches it inside the pause and
+/// hands the saved body down). The present set is the bitmaps' set bits
+/// mapped GPA→page-slot through the SAME region tiling the mincore census
+/// walks — everything else (parent inheritance, zero-collapse, commit) is
+/// the live split verbatim.
+///
+/// Correctness contract: the bitmap must be a SUPERSET of the pages whose
+/// content changed since the parent snapshot, and a superset is always
+/// content-correct — a bit naming a clean page just hashes it fresh into
+/// the chunk it already dedups to. KVM's log alone provides that superset
+/// ONLY for vCPU-written pages: host-side writers into guest RAM (the
+/// vhost-user/DAX backend, vring updates) bypass the write-protect and
+/// are invisible to the log while mincore still sees them — see the
+/// module doc for the measured consequence (a stale restore). The
+/// converse is NOT tolerated: a bitmap missing a changed page silently
+/// inherits a stale chunk, so every structural mismatch (unknown field,
+/// wrong page size, a slot outside the tiling, a mis-sized bitmap) fails
+/// loudly, never guesses.
+pub fn split_firecracker_live_dirty(
+    memfd: &File,
+    regions: &[LiveRegion],
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+    dirty_log: &[u8],
+) -> Result<Hash> {
+    let tiled: u64 = regions.iter().map(|r| r.len).sum();
+    if tiled != mem_size || regions.iter().any(|r| r.file_off >= mem_size) {
+        return Err(CasError::InvalidInput(format!(
+            "live regions tile {tiled:#x} bytes, expected the declared mem_size {mem_size:#x}"
+        )));
+    }
+    let present = dirty_log_present_set(dirty_log, regions, mem_size)?;
+    let pages = Arc::new(LivePages::map(memfd, regions)?);
+    split_present_pages_live(
         mem_size,
         vmstate,
         fs_root,
         store,
         hash_threads,
         parent,
-        |visit| walk_live_pages(memfd, regions, visit),
+        &pages,
+        Some(present),
     )
 }
 
@@ -1084,5 +1408,358 @@ mod live_split_tests {
             .is_err(),
             "absent parent must fail"
         );
+    }
+
+    /// p64: the zero-copy pool feed against a store that already holds
+    /// every page's chunk (the incremental-unchanged shape, the worst HIT
+    /// case). The manifest must be byte-identical across every pool width
+    /// AND across sequential re-splits whose mincore present sets differ
+    /// (each split's reads cache more hole pages) — and a re-split must
+    /// append NOTHING: full dedup, zero mem.pack growth.
+    #[test]
+    fn live_split_pool_widths_are_stable_and_dedup_appends_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        let pages = 96u64;
+        // novel fills, one big duplicate class, present zeros, never-written
+        // holes, and a punched slot — every page shape the feed classifies.
+        let writes: Vec<(u64, u8)> = (0..pages)
+            .filter_map(|p| match p % 5 {
+                0 => Some((p, (p % 7 + 1) as u8)),
+                1 => Some((p, 0x40)),
+                3 => Some((p, 0x00)),
+                _ => None,
+            })
+            .collect();
+        let punched = vec![5u64];
+        let memfd = fc_memfd(pages, &writes, &punched);
+        let mut mem = MemStore::open(dir.path()).expect("open");
+        let mut first = None;
+        for (i, width) in [1usize, 2, 3, 5, 8].into_iter().enumerate() {
+            let len_before = mem.mem_len();
+            let h = split_firecracker_live(
+                &memfd,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                width,
+                None,
+            )
+            .expect("live split");
+            match first {
+                None => first = Some(h),
+                Some(f) => assert_eq!(h, f, "width {width}: manifest must be byte-identical"),
+            }
+            if i > 0 {
+                assert_eq!(
+                    mem.mem_len(),
+                    len_before,
+                    "re-split {i} (width {width}) must append nothing: every chunk, \
+                     the mtail and the mman are already in the store"
+                );
+            }
+        }
+    }
+
+    /// p64: chunks stored through the zero-copy path are byte-intact — the
+    /// joined mem file equals the memfd's own bytes (punched holes read as
+    /// zeros in both).
+    #[test]
+    fn live_split_zero_copy_chunks_round_trip_through_join() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        let pages = 64u64;
+        // slots on both sides of the region-1 boundary (3/4 of 64 = 48)
+        let writes: Vec<(u64, u8)> =
+            vec![(0, 0x11), (5, 0x55), (47, 0x77), (48, 0x88), (63, 0xEE), (20, 0xD4)];
+        let punched = vec![5u64];
+        let memfd = fc_memfd(pages, &writes, &punched);
+        let h = split_live(dir.path(), &memfd, pages, None, 4); // the pool path
+
+        let out = std::fs::File::create(dir.path().join("joined.mem")).expect("create joined");
+        let mem = MemStore::open(dir.path()).expect("reopen");
+        join_firecracker(&mem, &h, &out).expect("join");
+        let joined = std::fs::read(dir.path().join("joined.mem")).expect("read joined");
+        let mut expect = vec![0u8; (pages * PAGE_SIZE) as usize];
+        for (slot, fill) in &writes {
+            if punched.contains(slot) {
+                continue; // punched back out: reads as zero
+            }
+            expect[(slot * PAGE_SIZE) as usize..][..PAGE_SIZE as usize]
+                .fill(*fill);
+        }
+        assert_eq!(joined.len(), expect.len());
+        assert_eq!(joined, expect, "joined file must equal the memfd's bytes");
+    }
+}
+
+#[cfg(test)]
+mod dirty_log_tests {
+    //! The dirty-bitmap contract: GET /vm/guest-dirty-log as the live
+    //! split's present set — the bitmap→present-set mapping over the
+    //! multi-region tiling (GPA space ≠ memfd space across the MMIO32
+    //! hole), the constructive byte-identity oracle (a dirty-restricted
+    //! split == a mincore split restricted to the same subset), and every
+    //! parse that must stay loud.
+    use super::*;
+
+    const VMSTATE: &[u8] = b"dirty-log contract vmstate";
+
+    fn fs_root() -> Hash {
+        crate::hash::object_hash(b"blob", b"dirty-log-root")
+    }
+
+    fn init_store(dir: &std::path::Path) {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+    }
+
+    /// A memfd like live_split_tests::fc_memfd (sealed, no punches needed
+    /// here — the present set comes from the bitmap, not mincore).
+    fn memfd(pages: u64, writes: &[(u64, u8)]) -> File {
+        use std::os::unix::io::FromRawFd;
+        const MFD_ALLOW_SEALING: u32 = 0x2;
+        let fd = unsafe {
+            libc::syscall(libc::SYS_memfd_create, c"guest_mem".as_ptr(), MFD_ALLOW_SEALING)
+        };
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: fresh fd from the syscall above, owned from here on.
+        let f = unsafe { File::from_raw_fd(fd as i32) };
+        f.set_len(pages * PAGE_SIZE).expect("memfd set_len");
+        for (slot, fill) in writes {
+            f.write_all_at(&[*fill; PAGE_SIZE as usize], slot * PAGE_SIZE)
+                .expect("memfd write");
+        }
+        f
+    }
+
+    /// The two-region shape over `pages` slots: 3/4 then 1/4, memfd offsets
+    /// cumulative, GPAs shaped like x86_64 (region 1 above the 3 GiB
+    /// MMIO32 hole — the mapping that must NOT be a naive offset copy).
+    fn regions(pages: u64) -> Vec<LiveRegion> {
+        let r0 = (pages * 3 / 4) * PAGE_SIZE;
+        vec![
+            LiveRegion { file_off: 0, len: r0 },
+            LiveRegion { file_off: r0, len: pages * PAGE_SIZE - r0 },
+        ]
+    }
+
+    /// The GPAs those regions hold in the real 4 GiB guest shape, scaled:
+    /// region 0 at 0, region 1 after a hole of region 0's size (the scaled
+    /// MMIO32 hole — the point where GPA space and memfd space diverge).
+    fn gpas(pages: u64) -> Vec<u64> {
+        let hole = (pages * 3 / 4) * PAGE_SIZE;
+        vec![0, hole + hole]
+    }
+
+    /// Hex for a bitmap of `words` zero u64 words.
+    fn zeros_hex(words: usize) -> String {
+        "0".repeat(words * 16)
+    }
+
+    /// One API JSON body: `dirty` = (region index, page-within-region) set.
+    fn api_json(pages: u64, dirty: &[(usize, usize)]) -> Vec<u8> {
+        let gp = gpas(pages);
+        let rg = regions(pages);
+        let mut slots_json = Vec::new();
+        for r in 0..2 {
+            let rpages = (rg[r].len / PAGE_SIZE) as usize;
+            let mut bitmap = vec![0u64; rpages.div_ceil(64)];
+            for &(reg, p) in dirty {
+                if reg == r {
+                    bitmap[p / 64] |= 1u64 << (p % 64);
+                }
+            }
+            let hex: String = bitmap
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            slots_json.push(format!(
+                "{{\"slot_id\":{r},\"base_gpa\":{},\"size\":{},\"bitmap_hex\":\"{hex}\"}}",
+                gp[r], rg[r].len
+            ));
+        }
+        format!(
+            "{{\"slots\":[{}],\"page_size\":{}}}",
+            slots_json.join(","),
+            PAGE_SIZE
+        )
+        .into_bytes()
+    }
+
+    /// Bitmap→present-set over the two-region tiling: a page in region 1
+    /// lands at slot base_of_region_1 + p — NOT at its GPA-derived offset
+    /// (which would land `hole` pages too high, inside/past region 1).
+    #[test]
+    fn maps_bitmaps_through_the_tiling() {
+        let pages = 128u64; // region 0: 96 pages, region 1: 32 pages
+        let r1_base = 96usize;
+        let body = api_json(pages, &[(0, 1), (0, 95), (1, 0), (1, 31)]);
+        let present = dirty_log_present_set(&body, &regions(pages), pages * PAGE_SIZE).unwrap();
+        let set: Vec<usize> = present
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(set, vec![1, 95, r1_base, r1_base + 31]);
+    }
+
+    /// The constructive oracle: a dirty-restricted live split == the mincore
+    /// live split of a memfd whose content is restricted to the same subset
+    /// (parent slots elsewhere). Byte-identical manifests, both hashing
+    /// arms.
+    #[test]
+    fn dirty_split_matches_mincore_split_restricted_to_the_same_subset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        let pages = 64u64;
+        // parent: full split of a base content
+        let base_writes: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (63, 0xEE)];
+        let memfd_base = memfd(pages, &base_writes);
+        let parent = {
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_firecracker_live(
+                &memfd_base,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                None,
+            )
+            .expect("parent full split")
+        };
+
+        // The dirt: pages 0 (re-dirtied, novel content), 20 (novel over a
+        // hole), 40 in region 0 and 50 in region 1 (r1_base=48 → GPA-mapped
+        // correctly only through the tiling), plus 2 dirtied back to zeros.
+        let dirt: Vec<(u64, u8)> = vec![(0, 0xAA), (20, 0xD4), (40, 0x40), (50, 0x50), (2, 0x00)];
+        let memfd_dirty = memfd(pages, &{
+            let mut w = base_writes.clone();
+            w.extend(dirt.iter().copied());
+            w
+        });
+
+        // region/page form of the dirt for the JSON: slot < 48 → region 0,
+        // else region 1 page slot-48. Slot 2 (zeroed) IS in the bitmap — a
+        // dirty page whose content is zeros.
+        let dirty_set: Vec<(usize, usize)> = [0u64, 2, 20, 40, 50]
+            .iter()
+            .map(|&s| {
+                if s < 48 {
+                    (0, s as usize)
+                } else {
+                    (1, (s - 48) as usize)
+                }
+            })
+            .collect();
+        let body = api_json(pages, &dirty_set);
+
+        // dirty-contract split of the full memfd (parent + dirt applied)
+        let mut mem = MemStore::open(dir.path()).expect("open");
+        let h_dirty = split_firecracker_live_dirty(
+            &memfd_dirty,
+            &regions(pages),
+            pages * PAGE_SIZE,
+            VMSTATE,
+            fs_root(),
+            &mut mem,
+            1,
+            Some(&parent),
+            &body,
+        )
+        .expect("dirty split");
+
+        // the mincore oracle: the same dirt pages are the only PRESENT ones
+        // — a memfd written at exactly those slots, everything else never
+        // touched. mincore then reports exactly the written slots (fresh
+        // memfd pages are absent until written), and the split walks them.
+        let oracle_writes: Vec<(u64, u8)> = dirt;
+        let memfd_oracle = memfd(pages, &oracle_writes);
+        let mut mem = MemStore::open(dir.path()).expect("open");
+        let h_oracle = split_firecracker_live(
+            &memfd_oracle,
+            &regions(pages),
+            pages * PAGE_SIZE,
+            VMSTATE,
+            fs_root(),
+            &mut mem,
+            1,
+            Some(&parent),
+        )
+        .expect("mincore oracle split");
+
+        assert_eq!(h_dirty, h_oracle, "the contract split must be byte-identical to the mincore split restricted to the same subset");
+
+        // and the pool arm of the dirty split agrees with its serial arm
+        let mut mem = MemStore::open(dir.path()).expect("open");
+        let h_pool = split_firecracker_live_dirty(
+            &memfd_dirty,
+            &regions(pages),
+            pages * PAGE_SIZE,
+            VMSTATE,
+            fs_root(),
+            &mut mem,
+            4,
+            Some(&parent),
+            &body,
+        )
+        .expect("dirty split, pool width 4");
+        assert_eq!(h_pool, h_dirty, "hash-pool width must not change the manifest");
+    }
+
+    /// Every malformed or shape-mismatched input is a loud error — the
+    /// contract never guesses (a missing dirty page would inherit a stale
+    /// chunk silently).
+    #[test]
+    fn rejects_every_broken_log() {
+        let pages = 64u64;
+        let rg = regions(pages);
+        let mem_size = pages * PAGE_SIZE;
+        let r0_pages = (rg[0].len / PAGE_SIZE) as usize;
+        let r1_pages = (rg[1].len / PAGE_SIZE) as usize;
+        let z0 = zeros_hex(r0_pages.div_ceil(64));
+        let z1 = zeros_hex(r1_pages.div_ceil(64));
+
+        // not JSON at all
+        assert!(dirty_log_present_set(b"not json", &rg, mem_size).is_err());
+        // wrong page size
+        let bad_ps = format!("{{\"slots\":[],\"page_size\":{}}}", PAGE_SIZE * 2);
+        assert!(dirty_log_present_set(bad_ps.as_bytes(), &rg, mem_size).is_err());
+        // slot count != region count
+        let one_slot = format!(
+            "{{\"slots\":[{{\"slot_id\":0,\"base_gpa\":0,\"size\":{},\"bitmap_hex\":\"{}\"}}],\"page_size\":{}}}",
+            rg[0].len, z0, PAGE_SIZE
+        );
+        assert!(dirty_log_present_set(one_slot.as_bytes(), &rg, mem_size).is_err());
+        // a slot whose size does not pair with the region (one page short)
+        let mismatched = format!(
+            "{{\"slots\":[{{\"slot_id\":0,\"base_gpa\":0,\"size\":{},\"bitmap_hex\":\"{}\"}},\
+             {{\"slot_id\":1,\"base_gpa\":{},\"size\":{},\"bitmap_hex\":\"{}\"}}],\"page_size\":{}}}",
+            rg[0].len - PAGE_SIZE, z0, gpas(pages)[1], rg[1].len, z1, PAGE_SIZE
+        );
+        assert!(
+            dirty_log_present_set(mismatched.as_bytes(), &rg, mem_size).is_err(),
+            "a slot that does not pair with its region must fail, never guess"
+        );
+        // bitmap word count != slot pages / 64
+        let short_bitmap = format!(
+            "{{\"slots\":[{{\"slot_id\":0,\"base_gpa\":0,\"size\":{},\"bitmap_hex\":\"00\"}},\
+             {{\"slot_id\":1,\"base_gpa\":{},\"size\":{},\"bitmap_hex\":\"{}\"}}],\"page_size\":{}}}",
+            rg[0].len, gpas(pages)[1], rg[1].len, z1, PAGE_SIZE
+        );
+        assert!(dirty_log_present_set(short_bitmap.as_bytes(), &rg, mem_size).is_err());
+        // a bit naming a page past its own slot's end: region 1's full zero
+        // words plus one extra word with bit 0 set (page 64 of a small slot)
+        let past_end = format!(
+            "{{\"slots\":[{{\"slot_id\":0,\"base_gpa\":0,\"size\":{},\"bitmap_hex\":\"{}\"}},\
+             {{\"slot_id\":1,\"base_gpa\":{},\"size\":{},\"bitmap_hex\":\"{}0000000000000001\"}}],\"page_size\":{}}}",
+            rg[0].len, z0, gpas(pages)[1], rg[1].len, z1, PAGE_SIZE
+        );
+        assert!(dirty_log_present_set(past_end.as_bytes(), &rg, mem_size).is_err());
     }
 }

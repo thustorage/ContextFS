@@ -70,7 +70,7 @@
 //! mutating PackStore methods take the caller's pending guard as proof.
 //! Internal lock order: pending → append → read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -2051,6 +2051,16 @@ impl MemStore {
 
     pub fn contains(&self, hash: &Hash) -> bool {
         self.index.contains_key(hash)
+    }
+
+    /// The dedup key set (every hash mem.pack already holds), snapshotted
+    /// once at split start: the live split's hasher threads classify
+    /// hit/miss against it so only pages that will actually be appended are
+    /// ever copied. A slightly stale snapshot is harmless — the writer
+    /// thread re-checks its own index on every append and stays the
+    /// authority. pub(crate): the hash pool's live feed is the only caller.
+    pub(crate) fn dedup_keys(&self) -> HashSet<Hash> {
+        self.index.keys().copied().collect()
     }
 
     /// The current consistent-prefix length of mem.pack (gate accounting).

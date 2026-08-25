@@ -16,9 +16,10 @@
 //! TWO views, both needed — the p49 oracle's own measured finding
 //! (`scripts/spike/p49-stale-inherit-oracle.py`, Pagemap class):
 //! - mincore(2) on this process's own RO mapping of the brokered memfd
-//!   (`memsnap_fc::mincore_region` — the same call walk_live_pages
-//!   makes): the PAGE-CACHE view. Absent here = the slot the split will
-//!   miss and inherit. This is the view that DEFINES the danger set.
+//!   (`memsnap_fc::mincore_region` — the same call the live split's
+//!   present-set walk makes): the PAGE-CACHE view. Absent here = the slot
+//!   the split will miss and inherit. This is the view that DEFINES the
+//!   danger set.
 //! - /proc/<fc-pid>/pagemap bits 63/62 over FC's own guest_mem mappings:
 //!   FC's PTE view. Neither call faults a page (p49's fault-free oracle
 //!   property; content reads are what fault).

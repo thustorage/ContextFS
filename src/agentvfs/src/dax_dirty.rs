@@ -131,7 +131,8 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Lowercase hex → u64 words (bit i = page i). The fork encodes each word
 /// as its LITTLE-ENDIAN byte sequence (`word.to_le_bytes()`, two hex chars
 /// per byte), so 16 hex chars decode to 8 bytes, not to a hex integer.
-fn decode_hex_words(hex: &str) -> io::Result<Vec<u64>> {
+/// Also the decoder behind the guest-dirty-log split (memsnap_fc).
+pub(crate) fn decode_hex_words(hex: &str) -> io::Result<Vec<u64>> {
     let hex = hex.trim();
     if !hex.len().is_multiple_of(16) {
         return Err(io::Error::new(

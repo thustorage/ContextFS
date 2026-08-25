@@ -55,6 +55,28 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 vmstate still comes from FC — it embeds DEVICE_STATE (the
                 memory/fs pairing) and cannot be read live. Present pages
                 come from a mincore census on the brokered mapping.
+                AGENTVFS_FC_TRACK=1 (the machine-config dirty-tracking
+                knob) additionally switches the live Diff present set to
+                the true-dirty contract: after the state-only create and
+                before the split, the adapter GETs /vm/guest-dirty-log on
+                the FC API socket (fetch-and-clear KVM bitmaps — loud on
+                any error, never a mincore fallback), saves the JSON under
+                the cell's run dir and passes --dirty-bitmap to memsnap;
+                the verb metric gains dirty_pages (bits set) next to
+                present_pages (the mincore census still runs, off the
+                metric path, for the A/B comparison). First Diff after
+                boot: the bitmap accumulates since the prepare-time
+                baseline fetch, a superset of dirt-since-parent.
+                MEASURED CAVEAT (2026-08-25, /tmp/dc-pytest-reset-t1):
+                KVM's log records only vCPU-written pages — host-side
+                writes into guest RAM (nydusd's DAX fills, vring updates)
+                bypass the write-protect and are invisible to it, so a
+                dirty-restricted split restores a VM whose first
+                virtio-fs op deadlocks on a stale page; the same tracking
+                config with the mincore split passes. The contract is
+                sound only for lineages that never restore, or once a
+                host-writer dirty source (e.g. the DAX-window log) is
+                unioned in — hence default-off.
                 LIVE metric fields: latency_us = the FULL pause window
                 (create + live split), live_hash_us = the live split
                 alone, dump_us = 0 (no post-verb dump leg), fs_us = the
@@ -129,7 +151,8 @@ import threading
 import time
 from pathlib import Path
 
-from adapters_git import wait_done_timeout_s
+from adapters_git import (cumulative_enabled, cumulative_store_root,
+                          du_bytes, wait_done_timeout_s)
 
 import base64
 import ctypes
@@ -199,7 +222,10 @@ def _rb_tsv(ops):
 
 FC = os.environ.get(
     "AGENTVFS_FC_BIN",
-    "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/debug/firecracker")
+    # RELEASE is the record binary since the 2026-08-24 SWE-bench re-test
+    # config: built from the pinned 9049b69fc (state-only snapshots +
+    # KVM_PRE_FAULT_MEMORY). Debug via override.
+    "/home/zzh/agentvfs-public/thirdparty/firecracker/build/cargo_target/release/firecracker")
 NYDUSD = os.environ.get(
     "AGENTVFS_NYDUSD_BIN",
     # RELEASE is the record binary since 2026-08-13: the v8rel stash/pop
@@ -295,11 +321,33 @@ class FcAgentvfsAdapter:
 
     def _store(self):
         """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
+        if cumulative_enabled():
+            # cumulative mode: ONE pack store for the whole run — cells open
+            # it RW in turn (the rollback-respawn pattern), so chunks dedup
+            # across instances (the metric); wins over AGENTVFS_FC_STORE_BASE
+            # and is never torn down
+            p = cumulative_store_root() / self.name / "store"
+            p.mkdir(parents=True, exist_ok=True)
+            return p
         if self._store_base:
             p = Path(self._store_base) / str(os.getpid()) / "store"
             p.mkdir(parents=True, exist_ok=True)
             return p
         return Path(self.sandbox) / "store"
+
+    def _branch(self):
+        # cumulative mode mounts a per-cell branch: a fresh cell opening the
+        # shared store must NOT rebuild the previous cell's working tree
+        # (vfs.rs read_ref on mount rebuilds from the branch head) — the CAS
+        # chunks still land in the same pack (cross-instance dedup), only
+        # the ref is per-cell. Frozen at first use: the rollback respawn
+        # rewrites cfg.json and must remount the SAME branch.
+        if cumulative_enabled():
+            self._cumul_branch = getattr(
+                self, "_cumul_branch",
+                f"cum-{int(time.time())}-{os.getpid()}")
+            return self._cumul_branch
+        return "main"
 
     @staticmethod
     def _track_dirty():
@@ -530,7 +578,7 @@ class FcAgentvfsAdapter:
             "rafs": {"mode": "direct", "validate": False,
                      "enable_xattr": True, **self._rafs_prefetch()},
             "agentvfs": {"store": str(store or (self._store())),
-                         "branch": "main",
+                         "branch": self._branch(),
                          "dax": self._dax() and not self._block(),
                          # Mark scope: the read-hot trees (conda env +
                          # system libs). The repo (/testbed) and everything
@@ -838,14 +886,18 @@ class FcAgentvfsAdapter:
             self._block_prepare()
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
         self.fc("PUT", "/machine-config",
-                # track_dirty_pages OFF (the §10 root cause): on AMD (no
-                # PML) KVM dirty logging write-protects guest pages, so
-                # every first write per page per snapshot epoch is an NPF
+                # track_dirty_pages OFF by default (the §10 root cause): on
+                # AMD (no PML) KVM dirty logging write-protects guest pages,
+                # so every first write per page per snapshot epoch is an NPF
                 # exit — measured 1.59M NPFs per cell, the 2.2-2.9x guest
                 # exec tax. Without tracking, FC's Diff falls back to
                 # mincore (all resident pages — the agentenv design point:
-                # fatter snaps, no write-protect exits). Override with
-                # AGENTVFS_FC_TRACK=1. file mode keeps its legacy chain.
+                # fatter snaps, no write-protect exits). AGENTVFS_FC_TRACK=1
+                # opts INTO the true-dirty contract instead: the write-protect
+                # tax stays, but the live Diff split hashes only KVM's dirty
+                # log (GET /vm/guest-dirty-log, fetch-and-clear) instead of
+                # the full-resident mincore set — see the TRACK note at the
+                # top of _checkpoint. file mode keeps its legacy chain.
                 # huge_pages "2M" (AGENTVFS_FC_HUGEPAGES=1): hugetlbfs
                 # guest RAM — 2 MiB NPT entries kill the demand-map NPF
                 # storm at its root (bare-probe qemu parity, §10). The
@@ -977,8 +1029,8 @@ class FcAgentvfsAdapter:
         t_snap = (time.perf_counter() - t0) * 1e6
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         # the VMM stop committed the fs (DEVICE_STATE save) — pair the root
-        fs_root = sh_out([STORE_DUMP, str(self._store()), "--list"])
-        fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
+        fs_root = sh_out([STORE_DUMP, str(self._store()), "--branch", self._branch(), "--list"])
+        fs_root = re.sub(r"^branch=\S+ root=", "", fs_root.splitlines()[0])
         t2 = time.perf_counter()
         manifest = sh_out([MEMSNAP, "split", "--firecracker",
                            "--mem-file", str(self.sandbox / "snap-baseline.mem"),
@@ -1152,11 +1204,25 @@ class FcAgentvfsAdapter:
         if os.environ.get("AGENTVFS_FC_KEEP"):
             return  # debug: keep the sandbox (stores, snaps, serve logs)
         shutil.rmtree(self.sandbox, ignore_errors=True)
-        if self._store_base:
+        if self._store_base and not cumulative_enabled():
             # 17-F1: the relocated store lives outside the sandbox — take
             # its per-cell dir down with it (tmpfs bytes are RAM).
+            # Cumulative mode keeps the store: it is the metric's subject.
             shutil.rmtree(Path(self._store_base) / str(os.getpid()),
                           ignore_errors=True)
+
+    # --------------------------------------------- cumulative store (metric)
+    def cumulative_store_paths(self):
+        return [self._store()] if cumulative_enabled() else []
+
+    def cumulative_store_split(self):
+        """fs = the CAS objects pack; mem = the memsnap pack; meta.log and
+        the index snaps ride the total only (shared overhead)."""
+        if not cumulative_enabled():
+            return None, None, None
+        s = self._store()
+        return (du_bytes(s / "data.pack"), du_bytes(s / "mem.pack"),
+                "fs=data.pack; mem=mem.pack; meta.log+index snaps ride total only")
 
     # ---------------------------------------------------------- verbs
     @staticmethod
@@ -1788,12 +1854,56 @@ class FcAgentvfsAdapter:
                 f"commit a6d4e8f7? cargo build in thirdparty/firecracker): "
                 f"{resp_create[:300]}")
         t_snap = (time.perf_counter() - t1) * 1e6
+        # TRACK (AGENTVFS_FC_TRACK=1): the true-dirty contract — a live Diff
+        # split takes its present set from KVM's own dirty log instead of
+        # the mincore census. Fetch-and-clear on the FC API socket (the same
+        # curl channel snapshot/create uses), saved host-side and passed to
+        # memsnap as --dirty-bitmap. The first Diff after (re)boot fetches
+        # everything dirtied since boot ⊇ dirt-since-parent. Loud on ANY
+        # error: the knob explicitly asked for the contract, so a silent
+        # mincore fallback would defeat the A/B. TRACK off: this branch is
+        # never entered (byte-for-byte today's behavior).
+        # MEASURED CAVEAT (2026-08-25): the KVM log sees only vCPU writes —
+        # host-side writers into guest RAM (nydusd DAX fills, vring
+        # updates) are invisible to it, so the dirty-restricted split
+        # restores stale pages and the reset shape wedges at its first
+        # post-restore virtio-fs op (see the module note above). Sound for
+        # linear (never-restoring) lineages only until a host-writer dirty
+        # source is unioned in.
+        dirty_path = None
+        dirty_pages = None
+        t_dirty_us = 0
+        if live and not full and self._track_dirty():
+            tD = time.perf_counter()
+            r = subprocess.run(
+                ["curl", "-sS", "-f", "--unix-socket",
+                 str(self.act / "fc.sock"),
+                 f"http://localhost/vm/guest-dirty-log"],
+                capture_output=True, text=True, check=False)
+            if r.returncode != 0 or not r.stdout.strip():
+                raise RuntimeError(
+                    f"TRACK: GET /vm/guest-dirty-log failed (rc={r.returncode}): "
+                    f"{(r.stderr or r.stdout).strip()[:300]} — the dirty-bitmap "
+                    "contract needs the vendored FC rebuilt (GET /vm/guest-dirty-"
+                    "log) and machine-config track_dirty_pages=true")
+            try:
+                dlog = json.loads(r.stdout)
+                dirty_pages = sum(
+                    bin(int(s["bitmap_hex"][i:i + 16], 16)).count("1")
+                    for s in dlog["slots"]
+                    for i in range(0, len(s["bitmap_hex"]), 16))
+            except (KeyError, TypeError, ValueError) as e:
+                raise RuntimeError(
+                    f"TRACK: malformed guest-dirty-log body: {e}") from e
+            dirty_path = self.act / f"dirty-{label}.json"
+            dirty_path.write_text(r.stdout)
+            t_dirty_us = int((time.perf_counter() - tD) * 1e6)
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
         # fs root comes from the committed store (DEVICE_STATE save commits)
-        fs_root = sh_out([STORE_DUMP, str(self._store()), "--list"])
-        fs_root = re.sub(r"^branch=main root=", "", fs_root.splitlines()[0])
+        fs_root = sh_out([STORE_DUMP, str(self._store()), "--branch", self._branch(), "--list"])
+        fs_root = re.sub(r"^branch=\S+ root=", "", fs_root.splitlines()[0])
         # p57 async harvest (spec Q1, option a): the only root at split time
         # is the PRIOR committed root — the verb's own root exists only at
         # land. The manifest's fs_root is pairing metadata (grep found no
@@ -1832,6 +1942,10 @@ class FcAgentvfsAdapter:
                 if not full:
                     split_cmd += ["--incremental",
                                   "--parent-manifest", self.mem_base]
+                    if dirty_path is not None:
+                        # the contract's present set: the fetch-and-clear
+                        # bitmap taken above, in the same pause
+                        split_cmd += ["--dirty-bitmap", str(dirty_path)]
                 # loud on failure (sh_out would return "" silently): a
                 # failed live split must abort the checkpoint, never hand
                 # an empty manifest to mem_base.
@@ -1901,9 +2015,11 @@ class FcAgentvfsAdapter:
             # live_hash_us = the live split alone, dump_us = 0 (there is
             # no post-verb dump leg), fs_us = the pause as before.
             # p56: the pre-fault leg runs inside the pause (between create
-            # and the split) — its cost belongs in the window
+            # and the split) — its cost belongs in the window. TRACK: the
+            # guest-dirty-log fetch likewise runs inside the window.
             "latency_us": int(t_snap + (t_split
                                         + (m_pf["prefault_us"] if m_pf else 0)
+                                        + t_dirty_us
                                         if live else 0)),
             "dump_us": 0 if live else int(t_split),
             "fs_us": int((t1 - t0) * 1e6),
@@ -1918,6 +2034,12 @@ class FcAgentvfsAdapter:
         if live:
             m["live_hash_us"] = int(t_split)
             m["present_pages"] = present_pages
+            if dirty_pages is not None:
+                # TRACK: the contract's present set — bits set in the
+                # fetch-and-clear log, next to the mincore census for the
+                # A/B (the split hashed exactly these pages)
+                m["dirty_pages"] = dirty_pages
+                m["dirty_fetch_us"] = t_dirty_us
             if m_pf is not None:
                 # p56: the pre-fault leg's fields — present only when the
                 # knob armed the leg, so the default-off A/B arms' records

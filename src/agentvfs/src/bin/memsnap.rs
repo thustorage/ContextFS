@@ -30,7 +30,18 @@
 //!             --pid names the FC process whose /proc maps the regions
 //!             come from, --mem-size the guest RAM size; present =
 //!             mincore on this split's own RO mapping. --mem-file is not
-//!             given in this mode (the memfd is the page source)
+//!             given in this mode (the memfd is the page source).
+//!             --dirty-bitmap <path> (live+incremental only, no parentless
+//!             full form) replaces the mincore census with the vendored
+//!             FC's GET /vm/guest-dirty-log body — the adapter fetched it
+//!             in the same pause — as the present set: the true-dirty
+//!             contract for vCPU-written pages. CAVEAT (measured
+//!             2026-08-25): KVM's log does not see host-side writes into
+//!             guest RAM (vhost-user/DAX backend, vring updates), so a
+//!             dirty-restricted split can restore stale pages on this
+//!             stack — the module doc on memsnap_fc has the terms; a
+//!             lineage that restores must union another dirty source or
+//!             keep the mincore census
 //!        memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]
 //!          -> Phase 56: the pre-fault census over a PAUSED FC process —
 //!             the safe pre-fault set for the stale-safe live split:
@@ -181,7 +192,7 @@ use agentvfs::memsnap::{
 };
 use agentvfs::memsnap_fc::{
     join_firecracker, parse_guest_mem_maps, parse_guest_mem_maps_va, split_firecracker_incremental,
-    split_firecracker_live, split_firecracker_with,
+    split_firecracker_live, split_firecracker_live_dirty, split_firecracker_with,
 };
 use agentvfs::memsnap_prefault::{
     decide_swap_proof, guest_smaps_path, prefault_census, prefault_max_bytes_from_env,
@@ -199,7 +210,7 @@ use agentvfs::{CasError, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
-         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
+         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--dirty-bitmap <path>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
          \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
@@ -288,6 +299,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     let mut parent: Option<String> = None;
     let mut incremental = false;
     let mut live = false;
+    let mut dirty_bitmap: Option<PathBuf> = None;
     let (mut live_pid, mut live_fd, mut live_size) = (None, None, None);
     let mut threads = default_hash_threads();
     let mut i = 3; // args[1] = "split", args[2] = "--firecracker"
@@ -366,6 +378,13 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                     .ok_or_else(|| fc_bad_usage("--hash-threads: not a number >= 1"))?;
                 i += 2;
             }
+            "--dirty-bitmap" => {
+                if !live {
+                    return Err(fc_bad_usage("--dirty-bitmap requires --live"));
+                }
+                dirty_bitmap = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
             other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
         }
     }
@@ -408,6 +427,20 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     if parent.is_some() && !incremental {
         return Err(fc_bad_usage("--parent-manifest requires --incremental"));
     }
+    if let (Some(_), false) = (&dirty_bitmap, incremental) {
+        return Err(fc_bad_usage("--dirty-bitmap requires --incremental"));
+    }
+    if let (Some(_), None) = (&dirty_bitmap, parent.as_ref()) {
+        return Err(fc_bad_usage(
+            "--dirty-bitmap requires --parent-manifest (the parentless full form is the mincore census)",
+        ));
+    }
+    let dirty_log = match &dirty_bitmap {
+        None => None,
+        Some(path) => Some(std::fs::read(path).map_err(|e| {
+            CasError::InvalidInput(format!("read {}: {e}", path.display()))
+        })?),
+    };
     let vmstate_bytes = std::fs::read(&vmstate)
         .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", vmstate.display())))?;
     let mut store = MemStore::open(&store)?;
@@ -416,16 +449,30 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         // brokered memfd fd, the regions from the FC process's maps.
         let regions = parse_guest_mem_maps(pid, mem_size)?;
         let memfd = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
-        let h = split_firecracker_live(
-            &memfd,
-            &regions,
-            mem_size,
-            &vmstate_bytes,
-            fs_root,
-            &mut store,
-            threads,
-            parent.as_ref(),
-        )?;
+        let h = match dirty_log {
+            // the dirty-bitmap contract: the FC API body IS the present set
+            None => split_firecracker_live(
+                &memfd,
+                &regions,
+                mem_size,
+                &vmstate_bytes,
+                fs_root,
+                &mut store,
+                threads,
+                parent.as_ref(),
+            )?,
+            Some(body) => split_firecracker_live_dirty(
+                &memfd,
+                &regions,
+                mem_size,
+                &vmstate_bytes,
+                fs_root,
+                &mut store,
+                threads,
+                parent.as_ref(),
+                &body,
+            )?,
+        };
         println!("{h}");
         return Ok(());
     }
@@ -2029,5 +2076,80 @@ fn main() -> ExitCode {
             eprintln!("memsnap: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The --dirty-bitmap flag's rejection cases: the contract knob is
+    //! live+incremental+parent ONLY — every other combination is a loud
+    //! usage error before any file is opened or the VM read.
+    use super::fc_split_cmd;
+
+    fn run(args: &[&str]) -> String {
+        let argv: Vec<String> = std::iter::once("memsnap")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect();
+        fc_split_cmd(&argv).err().expect("must fail").to_string()
+    }
+
+    #[test]
+    fn dirty_bitmap_requires_live() {
+        let e = run(&[
+            "split", "--firecracker", "--dirty-bitmap", "/tmp/dirty.json",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--incremental",
+        ]);
+        assert!(e.contains("--dirty-bitmap requires --live"), "{e}");
+    }
+
+    #[test]
+    fn dirty_bitmap_requires_incremental() {
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096",
+            "--dirty-bitmap", "/tmp/dirty.json",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none",
+        ]);
+        assert!(e.contains("--dirty-bitmap requires --incremental"), "{e}");
+    }
+
+    #[test]
+    fn dirty_bitmap_requires_parent_manifest() {
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096",
+            "--dirty-bitmap", "/tmp/dirty.json",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--incremental",
+        ]);
+        assert!(e.contains("--dirty-bitmap requires --parent-manifest"), "{e}");
+    }
+
+    #[test]
+    fn dirty_bitmap_requires_its_value() {
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--dirty-bitmap",
+        ]);
+        assert!(e.contains("flag missing its value"), "{e}");
+    }
+
+    #[test]
+    fn parent_manifest_still_requires_incremental() {
+        // the pre-existing rule is unchanged by the new flag
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096",
+            "--parent-manifest",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none",
+        ]);
+        assert!(e.contains("--parent-manifest requires --incremental"), "{e}");
     }
 }

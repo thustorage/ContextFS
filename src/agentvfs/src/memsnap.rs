@@ -20,13 +20,13 @@
 //!   verbatim from the first non-ram section header to end of stream and
 //!   never parsed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 use crate::error::{CasError, Result};
-use crate::hash::{hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
+use crate::hash::{hex_to_hash_strict, object_hash, object_hash_parts, Hash, ZERO_HASH};
 use crate::pack_store::MemStore;
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -938,13 +938,44 @@ impl PageSink for InlineSink<'_> {
 // resolves the same as under the inline path. mem.pack's byte order may
 // differ across pool widths; the record content set and the manifest bytes
 // cannot.
+//
+// The live split's zero-copy feed (WorkMsg::Ref) rides the same pipeline
+// with a different work item: no body crosses either channel up-front —
+// the feed names a page by its slot, the hashers read the bytes in place
+// through the shared PageSource (the paused VM's read-only guest mapping)
+// and hash them incrementally (tag ‖ le64(4096) ‖ page — the identical
+// digest), and a body is built (the ONE 4 KiB copy) only for a dedup MISS,
+// classified against a snapshot of the store's key set that the writer
+// keeps current as it appends. Hits ship the bare hash; the writer appends
+// nothing — the same decision its own index check would make.
 
-/// One non-zero page's chunk body (le64(4096) ‖ page bytes) in parse order.
-struct WorkMsg {
-    seq: u64,
-    block: usize,
-    slot: usize,
-    body: Vec<u8>,
+/// Where a work item's page bytes live on the zero-copy live path: slot →
+/// mapped bytes. The mapping is PROT_READ MAP_SHARED over the paused VM's
+/// guest_mem memfd — content frozen for the split's duration (the VM is
+/// paused; the mapping is read-only), valid from any thread — so hashers
+/// borrow the bytes in place instead of receiving an owned copy through
+/// the channel. (memsnap_fc::LivePages is the only implementation.)
+pub(crate) trait PageSource: Send + Sync {
+    fn page(&self, slot: usize) -> &[u8];
+}
+
+/// One non-zero page's work item in parse order. `Body` is the copy path
+/// (the QEMU and file splits): the chunk body le64(4096) ‖ page bytes,
+/// owned. `Ref` is the zero-copy live path: just the slot — the hasher
+/// resolves the bytes through the pool's shared PageSource and copies only
+/// when the dedup classification says MISS.
+enum WorkMsg {
+    Body { seq: u64, block: usize, slot: usize, body: Vec<u8> },
+    Ref { seq: u64, block: usize, slot: usize },
+}
+
+/// The hasher-side context of the zero-copy live feed: where a slot's bytes
+/// live and the dedup key set that classifies hit/miss before any page is
+/// copied. Clone is two Arc bumps.
+#[derive(Clone)]
+struct LiveCtx {
+    pages: Arc<dyn PageSource>,
+    known: Arc<RwLock<HashSet<Hash>>>,
 }
 
 /// Everything the writer thread learns, over one bounded channel. Block
@@ -980,7 +1011,7 @@ impl PageSink for PoolSink {
         let seq = self.seq;
         self.seq += 1;
         self.work
-            .send(WorkMsg { seq, block, slot, body })
+            .send(WorkMsg::Body { seq, block, slot, body })
             .map_err(|_| corrupt("hash pool: hasher threads gone"))
     }
 
@@ -993,17 +1024,44 @@ impl PageSink for PoolSink {
     }
 }
 
-/// A hasher: pull bodies, compute their chunk hash, forward to the writer.
-/// P20-F1: on a compressed store the hasher also encodes the record (lz4,
-/// the mem policy codec) — compression rides the pool like blake3 did in
-/// Phase 11, off the single writer thread. An encode failure degrades to
+impl PoolSink {
+    /// The zero-copy live path: name a page by its slot. The pool's shared
+    /// PageSource holds the bytes; the hashers scan (zero check), hash in
+    /// place, and copy only a dedup MISS. Same seq space as page/zero.
+    pub(crate) fn page_ref(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()> {
+        let seq = self.seq;
+        self.seq += 1;
+        self.work
+            .send(WorkMsg::Ref { seq, block, slot })
+            .map_err(|_| corrupt("hash pool: hasher threads gone"))
+    }
+}
+
+/// A hasher: pull work items, compute their chunk hash, forward to the
+/// writer. P20-F1: on a compressed store the hasher also encodes the record
+/// (lz4, the mem policy codec) — compression rides the pool like blake3 did
+/// in Phase 11, off the single writer thread. An encode failure degrades to
 /// `record: None`; the writer's own encode point then retries and latches
 /// any error properly. The single work queue is shared under a mutex (std
 /// mpsc receivers are single-consumer); the lock is held only for the
 /// dequeue, never across the hash. Shutdown is channel close; a peer's
 /// panic poisons the lock and breaks the loop, and the lost completion
 /// turns the writer's final drain into a loud error.
-fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender<DoneMsg>, compress: bool) {
+///
+/// A `Ref` item (the zero-copy live feed) resolves the page bytes through
+/// `live`'s PageSource: an all-zero page collapses to the shared zero chunk
+/// (never hashed, never copied — the zero check runs on the mapped bytes);
+/// otherwise the page is hashed IN PLACE (object_hash_parts — no body Vec
+/// on the hash path) and classified against the shared dedup key set: a HIT
+/// ships the bare hash (nothing to append), a MISS builds the 4104-byte
+/// body — the one copy — for the writer to append.
+fn hasher_loop(
+    work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>,
+    done: mpsc::SyncSender<DoneMsg>,
+    compress: bool,
+    live: Option<LiveCtx>,
+) {
+    let zero = zero_chunk_hash();
     loop {
         let msg = {
             let guard = match work.lock() {
@@ -1012,20 +1070,53 @@ fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender
             };
             guard.recv()
         };
-        let Ok(WorkMsg { seq, block, slot, body }) = msg else {
+        let Ok(msg) = msg else {
             break;
         };
-        let hash = object_hash(CHUNK_TAG, &body);
-        let record = if compress {
-            crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
-                .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
-        } else {
-            None
+        let completion = match msg {
+            WorkMsg::Body { seq, block, slot, body } => {
+                let hash = object_hash(CHUNK_TAG, &body);
+                let record = if compress {
+                    crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                        .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                } else {
+                    None
+                };
+                DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record }
+            }
+            // Only the live pool sends Refs; its LiveCtx is always present.
+            WorkMsg::Ref { seq, block, slot } => match &live {
+                None => break,
+                Some(live) => {
+                    let page = live.pages.page(slot);
+                    if page.iter().all(|&b| b == 0) {
+                        DoneMsg::Completion { seq, block, slot, hash: zero, body: None, record: None }
+                    } else {
+                        let hash =
+                            object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
+                        let hit = live
+                            .known
+                            .read()
+                            .map(|k| k.contains(&hash))
+                            .unwrap_or(false);
+                        if hit {
+                            DoneMsg::Completion { seq, block, slot, hash, body: None, record: None }
+                        } else {
+                            let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                            body.extend_from_slice(page);
+                            let record = if compress {
+                                crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                                    .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                            } else {
+                                None
+                            };
+                            DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record }
+                        }
+                    }
+                }
+            },
         };
-        if done
-            .send(DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record })
-            .is_err()
-        {
+        if done.send(completion).is_err() {
             break; // the writer is gone; its join surfaces the failure
         }
     }
@@ -1038,7 +1129,17 @@ fn hasher_loop(work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>, done: mpsc::SyncSender
 /// manifest sees parse order. A store error is latched, not fatal to the
 /// drain: stopping the reads would deadlock the parse thread against the
 /// bounded channels. Returns the filled per-block slot vectors.
-fn writer_loop(store: &mut MemStore, done: mpsc::Receiver<DoneMsg>, zero: Hash) -> Result<Vec<Vec<Hash>>> {
+///
+/// `appended` (the zero-copy live feed's shared dedup key set) is kept
+/// current in lockstep: every record this writer appends joins the set, so
+/// later hashers classify an identical page as a HIT instead of copying it
+/// again — the writer-side index check remains the authority either way.
+fn writer_loop(
+    store: &mut MemStore,
+    done: mpsc::Receiver<DoneMsg>,
+    zero: Hash,
+    appended: Option<&RwLock<HashSet<Hash>>>,
+) -> Result<Vec<Vec<Hash>>> {
     let mut page_hashes: Vec<Vec<Hash>> = Vec::new();
     let mut pending: BTreeMap<u64, (usize, usize, Hash)> = BTreeMap::new();
     let mut next_seq = 0u64;
@@ -1050,13 +1151,24 @@ fn writer_loop(store: &mut MemStore, done: mpsc::Receiver<DoneMsg>, zero: Hash) 
                 if first_err.is_none() {
                     // P20-F1: a pre-encoded record appends verbatim; the
                     // writer never re-compresses the pool's work.
-                    let appended = match (record, body) {
+                    // No-bytes completions (zero pages, dedup HITS) append
+                    // nothing and are already in the set — skip their write
+                    // lock: the all-hit incremental workload takes this arm
+                    // for every page.
+                    let had_bytes = record.is_some() || body.is_some();
+                    let appended_ok = match (record, body) {
                         (Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
                         (None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
-                        (None, None) => Ok(hash), // zero slot: nothing to append
+                        (None, None) => Ok(hash), // zero/dedup-hit slot: nothing to append
                     };
-                    if let Err(e) = appended {
+                    if let Err(e) = appended_ok {
                         first_err = Some(e);
+                    } else if had_bytes {
+                        if let Some(seen) = appended {
+                            if let Ok(mut k) = seen.write() {
+                                k.insert(hash);
+                            }
+                        }
                     }
                 }
                 pending.insert(seq, (block, slot, hash));
@@ -1108,12 +1220,64 @@ pub(crate) fn hash_pool<T>(
     let shared_work = Arc::new(Mutex::new(work_rx));
     std::thread::scope(|s| {
         let store_ref = &mut *store;
-        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero));
+        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero, None));
         let mut hashers = Vec::with_capacity(workers);
         for _ in 0..workers {
             let rx = Arc::clone(&shared_work);
             let tx = done_tx.clone();
-            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress)));
+            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress, None)));
+        }
+        // The frame's queue handle is no longer needed: once every hasher
+        // is gone the receiver drops and blocked sends start failing.
+        drop(shared_work);
+        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx };
+        let parsed = feed(&mut sink);
+        drop(sink); // close both send halves: hashers drain, then the writer
+        let hashes = writer
+            .join()
+            .unwrap_or_else(|_| Err(corrupt("hash pool: writer thread panicked")));
+        let hasher_panicked = hashers.into_iter().any(|h| h.join().is_err());
+        match (parsed, hashes, hasher_panicked) {
+            (Err(e), _, _) => Err(e), // the parse error is the primary cause
+            (Ok(_), Err(e), _) => Err(e),
+            (Ok(_), Ok(_), true) => Err(corrupt("hash pool: hasher thread panicked")),
+            (Ok(parsed), Ok(hashes), false) => Ok((parsed, hashes)),
+        }
+    })
+}
+
+/// `hash_pool`'s zero-copy live form (the p64 feed): the feed names pages
+/// by slot (`PoolSink::page_ref`), the hashers read and hash them in place
+/// through `pages`, and only dedup MISSES — classified against
+/// `store.dedup_keys()` snapshotted here, kept current by the writer as it
+/// appends — are ever copied to a body. Same pipeline, same seq discipline,
+/// same byte-identical-manifest-for-any-width invariant; `feed`'s output
+/// rides through unchanged.
+pub(crate) fn hash_pool_live<T>(
+    workers: usize,
+    store: &mut MemStore,
+    pages: Arc<dyn PageSource>,
+    feed: impl FnOnce(&mut PoolSink) -> Result<T>,
+) -> Result<(T, Vec<Vec<Hash>>)> {
+    let zero = zero_chunk_hash();
+    let compress = store.compressed();
+    let live = LiveCtx {
+        pages,
+        known: Arc::new(RwLock::new(store.dedup_keys())),
+    };
+    let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
+    let (done_tx, done_rx) = mpsc::sync_channel::<DoneMsg>(workers * 4);
+    let shared_work = Arc::new(Mutex::new(work_rx));
+    let known = Arc::clone(&live.known);
+    std::thread::scope(|s| {
+        let store_ref = &mut *store;
+        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero, Some(&known)));
+        let mut hashers = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let rx = Arc::clone(&shared_work);
+            let tx = done_tx.clone();
+            let live = live.clone();
+            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress, Some(live))));
         }
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
@@ -1866,5 +2030,153 @@ mod pool_compress_tests {
         let mem = MemStore::open(tmp.path()).unwrap();
         let body = mem.read_record(CHUNK_TAG, &slots[0][2]).unwrap();
         assert_eq!(body[8], 3);
+    }
+}
+
+#[cfg(test)]
+mod pool_live_tests {
+    //! p64: the zero-copy live feed — slot refs in, hashing in place off the
+    //! shared PageSource, zero collapse on the mapped bytes, and the dedup
+    //! preclassification: a HIT ships the bare hash and appends nothing, a
+    //! MISS alone builds the 4 KiB body.
+    use super::*;
+
+    /// A flat in-memory page space (the PageSource seam's fake: what
+    /// memsnap_fc::LivePages does over the guest mappings, minus the mmap).
+    struct VecPages(Vec<u8>);
+
+    impl PageSource for VecPages {
+        fn page(&self, slot: usize) -> &[u8] {
+            &self.0[slot * PAGE_SIZE as usize..(slot + 1) * PAGE_SIZE as usize]
+        }
+    }
+
+    fn pages_from(fills: &[u8]) -> Arc<VecPages> {
+        let mut flat = Vec::with_capacity(fills.len() * PAGE_SIZE as usize);
+        for &f in fills {
+            flat.extend(std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8).into_iter().flatten());
+        }
+        Arc::new(VecPages(flat))
+    }
+
+    fn seed_store(dir: &std::path::Path) -> MemStore {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+        MemStore::open(dir).expect("MemStore::open")
+    }
+
+    /// The ref feed and the body feed name the same pages: identical slots,
+    /// at every pool width.
+    #[test]
+    fn page_ref_feed_matches_the_body_feed() {
+        // fills: distinct pages, repeats (dedup within the run), zero pages
+        let fills: Vec<u8> = vec![1, 0, 2, 1, 0, 3, 2, 0, 4, 1, 3, 0];
+        let zero = zero_chunk_hash();
+        for width in [2usize, 3, 5] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut mem = seed_store(tmp.path());
+            let ((), body_slots) = hash_pool(width, &mut mem, |sink| {
+                let mut blocks = vec![BlockManifest {
+                    name: b"pc.ram".to_vec(),
+                    used_length: fills.len() as u64 * PAGE_SIZE,
+                    page_hashes: vec![],
+                }];
+                sink.declare(&mut blocks[0])?;
+                for (i, &f) in fills.iter().enumerate() {
+                    if f == 0 {
+                        sink.zero(&mut blocks, 0, i)?;
+                    } else {
+                        let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                        body.extend_from_slice(&[f; PAGE_SIZE as usize]);
+                        sink.page(&mut blocks, 0, i, body)?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("body feed");
+
+            let tmp2 = tempfile::tempdir().unwrap();
+            let mut mem2 = seed_store(tmp2.path());
+            let src = pages_from(&fills);
+            let ((), ref_slots) =
+                hash_pool_live(width, &mut mem2, src, |sink| {
+                    let mut blocks = vec![BlockManifest {
+                        name: b"pc.ram".to_vec(),
+                        used_length: fills.len() as u64 * PAGE_SIZE,
+                        page_hashes: vec![],
+                    }];
+                    sink.declare(&mut blocks[0])?;
+                    for (i, _) in fills.iter().enumerate() {
+                        sink.page_ref(&mut blocks, 0, i)?;
+                    }
+                    Ok(())
+                })
+                .expect("ref feed");
+            assert_eq!(body_slots, ref_slots, "width {width}: slots must match");
+            // zero fills collapsed to the shared zero chunk
+            for (i, &f) in fills.iter().enumerate() {
+                assert_eq!(ref_slots[0][i] == zero, f == 0, "width {width} slot {i}");
+            }
+        }
+    }
+
+    /// Dedup preclassification: against a store that already holds a page's
+    /// chunk (the HIT case) the ref feed appends NOTHING — mem.pack does not
+    /// grow — while a MISS alone appends its record once.
+    #[test]
+    fn dedup_hits_append_nothing_and_misses_append_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = seed_store(tmp.path());
+        // Prefill the store with fill-7's chunk: every later 7-page is a HIT.
+        let mut body7 = PAGE_SIZE.to_le_bytes().to_vec();
+        body7.extend_from_slice(&[7u8; PAGE_SIZE as usize]);
+        let h7 = mem.write_record(CHUNK_TAG, &body7).unwrap();
+        mem.commit().unwrap();
+        let before = mem.mem_len();
+        drop(mem);
+
+        let fills: Vec<u8> = vec![7, 7, 9, 7, 0, 9, 8];
+        let mut mem = MemStore::open(tmp.path()).unwrap();
+        let src = pages_from(&fills);
+        let ((), slots) = hash_pool_live(4, &mut mem, src, |sink| {
+            let mut blocks = vec![BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: fills.len() as u64 * PAGE_SIZE,
+                page_hashes: vec![],
+            }];
+            sink.declare(&mut blocks[0])?;
+            for (i, _) in fills.iter().enumerate() {
+                sink.page_ref(&mut blocks, 0, i)?;
+            }
+            Ok(())
+        })
+        .expect("ref feed");
+
+        // Exactly two novel chunks (fills 9 and 8) were appended: the three
+        // HIT 7-pages and the zero page appended nothing. (One novel record's
+        // size is probed by appending a fresh fill after the feed.)
+        let grew = mem.mem_len() - before;
+        let probe_before = mem.mem_len();
+        let mut probe = PAGE_SIZE.to_le_bytes().to_vec();
+        probe.extend_from_slice(&[0xABu8; PAGE_SIZE as usize]);
+        mem.write_record(CHUNK_TAG, &probe).unwrap();
+        let rec_size = mem.mem_len() - probe_before;
+        mem.commit().unwrap();
+        assert_eq!(
+            grew, 2 * rec_size,
+            "expected exactly the two novel chunk records, grew {grew} bytes (one record = {rec_size})"
+        );
+        assert_eq!(slots[0][0], h7, "the HIT page resolves to the stored chunk");
+        assert_eq!(slots[0][1], h7);
+        assert_eq!(slots[0][3], h7);
+        assert_eq!(slots[0][4], zero_chunk_hash());
+        assert_eq!(slots[0][2], slots[0][5], "duplicate MISS dedups to one chunk");
+        // and every named hash reads back its page bytes
+        for (i, &f) in fills.iter().enumerate() {
+            if f == 0 {
+                continue;
+            }
+            let body = mem.read_record(CHUNK_TAG, &slots[0][i]).unwrap();
+            assert_eq!(&body[8..], &[f; PAGE_SIZE as usize][..], "slot {i}");
+        }
     }
 }

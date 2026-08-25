@@ -60,6 +60,18 @@ pub fn object_hash(tag: &[u8], body: &[u8]) -> Hash {
     Hash(*hasher.finalize().as_bytes())
 }
 
+/// blake3(tag || part1 || part2) — the incremental form of `object_hash`
+/// for callers that stream a record body without materializing it (the live
+/// split's zero-copy page hashing reads the 4 KiB straight out of the guest
+/// mapping). Byte-identical digest to `object_hash(tag, &(part1 ++ part2))`.
+pub fn object_hash_parts(tag: &[u8], part1: &[u8], part2: &[u8]) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag);
+    hasher.update(part1);
+    hasher.update(part2);
+    Hash(*hasher.finalize().as_bytes())
+}
+
 /// Serde form: the lowercase hex string (Phase 6 state blobs; spec: hashes
 /// serialize as hex). Deserialization is the strict ref form (exactly 64 hex
 /// chars, either case).
@@ -104,6 +116,23 @@ mod tests {
         assert_eq!(
             hash_to_hex(&object_hash(b"tree", &0u32.to_le_bytes())),
             "a54658e3e0c0d04b4f424999f78ea2fc8a937c6c0d8752d2aeb67f967ab8ac42"
+        );
+    }
+
+    #[test]
+    fn object_hash_parts_matches_the_concatenated_form() {
+        let mut body = 5u64.to_le_bytes().to_vec();
+        body.extend_from_slice(b"hello");
+        let joined = object_hash(b"blob", &body);
+        assert_eq!(
+            object_hash_parts(b"blob", &body[..4], &body[4..]),
+            joined,
+            "incremental parts hashing must equal the single-shot form"
+        );
+        assert_eq!(
+            object_hash_parts(b"blob", &[], &body),
+            joined,
+            "empty prefix part is the same stream"
         );
     }
 

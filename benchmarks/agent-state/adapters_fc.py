@@ -2157,11 +2157,20 @@ class FcAgentvfsAdapter:
             block_rebind = self._block_rebind_upper(
                 root, extra.get("restore_paths", ()))
         t3 = time.perf_counter()
-        load_resp = self.fc("PUT", "/snapshot/load", {
+        # TRACK: carry dirty tracking across the restore — FC's load body
+        # honors track_dirty_pages (the restored VM's guest memory is
+        # created with KVM bitmaps and the fs device re-arms its LOG_SHMFD
+        # log at activate). Without it the next TRACK checkpoint's GET
+        # /vm/guest-dirty-log fails loudly (tracking off on the restored
+        # process — it never ran the boot-time machine-config PUT).
+        load_body = {
             "snapshot_path": str(vmstate),
             "mem_backend": {"backend_path": str(sdir / "serve.sock"),
                             "backend_type": "Uffd"},
-            "resume_vm": True})
+            "resume_vm": True}
+        if self._track_dirty():
+            load_body["track_dirty_pages"] = True
+        load_resp = self.fc("PUT", "/snapshot/load", load_body)
         t_load = (time.perf_counter() - t3) * 1e6
         resume = extra.get("resume_step")
         # the restored driver is parked at the CHECKPOINT's wait (snapshot
@@ -2435,10 +2444,15 @@ class FcAgentvfsAdapter:
             # Phase 25: same upper rebind as the uffd path.
             self._block_rebind_upper(root, extra.get("restore_paths", ()))
         t2 = time.perf_counter()
-        load_resp = self.fc("PUT", "/snapshot/load", {
+        # TRACK: same restore-body flag as the uffd rollback path (the
+        # file-mode restore is also a fresh FC process).
+        file_load_body = {
             "snapshot_path": str(vmstate),
             "mem_backend": {"backend_path": str(mem), "backend_type": "File"},
-            "resume_vm": True})
+            "resume_vm": True}
+        if self._track_dirty():
+            file_load_body["track_dirty_pages"] = True
+        load_resp = self.fc("PUT", "/snapshot/load", file_load_body)
         t_load = (time.perf_counter() - t2) * 1e6
         resume = extra.get("resume_step")
         seq_k = self.ckpt_seq[label]
@@ -2578,15 +2592,20 @@ class FcAgentvfsAdapter:
             lr = None
             def do_load():
                 nonlocal lr
+                # TRACK: same restore-body flag as the rollback paths (the
+                # child is a fresh FC process too).
+                body = {
+                    "snapshot_path": str(vmstate),
+                    "mem_backend": {"backend_path": str(
+                                        cdir / "serve.sock" if use_uffd else mem),
+                                    "backend_type": "Uffd" if use_uffd else "File"},
+                    "resume_vm": True}
+                if self._track_dirty():
+                    body["track_dirty_pages"] = True
                 lr = subprocess.run(
                     ["curl", "-sS", "--unix-socket", str(cdir / "fc.sock"),
                      "-X", "PUT", "-H", "Content-Type: application/json",
-                     "--data-raw", json.dumps({
-                         "snapshot_path": str(vmstate),
-                         "mem_backend": {"backend_path": str(
-                                             cdir / "serve.sock" if use_uffd else mem),
-                                         "backend_type": "Uffd" if use_uffd else "File"},
-                         "resume_vm": True}),
+                     "--data-raw", json.dumps(body),
                      "http://localhost/snapshot/load"],
                     capture_output=True, text=True)
             if self._block():

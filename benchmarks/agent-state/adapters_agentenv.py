@@ -35,7 +35,6 @@ TTL gotcha: sandboxes expire (timeout); every create/fork here sets 3600s
 and autoPause=false so cells don't die mid-run.
 """
 import json
-import os
 import re
 import subprocess
 import time
@@ -43,12 +42,16 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
-from adapters_git import wait_done_timeout_s
+from adapters_git import cumulative_enabled, du_bytes, wait_done_timeout_s
 
 REPO = Path(__file__).resolve().parents[2]
-AENV = str(REPO / "thirdparty/AgentENV/target/debug/aenv")
+# RELEASE is the record binary since the 2026-08-24 SWE-bench re-test
+# config: AgentENV v0.1.3 (7f4a9b9 — KVM dirty tracking default-on, the
+# 07933a6-era numbers are a different baseline on both axes, §1). Debug via
+# editing here; no env override.
+AENV = str(REPO / "thirdparty/AgentENV/target/release/aenv")
 SERVER = "http://localhost:8000"
-API_KEY = "agentstate"
+API_KEY = "agentstate-swe-bench-retest-2026"  # v0.1.3 validates: 32–256 URL-safe chars
 TTL = 3600          # sandbox lifetime, seconds (generous on purpose)
 # envelope: 4 GiB on every arm (owner decision 2026-08-10, matrix.json
 # "envelope" amendment — 2048 in the v5 run)
@@ -125,15 +128,7 @@ PYEOF"""
 
 
 def snap_store_bytes():
-    total = 0
-    for store in SNAP_STORES:
-        for root, _, files in os.walk(store):
-            for f in files:
-                try:
-                    total += os.lstat(os.path.join(root, f)).st_size
-                except OSError:
-                    pass
-    return total
+    return sum(du_bytes(store) for store in SNAP_STORES)
 
 
 def image_name(iid, arch="x86_64"):
@@ -324,6 +319,20 @@ class AgentenvFcAdapter:
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
 
+    def _archive_run_logs(self):
+        """Best-effort pull of the in-guest driver logs. Called on success
+        AND on the wait_done failure paths — a timed-out cell must not
+        lose the evidence of where the driver stalled (2026-08-24: the
+        first requests validation cell burned its 3600s budget and the
+        old code archived nothing)."""
+        (self.run_dir / "run").mkdir(exist_ok=True)
+        for name in ("steps-log.csv", "driver.log", "exec.log"):
+            try:
+                (self.run_dir / "run" / name).write_bytes(
+                    self._get(f"{GRUN}/{name}"))
+            except Exception:  # noqa: BLE001 — file may not exist yet
+                pass
+
     def wait_done(self):
         """Driver gone is only fatal if it stays gone — a rollback replaces
         the whole sandbox (exec fails) for the restore window."""
@@ -331,6 +340,7 @@ class AgentenvFcAdapter:
         gone_since = None
         while True:
             if time.time() - t0 > wait_done_timeout_s(3600):
+                self._archive_run_logs()
                 raise TimeoutError("driver never finished")
             sid = self.sid
             if not sid:
@@ -347,16 +357,13 @@ class AgentenvFcAdapter:
                 time.sleep(2)
                 continue
             if "done" in out:
-                (self.run_dir / "run").mkdir(exist_ok=True)
-                (self.run_dir / "run" / "steps-log.csv").write_bytes(
-                    self._get(f"{GRUN}/steps-log.csv"))
-                (self.run_dir / "run" / "driver.log").write_bytes(
-                    self._get(f"{GRUN}/driver.log"))
+                self._archive_run_logs()
                 return
             if "gone" in out:
                 if gone_since is None:
                     gone_since = time.time()
                 elif time.time() - gone_since > 120:
+                    self._archive_run_logs()
                     raise RuntimeError("driver died mid-run (see archived logs)")
             else:
                 gone_since = None
@@ -371,12 +378,34 @@ class AgentenvFcAdapter:
                     api("DELETE", f"/sandboxes/{sid}", timeout=60)
                 except Exception:  # noqa: BLE001 — teardown is best-effort
                     pass
-        # snapshots persist beyond the sandbox (they are templates)
-        for snap in self.snapshots:
-            try:
-                api("DELETE", f"/templates/{snap}", timeout=300)
-            except Exception:  # noqa: BLE001
-                pass
+        # snapshots persist beyond the sandbox (they are templates) —
+        # cumulative mode keeps them too: the server-global store is the
+        # metric's subject (no inter-cell store cleanup; the sandboxes
+        # above still die — lifecycle)
+        if not cumulative_enabled():
+            for snap in self.snapshots:
+                try:
+                    api("DELETE", f"/templates/{snap}", timeout=300)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # --------------------------------------------- cumulative store (metric)
+    def cumulative_store_paths(self):
+        # SNAP_STORES are server-global — nothing to relocate; both summed
+        return list(SNAP_STORES) if cumulative_enabled() else []
+
+    def cumulative_store_split(self):
+        """fs = the overlaybd layer repository + per-snapshot runtime
+        rootfs dirs; mem = the runtime memory dirs."""
+        if not cumulative_enabled():
+            return None, None, None
+        fs = du_bytes(SNAP_STORES[0])
+        mem = 0
+        rt = SNAP_STORES[1] / "runtime"
+        for d in rt.glob("*") if rt.exists() else []:
+            fs += du_bytes(d / "rootfs")
+            mem += du_bytes(d / "memory")
+        return fs, mem, "fs=overlaybd layer repo + runtime rootfs; mem=runtime memory"
 
     # ---------------------------------------------------------- verbs
     def _checkpoint(self, label, seq):

@@ -52,6 +52,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 
@@ -1304,9 +1305,73 @@ def main():
     env["HF_DATASETS_OFFLINE"] = "1"
     env["HF_DATASETS_CACHE"] = f"{mirror}/hf/datasets"
 
-    driver = Driver(steps, args.workspace, run_dir, args.think_cap, env,
-                    transport=args.transport)
-    rc = driver.run()
+    # Local httpbin staged offline on every arm (2026-08-25, SWE-bench
+    # re-test; supersedes the 2026-08-24 pytest-httpbin-only staging, whose
+    # in-process fixture this requests vintage never uses). requests-1921's
+    # suite builds URLs from the HTTPBIN_URL env var (module-level helper),
+    # defaulting to httpbin.org. With egress off, the four suite steps that
+    # don't set it cost ~8s/test (118 tests ~= 16 min each, measured live
+    # 2026-08-25) and a linear cell blows the 3600s budget. Serving httpbin
+    # locally from the mirror and exporting HTTPBIN_URL keeps replay fully
+    # network-off (owner rule) and deterministic. Steps that set
+    # HTTPBIN_URL=...:8765 explicitly hit the same server; the trajectory's
+    # own late `python -m httpbin.core --port 8765` then fails to bind, but
+    # that step's rc comes from its trailing curl, which we answer — rc is
+    # unchanged. The server is a driver child started before every
+    # checkpoint, so memory snapshots carry it into restores and forks.
+    # check=False: a mirror miss degrades to the trajectory's own mechanics.
+    pip = str(Path(conda_env) / "pip")
+    inst = subprocess.run(
+        [pip, "install", "--no-cache-dir", "-q", "pytest-httpbin", "httpbin"],
+        env=env, check=False, capture_output=True, text=True)
+    print(f"pytest-httpbin staging rc={inst.returncode}: "
+          f"{(inst.stdout + inst.stderr).strip()[-120:]}", flush=True)
+
+    httpbin_proc = None
+    if inst.returncode == 0:
+        httpbin_proc = subprocess.Popen(
+            [str(Path(conda_env) / "python"), "-m", "httpbin.core",
+             "--host", "127.0.0.1", "--port", "8765"],
+            stdin=subprocess.DEVNULL,
+            stdout=open(run_dir / "httpbin-server.log", "wb"),
+            stderr=subprocess.STDOUT)
+        # ready when /get answers — also true if a stale server from a
+        # crashed null-arm cell still holds the port (self-healing reuse)
+        ready = False
+        for _ in range(30):
+            try:
+                with urllib.request.urlopen(
+                        "http://127.0.0.1:8765/get", timeout=1) as r:
+                    ready = r.status == 200
+            except Exception:  # noqa: BLE001 — not up yet
+                pass
+            if ready:
+                break
+            if httpbin_proc.poll() is not None and _ > 2:
+                break  # ours died (e.g. bind); keep polling handles stale
+            time.sleep(0.5)
+        if ready:
+            env["HTTPBIN_URL"] = "http://127.0.0.1:8765"
+            print("local httpbin ready on 127.0.0.1:8765; HTTPBIN_URL exported",
+                  flush=True)
+        else:
+            print("local httpbin NOT ready; suite steps degrade to fast-fail "
+                  "egress (cell will run long)", file=sys.stderr, flush=True)
+            if httpbin_proc.poll() is None:
+                httpbin_proc.kill()
+            httpbin_proc = None
+
+    try:
+        driver = Driver(steps, args.workspace, run_dir, args.think_cap, env,
+                        transport=args.transport)
+        rc = driver.run()
+    finally:
+        if httpbin_proc is not None and httpbin_proc.poll() is None:
+            httpbin_proc.terminate()
+            try:
+                httpbin_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                httpbin_proc.kill()
 
     with open(run_dir / "steps-log.csv", "w", newline="") as f:
         w = csv.writer(f)

@@ -34,7 +34,9 @@ DRIVER = HERE / "replay_driver.py"
 MIRROR = REPO / "benchmarks/agent-state/mirror"
 
 sys.path.insert(0, str(HERE))
-from adapters_git import GitCriuAdapter, wait_done_timeout_s  # noqa: E402
+from adapters_git import (GitCriuAdapter, cumulative_enabled,
+                          cumulative_store_root, du_bytes,
+                          wait_done_timeout_s)  # noqa: E402
 from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
 from adapters_fc import FcAgentvfsAdapter  # noqa: E402
 from adapters_agentenv import AgentenvFcAdapter  # noqa: E402
@@ -95,6 +97,21 @@ class NullAdapter:
         return {"verb": verb, "latency_us": int((time.perf_counter() - t0) * 1e6),
                 "status": "cannot-express" if verb == "fork" else "ok",
                 "store_bytes_delta": 0, "rss_bytes_delta": 0}
+
+    # --------------------------------------------- cumulative store (metric)
+    def cumulative_store_paths(self):
+        # control arm: no store — the base's null/ dir stays empty; its
+        # rows prove the sampler + csv plumbing
+        if not cumulative_enabled():
+            return []
+        p = cumulative_store_root() / self.name
+        p.mkdir(parents=True, exist_ok=True)
+        return [p]
+
+    def cumulative_store_split(self):
+        if not cumulative_enabled():
+            return None, None, None
+        return None, None, "no store (control arm)"
 
     def wait_done(self):
         t0 = time.time()
@@ -331,6 +348,107 @@ def default_respond(run_dir, req, ok, extra=None):
     (run_dir / "run" / f"go-{req['seq']}.json").write_text(json.dumps(payload))
 
 
+def _cumulative_join_store(out_dir):
+    """Resolve + export the run's shared store base (AS_CUMULATIVE_STORE):
+    set → verbatim; else mint a stamped default ONCE per out-dir — the
+    cumulative-store.json marker joins every later cell of the run to the
+    same base (a fresh run: new out-dir, explicit AS_CUMULATIVE_STORE, or
+    remove the marker)."""
+    if os.environ.get("AS_CUMULATIVE_STORE"):
+        return
+    marker = out_dir / "cumulative-store.json"
+    if marker.exists():
+        root = json.loads(marker.read_text())["base"]
+    else:
+        root = str(Path("/mnt/disk/agentstate/cumulative-store")
+                   / time.strftime("%Y%m%d-%H%M%S"))
+        marker.write_text(json.dumps({"base": root}) + "\n")
+    os.environ["AS_CUMULATIVE_STORE"] = root
+
+
+def _cumulative_row(adapter, seq, verb):
+    """Append one cumulative.csv sample: total bytes of the arm's store
+    path(s), plus the fs-vs-memory split when the arm defines one (empty
+    columns + the arm's note otherwise). Off the verb path (called after
+    respond)."""
+    out_dir = adapter.cfg["run_dir"].parent
+    paths = adapter.cumulative_store_paths()
+    total = sum(du_bytes(p) for p in paths)
+    fs = mem = ""
+    note = "no store paths" if not paths else ""
+    if paths:
+        f, m, n = adapter.cumulative_store_split()
+        fs = "" if f is None else f
+        mem = "" if m is None else m
+        note = n
+    csv = out_dir / "cumulative.csv"
+    new = not csv.exists()
+    with open(csv, "a") as fh:
+        if new:
+            fh.write("arm,instance,shape,seq,verb,total_store_bytes,"
+                     "fs_store_bytes,mem_store_bytes,split_note\n")
+        fh.write(f"{adapter.name},{adapter.cfg['instance']},"
+                 f"{adapter.cfg['shape']},{seq},{verb},{total},"
+                 f"{fs},{mem},{note}\n")
+
+
+def _cumulative_summary(out_dir):
+    """Rewrite out/cumulative-summary.json (+ console block): per arm the
+    final store total, per-instance increments (instance-end rows), and
+    dedup ratio = Σ standalone per-instance footprints / shared total —
+    standalone = the perop store_bytes_delta sums of the same run's cells
+    (per-arm semantics as recorded; see the stamped note)."""
+    csv = out_dir / "cumulative.csv"
+    if not csv.exists():
+        return
+    arms = {}
+    for line in csv.read_text().splitlines()[1:]:
+        r = line.split(",")
+        if len(r) < 6:
+            continue
+        arm, inst, shape, verb, total = r[0], r[1], r[2], r[4], int(r[5])
+        a = arms.setdefault(arm, {"final": 0, "end": {}, "cells": {}})
+        a["final"] = total
+        if verb == "instance-end":
+            a["end"][inst] = total          # last instance-end wins
+        a["cells"][(inst, shape)] = True
+    out = {}
+    for arm, a in arms.items():
+        incs, prev = {}, 0
+        for inst, tot in a["end"].items():  # run order
+            incs[inst] = tot - prev
+            prev = tot
+        standalone = {}
+        for inst, shape in a["cells"]:
+            perop = out_dir / f"{inst}.{arm}.{shape}" / "perop.csv"
+            if not perop.exists():
+                continue
+            standalone[inst] = standalone.get(inst, 0) + sum(
+                int(r[6]) for r in
+                (l.split(",") for l in perop.read_text().splitlines()[1:])
+                if len(r) > 6)
+        final = a["final"]
+        out[arm] = {
+            "final_total_bytes": final,
+            "per_instance_increment_bytes": incs,
+            "standalone_perop_sum_bytes": standalone,
+            "dedup_ratio": round(sum(standalone.values()) / final, 3)
+                           if final else None,
+            "note": "dedup numerator = perop store_bytes_delta sums of the "
+                    "same run (per-arm semantics as recorded: agentvfs/"
+                    "branchfs/deltabox rows are store totals, git-criu's "
+                    "mixes per-label dumps with repo totals); denominator = "
+                    "the shared store total",
+        }
+    (out_dir / "cumulative-summary.json").write_text(
+        json.dumps(out, indent=1) + "\n")
+    print("== cumulative store ==")
+    for arm, a in out.items():
+        print(f"{arm}: final={a['final_total_bytes']} "
+              f"increments={a['per_instance_increment_bytes']} "
+              f"dedup={a['dedup_ratio']}")
+
+
 def watch_verbs(adapter, run_dir, metrics, stop):
     """Service verbs until stopped. Handler errors become failed metric
     rows and ALWAYS respond — a dead watcher must never strand the driver."""
@@ -353,6 +471,8 @@ def watch_verbs(adapter, run_dir, metrics, stop):
         respond(req, ok, respond_extra)
         if hasattr(adapter, "post_verb"):
             adapter.post_verb(req, m)
+        if cumulative_enabled():
+            _cumulative_row(adapter, m["seq"], m["verb"])
         time.sleep(0.05)
 
 
@@ -364,12 +484,21 @@ def main():
     ap.add_argument("--frozen", default=str(REPO / "benchmarks/trajectory-gen/frozen"))
     ap.add_argument("--out-dir", default=str(HERE / "out"))
     ap.add_argument("--think-cap", type=float, default=0.0)
+    ap.add_argument("--cumulative", action="store_true",
+                    help="cumulative store mode (AS_CUMULATIVE=1 is the env "
+                         "form): cells share one persistent store base per "
+                         "arm; du sampled to cumulative.csv after every verb "
+                         "and instance")
     args = ap.parse_args()
+    if args.cumulative:
+        os.environ["AS_CUMULATIVE"] = "1"
 
     run_dir = Path(args.out_dir) / f"{args.instance}.{args.adapter}.{args.shape}"
     if run_dir.exists():
         shutil.rmtree(run_dir)
     (run_dir / "run").mkdir(parents=True)
+    if cumulative_enabled():
+        _cumulative_join_store(Path(args.out_dir))
 
     sh([
         sys.executable, str(HERE / "annotate.py"),
@@ -403,6 +532,9 @@ def main():
         watcher.join(timeout=5)
     finally:
         adapter.teardown()
+    if cumulative_enabled():
+        # instance-end sample after teardown (the store's settled state)
+        _cumulative_row(adapter, "", "instance-end")
     wall = time.time() - t0
 
     perop = run_dir / "perop.csv"
@@ -415,6 +547,9 @@ def main():
     (run_dir / "verbs-detail.jsonl").write_text(
         "\n".join(json.dumps(m) for m in metrics) + ("\n" if metrics else "")
     )
+    if cumulative_enabled():
+        # after perop.csv: the dedup numerator reads its store_bytes_delta
+        _cumulative_summary(Path(args.out_dir))
     rcval = validate_rcs(run_dir, adapter.name, args.instance)
     if rcval["unexpected"]:
         cell_error = (cell_error + "; " if cell_error else "") + (
@@ -434,6 +569,8 @@ def main():
         "completeness": {"ok": comp["ok"], "executed": comp["executed"],
                          "expected": comp["expected"], "done": comp["done"]},
     }
+    if cumulative_enabled():
+        summary["cumulative_store_root"] = os.environ.get("AS_CUMULATIVE_STORE")
     if cell_error:
         summary["error"] = cell_error
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))

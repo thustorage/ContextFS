@@ -8,15 +8,17 @@
     "django__django-11532",
     "matplotlib__matplotlib-21568",
     "sympy__sympy-16597",
-    "sphinx-doc__sphinx-9229"
+    "sphinx-doc__sphinx-9229",
+    "psf__requests-1921",
+    "psf__requests-6028"
   ],
   "excluded_instances": {
-    "psf__requests-1921": "9 full test_requests.py suite runs per trajectory; post-mirror-fix these execute for real (httpbin now installs) and under no-egress replay each takes ~30-60 min (single-threaded local server + external-host timeouts, ~90% idle-blocked, measured 2026-08-09) → hours per cell, days per matrix. Owner decision 2026-08-10: overnight side-matrix with per-instance timeouts, run outside the counted 6-instance matrix. Side-matrix then abandoned 2026-08-12 (see side_matrix.status).",
-    "psf__requests-6028": "same class — 9 suite runs incl. test_lowlevel.py; same measurement. Owner decision 2026-08-10: same side-matrix treatment; side-matrix then abandoned 2026-08-12 (see side_matrix.status)."
+    "psf__requests-1921": "REINSTATED 2026-08-24 (owner decision, option C); mechanism CORRECTED 2026-08-25: the slow steps were never the nohup'd-server ones (those are ~2 s) — they are the four full-suite steps WITHOUT HTTPBIN_URL, which hit httpbin.org and cost ~8 s/test with fast-fail egress (118 tests ~= 16 min per step; live probe 2026-08-25, first validation cell burned its 3600 s budget there). The pytest-httpbin fixture alone could never help: this requests vintage builds URLs from the HTTPBIN_URL env var, not from fixtures. Final harness fix: replay_driver.py stages pytest-httpbin+httpbin offline from the mirror on EVERY arm, then serves httpbin locally on 127.0.0.1:8765 and exports HTTPBIN_URL — fully network-off replay (owner rule), suite steps 6.8-8.2 s rc=0, and the rc profile now MATCHES the original recording (tests pass) instead of fail-failing. Validated 2026-08-25 on one requests-1921 linear cell per VM arm: agentenv-fc 64.2 s wall green, agentvfs-fc 33.8 s wall green. Historical: excluded 2026-08-10 (hours per cell); side-matrix abandoned 2026-08-12 (exposed the bde760a wait-cap bug, fixed); an intermediate '2.72 s' re-measure was a pytest-httpbin-assisted artifact, recorded for honesty.",
+    "psf__requests-6028": "REINSTATED 2026-08-24 (owner decision, option C) — same class, same mechanism (see psf__requests-1921); validated by the counted matrix itself. Historical: 9 suite runs incl. test_lowlevel.py; excluded 2026-08-10; side-matrix abandoned 2026-08-12."
   },
   "side_matrix": {
-    "status": "ABANDONED 2026-08-12 (owner decision): two start attempts proved the wall-time estimate — ~90% idle-blocked suite steps give multi-hour cells, so a 32-cell pass is days, not 'overnight'; the marginal evidence (environment-reproduction coverage on the most network-heavy instances) did not pay for the host time. The requests pair stays excluded; the 6-instance matrix is the counted matrix. The attempt did expose one harness bug, fixed in bde760a: the internal wait_done/deadline caps (3600/300/600 s) fired before the 6 h cell budget.",
-    "instances": ["psf__requests-1921", "psf__requests-6028"],
+    "status": "MOOT 2026-08-24 — the requests pair is reinstated into the counted 8-instance matrix (see excluded_instances); no side-matrix runs. 2026-08-25: with the local-httpbin driver fix the pair's cell walls are ordinary scale (33-64 s linear validated), so it rides execution.cell_timeout_s like every other instance; instances list emptied so gate14's side-matrix timeout branch no longer matches. Was: ABANDONED 2026-08-12 (owner decision): two start attempts proved the wall-time estimate — ~90% idle-blocked suite steps give multi-hour cells, so a 32-cell pass is days, not 'overnight'; the marginal evidence (environment-reproduction coverage on the most network-heavy instances) did not pay for the host time. The attempt did expose one harness bug, fixed in bde760a: the internal wait_done/deadline caps (3600/300/600 s) fired before the 6 h cell budget.",
+    "instances": [],
     "protocol": "overnight run, same arms/shapes/assertions as the counted matrix; cell timeouts sized per instance from measured step walls (owner decision 2026-08-10). Findings join the evidence base; latency bounds stay unasserted (no freeze).",
     "cell_timeout_s": {"linear": 21600, "fanout": 21600, "reset": 21600}
   },

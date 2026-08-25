@@ -46,7 +46,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from adapters_git import GitCriuAdapter, wait_done_timeout_s
+from adapters_git import GitCriuAdapter, du_bytes, wait_done_timeout_s
 
 BRANCHFS_BIN = Path(
     "/home/zzh/agentvfs-public/baselines/branchfs/target/release/branchfs"
@@ -68,6 +68,7 @@ def sh(cmd, check=True, **kw):
 
 class BranchfsCriuAdapter(GitCriuAdapter):
     name = "branchfs-criu"
+    CUMUL_ROOT_REPO = False   # fs coverage is branchfs, not git repos
 
     def __init__(self, cfg):
         super().__init__(cfg)
@@ -77,6 +78,25 @@ class BranchfsCriuAdapter(GitCriuAdapter):
     # ---------------------------------------------------------- helpers
     def _store_of(self, key):
         return f"{self.store}/{key}"
+
+    # ------------------------------------------------- cumulative store
+    def _cumul_binds(self):
+        """Cumulative mode: the four branchfs stores relocate whole (one
+        dir) under the shared base — per-cell, like the other container
+        arms (a store is keyed to ONE base tree and carries branch state;
+        sharing it across cells would leak the previous cell's branches)."""
+        if not self.cumul_store:
+            return []
+        (self.cumul_store / "branchfs-data").mkdir(exist_ok=True)
+        return ["-v", f"{self.cumul_store}/branchfs-data:{self.store}"]
+
+    def cumulative_store_split(self):
+        """fs = the branchfs stores; mem = the criu process dumps."""
+        s = self.cumul_store
+        if not s:
+            return None, None, None
+        mem = du_bytes(s / "criu-images")
+        return du_bytes(s) - mem, mem, "fs=branchfs stores; mem=criu dumps"
 
     def bfs(self, key, *args, check=True):
         self.dexec(["/opt/branchfs"] + list(args)

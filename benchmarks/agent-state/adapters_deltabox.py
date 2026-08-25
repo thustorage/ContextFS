@@ -75,7 +75,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from adapters_git import CRIU_IMAGE, wait_done_timeout_s
+from adapters_git import CRIU_IMAGE, du_bytes, wait_done_timeout_s
 from adapters_branchfs import BranchfsCriuAdapter
 
 HERE = Path(__file__).resolve().parent
@@ -122,6 +122,14 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
         return sum(self._backend_call(key, "storage_bytes")
                    for key in COVERED_STACKS.values())
 
+    def cumulative_store_split(self):
+        """fs = the deltafs layer stacks; mem = the criu process dumps."""
+        s = self.cumul_store
+        if not s:
+            return None, None, None
+        mem = du_bytes(s / "criu-images")
+        return du_bytes(s) - mem, mem, "fs=deltafs stacks; mem=criu dumps"
+
     # ---------------------------------------------------------- harness API
     def prepare(self):
         iid = self.iid
@@ -133,8 +141,20 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
             shutil.rmtree(cell)
         shutil.copytree(root, cell, symlinks=True)
         self.cell = cell
-        (cell / "deltafs").mkdir()
-        (cell / "criu-images").mkdir()
+        # cumulative mode: the stack roots + criu dumps relocate under the
+        # shared base (per-cell — a shared stack would hand the next cell
+        # the previous cell's layer state); the base-lower symlinks below
+        # still resolve per-cell through the DSRC binds
+        self.cumul_store = self._cumul_store_cell()
+        if self.cumul_store:
+            (self.cumul_store / "deltafs").mkdir(exist_ok=True)
+        else:
+            (cell / "deltafs").mkdir()
+            (cell / "criu-images").mkdir()
+        criu = (self.cumul_store / "criu-images") if self.cumul_store \
+            else (cell / "criu-images")
+        droot = (self.cumul_store / "deltafs") if self.cumul_store \
+            else (cell / "deltafs")
         envs = self.dexec_env_name(cell)
         self.env_path = f"/opt/miniconda3/envs/{envs}/bin"
         sh([
@@ -144,10 +164,10 @@ class DeltaboxSimAdapter(BranchfsCriuAdapter):
             # same envelope as the VM arms' guests (2 vCPU / 2 GiB, no swap)
             "--memory=4g", "--memory-swap=4g", "--cpus=2",
             # dumps go to host disk, like the VM arms' snapshots (was tmpfs)
-            "-v", f"{cell}/criu-images:/criu-images",
+            "-v", f"{criu}:/criu-images",
             "-v", f"{cell}/testbed:{DSRC}/testbed:ro",
             "-v", f"{cell}/opt/miniconda3:{DSRC}/conda:ro",
-            "-v", f"{cell}/deltafs:{DROOT}",
+            "-v", f"{droot}:{DROOT}",
             "-v", f"{Path(self.cfg['mirror'])}:/mirror:ro",
             "-v", f"{self.run_dir}:/work",
             "--entrypoint", "sleep",

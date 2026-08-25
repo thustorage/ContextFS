@@ -60,6 +60,43 @@ def wait_done_timeout_s(default):
     return int(os.environ.get("AGENTSTATE_WAIT_DONE_TIMEOUT_S", str(default)))
 
 
+def cumulative_enabled():
+    """AS_CUMULATIVE=1 (or harness.py --cumulative; either enables): one
+    persistent store base per arm shared by every cell of the run — no
+    inter-cell store teardown, sandboxes/containers still die on their own
+    lifecycle. The harness samples du into out/cumulative.csv after every
+    verb and instance (metric: cumulative storage overhead, approved
+    2026-08-24)."""
+    return os.environ.get("AS_CUMULATIVE", "") not in ("", "0", "false", "off")
+
+
+def cumulative_store_root():
+    """The run's shared store base. AS_CUMULATIVE_STORE wins verbatim;
+    otherwise harness.py resolves the default once per out-dir (stamped
+    marker) and exports the same var before any adapter runs."""
+    return Path(os.environ["AS_CUMULATIVE_STORE"])
+
+
+def du_bytes(path):
+    """Apparent bytes of a file or tree (lstat sizes, the
+    adapters_agentenv.snap_store_bytes precedent; dir inodes not
+    counted)."""
+    p = Path(path)
+    try:
+        if p.is_file():
+            return p.stat().st_size
+    except OSError:
+        return 0
+    total = 0
+    for root, _, files in os.walk(p):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
 def sh(cmd, check=True, **kw):
     return subprocess.run(cmd, check=check, **kw)
 
@@ -105,6 +142,10 @@ def collect_coverage_probes(run_dir):
 
 class GitCriuAdapter:
     name = "git-criu"
+    # cumulative mode: this arm relocates its TWO git repos beside the
+    # criu-images under the shared base (branchfs/deltabox carry no git
+    # repos — their fs coverage is their own store)
+    CUMUL_ROOT_REPO = True
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -114,6 +155,7 @@ class GitCriuAdapter:
         self.ckpt_seq = {}
         self.ckpt_sha = {}
         self.detail = []
+        self.cumul_store = None
 
     # ---------------------------------------------------------- helpers
     def dexec(self, argv, check=True, **kw):
@@ -134,6 +176,40 @@ class GitCriuAdapter:
     def dir_bytes(self, path):
         return int(self.dexec_out(["du", "-sb", path]).split()[0])
 
+    # ------------------------------------------------- cumulative store
+    def _cumul_store_cell(self):
+        """The cell's dir under the run's shared store base (cumulative
+        mode; None when off). Holds the cell's persistent legs — criu
+        dumps + the arm's fs store — so the cell dir itself stays pure
+        sandbox and dies at teardown as always (only the storage
+        persists). Per-cell (not per-instance): a fresh cell must start
+        from clean logical state — shared label dirs would collide and a
+        shared repo/replay would see the previous cell's commits."""
+        if not cumulative_enabled():
+            return None
+        d = cumulative_store_root() / self.name / f"{self.run_dir.name}.{os.getpid()}"
+        (d / "criu-images").mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _cumul_binds(self):
+        """Extra docker binds for cumulative mode (store legs relocated
+        out of the cell). Base: the two git repos."""
+        if not self.cumul_store or not self.CUMUL_ROOT_REPO:
+            return []
+        return ["-v", f"{self.cumul_store}/root.git:/.git",
+                "-v", f"{self.cumul_store}/testbed.git:/testbed/.git"]
+
+    def cumulative_store_paths(self):
+        return [self.cumul_store] if self.cumul_store else []
+
+    def cumulative_store_split(self):
+        """fs = the git repos; mem = the criu process dumps."""
+        s = self.cumul_store
+        if not s:
+            return None, None, None
+        mem = du_bytes(s / "criu-images")
+        return du_bytes(s) - mem, mem, "fs=git repos; mem=criu dumps"
+
     # ---------------------------------------------------------- harness API
     def prepare(self):
         iid = self.iid
@@ -145,7 +221,18 @@ class GitCriuAdapter:
             shutil.rmtree(cell)
         shutil.copytree(root, cell, symlinks=True)
         self.cell = cell
-        (cell / "criu-images").mkdir()
+        self.cumul_store = self._cumul_store_cell()
+        if not self.cumul_store:
+            (cell / "criu-images").mkdir()
+        elif self.CUMUL_ROOT_REPO:
+            # the testbed repo joins the persistent legs (moved out of the
+            # sandbox copy; the empty dir stays as the nested-bind
+            # mountpoint); the / repo inits straight into its bind below
+            shutil.move(str(cell / "testbed" / ".git"),
+                        str(self.cumul_store / "testbed.git"))
+            (cell / "testbed" / ".git").mkdir()
+        criu = (self.cumul_store / "criu-images") if self.cumul_store \
+            else (cell / "criu-images")
         envs = self.dexec_env_name(cell)
         self.env_path = f"/opt/miniconda3/envs/{envs}/bin"
         sh([
@@ -157,7 +244,8 @@ class GitCriuAdapter:
             # raised from 2 GiB 2026-08-10, matrix.json envelope amendment)
             "--memory=4g", "--memory-swap=4g", "--cpus=2",
             # dumps go to host disk, like the VM arms' snapshots (was tmpfs)
-            "-v", f"{cell}/criu-images:/criu-images",
+            "-v", f"{criu}:/criu-images",
+            *self._cumul_binds(),
             "-v", f"{cell}/testbed:/testbed",
             "-v", f"{cell}/opt/miniconda3:/opt/miniconda3",
             "-v", f"{Path(self.cfg['mirror'])}:/mirror:ro",

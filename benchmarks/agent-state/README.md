@@ -38,6 +38,48 @@ Home of the R3 evaluation's replay harness (parent spec
 python3 harness.py --adapter null --instance pytest-dev__pytest-5631 --shape linear
 ```
 
+## Cumulative store mode (metric: cumulative storage overhead)
+
+`--cumulative` on harness.py, or `AS_CUMULATIVE=1` (either enables; default
+OFF). Every cell of the run then stores into ONE shared store base per arm
+and the store is never cleaned between cells/instances — sandboxes and
+containers still tear down on their own lifecycle; only the storage
+persists. After every verb and every instance the harness appends a
+`du`-style sample (lstat apparent bytes) to `<out-dir>/cumulative.csv`:
+
+```
+arm,instance,shape,seq,verb,total_store_bytes,fs_store_bytes,mem_store_bytes,split_note
+```
+
+and rewrites `<out-dir>/cumulative-summary.json` + a console block: per arm
+the final total, per-instance increments (instance-end rows), and the dedup
+ratio = Σ standalone per-instance footprints / shared total, where the
+standalone footprint is the perop `store_bytes_delta` sum of the same run's
+cells (per-arm semantics as recorded — see the summary's note).
+
+Per-arm store layout under the base:
+
+- `agentvfs-fc` — ONE pack store (`<base>/agentvfs-fc/store`): cells open
+  it RW in turn (the rollback-respawn pattern), chunks dedup across
+  instances; each cell mounts a fresh branch (`cum-…`) so it never rebuilds
+  the previous cell's tree. Split: `data.pack` (fs) vs `mem.pack` (mem).
+- `agentenv-fc` — the server-global `SNAP_STORES` (nothing to relocate,
+  both summed); cumulative teardown skips the template DELETEs. Split:
+  layer repo + runtime `rootfs` (fs) vs runtime `memory` (mem).
+- `git-criu` / `branchfs-criu` / `deltabox-sim` — per-cell dirs under
+  `<base>/<arm>/` holding that cell's criu-images + fs store (git repos /
+  branchfs stores / deltafs stacks). Per-cell, not per-instance: a fresh
+  cell must start from clean logical state (shared label dirs would
+  collide; a shared repo would leak the previous cell's commits) — the
+  bytes still accumulate under the base. Split: fs store vs criu dumps.
+- `null` — the control arm's dir stays empty (rows prove the plumbing).
+
+The base itself: `AS_CUMULATIVE_STORE=<dir>` verbatim when set; otherwise a
+stamped default under `/mnt/disk/agentstate/cumulative-store`, minted once
+per out-dir via the `<out-dir>/cumulative-store.json` marker so consecutive
+invocations join the same run (fresh run = new out-dir, explicit
+`AS_CUMULATIVE_STORE`, or remove the marker).
+
 ## AgentENV host setup (deferred — needs sudo)
 
 One-time, on this host (kernel 6.17 has `CONFIG_BLK_DEV_UBLK=m`):
@@ -51,11 +93,11 @@ export AENV_HOME_PATH=/mnt/disk/agentenv/home
 export AENV_DEPS_PATH=/mnt/disk/agentenv/deps
 
 # 3. one-time root setup (KVM group, ublk device perms, overlaybd config,
-#    network sysctls) — binary is already built (cargo build --workspace)
-sudo ./target/debug/server --setup-host --runtime-user zzh --runtime-group zzh
+#    network sysctls) — binary is already built (make release)
+sudo ./target/release/server --setup-host --runtime-user zzh --runtime-group zzh
 
 # 4. start the API server (auto-provisions firecracker/kernel/overlaybd deps)
-cd thirdparty/AgentENV && make start-server
+cd thirdparty/AgentENV && make start-server-release
 ```
 
 Then the fork smoke: create a sandbox from an swebench OCI image (its

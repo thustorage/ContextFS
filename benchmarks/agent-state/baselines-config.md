@@ -149,6 +149,39 @@ Per-instance latency record (mean of the two per-run cell medians; ms unless mar
 
 Headline: **A4 fork economics** — agentvfs store per 4-child fork 1–16 MB (CAS by-reference + lazy serve) vs agentenv 0–581 MB (dedup-thermal) vs git-criu 8.35–10.38 GB. Environment reproduction is the process arms' priced gap (codified image rebuild + 5 branchfs patches + worktree-glue repair; VM arms needed none).
 
+### 3c. VM arms — gate14 v15 (2026-08-25), 112/112 PASS
+
+`GATE14_ARMS="null,agentenv-fc,agentvfs-fc"`, **8 instances** × 3 shapes × 2 counted runs — the requests pair's first counted appearance (reinstated 2026-08-24; the suite steps that killed earlier runs hit httpbin.org at ~8 s/test with egress off, ~16 min per step. Fix: the driver serves httpbin locally on 127.0.0.1:8765 from the offline mirror and exports HTTPBIN_URL on every arm — fully network-off replay, suite steps 6.8–8.2 s, and the rc profile now matches the original recording). Everything **release**: AgentENV v0.1.3 server + CLI, vendored FC release (`9049b69fc`), nydusd/memsnap release. Whole gate 5 h 58 (was: multi-day). Cumulative-store mode: each arm rides ONE store across all 8 instances (per-verb + instance-end `du` in `runN/cumulative.csv`).
+
+**Verb latency** (median over both counted runs, all instances; ms):
+
+| verb | agentenv-fc | agentvfs-fc |
+|---|---|---|
+| checkpoint (linear) | 656 (439–1100) | 2771 (1467–4012) |
+| checkpoint (fanout) | 696 (443–2546) | 2716 (1536–4044) |
+| checkpoint (reset) | 363 (97–640) | 2176 (433–4031) |
+| rollback (reset) | 457 (376–903) | 667 (326–1310) |
+| fork N=4 (fanout) | 3943 (1499–308312) | 9063 (2821–117127) |
+
+**Latency accounting note (vs §3a/§3b — do not compare the rows naively):** v15's agentvfs-fc `latency_us` is the p62/§4af LIVE posture: the FULL pause window = state-only FC snapshot create + in-pause live split (`memsnap split --firecracker --live` over the brokered guest_mem memfd; hashes the full pre-faulted 4 GiB), `dump_us=0`. The v6/v7 rows were FILE mode: `latency_us` = the create call ALONE and the split was billed to a separate `dump_us` leg OFF the latency row — v7 django linear: latency 1133 ms + dump **6908 ms** ≈ 8.0 s of total verb work. v15 does the same work in 1.9–3.9 s inside the row (~2–4× less total work; the row looks ~2–3.5× "slower" purely because the boundary moved). The v6.1 linear-checkpoint row that BEAT agentenv (263–501 ms) rode `track_dirty_pages=ON` — abandoned by design in §4a (NPF-exit storms, no hardware dirty logging on this AMD host; `AGENTVFS_FC_TRACK=1` survives only as an A/B knob). Since the track-off retreat, agentvfs captures mincore-resident pages — agentenv's own design point — so checkpoint-latency parity-or-worse is expected; agentvfs's win is the storage side (below). agentenv's 656 ms is its native create + layer bookkeeping with no in-pause memory hashing, paid for at 592 MB/checkpoint.
+
+**Cumulative store, one shared store per arm over 8 consecutive instances** (the new metric; instance-end `du`):
+
+| after instance | agentvfs-fc total (fs/mem) | agentenv-fc total ¹ |
+|---|---|---|
+| 1 (pytest) | 1.15 GB (0.12/1.01) | 63.8 GB |
+| 4 (matplotlib) | 6.87 GB (0.24/6.48) | 81.2 GB |
+| 8 (requests-6028), run1 | **14.8 GB (0.62/13.8)** | **107.1 GB (+43.3 over the run)** |
+| 8 again, run2 | **29.3 GB (0.99/27.6)** | **154.4 GB (+41.8 again)** |
+
+Per-verb increments within run1: agentvfs checkpoint median **139 MB** (41–481), fork median **0.5 MB**; agentenv checkpoint median **592 MB** (78–2009). Marginal cost per additional instance: agentvfs ~1.85 GB vs agentenv ~5.4 GB (~2.9×); run2 costs agentenv the same again (no cross-run dedup) while agentvfs's fs side dedups (data.pack 0.62→0.99 GB across the repeat — the growth is mem packs, whose content genuinely differs). agentvfs memory packs dominate its store (4 GiB envelope × ~80 checkpoints); the fs side stays sub-GB.
+
+**A4 fork store** (perop, per 4-child fork): agentvfs **0.0–12.3 MB** every cell; agentenv bimodal 0.2–610 MB (first-touch spikes on pylint/matplotlib/requests pair, near-zero on repeats).
+
+¹ agentenv totals include its pre-existing overlaybd layer repo (~63.8 GB of warmed images at first instance-end — amortized base, not run cost); only the *growth* is comparable.
+
+Caveats: the agentenv fork max (308 s, both runs, requests-6028's second fork) is the VM-arm fork blocking to children-completion (wall ≈ slowest child's suffix replay — requests-6028's suffix is suite-heavy), not conversion or steady state. The perop `store_bytes_delta` on agentvfs/branchfs/deltabox remains a cumulative total, not a delta (dedup_ratio numerator inflation — agent-15 finding); `cumulative.csv` totals are `du`-based and unaffected.
+
 ## 4. Settled findings (2026-08-12/13 digs)
 
 **a. NPF-storm root cause (fixed, folded into §2).** In-guest exec-speed gap = NPF-exit storms on FC's demand-mapped RAM (no hardware dirty logging, this AMD host): first-touch population (no BIOS pre-touch; ~1 s per fresh guest GiB) + dirty-tracking write-protect re-arms per snapshot epoch. Proof: `kvm_exit` histograms (797k NPFs FC vs 1.3k qemu, one 18 s initrd probe). Fix: `track_dirty_pages` OFF (Diffs = mincore-resident, agentenv design point) + guest-RAM pre-fault at boot + parallel fork spawn + prepare-time baseline Full. Measured dead ends, all no-ops: host THP, `mitigations=off`, KSM, guest kernel class, CPUID exposure, FC debug-vs-release.

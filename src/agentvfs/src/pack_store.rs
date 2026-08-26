@@ -13,10 +13,12 @@
 //!   data.pack  8-byte magic "avpdata1", then self-framing object records
 //!   mem.pack   8-byte magic "avpmem1\0", then memory-snapshot records (9a)
 //!   meta.log   8-byte magic "avpmeta1", then Index, Head, IndexMem envelopes
-//!   index.snap / mem.idx  open-time index caches (below) — caches, never
-//!   authoritative. mem.idx is the mem half's p66 sorted table (mmap'd,
-//!   probed in place); the pre-p66 index-mem.snap is read for migration
-//!   only and removed at the first merge
+//!   index.snap / data.idx / mem.idx  open-time caches (below) — caches,
+//!   never authoritative. index.snap is the FS half's tiny heads cache
+//!   (v2: d0 + branch heads; the pre-p68 v1, with the inline index, is
+//!   read for migration only); data.idx and mem.idx are the two halves'
+//!   p66/p68 sorted tables (mmap'd, probed in place). The pre-p66
+//!   index-mem.snap is read for migration only, removed at the first merge
 //!
 //! data.pack record:
 //!   "AVD1"(4) ‖ payload_len u32 LE ‖ tag_len u8 ‖ tag ‖ body ‖ checksum u64 LE
@@ -41,27 +43,30 @@
 //! data_sync_offset means the storage stack violated the ordering rule and
 //! is `Corrupt` — continuing would invent state.
 //!
-//! Index snapshot caches make opens O(tail), not O(history): the RW owner
-//! persists the recovered index/heads and the trusted extents after its
-//! open scan and at every fsynced-prefix advance (write_ref, compact), via
-//! tmp-file + rename with a payload checksum. The mem half's cache is the
-//! one exception in shape: p66 replaces the serialized-HashMap snap with a
-//! sorted mem.idx table (git .idx v2 shape) that the open mmaps and probes
-//! in place — no load-first, no store-sized HashMap held in RAM. The table
-//! covers the entries at its last MERGE; everything since is the small
-//! in-memory delta, folded in by MemStore::commit on the merge cadence
-//! (mem_idx_merge_lag, below): the merge rewrites the whole table, so it
-//! amortizes exactly as the p65 snap persist did — a per-commit rewrite
-//! taxed every checkpoint with a full store-sized serialization. An opener
-//! adopts a table only when it verifies (magic/version/blake3 trailer),
-//! names the same (dev, ino) pack files — a compact rename swap invalidates
-//! it — and both files still reach the tabled extents — a recover-truncate
-//! below them invalidates it; anything else falls back to the pre-p66 snap
-//! (migration) or the full scan, and the tail past the extents gets exactly
-//! the full scan's validation. An adopted prefix is trusted, not re-read:
-//! corruption inside it (never a crash signature — the storage stack lying
-//! about fsynced bytes) is then detected only lazily at read, not at open.
-//! Read-only opens never write or delete the snapshots.
+//! Index caches make opens O(tail), not O(history), persisted via
+//! tmp-file + rename with a payload checksum. The FS half rides two: the
+//! tiny index.snap (version 2 — d0 + branch heads — rewritten at every
+//! fsynced-prefix advance: the RW open's post-scan state, write_ref,
+//! compact) and data.idx, the chunk index as a sorted table (git .idx v2
+//! shape) that the open mmaps and probes in place — no load-first, no
+//! store-sized HashMap held in RAM. The table covers the entries at its
+//! last MERGE; everything since is the small in-memory delta, folded in
+//! by write_ref on the merge cadence (pack_idx_merge_lag, below): the
+//! merge rewrites the whole table, so it amortizes instead of taxing
+//! every checkpoint with a full store-sized serialization (and, pre-p68,
+//! a whole-map clone under the read-state write lock). The mem half rides
+//! the same table format as mem.idx, merged by MemStore::commit; the
+//! pre-p68 v1 snap (extents + heads + inline index) and the pre-p66
+//! index-mem.snap are read for migration only. An opener adopts a table
+//! only when it verifies (magic/version/blake3 trailer), names the same
+//! (dev, ino) pack files — a compact rename swap invalidates it — and
+//! both files still reach the tabled extents — a recover-truncate below
+//! them invalidates it; anything else falls back to the migration snap or
+//! the full scan, and the tail past the extents gets exactly the full
+//! scan's validation. An adopted prefix is trusted, not re-read:
+//! corruption inside it (never a crash signature — the storage stack
+//! lying about fsynced bytes) is then detected only lazily at read, not
+//! at open. Read-only opens never write or delete the caches.
 //!
 //! Phase 6 adds a read-only open mode (`open_read_only`) for the lower layer
 //! of a forked child's layered store: same scan, but no create, no append
@@ -96,14 +101,18 @@ use crate::working_tree::EntryKind;
 pub const DATA_PACK_FILE: &str = "data.pack";
 pub const META_LOG_FILE: &str = "meta.log";
 pub const MEM_PACK_FILE: &str = "mem.pack";
-/// Open-time index caches (see the module doc): index.snap caches the FS
-/// half (data.pack/meta.log index + heads), mem.idx the mem half (the p66
-/// sorted, mmap-probed table). index-mem.snap is the pre-p66 mem cache:
-/// kept as a reader for migration only (a first merge writes mem.idx and
-/// removes it), never written anymore.
+/// Open-time caches (see the module doc): index.snap is the FS half's tiny
+/// heads cache (v2: d0 + heads; the pre-p68 v1 with the inline index is
+/// migration-only), data.idx / mem.idx the two halves' sorted mmap-probed
+/// tables. index-mem.snap is the pre-p66 mem cache: kept as a reader for
+/// migration only (a first merge writes mem.idx and removes it), never
+/// written anymore.
 pub const INDEX_SNAP_FILE: &str = "index.snap";
 pub const MEM_SNAP_FILE: &str = "index-mem.snap";
 pub const MEM_IDX_FILE: &str = "mem.idx";
+/// p68: the FS half's on-disk chunk-index table (same format as mem.idx;
+/// the IdxKind discriminates by file name + magic).
+pub const DATA_IDX_FILE: &str = "data.idx";
 pub const PACK_VERSION: &[u8; 2] = b"2\n";
 /// Phase 20: "3\n" = pack layout whose records may use the seekable-
 /// compressed encoding (compress.rs c-tags). Old binaries refuse a "3\n"
@@ -162,9 +171,11 @@ struct AppendState {
 
 /// Read-side state: index, branch heads, and the pread fd for data.pack.
 /// Compaction replaces all three under one write lock so readers never see
-/// new offsets against the old file.
+/// new offsets against the old file. p68: the index is the two-tier form
+/// (mmap'd data.idx base + small delta) — FUSE-path lookups probe it in
+/// place at file-open granularity.
 struct ReadState {
-    index: HashMap<Hash, IndexEntry>,
+    index: TieredIndex,
     heads: BTreeMap<String, HeadState>,
     data: Option<std::fs::File>,
 }
@@ -217,6 +228,11 @@ pub struct PackStore {
     identity_v4: std::sync::atomic::AtomicBool,
     /// Phase 20-F4: decoded c-chunk bodies (bounded; see DecodeCache).
     decode_cache: Mutex<DecodeCache>,
+    /// p68: the ON-DISK data.idx table's recorded meta.log coverage, as
+    /// adopted at open (MAGIC_LEN when no table was adopted). The FS merge
+    /// cadence's lag baseline; advanced only by a successful merge
+    /// (single-writer-sequenced: write_ref and compact).
+    idx_meta_end: std::sync::atomic::AtomicU64,
 }
 
 fn lock_poisoned(name: &str) -> CasError {
@@ -469,7 +485,7 @@ fn scan_data_record(file: &std::fs::File, pos: u64, file_len: u64) -> Result<Opt
 }
 
 struct RecoveredState {
-    index: HashMap<Hash, IndexEntry>,
+    index: TieredIndex,
     heads: BTreeMap<String, HeadState>,
     /// The head anchor (last Head's data_sync_offset) at `meta_len`.
     d0: u64,
@@ -477,14 +493,18 @@ struct RecoveredState {
     meta_len: u64,
 }
 
-/// A trusted prefix adopted from a valid snapshot: meta.log envelopes
-/// before `meta_len` and data.pack records before `data_len` are not
-/// re-parsed; the scan state starts from the snapshotted index/heads.
+/// A trusted prefix adopted from a valid cache: meta.log envelopes before
+/// `meta_len` and data.pack records before `data_len` are not re-parsed;
+/// the scan state starts from the cached index/heads. p68: the index is
+/// the two-tier form — an adopted data.idx table is the base and the
+/// scanned tail appends to the delta (a pre-p68 index.snap is the
+/// migration fallback: its whole map becomes the delta over an empty
+/// base).
 struct TrustedBase {
     d0: u64,
     data_len: u64,
     meta_len: u64,
-    index: HashMap<Hash, IndexEntry>,
+    index: TieredIndex,
     heads: BTreeMap<String, HeadState>,
 }
 
@@ -515,7 +535,7 @@ fn scan_consistent_prefix_from(
     let data_file_len = data.metadata()?.len();
     let meta_file_len = meta.metadata()?.len();
     let TrustedBase {
-        mut index,
+        index,
         mut heads,
         d0: base_d0,
         data_len: base_data_len,
@@ -524,7 +544,7 @@ fn scan_consistent_prefix_from(
         d0: MAGIC_LEN,
         data_len: MAGIC_LEN,
         meta_len: MAGIC_LEN,
-        index: HashMap::new(),
+        index: TieredIndex::new(PackIdx::empty(), HashMap::new()),
         heads: BTreeMap::new(),
     });
 
@@ -599,7 +619,7 @@ fn scan_consistent_prefix_from(
                 if beyond {
                     break;
                 }
-                index.insert(hash, IndexEntry { offset, record_len });
+                index.insert(hash, IndexEntry { offset, record_len })?;
             }
             MetaRecord::Head {
                 name, root, seqno, ..
@@ -625,13 +645,17 @@ fn scan_consistent_prefix_from(
     })
 }
 
-// -- the index snapshot cache (index.snap; mem.idx lives with the mem half,
-//    and the pre-p66 index-mem.snap reader hangs off MemStore::open for
-//    migration) ----------------------------------------------------------------
+// -- the open-time FS caches (the tiny heads snap + the data.idx sorted
+//    table; the mem half's mem.idx lives below, and the pre-p66
+//    index-mem.snap reader hangs off MemStore::open for migration) -------
 
 const INDEX_SNAP_MAGIC: &[u8; 8] = b"avpisnap";
 const MEM_SNAP_MAGIC: &[u8; 8] = b"avpmsnap";
 const SNAP_VERSION: u32 = 1;
+/// p68: version 2 of index.snap — the FS heads cache only (d0 + heads;
+/// the chunk index moved to data.idx). Version 1 files (extents + heads +
+/// the inline index) are read for migration only, never written anymore.
+const SNAP_VERSION_V2: u32 = 2;
 
 fn snap_dev_ino(f: &std::fs::File) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -645,29 +669,24 @@ fn snap_dev_ino_path(root: &Path, name: &str) -> Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
-/// Serialize the FS snapshot: magic ‖ version ‖ the two pack files'
-/// (dev, ino) identities ‖ d0 ‖ trusted data extent ‖ trusted meta extent ‖
-/// heads ‖ the index (offset-sorted: deterministic bytes) ‖ checksum.
-/// The checksum covers every preceding byte.
-#[allow(clippy::too_many_arguments)]
-fn encode_index_snap(
+/// Serialize the p68 FS heads cache: magic ‖ version(2) ‖ the two pack
+/// files' (dev, ino) identities ‖ d0 ‖ heads ‖ checksum. The chunk index
+/// lives in data.idx, so this file stays tiny — a per-write_ref persist
+/// costs microseconds, not the pre-p68 full-index serialization (and its
+/// full-map clone under the read-state write lock).
+fn encode_heads_snap(
     data_dev: u64,
     data_ino: u64,
     meta_dev: u64,
     meta_ino: u64,
     d0: u64,
-    data_len: u64,
-    meta_len: u64,
-    index: &HashMap<Hash, IndexEntry>,
     heads: &BTreeMap<String, HeadState>,
 ) -> Result<Vec<u8>> {
-    let mut entries: Vec<(&Hash, &IndexEntry)> = index.iter().collect();
-    entries.sort_by_key(|(_, e)| e.offset);
     let heads_len: usize = heads.keys().map(|n| 2 + n.len() + 40).sum();
-    let mut b = Vec::with_capacity(8 + 4 + 7 * 8 + 4 + heads_len + 4 + 48 * entries.len() + 8);
+    let mut b = Vec::with_capacity(8 + 4 + 5 * 8 + 4 + heads_len + 8);
     b.extend_from_slice(INDEX_SNAP_MAGIC);
-    b.extend_from_slice(&SNAP_VERSION.to_le_bytes());
-    for v in [data_dev, data_ino, meta_dev, meta_ino, d0, data_len, meta_len] {
+    b.extend_from_slice(&SNAP_VERSION_V2.to_le_bytes());
+    for v in [data_dev, data_ino, meta_dev, meta_ino, d0] {
         b.extend_from_slice(&v.to_le_bytes());
     }
     b.extend_from_slice(&(heads.len() as u32).to_le_bytes());
@@ -679,15 +698,6 @@ fn encode_index_snap(
         b.extend_from_slice(name.as_bytes());
         b.extend_from_slice(&h.root.0);
         b.extend_from_slice(&h.seqno.to_le_bytes());
-    }
-    if entries.len() > u32::MAX as usize {
-        return Err(CasError::InvalidInput("index.snap: index too large".into()));
-    }
-    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (h, e) in entries {
-        b.extend_from_slice(&h.0);
-        b.extend_from_slice(&e.offset.to_le_bytes());
-        b.extend_from_slice(&e.record_len.to_le_bytes());
     }
     let c = checksum8(&b);
     b.extend_from_slice(&c.to_le_bytes());
@@ -749,7 +759,7 @@ impl<'a> SnapCursor<'a> {
 /// Read a snapshot file and validate its framing: magic, version, and the
 /// trailing checksum over every preceding byte. None on any deviation —
 /// a missing or corrupt cache means a full scan, never an error.
-fn read_snap_file(root: &Path, name: &str, magic: &[u8; 8]) -> Option<Vec<u8>> {
+fn read_snap_file(root: &Path, name: &str, magic: &[u8; 8], version: u32) -> Option<Vec<u8>> {
     let b = std::fs::read(root.join(name)).ok()?;
     if b.len() < 8 + 4 + 8 || b[..8] != magic[..] {
         return None;
@@ -758,18 +768,22 @@ fn read_snap_file(root: &Path, name: &str, magic: &[u8; 8]) -> Option<Vec<u8>> {
     if checksum8(payload).to_le_bytes() != cksum[..] {
         return None;
     }
-    if u32::from_le_bytes(payload[8..12].try_into().ok()?) != SNAP_VERSION {
+    if u32::from_le_bytes(payload[8..12].try_into().ok()?) != version {
         return None;
     }
     Some(b)
 }
 
-/// Adopt the FS snapshot iff it parses, names these exact pack files
-/// (dev+ino — a compact rename swap invalidates it), and both files still
-/// reach its trusted extents (a recover-truncate below them invalidates
-/// it). None of this mutates anything — the read-only open uses it too.
+/// p68 migration: adopt the pre-p68 FS snapshot (version 1: trusted
+/// extents + heads + the inline index) iff it parses, names these exact
+/// pack files (dev+ino — a compact rename swap invalidates it), and both
+/// files still reach its trusted extents (a recover-truncate below them
+/// invalidates it). The inline map becomes the two-tier index's delta
+/// over an empty base; the first merge then writes data.idx and the next
+/// write_ref rewrites this file as version 2 (heads only). None of this
+/// mutates anything — the read-only open uses it too.
 fn load_index_snap(root: &Path, data: &std::fs::File, meta: &std::fs::File) -> Option<TrustedBase> {
-    let b = read_snap_file(root, INDEX_SNAP_FILE, INDEX_SNAP_MAGIC)?;
+    let b = read_snap_file(root, INDEX_SNAP_FILE, INDEX_SNAP_MAGIC, SNAP_VERSION)?;
     let mut c = SnapCursor {
         b: &b[12..b.len() - 8],
         pos: 0,
@@ -808,9 +822,132 @@ fn load_index_snap(root: &Path, data: &std::fs::File, meta: &std::fs::File) -> O
         d0,
         data_len,
         meta_len,
-        index,
+        index: TieredIndex::new(PackIdx::empty(), index),
         heads,
     })
+}
+
+/// Adopt the FS heads cache — either snap version: v2 (p68) parsed
+/// directly; v1 (pre-p68, migration) parsed for its d0 + heads section
+/// only, the inline index skipped (the data.idx ladder or the v1
+/// migration path supplies the index). The returned d0 is the
+/// persist-time fsync anchor (the scan's corruption boundary). Identity
+/// rules per version, exactly the full readers'.
+fn load_snap_heads(
+    root: &Path,
+    data: &std::fs::File,
+    meta: &std::fs::File,
+) -> Option<(u64, BTreeMap<String, HeadState>)> {
+    let b = std::fs::read(root.join(INDEX_SNAP_FILE)).ok()?;
+    if b.len() < 8 + 4 + 8 || b[..8] != INDEX_SNAP_MAGIC[..] {
+        return None;
+    }
+    let (payload, cksum) = b.split_at(b.len() - 8);
+    if checksum8(payload).to_le_bytes() != cksum[..] {
+        return None;
+    }
+    let version = u32::from_le_bytes(payload[8..12].try_into().ok()?);
+    let mut c = SnapCursor {
+        b: &b[12..b.len() - 8],
+        pos: 0,
+    };
+    let (data_dev, data_ino) = (c.u64()?, c.u64()?);
+    let (meta_dev, meta_ino) = (c.u64()?, c.u64()?);
+    let d0 = c.u64()?;
+    // v1 carries the trusted extents between d0 and the heads; v2 does
+    // not (they ride data.idx's watermarks now).
+    let (data_len, meta_len) = match version {
+        SNAP_VERSION => (c.u64()?, c.u64()?),
+        SNAP_VERSION_V2 => (MAGIC_LEN, MAGIC_LEN),
+        _ => return None,
+    };
+    if d0 < MAGIC_LEN {
+        return None;
+    }
+    if version == SNAP_VERSION && (data_len < MAGIC_LEN || meta_len < MAGIC_LEN || d0 > data_len) {
+        return None;
+    }
+    let head_count = c.u32()?;
+    let mut heads = BTreeMap::new();
+    for _ in 0..head_count {
+        let name_len = c.u16()? as usize;
+        let name = std::str::from_utf8(c.take(name_len)?).ok()?.to_string();
+        let mut root = [0u8; 32];
+        root.copy_from_slice(c.take(32)?);
+        let seqno = c.u64()?;
+        heads.insert(name, HeadState {
+            root: Hash(root),
+            seqno,
+        });
+    }
+    // v2 ends here (trailing bytes reject); v1's inline index is skipped —
+    // the ladder supplies the index from data.idx or the v1 full reader.
+    if version == SNAP_VERSION_V2 && !c.done() {
+        return None;
+    }
+    if snap_dev_ino(data).ok()? != (data_dev, data_ino) || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino) {
+        return None;
+    }
+    if version == SNAP_VERSION
+        && (data.metadata().ok()?.len() < data_len || meta.metadata().ok()?.len() < meta_len)
+    {
+        return None;
+    }
+    Some((d0, heads))
+}
+
+/// p68: the FS open's cache-adoption ladder, shared by the RW and
+/// read-only opens. Best first: the heads snap (d0 + branch heads, either
+/// snap version) over an adopted data.idx table — the two-tier base, with
+/// the tail past its coverage replaying into the delta during the scan.
+/// The table is adopted ONLY with a heads source: without one, branch
+/// heads predating the table's coverage would be silently lost (a
+/// cache-less open's full scan re-reads every Head envelope). Migration:
+/// a pre-p68 v1 index.snap wholesale (its inline index becomes the delta
+/// over an empty base; the first due merge writes data.idx, the next
+/// write_ref rewrites the snap as v2). Nothing adopts → the cold full
+/// scan. Returns the trusted base, the ON-DISK table's recorded meta.log
+/// coverage (the merge cadence's lag baseline — MAGIC_LEN on the
+/// migration and cold paths, so a table-less store past the lag
+/// re-establishes the cache at its first due merge), and whether any
+/// cache was adopted (the RW open's re-persist gate).
+fn adopt_fs_base(
+    root: &Path,
+    data: &std::fs::File,
+    meta: &std::fs::File,
+) -> (TrustedBase, u64, bool) {
+    if let (Some(idx), Some((d0, heads))) = (
+        load_pack_idx(root, IdxKind::Data, data, meta),
+        load_snap_heads(root, data, meta),
+    ) {
+        let meta_end = idx.b_len;
+        let data_len = idx.a_len;
+        return (
+            TrustedBase {
+                d0,
+                data_len,
+                meta_len: meta_end,
+                index: TieredIndex::new(idx, HashMap::new()),
+                heads,
+            },
+            meta_end,
+            true,
+        );
+    }
+    if let Some(tb) = load_index_snap(root, data, meta) {
+        return (tb, MAGIC_LEN, true);
+    }
+    (
+        TrustedBase {
+            d0: MAGIC_LEN,
+            data_len: MAGIC_LEN,
+            meta_len: MAGIC_LEN,
+            index: TieredIndex::new(PackIdx::empty(), HashMap::new()),
+            heads: BTreeMap::new(),
+        },
+        MAGIC_LEN,
+        false,
+    )
 }
 
 /// Persist a snapshot via tmp-file + rename, so a concurrent reader sees
@@ -824,21 +961,14 @@ fn persist_snap_file(root: &Path, name: &str, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The FS snapshot's persist choke points: the RW open's post-scan state,
-/// write_ref's fsynced-prefix advance, and compact's rename swap.
-fn persist_index_snap(
-    root: &Path,
-    d0: u64,
-    data_len: u64,
-    meta_len: u64,
-    index: &HashMap<Hash, IndexEntry>,
-    heads: &BTreeMap<String, HeadState>,
-) -> Result<()> {
+/// The FS heads cache's persist choke points: the RW open's post-scan
+/// state, write_ref's fsynced-prefix advance, and compact's rename swap.
+/// Best-effort at every call site: a lost snapshot costs one full scan at
+/// the next open, never correctness.
+fn persist_heads_snap(root: &Path, d0: u64, heads: &BTreeMap<String, HeadState>) -> Result<()> {
     let (data_dev, data_ino) = snap_dev_ino_path(root, DATA_PACK_FILE)?;
     let (meta_dev, meta_ino) = snap_dev_ino_path(root, META_LOG_FILE)?;
-    let b = encode_index_snap(
-        data_dev, data_ino, meta_dev, meta_ino, d0, data_len, meta_len, index, heads,
-    )?;
+    let b = encode_heads_snap(data_dev, data_ino, meta_dev, meta_ino, d0, heads)?;
     persist_snap_file(root, INDEX_SNAP_FILE, &b)
 }
 
@@ -916,7 +1046,7 @@ impl PackStore {
             root: root.to_path_buf(),
             append: Mutex::new(None),
             read: RwLock::new(ReadState {
-                index: HashMap::new(),
+                index: TieredIndex::new(PackIdx::empty(), HashMap::new()),
                 heads: BTreeMap::new(),
                 data: None,
             }),
@@ -927,6 +1057,7 @@ impl PackStore {
                 order: std::collections::VecDeque::new(),
                 cap: DECODE_CACHE_CAP,
             }),
+            idx_meta_end: std::sync::atomic::AtomicU64::new(MAGIC_LEN),
         }
     }
 
@@ -995,20 +1126,28 @@ impl PackStore {
         }
         let data = self.open_or_create(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
         let meta = self.open_or_create(META_LOG_FILE, META_FILE_MAGIC)?;
-        let base = load_index_snap(&self.root, &data, &meta);
-        let base_extents = base.as_ref().map(|b| (b.data_len, b.meta_len));
-        let recovered = recover(&data, &meta, base)?;
-        // Re-persist the cache only when the open moved state past the
-        // adopted snapshot — a clean reopen rewrites nothing.
+        // A crash mid-merge leaves the tmp orphaned (the rename never
+        // happened, so the previous data.idx — or none — is intact);
+        // sweep it like the image builder's .staging-*/.copy-* restarts.
+        let _ = std::fs::remove_file(self.root.join(format!("{DATA_IDX_FILE}.tmp")));
+        let (base, mut idx_meta_end, adopted) = adopt_fs_base(&self.root, &data, &meta);
+        let base_extents = adopted.then_some((base.data_len, base.meta_len));
+        let recovered = recover(&data, &meta, Some(base))?;
+        // Re-persist the heads cache only when the open moved state past
+        // the adopted caches — a clean reopen rewrites nothing. The
+        // data.idx merge fires on the shared cadence (a crash-recovery
+        // open that moved state past the lag completes the cache here;
+        // migrations complete at the first due write_ref).
         if base_extents != Some((recovered.data_len, recovered.meta_len)) {
-            let _ = persist_index_snap(
-                &self.root,
-                recovered.d0,
-                recovered.data_len,
-                recovered.meta_len,
-                &recovered.index,
-                &recovered.heads,
-            );
+            let _ = persist_heads_snap(&self.root, recovered.d0, &recovered.heads);
+            if pack_idx_merge_due(recovered.index.total_len(), idx_meta_end, recovered.meta_len)
+                && recovered
+                    .index
+                    .merge(&self.root, IdxKind::Data, recovered.data_len, recovered.meta_len)
+                    .unwrap_or(false)
+            {
+                idx_meta_end = recovered.meta_len;
+            }
         }
         let data_read = std::fs::OpenOptions::new()
             .read(true)
@@ -1019,6 +1158,8 @@ impl PackStore {
             wr.heads = recovered.heads;
             wr.data = Some(data_read);
         }
+        self.idx_meta_end
+            .store(idx_meta_end, std::sync::atomic::Ordering::Relaxed);
         let mut ap = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
         *ap = Some(AppendState {
             data,
@@ -1068,15 +1209,28 @@ impl PackStore {
         let data = self.open_existing_read_only(DATA_PACK_FILE, DATA_FILE_MAGIC)?;
         let meta = self.open_existing_read_only(META_LOG_FILE, META_FILE_MAGIC)?;
         // The scan half of recovery only: a torn tail simply ends the prefix
-        // here (nothing is truncated away). A valid snapshot is adopted
-        // (read-only opens never write or delete it) and the scan covers
-        // just the tail past its extents.
-        let base = load_index_snap(&self.root, &data, &meta);
-        let recovered = scan_consistent_prefix_from(&data, &meta, base)?;
+        // here (nothing is truncated away). Valid caches are adopted
+        // (read-only opens never write or delete them) and the scan covers
+        // just the tail past their coverage.
+        let open_t0 = std::time::Instant::now();
+        let (base, idx_meta_end, _) = adopt_fs_base(&self.root, &data, &meta);
+        let recovered = scan_consistent_prefix_from(&data, &meta, Some(base))?;
+        // p68 measurement hook (the spike A/B scripts): env-gated
+        // open-phase timing + tier sizes on stderr, quiet by default.
+        if std::env::var_os("AGENTVFS_FS_OPEN_TIMING").is_some() {
+            let (delta_len, base_len) = recovered.index.tier_sizes();
+            eprintln!(
+                "packstore open: {:.3} ms (base {base_len} entries, delta {delta_len} entries)",
+                open_t0.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
         wr.index = recovered.index;
         wr.heads = recovered.heads;
         wr.data = Some(data);
+        drop(wr);
+        self.idx_meta_end
+            .store(idx_meta_end, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1137,7 +1291,7 @@ impl PackStore {
         // Dedup hit: the adoption-equivalent — no append, no pending entry.
         {
             let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
-            if rd.index.contains_key(hash) {
+            if rd.index.contains(hash) {
                 return Ok(());
             }
         }
@@ -1173,8 +1327,8 @@ impl PackStore {
         }
         ap.meta_len += index_record.len() as u64;
         drop(ap_lk);
-        let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
-        wr.index.insert(*hash, IndexEntry { offset, record_len });
+        let wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+        wr.index.insert(*hash, IndexEntry { offset, record_len })?;
         pending.insert(*hash);
         Ok(())
     }
@@ -1182,7 +1336,7 @@ impl PackStore {
     pub(crate) fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
         let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
-            Some(e) => *e,
+            Some(e) => e,
             None => {
                 // Verbatim prefix the C++ control plane matches on.
                 return Err(CasError::Missing(format!(
@@ -1206,7 +1360,7 @@ impl PackStore {
         let hex = hash_to_hex(hash);
         let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
-            Some(e) => *e,
+            Some(e) => e,
             None => {
                 return Err(CasError::Missing(format!("tree object missing: {hex}")));
             }
@@ -1345,7 +1499,7 @@ impl PackStore {
         let hex = hash_to_hex(hash);
         let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
-            Some(e) => *e,
+            Some(e) => e,
             None => {
                 return Err(CasError::Missing(format!("tree object missing: {hex}")));
             }
@@ -1425,7 +1579,7 @@ impl PackStore {
         let hex = hash_to_hex(hash);
         let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
-            Some(e) => *e,
+            Some(e) => e,
             None => {
                 return Err(CasError::Missing(format!("tree object missing: {hex}")));
             }
@@ -1442,7 +1596,7 @@ impl PackStore {
 
     pub(crate) fn object_exists(&self, hash: &Hash) -> bool {
         match self.read.read() {
-            Ok(rd) => rd.index.contains_key(hash),
+            Ok(rd) => rd.index.contains(hash),
             Err(_) => false,
         }
     }
@@ -1455,9 +1609,9 @@ impl PackStore {
     /// Iterate every object in the store in append order.
     pub(crate) fn for_each_object(&self, f: &mut dyn FnMut(&Hash)) -> Result<()> {
         let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
-        let mut entries: Vec<(&Hash, &IndexEntry)> = rd.index.iter().collect();
+        let mut entries = rd.index.entries();
         entries.sort_by_key(|(_, e)| e.offset);
-        for (h, _) in entries {
+        for (h, _) in &entries {
             f(h);
         }
         Ok(())
@@ -1542,22 +1696,40 @@ impl PackStore {
         let meta_len = ap.meta.metadata().map_err(CasError::Io)?.len();
         ap.meta_len = meta_len;
         drop(ap_lk);
-        let (index, heads) = {
+        let heads = {
             let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
             wr.heads.insert(name.to_string(), HeadState { root: *root, seqno });
-            (wr.index.clone(), wr.heads.clone())
+            wr.heads.clone()
         };
-        // The cache's persist choke point: the fsynced prefix just advanced
+        // The heads cache's persist point: the fsynced prefix just advanced
         // to (data_sync_offset, meta_len) with this Head as the anchor.
         // Best-effort — a lost snapshot costs one full scan at the next open.
-        let _ = persist_index_snap(
-            &self.root,
-            data_sync_offset,
-            data_sync_offset,
-            meta_len,
-            &index,
-            &heads,
-        );
+        // p68: heads-only — the pre-p68 full-index serialization (and its
+        // whole-map clone under the read-state write lock) is gone; the
+        // chunk index rides data.idx, merged on the shared cadence.
+        let _ = persist_heads_snap(&self.root, data_sync_offset, &heads);
+        // The data.idx merge (best-effort, on the cadence): write_refs
+        // that skip it leave the on-disk table stale BY DESIGN; its
+        // recorded watermarks bound the next open's tail replay.
+        let idx_meta_end = self.idx_meta_end.load(std::sync::atomic::Ordering::Relaxed);
+        let total_len = self
+            .read
+            .read()
+            .map(|rd| rd.index.total_len())
+            .unwrap_or(0);
+        if pack_idx_merge_due(total_len, idx_meta_end, meta_len) {
+            let merged = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?
+                .index
+                .merge(&self.root, IdxKind::Data, data_sync_offset, meta_len)
+                .unwrap_or(false);
+            if merged {
+                self.idx_meta_end
+                    .store(meta_len, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         Ok(())
     }
 
@@ -1590,7 +1762,11 @@ impl PackStore {
                 .as_ref()
                 .ok_or_else(not_initialized)?
                 .try_clone()?;
-            (rd.index.clone(), rd.heads.clone(), fd)
+            (
+                rd.index.entries().into_iter().collect::<HashMap<Hash, IndexEntry>>(),
+                rd.heads.clone(),
+                fd,
+            )
         };
 
         // Mark (same walk semantics as the C++ gc): roots are all Head root
@@ -1605,7 +1781,7 @@ impl PackStore {
             }
             marked.insert(t);
             let entry = match index_snap.get(&t) {
-                Some(e) => *e,
+                Some(e) => e,
                 None => {
                     return Err(CasError::Missing(format!(
                         "tree object missing: {}",
@@ -1613,7 +1789,7 @@ impl PackStore {
                     )));
                 }
             };
-            let body = read_object_from(&read_fd, &entry, b"tree", &t)?;
+            let body = read_object_from(&read_fd, entry, b"tree", &t)?;
             let entries = deserialize_tree_entries(&body).map_err(|_| {
                 CasError::Corrupt(format!("mark: corrupt tree object: {}", hash_to_hex(&t)))
             })?;
@@ -1644,14 +1820,14 @@ impl PackStore {
             let marked_snapshot: Vec<Hash> = marked.iter().copied().collect();
             for h in marked_snapshot {
                 let entry = match index_snap.get(&h) {
-                    Some(e) => *e,
+                    Some(e) => e,
                     None => continue, // named by a tree but absent (copy skips it too)
                 };
-                let (_payload_len, tag) = read_record_header(&read_fd, &entry)?;
+                let (_payload_len, tag) = read_record_header(&read_fd, entry)?;
                 if tag != b"bman" {
                     continue;
                 }
-                let body = read_object_from(&read_fd, &entry, b"bman", &h)?;
+                let body = read_object_from(&read_fd, entry, b"bman", &h)?;
                 if body.len() < 12 {
                     return Err(CasError::Corrupt(format!(
                         "mark: short manifest: {}",
@@ -1808,8 +1984,12 @@ impl PackStore {
         // Rebuild: swap the append handles (the old fds point at unlinked
         // inodes) and the read state atomically under the write lock. The
         // rename swap changed the pack files' inodes, invalidating any
-        // prior index.snap by identity — persist the compacted state as the
-        // new cache (replayed Heads all carry dso = the new data extent).
+        // prior caches by identity — persist the compacted state as the
+        // new cache generation (replayed Heads all carry dso = the new
+        // data extent): the tiny heads snap, plus a fresh full data.idx
+        // (best-effort; a lost table costs one rescan at the next open,
+        // with the whole recovered index riding the delta until the first
+        // due merge).
         let data_append = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
@@ -1822,13 +2002,51 @@ impl PackStore {
             .read(true)
             .open(self.root.join(DATA_PACK_FILE))?;
         let snap_d0 = if heads_snap.is_empty() { MAGIC_LEN } else { data_len };
-        let _ = persist_index_snap(&self.root, snap_d0, data_len, meta_len, &new_index, &heads_snap);
+        let _ = persist_heads_snap(&self.root, snap_d0, &heads_snap);
+        let mut new_sorted: Vec<(Hash, IndexEntry)> = new_index.iter().map(|(h, e)| (*h, *e)).collect();
+        new_sorted.sort_unstable_by_key(|(h, _)| *h);
+        let write_fresh_table = || -> Option<PackIdx> {
+            let (a_dev, a_ino) = snap_dev_ino_path(&self.root, DATA_PACK_FILE).ok()?;
+            let (b_dev, b_ino) = snap_dev_ino_path(&self.root, META_LOG_FILE).ok()?;
+            let image = write_pack_idx(
+                &self.root,
+                IdxKind::Data,
+                (a_dev, a_ino, b_dev, b_ino),
+                data_len,
+                meta_len,
+                &PackIdx::empty(),
+                &new_sorted,
+            )
+            .ok()?;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .open(self.root.join(DATA_IDX_FILE))
+                .ok()?;
+            let map = IdxMapping::map(&f, image.file_len).ok()?;
+            Some(PackIdx {
+                map: Some(map),
+                a_dev,
+                a_ino,
+                b_dev,
+                b_ino,
+                a_len: data_len,
+                b_len: meta_len,
+                fanout: image.fanout,
+                count: image.count,
+            })
+        };
+        let new_tiered = match write_fresh_table() {
+            Some(table) => TieredIndex::new(table, HashMap::new()),
+            None => TieredIndex::new(PackIdx::empty(), new_index),
+        };
         {
             let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
-            wr.index = new_index;
+            wr.index = new_tiered;
             wr.heads = heads_snap;
             wr.data = Some(data_read);
         }
+        self.idx_meta_end
+            .store(meta_len, std::sync::atomic::Ordering::Relaxed);
         *ap = AppendState {
             data: data_append,
             meta: meta_append,
@@ -1892,7 +2110,7 @@ fn load_mem_snap(
     mem: &std::fs::File,
     meta: &std::fs::File,
 ) -> Option<(u64, u64, HashMap<Hash, IndexEntry>)> {
-    let b = read_snap_file(root, MEM_SNAP_FILE, MEM_SNAP_MAGIC)?;
+    let b = read_snap_file(root, MEM_SNAP_FILE, MEM_SNAP_MAGIC, SNAP_VERSION)?;
     let mut c = SnapCursor {
         b: &b[12..b.len() - 8],
         pos: 0,
@@ -1917,19 +2135,52 @@ fn load_mem_snap(
     Some((mem_len, meta_end, index))
 }
 
-// -- p66: the sorted mem.idx table (the mem half's index cache) --------------
+// -- p66/p68: the sorted .idx table (each pack half's on-disk index cache) ---
 
-const MEM_IDX_MAGIC: &[u8; 8] = b"avpmidx1";
-const MEM_IDX_VERSION: u32 = 1;
-/// magic(8) ‖ version(4) ‖ mem (dev,ino) ‖ meta (dev,ino) ‖ mem_len ‖
-/// meta_end — the header is everything before the fanout.
-const MEM_IDX_HEADER_LEN: usize = 8 + 4 + 6 * 8;
-const MEM_IDX_FANOUT_LEN: usize = 256 * 4;
+/// p68: the two pack halves share one table format; which half a table
+/// caches is fixed by its file name and magic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdxKind {
+    Mem,
+    Data,
+}
+
+impl IdxKind {
+    fn file_name(self) -> &'static str {
+        match self {
+            IdxKind::Mem => MEM_IDX_FILE,
+            IdxKind::Data => DATA_IDX_FILE,
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            IdxKind::Mem => b"avpmidx1",
+            IdxKind::Data => b"avpdidx1",
+        }
+    }
+
+    /// The half's data pack file + the shared meta.log — the table's two
+    /// identity/coverage files.
+    fn pack_files(self) -> (&'static str, &'static str) {
+        match self {
+            IdxKind::Mem => (MEM_PACK_FILE, META_LOG_FILE),
+            IdxKind::Data => (DATA_PACK_FILE, META_LOG_FILE),
+        }
+    }
+}
+
+const PACK_IDX_VERSION: u32 = 1;
+/// magic(8) ‖ version(4) ‖ pack-A (dev,ino) ‖ pack-B (dev,ino) ‖ a_len ‖
+/// b_len — the header is everything before the fanout. Pack-A is the
+/// half's data file (mem.pack / data.pack), pack-B the shared meta.log.
+const PACK_IDX_HEADER_LEN: usize = 8 + 4 + 6 * 8;
+const PACK_IDX_FANOUT_LEN: usize = 256 * 4;
 /// The sorted hash array starts right after header+fanout; the offset
 /// array after 32N bytes, the record-len array after 40N, and the 32-byte
 /// blake3 trailer closes the file (44N + 1116 bytes total).
-const MEM_IDX_HASHES_OFF: usize = MEM_IDX_HEADER_LEN + MEM_IDX_FANOUT_LEN;
-const MEM_IDX_TRAILER_LEN: usize = 32;
+const PACK_IDX_HASHES_OFF: usize = PACK_IDX_HEADER_LEN + PACK_IDX_FANOUT_LEN;
+const PACK_IDX_TRAILER_LEN: usize = 32;
 
 /// A read-only MAP_PRIVATE mapping of one verified mem.idx table, unmapped
 /// on drop. The table file is immutable once renamed into place — a merge
@@ -1979,40 +2230,40 @@ impl Drop for IdxMapping {
     }
 }
 
-/// One verified mem.idx table, mmap'd read-only and probed in place (no
-/// load-first): the git .idx v2 shape adapted to the append-only mem.pack.
-/// A 256-way fanout on the hash's first byte over a contiguous sorted hash
-/// array, then parallel offset (u64) / record-len (u32) arrays; a blake3
-/// trailer over every preceding byte makes a torn or partial table fail
-/// the open-time verify instead of answering wrong. A probe touches only
-/// the fanout (cached here) plus ~log2(bucket) hash lines and one
-/// offsets/lens line — faulted in from the page cache on demand, never
-/// deserialized into RAM.
-struct MemIdx {
+/// One verified .idx table, mmap'd read-only and probed in place (no
+/// load-first): the git .idx v2 shape adapted to the append-only pack
+/// layout. A 256-way fanout on the hash's first byte over a contiguous
+/// sorted hash array, then parallel offset (u64) / record-len (u32)
+/// arrays; a blake3 trailer over every preceding byte makes a torn or
+/// partial table fail the open-time verify instead of answering wrong. A
+/// probe touches only the fanout (cached here) plus ~log2(bucket) hash
+/// lines and one offsets/lens line — faulted in from the page cache on
+/// demand, never deserialized into RAM.
+struct PackIdx {
     map: Option<IdxMapping>, // None: the empty table (no idx adopted)
-    mem_dev: u64,
-    mem_ino: u64,
-    meta_dev: u64,
-    meta_ino: u64,
+    a_dev: u64,
+    a_ino: u64,
+    b_dev: u64,
+    b_ino: u64,
     /// Coverage watermarks, same semantics as the old snap's: the table
-    /// carries every IndexMem envelope before meta_end naming a record
-    /// inside mem.pack's consistent prefix before mem_len.
-    mem_len: u64,
-    meta_end: u64,
+    /// carries every Index/IndexMem envelope before b_len naming a record
+    /// inside its pack file's consistent prefix before a_len.
+    a_len: u64,
+    b_len: u64,
     fanout: [u32; 256],
     count: u32,
 }
 
-impl MemIdx {
-    fn empty() -> MemIdx {
-        MemIdx {
+impl PackIdx {
+    fn empty() -> PackIdx {
+        PackIdx {
             map: None,
-            mem_dev: 0,
-            mem_ino: 0,
-            meta_dev: 0,
-            meta_ino: 0,
-            mem_len: MAGIC_LEN,
-            meta_end: MAGIC_LEN,
+            a_dev: 0,
+            a_ino: 0,
+            b_dev: 0,
+            b_ino: 0,
+            a_len: MAGIC_LEN,
+            b_len: MAGIC_LEN,
             fanout: [0; 256],
             count: 0,
         }
@@ -2025,7 +2276,7 @@ impl MemIdx {
             return None;
         }
         let map = self.map.as_ref()?;
-        let at = MEM_IDX_HASHES_OFF + 32 * i as usize;
+        let at = PACK_IDX_HASHES_OFF + 32 * i as usize;
         Some(Hash(map.bytes()[at..at + 32].try_into().expect("hash slot")))
     }
 
@@ -2035,8 +2286,8 @@ impl MemIdx {
         let b = map.bytes();
         let n = self.count as usize;
         let i = i as usize;
-        let offs = MEM_IDX_HASHES_OFF + 32 * n + 8 * i;
-        let lens = MEM_IDX_HASHES_OFF + 40 * n + 4 * i;
+        let offs = PACK_IDX_HASHES_OFF + 32 * n + 8 * i;
+        let lens = PACK_IDX_HASHES_OFF + 40 * n + 4 * i;
         let offset = u64::from_le_bytes(b[offs..offs + 8].try_into().expect("offset slot"));
         let record_len = u32::from_le_bytes(b[lens..lens + 4].try_into().expect("len slot")) as u64;
         IndexEntry { offset, record_len }
@@ -2063,32 +2314,32 @@ impl MemIdx {
     }
 }
 
-/// Verify + map a mem.idx file: framing (magic, version), a monotone
+/// Verify + map an .idx file: framing (magic, version), a monotone
 /// fanout, exact length for the count it claims, and the blake3 trailer
 /// over every preceding byte (streamed in bounded reads — the file is not
 /// bulk-read into RAM, and the mapping is made only after the verify).
 /// None on any deviation: a missing or torn cache means the
 /// migration/envelope fallback, never an error. The pack-identity and
-/// coverage adoption rules live in load_mem_idx.
-fn read_mem_idx(f: &std::fs::File) -> Option<MemIdx> {
+/// coverage adoption rules live in load_pack_idx.
+fn read_pack_idx(f: &std::fs::File, kind: IdxKind) -> Option<PackIdx> {
     let file_len = f.metadata().ok()?.len();
-    if file_len < (MEM_IDX_HASHES_OFF + MEM_IDX_TRAILER_LEN) as u64 {
+    if file_len < (PACK_IDX_HASHES_OFF + PACK_IDX_TRAILER_LEN) as u64 {
         return None;
     }
-    let mut hdr = [0u8; MEM_IDX_HEADER_LEN];
+    let mut hdr = [0u8; PACK_IDX_HEADER_LEN];
     f.read_exact_at(&mut hdr, 0).ok()?;
-    if hdr[..8] != MEM_IDX_MAGIC[..] {
+    if hdr[..8] != kind.magic()[..] {
         return None;
     }
-    if u32::from_le_bytes(hdr[8..12].try_into().ok()?) != MEM_IDX_VERSION {
+    if u32::from_le_bytes(hdr[8..12].try_into().ok()?) != PACK_IDX_VERSION {
         return None;
     }
     let u64_at = |off: usize| -> Option<u64> { Some(u64::from_le_bytes(hdr[off..off + 8].try_into().ok()?)) };
-    let (mem_dev, mem_ino) = (u64_at(12)?, u64_at(20)?);
-    let (meta_dev, meta_ino) = (u64_at(28)?, u64_at(36)?);
-    let (mem_len, meta_end) = (u64_at(44)?, u64_at(52)?);
-    let mut fanout_b = [0u8; MEM_IDX_FANOUT_LEN];
-    f.read_exact_at(&mut fanout_b, MEM_IDX_HEADER_LEN as u64).ok()?;
+    let (a_dev, a_ino) = (u64_at(12)?, u64_at(20)?);
+    let (b_dev, b_ino) = (u64_at(28)?, u64_at(36)?);
+    let (a_len, b_len) = (u64_at(44)?, u64_at(52)?);
+    let mut fanout_b = [0u8; PACK_IDX_FANOUT_LEN];
+    f.read_exact_at(&mut fanout_b, PACK_IDX_HEADER_LEN as u64).ok()?;
     let mut fanout = [0u32; 256];
     for (i, b) in fanout_b.chunks_exact(4).enumerate() {
         fanout[i] = u32::from_le_bytes(b.try_into().ok()?);
@@ -2097,14 +2348,14 @@ fn read_mem_idx(f: &std::fs::File) -> Option<MemIdx> {
         }
     }
     let count = fanout[255];
-    let want = MEM_IDX_HASHES_OFF as u64 + 44 * u64::from(count) + MEM_IDX_TRAILER_LEN as u64;
+    let want = PACK_IDX_HASHES_OFF as u64 + 44 * u64::from(count) + PACK_IDX_TRAILER_LEN as u64;
     if file_len != want {
         return None;
     }
     // The trailer: blake3 of every byte before the last 32, streamed.
     let mut h = blake3::Hasher::new();
     let mut off = 0u64;
-    let body = file_len - MEM_IDX_TRAILER_LEN as u64;
+    let body = file_len - PACK_IDX_TRAILER_LEN as u64;
     let mut chunk = vec![0u8; 1 << 20];
     while off < body {
         let n = (body - off).min(chunk.len() as u64) as usize;
@@ -2112,44 +2363,44 @@ fn read_mem_idx(f: &std::fs::File) -> Option<MemIdx> {
         h.update(&chunk[..n]);
         off += n as u64;
     }
-    let mut trailer = [0u8; MEM_IDX_TRAILER_LEN];
+    let mut trailer = [0u8; PACK_IDX_TRAILER_LEN];
     f.read_exact_at(&mut trailer, body).ok()?;
     if h.finalize().as_bytes() != &trailer {
         return None;
     }
     let map = IdxMapping::map(f, file_len).ok()?;
-    Some(MemIdx {
+    Some(PackIdx {
         map: Some(map),
-        mem_dev,
-        mem_ino,
-        meta_dev,
-        meta_ino,
-        mem_len,
-        meta_end,
+        a_dev,
+        a_ino,
+        b_dev,
+        b_ino,
+        a_len,
+        b_len,
         fanout,
         count,
     })
 }
 
-/// Adopt the mem.idx table iff it verifies (read_mem_idx), names these
-/// exact pack files (dev+ino — a compact rename swap invalidates it), and
-/// both files still reach its watermarks (a recover-truncate below them
+/// Adopt an .idx table iff it verifies (read_pack_idx), names these exact
+/// pack files (dev+ino — a compact rename swap invalidates it), and both
+/// files still reach its watermarks (a recover-truncate below them
 /// invalidates it) — the same adoption rule the pre-p66 snap had.
-fn load_mem_idx(root: &Path, mem: &std::fs::File, meta: &std::fs::File) -> Option<MemIdx> {
+fn load_pack_idx(root: &Path, kind: IdxKind, fa: &std::fs::File, fb: &std::fs::File) -> Option<PackIdx> {
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .open(root.join(MEM_IDX_FILE))
+        .open(root.join(kind.file_name()))
         .ok()?;
-    let idx = read_mem_idx(&f)?;
-    if idx.mem_len < MAGIC_LEN || idx.meta_end < MAGIC_LEN {
+    let idx = read_pack_idx(&f, kind)?;
+    if idx.a_len < MAGIC_LEN || idx.b_len < MAGIC_LEN {
         return None;
     }
-    if snap_dev_ino(mem).ok()? != (idx.mem_dev, idx.mem_ino)
-        || snap_dev_ino(meta).ok()? != (idx.meta_dev, idx.meta_ino)
+    if snap_dev_ino(fa).ok()? != (idx.a_dev, idx.a_ino)
+        || snap_dev_ino(fb).ok()? != (idx.b_dev, idx.b_ino)
     {
         return None;
     }
-    if mem.metadata().ok()?.len() < idx.mem_len || meta.metadata().ok()?.len() < idx.meta_end {
+    if fa.metadata().ok()?.len() < idx.a_len || fb.metadata().ok()?.len() < idx.b_len {
         return None;
     }
     Some(idx)
@@ -2161,7 +2412,7 @@ fn load_mem_idx(root: &Path, mem: &std::fs::File, meta: &std::fs::File) -> Optio
 /// unobservable). Runs the two sorted streams together — no merged
 /// intermediate is materialized (the 29 GB store's table is ~7M entries).
 fn for_each_merged<E>(
-    base: &MemIdx,
+    base: &PackIdx,
     delta_sorted: &[(Hash, IndexEntry)],
     f: &mut impl FnMut(&Hash, &IndexEntry) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
@@ -2217,33 +2468,36 @@ impl std::io::Write for HashingWriter<'_> {
     }
 }
 
-/// What a just-serialized mem.idx table claims: the computed fanout, total
+/// What a just-serialized .idx table claims: the computed fanout, total
 /// count, and exact file length — everything the merge needs to map and
 /// adopt the image it wrote (its own fsynced bytes are not re-verified;
-/// the open path's read_mem_idx is the validator a later open runs).
-struct MemIdxImage {
+/// the open path's read_pack_idx is the validator a later open runs).
+struct PackIdxImage {
     fanout: [u32; 256],
     count: u32,
     file_len: u64,
 }
 
-/// Serialize base ∪ delta as a NEW mem.idx table: tmp file, fsync, atomic
-/// rename over mem.idx, dir fsync (compact's rename discipline). A crash
-/// before the rename leaves the old table (or none) plus the orphaned tmp
-/// — swept at the next open — and the envelopes still cover everything.
-fn write_mem_idx(
+/// Serialize base ∪ delta as a NEW .idx table: tmp file, fsync, atomic
+/// rename over the kind's table file, dir fsync (compact's rename
+/// discipline). A crash before the rename leaves the old table (or none)
+/// plus the orphaned tmp — swept at the next open — and the envelopes
+/// still cover everything.
+fn write_pack_idx(
     root: &Path,
+    kind: IdxKind,
     ids: (u64, u64, u64, u64),
-    mem_len: u64,
-    meta_end: u64,
-    base: &MemIdx,
+    a_len: u64,
+    b_len: u64,
+    base: &PackIdx,
     delta_sorted: &[(Hash, IndexEntry)],
-) -> Result<MemIdxImage> {
+) -> Result<PackIdxImage> {
     for (_, e) in delta_sorted {
         if e.record_len > u32::MAX as u64 {
-            return Err(CasError::InvalidInput(
-                "mem.idx: record length exceeds the u32 table field".into(),
-            ));
+            return Err(CasError::InvalidInput(format!(
+                "{}: record length exceeds the u32 table field",
+                kind.file_name()
+            )));
         }
     }
     // The merged fanout: the base's cumulative counts plus one per delta
@@ -2257,7 +2511,10 @@ fn write_mem_idx(
         }
     }
     if new_count > u32::MAX as u64 {
-        return Err(CasError::InvalidInput("mem.idx: index too large".into()));
+        return Err(CasError::InvalidInput(format!(
+            "{}: index too large",
+            kind.file_name()
+        )));
     }
     let count = new_count as u32;
     let mut fanout = [0u32; 256];
@@ -2266,9 +2523,9 @@ fn write_mem_idx(
         run += add;
         *fo = bf + run;
     }
-    let file_len = MEM_IDX_HASHES_OFF as u64 + 44 * u64::from(count) + MEM_IDX_TRAILER_LEN as u64;
+    let file_len = PACK_IDX_HASHES_OFF as u64 + 44 * u64::from(count) + PACK_IDX_TRAILER_LEN as u64;
 
-    let tmp = root.join(format!("{MEM_IDX_FILE}.tmp"));
+    let tmp = root.join(format!("{}.tmp", kind.file_name()));
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2283,9 +2540,9 @@ fn write_mem_idx(
                 h: blake3::Hasher::new(),
             },
         );
-        w.write_all(MEM_IDX_MAGIC)?;
-        w.write_all(&MEM_IDX_VERSION.to_le_bytes())?;
-        for v in [ids.0, ids.1, ids.2, ids.3, mem_len, meta_end] {
+        w.write_all(kind.magic())?;
+        w.write_all(&PACK_IDX_VERSION.to_le_bytes())?;
+        for v in [ids.0, ids.1, ids.2, ids.3, a_len, b_len] {
             w.write_all(&v.to_le_bytes())?;
         }
         for b in fanout {
@@ -2304,34 +2561,34 @@ fn write_mem_idx(
     f.write_all(digest.as_bytes())?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, root.join(MEM_IDX_FILE))?;
+    std::fs::rename(&tmp, root.join(kind.file_name()))?;
     std::fs::File::open(root)?.sync_all()?;
-    Ok(MemIdxImage {
+    Ok(PackIdxImage {
         fanout,
         count,
         file_len,
     })
 }
 
-/// The mem half's live index: the p66 two-tier form of the p65 RwLock-
-/// shared HashMap. The BASE is the mmap'd sorted table (mem.idx) probed in
+/// A pack half's live index: the p66 two-tier form of the p65 RwLock-
+/// shared HashMap. The BASE is the mmap'd sorted table (.idx) probed in
 /// place — fanout bucket + binary search, lock-free past a nanosecond Arc
 /// clone; the DELTA is the small in-memory map of entries appended since
-/// the last merge, bounded by the merge lag (~275k envelopes). Lookup
-/// checks the delta first, then the base; writer inserts go to the delta
-/// under its write lock. Same-hash-in-both happens only across a merge
-/// swap (merge snapshots the delta, swaps the base in, THEN clears the
-/// delta — a probe in that window can see the entry in both; the copies
-/// are content-identical by CAS construction, so either answer is correct
-/// — the delta's is the one returned).
-pub(crate) struct MemIndex {
+/// the last merge, bounded by the merge lag. Lookup checks the delta
+/// first, then the base; writer inserts go to the delta under its write
+/// lock. Same-hash-in-both happens only across a merge swap (merge
+/// snapshots the delta, swaps the base in, THEN clears the delta — a
+/// probe in that window can see the entry in both; the copies are
+/// content-identical by CAS construction, so either answer is correct —
+/// the delta's is the one returned).
+pub(crate) struct TieredIndex {
     delta: RwLock<HashMap<Hash, IndexEntry>>,
-    base: RwLock<Arc<MemIdx>>,
+    base: RwLock<Arc<PackIdx>>,
 }
 
-impl MemIndex {
-    fn new(base: MemIdx, delta: HashMap<Hash, IndexEntry>) -> MemIndex {
-        MemIndex {
+impl TieredIndex {
+    fn new(base: PackIdx, delta: HashMap<Hash, IndexEntry>) -> TieredIndex {
+        TieredIndex {
             delta: RwLock::new(delta),
             base: RwLock::new(Arc::new(base)),
         }
@@ -2356,7 +2613,7 @@ impl MemIndex {
     fn insert(&self, hash: Hash, entry: IndexEntry) -> Result<()> {
         self.delta
             .write()
-            .map_err(|_| lock_poisoned("mem index"))?
+            .map_err(|_| lock_poisoned("pack idx delta"))?
             .insert(hash, entry);
         Ok(())
     }
@@ -2375,50 +2632,78 @@ impl MemIndex {
         (delta, base)
     }
 
-    /// Fold the delta into a NEW mem.idx (sorted-merge base ∪ delta, delta
-    /// winning ties): write tmp + fsync + rename, swap the base Arc, clear
-    /// the delta. Ok(true) = a new table was written and swapped in;
-    /// Ok(false) = the delta was empty (the on-disk table already covers
-    /// everything — no store-sized rewrite for a no-op). Best-effort at
-    /// the call site: a failed merge leaves the old table plus the delta
-    /// and is retried at the next due commit. Readers mid-probe hold the
-    /// old Arc, so the old mapping stays alive until they drop it.
-    fn merge(&self, root: &Path, mem: &std::fs::File, meta: &std::fs::File, mem_len: u64, meta_end: u64) -> Result<bool> {
+    /// A consistent (hash, entry) snapshot of base ∪ delta, the delta
+    /// winning ties — for the diagnostics/compaction full walks only
+    /// (O(n), exactly the cost class of the HashMap clones they replace).
+    fn entries(&self) -> Vec<(Hash, IndexEntry)> {
         let base = self
             .base
             .read()
-            .map_err(|_| lock_poisoned("mem idx base"))?
+            .map(|b| b.clone())
+            .unwrap_or_else(|_| Arc::new(PackIdx::empty()));
+        let delta: HashMap<Hash, IndexEntry> =
+            self.delta.read().map(|d| d.clone()).unwrap_or_default();
+        let mut out: Vec<(Hash, IndexEntry)> = Vec::with_capacity(base.count as usize + delta.len());
+        for i in 0..base.count {
+            if let Some(h) = base.hash_at(i) {
+                if !delta.contains_key(&h) {
+                    out.push((h, base.entry_at(i)));
+                }
+            }
+        }
+        out.extend(delta);
+        out
+    }
+
+    /// Fold the delta into a NEW .idx of `kind` (sorted-merge base ∪
+    /// delta, delta winning ties): write tmp + fsync + rename, swap the
+    /// base Arc, clear the delta. Ok(true) = a new table was written and
+    /// swapped in; Ok(false) = the delta was empty (the on-disk table
+    /// already covers everything — no store-sized rewrite for a no-op).
+    /// Best-effort at the call site: a failed merge leaves the old table
+    /// plus the delta and is retried at the next due commit. Readers
+    /// mid-probe hold the old Arc, so the old mapping stays alive until
+    /// they drop it. (a_len, b_len) are the coverage watermarks stamped
+    /// into the table: the half's pack-file extent and the shared
+    /// meta.log extent the delta's envelopes reached.
+    fn merge(&self, root: &Path, kind: IdxKind, a_len: u64, b_len: u64) -> Result<bool> {
+        let base = self
+            .base
+            .read()
+            .map_err(|_| lock_poisoned("pack idx base"))?
             .clone();
         let mut delta_sorted: Vec<(Hash, IndexEntry)> = {
-            let d = self.delta.read().map_err(|_| lock_poisoned("mem idx delta"))?;
+            let d = self.delta.read().map_err(|_| lock_poisoned("pack idx delta"))?;
             if d.is_empty() {
                 return Ok(false);
             }
             d.iter().map(|(h, e)| (*h, *e)).collect()
         };
         delta_sorted.sort_unstable_by_key(|(h, _)| *h);
-        let (mem_dev, mem_ino) = snap_dev_ino(mem)?;
-        let (meta_dev, meta_ino) = snap_dev_ino(meta)?;
-        let image = write_mem_idx(
+        let (a_name, b_name) = kind.pack_files();
+        let (a_dev, a_ino) = snap_dev_ino_path(root, a_name)?;
+        let (b_dev, b_ino) = snap_dev_ino_path(root, b_name)?;
+        let image = write_pack_idx(
             root,
-            (mem_dev, mem_ino, meta_dev, meta_ino),
-            mem_len,
-            meta_end,
+            kind,
+            (a_dev, a_ino, b_dev, b_ino),
+            a_len,
+            b_len,
             &base,
             &delta_sorted,
         )?;
         let f = std::fs::OpenOptions::new()
             .read(true)
-            .open(root.join(MEM_IDX_FILE))?;
+            .open(root.join(kind.file_name()))?;
         let map = IdxMapping::map(&f, image.file_len)?;
-        let new_idx = MemIdx {
+        let new_idx = PackIdx {
             map: Some(map),
-            mem_dev,
-            mem_ino,
-            meta_dev,
-            meta_ino,
-            mem_len,
-            meta_end,
+            a_dev,
+            a_ino,
+            b_dev,
+            b_ino,
+            a_len,
+            b_len,
             fanout: image.fanout,
             count: image.count,
         };
@@ -2428,28 +2713,25 @@ impl MemIndex {
         *self
             .base
             .write()
-            .map_err(|_| lock_poisoned("mem idx base"))? = Arc::new(new_idx);
+            .map_err(|_| lock_poisoned("pack idx base"))? = Arc::new(new_idx);
         self.delta
             .write()
-            .map_err(|_| lock_poisoned("mem idx delta"))?
+            .map_err(|_| lock_poisoned("pack idx delta"))?
             .clear();
-        // The table now covers everything a stale pre-p66 snap could:
-        // remove it (migration complete).
-        let _ = std::fs::remove_file(root.join(MEM_SNAP_FILE));
-        let _ = std::fs::remove_file(root.join(format!("{MEM_SNAP_FILE}.tmp")));
         Ok(true)
     }
 }
 
-/// p66: the merge cadence — when commit folds the delta into the on-disk
-/// sorted table. A merge rewrites the whole table ∝ STORE size (the 29 GB
-/// gate store's is ~300 MB), so a per-commit merge would tax every
-/// checkpoint exactly as the p64 snap rewrite did; it is amortized two
-/// ways. At or below MEM_IDX_MERGE_SMALL entries the table is ~2.8 MB at
-/// most — cheaper to rewrite per commit than the open-time tail rescan a
-/// skipped merge buys back, so small stores keep the every-commit cadence.
-/// Past it, commit merges only once the meta.log delta past the on-disk
-/// table's recorded coverage reaches mem_idx_merge_lag(index_len).
+/// p66: the merge cadence — when a commit folds the delta into the
+/// on-disk sorted table. A merge rewrites the whole table ∝ STORE size
+/// (the 29 GB gate store's mem table is ~300 MB), so a per-commit merge
+/// would tax every checkpoint exactly as the p64 snap rewrite did; it is
+/// amortized two ways. At or below PACK_IDX_MERGE_SMALL entries the table
+/// is ~2.8 MB at most — cheaper to rewrite per commit than the open-time
+/// tail rescan a skipped merge buys back, so small stores keep the
+/// every-commit cadence. Past it, commit merges only once the meta.log
+/// delta past the on-disk table's recorded coverage reaches
+/// pack_idx_merge_lag(index_len).
 ///
 /// p67: the lag is size-proportional — max(4 MiB, table/16) — replacing
 /// the p66 fixed 16 MiB. The 1/16 ratio bounds the worst-case open-time
@@ -2462,33 +2744,34 @@ impl MemIndex {
 /// the SMALL-clause handoff continuous: just past it the table is ~2.8 MB,
 /// and a sub-floor window would merge near-per-commit against a table
 /// still cheap to rewrite. The lag is measured from the table's own
-/// recorded meta_end, so it accumulates ACROSS processes (one commit per
-/// memsnap invocation). Durability is unchanged: every commit still
-/// fsyncs its IndexMem envelopes, and the open's tail harvest replays
-/// whatever the table does not cover — a crash between commits recovers
-/// through that rescan, never through the cache. (p65 used the same
-/// cadence for the serialized-HashMap snap persist the merge replaces.)
-const MEM_IDX_MERGE_SMALL: usize = 65_536;
+/// recorded meta.log coverage, so it accumulates ACROSS processes (one
+/// commit per memsnap invocation / one write_ref per FS checkpoint).
+/// Durability is unchanged: every commit still fsyncs its envelopes, and
+/// the open's tail harvest replays whatever the table does not cover — a
+/// crash between commits recovers through that rescan, never through the
+/// cache. (p65 used the same cadence for the serialized-HashMap snap
+/// persist the merge replaces; p68 extends the cadence to the FS half.)
+const PACK_IDX_MERGE_SMALL: usize = 65_536;
 /// p67: the merge-lag floor (the cadence above).
-const MEM_IDX_MERGE_LAG_FLOOR: u64 = 4 * 1024 * 1024;
+const PACK_IDX_MERGE_LAG_FLOOR: u64 = 4 * 1024 * 1024;
 /// The on-disk table's bytes per entry (32 B hash + 8 B offset + 4 B len;
 /// the header/fanout/trailer are constant) — the lag's size proxy.
-const MEM_IDX_ENTRY_BYTES: u64 = 44;
+const PACK_IDX_ENTRY_BYTES: u64 = 44;
 
 /// p67: the size-proportional merge lag — max(4 MiB, table_bytes/16).
 /// Envelopes are 61 B each, so a 4 MiB lag ≈ 68k appended records and a
 /// 16.5 MiB lag ≈ 276k — the in-memory delta's size bound.
-fn mem_idx_merge_lag(index_len: usize) -> u64 {
-    ((index_len as u64) * MEM_IDX_ENTRY_BYTES / 16).max(MEM_IDX_MERGE_LAG_FLOOR)
+fn pack_idx_merge_lag(index_len: usize) -> u64 {
+    ((index_len as u64) * PACK_IDX_ENTRY_BYTES / 16).max(PACK_IDX_MERGE_LAG_FLOOR)
 }
 
 /// The commit-side merge decision (the cadence above). `idx_meta_end` is
 /// the ON-DISK table's coverage — MAGIC_LEN when no table was adopted at
 /// open, so a table-less store past the lag re-establishes the cache at
 /// its first commit.
-fn mem_idx_merge_due(index_len: usize, idx_meta_end: u64, meta_end: u64) -> bool {
-    index_len <= MEM_IDX_MERGE_SMALL
-        || meta_end.saturating_sub(idx_meta_end) >= mem_idx_merge_lag(index_len)
+fn pack_idx_merge_due(index_len: usize, idx_meta_end: u64, meta_end: u64) -> bool {
+    index_len <= PACK_IDX_MERGE_SMALL
+        || meta_end.saturating_sub(idx_meta_end) >= pack_idx_merge_lag(index_len)
 }
 
 /// Phase 9a: the mem.pack half of a store — writer/reader for CAS-shaped
@@ -2505,14 +2788,14 @@ pub struct MemStore {
     mem_len: u64,
     meta: std::fs::File,
     data: Option<std::fs::File>,
-    /// p66: the two-tier live index (MemIndex) — the split's hasher threads
+    /// p66: the two-tier live index (TieredIndex) — the split's hasher threads
     /// probe it per dedup lookup (shared_index): the small delta map first,
     /// then a lock-free binary search over the mmap'd base table, while the
     /// writer thread's append path is the only writer (a delta write lock
     /// around the insert alone). Replaces the p65 RwLock-shared HashMap,
     /// whose per-open rebuild cost ~1 s and held ~300 MB of RAM at the
     /// 29 GB gate store.
-    index: Arc<MemIndex>,
+    index: Arc<TieredIndex>,
     pending: Vec<Vec<u8>>,
     /// The ON-DISK mem.idx table's recorded meta.log coverage, as adopted
     /// at open (MAGIC_LEN when no table was adopted). The merge cadence's
@@ -2565,19 +2848,20 @@ impl MemStore {
         // Adopt the sorted table as the base, or fall back: the pre-p66
         // snap (kept for migration) supplies the delta wholesale; nothing
         // adopts → the cold rescan builds the delta from envelopes alone.
-        let (mut mem_len, mut pos, mut delta, base, idx_meta_end) = match load_mem_idx(root, &mem, &meta) {
-            Some(idx) => {
-                let covered = idx.meta_end;
-                (idx.mem_len, covered, HashMap::new(), idx, covered)
-            }
-            None => {
-                let (l, e, delta) = match load_mem_snap(root, &mem, &meta) {
-                    Some((l, e, map)) => (l, e, map),
-                    None => (MAGIC_LEN, MAGIC_LEN, HashMap::new()),
-                };
-                (l, e, delta, MemIdx::empty(), MAGIC_LEN)
-            }
-        };
+        let (mut mem_len, mut pos, mut delta, base, idx_meta_end) =
+            match load_pack_idx(root, IdxKind::Mem, &mem, &meta) {
+                Some(idx) => {
+                    let covered = idx.b_len;
+                    (idx.a_len, covered, HashMap::new(), idx, covered)
+                }
+                None => {
+                    let (l, e, delta) = match load_mem_snap(root, &mem, &meta) {
+                        Some((l, e, map)) => (l, e, map),
+                        None => (MAGIC_LEN, MAGIC_LEN, HashMap::new()),
+                    };
+                    (l, e, delta, PackIdx::empty(), MAGIC_LEN)
+                }
+            };
 
         // mem.pack's consistent prefix, from the trusted extent: first
         // invalid record ends it. There is no fsynced-anchor record for
@@ -2621,7 +2905,7 @@ impl MemStore {
             mem_len,
             meta,
             data,
-            index: Arc::new(MemIndex::new(base, delta)),
+            index: Arc::new(TieredIndex::new(base, delta)),
             pending: Vec::new(),
             idx_meta_end,
             compress,
@@ -2648,7 +2932,7 @@ impl MemStore {
     /// slightly stale answer is harmless (the writer thread re-checks on
     /// every append and stays the authority). pub(crate): the hash pool's
     /// live feed is the only caller.
-    pub(crate) fn shared_index(&self) -> Arc<MemIndex> {
+    pub(crate) fn shared_index(&self) -> Arc<TieredIndex> {
         Arc::clone(&self.index)
     }
 
@@ -2774,7 +3058,7 @@ impl MemStore {
     /// envelopes behind an unresolvable FS record. An IndexMem envelope
     /// visible after recovery therefore always names fsynced mem bytes (the
     /// data-before-metadata rule, extended to the second data file).
-    /// Also the merge point — on the p66 cadence (mem_idx_merge_due):
+    /// Also the merge point — on the p66 cadence (pack_idx_merge_due):
     /// commits that skip the merge leave the on-disk table stale BY DESIGN;
     /// its recorded watermarks bound the next open's re-harvest into the
     /// delta to exactly the envelopes they fsynced.
@@ -2802,13 +3086,17 @@ impl MemStore {
         // Best-effort, after the fsyncs, on the cadence: a lost or skipped
         // merge costs one tail rescan at the next open, never correctness.
         if let Ok(meta_end) = self.meta.metadata().map(|m| m.len()) {
-            if mem_idx_merge_due(self.index.total_len(), self.idx_meta_end, meta_end)
+            if pack_idx_merge_due(self.index.total_len(), self.idx_meta_end, meta_end)
                 && self
                     .index
-                    .merge(&self.root, &self.mem, &self.meta, self.mem_len, meta_end)
+                    .merge(&self.root, IdxKind::Mem, self.mem_len, meta_end)
                     .unwrap_or(false)
             {
                 self.idx_meta_end = meta_end;
+                // The table now covers everything a stale pre-p66 snap
+                // could: remove it (migration complete).
+                let _ = std::fs::remove_file(self.root.join(MEM_SNAP_FILE));
+                let _ = std::fs::remove_file(self.root.join(format!("{MEM_SNAP_FILE}.tmp")));
             }
         }
         Ok(())
@@ -2858,7 +3146,7 @@ pub fn encode_mem_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    //! p66: the mem.idx table (build/probe/round-trip, binary search vs a
+    //! p66/p68: the .idx table (build/probe/round-trip, binary search vs a
     //! reference map, fanout edges, trailer strictness, merge union, the
     //! two-tier precedence) and the merge cadence. The integration side —
     //! stale-table reopen, tail replay, torn-table recovery, snap
@@ -2866,45 +3154,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mem_idx_merge_due_truth_table() {
+    fn pack_idx_merge_due_truth_table() {
         // Small index: every commit merges, lag or no lag.
-        assert!(mem_idx_merge_due(0, MAGIC_LEN, MAGIC_LEN));
-        assert!(mem_idx_merge_due(MEM_IDX_MERGE_SMALL, MAGIC_LEN, MAGIC_LEN + 1));
+        assert!(pack_idx_merge_due(0, MAGIC_LEN, MAGIC_LEN));
+        assert!(pack_idx_merge_due(PACK_IDX_MERGE_SMALL, MAGIC_LEN, MAGIC_LEN + 1));
         // Big index under the floor crossover: only a full floor lag past
         // the on-disk table's coverage merges.
-        let big = MEM_IDX_MERGE_SMALL + 1;
-        let lag = mem_idx_merge_lag(big);
-        assert_eq!(lag, MEM_IDX_MERGE_LAG_FLOOR);
-        assert!(!mem_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN));
-        assert!(!mem_idx_merge_due(big, 1_000_000, 1_000_000 + lag - 1));
-        assert!(mem_idx_merge_due(big, 1_000_000, 1_000_000 + lag));
+        let big = PACK_IDX_MERGE_SMALL + 1;
+        let lag = pack_idx_merge_lag(big);
+        assert_eq!(lag, PACK_IDX_MERGE_LAG_FLOOR);
+        assert!(!pack_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN));
+        assert!(!pack_idx_merge_due(big, 1_000_000, 1_000_000 + lag - 1));
+        assert!(pack_idx_merge_due(big, 1_000_000, 1_000_000 + lag));
         // No table adopted (MAGIC_LEN baseline): a store whose whole log
         // crossed the lag re-establishes the cache at its first commit.
-        assert!(!mem_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN + lag - 1));
-        assert!(mem_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN + lag));
+        assert!(!pack_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN + lag - 1));
+        assert!(pack_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN + lag));
         // A shrunk log (recover-truncate under a stale baseline) never
         // underflows into a merge.
-        assert!(!mem_idx_merge_due(big, 1_000_000, MAGIC_LEN));
+        assert!(!pack_idx_merge_due(big, 1_000_000, MAGIC_LEN));
         // Past the crossover the lag tracks the table: due only at the
         // proportional bound.
         let huge = 6_000_000; // ~264 MB table — the 29 GB gate store's scale
-        let prop = mem_idx_merge_lag(huge);
-        assert!(prop > MEM_IDX_MERGE_LAG_FLOOR);
-        assert!(!mem_idx_merge_due(huge, 1_000_000, 1_000_000 + prop - 1));
-        assert!(mem_idx_merge_due(huge, 1_000_000, 1_000_000 + prop));
+        let prop = pack_idx_merge_lag(huge);
+        assert!(prop > PACK_IDX_MERGE_LAG_FLOOR);
+        assert!(!pack_idx_merge_due(huge, 1_000_000, 1_000_000 + prop - 1));
+        assert!(pack_idx_merge_due(huge, 1_000_000, 1_000_000 + prop));
     }
 
     #[test]
-    fn mem_idx_merge_lag_sizing() {
+    fn pack_idx_merge_lag_sizing() {
         // The floor governs up to the crossover (floor×16/44 ≈ 1.53M
         // entries); past it the proportional term takes over, landing at
         // 16.5 MiB for a 6M-entry table — the p66 fixed constant's
         // 29 GB-store sizing, preserved by construction.
-        assert_eq!(mem_idx_merge_lag(0), MEM_IDX_MERGE_LAG_FLOOR);
-        let crossover = MEM_IDX_MERGE_LAG_FLOOR * 16 / MEM_IDX_ENTRY_BYTES;
-        assert_eq!(mem_idx_merge_lag(crossover as usize), MEM_IDX_MERGE_LAG_FLOOR);
-        assert!(mem_idx_merge_lag(crossover as usize + 1) > MEM_IDX_MERGE_LAG_FLOOR);
-        assert_eq!(mem_idx_merge_lag(6_000_000), 16_500_000);
+        assert_eq!(pack_idx_merge_lag(0), PACK_IDX_MERGE_LAG_FLOOR);
+        let crossover = PACK_IDX_MERGE_LAG_FLOOR * 16 / PACK_IDX_ENTRY_BYTES;
+        assert_eq!(pack_idx_merge_lag(crossover as usize), PACK_IDX_MERGE_LAG_FLOOR);
+        assert!(pack_idx_merge_lag(crossover as usize + 1) > PACK_IDX_MERGE_LAG_FLOOR);
+        assert_eq!(pack_idx_merge_lag(6_000_000), 16_500_000);
     }
 
     /// A deterministic hash stream (xorshift64 over the index, expanded
@@ -2930,27 +3218,28 @@ mod tests {
 
     /// Serialize a table from `entries` (any order) over an empty base and
     /// re-open it verified + mapped.
-    fn build_table(root: &Path, entries: &[(Hash, IndexEntry)]) -> MemIdx {
+    fn build_table(root: &Path, entries: &[(Hash, IndexEntry)]) -> PackIdx {
         let mut sorted = entries.to_vec();
         sorted.sort_unstable_by_key(|(h, _)| *h);
         sorted.dedup_by_key(|(h, _)| *h);
-        let image = write_mem_idx(
+        let image = write_pack_idx(
             root,
+            IdxKind::Mem,
             (1, 2, 3, 4),
             1_000_000,
             2_000_000,
-            &MemIdx::empty(),
+            &PackIdx::empty(),
             &sorted,
         )
-        .expect("write_mem_idx");
+        .expect("write_pack_idx");
         let f = std::fs::OpenOptions::new()
             .read(true)
             .open(root.join(MEM_IDX_FILE))
             .expect("open mem.idx");
-        let idx = read_mem_idx(&f).expect("read_mem_idx verifies its own write");
+        let idx = read_pack_idx(&f, IdxKind::Mem).expect("read_pack_idx verifies its own write");
         assert_eq!(idx.count as usize, sorted.len());
-        assert_eq!(idx.mem_len, 1_000_000);
-        assert_eq!(idx.meta_end, 2_000_000);
+        assert_eq!(idx.a_len, 1_000_000);
+        assert_eq!(idx.b_len, 2_000_000);
         assert_eq!(image.file_len, f.metadata().unwrap().len());
         idx
     }
@@ -3037,40 +3326,40 @@ mod tests {
 
         // A flipped byte anywhere before the trailer fails the verify.
         let mut bad = good.clone();
-        bad[MEM_IDX_HASHES_OFF + 100] ^= 0x01;
+        bad[PACK_IDX_HASHES_OFF + 100] ^= 0x01;
         std::fs::write(&path, &bad).unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_mem_idx(&f).is_none(), "flipped byte must fail the trailer");
+        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "flipped byte must fail the trailer");
 
         // A torn (truncated) table: length mismatch.
         truncate_to(&path, good.len() as u64 - 100);
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_mem_idx(&f).is_none(), "truncated table");
+        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "truncated table");
 
         // Garbage appended: length mismatch again.
         std::fs::write(&path, &good).unwrap();
         append_to(&path, b"\x00");
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_mem_idx(&f).is_none(), "appended garbage");
+        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "appended garbage");
 
         // Bad magic.
         let mut bad = good.clone();
         bad[0] = b'X';
         std::fs::write(&path, &bad).unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_mem_idx(&f).is_none(), "bad magic");
+        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "bad magic");
 
         // A non-monotone fanout (crafted, then the trailer re-forged so the
         // structural check — not the trailer — is what rejects it).
         let mut bad = good;
-        let f0 = u32::from_le_bytes(bad[MEM_IDX_HEADER_LEN..MEM_IDX_HEADER_LEN + 4].try_into().unwrap());
-        bad[MEM_IDX_HEADER_LEN..MEM_IDX_HEADER_LEN + 4].copy_from_slice(&(f0 + 2).to_le_bytes());
-        let trailer = blake3::hash(&bad[..bad.len() - MEM_IDX_TRAILER_LEN]);
-        let n = bad.len() - MEM_IDX_TRAILER_LEN;
+        let f0 = u32::from_le_bytes(bad[PACK_IDX_HEADER_LEN..PACK_IDX_HEADER_LEN + 4].try_into().unwrap());
+        bad[PACK_IDX_HEADER_LEN..PACK_IDX_HEADER_LEN + 4].copy_from_slice(&(f0 + 2).to_le_bytes());
+        let trailer = blake3::hash(&bad[..bad.len() - PACK_IDX_TRAILER_LEN]);
+        let n = bad.len() - PACK_IDX_TRAILER_LEN;
         bad[n..].copy_from_slice(trailer.as_bytes());
         std::fs::write(&path, &bad).unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_mem_idx(&f).is_none(), "non-monotone fanout");
+        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "non-monotone fanout");
     }
 
     fn truncate_to(path: &Path, len: u64) {
@@ -3085,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn mem_idx_merge_unions_base_and_delta() {
+    fn pack_idx_merge_unions_base_and_delta() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Base: entries 0..500.
         let base_entries: Vec<(Hash, IndexEntry)> = (0..500).map(|i| (test_hash(i), test_entry(i))).collect();
@@ -3101,8 +3390,9 @@ mod tests {
             .collect();
         let mut delta_sorted = delta.clone();
         delta_sorted.sort_unstable_by_key(|(h, _)| *h);
-        let image = write_mem_idx(
+        let image = write_pack_idx(
             dir.path(),
+            IdxKind::Mem,
             (1, 2, 3, 4),
             3_000_000,
             4_000_000,
@@ -3116,9 +3406,9 @@ mod tests {
             .read(true)
             .open(dir.path().join(MEM_IDX_FILE))
             .unwrap();
-        let merged = read_mem_idx(&f).expect("merged table verifies");
-        assert_eq!(merged.mem_len, 3_000_000);
-        assert_eq!(merged.meta_end, 4_000_000);
+        let merged = read_pack_idx(&f, IdxKind::Mem).expect("merged table verifies");
+        assert_eq!(merged.a_len, 3_000_000);
+        assert_eq!(merged.b_len, 4_000_000);
         for i in 0..1000u64 {
             let got = merged.probe(&test_hash(i)).expect("union covers base and delta");
             if (400..1000).contains(&i) {
@@ -3131,7 +3421,7 @@ mod tests {
     }
 
     #[test]
-    fn mem_index_two_tier_lookup_and_precedence() {
+    fn tiered_index_two_tier_lookup_and_precedence() {
         let dir = tempfile::tempdir().expect("tempdir");
         let base_entries: Vec<(Hash, IndexEntry)> = (0..100).map(|i| (test_hash(i), test_entry(i))).collect();
         let base = build_table(dir.path(), &base_entries);
@@ -3145,7 +3435,7 @@ mod tests {
         // A delta-only hash.
         let new_h = test_hash(10_000);
         delta.insert(new_h, test_entry(10_000));
-        let index = MemIndex::new(base, delta);
+        let index = TieredIndex::new(base, delta);
         assert_eq!(index.get(&dup).map(|e| e.offset), Some(9_999_999), "delta wins");
         assert_eq!(index.get(&new_h).map(|e| e.offset), Some(test_entry(10_000).offset));
         assert_eq!(
@@ -3164,32 +3454,32 @@ mod tests {
     }
 
     #[test]
-    fn mem_index_empty_base_and_empty_delta() {
-        let index = MemIndex::new(MemIdx::empty(), HashMap::new());
+    fn tiered_index_empty_base_and_empty_delta() {
+        let index = TieredIndex::new(PackIdx::empty(), HashMap::new());
         assert!(index.get(&test_hash(1)).is_none());
         assert_eq!(index.total_len(), 0);
         // A merge with an empty delta is a no-op (no table written).
         let dir = tempfile::tempdir().expect("tempdir");
-        let mem = std::fs::File::create(dir.path().join("mem.pack")).unwrap();
-        let meta = std::fs::File::create(dir.path().join("meta.log")).unwrap();
-        assert!(!index.merge(dir.path(), &mem, &meta, MAGIC_LEN, MAGIC_LEN).unwrap());
+        std::fs::File::create(dir.path().join("mem.pack")).unwrap();
+        std::fs::File::create(dir.path().join("meta.log")).unwrap();
+        assert!(!index.merge(dir.path(), IdxKind::Mem, MAGIC_LEN, MAGIC_LEN).unwrap());
         assert!(!dir.path().join(MEM_IDX_FILE).exists());
         // A merge with only a delta writes the first table; lookups then
         // hit the base (delta cleared) and the file verifies.
         index.insert(test_hash(1), test_entry(1)).unwrap();
         index.insert(test_hash(2), test_entry(2)).unwrap();
-        assert!(index.merge(dir.path(), &mem, &meta, 100, 200).unwrap());
+        assert!(index.merge(dir.path(), IdxKind::Mem, 100, 200).unwrap());
         assert_eq!(index.total_len(), 2);
         assert_eq!(index.get(&test_hash(1)).map(|e| e.offset), Some(test_entry(1).offset));
         assert_eq!(index.get(&test_hash(2)).map(|e| e.offset), Some(test_entry(2).offset));
         let f = std::fs::File::open(dir.path().join(MEM_IDX_FILE)).unwrap();
-        let idx = read_mem_idx(&f).expect("the merge's table verifies");
+        let idx = read_pack_idx(&f, IdxKind::Mem).expect("the merge's table verifies");
         assert_eq!(idx.count, 2);
-        assert_eq!(idx.mem_len, 100);
-        assert_eq!(idx.meta_end, 200);
+        assert_eq!(idx.a_len, 100);
+        assert_eq!(idx.b_len, 200);
         // A second merge with new delta entries folds them in (union).
         index.insert(test_hash(3), test_entry(3)).unwrap();
-        assert!(index.merge(dir.path(), &mem, &meta, 300, 400).unwrap());
+        assert!(index.merge(dir.path(), IdxKind::Mem, 300, 400).unwrap());
         assert_eq!(index.total_len(), 3);
         for i in 1..=3u64 {
             assert_eq!(index.get(&test_hash(i)).map(|e| e.offset), Some(test_entry(i).offset));

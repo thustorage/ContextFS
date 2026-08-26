@@ -10,8 +10,8 @@ use agentvfs::attrs::{read_attrs_block, write_attrs_block, AttrsBlock};
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::object_store::{ObjectStore, BLOB_PAYLOAD_OFFSET};
 use agentvfs::pack_store::{
-    MemStore, DATA_FILE_MAGIC, DATA_PACK_FILE, INDEX_SNAP_FILE, MEM_IDX_FILE, MEM_PACK_FILE,
-    MEM_SNAP_FILE, META_FILE_MAGIC, META_LOG_FILE,
+    MemStore, DATA_FILE_MAGIC, DATA_IDX_FILE, DATA_PACK_FILE, INDEX_SNAP_FILE, MEM_IDX_FILE,
+    MEM_PACK_FILE, MEM_SNAP_FILE, META_FILE_MAGIC, META_LOG_FILE,
 };
 use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
@@ -642,9 +642,11 @@ fn crash7_corruption_before_head_anchor_refuses_to_open() {
     drop(f);
 
     // The fsynced-region rule below is the full-scan path: an adopted
-    // index.snap trusts the prefix instead of re-reading it, so drop the
-    // cache to exercise the rule (the index_snap tests cover the adopted
-    // and corrupt-cache-fallback paths).
+    // cache generation (data.idx + the heads snap) trusts the prefix
+    // instead of re-reading it, so drop the heads snap — without a heads
+    // source the table is not adopted either, forcing the cold full scan
+    // (the index_snap tests cover the adopted and corrupt-cache-fallback
+    // paths).
     std::fs::remove_file(dir.path().join(INDEX_SNAP_FILE)).unwrap();
 
     let s2 = ObjectStore::new_pack(dir.path());
@@ -672,7 +674,11 @@ fn commit_rollback_fork_are_constant_time() {
         let data = dir.path().join(DATA_PACK_FILE);
         let meta = dir.path().join(META_LOG_FILE);
         let root_entries = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(root_entries, 4, "version + data.pack + meta.log + index.snap only");
+        assert_eq!(
+            root_entries, 4,
+            "version + data.pack + meta.log + index.snap only (no write_ref yet — \
+             data.idx arrives with the first write_ref's merge)"
+        );
 
         // commit: 200 new branch heads
         let meta_before = file_len(&meta);
@@ -1394,6 +1400,220 @@ fn index_snap_shared_meta_log_persist_uses_true_file_end() {
     assert_eq!(file_len(&meta), meta_len + 61 + head_record_len("main"));
 }
 
+// ---------- p68: the FS half's data.idx table + heads snap ----------
+
+#[test]
+fn data_idx_written_by_write_ref_and_adopted_on_reopen() {
+    // Small store: every write_ref merges (the SMALL-clause cadence), so
+    // data.idx exists after the first one. The adopted open then trusts
+    // the table's prefix — planted corruption BEFORE the coverage does
+    // not stop it (the no-heads-source negative control loses the heads
+    // to a full scan there).
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/committed", b"v1");
+    let (root2, blob2) = commit_one_file(&s, b"/second", b"v2");
+    drop(s);
+    let idx = dir.path().join(DATA_IDX_FILE);
+    assert!(idx.exists(), "write_ref merged data.idx (small-store cadence)");
+    let idx_bytes = std::fs::read(&idx).unwrap();
+    let meta = dir.path().join(META_LOG_FILE);
+
+    // Corrupt the FIRST meta envelope's payload: a full re-parse stops
+    // there and loses both Heads; the adopted table trusts the prefix.
+    let f = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+    f.write_at(b"\xff", 23).unwrap();
+    drop(f);
+
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(
+        s2.read_ref("main").unwrap(),
+        Some(root2),
+        "trusted prefix adopted (a full scan would lose the heads)"
+    );
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"v1");
+    assert_eq!(s2.read_blob(&blob2).unwrap(), b"v2");
+    assert_eq!(
+        std::fs::read(&idx).unwrap(),
+        idx_bytes,
+        "a clean reopen does not rewrite the table"
+    );
+    drop(s2);
+    let _ = root;
+
+    // Negative control: no heads source (the snap removed) — the table
+    // is not adopted either, and the full scan dies at the corrupt
+    // envelope.
+    std::fs::remove_file(dir.path().join(INDEX_SNAP_FILE)).unwrap();
+    let s3 = reopen_pack(dir.path());
+    assert_eq!(s3.read_ref("main").unwrap(), None);
+}
+
+#[test]
+fn data_idx_torn_table_falls_back_and_self_heals() {
+    // A torn/corrupt data.idx fails the trailer verify: the open falls
+    // back to the full scan (state correct), and the RW open's cadence
+    // merge re-establishes the table right there (cold baseline), to the
+    // deterministic same bytes.
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/f", b"payload");
+    drop(s);
+    let idx = dir.path().join(DATA_IDX_FILE);
+    let good = std::fs::read(&idx).unwrap();
+
+    append_bytes(&idx, b"\x00"); // the trailer now rejects it
+    assert_eq!(std::fs::read(&idx).unwrap().len(), good.len() + 1);
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root), "corrupt table: full scan");
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"payload");
+    drop(s2);
+    assert_eq!(
+        std::fs::read(&idx).unwrap(),
+        good,
+        "the RW open's due merge re-wrote the table (deterministic bytes)"
+    );
+    // And the next clean reopen adopts it.
+    let s3 = reopen_pack(dir.path());
+    assert_eq!(s3.read_ref("main").unwrap(), Some(root));
+    assert_eq!(s3.read_blob(&blob).unwrap(), b"payload");
+}
+
+/// Hand-build a pre-p68 index.snap (version 1: the migration reader's
+/// format): magic ‖ version ‖ pack identities ‖ d0 ‖ trusted extents ‖
+/// heads ‖ the offset-sorted index ‖ checksum. Only the tests write this
+/// file anymore.
+fn plant_index_snap_v1(
+    dir: &Path,
+    heads: &[(&str, Hash, u64)],
+    entries: &[(Hash, u64, u64)],
+    d0: u64,
+    data_len: u64,
+    meta_len: u64,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let ids = |name: &str| {
+        let m = std::fs::metadata(dir.join(name)).unwrap();
+        (m.dev(), m.ino())
+    };
+    let (data_dev, data_ino) = ids(DATA_PACK_FILE);
+    let (meta_dev, meta_ino) = ids(META_LOG_FILE);
+    let mut b = Vec::new();
+    b.extend_from_slice(b"avpisnap");
+    b.extend_from_slice(&1u32.to_le_bytes());
+    for v in [data_dev, data_ino, meta_dev, meta_ino, d0, data_len, meta_len] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&(heads.len() as u32).to_le_bytes());
+    for (name, root, seqno) in heads {
+        b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        b.extend_from_slice(&root.0);
+        b.extend_from_slice(&seqno.to_le_bytes());
+    }
+    let mut sorted = entries.to_vec();
+    sorted.sort_by_key(|(_, offset, _)| *offset);
+    b.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    for (h, offset, record_len) in sorted {
+        b.extend_from_slice(&h.0);
+        b.extend_from_slice(&offset.to_le_bytes());
+        b.extend_from_slice(&record_len.to_le_bytes());
+    }
+    let c = blake3::hash(&b);
+    b.extend_from_slice(&c.as_bytes()[..8]);
+    std::fs::write(dir.join(INDEX_SNAP_FILE), &b).unwrap();
+}
+
+#[test]
+fn data_idx_v1_snap_migration() {
+    // A pre-p68 store: a v1 index.snap (extents + heads + inline index)
+    // and no data.idx. The open adopts the snap wholesale (blob and ref
+    // resolve — the inline map is the delta over an empty base); the next
+    // write_ref rewrites the snap as v2 (heads only) and its merge writes
+    // data.idx; a second reopen runs on the new cache generation alone.
+    let (dir, s) = pack_store();
+    let hb = s.write_blob(b"migration payload").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &hb).unwrap();
+    drop(s);
+    let snap = dir.path().join(INDEX_SNAP_FILE);
+    let idx = dir.path().join(DATA_IDX_FILE);
+    let data_len = file_len(&dir.path().join(DATA_PACK_FILE));
+    let meta_len = file_len(&dir.path().join(META_LOG_FILE));
+
+    // Roll back to the pre-p68 shape: no table, a v1 snap covering all of
+    // it (the single blob's record starts at the magic).
+    std::fs::remove_file(&idx).unwrap();
+    plant_index_snap_v1(
+        dir.path(),
+        &[("main", hb, 1)],
+        &[(hb, 8, data_len - 8)],
+        data_len,
+        data_len,
+        meta_len,
+    );
+
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_blob(&hb).unwrap(), b"migration payload", "v1 snap adopted");
+    assert_eq!(s2.read_ref("main").unwrap(), Some(hb));
+    assert!(!idx.exists(), "a clean migration reopen does not merge yet");
+    // The next write_ref completes the migration: v2 snap + data.idx.
+    s2.write_ref("main", &hb).unwrap();
+    let snap_bytes = std::fs::read(&snap).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(snap_bytes[8..12].try_into().unwrap()),
+        2,
+        "write_ref rewrote the snap as v2 (heads only)"
+    );
+    assert!(idx.exists(), "the due merge wrote data.idx");
+    drop(s2);
+
+    let s3 = reopen_pack(dir.path());
+    assert_eq!(s3.read_blob(&hb).unwrap(), b"migration payload");
+    assert_eq!(s3.read_ref("main").unwrap(), Some(hb));
+}
+
+#[test]
+fn data_idx_merge_lag_delta_only_reopen() {
+    // The FS half of the two-tier steady state at store scale: past
+    // PACK_IDX_MERGE_SMALL the merge fires only at the envelope lag (p67:
+    // size-proportional, the 4 MiB floor at this index size). write_ref A
+    // crosses the lag (the table is written); write_ref B does not (the
+    // table is byte-identical afterwards — B lives in the delta only);
+    // the reopen resolves A from the base and B from the tail replay.
+    let (dir, s) = pack_store();
+    let idx = dir.path().join(DATA_IDX_FILE);
+
+    // 61 B per Index envelope: 70k records ≈ 4.3 MiB > the 4 MiB floor
+    // lag (70k entries' proportional term is ~193 KiB, under the floor).
+    let mut hashes = Vec::new();
+    for i in 0..70_000u32 {
+        hashes.push(s.write_blob(format!("lag-fill object {i}").as_bytes()).unwrap());
+    }
+    checkpoint(&s);
+    s.write_ref("main", &hashes[0]).unwrap();
+    assert!(idx.exists(), "crossing the lag merges");
+    let idx_a = std::fs::read(&idx).unwrap();
+
+    let hb = s.write_blob(b"delta-only object").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &hashes[1]).unwrap();
+    assert_eq!(
+        std::fs::read(&idx).unwrap(),
+        idx_a,
+        "below the lag the write_ref does not rewrite the table"
+    );
+    drop(s);
+
+    let s2 = reopen_pack(dir.path());
+    for h in hashes.iter().step_by(9973) {
+        assert!(s2.object_exists(h), "base entry resolves");
+    }
+    assert_eq!(
+        s2.read_blob(&hb).unwrap(),
+        b"delta-only object",
+        "the delta-only write_ref replays from its fsynced envelope"
+    );
+}
+
 #[test]
 fn mem_idx_open_adopts_and_falls_back() {
     // The p66 adopt/fallback drill on the mem half's cache — now the
@@ -1682,7 +1902,7 @@ fn mem_idx_torn_falls_back_to_envelopes() {
 #[test]
 fn mem_idx_merge_lag_delta_only_reopen() {
     // The real two-tier steady state at store scale: past
-    // MEM_IDX_MERGE_SMALL the merge fires only at the envelope lag (p67:
+    // PACK_IDX_MERGE_SMALL the merge fires only at the envelope lag (p67:
     // size-proportional, the 4 MiB floor at this index size). Commit A
     // crosses the lag (the table is written); commit B does not (the
     // table is byte-identical afterwards — B lives in the delta only);

@@ -27,7 +27,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hex_to_hash_strict, object_hash, object_hash_parts, Hash, ZERO_HASH};
-use crate::pack_store::{MemIndex, MemStore};
+use crate::pack_store::{MemStore, TieredIndex};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_TAG: &[u8] = b"chunk";
@@ -978,7 +978,7 @@ enum WorkMsg {
 #[derive(Clone)]
 struct LiveCtx {
     pages: Arc<dyn PageSource>,
-    index: Arc<MemIndex>,
+    index: Arc<TieredIndex>,
 }
 
 /// Everything the writer thread learns, over one bounded channel. Block

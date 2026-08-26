@@ -351,12 +351,18 @@ class FcAgentvfsAdapter:
 
     @staticmethod
     def _track_dirty():
-        # default OFF (see the machine-config comment); AGENTVFS_FC_TRACK=1
-        # re-enables KVM dirty tracking for A/Bs
+        # default ON on the fs arm since the p64 leg-C LOG_SHMFD union made
+        # the dirty-page contract restore-sound there (2026-08-26 owner
+        # decision): Diff splits hash the unioned dirty log (vCPU ∪
+        # vhost-user-fs backend) — steady-state 11-56k pages instead of the
+        # ~1M-page mincore-resident set, live_hash 0.2-0.4 s vs 1.3-1.5 s.
+        # AGENTVFS_FC_TRACK=0 opts out to the mincore census. The block arm
+        # stays OFF: FC-native virtio-blk read completions escape both logs
+        # (the §4at boundary) — a dirty-restricted split is unsound there.
         v = os.environ.get("AGENTVFS_FC_TRACK")
         if v is not None:
             return v not in ("0", "false", "off")
-        return False
+        return not FcAgentvfsAdapter._block()
 
     @staticmethod
     def _prefault():
@@ -886,18 +892,19 @@ class FcAgentvfsAdapter:
             self._block_prepare()
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
         self.fc("PUT", "/machine-config",
-                # track_dirty_pages OFF by default (the §10 root cause): on
-                # AMD (no PML) KVM dirty logging write-protects guest pages,
-                # so every first write per page per snapshot epoch is an NPF
-                # exit — measured 1.59M NPFs per cell, the 2.2-2.9x guest
-                # exec tax. Without tracking, FC's Diff falls back to
-                # mincore (all resident pages — the agentenv design point:
-                # fatter snaps, no write-protect exits). AGENTVFS_FC_TRACK=1
-                # opts INTO the true-dirty contract instead: the write-protect
-                # tax stays, but the live Diff split hashes only KVM's dirty
-                # log (GET /vm/guest-dirty-log, fetch-and-clear) instead of
-                # the full-resident mincore set — see the TRACK note at the
-                # top of _checkpoint. file mode keeps its legacy chain.
+                # track_dirty_pages ON by default on the fs arm (p64 leg C,
+                # 2026-08-26 owner decision; AGENTVFS_FC_TRACK=0 opts out):
+                # the dirty-page contract is restore-sound since the
+                # LOG_SHMFD union — Diff splits hash the unioned dirty log
+                # (GET /vm/guest-dirty-log, fetch-and-clear: vCPU ∪
+                # vhost-user-fs backend) instead of the ~1M-page
+                # mincore-resident set. The write-protect cost on AMD
+                # (no PML — every first write per page per epoch is an NPF
+                # exit; the §10 record measured 1.59M NPFs per cell at the
+                # whole-cell/boot posture) measured NOT significant in the
+                # p64 workload cells (exec Σ flat within noise). The block
+                # arm never lands here (the fence in _track_dirty) — its
+                # virtio-blk completions escape both logs (§4at boundary).
                 # huge_pages "2M" (AGENTVFS_FC_HUGEPAGES=1): hugetlbfs
                 # guest RAM — 2 MiB NPT entries kill the demand-map NPF
                 # storm at its root (bare-probe qemu parity, §10). The
@@ -1132,6 +1139,26 @@ class FcAgentvfsAdapter:
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
 
+    def _land_guest_logs(self, text):
+        # land the in-guest logs alongside the other adapters
+        m = re.search(r"ASRUN_LOG_BEGIN\n(.*?)ASRUN_LOG_END",
+                      text, re.S)
+        if m:
+            (self.run_dir / "run").mkdir(exist_ok=True)
+            (self.run_dir / "run" / "steps-log.csv").write_text(m.group(1))
+        m = re.search(r"ASRUN_EXECLOG_BEGIN\n(.*?)ASRUN_EXECLOG_END",
+                      text, re.S)
+        if m:
+            (self.run_dir / "run").mkdir(exist_ok=True)
+            (self.run_dir / "run" / "exec.log").write_text(m.group(1))
+        elif "ASRUN_EXECLOG_BEGIN" in text:
+            # a dump without its END marker = the exit-flush tail loss
+            # (see wait_done) — keep the partial for forensics
+            m = re.search(r"ASRUN_EXECLOG_BEGIN\n(.*)", text, re.S)
+            (self.run_dir / "run").mkdir(exist_ok=True)
+            (self.run_dir / "run" / "exec-log-partial.txt").write_text(
+                m.group(1))
+
     def wait_done(self):
         t0 = time.time()
         while True:
@@ -1142,19 +1169,24 @@ class FcAgentvfsAdapter:
             except FileNotFoundError:
                 text = ""
             if "ASRUN_DONE" in text:
-                # land the in-guest logs alongside the other adapters
-                m = re.search(r"ASRUN_LOG_BEGIN\n(.*?)ASRUN_LOG_END",
-                              text, re.S)
-                if m:
-                    (self.run_dir / "run").mkdir(exist_ok=True)
-                    (self.run_dir / "run" / "steps-log.csv").write_text(m.group(1))
-                m = re.search(r"ASRUN_EXECLOG_BEGIN\n(.*?)ASRUN_EXECLOG_END",
-                              text, re.S)
-                if m:
-                    (self.run_dir / "run").mkdir(exist_ok=True)
-                    (self.run_dir / "run" / "exec.log").write_text(m.group(1))
+                self._land_guest_logs(text)
                 return
-            if self.fc_proc and self.fc_proc.poll() is not None and "reboot" not in text:
+            if self.fc_proc and self.fc_proc.poll() is not None:
+                if "ASRUN_LOG_END" in text:
+                    # the guest's last serial bytes (the exec-log tail /
+                    # EXECLOG_END / ASRUN_DONE / the reboot error line)
+                    # died in the tty buffer at reboot — 2026-08-26 v16
+                    # django fanout: the driver was done (steps-log
+                    # complete), wait_done spun 29 min to the gate timeout
+                    # because ASRUN_DONE never landed, and the old "reboot"
+                    # guard never matched ("reboot=k" is on every boot's
+                    # kernel command line). The counted record
+                    # (steps-log.csv) is intact: proceed, but LOUDLY.
+                    print("wait_done: FC exited with ASRUN_DONE lost in "
+                          "the exit flush — steps-log intact, proceeding "
+                          "(serial tail loss)", flush=True)
+                    self._land_guest_logs(text)
+                    return
                 tail = text[-2000:]
                 raise RuntimeError(f"FC exited early, guest.log tail:\n{tail}")
             time.sleep(1)

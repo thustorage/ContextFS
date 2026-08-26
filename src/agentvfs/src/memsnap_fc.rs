@@ -459,6 +459,7 @@ fn split_present_pages(
 /// MISSES build a chunk body. The serial arm (hash_threads <= 1) stays the
 /// copy-per-page shape — it is the equivalence oracle the pool arm is
 /// measured against, and its per-page store round-trip is not the hot path.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
 fn split_present_pages_live(
     mem_size: u64,
     vmstate: &[u8],
@@ -998,14 +999,15 @@ pub fn split_firecracker_live(
 /// content changed since the parent snapshot, and a superset is always
 /// content-correct — a bit naming a clean page just hashes it fresh into
 /// the chunk it already dedups to. KVM's log alone provides that superset
-/// ONLY for vCPU-written pages: host-side writers into guest RAM (the
-/// vhost-user/DAX backend, vring updates) bypass the write-protect and
-/// are invisible to the log while mincore still sees them — see the
-/// module doc for the measured consequence (a stale restore). The
-/// converse is NOT tolerated: a bitmap missing a changed page silently
-/// inherits a stale chunk, so every structural mismatch (unknown field,
-/// wrong page size, a slot outside the tiling, a mis-sized bitmap) fails
-/// loudly, never guesses.
+/// ONLY for vCPU-written pages; since the leg-C LOG_SHMFD union the
+/// vendored FC's GET /vm/guest-dirty-log also ORs in the vhost-user-fs
+/// backend's dirty log (FUSE data fills, used-ring updates), closing the
+/// measured stale-restore class on the fs arm. The converse is NOT
+/// tolerated: a bitmap missing a changed page silently inherits a stale
+/// chunk, so every structural mismatch (unknown field, wrong page size, a
+/// slot outside the tiling, a mis-sized bitmap) fails loudly, never
+/// guesses.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
 pub fn split_firecracker_live_dirty(
     memfd: &File,
     regions: &[LiveRegion],

@@ -20,14 +20,14 @@
 //!   verbatim from the first non-ram section header to end of stream and
 //!   never parsed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hex_to_hash_strict, object_hash, object_hash_parts, Hash, ZERO_HASH};
-use crate::pack_store::{IndexEntry, MemStore};
+use crate::pack_store::{MemIndex, MemStore};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_TAG: &[u8] = b"chunk";
@@ -945,8 +945,10 @@ impl PageSink for InlineSink<'_> {
 // through the shared PageSource (the paused VM's read-only guest mapping)
 // and hash them incrementally (tag ‖ le64(4096) ‖ page — the identical
 // digest), and a body is built (the ONE 4 KiB copy) only for a dedup MISS,
-// classified against the store's LIVE index (shared via RwLock — no
-// store-sized key-set clone; the writer's appends are visible to the next
+// classified against the store's live index (the p66 two-tier handle — the
+// small delta map, then a lock-free binary search over the mmap'd base
+// table; no store-sized key-set clone, no per-page lock against a
+// store-sized map — and the writer's appends are visible to the next
 // lookup). Hits ship the bare hash; the writer appends nothing — the same
 // decision its own index check would make.
 
@@ -971,12 +973,12 @@ enum WorkMsg {
 }
 
 /// The hasher-side context of the zero-copy live feed: where a slot's bytes
-/// live and the shared read-side of the store's live index that classifies
+/// live and the shared handle on the store's two-tier index that classifies
 /// hit/miss before any page is copied. Clone is two Arc bumps.
 #[derive(Clone)]
 struct LiveCtx {
     pages: Arc<dyn PageSource>,
-    index: Arc<RwLock<HashMap<Hash, IndexEntry>>>,
+    index: Arc<MemIndex>,
 }
 
 /// Everything the writer thread learns, over one bounded channel. Block
@@ -1054,9 +1056,9 @@ impl PoolSink {
 /// (never hashed, never copied — the zero check runs on the mapped bytes);
 /// otherwise the page is hashed IN PLACE (object_hash_parts — no body Vec
 /// on the hash path) and classified against the store's live index (one
-/// read-lock per lookup): a HIT ships the bare hash (nothing to append), a
-/// MISS builds the 4104-byte body — the one copy — for the writer to
-/// append.
+/// two-tier probe per lookup: the delta map, then the mmap'd base's binary
+/// search): a HIT ships the bare hash (nothing to append), a MISS builds
+/// the 4104-byte body — the one copy — for the writer to append.
 fn hasher_loop(
     work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>,
     done: mpsc::SyncSender<DoneMsg>,
@@ -1096,11 +1098,7 @@ fn hasher_loop(
                     } else {
                         let hash =
                             object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
-                        let hit = live
-                            .index
-                            .read()
-                            .map(|i| i.contains_key(&hash))
-                            .unwrap_or(false);
+                        let hit = live.index.contains(&hash);
                         if hit {
                             DoneMsg::Completion { seq, block, slot, hash, body: None, record: None }
                         } else {
@@ -1133,10 +1131,10 @@ fn hasher_loop(
 /// bounded channels. Returns the filled per-block slot vectors.
 ///
 /// The zero-copy live feed's dedup side needs no bookkeeping here: the
-/// store's own append path inserts into the shared live index under its
-/// write lock, so a later hasher classifies an identical page as a HIT
-/// instead of copying it again — and the writer-side index check remains
-/// the authority either way.
+/// store's own append path inserts into the shared index's delta, so a
+/// later hasher classifies an identical page as a HIT instead of copying
+/// it again — and the writer-side index check remains the authority either
+/// way.
 fn writer_loop(
     store: &mut MemStore,
     done: mpsc::Receiver<DoneMsg>,
@@ -1243,10 +1241,10 @@ pub(crate) fn hash_pool<T>(
 /// `hash_pool`'s zero-copy live form (the p64 feed): the feed names pages
 /// by slot (`PoolSink::page_ref`), the hashers read and hash them in place
 /// through `pages`, and only dedup MISSES — classified against the store's
-/// live index (shared_index; the writer's appends join it under the same
-/// lock) — are ever copied to a body. Same pipeline, same seq discipline,
-/// same byte-identical-manifest-for-any-width invariant; `feed`'s output
-/// rides through unchanged.
+/// live index (shared_index; the writer's appends join its delta, visible
+/// to the next probe) — are ever copied to a body. Same pipeline, same seq
+/// discipline, same byte-identical-manifest-for-any-width invariant;
+/// `feed`'s output rides through unchanged.
 pub(crate) fn hash_pool_live<T>(
     workers: usize,
     store: &mut MemStore,

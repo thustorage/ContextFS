@@ -10,8 +10,8 @@ use agentvfs::attrs::{read_attrs_block, write_attrs_block, AttrsBlock};
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::object_store::{ObjectStore, BLOB_PAYLOAD_OFFSET};
 use agentvfs::pack_store::{
-    MemStore, DATA_FILE_MAGIC, DATA_PACK_FILE, INDEX_SNAP_FILE, MEM_PACK_FILE, MEM_SNAP_FILE,
-    META_FILE_MAGIC, META_LOG_FILE,
+    MemStore, DATA_FILE_MAGIC, DATA_PACK_FILE, INDEX_SNAP_FILE, MEM_IDX_FILE, MEM_PACK_FILE,
+    MEM_SNAP_FILE, META_FILE_MAGIC, META_LOG_FILE,
 };
 use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
@@ -1395,57 +1395,63 @@ fn index_snap_shared_meta_log_persist_uses_true_file_end() {
 }
 
 #[test]
-fn mem_index_snap_open_adopts_and_falls_back() {
+fn mem_idx_open_adopts_and_falls_back() {
+    // The p66 adopt/fallback drill on the mem half's cache — now the
+    // sorted mem.idx table: a valid table is adopted (the tail past its
+    // watermarks re-scans), a corrupt table falls back to the envelope
+    // harvest, and an adopted table's prefix is TRUSTED (a full re-harvest
+    // would stop at a planted bad envelope).
     let (dir, _s) = pack_store();
     let body1 = b"mem record one".as_slice();
     let body2 = b"mem record two, longer".as_slice();
     let body3 = b"mem record three".as_slice();
-    let snap = dir.path().join(MEM_SNAP_FILE);
+    let idx = dir.path().join(MEM_IDX_FILE);
     let meta = dir.path().join(META_LOG_FILE);
 
     let mut m = MemStore::open(dir.path()).unwrap();
-    assert!(!snap.exists(), "opens never write the mem snapshot");
+    assert!(!idx.exists(), "opens never write the mem.idx table");
     let h1 = m.write_record(b"chunk", body1).unwrap();
     m.commit().unwrap();
-    assert!(snap.exists(), "commit persists index-mem.snap");
+    assert!(idx.exists(), "small index: commit merges into mem.idx");
     let h2 = m.write_record(b"chunk", body2).unwrap();
     m.commit().unwrap();
-    let snap_s2 = std::fs::read(&snap).unwrap();
-    // A third commit, then its snapshot is rolled back by hand — the crash
+    let idx_s2 = std::fs::read(&idx).unwrap();
+    // A third commit, then its table is rolled back by hand — the crash
     // window the tail exists for: h3's envelopes are fsynced in meta.log
-    // but the snapshot still names the previous commit's extents.
+    // but the table still names the previous commit's extents.
     let h3 = m.write_record(b"chunk", body3).unwrap();
     m.commit().unwrap();
-    let snap_s3 = std::fs::read(&snap).unwrap();
+    let idx_s3 = std::fs::read(&idx).unwrap();
     let want_mem_len = m.mem_len();
     drop(m);
 
-    // Adopted open: the tail past the stale snapshot re-scans h3's record
-    // and envelope; every record resolves. Opens never rewrite the cache.
-    std::fs::write(&snap, &snap_s2).unwrap();
+    // Adopted open: the tail past the stale table re-scans h3's record and
+    // envelope; every record resolves. Opens never rewrite the table.
+    std::fs::write(&idx, &idx_s2).unwrap();
     let m2 = MemStore::open(dir.path()).unwrap();
     assert_eq!(m2.mem_len(), want_mem_len);
     assert_eq!(m2.read_record(b"chunk", &h1).unwrap(), body1);
     assert_eq!(m2.read_record(b"chunk", &h2).unwrap(), body2);
     assert_eq!(m2.read_record(b"chunk", &h3).unwrap(), body3, "tail harvest");
     assert_eq!(
-        std::fs::read(&snap).unwrap(),
-        snap_s2,
-        "opens never rewrite the mem snapshot"
+        std::fs::read(&idx).unwrap(),
+        idx_s2,
+        "opens never rewrite the mem.idx table"
     );
     drop(m2);
 
-    // Corrupt the cache: the full harvest finds the same state.
-    append_bytes(&snap, b"\x00");
+    // Corrupt the table (the trailer rejects it): the full harvest finds
+    // the same state.
+    append_bytes(&idx, b"\x00");
     let m3 = MemStore::open(dir.path()).unwrap();
-    assert_eq!(m3.mem_len(), want_mem_len, "corrupt cache: full scan");
+    assert_eq!(m3.mem_len(), want_mem_len, "corrupt table: full scan");
     assert_eq!(m3.read_record(b"chunk", &h3).unwrap(), body3);
     drop(m3);
 
-    // Proof the adopted open skips the prefix: restore the valid cache,
+    // Proof the adopted open trusts the prefix: restore the valid table,
     // corrupt the FIRST meta envelope (a full re-harvest stops there and
     // loses every record).
-    std::fs::write(&snap, &snap_s3).unwrap();
+    std::fs::write(&idx, &idx_s3).unwrap();
     let f = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
     f.write_at(b"\xff", 20).unwrap(); // inside the first envelope's payload
     drop(f);
@@ -1456,7 +1462,7 @@ fn mem_index_snap_open_adopts_and_falls_back() {
         "trusted prefix adopted (a full harvest would lose the records)"
     );
     drop(m4);
-    std::fs::remove_file(&snap).unwrap();
+    std::fs::remove_file(&idx).unwrap();
     let m5 = MemStore::open(dir.path()).unwrap();
     assert!(
         m5.read_record(b"chunk", &h3).is_err(),
@@ -1464,82 +1470,157 @@ fn mem_index_snap_open_adopts_and_falls_back() {
     );
 }
 
+/// Hand-build a pre-p66 index-mem.snap (the migration reader's format):
+/// magic ‖ version ‖ pack identities ‖ watermarks ‖ the offset-sorted
+/// index ‖ checksum. Only the tests write this file anymore.
+fn plant_mem_snap(dir: &Path, entries: &[(Hash, u64, u64)], mem_len: u64, meta_end: u64) {
+    use std::os::unix::fs::MetadataExt;
+    let ids = |name: &str| {
+        let m = std::fs::metadata(dir.join(name)).unwrap();
+        (m.dev(), m.ino())
+    };
+    let (mem_dev, mem_ino) = ids(MEM_PACK_FILE);
+    let (meta_dev, meta_ino) = ids(META_LOG_FILE);
+    let mut b = Vec::new();
+    b.extend_from_slice(b"avpmsnap");
+    b.extend_from_slice(&1u32.to_le_bytes());
+    for v in [mem_dev, mem_ino, meta_dev, meta_ino, mem_len, meta_end] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (h, offset, record_len) in entries {
+        b.extend_from_slice(&h.0);
+        b.extend_from_slice(&offset.to_le_bytes());
+        b.extend_from_slice(&record_len.to_le_bytes());
+    }
+    let c = blake3::hash(&b);
+    b.extend_from_slice(&c.as_bytes()[..8]);
+    std::fs::write(dir.join(MEM_SNAP_FILE), &b).unwrap();
+}
+
 #[test]
-fn mem_snap_stale_cache_open_replays_envelope_tail() {
-    // p65: big stores persist the mem snapshot only periodically, so the
-    // cache is stale BY DESIGN — its recorded (mem_len, meta_end)
-    // watermarks bound the open's re-harvest, and every commit since the
-    // persist is replayed from its fsynced IndexMem envelopes. The drill:
-    // commit A (persisted), commit B (its own persist rolled back by hand —
-    // the steady state the cadence leaves behind), reopen: both resolve.
+fn mem_idx_snap_migration() {
+    // A pre-p66 store: index-mem.snap on disk, no mem.idx. The open adopts
+    // the snap as the two-tier delta (records resolve), the next merge
+    // writes mem.idx and REMOVES the snap, and a second reopen runs on the
+    // table alone.
     let (dir, _s) = pack_store();
-    let body_a = b"record from persisted commit A".as_slice();
-    let body_b = b"record from unsnapshotted commit B".as_slice();
+    let body_a = b"pre-p66 committed record".as_slice();
+    let body_b = b"post-migration record".as_slice();
+    let idx = dir.path().join(MEM_IDX_FILE);
     let snap = dir.path().join(MEM_SNAP_FILE);
+    let meta = dir.path().join(META_LOG_FILE);
 
     let mut m = MemStore::open(dir.path()).unwrap();
     let ha = m.write_record(b"chunk", body_a).unwrap();
     m.commit().unwrap();
-    assert!(snap.exists(), "small index: commit A persists (the cadence carve-out)");
-    let snap_a = std::fs::read(&snap).unwrap();
+    let mem_len_a = m.mem_len();
+    let meta_end_a = file_len(&meta);
+    drop(m);
+    // Roll the store back to a pre-p66 shape: no table, a snap covering
+    // commit A (offset 8 — the first record — with A's length).
+    std::fs::remove_file(&idx).unwrap();
+    plant_mem_snap(dir.path(), &[(ha, 8, mem_len_a - 8)], mem_len_a, meta_end_a);
+
+    // The snap is the delta: A resolves; the table does not exist yet.
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(
+        m2.read_record(b"chunk", &ha).unwrap(),
+        body_a,
+        "snap adopted as the delta"
+    );
+    drop(m2);
+
+    // The next commit's merge writes mem.idx and removes the snap.
+    let mut m3 = MemStore::open(dir.path()).unwrap();
+    let hb = m3.write_record(b"chunk", body_b).unwrap();
+    m3.commit().unwrap();
+    assert!(idx.exists(), "the first merge writes mem.idx");
+    assert!(!snap.exists(), "a successful merge removes the stale snap");
+    drop(m3);
+
+    let m4 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m4.read_record(b"chunk", &ha).unwrap(), body_a, "merged base");
+    assert_eq!(m4.read_record(b"chunk", &hb).unwrap(), body_b, "merged delta");
+}
+
+#[test]
+fn mem_idx_stale_cache_open_replays_envelope_tail() {
+    // Big stores merge only on the lag, so the on-disk table is stale BY
+    // DESIGN — its recorded (mem_len, meta_end) watermarks bound the
+    // open's re-harvest into the delta, and every commit since the merge
+    // is replayed from its fsynced IndexMem envelopes. The drill (the p65
+    // shape, on the p66 file): commit A (merged), commit B (its table
+    // rolled back by hand — the steady state the cadence leaves behind),
+    // reopen: both resolve.
+    let (dir, _s) = pack_store();
+    let body_a = b"record from merged commit A".as_slice();
+    let body_b = b"record from unmerged commit B".as_slice();
+    let idx = dir.path().join(MEM_IDX_FILE);
+
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let ha = m.write_record(b"chunk", body_a).unwrap();
+    m.commit().unwrap();
+    assert!(idx.exists(), "small index: commit A merges (the cadence carve-out)");
+    let idx_a = std::fs::read(&idx).unwrap();
 
     let hb = m.write_record(b"chunk", body_b).unwrap();
     m.commit().unwrap();
     let want_mem_len = m.mem_len();
     drop(m);
 
-    // Roll the cache back to commit A's coverage: B's envelopes are fsynced
-    // in meta.log but the snapshot does not name them.
-    std::fs::write(&snap, &snap_a).unwrap();
+    // Roll the table back to commit A's coverage: B's envelopes are
+    // fsynced in meta.log but the table does not name them.
+    std::fs::write(&idx, &idx_a).unwrap();
     let m2 = MemStore::open(dir.path()).unwrap();
     assert_eq!(m2.mem_len(), want_mem_len, "mem.pack tail re-scanned");
-    assert_eq!(m2.read_record(b"chunk", &ha).unwrap(), body_a, "snapshotted record");
+    assert_eq!(m2.read_record(b"chunk", &ha).unwrap(), body_a, "merged record");
     assert_eq!(
         m2.read_record(b"chunk", &hb).unwrap(),
         body_b,
-        "envelope tail replayed: the unsnapshotted commit is never lost"
+        "envelope tail replayed into the delta: the unmerged commit is never lost"
     );
     assert_eq!(
-        std::fs::read(&snap).unwrap(),
-        snap_a,
-        "opens never rewrite the (stale) mem snapshot"
+        std::fs::read(&idx).unwrap(),
+        idx_a,
+        "opens never rewrite the (stale) mem.idx table"
     );
     drop(m2);
 
-    // The reopened store's next commit (small index) re-persists, covering
+    // The reopened store's next commit (small index) re-merges, covering
     // both records — the cache self-heals from its stale state.
     let mut m3 = MemStore::open(dir.path()).unwrap();
     m3.commit().unwrap();
-    let snap_c = std::fs::read(&snap).unwrap();
-    assert_ne!(snap_c, snap_a, "the next due persist re-covers the tail");
+    let idx_c = std::fs::read(&idx).unwrap();
+    assert_ne!(idx_c, idx_a, "the next due merge re-covers the tail");
 }
 
 #[test]
-fn mem_snap_stale_cache_torn_tail_recovers_committed_records() {
-    // p65 crash drill (crash1/crash3 shape on the mem half): the on-disk
-    // snapshot covers commit A; commit B's envelopes are fsynced past it;
-    // the crash leaves a torn IndexMem envelope mid-flush and a torn
-    // mem.pack record. Reopen: A and B resolve and the torn bytes end the
-    // scan prefixes (the read-side recovery shape of
+fn mem_idx_stale_cache_torn_tail_recovers_committed_records() {
+    // p66 crash drill (crash1/crash3 shape on the mem half): the on-disk
+    // table covers commit A; commit B's envelopes are fsynced past it; the
+    // crash leaves a torn IndexMem envelope mid-flush and a torn mem.pack
+    // record. Reopen: A and B resolve and the torn bytes end the scan
+    // prefixes (the read-side recovery shape of
     // torn_mem_tail_ends_scan_without_losing_committed_records).
     let (dir, _s) = pack_store();
-    let body_a = b"persisted commit".as_slice();
-    let body_b = b"fsynced but unsnapshotted commit".as_slice();
-    let snap = dir.path().join(MEM_SNAP_FILE);
+    let body_a = b"merged commit".as_slice();
+    let body_b = b"fsynced but unmerged commit".as_slice();
+    let idx = dir.path().join(MEM_IDX_FILE);
     let meta = dir.path().join(META_LOG_FILE);
     let memp = dir.path().join(MEM_PACK_FILE);
 
     let mut m = MemStore::open(dir.path()).unwrap();
     let ha = m.write_record(b"chunk", body_a).unwrap();
     m.commit().unwrap();
-    let snap_a = std::fs::read(&snap).unwrap();
+    let idx_a = std::fs::read(&idx).unwrap();
     let hb = m.write_record(b"chunk", body_b).unwrap();
     m.commit().unwrap();
     let want_mem_len = m.mem_len();
     let want_meta_len = file_len(&meta);
     drop(m);
 
-    std::fs::write(&snap, &snap_a).unwrap();
+    std::fs::write(&idx, &idx_a).unwrap();
     // Torn tails: a half-written IndexMem envelope (kind + partial header)
     // and a half-written mem.pack record.
     append_bytes(&meta, b"\x03\x30\x00\x00");
@@ -1552,6 +1633,92 @@ fn mem_snap_stale_cache_torn_tail_recovers_committed_records() {
     assert_eq!(
         m2.read_record(b"chunk", &hb).unwrap(),
         body_b,
-        "committed envelopes past the stale cache survive the crash"
+        "committed envelopes past the stale table survive the crash"
+    );
+}
+
+#[test]
+fn mem_idx_torn_falls_back_to_envelopes() {
+    // A torn/garbage table is never adopted: the open falls back to the
+    // envelope rescan (the rare path — the whole map becomes the delta),
+    // every record resolves, and the next commit's merge re-establishes a
+    // valid table.
+    let (dir, _s) = pack_store();
+    let body_a = b"record one".as_slice();
+    let body_b = b"record two".as_slice();
+    let idx = dir.path().join(MEM_IDX_FILE);
+
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let ha = m.write_record(b"chunk", body_a).unwrap();
+    let hb = m.write_record(b"chunk", body_b).unwrap();
+    m.commit().unwrap();
+    let want_mem_len = m.mem_len();
+    drop(m);
+
+    // Torn: the table's second half never made it (the crash window the
+    // tmp+rename normally makes impossible — here by hand).
+    let len = file_len(&idx);
+    truncate(&idx, len / 2);
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.mem_len(), want_mem_len);
+    assert_eq!(m2.read_record(b"chunk", &ha).unwrap(), body_a);
+    assert_eq!(m2.read_record(b"chunk", &hb).unwrap(), body_b);
+    drop(m2);
+
+    // The next commit re-merges (the fallback's whole map is the delta), so
+    // a valid table is back; a flipped byte inside it is rejected by the
+    // trailer just the same.
+    let mut m3 = MemStore::open(dir.path()).unwrap();
+    m3.commit().unwrap();
+    drop(m3);
+    let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+    f.write_at(b"\xff", 1200).unwrap(); // inside the hashes/offsets region
+    drop(f);
+    let m4 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m4.read_record(b"chunk", &ha).unwrap(), body_a);
+    assert_eq!(m4.read_record(b"chunk", &hb).unwrap(), body_b);
+}
+
+#[test]
+fn mem_idx_merge_lag_delta_only_reopen() {
+    // The real two-tier steady state at store scale: past
+    // MEM_IDX_MERGE_SMALL the merge fires only at the 16 MiB envelope lag.
+    // Commit A crosses the lag (the table is written); commit B does not
+    // (the table is byte-identical afterwards — B lives in the delta
+    // only); the reopen resolves A from the base and B from the
+    // one-envelope tail replay.
+    let (dir, _s) = pack_store();
+    let idx = dir.path().join(MEM_IDX_FILE);
+
+    let mut m = MemStore::open(dir.path()).unwrap();
+    // 61 B per IndexMem envelope: 276k records ≈ 16.8 MiB > the 16 MiB lag.
+    let n = 276_000u32;
+    let mut hashes = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let body = format!("lag-fill record {i}");
+        hashes.push(m.write_record(b"chunk", body.as_bytes()).unwrap());
+    }
+    m.commit().unwrap();
+    assert!(idx.exists(), "crossing the lag merges");
+    let idx_a = std::fs::read(&idx).unwrap();
+
+    let body_b = b"delta-only commit".as_slice();
+    let hb = m.write_record(b"chunk", body_b).unwrap();
+    m.commit().unwrap();
+    assert_eq!(
+        std::fs::read(&idx).unwrap(),
+        idx_a,
+        "below the lag the commit does not rewrite the table"
+    );
+    drop(m);
+
+    let m2 = MemStore::open(dir.path()).unwrap();
+    for h in hashes.iter().step_by(9973) {
+        assert!(m2.contains(h), "base entry resolves");
+    }
+    assert_eq!(
+        m2.read_record(b"chunk", &hb).unwrap(),
+        body_b,
+        "the delta-only commit replays from its fsynced envelope"
     );
 }

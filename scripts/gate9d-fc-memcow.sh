@@ -2352,16 +2352,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (504 — 2026-08-25 re-stamp for the latency-contract work: +13 across the zero-copy live split (hash/pool/fc) and the dirty-page contract (bitmap present-set, CLI rejections); was 491 — 2026-08-24 re-stamp for the SWE-bench re-test: +47 across p45–p62; was 444)"
+log "regression r4: cargo test -p agentvfs (507 — 2026-08-26 re-stamp for p65 (the store-size checkpoint-tax leg: periodic index-mem.snap + RwLock-shared dedup index): +3 snap-cadence/stale-cache drills; was 504 — 2026-08-25 p64 latency-contract re-stamp; was 491)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 504 ]]; then
+if [[ ${r4_total:-0} = 507 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 504 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 507 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

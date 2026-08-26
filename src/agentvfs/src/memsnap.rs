@@ -20,14 +20,14 @@
 //!   verbatim from the first non-ram section header to end of stream and
 //!   never parsed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hex_to_hash_strict, object_hash, object_hash_parts, Hash, ZERO_HASH};
-use crate::pack_store::MemStore;
+use crate::pack_store::{IndexEntry, MemStore};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_TAG: &[u8] = b"chunk";
@@ -945,9 +945,10 @@ impl PageSink for InlineSink<'_> {
 // through the shared PageSource (the paused VM's read-only guest mapping)
 // and hash them incrementally (tag ‖ le64(4096) ‖ page — the identical
 // digest), and a body is built (the ONE 4 KiB copy) only for a dedup MISS,
-// classified against a snapshot of the store's key set that the writer
-// keeps current as it appends. Hits ship the bare hash; the writer appends
-// nothing — the same decision its own index check would make.
+// classified against the store's LIVE index (shared via RwLock — no
+// store-sized key-set clone; the writer's appends are visible to the next
+// lookup). Hits ship the bare hash; the writer appends nothing — the same
+// decision its own index check would make.
 
 /// Where a work item's page bytes live on the zero-copy live path: slot →
 /// mapped bytes. The mapping is PROT_READ MAP_SHARED over the paused VM's
@@ -970,12 +971,12 @@ enum WorkMsg {
 }
 
 /// The hasher-side context of the zero-copy live feed: where a slot's bytes
-/// live and the dedup key set that classifies hit/miss before any page is
-/// copied. Clone is two Arc bumps.
+/// live and the shared read-side of the store's live index that classifies
+/// hit/miss before any page is copied. Clone is two Arc bumps.
 #[derive(Clone)]
 struct LiveCtx {
     pages: Arc<dyn PageSource>,
-    known: Arc<RwLock<HashSet<Hash>>>,
+    index: Arc<RwLock<HashMap<Hash, IndexEntry>>>,
 }
 
 /// Everything the writer thread learns, over one bounded channel. Block
@@ -1052,9 +1053,10 @@ impl PoolSink {
 /// `live`'s PageSource: an all-zero page collapses to the shared zero chunk
 /// (never hashed, never copied — the zero check runs on the mapped bytes);
 /// otherwise the page is hashed IN PLACE (object_hash_parts — no body Vec
-/// on the hash path) and classified against the shared dedup key set: a HIT
-/// ships the bare hash (nothing to append), a MISS builds the 4104-byte
-/// body — the one copy — for the writer to append.
+/// on the hash path) and classified against the store's live index (one
+/// read-lock per lookup): a HIT ships the bare hash (nothing to append), a
+/// MISS builds the 4104-byte body — the one copy — for the writer to
+/// append.
 fn hasher_loop(
     work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>,
     done: mpsc::SyncSender<DoneMsg>,
@@ -1095,9 +1097,9 @@ fn hasher_loop(
                         let hash =
                             object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
                         let hit = live
-                            .known
+                            .index
                             .read()
-                            .map(|k| k.contains(&hash))
+                            .map(|i| i.contains_key(&hash))
                             .unwrap_or(false);
                         if hit {
                             DoneMsg::Completion { seq, block, slot, hash, body: None, record: None }
@@ -1130,15 +1132,15 @@ fn hasher_loop(
 /// drain: stopping the reads would deadlock the parse thread against the
 /// bounded channels. Returns the filled per-block slot vectors.
 ///
-/// `appended` (the zero-copy live feed's shared dedup key set) is kept
-/// current in lockstep: every record this writer appends joins the set, so
-/// later hashers classify an identical page as a HIT instead of copying it
-/// again — the writer-side index check remains the authority either way.
+/// The zero-copy live feed's dedup side needs no bookkeeping here: the
+/// store's own append path inserts into the shared live index under its
+/// write lock, so a later hasher classifies an identical page as a HIT
+/// instead of copying it again — and the writer-side index check remains
+/// the authority either way.
 fn writer_loop(
     store: &mut MemStore,
     done: mpsc::Receiver<DoneMsg>,
     zero: Hash,
-    appended: Option<&RwLock<HashSet<Hash>>>,
 ) -> Result<Vec<Vec<Hash>>> {
     let mut page_hashes: Vec<Vec<Hash>> = Vec::new();
     let mut pending: BTreeMap<u64, (usize, usize, Hash)> = BTreeMap::new();
@@ -1152,10 +1154,8 @@ fn writer_loop(
                     // P20-F1: a pre-encoded record appends verbatim; the
                     // writer never re-compresses the pool's work.
                     // No-bytes completions (zero pages, dedup HITS) append
-                    // nothing and are already in the set — skip their write
-                    // lock: the all-hit incremental workload takes this arm
-                    // for every page.
-                    let had_bytes = record.is_some() || body.is_some();
+                    // nothing: the all-hit incremental workload takes this
+                    // arm for every page.
                     let appended_ok = match (record, body) {
                         (Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
                         (None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
@@ -1163,12 +1163,6 @@ fn writer_loop(
                     };
                     if let Err(e) = appended_ok {
                         first_err = Some(e);
-                    } else if had_bytes {
-                        if let Some(seen) = appended {
-                            if let Ok(mut k) = seen.write() {
-                                k.insert(hash);
-                            }
-                        }
                     }
                 }
                 pending.insert(seq, (block, slot, hash));
@@ -1220,7 +1214,7 @@ pub(crate) fn hash_pool<T>(
     let shared_work = Arc::new(Mutex::new(work_rx));
     std::thread::scope(|s| {
         let store_ref = &mut *store;
-        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero, None));
+        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero));
         let mut hashers = Vec::with_capacity(workers);
         for _ in 0..workers {
             let rx = Arc::clone(&shared_work);
@@ -1248,9 +1242,9 @@ pub(crate) fn hash_pool<T>(
 
 /// `hash_pool`'s zero-copy live form (the p64 feed): the feed names pages
 /// by slot (`PoolSink::page_ref`), the hashers read and hash them in place
-/// through `pages`, and only dedup MISSES — classified against
-/// `store.dedup_keys()` snapshotted here, kept current by the writer as it
-/// appends — are ever copied to a body. Same pipeline, same seq discipline,
+/// through `pages`, and only dedup MISSES — classified against the store's
+/// live index (shared_index; the writer's appends join it under the same
+/// lock) — are ever copied to a body. Same pipeline, same seq discipline,
 /// same byte-identical-manifest-for-any-width invariant; `feed`'s output
 /// rides through unchanged.
 pub(crate) fn hash_pool_live<T>(
@@ -1263,15 +1257,14 @@ pub(crate) fn hash_pool_live<T>(
     let compress = store.compressed();
     let live = LiveCtx {
         pages,
-        known: Arc::new(RwLock::new(store.dedup_keys())),
+        index: store.shared_index(),
     };
     let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
     let (done_tx, done_rx) = mpsc::sync_channel::<DoneMsg>(workers * 4);
     let shared_work = Arc::new(Mutex::new(work_rx));
-    let known = Arc::clone(&live.known);
     std::thread::scope(|s| {
         let store_ref = &mut *store;
-        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero, Some(&known)));
+        let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero));
         let mut hashers = Vec::with_capacity(workers);
         for _ in 0..workers {
             let rx = Arc::clone(&shared_work);

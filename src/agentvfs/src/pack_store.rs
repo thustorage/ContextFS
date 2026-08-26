@@ -41,9 +41,12 @@
 //!
 //! Index snapshot caches make opens O(tail), not O(history): the RW owner
 //! persists the recovered index/heads and the trusted extents after its
-//! open scan and at every fsynced-prefix advance (write_ref, compact, and
-//! MemStore::commit for the mem half), via tmp-file + rename with a payload
-//! checksum. An opener adopts a snapshot only when it names the same
+//! open scan and at every fsynced-prefix advance (write_ref, compact), via
+//! tmp-file + rename with a payload checksum. The mem half's snapshot is
+//! the one exception: MemStore::commit rewrites it only periodically
+//! (MEM_SNAP_PERSIST_LAG, below) because its size tracks the whole store,
+//! not the commit — a per-commit rewrite taxed every checkpoint with a
+//! full store-sized serialization. An opener adopts a snapshot only when it names the same
 //! (dev, ino) pack files — a compact rename swap invalidates it — and both
 //! files still reach the snapshotted extents — a recover-truncate below
 //! them invalidates it; anything else falls back to the full scan, and the
@@ -70,11 +73,11 @@
 //! mutating PackStore methods take the caller's pending guard as proof.
 //! Internal lock order: pending → append → read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, object_hash, Hash};
@@ -126,7 +129,7 @@ const MAX_META_PAYLOAD: u64 = 4096;
 const SCAN_CHUNK: usize = 65536;
 
 #[derive(Clone, Copy)]
-struct IndexEntry {
+pub(crate) struct IndexEntry {
     offset: u64,
     record_len: u64,
 }
@@ -1933,8 +1936,39 @@ fn load_mem_snap(
     Some((mem_len, meta_end, index))
 }
 
-/// Persist the mem snapshot at commit (the fsynced-prefix advance of the
-/// mem half). Best-effort like the FS half's.
+/// p65: the mem snapshot's persist cadence. A full rewrite at every commit
+/// taxed each checkpoint ∝ STORE size (the 29 GB gate store's snap is 272
+/// MB, re-serialized + rewritten for as little as one appended record), so
+/// the rewrite is amortized two ways. At or below MEM_SNAP_SMALL_INDEX
+/// entries the snap is ~2.6 MB at most — cheaper to rewrite per commit
+/// than the open-time tail rescan a skipped persist buys back, so small
+/// stores keep the every-commit cadence. Past it, commit rewrites only
+/// once the meta.log delta past the on-disk snap's recorded coverage
+/// reaches MEM_SNAP_PERSIST_LAG.
+///
+/// Envelopes are 61 B each, so 16 MiB of lag ≈ 275k appended records —
+/// ≈1.1 GiB of mem.pack tail the next open re-scans, balanced against a
+/// store-sized rewrite. The lag is measured from the snap's own recorded
+/// meta_end, so it accumulates ACROSS processes (one commit per memsnap
+/// invocation). Durability is unchanged: every commit still fsyncs its
+/// IndexMem envelopes, and the open's tail harvest replays whatever the
+/// snap does not cover — a crash between commits recovers through that
+/// rescan, never through the cache.
+const MEM_SNAP_SMALL_INDEX: usize = 65_536;
+const MEM_SNAP_PERSIST_LAG: u64 = 16 * 1024 * 1024;
+
+/// The commit-side persist decision (the cadence above). `snap_meta_end`
+/// is the ON-DISK snap's coverage — MAGIC_LEN when no snap was adopted at
+/// open, so a snap-less store past the lag re-establishes the cache at its
+/// first commit.
+fn mem_snap_persist_due(index_len: usize, snap_meta_end: u64, meta_end: u64) -> bool {
+    index_len <= MEM_SNAP_SMALL_INDEX
+        || meta_end.saturating_sub(snap_meta_end) >= MEM_SNAP_PERSIST_LAG
+}
+
+/// Persist the mem snapshot from commit, gated on mem_snap_persist_due
+/// (the fsynced-prefix advance of the mem half, amortized). Best-effort
+/// like the FS half's.
 fn persist_mem_snap(
     root: &Path,
     mem_len: u64,
@@ -1961,8 +1995,17 @@ pub struct MemStore {
     mem_len: u64,
     meta: std::fs::File,
     data: Option<std::fs::File>,
-    index: HashMap<Hash, IndexEntry>,
+    /// p65: the live index behind a shared lock — the split's hasher
+    /// threads read-lock it per dedup lookup (shared_index) while the
+    /// writer thread's append path is the only writer (a write lock around
+    /// the insert alone). Replaces the p64 full key-set clone, which cost a
+    /// store-sized copy per split (~224 MB at the 29 GB gate store).
+    index: Arc<RwLock<HashMap<Hash, IndexEntry>>>,
     pending: Vec<Vec<u8>>,
+    /// The ON-DISK mem snapshot's recorded meta.log coverage, as adopted at
+    /// open (MAGIC_LEN when no snap was adopted). The persist cadence's lag
+    /// baseline; advanced only by a successful persist.
+    snap_meta_end: u64,
     /// Phase 20: mirror of the store's version-file compression flag —
     /// page-chunk records encode compressed when set.
     compress: bool,
@@ -1997,9 +2040,9 @@ impl MemStore {
             .open(root.join(DATA_PACK_FILE))
             .ok();
 
-        let (mut mem_len, mut pos, mut index) = match load_mem_snap(root, &mem, &meta) {
-            Some((mem_len, meta_end, index)) => (mem_len, meta_end, index),
-            None => (MAGIC_LEN, MAGIC_LEN, HashMap::new()),
+        let (mut mem_len, mut pos, mut index, snap_meta_end) = match load_mem_snap(root, &mem, &meta) {
+            Some((mem_len, meta_end, index)) => (mem_len, meta_end, index, meta_end),
+            None => (MAGIC_LEN, MAGIC_LEN, HashMap::new(), MAGIC_LEN),
         };
 
         // mem.pack's consistent prefix, from the trusted extent: first
@@ -2043,24 +2086,25 @@ impl MemStore {
             mem_len,
             meta,
             data,
-            index,
+            index: Arc::new(RwLock::new(index)),
             pending: Vec::new(),
+            snap_meta_end,
             compress,
         })
     }
 
     pub fn contains(&self, hash: &Hash) -> bool {
-        self.index.contains_key(hash)
+        self.index.read().map(|i| i.contains_key(hash)).unwrap_or(false)
     }
 
-    /// The dedup key set (every hash mem.pack already holds), snapshotted
-    /// once at split start: the live split's hasher threads classify
-    /// hit/miss against it so only pages that will actually be appended are
-    /// ever copied. A slightly stale snapshot is harmless — the writer
-    /// thread re-checks its own index on every append and stays the
-    /// authority. pub(crate): the hash pool's live feed is the only caller.
-    pub(crate) fn dedup_keys(&self) -> HashSet<Hash> {
-        self.index.keys().copied().collect()
+    /// The live split's dedup read-side: a shared handle on the live index.
+    /// The pool's hasher threads read-lock it per lookup to classify
+    /// hit/miss before copying a page; a slightly stale answer is harmless
+    /// (the writer thread re-checks on every append and stays the
+    /// authority). pub(crate): the hash pool's live feed is the only
+    /// caller.
+    pub(crate) fn shared_index(&self) -> Arc<RwLock<HashMap<Hash, IndexEntry>>> {
+        Arc::clone(&self.index)
     }
 
     /// The current consistent-prefix length of mem.pack (gate accounting).
@@ -2087,7 +2131,12 @@ impl MemStore {
             hash,
             "write_record_hashed: caller-supplied hash does not match the body"
         );
-        if self.index.contains_key(&hash) {
+        if self
+            .index
+            .read()
+            .map_err(|_| lock_poisoned("mem index"))?
+            .contains_key(&hash)
+        {
             return Ok(hash);
         }
         // Phase 20: same encode point as the FS half — dedup first, then
@@ -2109,7 +2158,12 @@ impl MemStore {
     /// thread. Same dedup + index-envelope discipline as
     /// `write_record_hashed`.
     pub fn write_record_pre_encoded(&mut self, hash: Hash, record: &[u8]) -> Result<Hash> {
-        if self.index.contains_key(&hash) {
+        if self
+            .index
+            .read()
+            .map_err(|_| lock_poisoned("mem index"))?
+            .contains_key(&hash)
+        {
             return Ok(hash);
         }
         self.append_record_bytes(hash, record)
@@ -2130,7 +2184,13 @@ impl MemStore {
         }
         self.mem_len += record_len;
         self.pending.push(encode_index_mem_record(&hash, offset, record_len));
-        self.index.insert(hash, IndexEntry { offset, record_len });
+        // The shared live index: the write lock wraps ONLY the insert —
+        // hasher lookups (read side) block for nanoseconds, never for the
+        // append above.
+        self.index
+            .write()
+            .map_err(|_| lock_poisoned("mem index"))?
+            .insert(hash, IndexEntry { offset, record_len });
         Ok(hash)
     }
 
@@ -2138,13 +2198,16 @@ impl MemStore {
     /// the FS read path (framing + tag checked; record checksums were
     /// verified at scan time).
     pub fn read_record(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
-        let entry = match self.index.get(hash) {
-            Some(e) => *e,
-            None => {
-                return Err(CasError::Missing(format!(
-                    "mem record missing: {}",
-                    hash_to_hex(hash)
-                )))
+        let entry = {
+            let index = self.index.read().map_err(|_| lock_poisoned("mem index"))?;
+            match index.get(hash) {
+                Some(e) => *e,
+                None => {
+                    return Err(CasError::Missing(format!(
+                        "mem record missing: {}",
+                        hash_to_hex(hash)
+                    )))
+                }
             }
         };
         read_object_from(&self.mem, &entry, tag, hash)
@@ -2156,13 +2219,16 @@ impl MemStore {
     /// stored records as-is; the fetch side re-verifies identity. Missing
     /// error matches `read_record`'s; checksums were verified at scan time.
     pub fn read_record_raw(&self, hash: &Hash) -> Result<Vec<u8>> {
-        let entry = match self.index.get(hash) {
-            Some(e) => *e,
-            None => {
-                return Err(CasError::Missing(format!(
-                    "mem record missing: {}",
-                    hash_to_hex(hash)
-                )))
+        let entry = {
+            let index = self.index.read().map_err(|_| lock_poisoned("mem index"))?;
+            match index.get(hash) {
+                Some(e) => *e,
+                None => {
+                    return Err(CasError::Missing(format!(
+                        "mem record missing: {}",
+                        hash_to_hex(hash)
+                    )))
+                }
             }
         };
         let mut buf = vec![0u8; entry.record_len as usize];
@@ -2182,8 +2248,10 @@ impl MemStore {
     /// envelopes behind an unresolvable FS record. An IndexMem envelope
     /// visible after recovery therefore always names fsynced mem bytes (the
     /// data-before-metadata rule, extended to the second data file).
-    /// Also the mem snapshot's persist point: the flushed prefix is fsynced,
-    /// so the next open adopts it and re-harvests only the tail.
+    /// Also the mem snapshot's persist point — on the p65 cadence
+    /// (mem_snap_persist_due): commits that skip the rewrite leave a stale-
+    /// by-design cache whose recorded watermarks bound the next open's
+    /// re-harvest to exactly the envelopes they fsynced.
     pub fn commit(&mut self) -> Result<()> {
         self.mem.sync_data().map_err(|e| {
             CasError::Io(std::io::Error::new(e.kind(), "failed to fsync mem pack file"))
@@ -2205,9 +2273,16 @@ impl MemStore {
                 "failed to fsync pack metadata file",
             ))
         })?;
-        // Best-effort, after the fsyncs: a lost cache costs one full scan.
+        // Best-effort, after the fsyncs, on the cadence: a lost or skipped
+        // cache costs one tail rescan at the next open, never correctness.
         if let Ok(meta_end) = self.meta.metadata().map(|m| m.len()) {
-            let _ = persist_mem_snap(&self.root, self.mem_len, meta_end, &self.index);
+            if let Ok(index) = self.index.read() {
+                if mem_snap_persist_due(index.len(), self.snap_meta_end, meta_end)
+                    && persist_mem_snap(&self.root, self.mem_len, meta_end, &index).is_ok()
+                {
+                    self.snap_meta_end = meta_end;
+                }
+            }
         }
         Ok(())
     }
@@ -2253,3 +2328,32 @@ pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {    if byte
 pub fn encode_mem_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     encode_data_record(tag, body)
 }
+
+#[cfg(test)]
+mod tests {
+    //! p65: the mem snapshot's persist cadence (the integration side —
+    //! stale-cache reopen, tail replay, torn-tail recovery — lives in
+    //! tests/pack_store.rs with the crash1-10 drills).
+    use super::*;
+
+    #[test]
+    fn mem_snap_persist_due_truth_table() {
+        let lag = MEM_SNAP_PERSIST_LAG;
+        // Small index: every commit persists, lag or no lag.
+        assert!(mem_snap_persist_due(0, MAGIC_LEN, MAGIC_LEN));
+        assert!(mem_snap_persist_due(MEM_SNAP_SMALL_INDEX, MAGIC_LEN, MAGIC_LEN + lag));
+        // Big index: only a full lag past the on-disk snap's coverage does.
+        let big = MEM_SNAP_SMALL_INDEX + 1;
+        assert!(!mem_snap_persist_due(big, MAGIC_LEN, MAGIC_LEN));
+        assert!(!mem_snap_persist_due(big, 1_000_000, 1_000_000 + lag - 1));
+        assert!(mem_snap_persist_due(big, 1_000_000, 1_000_000 + lag));
+        // No snap adopted (MAGIC_LEN baseline): a store whose whole log
+        // crossed the lag re-establishes the cache at its first commit.
+        assert!(!mem_snap_persist_due(big, MAGIC_LEN, MAGIC_LEN + lag - 1));
+        assert!(mem_snap_persist_due(big, MAGIC_LEN, MAGIC_LEN + lag));
+        // A shrunk log (recover-truncate under a stale baseline) never
+        // underflows into a persist.
+        assert!(!mem_snap_persist_due(big, 1_000_000, MAGIC_LEN));
+    }
+}
+

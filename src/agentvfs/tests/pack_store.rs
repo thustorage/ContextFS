@@ -1463,3 +1463,95 @@ fn mem_index_snap_open_adopts_and_falls_back() {
         "full harvest stops at the corrupt envelope"
     );
 }
+
+#[test]
+fn mem_snap_stale_cache_open_replays_envelope_tail() {
+    // p65: big stores persist the mem snapshot only periodically, so the
+    // cache is stale BY DESIGN — its recorded (mem_len, meta_end)
+    // watermarks bound the open's re-harvest, and every commit since the
+    // persist is replayed from its fsynced IndexMem envelopes. The drill:
+    // commit A (persisted), commit B (its own persist rolled back by hand —
+    // the steady state the cadence leaves behind), reopen: both resolve.
+    let (dir, _s) = pack_store();
+    let body_a = b"record from persisted commit A".as_slice();
+    let body_b = b"record from unsnapshotted commit B".as_slice();
+    let snap = dir.path().join(MEM_SNAP_FILE);
+
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let ha = m.write_record(b"chunk", body_a).unwrap();
+    m.commit().unwrap();
+    assert!(snap.exists(), "small index: commit A persists (the cadence carve-out)");
+    let snap_a = std::fs::read(&snap).unwrap();
+
+    let hb = m.write_record(b"chunk", body_b).unwrap();
+    m.commit().unwrap();
+    let want_mem_len = m.mem_len();
+    drop(m);
+
+    // Roll the cache back to commit A's coverage: B's envelopes are fsynced
+    // in meta.log but the snapshot does not name them.
+    std::fs::write(&snap, &snap_a).unwrap();
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.mem_len(), want_mem_len, "mem.pack tail re-scanned");
+    assert_eq!(m2.read_record(b"chunk", &ha).unwrap(), body_a, "snapshotted record");
+    assert_eq!(
+        m2.read_record(b"chunk", &hb).unwrap(),
+        body_b,
+        "envelope tail replayed: the unsnapshotted commit is never lost"
+    );
+    assert_eq!(
+        std::fs::read(&snap).unwrap(),
+        snap_a,
+        "opens never rewrite the (stale) mem snapshot"
+    );
+    drop(m2);
+
+    // The reopened store's next commit (small index) re-persists, covering
+    // both records — the cache self-heals from its stale state.
+    let mut m3 = MemStore::open(dir.path()).unwrap();
+    m3.commit().unwrap();
+    let snap_c = std::fs::read(&snap).unwrap();
+    assert_ne!(snap_c, snap_a, "the next due persist re-covers the tail");
+}
+
+#[test]
+fn mem_snap_stale_cache_torn_tail_recovers_committed_records() {
+    // p65 crash drill (crash1/crash3 shape on the mem half): the on-disk
+    // snapshot covers commit A; commit B's envelopes are fsynced past it;
+    // the crash leaves a torn IndexMem envelope mid-flush and a torn
+    // mem.pack record. Reopen: A and B resolve and the torn bytes end the
+    // scan prefixes (the read-side recovery shape of
+    // torn_mem_tail_ends_scan_without_losing_committed_records).
+    let (dir, _s) = pack_store();
+    let body_a = b"persisted commit".as_slice();
+    let body_b = b"fsynced but unsnapshotted commit".as_slice();
+    let snap = dir.path().join(MEM_SNAP_FILE);
+    let meta = dir.path().join(META_LOG_FILE);
+    let memp = dir.path().join(MEM_PACK_FILE);
+
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let ha = m.write_record(b"chunk", body_a).unwrap();
+    m.commit().unwrap();
+    let snap_a = std::fs::read(&snap).unwrap();
+    let hb = m.write_record(b"chunk", body_b).unwrap();
+    m.commit().unwrap();
+    let want_mem_len = m.mem_len();
+    let want_meta_len = file_len(&meta);
+    drop(m);
+
+    std::fs::write(&snap, &snap_a).unwrap();
+    // Torn tails: a half-written IndexMem envelope (kind + partial header)
+    // and a half-written mem.pack record.
+    append_bytes(&meta, b"\x03\x30\x00\x00");
+    append_bytes(&memp, b"AVD1\x10\x00");
+    assert!(file_len(&meta) > want_meta_len);
+
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.mem_len(), want_mem_len, "torn mem.pack record ends the prefix");
+    assert_eq!(m2.read_record(b"chunk", &ha).unwrap(), body_a);
+    assert_eq!(
+        m2.read_record(b"chunk", &hb).unwrap(),
+        body_b,
+        "committed envelopes past the stale cache survive the crash"
+    );
+}

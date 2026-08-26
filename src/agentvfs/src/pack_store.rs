@@ -50,7 +50,7 @@
 //! in place — no load-first, no store-sized HashMap held in RAM. The table
 //! covers the entries at its last MERGE; everything since is the small
 //! in-memory delta, folded in by MemStore::commit on the merge cadence
-//! (MEM_IDX_MERGE_LAG, below): the merge rewrites the whole table, so it
+//! (mem_idx_merge_lag, below): the merge rewrites the whole table, so it
 //! amortizes exactly as the p65 snap persist did — a per-commit rewrite
 //! taxed every checkpoint with a full store-sized serialization. An opener
 //! adopts a table only when it verifies (magic/version/blake3 trailer),
@@ -2449,25 +2449,46 @@ impl MemIndex {
 /// most — cheaper to rewrite per commit than the open-time tail rescan a
 /// skipped merge buys back, so small stores keep the every-commit cadence.
 /// Past it, commit merges only once the meta.log delta past the on-disk
-/// table's recorded coverage reaches MEM_IDX_MERGE_LAG.
+/// table's recorded coverage reaches mem_idx_merge_lag(index_len).
 ///
-/// Envelopes are 61 B each, so 16 MiB of lag ≈ 275k appended records — the
-/// delta's size bound. The lag is measured from the table's own recorded
-/// meta_end, so it accumulates ACROSS processes (one commit per memsnap
-/// invocation). Durability is unchanged: every commit still fsyncs its
-/// IndexMem envelopes, and the open's tail harvest replays whatever the
-/// table does not cover — a crash between commits recovers through that
-/// rescan, never through the cache. (p65 used the same cadence for the
-/// serialized-HashMap snap persist the merge replaces.)
+/// p67: the lag is size-proportional — max(4 MiB, table/16) — replacing
+/// the p66 fixed 16 MiB. The 1/16 ratio bounds the worst-case open-time
+/// tail replay to a fixed fraction of the merge rewrite it amortizes, and
+/// it scales the window DOWN with the table: at the 29 GB gate store
+/// (~6.2M entries ≈ 272 MB) the rule lands at ~16.5 MiB — the p66
+/// constant's sizing, preserved by construction — while a mid-band store
+/// bounds its replay to the 4 MiB floor instead of paying the fixed
+/// window's full ~200 ms at the edge (the §4av residual). The floor keeps
+/// the SMALL-clause handoff continuous: just past it the table is ~2.8 MB,
+/// and a sub-floor window would merge near-per-commit against a table
+/// still cheap to rewrite. The lag is measured from the table's own
+/// recorded meta_end, so it accumulates ACROSS processes (one commit per
+/// memsnap invocation). Durability is unchanged: every commit still
+/// fsyncs its IndexMem envelopes, and the open's tail harvest replays
+/// whatever the table does not cover — a crash between commits recovers
+/// through that rescan, never through the cache. (p65 used the same
+/// cadence for the serialized-HashMap snap persist the merge replaces.)
 const MEM_IDX_MERGE_SMALL: usize = 65_536;
-const MEM_IDX_MERGE_LAG: u64 = 16 * 1024 * 1024;
+/// p67: the merge-lag floor (the cadence above).
+const MEM_IDX_MERGE_LAG_FLOOR: u64 = 4 * 1024 * 1024;
+/// The on-disk table's bytes per entry (32 B hash + 8 B offset + 4 B len;
+/// the header/fanout/trailer are constant) — the lag's size proxy.
+const MEM_IDX_ENTRY_BYTES: u64 = 44;
+
+/// p67: the size-proportional merge lag — max(4 MiB, table_bytes/16).
+/// Envelopes are 61 B each, so a 4 MiB lag ≈ 68k appended records and a
+/// 16.5 MiB lag ≈ 276k — the in-memory delta's size bound.
+fn mem_idx_merge_lag(index_len: usize) -> u64 {
+    ((index_len as u64) * MEM_IDX_ENTRY_BYTES / 16).max(MEM_IDX_MERGE_LAG_FLOOR)
+}
 
 /// The commit-side merge decision (the cadence above). `idx_meta_end` is
 /// the ON-DISK table's coverage — MAGIC_LEN when no table was adopted at
 /// open, so a table-less store past the lag re-establishes the cache at
 /// its first commit.
 fn mem_idx_merge_due(index_len: usize, idx_meta_end: u64, meta_end: u64) -> bool {
-    index_len <= MEM_IDX_MERGE_SMALL || meta_end.saturating_sub(idx_meta_end) >= MEM_IDX_MERGE_LAG
+    index_len <= MEM_IDX_MERGE_SMALL
+        || meta_end.saturating_sub(idx_meta_end) >= mem_idx_merge_lag(index_len)
 }
 
 /// Phase 9a: the mem.pack half of a store — writer/reader for CAS-shaped
@@ -2846,12 +2867,14 @@ mod tests {
 
     #[test]
     fn mem_idx_merge_due_truth_table() {
-        let lag = MEM_IDX_MERGE_LAG;
         // Small index: every commit merges, lag or no lag.
         assert!(mem_idx_merge_due(0, MAGIC_LEN, MAGIC_LEN));
-        assert!(mem_idx_merge_due(MEM_IDX_MERGE_SMALL, MAGIC_LEN, MAGIC_LEN + lag));
-        // Big index: only a full lag past the on-disk table's coverage does.
+        assert!(mem_idx_merge_due(MEM_IDX_MERGE_SMALL, MAGIC_LEN, MAGIC_LEN + 1));
+        // Big index under the floor crossover: only a full floor lag past
+        // the on-disk table's coverage merges.
         let big = MEM_IDX_MERGE_SMALL + 1;
+        let lag = mem_idx_merge_lag(big);
+        assert_eq!(lag, MEM_IDX_MERGE_LAG_FLOOR);
         assert!(!mem_idx_merge_due(big, MAGIC_LEN, MAGIC_LEN));
         assert!(!mem_idx_merge_due(big, 1_000_000, 1_000_000 + lag - 1));
         assert!(mem_idx_merge_due(big, 1_000_000, 1_000_000 + lag));
@@ -2862,6 +2885,26 @@ mod tests {
         // A shrunk log (recover-truncate under a stale baseline) never
         // underflows into a merge.
         assert!(!mem_idx_merge_due(big, 1_000_000, MAGIC_LEN));
+        // Past the crossover the lag tracks the table: due only at the
+        // proportional bound.
+        let huge = 6_000_000; // ~264 MB table — the 29 GB gate store's scale
+        let prop = mem_idx_merge_lag(huge);
+        assert!(prop > MEM_IDX_MERGE_LAG_FLOOR);
+        assert!(!mem_idx_merge_due(huge, 1_000_000, 1_000_000 + prop - 1));
+        assert!(mem_idx_merge_due(huge, 1_000_000, 1_000_000 + prop));
+    }
+
+    #[test]
+    fn mem_idx_merge_lag_sizing() {
+        // The floor governs up to the crossover (floor×16/44 ≈ 1.53M
+        // entries); past it the proportional term takes over, landing at
+        // 16.5 MiB for a 6M-entry table — the p66 fixed constant's
+        // 29 GB-store sizing, preserved by construction.
+        assert_eq!(mem_idx_merge_lag(0), MEM_IDX_MERGE_LAG_FLOOR);
+        let crossover = MEM_IDX_MERGE_LAG_FLOOR * 16 / MEM_IDX_ENTRY_BYTES;
+        assert_eq!(mem_idx_merge_lag(crossover as usize), MEM_IDX_MERGE_LAG_FLOOR);
+        assert!(mem_idx_merge_lag(crossover as usize + 1) > MEM_IDX_MERGE_LAG_FLOOR);
+        assert_eq!(mem_idx_merge_lag(6_000_000), 16_500_000);
     }
 
     /// A deterministic hash stream (xorshift64 over the index, expanded

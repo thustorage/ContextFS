@@ -1682,17 +1682,19 @@ fn mem_idx_torn_falls_back_to_envelopes() {
 #[test]
 fn mem_idx_merge_lag_delta_only_reopen() {
     // The real two-tier steady state at store scale: past
-    // MEM_IDX_MERGE_SMALL the merge fires only at the 16 MiB envelope lag.
-    // Commit A crosses the lag (the table is written); commit B does not
-    // (the table is byte-identical afterwards — B lives in the delta
-    // only); the reopen resolves A from the base and B from the
-    // one-envelope tail replay.
+    // MEM_IDX_MERGE_SMALL the merge fires only at the envelope lag (p67:
+    // size-proportional, the 4 MiB floor at this index size). Commit A
+    // crosses the lag (the table is written); commit B does not (the
+    // table is byte-identical afterwards — B lives in the delta only);
+    // the reopen resolves A from the base and B from the one-envelope
+    // tail replay.
     let (dir, _s) = pack_store();
     let idx = dir.path().join(MEM_IDX_FILE);
 
     let mut m = MemStore::open(dir.path()).unwrap();
-    // 61 B per IndexMem envelope: 276k records ≈ 16.8 MiB > the 16 MiB lag.
-    let n = 276_000u32;
+    // 61 B per IndexMem envelope: 70k records ≈ 4.3 MiB > the 4 MiB floor
+    // lag (70k entries' proportional term is ~193 KiB, under the floor).
+    let n = 70_000u32;
     let mut hashes = Vec::with_capacity(n as usize);
     for i in 0..n {
         let body = format!("lag-fill record {i}");

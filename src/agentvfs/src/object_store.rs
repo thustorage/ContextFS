@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash};
-use crate::pack_store::PackStore;
+use crate::pack_store::{CompactMetaOutcome, PackStore};
 use std::os::unix::fs::OpenOptionsExt;
 
 pub const BLOB_PAYLOAD_OFFSET: u64 = 12;
@@ -969,6 +969,40 @@ impl ObjectStore {
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
                 p.compact(&lk)
+            }
+        }
+    }
+
+    /// p69: meta.log prefix compaction (pack backend only) — drops the
+    /// dead prefix both .idx tables already cover and rebases the caches
+    /// onto the shortened file; data.pack/mem.pack are untouched. Same
+    /// quiesce contract as `compact` (the pending set must be empty, so
+    /// run it right after a checkpoint), PLUS: no live MemStore / split /
+    /// serve leg on the store (there is no flock — operator discipline).
+    /// Refused on a layered child like `compact`: the parent holds
+    /// read-only snapshots of these pack files. A clean no-op (no
+    /// adoptable table pair, or below `min_reclaim_bytes`) is
+    /// `Ok(Noop(..))`, never an error.
+    pub fn compact_meta(&self, min_reclaim_bytes: u64) -> Result<CompactMetaOutcome> {
+        match &self.backend {
+            Backend::Dir => Err(CasError::InvalidInput(
+                "compact-meta is a pack-backend operation; the directory backend \
+                 has no meta.log"
+                    .into(),
+            )),
+            Backend::Pack(p) => {
+                if self.parent.is_some() {
+                    return Err(CasError::InvalidInput(
+                        "compact-meta on a layered child store is refused: the parent \
+                         layer holds read-only snapshots of these pack files"
+                            .into(),
+                    ));
+                }
+                let lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.compact_meta(&lk, min_reclaim_bytes)
             }
         }
     }

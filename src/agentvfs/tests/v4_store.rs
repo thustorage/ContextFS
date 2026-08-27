@@ -120,8 +120,11 @@ fn version_matrix_create_via_env() {
 fn refuse_unknown_version_at_open() {
     // The fail-closed arm: any version this binary does not know refuses
     // at open — the exact mechanism an old binary applies to "4\n"/"5\n"
-    // stores, simulated here by editing the version file past the known set.
-    for ver in [b"1\n" as &[u8], b"6\n", b"9\n", b""] {
+    // (and, pre-p69, to "6\n".."9\n") stores, simulated here by editing
+    // the version file past the known set. ("6\n".."9\n" themselves are
+    // known since p69: the compacted-meta forms of "2\n".."5\n" — the
+    // version_mode unit test covers their acceptance.)
+    for ver in [b"1\n" as &[u8], b"10\n", b"99\n", b""] {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("version"), ver).unwrap();
         let store = ObjectStore::new_pack(tmp.path());
@@ -146,7 +149,7 @@ fn refuse_unknown_version_at_open() {
     let h = store.write_blob(&data).unwrap();
     store.fsync_pending(&[h]).unwrap();
     drop(store);
-    std::fs::write(tmp.path().join("version"), b"9\n").unwrap();
+    std::fs::write(tmp.path().join("version"), b"10\n").unwrap();
     let store = ObjectStore::new_pack(tmp.path());
     assert!(store.init_layout().is_err(), "doctored version refuses at open");
 }

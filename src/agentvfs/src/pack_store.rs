@@ -9,7 +9,11 @@
 //! Layout (`<root>/`):
 //!   version    "2\n".."5\n" (pack layout and mode — compression and the
 //!              Phase 23 v4 chunk-list identity; "1\n" is the directory
-//!              layout, which has no v4 mode)
+//!              layout, which has no v4 mode); p69 adds "6\n".."9\n" — the
+//!              same four modes after a meta.log prefix compaction (the
+//!              formats are byte-identical; the +4 values exist so pre-p69
+//!              binaries fail closed on a store whose covered index
+//!              envelopes were dropped, instead of cold-scanning it)
 //!   data.pack  8-byte magic "avpdata1", then self-framing object records
 //!   mem.pack   8-byte magic "avpmem1\0", then memory-snapshot records (9a)
 //!   meta.log   8-byte magic "avpmeta1", then Index, Head, IndexMem envelopes
@@ -213,6 +217,37 @@ impl DecodeCache {
 /// for the sequential-read pattern it exists for (1–2 hot entries).
 const DECODE_CACHE_CAP: usize = 32;
 
+/// p69: the measurements a successful `PackStore::compact_meta` leaves for
+/// the caller's one-line summary (memsnap compact-meta).
+#[derive(Clone, Debug)]
+pub struct CompactMetaReport {
+    /// C = min(mem.idx.b_len, data.idx.b_len): the dropped prefix's end.
+    pub cutoff: u64,
+    /// Bytes dropped from meta.log (cutoff − magic).
+    pub reclaimed: u64,
+    /// The new meta.log length.
+    pub meta_len: u64,
+    /// Live branch heads re-carried into the new prefix.
+    pub carried_heads: usize,
+    /// mem.idx's meta.log coverage (b_len), before → after the rebase.
+    pub mem_b_len: (u64, u64),
+    /// data.idx's meta.log coverage (b_len), before → after the rebase.
+    pub data_b_len: (u64, u64),
+    /// The version file's transition (old → new, newline-free).
+    pub version: (String, String),
+}
+
+/// p69: `PackStore::compact_meta`'s outcome.
+#[derive(Clone, Debug)]
+pub enum CompactMetaOutcome {
+    /// The dead prefix was dropped and every cache rebased.
+    Done(CompactMetaReport),
+    /// Nothing to do (no adoptable table pair → no provably dead prefix,
+    /// or the reclaimable span is below the caller's threshold): the store
+    /// is untouched, the version file included.
+    Noop(String),
+}
+
 pub struct PackStore {
     root: PathBuf,
     /// None until init_layout completes.
@@ -267,13 +302,30 @@ pub struct PackMode {
 /// Phase 20/23: parse the store `version` file — Some(mode) for a supported
 /// pack layout, None for anything else (callers format the not-a-pack-store
 /// error with the root path they have; an unknown version is how old
-/// binaries refuse newer stores — fail closed).
+/// binaries refuse newer stores — fail closed). p69: "6\n".."9\n" map to
+/// the SAME modes as "2\n".."5\n" — the compacted-meta forms are
+/// byte-identical layouts; the distinct values exist only so pre-p69
+/// binaries refuse a prefix-compacted store (fail closed).
 fn version_mode(content: &[u8]) -> Option<PackMode> {
     match content {
-        b"2\n" => Some(PackMode { compress: false, identity_v4: false }),
-        b"3\n" => Some(PackMode { compress: true, identity_v4: false }),
-        b"4\n" => Some(PackMode { compress: false, identity_v4: true }),
-        b"5\n" => Some(PackMode { compress: true, identity_v4: true }),
+        b"2\n" | b"6\n" => Some(PackMode { compress: false, identity_v4: false }),
+        b"3\n" | b"7\n" => Some(PackMode { compress: true, identity_v4: false }),
+        b"4\n" | b"8\n" => Some(PackMode { compress: false, identity_v4: true }),
+        b"5\n" | b"9\n" => Some(PackMode { compress: true, identity_v4: true }),
+        _ => None,
+    }
+}
+
+/// p69: the version file's compacted-meta form — the base version + 4
+/// ("2\n"→"6\n" .. "5\n"→"9\n"), or the value unchanged when already ≥ 6
+/// (a re-compaction of a compacted store keeps it). None for anything
+/// version_mode rejects.
+fn compacted_version(content: &[u8]) -> Option<&'static [u8; 2]> {
+    match content {
+        b"2\n" | b"6\n" => Some(b"6\n"),
+        b"3\n" | b"7\n" => Some(b"7\n"),
+        b"4\n" | b"8\n" => Some(b"8\n"),
+        b"5\n" | b"9\n" => Some(b"9\n"),
         _ => None,
     }
 }
@@ -958,6 +1010,25 @@ fn persist_snap_file(root: &Path, name: &str, body: &[u8]) -> Result<()> {
     let tmp = root.join(format!("{name}.tmp"));
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, root.join(name))?;
+    Ok(())
+}
+
+/// p69: rewrite the `version` file with compact's rename discipline (tmp
+/// write, fsync, rename, dir fsync). Unlike the caches this is
+/// authoritative, never best-effort: compact_meta's version gate must be
+/// durable before any later step may fail.
+fn persist_version_file(root: &Path, value: &[u8; 2]) -> Result<()> {
+    let tmp = root.join("version.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    f.write_all(value)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, root.join("version"))?;
+    std::fs::File::open(root)?.sync_all()?;
     Ok(())
 }
 
@@ -2055,6 +2126,224 @@ impl PackStore {
         };
         Ok(())
     }
+
+    /// p69: drop meta.log's dead prefix — the envelopes below C = min(
+    /// mem.idx.b_len, data.idx.b_len), the span BOTH sorted tables already
+    /// cover — and rebase every cache onto the shortened file. Neither
+    /// pack file moves (append-only, immutable offsets), so the tables
+    /// keep their entries and a_len watermarks; only their meta.log
+    /// identity and b_len change. Live branch heads are re-carried into
+    /// the new prefix (stale Head envelopes below C are dropped — the
+    /// scan's latest-per-name rule makes them unreachable).
+    ///
+    /// Offline and quiesced: same contract as `compact` (caller holds the
+    /// pending mutex and the pending set must be empty — run right after a
+    /// checkpoint), PLUS no live MemStore / split / serve leg on the
+    /// store: there is no flock, so the no-concurrent-writer rule is
+    /// operator discipline (a live mem writer's IndexMem flush would
+    /// interleave with the swap).
+    ///
+    /// `Noop(reason)` — never an error — when there is nothing to
+    /// reclaim: either table missing or not adoptable (no provably dead
+    /// prefix), or the reclaimable span below `min_reclaim_bytes`.
+    pub(crate) fn compact_meta(
+        &self,
+        pending: &BTreeSet<Hash>,
+        min_reclaim_bytes: u64,
+    ) -> Result<CompactMetaOutcome> {
+        if !pending.is_empty() {
+            return Err(CasError::InvalidInput(
+                "compact_meta requires an empty pending set (checkpoint first)".into(),
+            ));
+        }
+        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
+
+        // Both tables must be present and adoptable (identity + watermarks
+        // verified against the live files): the dead prefix is exactly the
+        // span both cover. Anything less → nothing provably reclaimable.
+        let mem_ro = match std::fs::OpenOptions::new()
+            .read(true)
+            .open(self.root.join(MEM_PACK_FILE))
+        {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mem_idx = mem_ro
+            .as_ref()
+            .and_then(|mem| load_pack_idx(&self.root, IdxKind::Mem, mem, &ap.meta));
+        let data_idx = load_pack_idx(&self.root, IdxKind::Data, &ap.data, &ap.meta);
+        let (Some(mem_idx), Some(data_idx)) = (mem_idx, data_idx) else {
+            return Ok(CompactMetaOutcome::Noop(
+                "mem.idx and data.idx not both present and adoptable (no dead prefix)".into(),
+            ));
+        };
+        let cutoff = mem_idx.b_len.min(data_idx.b_len);
+        // load_pack_idx guarantees b_len ≥ MAGIC_LEN.
+        let reclaimable = cutoff - MAGIC_LEN;
+        if reclaimable < min_reclaim_bytes {
+            return Ok(CompactMetaOutcome::Noop(format!(
+                "reclaimable prefix {reclaimable} bytes below the {min_reclaim_bytes}-byte threshold"
+            )));
+        }
+
+        // The version gate FIRST: bump the version file to its compacted
+        // form (base+4) before touching anything else. Any later crash
+        // then leaves either the old format at version ≥6 (new binaries
+        // read it identically — version_mode maps 6-9 onto 2-5's modes;
+        // pre-p69 binaries refuse: availability loss only) or the new
+        // format at version ≥6 (correct). A compacted store must never be
+        // visible at ≤5: a pre-p69 binary would cold-scan it and lose the
+        // covered index envelopes.
+        let ver_old = std::fs::read(self.root.join("version"))?;
+        let ver_new = compacted_version(&ver_old).ok_or_else(|| {
+            CasError::InvalidInput(format!(
+                "store root '{}' is not a pack-layout store (version: {})",
+                self.root.display(),
+                String::from_utf8_lossy(&ver_old[..ver_old.len().min(16)])
+            ))
+        })?;
+        if ver_new != ver_old.as_slice() {
+            persist_version_file(&self.root, ver_new)?;
+        }
+
+        // Snapshot the live heads (the read state under quiesce = the
+        // durable heads) and the data extent: data.pack is untouched and
+        // fully checkpointed, so its full extent is a true
+        // data_sync_offset for every carried head.
+        let heads = {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            rd.heads.clone()
+        };
+        let data_len = ap.data_len;
+        let mut carried = Vec::new();
+        for (name, head) in &heads {
+            carried.extend_from_slice(&encode_head_record(name, &head.root, head.seqno, data_len));
+        }
+        let carried_prefix_len = MAGIC_LEN + carried.len() as u64;
+        let rebase = |b_len: u64| b_len - cutoff + carried_prefix_len;
+
+        // meta.log.new = magic ‖ carried live Head envelopes ‖ the
+        // verbatim suffix [C, EOF), copied in bounded reads: every
+        // envelope below C is either covered by both tables
+        // (Index/IndexMem) or a stale head the carried set supersedes.
+        let meta_eof = ap.meta.metadata().map_err(CasError::Io)?.len();
+        let meta_new_path = self.root.join("meta.log.new");
+        let mut meta_new = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&meta_new_path)?;
+        meta_new.write_all(META_FILE_MAGIC)?;
+        meta_new.write_all(&carried)?;
+        let mut off = cutoff;
+        let mut buf = vec![0u8; 1 << 20];
+        while off < meta_eof {
+            let n = (meta_eof - off).min(buf.len() as u64) as usize;
+            ap.meta.read_exact_at(&mut buf[..n], off)?;
+            meta_new.write_all(&buf[..n])?;
+            off += n as u64;
+        }
+        meta_new.sync_data()?;
+        let (b_dev, b_ino) = snap_dev_ino(&meta_new)?;
+        drop(meta_new);
+
+        // Rebase BOTH tables onto the new meta.log identity BEFORE the
+        // rename: full rewrites through write_pack_idx (each tmp + fsync +
+        // rename + dir fsync — the second dir fsync covers both), never
+        // in-place header patches. The entries and a_len are unchanged
+        // (neither pack file moves); b_len maps to the rebased coverage.
+        write_pack_idx(
+            &self.root,
+            IdxKind::Mem,
+            (mem_idx.a_dev, mem_idx.a_ino, b_dev, b_ino),
+            mem_idx.a_len,
+            rebase(mem_idx.b_len),
+            &mem_idx,
+            &[],
+        )?;
+        write_pack_idx(
+            &self.root,
+            IdxKind::Data,
+            (data_idx.a_dev, data_idx.a_ino, b_dev, b_ino),
+            data_idx.a_len,
+            rebase(data_idx.b_len),
+            &data_idx,
+            &[],
+        )?;
+
+        // The heads snap must name the NEW meta identity while meta.log
+        // still names the old file, so persist_heads_snap's path-stat is
+        // hand-rolled here with the identity explicit; it lands BEFORE
+        // the rename, with the dir fsync persist_snap_file omits.
+        let snap_d0 = if heads.is_empty() { MAGIC_LEN } else { data_len };
+        let (data_dev, data_ino) = snap_dev_ino_path(&self.root, DATA_PACK_FILE)?;
+        let snap = encode_heads_snap(data_dev, data_ino, b_dev, b_ino, snap_d0, &heads)?;
+        persist_snap_file(&self.root, INDEX_SNAP_FILE, &snap)?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+
+        // The swap. Crash matrix (the ordering above exists for this):
+        //  - crash BEFORE the rename: the rebased tables and the snap name
+        //    meta.log.new's inode ≠ the live meta.log → adoption refused →
+        //    a cold scan of the OLD, still-complete meta.log (every head,
+        //    every envelope) → correct, just slow. The orphaned
+        //    meta.log.new is overwritten by the next compaction.
+        //  - crash AFTER: tables, snap, and meta.log all name the new
+        //    identity → adopted. No mixed state loses data.
+        std::fs::rename(&meta_new_path, self.root.join(META_LOG_FILE))?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+
+        // Rebuild the in-memory state (compact's tail, minus the data.pack
+        // swap — its append/read handles stay): a fresh meta.log append
+        // handle, and the FS index re-tiered over the rebased data.idx
+        // with the SAME delta (delta entries name pack offsets —
+        // unaffected by the rebase). PackStore holds no mem-side index
+        // state (that is MemStore's, which must not be live).
+        let meta_append = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.root.join(META_LOG_FILE))?;
+        let meta_len = meta_append.metadata().map_err(CasError::Io)?.len();
+        let data_b_len = rebase(data_idx.b_len);
+        let (delta, all_entries) = {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            (rd.index.delta_snapshot(), rd.index.entries())
+        };
+        let new_tiered = match load_pack_idx(&self.root, IdxKind::Data, &ap.data, &meta_append) {
+            Some(table) => TieredIndex::new(table, delta),
+            // Re-adopting the table just written should not fail; if it
+            // does, ride the delta alone — the on-disk table still covers
+            // data_b_len, so idx_meta_end below stays true.
+            None => TieredIndex::new(PackIdx::empty(), all_entries.into_iter().collect()),
+        };
+        {
+            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.index = new_tiered;
+        }
+        self.idx_meta_end
+            .store(data_b_len, std::sync::atomic::Ordering::Relaxed);
+        ap.meta = meta_append;
+        ap.meta_len = meta_len;
+
+        Ok(CompactMetaOutcome::Done(CompactMetaReport {
+            cutoff,
+            // Net file shrink: the dropped span minus the re-added carried
+            // head envelopes (gross `reclaimable` is the threshold metric).
+            // Saturates: on a tiny store the carried heads can exceed the
+            // dropped span (the file grows) — allowed below the threshold.
+            reclaimed: reclaimable.saturating_sub(carried_prefix_len - MAGIC_LEN),
+            meta_len,
+            carried_heads: heads.len(),
+            mem_b_len: (mem_idx.b_len, rebase(mem_idx.b_len)),
+            data_b_len: (data_idx.b_len, data_b_len),
+            version: (
+                String::from_utf8_lossy(&ver_old).trim_end().to_string(),
+                String::from_utf8_lossy(ver_new).trim_end().to_string(),
+            ),
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2655,6 +2944,13 @@ impl TieredIndex {
         out
     }
 
+    /// p69: a clone of the delta map alone — compact_meta carries it
+    /// across the meta.log rebase unchanged (delta entries name pack
+    /// offsets, which the log's shortening never touches).
+    fn delta_snapshot(&self) -> HashMap<Hash, IndexEntry> {
+        self.delta.read().map(|d| d.clone()).unwrap_or_default()
+    }
+
     /// Fold the delta into a NEW .idx of `kind` (sorted-merge base ∪
     /// delta, delta winning ties): write tmp + fsync + rename, swap the
     /// base Arc, clear the delta. Ok(true) = a new table was written and
@@ -3193,6 +3489,48 @@ mod tests {
         assert_eq!(pack_idx_merge_lag(crossover as usize), PACK_IDX_MERGE_LAG_FLOOR);
         assert!(pack_idx_merge_lag(crossover as usize + 1) > PACK_IDX_MERGE_LAG_FLOOR);
         assert_eq!(pack_idx_merge_lag(6_000_000), 16_500_000);
+    }
+
+    #[test]
+    fn version_mode_p69_compacted_forms_and_unknowns() {
+        // 6-9 map to the SAME modes as 2-5 (byte-identical layouts; the
+        // values exist so pre-p69 binaries fail closed on a compacted
+        // store).
+        assert_eq!(version_mode(b"6\n"), version_mode(b"2\n"));
+        assert_eq!(version_mode(b"7\n"), version_mode(b"3\n"));
+        assert_eq!(version_mode(b"8\n"), version_mode(b"4\n"));
+        assert_eq!(version_mode(b"9\n"), version_mode(b"5\n"));
+        assert_eq!(
+            version_mode(b"6\n"),
+            Some(PackMode { compress: false, identity_v4: false })
+        );
+        assert_eq!(
+            version_mode(b"7\n"),
+            Some(PackMode { compress: true, identity_v4: false })
+        );
+        assert_eq!(
+            version_mode(b"8\n"),
+            Some(PackMode { compress: false, identity_v4: true })
+        );
+        assert_eq!(
+            version_mode(b"9\n"),
+            Some(PackMode { compress: true, identity_v4: true })
+        );
+        // Unknown values still refuse — fail closed.
+        for bad in [&b"1\n"[..], b"10\n", b"6", b"", b"6 \n", b"\xff\xff"] {
+            assert_eq!(version_mode(bad), None, "{bad:?} must refuse");
+            assert_eq!(compacted_version(bad), None, "{bad:?} must refuse");
+        }
+        // The compacted form: base+4; already-compacted values keep (a
+        // re-compaction must not double-bump).
+        assert_eq!(compacted_version(b"2\n"), Some(b"6\n"));
+        assert_eq!(compacted_version(b"3\n"), Some(b"7\n"));
+        assert_eq!(compacted_version(b"4\n"), Some(b"8\n"));
+        assert_eq!(compacted_version(b"5\n"), Some(b"9\n"));
+        assert_eq!(compacted_version(b"6\n"), Some(b"6\n"));
+        assert_eq!(compacted_version(b"7\n"), Some(b"7\n"));
+        assert_eq!(compacted_version(b"8\n"), Some(b"8\n"));
+        assert_eq!(compacted_version(b"9\n"), Some(b"9\n"));
     }
 
     /// A deterministic hash stream (xorshift64 over the index, expanded

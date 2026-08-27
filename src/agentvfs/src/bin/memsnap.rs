@@ -204,7 +204,8 @@ use agentvfs::memsnap_mapped::{
 };
 use agentvfs::memserve;
 use agentvfs::memserve_fc;
-use agentvfs::pack_store::MemStore;
+use agentvfs::object_store::ObjectStore;
+use agentvfs::pack_store::{CompactMetaOutcome, MemStore};
 use agentvfs::{CasError, Result};
 
 fn usage() -> ! {
@@ -221,7 +222,8 @@ fn usage() -> ! {
          \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all]\n\
-         \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]"
+         \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]\n\
+         \x20      memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]"
     );
     std::process::exit(2)
 }
@@ -1966,6 +1968,63 @@ fn join_cmd(args: &[String]) -> Result<()> {
     }
 }
 
+fn cm_bad_usage(what: &str) -> CasError {
+    CasError::InvalidInput(format!("memsnap compact-meta: {what}"))
+}
+
+/// p69: `memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]` — drop
+/// meta.log's dead prefix (the envelopes both .idx tables already cover)
+/// and rebase the caches onto the shortened file (PackStore::compact_meta's
+/// crash-safe ordering; data.pack/mem.pack untouched). The store must be
+/// quiesced: no daemon, split, or serve leg live on it (there is no flock
+/// — operator discipline). Default min-reclaim: 64 MiB.
+fn compact_meta_cmd(args: &[String]) -> Result<()> {
+    let mut store: Option<PathBuf> = None;
+    let mut min_reclaim_mb: u64 = 64;
+    let mut i = 2; // args[1] = "compact-meta"
+    while i < args.len() {
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1).ok_or_else(|| cm_bad_usage("flag missing its value"))
+        };
+        match args[i].as_str() {
+            "--store" => {
+                store = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--min-reclaim-mb" => {
+                min_reclaim_mb = val(i)?
+                    .parse()
+                    .map_err(|_| cm_bad_usage("--min-reclaim-mb: not a number"))?;
+                i += 2;
+            }
+            other => return Err(cm_bad_usage(&format!("unknown flag '{other}'"))),
+        }
+    }
+    let store = store.ok_or_else(|| cm_bad_usage("missing --store"))?;
+    // An existing store only (MemStore::open's strictness): init_layout
+    // would happily CREATE a missing one.
+    std::fs::read(store.join("version")).map_err(CasError::Io)?;
+    let os = ObjectStore::new_pack(&store);
+    os.init_layout()?;
+    match os.compact_meta(min_reclaim_mb.saturating_mul(1024 * 1024))? {
+        CompactMetaOutcome::Done(r) => println!(
+            "COMPACTED cutoff={} reclaimed={} meta_len={} carried_heads={} mem_b_len={}->{} data_b_len={}->{} version={}->{}",
+            r.cutoff,
+            r.reclaimed,
+            r.meta_len,
+            r.carried_heads,
+            r.mem_b_len.0,
+            r.mem_b_len.1,
+            r.data_b_len.0,
+            r.data_b_len.1,
+            r.version.0,
+            r.version.1,
+        ),
+        CompactMetaOutcome::Noop(reason) => println!("NOTHING TO DO: {reason}"),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -2068,6 +2127,7 @@ fn main() -> ExitCode {
         "serve" if args.len() > 2 && args[2] == "--firecracker" => fc_serve_cmd(&args),
         "serve" if args.len() > 2 && args[2] == "--pool" => serve_pool_cmd(&args),
         "serve" => serve_cmd(&args),
+        "compact-meta" => compact_meta_cmd(&args),
         _ => usage(),
     };
     match result {

@@ -86,10 +86,10 @@ fn eprint_store_mode(store_root: &std::path::Path) {
         .unwrap_or_else(|_| "?".to_string());
     let (layout, compress, identity) = match version.as_str() {
         "1" => ("dir", "off", "v3"), // the dir backend has no v4 mode
-        "2" => ("pack", "off", "v3"),
-        "3" => ("pack", "on", "v3"),
-        "4" => ("pack", "off", "v4"),
-        "5" => ("pack", "on", "v4"),
+        "2" | "6" => ("pack", "off", "v3"), // 6..9: p69 meta-compacted variants
+        "3" | "7" => ("pack", "on", "v3"),
+        "4" | "8" => ("pack", "off", "v4"),
+        "5" | "9" => ("pack", "on", "v4"),
         _ => ("?", "?", "?"),
     };
     eprintln!(

@@ -10,8 +10,8 @@ use agentvfs::attrs::{read_attrs_block, write_attrs_block, AttrsBlock};
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::object_store::{ObjectStore, BLOB_PAYLOAD_OFFSET};
 use agentvfs::pack_store::{
-    MemStore, DATA_FILE_MAGIC, DATA_IDX_FILE, DATA_PACK_FILE, INDEX_SNAP_FILE, MEM_IDX_FILE,
-    MEM_PACK_FILE, MEM_SNAP_FILE, META_FILE_MAGIC, META_LOG_FILE,
+    CompactMetaOutcome, MemStore, DATA_FILE_MAGIC, DATA_IDX_FILE, DATA_PACK_FILE, INDEX_SNAP_FILE,
+    MEM_IDX_FILE, MEM_PACK_FILE, MEM_SNAP_FILE, META_FILE_MAGIC, META_LOG_FILE,
 };
 use agentvfs::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
 use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
@@ -1943,4 +1943,396 @@ fn mem_idx_merge_lag_delta_only_reopen() {
         body_b,
         "the delta-only commit replays from its fsynced envelope"
     );
+}
+
+// ---------- p69: meta.log prefix compaction (compact_meta) ----------
+
+/// p69 helper: the .idx table header's b_len (the meta.log coverage
+/// watermark) — magic(8) ‖ version(4) ‖ 4 ids(32) ‖ a_len(8) ‖ b_len(8).
+fn idx_b_len(path: &Path) -> u64 {
+    let b = std::fs::read(path).expect("read idx");
+    u64::from_le_bytes(b[52..60].try_into().unwrap())
+}
+
+/// p69 helper: parse meta.log's envelope stream into (offset, kind,
+/// payload) triples (whole valid envelopes only — these stores have no
+/// torn tails).
+fn parse_meta_envelopes(bytes: &[u8]) -> Vec<(u64, u8, Vec<u8>)> {
+    assert_eq!(&bytes[..8], META_FILE_MAGIC);
+    let mut out = Vec::new();
+    let mut pos = 8usize;
+    while pos + 13 <= bytes.len() {
+        let kind = bytes[pos];
+        let len = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        assert!(pos + 13 + len <= bytes.len(), "envelope overruns the file");
+        out.push((pos as u64, kind, bytes[pos + 5..pos + 5 + len].to_vec()));
+        pos += 13 + len;
+    }
+    assert_eq!(pos, bytes.len(), "a whole-envelope stream");
+    out
+}
+
+fn store_version(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("version")).unwrap()
+}
+
+#[test]
+fn compact_meta_end_to_end() {
+    // Both halves written, two branches, both tables merged (the small-
+    // store cadence merges per write_ref/commit); the mem commit lands
+    // last, so its IndexMem envelopes are the kept suffix past C = the
+    // data table's watermark.
+    let (dir, s) = pack_store();
+    let (root1, blob1) = commit_one_file(&s, b"/first", b"v1");
+    s.write_ref("dev", &root1).unwrap();
+    let (root2, blob2) = commit_one_file(&s, b"/second", b"v2");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let mh1 = m.write_record(b"chunk", b"mem one").unwrap();
+    let mh2 = m.write_record(b"chunk", b"mem two").unwrap();
+    m.commit().unwrap();
+    drop(m);
+
+    let meta = dir.path().join(META_LOG_FILE);
+    let old_meta_len = file_len(&meta);
+    let data_b0 = idx_b_len(&dir.path().join(DATA_IDX_FILE));
+    let mem_b0 = idx_b_len(&dir.path().join(MEM_IDX_FILE));
+    let cutoff = data_b0.min(mem_b0);
+    assert!(data_b0 < mem_b0, "the mem commit's envelopes are the kept suffix");
+    assert_eq!(mem_b0, old_meta_len, "the last merge covered the whole log");
+    assert_eq!(store_version(dir.path()), "2\n");
+
+    let carried_prefix = 8 + head_record_len("main") + head_record_len("dev");
+    let rep = match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(r) => r,
+        CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
+    };
+    assert_eq!(rep.cutoff, cutoff);
+    assert_eq!(rep.reclaimed, (cutoff - 8).saturating_sub(carried_prefix - 8), "net shrink = dropped span minus carried heads (saturating)");
+    assert_eq!(rep.carried_heads, 2, "main + dev carried");
+    assert_eq!(rep.meta_len, carried_prefix + (old_meta_len - cutoff));
+    assert_eq!(file_len(&meta), rep.meta_len, "meta.log shrank to carried + kept");
+    assert_eq!(rep.version, ("2".to_string(), "6".to_string()));
+    assert_eq!(store_version(dir.path()), "6\n", "the version gate bumped first");
+    // Both tables rebased on disk: same entries, rebased b_len.
+    assert_eq!(rep.data_b_len, (data_b0, data_b0 - cutoff + carried_prefix));
+    assert_eq!(rep.mem_b_len, (mem_b0, mem_b0 - cutoff + carried_prefix));
+    assert_eq!(idx_b_len(&dir.path().join(DATA_IDX_FILE)), rep.data_b_len.1);
+    assert_eq!(idx_b_len(&dir.path().join(MEM_IDX_FILE)), rep.mem_b_len.1);
+
+    // The live store keeps working, and a post-compact commit merges past
+    // the rebased coverage (the idx_meta_end rebase didn't break the lag
+    // math — the small-store cadence merges every write_ref regardless).
+    assert_eq!(s.read_ref("main").unwrap(), Some(root2));
+    assert_eq!(s.read_ref("dev").unwrap(), Some(root1));
+    assert_eq!(s.read_blob(&blob1).unwrap(), b"v1");
+    assert_eq!(s.read_blob(&blob2).unwrap(), b"v2");
+    let (root3, blob3) = commit_one_file(&s, b"/third", b"v3");
+    assert_eq!(s.read_blob(&blob3).unwrap(), b"v3");
+    assert!(
+        idx_b_len(&dir.path().join(DATA_IDX_FILE)) > rep.data_b_len.1,
+        "the post-compact merge advances past the rebased watermark"
+    );
+    // The mem half reopens against the rebased table and merges past it.
+    let mut m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.read_record(b"chunk", &mh1).unwrap(), b"mem one");
+    assert_eq!(m2.read_record(b"chunk", &mh2).unwrap(), b"mem two");
+    let mh3 = m2.write_record(b"chunk", b"mem three").unwrap();
+    m2.commit().unwrap();
+    assert!(
+        idx_b_len(&dir.path().join(MEM_IDX_FILE)) > rep.mem_b_len.1,
+        "the post-compact mem merge advances past the rebased watermark"
+    );
+    drop(m2);
+    drop(s);
+
+    // RW reopen: every branch head and object resolves.
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root3));
+    assert_eq!(s2.read_ref("dev").unwrap(), Some(root1));
+    assert_eq!(s2.read_blob(&blob1).unwrap(), b"v1");
+    assert_eq!(s2.read_blob(&blob2).unwrap(), b"v2");
+    assert_eq!(s2.read_blob(&blob3).unwrap(), b"v3");
+    drop(s2);
+    // RO reopen (the layered-parent path): same reads.
+    let s3 = ObjectStore::new_pack_read_only(dir.path()).unwrap();
+    assert_eq!(s3.read_ref("main").unwrap(), Some(root3));
+    assert_eq!(s3.read_blob(&blob3).unwrap(), b"v3");
+    drop(s3);
+    let m3 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m3.read_record(b"chunk", &mh3).unwrap(), b"mem three");
+}
+
+#[test]
+fn compact_meta_cutoff_is_min_of_table_watermarks() {
+    // Stagger the merges: the mem commit FIRST (its watermark stops
+    // there), the FS commit after — C = mem.idx.b_len < data.idx.b_len.
+    let (dir, s) = pack_store();
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let mh = m.write_record(b"chunk", b"mem payload").unwrap();
+    m.commit().unwrap();
+    drop(m);
+    let (root, blob) = commit_one_file(&s, b"/f", b"fs payload");
+    let meta = dir.path().join(META_LOG_FILE);
+    let mem_b0 = idx_b_len(&dir.path().join(MEM_IDX_FILE));
+    let data_b0 = idx_b_len(&dir.path().join(DATA_IDX_FILE));
+    assert!(mem_b0 < data_b0, "staggered: the mem table's coverage is the cutoff");
+    let orig_envs = parse_meta_envelopes(&std::fs::read(&meta).unwrap());
+
+    let rep = match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(r) => r,
+        CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
+    };
+    assert_eq!(rep.cutoff, mem_b0, "C = min(mem, data) = mem.idx.b_len");
+    drop(s);
+
+    // The compacted log: magic, the carried live head, then EXACTLY the
+    // original envelopes at offset ≥ C — verbatim, in order, at their
+    // rebased offsets — and nothing else from below C.
+    let carried_prefix = 8 + head_record_len("main");
+    let new_envs = parse_meta_envelopes(&std::fs::read(&meta).unwrap());
+    let kept: Vec<&(u64, u8, Vec<u8>)> = orig_envs.iter().filter(|(off, ..)| *off >= mem_b0).collect();
+    assert!(!kept.is_empty(), "the FS envelopes past the mem watermark are kept");
+    assert_eq!(new_envs.len(), 1 + kept.len(), "carried heads + the kept suffix, nothing else");
+    let (off0, kind0, head_payload) = &new_envs[0];
+    assert_eq!(*off0, 8);
+    assert_eq!(*kind0, 2, "the carried prefix is Head envelopes");
+    // The carried head is the LIVE one (name + root) — a stale head of a
+    // rewritten branch would name an older root.
+    let name_len = u16::from_le_bytes(head_payload[..2].try_into().unwrap()) as usize;
+    assert_eq!(&head_payload[2..2 + name_len], b"main");
+    let mut root_b = [0u8; 32];
+    root_b.copy_from_slice(&head_payload[2 + name_len..2 + name_len + 32]);
+    assert_eq!(Hash(root_b), root);
+    for (new, old) in new_envs[1..].iter().zip(kept) {
+        assert_eq!(new.0, old.0 - mem_b0 + carried_prefix, "rebased offset");
+        assert_eq!((&new.1, &new.2), (&old.1, &old.2), "kept envelopes verbatim, in order");
+    }
+
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"fs payload");
+    drop(s2);
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.read_record(b"chunk", &mh).unwrap(), b"mem payload");
+}
+
+#[test]
+fn compact_meta_carries_live_heads_drops_stale() {
+    // main rewritten several times (stale Head envelopes below C), one
+    // side branch; the mem commit lands last, so the kept suffix holds no
+    // heads at all — the compacted log's heads are exactly the carried
+    // live set.
+    let (dir, s) = pack_store();
+    let (root1, _b1) = commit_one_file(&s, b"/a", b"1");
+    let (_r2, _b2) = commit_one_file(&s, b"/b", b"2");
+    let (_r3, _b3) = commit_one_file(&s, b"/c", b"3");
+    s.write_ref("dev", &root1).unwrap();
+    let (root4, b4) = commit_one_file(&s, b"/d", b"4");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    m.write_record(b"chunk", b"mem").unwrap();
+    m.commit().unwrap();
+    drop(m);
+    let meta = dir.path().join(META_LOG_FILE);
+    let heads_before = parse_meta_envelopes(&std::fs::read(&meta).unwrap())
+        .iter()
+        .filter(|(_, kind, _)| *kind == 2)
+        .count();
+    assert_eq!(heads_before, 5, "main×4 + dev×1");
+
+    let rep = match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(r) => r,
+        CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
+    };
+    assert_eq!(rep.carried_heads, 2, "only the LIVE heads carry (main, dev)");
+    drop(s);
+
+    let new_envs = parse_meta_envelopes(&std::fs::read(&meta).unwrap());
+    let heads_after = new_envs.iter().filter(|(_, kind, _)| *kind == 2).count();
+    assert_eq!(heads_after, 2, "stale heads dropped; the kept suffix holds none");
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root4));
+    assert_eq!(s2.read_ref("dev").unwrap(), Some(root1));
+    assert_eq!(s2.read_blob(&b4).unwrap(), b"4");
+}
+
+#[test]
+fn compact_meta_crash_before_swap_cold_scans_old_log() {
+    // The crash matrix's pre-rename window: the rebased tables + snap name
+    // meta.log.new's inode, but meta.log is still the OLD complete file.
+    // Simulated by restoring the pre-compaction meta.log after a real
+    // compaction: every cache names an inode meta.log no longer has →
+    // adoption refused → a cold scan of the complete old log → correct.
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/f", b"payload");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let mh = m.write_record(b"chunk", b"mem payload").unwrap();
+    m.commit().unwrap();
+    drop(m);
+    let meta = dir.path().join(META_LOG_FILE);
+    let saved = dir.path().join("meta.log.save");
+    std::fs::copy(&meta, &saved).unwrap();
+
+    match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(_) => {}
+        CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
+    }
+    // "Crash" before the rename: the old log is back (a different inode
+    // than the one the rebased caches name).
+    std::fs::rename(&saved, &meta).unwrap();
+    drop(s);
+
+    // Version ≥6 reads identically on new binaries; every head and record
+    // survives through the cold scan.
+    assert_eq!(store_version(dir.path()), "6\n");
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(root));
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"payload");
+    drop(s2);
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.read_record(b"chunk", &mh).unwrap(), b"mem payload");
+}
+
+#[test]
+fn compact_meta_reopen_adopts_rebased_caches() {
+    // The post-swap steady state: the rebased tables + snap are ADOPTED —
+    // proven with the adoption signal the existing idx drills use: planted
+    // corruption INSIDE the covered prefix (the first carried Head
+    // envelope) never stops an adopted open, while a cache-less cold scan
+    // dies there.
+    let (dir, s) = pack_store();
+    let (root, blob) = commit_one_file(&s, b"/f", b"payload");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let mh = m.write_record(b"chunk", b"mem payload").unwrap();
+    m.commit().unwrap();
+    drop(m);
+    match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(_) => {}
+        CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
+    }
+    drop(s);
+
+    // Corrupt the first envelope's payload (magic 8 + header 5 + 1):
+    // below both rebased watermarks.
+    let meta = dir.path().join(META_LOG_FILE);
+    let f = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+    f.write_at(b"\xff", 14).unwrap();
+    drop(f);
+
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(
+        s2.read_ref("main").unwrap(),
+        Some(root),
+        "trusted prefix adopted (a full scan would lose the heads)"
+    );
+    assert_eq!(s2.read_blob(&blob).unwrap(), b"payload");
+    drop(s2);
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(
+        m2.read_record(b"chunk", &mh).unwrap(),
+        b"mem payload",
+        "the mem table's trusted prefix is adopted too"
+    );
+    drop(m2);
+
+    // Negative control: with every cache removed the cold scan dies at the
+    // corrupt envelope (the heads are gone).
+    std::fs::remove_file(dir.path().join(DATA_IDX_FILE)).unwrap();
+    std::fs::remove_file(dir.path().join(MEM_IDX_FILE)).unwrap();
+    std::fs::remove_file(dir.path().join(INDEX_SNAP_FILE)).unwrap();
+    let s3 = ObjectStore::new_pack_read_only(dir.path()).unwrap();
+    assert_eq!(s3.read_ref("main").unwrap(), None, "cold scan stops at the corrupt envelope");
+}
+
+#[test]
+fn compact_meta_refusals_and_noops() {
+    // A layered child is refused outright (the parent holds read-only
+    // snapshots of these pack files).
+    let tmp = tempfile::tempdir().unwrap();
+    let pdir = tmp.path().join("parent");
+    let cdir = tmp.path().join("child");
+    let parent = ObjectStore::new_pack(&pdir);
+    parent.init_layout().unwrap();
+    let child = ObjectStore::new_pack_layered(
+        &cdir,
+        ObjectStore::new_pack_read_only(&pdir).expect("read-only parent open"),
+    );
+    child.init_layout().unwrap();
+    assert!(child.compact_meta(0).is_err(), "layered child refused");
+
+    // Both tables present, but the reclaimable prefix is below the
+    // threshold: a clean no-op — nothing changes, the version included.
+    let (dir, s) = pack_store();
+    let (_root, _blob) = commit_one_file(&s, b"/f", b"v");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    m.write_record(b"chunk", b"x").unwrap();
+    m.commit().unwrap();
+    drop(m);
+    let meta = dir.path().join(META_LOG_FILE);
+    let meta0 = std::fs::read(&meta).unwrap();
+    match s.compact_meta(u64::MAX).unwrap() {
+        CompactMetaOutcome::Noop(_) => {}
+        CompactMetaOutcome::Done(r) => panic!("below the threshold must no-op: {r:?}"),
+    }
+    assert_eq!(std::fs::read(&meta).unwrap(), meta0, "no-op: meta.log untouched");
+    assert_eq!(store_version(dir.path()), "2\n", "no-op: version untouched");
+
+    // A non-empty pending set is an error, never a partial run.
+    let _pending = s.write_blob(b"pending").unwrap();
+    assert!(s.compact_meta(0).is_err(), "pending set must be empty");
+    checkpoint(&s);
+
+    // One table missing: no provably dead prefix → clean no-op.
+    std::fs::remove_file(dir.path().join(DATA_IDX_FILE)).unwrap();
+    let meta1 = std::fs::read(&meta).unwrap();
+    match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Noop(_) => {}
+        CompactMetaOutcome::Done(r) => panic!("a missing table must no-op: {r:?}"),
+    }
+    assert_eq!(std::fs::read(&meta).unwrap(), meta1, "no-op: meta.log untouched");
+    assert!(!dir.path().join(DATA_IDX_FILE).exists(), "a no-op writes nothing");
+    assert_eq!(store_version(dir.path()), "2\n");
+}
+
+#[test]
+fn compact_meta_recompact_after_more_writes() {
+    // A compacted store keeps working and compacts again: the version
+    // stays at its bumped value (no double-bump), and the second
+    // compaction reclaims the new dead prefix.
+    let (dir, s) = pack_store();
+    let (_r1, _b1) = commit_one_file(&s, b"/a", b"1");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    m.write_record(b"chunk", b"mem 1").unwrap();
+    m.commit().unwrap();
+    drop(m);
+    match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(r) => assert_eq!(r.version, ("2".to_string(), "6".to_string())),
+        CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
+    }
+    assert_eq!(store_version(dir.path()), "6\n");
+
+    // More writes on both halves; the small-store cadence re-merges both
+    // tables past their rebased watermarks.
+    let (r2, b2) = commit_one_file(&s, b"/b", b"2");
+    let mut m = MemStore::open(dir.path()).unwrap();
+    let mh2 = m.write_record(b"chunk", b"mem 2").unwrap();
+    m.commit().unwrap();
+    drop(m);
+
+    let rep = match s.compact_meta(0).unwrap() {
+        CompactMetaOutcome::Done(r) => r,
+        CompactMetaOutcome::Noop(reason) => panic!("re-compaction must run: {reason}"),
+    };
+    assert!(rep.reclaimed > 0, "the new dead prefix is reclaimed");
+    assert_eq!(rep.version, ("6".to_string(), "6".to_string()), "no double-bump");
+    assert_eq!(store_version(dir.path()), "6\n");
+    assert_eq!(s.read_ref("main").unwrap(), Some(r2));
+    assert_eq!(s.read_blob(&b2).unwrap(), b"2");
+    drop(s);
+
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("main").unwrap(), Some(r2));
+    assert_eq!(s2.read_blob(&b2).unwrap(), b"2");
+    drop(s2);
+    let m2 = MemStore::open(dir.path()).unwrap();
+    assert_eq!(m2.read_record(b"chunk", &mh2).unwrap(), b"mem 2");
 }

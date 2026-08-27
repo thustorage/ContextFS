@@ -182,6 +182,31 @@ Per-verb increments within run1: agentvfs checkpoint median **139 MB** (41–481
 
 Caveats: the agentenv fork max (308 s, both runs, requests-6028's second fork) is the VM-arm fork blocking to children-completion (wall ≈ slowest child's suffix replay — requests-6028's suffix is suite-heavy), not conversion or steady state. The perop `store_bytes_delta` on agentvfs/branchfs/deltabox remains a cumulative total, not a delta (dedup_ratio numerator inflation — agent-15 finding); `cumulative.csv` totals are `du`-based and unaffected.
 
+### 3d. VM arms — gate14 v24 SWE-bench re-test (2026-08-27), 56/56 PASS
+
+`GATE14_ARMS="null,agentenv-fc,agentvfs-fc"`, **4 instances** (django-11532, requests-1921, pytest-5631, sympy-16597 — the light→heavy spread, owner decision "4 is enough") × 3 shapes × 2 counted runs, cumulative stores. Everything **release**: AgentENV **v0.1.3** (`7f4a9b9` — the current submodule pin, the "latest" per the re-test config; server started 2026-08-27, API key `agentstate-swe-bench-retest-2026`); agentvfs release at `e463222` (p70); FC `053de296e` release. Network-off per the owner rule (offline mirror + local httpbin on 127.0.0.1:8765, §3c). Tooling note: one cell (run2 django linear) hit the 2026-08-26 serial-tail-loss class — the reboot flush ate the exec-log dump + ASRUN_DONE after a fully counted run; the harness completeness check was hardened to accept the driver's own `driver done` line when the steps-log block landed intact (rc is the driver's exit code either way), and the gate was re-finalized over the existing tree (`GATE14_SKIP_RUN=1`) — **56/56 PASS**, budgets frozen 2026-08-09.
+
+**Verb latency** (median over both counted runs; ms; v15 shown for the p64→p70 movement on the same 4 instances):
+
+| verb | agentenv-fc v24 | agentenv v15 | agentvfs-fc v24 | agentvfs v15 | v24 avfs/aenv |
+|---|---|---|---|---|---|
+| checkpoint (linear) | 665 (564–689) | 624 | 473 (301–609) | 2562 | **0.53–0.90×** |
+| checkpoint (fanout) | 607 (502–878) | 648 | 862 (820–972) | 2686 | 0.96–1.63× |
+| checkpoint (reset) | 331 (202–429) | 288 | 515 (484–1193) | 1740 | 1.29–2.78× |
+| rollback (reset) | 519 (479–536) | 464 | 311 (295–352) | 575 | **0.58–0.67×** |
+| fork N=4 (fanout) | 8482 (2819–50384) | 8111 | 16878 (2140–55546) | 20410 | 0.76–2.28× |
+
+agentenv reproduces v15 within noise on every row — the v0.1.3 arm is stable and its v15 baseline carries. agentvfs moved everywhere since v15 (the p64–p70 stack): linear checkpoints −82%, fanout checkpoints −68%, reset checkpoints −70%, rollbacks −46%, forks −17% (medians-of-medians). **Head-to-head v24 is an even 10/10 split**: agentvfs takes all four rollbacks, three linear checkpoints (django/requests at 0.53×), pytest's fanout checkpoint, and django's fork; agentenv takes three fanout checkpoints (1.5–1.6×), all four reset checkpoints (1.3–2.8× — the reset shape's second-checkpoint leg remains its design point), and the three heavier forks (1.1–2.3×, but see §4az: those windows are ~99% suffix workload — agentenv's fork advantage there is the same workload at a different substrate cost, not snapshot machinery).
+
+**Cumulative store, 4 instances × 2 runs** (instance-end `du`; agentenv totals include its pre-existing overlaybd layer repo — 159.4 GB of 125 warmed images at first instance-end; only *growth* is comparable):
+
+| after | agentvfs-fc total (fs/mem) | agentenv-fc total |
+|---|---|---|
+| 4 instances, run1 | 7.50 GB | 179.08 GB (+19.7 over the run) |
+| 4 again, run2 | **14.42 GB (0.55/13.54)** | **201.70 GB (+22.6 again)** |
+
+Marginal cost per instance-run: agentvfs **~1.65 GB** vs agentenv **~5.29 GB** (~3.2×, consistent with v15's 2.9×); total footprint at gate end **14.0×** apart (201.70/14.42 — the ratio inflation vs v15's 5.3× is base-repo amortization over 4 vs 8 instances, not a regime change). agentvfs metadata at gate end: meta.log 181 MiB + mem.idx 113 MiB + data.idx 17 MiB + index.snap 1.6 KB ≈ 312 MiB = 2.2% of its store (a `memsnap compact-meta` pass reclaims meta.log's covered prefix on demand, §4ba). agentenv's ~5.3 GB/instance is its native per-snapshot packaging (memory diff layer + sealed overlaybd upper), no cross-instance dedup; agentvfs's fs side dedups across instances and runs (data.pack 0.55 GB after 8 instance-runs) while the mem packs carry genuinely-differing 4 GiB envelopes.
+
 ## 4. Settled findings (2026-08-12/13 digs)
 
 **a. NPF-storm root cause (fixed, folded into §2).** In-guest exec-speed gap = NPF-exit storms on FC's demand-mapped RAM (no hardware dirty logging, this AMD host): first-touch population (no BIOS pre-touch; ~1 s per fresh guest GiB) + dirty-tracking write-protect re-arms per snapshot epoch. Proof: `kvm_exit` histograms (797k NPFs FC vs 1.3k qemu, one 18 s initrd probe). Fix: `track_dirty_pages` OFF (Diffs = mincore-resident, agentenv design point) + guest-RAM pre-fault at boot + parallel fork spawn + prepare-time baseline Full. Measured dead ends, all no-ops: host THP, `mitigations=off`, KSM, guest kernel class, CPUID exposure, FC debug-vs-release.

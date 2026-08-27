@@ -246,8 +246,24 @@ def check_completeness(run_dir, arm):
         glog = rdir / "guest.log"
         text = glog.read_text(errors="replace") if glog.exists() else ""
         m = re.search(r"ASRUN_DONE rc=(\d+)", text)
-        done = bool(m and m.group(1) == "0")
-        done_note = f"ASRUN_DONE rc={m.group(1) if m else 'absent'}"
+        if m:
+            done = m.group(1) == "0"
+            done_note = f"ASRUN_DONE rc={m.group(1)}"
+        else:
+            # 2026-08-27 v24 run2 django linear: the reboot flush can eat
+            # the serial tail past ASRUN_LOG_END (the exec-log dump +
+            # EXECLOG_END + ASRUN_DONE) — wait_done already proceeds on
+            # this race (its ASRUN_LOG_END guard; the 2026-08-26 v16
+            # incident). The counted record (steps-log.csv between
+            # ASRUN_LOG_BEGIN/END) is intact, and guest-init echoes the
+            # DRIVER's exit code as ASRUN_DONE rc — so accept the driver's
+            # own completion line (the LAST one; a reset cell replays).
+            dones = re.findall(r"driver done: \d+ steps, rc=(\d+)", text)
+            lost = "ASRUN_LOG_END" in text and dones
+            done = bool(lost and dones[-1] == "0")
+            done_note = (f"ASRUN_DONE lost in exit flush "
+                         f"(driver rc={dones[-1]}, steps-log intact)"
+                         if lost else "ASRUN_DONE rc=absent")
     else:
         done = (rdir / "steps-log.csv").exists()
         done_note = ("steps-log.csv present" if done

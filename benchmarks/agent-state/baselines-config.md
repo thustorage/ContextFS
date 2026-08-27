@@ -207,6 +207,32 @@ agentenv reproduces v15 within noise on every row — the v0.1.3 arm is stable a
 
 Marginal cost per instance-run: agentvfs **~1.65 GB** vs agentenv **~5.29 GB** (~3.2×, consistent with v15's 2.9×); total footprint at gate end **14.0×** apart (201.70/14.42 — the ratio inflation vs v15's 5.3× is base-repo amortization over 4 vs 8 instances, not a regime change). agentvfs metadata at gate end: meta.log 181 MiB + mem.idx 113 MiB + data.idx 17 MiB + index.snap 1.6 KB ≈ 312 MiB = 2.2% of its store (a `memsnap compact-meta` pass reclaims meta.log's covered prefix on demand, §4ba). agentenv's ~5.3 GB/instance is its native per-snapshot packaging (memory diff layer + sealed overlaybd upper), no cross-instance dedup; agentvfs's fs side dedups across instances and runs (data.pack 0.55 GB after 8 instance-runs) while the mem packs carry genuinely-differing 4 GiB envelopes.
 
+### 3e. VM arms — gate14 v25 full-matrix re-baseline (2026-08-27), 112/112 PASS
+
+The §3d re-test at full matrix scale: **all 8 frozen instances** × 3 shapes × `null,agentenv-fc,agentvfs-fc` × 2 counted runs, cumulative stores, wall 5 h 53 m, budgets frozen 2026-08-09, phase-0 gate9d clean PASS (pin 533). Everything release, same configuration as v24 (AgentENV v0.1.3 `7f4a9b9` server; agentvfs p70 — HEAD carried only docs atop `e463222`; FC `053de296e`; network-off). Supersedes both 8-instance carries: agentenv's v15 numbers and agentvfs's v21 (p64–p68) numbers. Zero cells needed the completeness hardening — clean run.
+
+**Verb latency** (median over both counted runs; ms):
+
+| verb | agentenv-fc v25 | agentvfs-fc v25 | avfs/aenv | agentvfs v21 | v25/v21 |
+|---|---|---|---|---|---|
+| checkpoint (linear) | 644 (547–804) | 480 (374–701) | **0.57–0.89, 6/8** | 600 | 0.80 |
+| checkpoint (fanout) | 625 (522–868) | 902 (745–958) | 1.07–1.72, 0/8 | 921 | 0.98 |
+| fork N=4 (fanout) | 7423 (2686–154941) | 10938 (2241–56112) | 0.36–2.29, 3/8 | 10908 | 1.00 |
+| checkpoint (reset) | 372 (198–429) | 586 (340–870) | 1.23–3.66, 0/8 | 802 | 0.73 |
+| rollback (reset) | 469 (403–520) | 323 (295–361) | **0.60–0.75, 8/8** | 318 | 1.02 |
+
+**Head-to-head v25: agentvfs 17/40, agentenv 23/40.** agentvfs takes 6/8 linear checkpoints (loses pylint 1.24, requests-6028 1.07), **all 8 rollbacks**, and 3/8 forks — django 0.83, matplotlib 0.85, and the heaviest instance requests-6028 at **0.36** (56.1 s vs 154.9 s — agentenv's fork wall there is its slowest-child suffix replay at substrate cost, §4az). agentenv takes all 8 reset checkpoints and all 8 fanout checkpoints — both are the §4bc legs at full scale (the since-boot superset c1 + the in-pause append path; no new mechanism), and 5/8 forks (1.04–2.29, workload-bound per §4az). **Baseline stability:** agentenv v15→v25 reproduces within noise on 39/40 rows (medians-of-medians 1.00–1.07; the one mover is matplotlib fanout ck 1309→868, an improvement on their side). **agentvfs v21→v25** (the p69+p70 delta — correctness/operator work, latency-neutral by design): medians-of-medians 0.73–1.02; notable gains requests-6028 reset ck 0.38, matplotlib reset ck 0.58, sympy linear ck 0.61, sphinx linear 0.70 / reset 0.73, requests-1921 linear 0.71; mild regressions requests-6028 linear ck 1.27 and pylint linear ck 1.18 (within the 2-run noise band, recorded).
+
+**Cumulative store, 8 instances × 2 runs** (per-run fresh agentvfs store; agentenv totals ride its persistent home — only *growth* is comparable):
+
+| | agentvfs-fc | agentenv-fc |
+|---|---|---|
+| run1 accumulation | 15.37 GB (0.46 → 15.83) | +46.79 GB (202.23 → 249.02) |
+| run2 accumulation | 15.13 GB (0.45 → 15.59) | +46.76 GB (249.55 → 296.31) |
+| marginal per instance-run | **~1.92 GB** | **~5.85 GB** (3.0×) |
+
+The marginal law holds across three gate generations (v15 2.9×, v24 3.2×, v25 3.0×). agentenv's home total is 297 GB at gate end (its carried overlaybd repo — 202 GB before this gate — inflates any total ratio). agentvfs gate-end store (run2, `/mnt/disk/agentstate/cumulative-store/20260827-130141/agentvfs-fc/store`): mem.pack 14.83 GB + data.pack 0.63 GB; metadata = meta.log 214 MiB + mem.idx 130 MiB + data.idx 23 MiB + index.snap 1.6 KB ≈ **368 MiB = 2.4%** of the store (a `memsnap compact-meta` pass reclaims ~214 MiB of that on demand, §4ba).
+
 ## 4. Settled findings (2026-08-12/13 digs)
 
 **a. NPF-storm root cause (fixed, folded into §2).** In-guest exec-speed gap = NPF-exit storms on FC's demand-mapped RAM (no hardware dirty logging, this AMD host): first-touch population (no BIOS pre-touch; ~1 s per fresh guest GiB) + dirty-tracking write-protect re-arms per snapshot epoch. Proof: `kvm_exit` histograms (797k NPFs FC vs 1.3k qemu, one 18 s initrd probe). Fix: `track_dirty_pages` OFF (Diffs = mincore-resident, agentenv design point) + guest-RAM pre-fault at boot + parallel fork spawn + prepare-time baseline Full. Measured dead ends, all no-ops: host THP, `mitigations=off`, KSM, guest kernel class, CPUID exposure, FC debug-vs-release.

@@ -1086,6 +1086,9 @@ impl TouchedSet {
 pub fn write_thint(chunks: &SharedChunks, m: &Manifest, manifest: &Hash, touched: &TouchedSet) -> Result<Hash> {
     let body = encode_thint(manifest, m, touched.bitmaps())?;
     let mut g = chunks.store_mut();
+    // p70: sibling serves on one store append concurrently — serialize and
+    // resync the epoch (the stale-cursor class; MemStore::begin_append_epoch).
+    let _epoch = g.begin_append_epoch()?;
     let h = g.write_record(THINT_TAG, &body)?;
     g.commit()?;
     Ok(h)

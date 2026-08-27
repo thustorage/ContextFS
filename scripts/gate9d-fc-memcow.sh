@@ -2352,16 +2352,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (530 — 2026-08-27 re-stamp for p69 (meta.log compaction: compact_meta + memsnap compact-meta CLI + version gate 6-9): +7 compact_meta drills (e2e/cutoff/heads/crash/adopt/refusals/recompact) +1 version_mode unit; was 522 — p68 data.idx; was 518 — p67; was 517 — p66; was 507 — p65)"
+log "regression r4: cargo test -p agentvfs (533 — 2026-08-27 re-stamp for p70 (the mem-side append epoch: flock-serialized resync for sibling writers, the serve-leg stale-cursor class): +3 append-epoch drills (hazard control / repair+dedup+merges / lock serialization); was 530 — p69 meta.log compaction; was 522 — p68 data.idx; was 518 — p67; was 517 — p66; was 507 — p65)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 530 ]]; then
+if [[ ${r4_total:-0} = 533 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 530 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 533 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

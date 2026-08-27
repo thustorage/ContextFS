@@ -117,6 +117,10 @@ pub const MEM_IDX_FILE: &str = "mem.idx";
 /// p68: the FS half's on-disk chunk-index table (same format as mem.idx;
 /// the IdxKind discriminates by file name + magic).
 pub const DATA_IDX_FILE: &str = "data.idx";
+/// p70: the cross-process append-epoch lock (MemStore::begin_append_epoch) —
+/// flock'd by sibling mem-side writers (the fanout serve legs' exit thints);
+/// an inert empty file otherwise.
+pub const APPEND_LOCK_FILE: &str = "mem-append.lock";
 pub const PACK_VERSION: &[u8; 2] = b"2\n";
 /// Phase 20: "3\n" = pack layout whose records may use the seekable-
 /// compressed encoding (compress.rs c-tags). Old binaries refuse a "3\n"
@@ -3097,6 +3101,11 @@ pub struct MemStore {
     /// at open (MAGIC_LEN when no table was adopted). The merge cadence's
     /// lag baseline; advanced only by a successful merge.
     idx_meta_end: u64,
+    /// p70: the meta.log harvest watermark — the envelope position the delta
+    /// is complete up to (open sets it; begin_append_epoch's resync advances
+    /// it over foreign siblings' envelopes). Own buffered envelopes are
+    /// tracked in `pending`, not here.
+    meta_pos: u64,
     /// Phase 20: mirror of the store's version-file compression flag —
     /// page-chunk records encode compressed when set.
     compress: bool,
@@ -3204,6 +3213,7 @@ impl MemStore {
             index: Arc::new(TieredIndex::new(base, delta)),
             pending: Vec::new(),
             idx_meta_end,
+            meta_pos: pos,
             compress,
         };
         // p66 measurement hook (the spike A/B scripts): env-gated open-
@@ -3397,6 +3407,73 @@ impl MemStore {
         }
         Ok(())
     }
+
+    /// p70: begin a serialized append epoch for the SIBLING-WRITER case (the
+    /// fanout serve legs' exit thints — the recorded stale-cursor class;
+    /// `memserve.rs`'s one-writer comment). mem.pack's O_APPEND fd lands at
+    /// the true file end while `append_record_bytes` names the open-time
+    /// cursor, so a sibling's intervening append makes our envelope misname
+    /// its record (the mis-mapped entry then either corrupts a read or is
+    /// silently dropped at recovery). The split path never calls this — it
+    /// keeps the single-writer discipline, and a per-append fstat would tax
+    /// every checkpoint. A writer that may share the store MUST wrap its
+    /// write+commit in one epoch: the lock (std flock on `mem-append.lock`,
+    /// per-fd, released on drop — no stale locks after a crash) serializes
+    /// the siblings, and the resync repairs the cursor AND the delta before
+    /// the first append, so the offset naming, dedup, and the commit-time
+    /// merge coverage (whose b_len then covers only envelopes this process
+    /// has harvested) are all sound under interleave.
+    pub fn begin_append_epoch(&mut self) -> Result<AppendEpoch> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false) // a lock file's content is never meaningful
+            .open(self.root.join(APPEND_LOCK_FILE))?;
+        file.lock().map_err(CasError::Io)?;
+        self.resync()?;
+        Ok(AppendEpoch { _file: file })
+    }
+
+    /// The epoch resync: extend mem.pack's consistent prefix over foreign
+    /// records (stopping at a torn tail — the open rule), then harvest their
+    /// IndexMem envelopes into the delta past `meta_pos`. Same filtering as
+    /// the open harvest: an envelope is kept only when it resolves within
+    /// the (just-extended) prefix.
+    fn resync(&mut self) -> Result<()> {
+        let mem_file_len = self.mem.metadata()?.len();
+        while self.mem_len < mem_file_len {
+            match scan_data_record(&self.mem, self.mem_len, mem_file_len)? {
+                Some(len) => self.mem_len += len,
+                None => break,
+            }
+        }
+        let meta_file_len = self.meta.metadata()?.len();
+        while let Some((rec, len)) = parse_meta_envelope(&self.meta, self.meta_pos, meta_file_len)? {
+            self.meta_pos += len;
+            if let MetaRecord::IndexMem {
+                hash,
+                offset,
+                record_len,
+            } = rec
+            {
+                let beyond = match offset.checked_add(record_len) {
+                    Some(record_end) => record_end > self.mem_len,
+                    None => true,
+                };
+                if !beyond {
+                    self.index.insert(hash, IndexEntry { offset, record_len })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// p70: RAII guard for `MemStore::begin_append_epoch` — dropping closes the
+/// lock file, releasing the flock (std file lock: per-fd semantics).
+pub struct AppendEpoch {
+    _file: std::fs::File,
 }
 
 // ---------------------------------------------------------------------------

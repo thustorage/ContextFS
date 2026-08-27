@@ -2336,3 +2336,131 @@ fn compact_meta_recompact_after_more_writes() {
     let m2 = MemStore::open(dir.path()).unwrap();
     assert_eq!(m2.read_record(b"chunk", &mh2).unwrap(), b"mem 2");
 }
+
+// ---------------------------------------------------------------------------
+// p70: the append epoch (begin_append_epoch) — the sibling-writer stale-
+// cursor class: mem.pack's O_APPEND fd lands at the true file end while the
+// writer's open-time cursor names the envelope offset. The serve legs'
+// exit thints take the epoch; these drills pin the hazard shape and the fix.
+// ---------------------------------------------------------------------------
+
+/// Negative control: WITHOUT the epoch, a second writer corrupts the store
+/// twice over — its envelope misnames its record (the open-time cursor), and
+/// its per-commit merge then claims coverage over the SIBLING's envelopes
+/// without carrying them. This is the shape the epoch repairs.
+#[test]
+fn mem_append_epoch_stale_cursor_misnames_without_epoch() {
+    let (dir, _s) = pack_store();
+    let mut a = MemStore::open(dir.path()).unwrap();
+    let mut b = MemStore::open(dir.path()).unwrap();
+    let body_a = b"alpha record - deliberately longer than beta".to_vec();
+    let ha = a.write_record(b"chunk", &body_a).unwrap();
+    a.commit().unwrap();
+    // B's cursor froze before A's append: its envelope names the offset A's
+    // record occupies (B's record is shorter, so the envelope resolves
+    // within the prefix and is kept — pointing at A's frame), and B's merge
+    // covers A's envelope without carrying it.
+    let body_b = b"beta".to_vec();
+    let hb = b.write_record(b"chunk", &body_b).unwrap();
+    b.commit().unwrap();
+    drop(a);
+    drop(b);
+
+    let m = MemStore::open(dir.path()).unwrap();
+    assert!(
+        matches!(m.read_record(b"chunk", &ha), Err(CasError::Missing(_))),
+        "B's per-commit merge covers A's envelope without carrying it — A's record is lost"
+    );
+    assert_eq!(
+        m.read_record(b"chunk", &hb).unwrap(),
+        b"alph".to_vec(),
+        "the stale-cursor envelope mis-maps B's hash onto a truncation of A's body \
+         (reads trust the index entry; there is no content re-check at read)"
+    );
+}
+
+/// The fix: an epoch writer resyncs before appending — the cursor extends
+/// over the sibling's records, its envelopes fold into the delta (dedup
+/// works across processes), and every record reads back its own bytes.
+#[test]
+fn mem_append_epoch_repairs_cursor_dedup_and_merges() {
+    let (dir, _s) = pack_store();
+    let root = dir.path();
+    let mut a = MemStore::open(root).unwrap();
+    let mut b = MemStore::open(root).unwrap();
+    let body_a = b"alpha record - deliberately longer than beta".to_vec();
+    let body_b = b"beta".to_vec();
+
+    let ha = {
+        let _e = a.begin_append_epoch().unwrap();
+        let h = a.write_record(b"chunk", &body_a).unwrap();
+        a.commit().unwrap();
+        h
+    };
+    let hb = {
+        let _e = b.begin_append_epoch().unwrap();
+        assert_eq!(
+            b.mem_len(),
+            file_len(&root.join(MEM_PACK_FILE)),
+            "the resync extended B's cursor over A's record before the append"
+        );
+        let h = b.write_record(b"chunk", &body_b).unwrap();
+        b.commit().unwrap();
+        h
+    };
+    // Dedup across processes: C opened before A's append; the epoch's
+    // harvest folds A's envelope into C's delta, so a re-write dedups.
+    let mut c = MemStore::open(root).unwrap();
+    {
+        let _e = c.begin_append_epoch().unwrap();
+        assert!(c.contains(&ha), "the resync harvested A's envelope");
+        let pack_len = file_len(&root.join(MEM_PACK_FILE));
+        assert_eq!(c.write_record(b"chunk", &body_a).unwrap(), ha);
+        c.commit().unwrap();
+        assert_eq!(
+            file_len(&root.join(MEM_PACK_FILE)),
+            pack_len,
+            "a foreign-known record dedups — no duplicate bytes appended"
+        );
+    }
+    // The small store merges per commit: the on-disk table covers every
+    // envelope (b_len == the meta.log end), siblings included.
+    assert_eq!(
+        idx_b_len(&root.join(MEM_IDX_FILE)),
+        file_len(&root.join(META_LOG_FILE)),
+        "per-commit merges carry the siblings' envelopes"
+    );
+    drop(a);
+    drop(b);
+    drop(c);
+
+    let m = MemStore::open(root).unwrap();
+    assert_eq!(m.read_record(b"chunk", &ha).unwrap(), body_a);
+    assert_eq!(m.read_record(b"chunk", &hb).unwrap(), body_b);
+}
+
+/// The epoch lock serializes cross-process writers (std flock, per-fd): a
+/// second begin_append_epoch blocks until the first guard drops.
+#[test]
+fn mem_append_epoch_lock_serializes_writers() {
+    let (dir, _s) = pack_store();
+    let root = dir.path().to_path_buf();
+    let mut a = MemStore::open(dir.path()).unwrap();
+    let epoch = a.begin_append_epoch().unwrap();
+
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&entered);
+    let t = std::thread::spawn(move || {
+        let mut b = MemStore::open(&root).unwrap();
+        let _e = b.begin_append_epoch().unwrap(); // blocks on A's flock
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !entered.load(std::sync::atomic::Ordering::SeqCst),
+        "the second writer is parked on the epoch lock"
+    );
+    drop(epoch);
+    t.join().unwrap();
+    assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+}

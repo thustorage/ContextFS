@@ -1203,8 +1203,9 @@ impl PackStore {
         let meta = self.open_or_create(META_LOG_FILE, META_FILE_MAGIC)?;
         // A crash mid-merge leaves the tmp orphaned (the rename never
         // happened, so the previous data.idx — or none — is intact);
-        // sweep it like the image builder's .staging-*/.copy-* restarts.
-        let _ = std::fs::remove_file(self.root.join(format!("{DATA_IDX_FILE}.tmp")));
+        // sweep the orphans like the image builder's .staging-*/.copy-*
+        // restarts (a live sibling's tagged tmp survives — p71).
+        sweep_idx_tmps(&self.root, IdxKind::Data);
         let (base, mut idx_meta_end, adopted) = adopt_fs_base(&self.root, &data, &meta);
         let base_extents = adopted.then_some((base.data_len, base.meta_len));
         let recovered = recover(&data, &meta, Some(base))?;
@@ -1977,6 +1978,11 @@ impl PackStore {
         // the object index records).
         let mem_new_path = self.root.join("mem.pack.new");
         let mut mem_copied = false;
+        // p71 (the §4ba unification): the fresh mem.idx's inputs — copied
+        // prefix length, the IndexMem section's end offset in meta_new
+        // (the table's b_len coverage watermark), and the harvested
+        // entries (last envelope wins, the open-harvest rule).
+        let mut mem_table: Option<(u64, u64, HashMap<Hash, IndexEntry>)> = None;
         if let Ok(mem_old) = std::fs::OpenOptions::new()
             .read(true)
             .open(self.root.join(MEM_PACK_FILE))
@@ -1995,6 +2001,7 @@ impl PackStore {
                 // pread view; compact is quiesced, so it is complete).
                 let meta_file_len = ap.meta.metadata()?.len();
                 let mut pos = MAGIC_LEN;
+                let mut mem_index: HashMap<Hash, IndexEntry> = HashMap::new();
                 while let Some((rec, len)) = parse_meta_envelope(&ap.meta, pos, meta_file_len)? {
                     pos += len;
                     if let MetaRecord::IndexMem {
@@ -2013,8 +2020,14 @@ impl PackStore {
                         let env = encode_index_mem_record(&hash, offset, record_len);
                         meta_new.write_all(&env)?;
                         meta_len += env.len() as u64;
+                        mem_index.insert(hash, IndexEntry { offset, record_len });
                     }
                 }
+                // The mem table's coverage watermark: meta_new's offset at
+                // the end of the IndexMem section — the heads replay AFTER
+                // this and are not IndexMem, so the next open's harvest
+                // past b_len correctly skips them.
+                let mem_b_len = meta_len;
                 // Copy the consistent prefix verbatim, in bounded reads.
                 let mut mem_new = std::fs::OpenOptions::new()
                     .write(true)
@@ -2032,6 +2045,7 @@ impl PackStore {
                 mem_new.sync_data()?;
                 drop(mem_new);
                 mem_copied = true;
+                mem_table = Some((mem_len, mem_b_len, mem_index));
             }
         }
 
@@ -2114,6 +2128,33 @@ impl PackStore {
             Some(table) => TieredIndex::new(table, HashMap::new()),
             None => TieredIndex::new(PackIdx::empty(), new_index),
         };
+        // p71: the shared table-rebase leg for the mem half — the copied
+        // prefix kept every offset, so the collected IndexMem entries ARE
+        // the new table's entries; write it through the same write_pack_idx
+        // leg with the NEW files' identities (the rename swap dangled the
+        // old table's, which used to cost the next mem open a full envelope
+        // rescan — the recorded §4ba residual). Best-effort exactly like
+        // the data side: a lost table costs one rescan, never a failed
+        // compact. No mem pack present → no mem.idx (the mem_copied guard).
+        if let Some((mem_a_len, mem_b_len, mem_index)) = mem_table {
+            let mut mem_sorted: Vec<(Hash, IndexEntry)> = mem_index.into_iter().collect();
+            mem_sorted.sort_unstable_by_key(|(h, _)| *h);
+            let write_fresh_mem_table = || {
+                let (a_dev, a_ino) = snap_dev_ino_path(&self.root, MEM_PACK_FILE).ok()?;
+                let (b_dev, b_ino) = snap_dev_ino_path(&self.root, META_LOG_FILE).ok()?;
+                write_pack_idx(
+                    &self.root,
+                    IdxKind::Mem,
+                    (a_dev, a_ino, b_dev, b_ino),
+                    mem_a_len,
+                    mem_b_len,
+                    &PackIdx::empty(),
+                    &mem_sorted,
+                )
+                .ok()
+            };
+            let _ = write_fresh_mem_table();
+        }
         {
             let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
             wr.index = new_tiered;
@@ -2818,7 +2859,12 @@ fn write_pack_idx(
     }
     let file_len = PACK_IDX_HASHES_OFF as u64 + 44 * u64::from(count) + PACK_IDX_TRAILER_LEN as u64;
 
-    let tmp = root.join(format!("{}.tmp", kind.file_name()));
+    // p71: the tmp is tagged with the writer's pid so the open-time sweeps
+    // (sweep_idx_tmps) can tell a crash orphan from a LIVE sibling's
+    // in-flight merge — the pre-p71 fixed name let one process's open
+    // erase another's merge tmp mid-write. The rename target is the bare
+    // table name either way.
+    let tmp = root.join(format!("{}.tmp.{}", kind.file_name(), std::process::id()));
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2861,6 +2907,33 @@ fn write_pack_idx(
         count,
         file_len,
     })
+}
+
+/// p71: sweep orphaned .idx merge tmps for `kind` in `root`: the legacy
+/// untagged `{kind}.tmp` (pre-p71 crash orphans) plus every pid-tagged
+/// `{kind}.tmp.<pid>` whose writer is DEAD (/proc/<pid> gone — the same
+/// /proc liveness idiom the maps parse relies on). A live sibling's
+/// in-flight merge tmp survives — the pre-p71 unconditional sweep could
+/// erase it mid-merge (the recorded residual: best-effort, a missed sweep
+/// costs a rescan, never correctness).
+fn sweep_idx_tmps(root: &Path, kind: IdxKind) {
+    let base = format!("{}.tmp", kind.file_name());
+    let _ = std::fs::remove_file(root.join(&base));
+    let prefix = format!("{base}.");
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let dead = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|pid| pid.parse::<u64>().ok())
+            .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists());
+        if dead {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A pack half's live index: the p66 two-tier form of the p65 RwLock-
@@ -3147,8 +3220,9 @@ impl MemStore {
 
         // A crash mid-merge leaves the tmp orphaned (the rename never
         // happened, so the previous mem.idx — or none — is intact); sweep
-        // it like the image builder's .staging-*/.copy-* restart sweeps.
-        let _ = std::fs::remove_file(root.join(format!("{MEM_IDX_FILE}.tmp")));
+        // the orphans like the image builder's .staging-*/.copy-* restart
+        // sweeps (a live sibling's tagged tmp survives — p71).
+        sweep_idx_tmps(root, IdxKind::Mem);
 
         // Adopt the sorted table as the base, or fall back: the pre-p66
         // snap (kept for migration) supplies the delta wholesale; nothing
@@ -3566,6 +3640,115 @@ mod tests {
         assert_eq!(pack_idx_merge_lag(crossover as usize), PACK_IDX_MERGE_LAG_FLOOR);
         assert!(pack_idx_merge_lag(crossover as usize + 1) > PACK_IDX_MERGE_LAG_FLOOR);
         assert_eq!(pack_idx_merge_lag(6_000_000), 16_500_000);
+    }
+
+    /// p71: the open-time tmp sweep removes crash orphans — the legacy
+    /// untagged form and dead writers' tagged forms — but a LIVE writer's
+    /// in-flight merge tmp (this process's own pid stands in) survives.
+    #[test]
+    fn idx_tmp_sweep_keeps_a_live_writers_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(format!("{MEM_IDX_FILE}.tmp"));
+        std::fs::write(&legacy, b"x").unwrap();
+        // 2^22: at/past the default pid_max ceiling — never a live pid.
+        let dead = dir.path().join(format!("{MEM_IDX_FILE}.tmp.4194304"));
+        std::fs::write(&dead, b"x").unwrap();
+        let live = dir
+            .path()
+            .join(format!("{MEM_IDX_FILE}.tmp.{}", std::process::id()));
+        std::fs::write(&live, b"x").unwrap();
+        // non-numeric and unrelated names are not the sweep's business
+        let junk = dir.path().join(format!("{MEM_IDX_FILE}.tmp.bak"));
+        std::fs::write(&junk, b"x").unwrap();
+        let table = dir.path().join(MEM_IDX_FILE);
+        std::fs::write(&table, b"x").unwrap();
+
+        sweep_idx_tmps(dir.path(), IdxKind::Mem);
+        assert!(!legacy.exists(), "legacy untagged orphan swept");
+        assert!(!dead.exists(), "dead writer's tagged orphan swept");
+        assert!(live.exists(), "a live writer's merge tmp must survive");
+        assert!(junk.exists());
+        assert!(table.exists());
+
+        // and the same holds for the data half's kind (the file-name arm)
+        let legacy_d = dir.path().join(format!("{DATA_IDX_FILE}.tmp"));
+        std::fs::write(&legacy_d, b"x").unwrap();
+        sweep_idx_tmps(dir.path(), IdxKind::Data);
+        assert!(!legacy_d.exists());
+        assert!(live.exists(), "the other kind's tmps are untouched");
+    }
+
+    /// p71 (§4ba): full compact rebases mem.idx onto the new pack files
+    /// through the same write_pack_idx leg — the copied prefix preserves
+    /// offsets, so the rebased table's entries equal the pre-compact
+    /// table's and a fresh mem open adopts it instead of rescanning.
+    #[test]
+    fn compact_rebases_mem_idx() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = PackStore::new(dir.path());
+        pack.init_layout().unwrap();
+        // mem content: three records + commit (the small-index cadence
+        // merges a mem.idx at the commit).
+        let mut mem = MemStore::open(dir.path()).unwrap();
+        let h1 = mem.write_record(b"chunk", b"page-1").unwrap();
+        let h2 = mem.write_record(b"chunk", b"page-2").unwrap();
+        let h3 = mem.write_record(b"mtail", b"tail").unwrap();
+        mem.commit().unwrap();
+        let idx_path = dir.path().join(MEM_IDX_FILE);
+        assert!(idx_path.exists(), "small store: the commit merged mem.idx");
+        let hashes = [h1, h2, h3];
+        let (pre_entries, pre_a_len) = {
+            let f = std::fs::File::open(&idx_path).unwrap();
+            let pre = read_pack_idx(&f, IdxKind::Mem).expect("pre-compact table verifies");
+            let entries: Vec<IndexEntry> = hashes
+                .iter()
+                .map(|h| pre.probe(h).expect("pre-compact table names every record"))
+                .collect();
+            (entries, pre.a_len)
+        };
+        drop(mem); // compact's quiesce contract
+
+        pack.compact(&BTreeSet::new()).expect("compact");
+
+        let f = std::fs::File::open(&idx_path).expect("compact wrote a rebased mem.idx");
+        let post = read_pack_idx(&f, IdxKind::Mem).expect("rebased table verifies");
+        let (a_dev, a_ino) = snap_dev_ino_path(dir.path(), MEM_PACK_FILE).unwrap();
+        let (b_dev, b_ino) = snap_dev_ino_path(dir.path(), META_LOG_FILE).unwrap();
+        assert_eq!(
+            (post.a_dev, post.a_ino),
+            (a_dev, a_ino),
+            "the rebased table names the NEW mem.pack (the pre-fix table's identity dangled)"
+        );
+        assert_eq!((post.b_dev, post.b_ino), (b_dev, b_ino), "new meta.log identity");
+        assert_eq!(post.a_len, pre_a_len, "the verbatim-copied prefix keeps its extent");
+        assert_eq!(post.count as usize, hashes.len());
+        for (h, want) in hashes.iter().zip(pre_entries.iter()) {
+            let got = post.probe(h).expect("rebased table names the record");
+            assert_eq!(
+                (got.offset, got.record_len),
+                (want.offset, want.record_len),
+                "entry preserved across the rebase"
+            );
+        }
+        // and the store reads the mem objects back through a fresh open
+        let mem = MemStore::open(dir.path()).unwrap();
+        assert_eq!(mem.read_record(b"chunk", &h1).unwrap(), b"page-1");
+        assert_eq!(mem.read_record(b"chunk", &h2).unwrap(), b"page-2");
+        assert_eq!(mem.read_record(b"mtail", &h3).unwrap(), b"tail");
+    }
+
+    /// The no-mem-pack case: compact stays green and writes NO mem.idx.
+    #[test]
+    fn compact_without_mem_pack_writes_no_mem_idx() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = PackStore::new(dir.path());
+        pack.init_layout().unwrap();
+        pack.compact(&BTreeSet::new()).expect("compact");
+        assert!(
+            !dir.path().join(MEM_IDX_FILE).exists(),
+            "no mem pack present → no mem.idx written"
+        );
+        assert!(!dir.path().join(MEM_PACK_FILE).exists(), "compact never creates mem.pack");
     }
 
     #[test]

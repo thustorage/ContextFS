@@ -179,7 +179,7 @@
 //!             pool that wants no thint write drains slots with SIGTERM,
 //!             spec Design 11/12)
 
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -192,7 +192,7 @@ use agentvfs::memsnap::{
 };
 use agentvfs::memsnap_fc::{
     join_firecracker, parse_guest_mem_maps, parse_guest_mem_maps_va, split_firecracker_incremental,
-    split_firecracker_live, split_firecracker_live_dirty, split_firecracker_with,
+    split_firecracker_live, split_firecracker_live_dirty, split_firecracker_with, LiveSplit,
 };
 use agentvfs::memsnap_prefault::{
     decide_swap_proof, guest_smaps_path, prefault_census, prefault_max_bytes_from_env,
@@ -211,7 +211,7 @@ use agentvfs::{CasError, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
-         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--dirty-bitmap <path>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]\n\
+         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--dirty-bitmap <path>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--defer-land]\n\
          \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
@@ -296,11 +296,20 @@ fn thint_pairs(m: &Manifest, t: &Thint) -> Vec<(usize, Vec<u8>)> {
 /// only read for the /proc maps region parse; --mem-size carries the
 /// guest RAM size (the memfd's own length is the full cumulative space,
 /// so it cross-checks the tiling).
+/// --defer-land (live + --incremental only) splits the checkpoint into
+/// capture and land inside ONE process: the capture does the present-set,
+/// the hashing and the dedup-miss copies but mutates the store NOT AT ALL
+/// (the misses are buffered, the manifest hash computed pure, the guest
+/// mappings dropped), prints `captured <mhash>` and blocks on stdin; on
+/// EOF or a `land` line it takes the p70 append epoch, replays the buffer,
+/// writes the mtail + manifest, commits, prints `landed <mhash>` and
+/// exits — the VM's pause window is the capture alone.
 fn fc_split_cmd(args: &[String]) -> Result<()> {
     let (mut mem_file, mut vmstate, mut store, mut fs_root) = (None, None, None, None);
     let mut parent: Option<String> = None;
     let mut incremental = false;
     let mut live = false;
+    let mut defer_land = false;
     let mut dirty_bitmap: Option<PathBuf> = None;
     let (mut live_pid, mut live_fd, mut live_size) = (None, None, None);
     let mut threads = default_hash_threads();
@@ -329,6 +338,10 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             }
             "--incremental" => {
                 incremental = true;
+                i += 1;
+            }
+            "--defer-land" => {
+                defer_land = true;
                 i += 1;
             }
             "--parent-manifest" => {
@@ -437,6 +450,17 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             "--dirty-bitmap requires --parent-manifest (the parentless full form is the mincore census)",
         ));
     }
+    if defer_land && live.is_none() {
+        return Err(fc_bad_usage("--defer-land requires --live (the two-phase live split)"));
+    }
+    if defer_land && !incremental {
+        return Err(fc_bad_usage(
+            "--defer-land requires --incremental (a warm-store live Diff checkpoint)",
+        ));
+    }
+    if defer_land && mem_file.is_some() {
+        return Err(fc_bad_usage("--defer-land is a live-split mode; --mem-file is the file source"));
+    }
     let dirty_log = match &dirty_bitmap {
         None => None,
         Some(path) => Some(std::fs::read(path).map_err(|e| {
@@ -451,7 +475,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         // brokered memfd fd, the regions from the FC process's maps.
         let regions = parse_guest_mem_maps(pid, mem_size)?;
         let memfd = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
-        let h = match dirty_log {
+        let out = match dirty_log {
             // the dirty-bitmap contract: the FC API body IS the present set
             None => split_firecracker_live(
                 &memfd,
@@ -462,6 +486,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                 &mut store,
                 threads,
                 parent.as_ref(),
+                defer_land,
             )?,
             Some(body) => split_firecracker_live_dirty(
                 &memfd,
@@ -473,9 +498,32 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                 threads,
                 parent.as_ref(),
                 &body,
+                defer_land,
             )?,
         };
-        println!("{h}");
+        match out {
+            LiveSplit::Landed(h) => println!("{h}"),
+            LiveSplit::Captured(capture) => {
+                // --defer-land: the capture is done and guest-independent
+                // (the mappings are dropped — the VM can resume); report
+                // the final mhash, then block for the land trigger: stdin
+                // EOF or one `land` line, whichever comes first.
+                let mhash = capture.mhash();
+                println!("captured {mhash}");
+                std::io::stdout().flush().map_err(CasError::Io)?;
+                let mut stdin = std::io::stdin().lock();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = stdin.read_line(&mut line).map_err(CasError::Io)?;
+                    if n == 0 || line.trim() == "land" {
+                        break;
+                    }
+                }
+                let h = capture.land(&mut store)?;
+                println!("landed {h}");
+            }
+        }
         return Ok(());
     }
     // The file page source: present unless --live replaced it with the
@@ -2141,9 +2189,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    //! The --dirty-bitmap flag's rejection cases: the contract knob is
-    //! live+incremental+parent ONLY — every other combination is a loud
-    //! usage error before any file is opened or the VM read.
+    //! The --dirty-bitmap and --defer-land flags' rejection cases: both
+    //! contract knobs are live+incremental forms ONLY — every other
+    //! combination is a loud usage error before any file is opened or the
+    //! VM read.
     use super::fc_split_cmd;
 
     fn run(args: &[&str]) -> String {
@@ -2211,5 +2260,38 @@ mod tests {
             "--fs-root", "none",
         ]);
         assert!(e.contains("--parent-manifest requires --incremental"), "{e}");
+    }
+
+    #[test]
+    fn defer_land_requires_live() {
+        let e = run(&[
+            "split", "--firecracker", "--defer-land",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--incremental",
+        ]);
+        assert!(e.contains("--defer-land requires --live"), "{e}");
+    }
+
+    #[test]
+    fn defer_land_requires_incremental() {
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096", "--defer-land",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none",
+        ]);
+        assert!(e.contains("--defer-land requires --incremental"), "{e}");
+    }
+
+    #[test]
+    fn defer_land_rejects_the_mem_file_source() {
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096", "--defer-land",
+            "--mem-file", "/tmp/mem",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--incremental",
+        ]);
+        assert!(e.contains("--defer-land is a live-split mode"), "{e}");
     }
 }

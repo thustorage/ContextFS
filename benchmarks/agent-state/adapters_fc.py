@@ -81,7 +81,33 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 (create + live split), live_hash_us = the live split
                 alone, dump_us = 0 (no post-verb dump leg), fs_us = the
                 pause, present_pages = the mincore census, diff_pages =
-                present_pages for Diffs. p56 AGENTVFS_FC_LIVE_PREFAULT
+                present_pages for Diffs. AGENTVFS_FC_ASYNC_LAND — the
+                --defer-land two-phase live split, DEFAULT ON on the fs
+                arm (=0/false/off opts out to the byte-identical sync
+                path; the block arm never takes it — the p57 async
+                harvest owns that arm's two-phase split). A knob-armed
+                live Diff forks the split at the capture point: in-pause
+                = the capture only (hash + dedup, NO store mutation);
+                memsnap prints `captured <mhash>` once the image is
+                guest-independent (mappings dropped) and the VM resumes
+                on it, then the proc blocks on stdin. post_verb triggers
+                the land (a `land` line / EOF — adapter death lands too,
+                so a crash strands no pending state): the store-mutation
+                half (pack appends, fsyncs, the envelope commit, the
+                index merge) runs while the guest runs, acked by `landed
+                <mhash>`. The mhash is final at capture, but
+                ckpt_manifest/mem_base promote ONLY at LANDED: a failed
+                land (torn-tail-safe — the store stays consistent) leaves
+                the lineage at the previous manifest and the next Diff
+                chains past the lost checkpoint; rollback/fork/next-
+                checkpoint boundaries force-land first. Fields (knob-
+                armed verbs only): latency_us's pause window sheds the
+                land (create + capture only), live_hash_us = the CAPTURE
+                wall, mem_watermark captured→landed, mem_land_us,
+                mem_land_reason (forced lands), mem_land_error (lost
+                land), mem_land_retry (a leftover capture's pre-pause
+                retry riding the next verb's record). p56
+                AGENTVFS_FC_LIVE_PREFAULT
                 (default OFF, live Diffs only) adds an in-pause pre-fault
                 leg between create and the split — `memsnap
                 prefault-plan` (the safe absent set: mincore-absent ∩
@@ -318,6 +344,17 @@ class FcAgentvfsAdapter:
         self.pending_land = None
         self.pending_capture_seq = None
         self.landed_root = None
+        # --defer-land async land (fs-arm mem side, DISTINCT from the p57
+        # block trackers above): the CAPTURED-unlanded live Diff as
+        # (label, mhash, proc), set only when _async_land() armed and the
+        # split was a live Diff. ckpt_manifest[label]/mem_base promote
+        # ONLY at LANDED (post_verb's _land_pending_mem) — a lost land
+        # leaves the lineage at the previous manifest and the next Diff
+        # chains past it (sound, torn-tail-safe). Adapter death lands the
+        # capture too (memsnap lands on stdin EOF), so a crash strands no
+        # pending state — the next process simply never sees the manifest
+        # promoted.
+        self.pending_mem_land = None
 
     def _store(self):
         """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
@@ -1103,7 +1140,11 @@ class FcAgentvfsAdapter:
         runs — the store advances either way — but is stamped
         land_reason:"post-failure-land" so the record says what happened:
         the verb failed and the capture it left behind was landed after
-        the failure (never a bare watermark:"landed" on a failed row)."""
+        the failure (never a bare watermark:"landed" on a failed row).
+        --defer-land: after an async-land checkpoint (knob-armed), LAND
+        the mem capture's store-mutation half the same way (mem_land_*
+        fields, the same post-failure-land stamping, the same never-
+        raise rule — _land_pending_mem resolves failures into fields)."""
         if self._block() and req["verb"] == "checkpoint" \
                 and self.pending_land == req.get("label"):
             try:
@@ -1113,15 +1154,28 @@ class FcAgentvfsAdapter:
             except Exception as e:  # noqa: BLE001 — absolute never-strand fence
                 m["land_error"] = f"{type(e).__name__}: {e}"
                 m["watermark"] = "captured"
+        if req["verb"] == "checkpoint" and self.pending_mem_land is not None:
+            # --defer-land: land BEFORE the pool work below — the serve
+            # spawn reads the manifest and chunks FROM THE STORE, which
+            # exist only at LANDED. Runs regardless of pool_size (the
+            # land is the lineage's correctness, not a pre-arm).
+            m.update(self._land_pending_mem(
+                "post-failure-land"
+                if m.get("status") == "failed" else None) or {})
         if not self.pool_size:
             return
         t0 = time.perf_counter()
         try:
             if req["verb"] == "checkpoint":
                 # RAM-free (fs-only) checkpoints carry no manifest to serve.
-                if "manifest" in m:
+                if "manifest" in m and m.get("mem_watermark") != "captured":
                     self._pool_spawn_serve(m["manifest"])
                     m["serve_prearm_us"] = int((time.perf_counter() - t0) * 1e6)
+                elif "manifest" in m:
+                    # --defer-land: the land failed — the manifest is NOT
+                    # in the store, so the serve pre-arm must skip it
+                    m["pool_note"] = ("serve pre-arm skipped: the deferred "
+                                      "mem land failed (see mem_land_error)")
             elif req["verb"] == "rollback":
                 while len(self.pool) < self.pool_size:
                     self._pool_spawn()
@@ -1525,6 +1579,22 @@ class FcAgentvfsAdapter:
         v = os.environ.get("AGENTVFS_FC_ASYNC_HARVEST")
         return v is not None and v not in ("0", "false", "off")
 
+    @staticmethod
+    def _async_land():
+        # --defer-land two-phase live split (fs-arm mem side; the block
+        # arm never takes this path — its p57 async harvest owns the
+        # two-phase split there): a knob-armed live Diff's capture runs
+        # in-pause and mutates the store NOT AT ALL; the store-mutation
+        # half (pack appends, fsyncs, envelope commit, index merge) lands
+        # post-resume from post_verb (see _land_pending_mem and the
+        # module header). Default ON on the fs arm (the _track_dirty
+        # fallthrough); AGENTVFS_FC_ASYNC_LAND=0 opts out to the
+        # byte-identical sync split.
+        v = os.environ.get("AGENTVFS_FC_ASYNC_LAND")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return not FcAgentvfsAdapter._block()
+
     def _land_pending(self, note=None):
         """p57: land the pending capture (CAPTURED -> LANDED) via the
         daemon verb — parse/apply/serialize/write_ref/finish under the
@@ -1643,6 +1713,89 @@ class FcAgentvfsAdapter:
         if not self.pending_land:
             return None
         return self._land_pending(note)
+
+    def _land_pending_mem(self, reason=None):
+        """--defer-land (fs-arm mem side, the p57 _land_pending
+        analogue): land the pending capture's store-mutation half — the
+        pack appends, fsyncs, the envelope commit, the index merge —
+        POST-resume, while the guest runs. The split proc has blocked on
+        stdin since its `captured <mhash>` line; a `land` line + stdin
+        close triggers it (bare EOF works too — adapter death lands the
+        capture, so a crash strands no pending state: the next process
+        simply never sees the manifest promoted). On success the lineage
+        promotes HERE (ckpt_manifest[label] + mem_base), never in-verb:
+        the mhash is final at capture, but the store objects exist only
+        at LANDED. Returns the land fields, or None when nothing is
+        pending (idempotent).
+
+        NEVER raises (the p57 post_verb never-strand lesson): a failed
+        land — nonzero rc, a mismatched/absent `landed` line, the wait
+        timing out (killed on expiry) — leaves the store consistent (the
+        land is torn-tail-safe) but the checkpoint lost: record
+        mem_land_error + mem_watermark:"captured", kill/reap the proc,
+        clear the tracker WITHOUT promoting — the lineage stays at the
+        previous manifest and the next Diff chains past the lost
+        checkpoint (sound)."""
+        if self.pending_mem_land is None:
+            return None
+        label, mhash, proc = self.pending_mem_land
+        t0 = time.perf_counter()
+        try:
+            try:
+                proc.stdin.write("land\n")
+                proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass  # a dead proc's pipe — EOF landed it either way
+            proc.wait(timeout=600)
+            landed = None
+            for ln in proc.stdout.read().splitlines():
+                if ln.startswith("landed "):
+                    landed = ln[len("landed "):].strip()
+            err = proc.stderr.read()
+            if proc.returncode != 0 or landed != mhash:
+                raise RuntimeError(
+                    f"mem land failed (rc={proc.returncode}, "
+                    f"landed={landed!r}): {err.strip()[:500]}")
+        except Exception as e:  # noqa: BLE001 — never raise out of post_verb
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=30)   # reap the killed/expired proc
+            except Exception:  # noqa: BLE001 — reap best-effort
+                pass
+            self.pending_mem_land = None
+            out = {
+                "mem_land_error": f"{type(e).__name__}: {str(e)[:300]}",
+                # the watermark stays honest: the label is CAPTURED until
+                # a land provably completed
+                "mem_watermark": "captured",
+                "mem_land_us": int((time.perf_counter() - t0) * 1e6),
+            }
+            if reason:
+                out["mem_land_reason"] = reason
+            return out
+        self.ckpt_manifest[label] = mhash
+        self.mem_base = mhash
+        self.pending_mem_land = None
+        out = {
+            "mem_land_us": int((time.perf_counter() - t0) * 1e6),
+            "mem_watermark": "landed",
+        }
+        if reason:
+            out["mem_land_reason"] = reason
+        return out
+
+    def _force_land_mem(self, reason):
+        """--defer-land: adapter-side force-land at a rollback/fork/
+        next-checkpoint boundary (the p57 _force_land analogue): the
+        boundary consumes the store/lineage, so a pending capture's land
+        must complete first — the reason rides the verb record. A no-op
+        when nothing is pending. Returns the land fields or None."""
+        if self.pending_mem_land is None:
+            return None
+        return self._land_pending_mem(reason)
 
     def _async_pairing_preflight(self):
         """p57 round-2 fix (p57-val2, verb 3 of every reset dig): the
@@ -1809,6 +1962,15 @@ class FcAgentvfsAdapter:
             # raise here leaves the VM running (never a paused-guest
             # strand). See _async_pairing_preflight for the three states.
             pf = self._async_pairing_preflight()
+        m_mland = None   # --defer-land: a leftover capture's land retry
+        if self.pending_mem_land is not None:
+            # --defer-land: a leftover CAPTURED capture (a failed
+            # post_verb land) resolves HERE, pre-pause — the boundary
+            # force-land (the p57 land_retry analogue), never a silent
+            # capture-over. A raise here leaves the VM RUNNING (the
+            # p57-val2 never-strand rule); a lost land stays lost (the
+            # lineage chains past it) and this capture proceeds.
+            m_mland = self._force_land_mem("checkpoint-retry")
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         t1 = time.perf_counter()
@@ -1978,17 +2140,51 @@ class FcAgentvfsAdapter:
                         # the contract's present set: the fetch-and-clear
                         # bitmap taken above, in the same pause
                         split_cmd += ["--dirty-bitmap", str(dirty_path)]
+                defer = self._async_land() and not full
+                if defer:
+                    # --defer-land: the capture mutates the store NOT AT
+                    # ALL (memsnap rejects --defer-land without --live
+                    # --incremental, hence the not-full gate).
+                    split_cmd += ["--defer-land"]
                 # loud on failure (sh_out would return "" silently): a
                 # failed live split must abort the checkpoint, never hand
                 # an empty manifest to mem_base.
-                r = subprocess.run(split_cmd, pass_fds=(memfd,),
-                                   capture_output=True, text=True, check=False)
-                if r.returncode != 0 or not r.stdout.strip():
-                    raise RuntimeError(
-                        f"live memsnap split failed (rc={r.returncode}): "
-                        f"{r.stderr.strip()[:500]}")
-                manifest = r.stdout
-                t_split = (time.perf_counter() - t2) * 1e6
+                if defer:
+                    # the two-phase split: stdout line 1 `captured
+                    # <mhash>` is printed the moment the capture is
+                    # complete and guest-independent (the mappings are
+                    # dropped — the VM may resume); the proc then blocks
+                    # on stdin for the land trigger (post_verb's `land`
+                    # line / EOF — see _land_pending_mem). EOF or death
+                    # BEFORE the captured line = capture failure:
+                    # kill/reap and abort exactly like the sync raise.
+                    proc = subprocess.Popen(
+                        split_cmd, stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, pass_fds=(memfd,))
+                    line = proc.stdout.readline()
+                    t_split = (time.perf_counter() - t2) * 1e6
+                    if not line.startswith("captured "):
+                        proc.kill()
+                        err = proc.stderr.read()
+                        proc.wait()
+                        raise RuntimeError(
+                            f"live memsnap split failed "
+                            f"(rc={proc.returncode}): {err.strip()[:500]}")
+                    manifest = line[len("captured "):].strip()
+                    # the mhash is final at capture, but the lineage
+                    # promotes ONLY at LANDED (see _land_pending_mem)
+                    self.pending_mem_land = (label, manifest, proc)
+                else:
+                    r = subprocess.run(split_cmd, pass_fds=(memfd,),
+                                       capture_output=True, text=True,
+                                       check=False)
+                    if r.returncode != 0 or not r.stdout.strip():
+                        raise RuntimeError(
+                            f"live memsnap split failed (rc={r.returncode}): "
+                            f"{r.stderr.strip()[:500]}")
+                    manifest = r.stdout
+                    t_split = (time.perf_counter() - t2) * 1e6
                 present_pages = self._live_present_pages(
                     memfd, self._machine_cfg()["mem_size_mib"] * 1024 * 1024)
             finally:
@@ -2018,7 +2214,17 @@ class FcAgentvfsAdapter:
             manifest = sh_out(split_cmd)
             t_split = (time.perf_counter() - t2) * 1e6
             self.fc("PATCH", "/vm", {"state": "Resumed"})
-        if self.pending_land == label:
+        if self.pending_mem_land is not None \
+                and self.pending_mem_land[0] == label:
+            # --defer-land: the fs root committed at the DEVICE_STATE
+            # save and the vmstate is FC's artifact — both durable now.
+            # ckpt_manifest/mem_base promote ONLY at LANDED (post_verb's
+            # _land_pending_mem): the mhash is final at capture, but the
+            # store objects exist only after the land — a failed land
+            # leaves the lineage at the previous manifest.
+            self.ckpt_root[label] = fs_root
+            self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
+        elif self.pending_land == label:
             # p57: the label is CAPTURED, not LANDED — ckpt_root (the
             # rollback target) stays at the PRIOR landed checkpoint's value
             # until the land completes (post_verb promotes it). The RAM
@@ -2026,11 +2232,12 @@ class FcAgentvfsAdapter:
             # durable and immutable the moment the split commits.
             self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
             self.ckpt_manifest[label] = manifest.strip()
+            self.mem_base = manifest.strip()   # newest memory state on this VM
         else:
             self.ckpt_root[label] = fs_root
             self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
             self.ckpt_manifest[label] = manifest.strip()
-        self.mem_base = manifest.strip()   # newest memory state on this VM
+            self.mem_base = manifest.strip()   # newest memory state on this VM
         if uffd and not live:
             # opt 3: the raw mem file is redundant once the split lands
             # (rollback/fork ride the memserve path); kept in file mode.
@@ -2046,6 +2253,8 @@ class FcAgentvfsAdapter:
             # window (create + live split, which must stay inside it),
             # live_hash_us = the live split alone, dump_us = 0 (there is
             # no post-verb dump leg), fs_us = the pause as before.
+            # --defer-land: the in-pause "split" is the capture only —
+            # the land wall rides mem_land_us, off the pause.
             # p56: the pre-fault leg runs inside the pause (between create
             # and the split) — its cost belongs in the window. TRACK: the
             # guest-dirty-log fetch likewise runs inside the window.
@@ -2066,6 +2275,12 @@ class FcAgentvfsAdapter:
         if live:
             m["live_hash_us"] = int(t_split)
             m["present_pages"] = present_pages
+            if defer:
+                # --defer-land: live_hash_us is the CAPTURE wall (to the
+                # `captured` line); the land's fields (mem_land_us, the
+                # landed watermark, mem_land_reason/mem_land_error) are
+                # stamped by post_verb AFTER the guest resumes.
+                m["mem_watermark"] = "captured"
             if dirty_pages is not None:
                 # TRACK: the contract's present set — bits set in the
                 # fetch-and-clear log, next to the mincore census for the
@@ -2083,6 +2298,11 @@ class FcAgentvfsAdapter:
             # metrics (land_us/land_root/watermark=landed) are stamped by
             # post_verb AFTER the guest resumes.
             m.update(m_ah)
+        if m_mland is not None:
+            # --defer-land: the leftover capture's pre-pause land retry
+            # rides nested (the p57 land_retry analogue — never silent);
+            # this verb's own top-level mem_* fields are unaffected
+            m["mem_land_retry"] = m_mland
         if harvest is not None:
             m["harvest"] = harvest
         return m
@@ -2141,6 +2361,12 @@ class FcAgentvfsAdapter:
             # the target read below sees it: rebound upper + rolled-back
             # CAS).
             self._force_land("rollback-restore")
+        if self.pending_mem_land is not None:
+            # --defer-land: the restore envelope serves the target's
+            # manifest FROM THE STORE — a pending capture's land must
+            # complete first (promotes ckpt_manifest/mem_base; a lost
+            # land fails loudly at the manifest guard below).
+            self._force_land_mem("rollback-restore")
         if label not in self.ckpt_root:
             # p57: a vanished CAPTURED label (see _land_pending's
             # land_state) — fail loudly at the verb fence; the failed row
@@ -2149,6 +2375,15 @@ class FcAgentvfsAdapter:
                 f"rollback target {label} has no landed root (the label "
                 "never landed, or its capture vanished in a failed land — "
                 "see the checkpoint record's land_state)")
+        if label not in self.ckpt_manifest:
+            # --defer-land: the label's mem land was lost (see the
+            # checkpoint record's mem_land_error) — the restore envelope
+            # has no manifest to serve; fail loudly pre-kill (the lineage
+            # stayed at the parent manifest).
+            raise RuntimeError(
+                f"rollback target {label} has no landed memory manifest "
+                "(its --defer-land land failed — see the checkpoint "
+                "record's mem_land_error)")
         root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         manifest = self.ckpt_manifest[label]
@@ -2273,6 +2508,13 @@ class FcAgentvfsAdapter:
             # this branch (post_verb lands complete first), so rollback
             # walls are unchanged.
             forced = self._force_land("rollback-inplace")
+        if self.pending_mem_land is not None:
+            # --defer-land: land any pending capture BEFORE the pause
+            # (pure host-side store work). The fs-arm in-place rollback
+            # itself needs only the CAS root — durable since the
+            # capture's DEVICE_STATE commit — so a lost mem land does
+            # not block it; the boundary still resolves the tracker.
+            self._force_land_mem("rollback-inplace")
         if label not in self.ckpt_root:
             # p57: a rollback target whose root never landed (a vanished
             # CAPTURED label — see _land_pending's land_state) fails HERE,
@@ -2458,6 +2700,11 @@ class FcAgentvfsAdapter:
         if self.pending_land:
             # p57: force-land first (promotes ckpt_root[label]).
             self._force_land("rollback-file")
+        if self.pending_mem_land is not None:
+            # --defer-land: belt-and-braces — file mode never defers
+            # (defer needs live, live needs uffd), but the boundary
+            # force-land stands anyway.
+            self._force_land_mem("rollback-file")
         root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         mem = self.sandbox / f"snap-{label}.mem"
@@ -2532,6 +2779,19 @@ class FcAgentvfsAdapter:
             # artifacts are immutable once named, so the copies after the
             # force-land are safe to proceed in parallel with nothing.
             self._force_land("fork")
+        if self.pending_mem_land is not None:
+            # --defer-land: the children's memsnap serves read the
+            # checkpoint manifest + chunks FROM THE PARENT STORE — a
+            # pending capture's land must complete first.
+            self._force_land_mem("fork")
+        if parent_ckpt not in self.ckpt_manifest:
+            # --defer-land: the fork checkpoint's mem land was lost (see
+            # its checkpoint record's mem_land_error) — the children
+            # would have no manifest to serve; fail before spawning.
+            raise RuntimeError(
+                f"fork checkpoint {parent_ckpt} has no landed memory "
+                "manifest (its --defer-land land failed — see the "
+                "checkpoint record's mem_land_error)")
         vmstate = self.ckpt_snap[parent_ckpt]
         manifest = self.ckpt_manifest[parent_ckpt]
         use_uffd = self.restore_mode != "file"

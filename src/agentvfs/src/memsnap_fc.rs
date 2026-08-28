@@ -76,14 +76,14 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
-use crate::hash::Hash;
+use crate::hash::{object_hash, Hash};
 use crate::memsnap::{
-    corrupt, decode_manifest, encode_manifest, hash_pool, zero_chunk_body, zero_chunk_hash,
-    BlockManifest, Manifest, PageSink, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG,
-    PAGE_SIZE,
+    corrupt, decode_manifest, encode_manifest, hash_pool, replay_deferred, zero_chunk_body,
+    zero_chunk_hash, BlockManifest, DeferredArena, Manifest, PageSink, CHUNK_TAG,
+    MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use crate::pack_store::MemStore;
 
@@ -206,10 +206,35 @@ fn commit_split(
     fs_root: Hash,
     page_hashes: Vec<Hash>,
 ) -> Result<Hash> {
+    let recs = assemble_split(mem_size, vmstate, fs_root, page_hashes)?;
+    store.write_record(MTAIL_TAG, &recs.tbody)?;
+    store.write_record(MMAN_TAG, &recs.mbody)?;
+    store.commit()?;
+    Ok(recs.mhash)
+}
+
+/// The pure half of commit_split: frame the mtail body, build the v3
+/// manifest and encode it, and take the manifest's identity hash —
+/// WITHOUT touching the store. The manifest names no store offsets, so
+/// the mhash is final before a single record lands: the --defer-land
+/// capture reports it at `captured` and DeferredSplit::land writes these
+/// exact bodies later (write_record's identity is object_hash(tag, body),
+/// so the landed records name the same hashes).
+struct SplitRecords {
+    tbody: Vec<u8>,
+    mbody: Vec<u8>,
+    mhash: Hash,
+}
+
+fn assemble_split(
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    page_hashes: Vec<Hash>,
+) -> Result<SplitRecords> {
     let mut tbody = (vmstate.len() as u64).to_le_bytes().to_vec();
     tbody.extend_from_slice(vmstate);
-    let tail_hash = store.write_record(MTAIL_TAG, &tbody)?;
-
+    let tail_hash = object_hash(MTAIL_TAG, &tbody);
     let manifest = Manifest {
         version: MANIFEST_VERSION_FC,
         prefix: Vec::new(),
@@ -226,9 +251,67 @@ fn commit_split(
         fs_root,
     };
     let mbody = encode_manifest(&manifest)?;
-    let mhash = store.write_record(MMAN_TAG, &mbody)?;
-    store.commit()?;
-    Ok(mhash)
+    let mhash = object_hash(MMAN_TAG, &mbody);
+    Ok(SplitRecords { tbody, mbody, mhash })
+}
+
+/// The live split's outcome. `Landed` is today's synchronous form: every
+/// record appended and committed, the manifest hash is all that remains.
+/// `Captured` is the --defer-land two-phase form: the capture left the
+/// store UNTOUCHED (no appends, no envelopes — the dedup-miss chunk
+/// records are buffered in memory) and the manifest hash is already final.
+pub enum LiveSplit {
+    Landed(Hash),
+    Captured(DeferredSplit),
+}
+
+impl LiveSplit {
+    /// The synchronous form's hash; defer_land = false never captures.
+    #[cfg(test)]
+    pub(crate) fn unwrap_landed(self) -> Hash {
+        match self {
+            LiveSplit::Landed(h) => h,
+            LiveSplit::Captured(_) => unreachable!("defer_land = false lands synchronously"),
+        }
+    }
+}
+
+/// The --defer-land capture's held state: the arena of buffered dedup-
+/// MISS chunk records (one contiguous byte store, arrival order) plus the
+/// pure mtail/manifest bodies. Guest-independent by construction — the
+/// miss page bytes were copied at capture and the guest mappings are
+/// dropped before this value reaches the caller. `land` finishes the
+/// checkpoint against the SAME open store (its cursor, pending envelopes
+/// and index are the ones the capture saw).
+pub struct DeferredSplit {
+    recs: SplitRecords,
+    deferred: DeferredArena,
+}
+
+impl DeferredSplit {
+    /// The capture's manifest hash — final before land (the manifest names
+    /// no store offsets).
+    pub fn mhash(&self) -> Hash {
+        self.recs.mhash
+    }
+
+    /// The land phase: one p70 append epoch (its resync repairs the cursor
+    /// and the delta over anything sibling writers appended in the
+    /// capture→land window — the stale-cursor class p70 fixed), the
+    /// buffered misses replayed through the pool's own append calls (their
+    /// dedup re-check absorbs a sibling's identical append), the
+    /// zero-chunk prime the capture skipped, the mtail + manifest records,
+    /// and the commit. A land-phase error leaves any partial appends
+    /// torn-tail-safe by the store's existing rules.
+    pub fn land(self, store: &mut MemStore) -> Result<Hash> {
+        let _epoch = store.begin_append_epoch()?;
+        replay_deferred(store, &self.deferred)?;
+        store.write_record(CHUNK_TAG, &zero_chunk_body())?;
+        store.write_record(MTAIL_TAG, &self.recs.tbody)?;
+        store.write_record(MMAN_TAG, &self.recs.mbody)?;
+        store.commit()?;
+        Ok(self.recs.mhash)
+    }
 }
 
 /// lseek(SEEK_DATA/SEEK_HOLE) with the expected non-error outcomes folded
@@ -459,6 +542,14 @@ fn split_present_pages(
 /// MISSES build a chunk body. The serial arm (hash_threads <= 1) stays the
 /// copy-per-page shape — it is the equivalence oracle the pool arm is
 /// measured against, and its per-page store round-trip is not the hot path.
+///
+/// `defer_land` (the --defer-land capture) splits the checkpoint in two:
+/// the store is mutated NOT AT ALL — the zero-chunk prime is skipped, the
+/// dedup-MISS records are buffered in memory on BOTH hashing arms (the
+/// serial arm classifies hit/miss with the read-only index probe, exactly
+/// the pool's hasher-side rule), and the mtail/manifest bodies are built
+/// pure — so the returned Captured's mhash is final and the guest can
+/// resume; DeferredSplit::land does every store write later.
 #[allow(clippy::too_many_arguments)] // the split-family signature shape
 fn split_present_pages_live(
     mem_size: u64,
@@ -469,7 +560,8 @@ fn split_present_pages_live(
     parent: Option<&Hash>,
     pages: &Arc<LivePages>,
     dirty: Option<Vec<bool>>,
-) -> Result<Hash> {
+    defer_land: bool,
+) -> Result<LiveSplit> {
     if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
         return Err(CasError::InvalidInput(format!(
             "mem file size {mem_size} is not a non-zero multiple of {PAGE_SIZE}"
@@ -500,7 +592,11 @@ fn split_present_pages_live(
     };
 
     let zero = zero_chunk_hash();
-    store.write_record(CHUNK_TAG, &zero_chunk_body())?;
+    // --defer-land: the capture mutates nothing — the prime rides the land
+    // epoch with the rest of the writes (DeferredSplit::land).
+    if !defer_land {
+        store.write_record(CHUNK_TAG, &zero_chunk_body())?;
+    }
 
     let page_count = (mem_size / PAGE_SIZE) as usize;
     let present = match dirty {
@@ -510,7 +606,21 @@ fn split_present_pages_live(
         Some(bitmap) => bitmap,
         None => pages.present_set()?,
     };
-    let walked: Vec<Hash> = if hash_threads <= 1 {
+    // The defer arena's pre-reserve estimate (the c1 residual fix): the
+    // present-page count — the dirty bitmap's set bits or mincore's
+    // residency, whichever named the set — bounds the miss volume (dedup
+    // HITs only shrink it). Computed in defer mode only.
+    let miss_est = if defer_land {
+        present.iter().filter(|p| **p).count()
+    } else {
+        0
+    };
+    let (deferred, walked): (DeferredArena, Vec<Hash>) = if hash_threads <= 1 {
+        let mut deferred = if defer_land {
+            DeferredArena::with_page_estimate(miss_est)
+        } else {
+            DeferredArena::default()
+        };
         let mut walked = vec![zero; page_count];
         for (slot, is_present) in present.iter().enumerate() {
             if !is_present {
@@ -522,35 +632,63 @@ fn split_present_pages_live(
             } else {
                 let mut body = PAGE_SIZE.to_le_bytes().to_vec();
                 body.extend_from_slice(page);
-                walked[slot] = store.write_record(CHUNK_TAG, &body)?;
-            }
-        }
-        walked
-    } else {
-        let source = Arc::clone(pages) as Arc<dyn crate::memsnap::PageSource>;
-        let ((), block_hashes) = crate::memsnap::hash_pool_live(hash_threads, store, source, |sink| {
-            let mut blk = BlockManifest {
-                name: FC_BLOCK_NAME.to_vec(),
-                used_length: mem_size,
-                page_hashes: Vec::new(),
-            };
-            sink.declare(&mut blk)?;
-            // As in the file splits: the blocks slice exists for the inline
-            // sink's in-place writes; the pool applies slots on the writer
-            // thread instead. The zero check lives in the hasher now — a
-            // zero page ships as a bare slot ref and collapses there.
-            let scratch: &mut [BlockManifest] = &mut [];
-            for (slot, is_present) in present.iter().enumerate() {
-                if *is_present {
-                    sink.page_ref(scratch, 0, slot)?;
+                if defer_land {
+                    // The serial defer arm buffers like the pool's writer:
+                    // the read-only index probe classifies (a HIT buffers
+                    // nothing, as the streaming arm appends nothing); a
+                    // duplicate MISS dedups at the land replay.
+                    let hash = object_hash(CHUNK_TAG, &body);
+                    if !store.contains(&hash) {
+                        deferred.push(hash, None, Some(&body));
+                    }
+                    walked[slot] = hash;
+                } else {
+                    walked[slot] = store.write_record(CHUNK_TAG, &body)?;
                 }
             }
-            Ok(())
-        })?;
+        }
+        (deferred, walked)
+    } else {
+        let buf = defer_land
+            .then(|| Arc::new(Mutex::new(DeferredArena::with_page_estimate(miss_est))));
+        let source = Arc::clone(pages) as Arc<dyn crate::memsnap::PageSource>;
+        let ((), block_hashes) = crate::memsnap::hash_pool_live(
+            hash_threads,
+            store,
+            source,
+            buf.as_ref().map(Arc::clone),
+            |sink| {
+                let mut blk = BlockManifest {
+                    name: FC_BLOCK_NAME.to_vec(),
+                    used_length: mem_size,
+                    page_hashes: Vec::new(),
+                };
+                sink.declare(&mut blk)?;
+                // As in the file splits: the blocks slice exists for the inline
+                // sink's in-place writes; the pool applies slots on the writer
+                // thread instead. The zero check lives in the hasher now — a
+                // zero page ships as a bare slot ref and collapses there.
+                let scratch: &mut [BlockManifest] = &mut [];
+                for (slot, is_present) in present.iter().enumerate() {
+                    if *is_present {
+                        sink.page_ref(scratch, 0, slot)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
         if block_hashes.len() != 1 {
             return Err(corrupt("hash pool: expected exactly one firecracker block"));
         }
-        block_hashes.into_iter().next().expect("len checked")
+        let deferred = match &buf {
+            Some(buf) => std::mem::take(
+                &mut *buf
+                    .lock()
+                    .map_err(|_| corrupt("hash pool: defer-land buffer lock poisoned"))?,
+            ),
+            None => DeferredArena::default(),
+        };
+        (deferred, block_hashes.into_iter().next().expect("len checked"))
     };
 
     let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
@@ -559,7 +697,16 @@ fn split_present_pages_live(
             page_hashes[slot] = walked[slot];
         }
     }
-    commit_split(store, mem_size, vmstate, fs_root, page_hashes)
+    if defer_land {
+        Ok(LiveSplit::Captured(DeferredSplit {
+            recs: assemble_split(mem_size, vmstate, fs_root, page_hashes)?,
+            deferred,
+        }))
+    } else {
+        Ok(LiveSplit::Landed(commit_split(
+            store, mem_size, vmstate, fs_root, page_hashes,
+        )?))
+    }
 }
 
 // -- p46: the live (no-file) split — guest RAM read from the memfd itself ----
@@ -966,6 +1113,12 @@ pub(crate) fn dirty_log_present_set(
 /// content-correct — same chunks or fresher ones — and identical when
 /// the live split carries no parent (the full form): absent slots read
 /// as zero, exactly the file walk's holes.
+///
+/// `defer_land` (the --defer-land mode) returns LiveSplit::Captured
+/// instead of committing: the capture mutates the store not at all, the
+/// manifest hash is already final, and the guest mappings are dropped
+/// before this function returns — the VM can resume while the caller
+/// holds the capture; DeferredSplit::land finishes the checkpoint.
 #[allow(clippy::too_many_arguments)] // the split-family signature shape
 pub fn split_firecracker_live(
     memfd: &File,
@@ -976,7 +1129,8 @@ pub fn split_firecracker_live(
     store: &mut MemStore,
     hash_threads: usize,
     parent: Option<&Hash>,
-) -> Result<Hash> {
+    defer_land: bool,
+) -> Result<LiveSplit> {
     let tiled: u64 = regions.iter().map(|r| r.len).sum();
     if tiled != mem_size || regions.iter().any(|r| r.file_off >= mem_size) {
         return Err(CasError::InvalidInput(format!(
@@ -984,7 +1138,13 @@ pub fn split_firecracker_live(
         )));
     }
     let pages = Arc::new(LivePages::map(memfd, regions)?);
-    split_present_pages_live(mem_size, vmstate, fs_root, store, hash_threads, parent, &pages, None)
+    let out = split_present_pages_live(
+        mem_size, vmstate, fs_root, store, hash_threads, parent, &pages, None, defer_land,
+    )?;
+    // The guest mappings end with the capture: everything a Captured holds
+    // is an owned copy, so the VM is free to resume here.
+    drop(pages);
+    Ok(out)
 }
 
 /// The dirty-bitmap-contract variant of the live split: `dirty_log` is the
@@ -1007,6 +1167,10 @@ pub fn split_firecracker_live(
 /// chunk, so every structural mismatch (unknown field, wrong page size, a
 /// slot outside the tiling, a mis-sized bitmap) fails loudly, never
 /// guesses.
+///
+/// `defer_land` is the live split's two-phase form (see
+/// split_firecracker_live): capture-only, LiveSplit::Captured, mappings
+/// dropped before return.
 #[allow(clippy::too_many_arguments)] // the split-family signature shape
 pub fn split_firecracker_live_dirty(
     memfd: &File,
@@ -1018,7 +1182,8 @@ pub fn split_firecracker_live_dirty(
     hash_threads: usize,
     parent: Option<&Hash>,
     dirty_log: &[u8],
-) -> Result<Hash> {
+    defer_land: bool,
+) -> Result<LiveSplit> {
     let tiled: u64 = regions.iter().map(|r| r.len).sum();
     if tiled != mem_size || regions.iter().any(|r| r.file_off >= mem_size) {
         return Err(CasError::InvalidInput(format!(
@@ -1027,7 +1192,7 @@ pub fn split_firecracker_live_dirty(
     }
     let present = dirty_log_present_set(dirty_log, regions, mem_size)?;
     let pages = Arc::new(LivePages::map(memfd, regions)?);
-    split_present_pages_live(
+    let out = split_present_pages_live(
         mem_size,
         vmstate,
         fs_root,
@@ -1036,7 +1201,12 @@ pub fn split_firecracker_live_dirty(
         parent,
         &pages,
         Some(present),
-    )
+        defer_land,
+    )?;
+    // As in split_firecracker_live: the guest mappings end with the
+    // capture; a Captured holds only owned copies.
+    drop(pages);
+    Ok(out)
 }
 
 /// Regenerate a mem file from a Firecracker manifest: `set_len` to the
@@ -1282,8 +1452,10 @@ mod live_split_tests {
             &mut mem,
             threads,
             parent,
+            false,
         )
         .expect("live split")
+        .unwrap_landed()
     }
 
     /// The headline equivalence: the live (memfd) split and the file split
@@ -1388,7 +1560,7 @@ mod live_split_tests {
         let short = vec![LiveRegion { file_off: 0, len: 8 * PAGE_SIZE }];
         assert!(
             split_firecracker_live(
-                &memfd, &short, pages * PAGE_SIZE, VMSTATE, fs_root(), &mut mem, 1, None
+                &memfd, &short, pages * PAGE_SIZE, VMSTATE, fs_root(), &mut mem, 1, None, false
             )
             .is_err(),
             "regions not tiling mem_size must fail"
@@ -1405,7 +1577,8 @@ mod live_split_tests {
                 fs_root(),
                 &mut mem2,
                 1,
-                Some(&bogus)
+                Some(&bogus),
+                false
             )
             .is_err(),
             "absent parent must fail"
@@ -1448,8 +1621,10 @@ mod live_split_tests {
                 &mut mem,
                 width,
                 None,
+                false,
             )
-            .expect("live split");
+            .expect("live split")
+            .unwrap_landed();
             match first {
                 None => first = Some(h),
                 Some(f) => assert_eq!(h, f, "width {width}: manifest must be byte-identical"),
@@ -1493,6 +1668,165 @@ mod live_split_tests {
                 .fill(*fill);
         }
         assert_eq!(joined.len(), expect.len());
+        assert_eq!(joined, expect, "joined file must equal the memfd's bytes");
+    }
+
+    /// --defer-land: the capture mutates the store NOT AT ALL (mem_len
+    /// frozen) yet its mhash is already the synchronous split's final
+    /// hash; land then replays into the SAME open store and the landed
+    /// manifest reads back byte-intact — on both hashing arms (the serial
+    /// arm buffers too).
+    #[test]
+    fn defer_land_capture_lands_the_same_manifest() {
+        let pages = 64u64;
+        // slots on both sides of the region boundary (3/4 of 64 = 48)
+        let writes: Vec<(u64, u8)> =
+            vec![(0, 0x11), (5, 0x55), (47, 0x77), (48, 0x88), (63, 0xEE), (20, 0xD4)];
+        let memfd = fc_memfd(pages, &writes, &[]);
+        for threads in [1usize, 4] {
+            // the synchronous oracle, its own store
+            let d1 = tempfile::tempdir().expect("tempdir");
+            init_store(d1.path());
+            let mut mem = MemStore::open(d1.path()).expect("open");
+            let h_sync = split_firecracker_live(
+                &memfd,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                threads,
+                None,
+                false,
+            )
+            .expect("sync split")
+            .unwrap_landed();
+
+            let d2 = tempfile::tempdir().expect("tempdir");
+            init_store(d2.path());
+            let mut mem2 = MemStore::open(d2.path()).expect("open");
+            let before = mem2.mem_len();
+            let capture = match split_firecracker_live(
+                &memfd,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem2,
+                threads,
+                None,
+                true,
+            )
+            .expect("deferred capture")
+            {
+                LiveSplit::Captured(c) => c,
+                LiveSplit::Landed(_) => panic!("defer_land = true must capture"),
+            };
+            assert_eq!(
+                capture.mhash(),
+                h_sync,
+                "threads {threads}: the captured mhash is final before land"
+            );
+            assert_eq!(
+                mem2.mem_len(),
+                before,
+                "threads {threads}: the capture must not grow mem.pack"
+            );
+            let h_landed = capture.land(&mut mem2).expect("land");
+            assert_eq!(h_landed, h_sync, "threads {threads}: land returns the capture's mhash");
+            // and the landed store reads the snapshot back byte-intact
+            let out = std::fs::File::create(d2.path().join("joined.mem")).expect("create joined");
+            join_firecracker(&mem2, &h_landed, &out).expect("join");
+            let joined = std::fs::read(d2.path().join("joined.mem")).expect("read joined");
+            let mut expect = vec![0u8; (pages * PAGE_SIZE) as usize];
+            for (slot, fill) in &writes {
+                expect[(slot * PAGE_SIZE) as usize..][..PAGE_SIZE as usize].fill(*fill);
+            }
+            assert_eq!(joined, expect, "threads {threads}: joined file must equal the memfd's bytes");
+        }
+    }
+
+    /// The capture→land window's sibling-writer case (the fanout shape
+    /// p70's append epoch exists for): a second writer lands one of the
+    /// capture's MISS chunks — plus an unrelated record that shifts the
+    /// file end — between capture and land. Land must resync past the
+    /// sibling's records, its dedup re-check must NOT double-append the
+    /// shared chunk, and the sibling's bytes must survive intact.
+    #[test]
+    fn defer_land_replay_dedups_a_sibling_append() {
+        let pages = 64u64;
+        let writes: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE)];
+        let memfd = fc_memfd(pages, &writes, &[]);
+        let capture = |dir: &std::path::Path| {
+            let mut mem = MemStore::open(dir).expect("open");
+            let c = match split_firecracker_live(
+                &memfd,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                4,
+                None,
+                true,
+            )
+            .expect("deferred capture")
+            {
+                LiveSplit::Captured(c) => c,
+                LiveSplit::Landed(_) => panic!("defer_land = true must capture"),
+            };
+            (mem, c)
+        };
+        // dir_a sees a sibling write in the window; dir_b is the no-sibling
+        // reference run of the same content.
+        let dir_a = tempfile::tempdir().expect("tempdir");
+        init_store(dir_a.path());
+        let (mut mem_a, cap_a) = capture(dir_a.path());
+        let dir_b = tempfile::tempdir().expect("tempdir");
+        init_store(dir_b.path());
+        let (mut mem_b, cap_b) = capture(dir_b.path());
+        assert_eq!(cap_a.mhash(), cap_b.mhash(), "same content, one capture hash");
+
+        // The sibling: a second handle on dir_a's store appends the
+        // capture's 0x55 chunk (a buffered MISS) and an unrelated record,
+        // and commits — moving mem.pack's end past our stale cursor.
+        let mut body55 = PAGE_SIZE.to_le_bytes().to_vec();
+        body55.extend_from_slice(&[0x55u8; PAGE_SIZE as usize]);
+        let mut sibling = MemStore::open(dir_a.path()).expect("sibling open");
+        let h55 = sibling.write_record(CHUNK_TAG, &body55).expect("sibling chunk");
+        let unrel_before = sibling.mem_len();
+        let h_unrel = sibling
+            .write_record(CHUNK_TAG, b"sibling-unrelated")
+            .expect("sibling unrelated");
+        let unrel_size = sibling.mem_len() - unrel_before;
+        sibling.commit().expect("sibling commit");
+        drop(sibling);
+
+        let h_a = cap_a.land(&mut mem_a).expect("land with sibling");
+        let h_b = cap_b.land(&mut mem_b).expect("land reference");
+        assert_eq!(h_a, h_b, "the sibling's identical chunk does not change the manifest");
+        assert_eq!(
+            mem_a.mem_len(),
+            mem_b.mem_len() + unrel_size,
+            "land must resync past the sibling's records and not double-append the shared chunk"
+        );
+        // The on-disk state is consistent for a fresh reader: the sibling's
+        // records (their envelopes harvested at the epoch resync) and the
+        // landed snapshot alike.
+        let check = MemStore::open(dir_a.path()).expect("reopen");
+        assert_eq!(check.read_record(CHUNK_TAG, &h55).expect("h55"), body55);
+        assert_eq!(
+            check.read_record(CHUNK_TAG, &h_unrel).expect("unrelated"),
+            b"sibling-unrelated",
+            "the sibling's record must survive our land intact"
+        );
+        let out = std::fs::File::create(dir_a.path().join("joined.mem")).expect("create joined");
+        join_firecracker(&check, &h_a, &out).expect("join");
+        let joined = std::fs::read(dir_a.path().join("joined.mem")).expect("read joined");
+        let mut expect = vec![0u8; (pages * PAGE_SIZE) as usize];
+        for (slot, fill) in &writes {
+            expect[(slot * PAGE_SIZE) as usize..][..PAGE_SIZE as usize].fill(*fill);
+        }
         assert_eq!(joined, expect, "joined file must equal the memfd's bytes");
     }
 }
@@ -1632,8 +1966,10 @@ mod dirty_log_tests {
                 &mut mem,
                 1,
                 None,
+                false,
             )
             .expect("parent full split")
+            .unwrap_landed()
         };
 
         // The dirt: pages 0 (re-dirtied, novel content), 20 (novel over a
@@ -1673,8 +2009,10 @@ mod dirty_log_tests {
             1,
             Some(&parent),
             &body,
+            false,
         )
-        .expect("dirty split");
+        .expect("dirty split")
+        .unwrap_landed();
 
         // the mincore oracle: the same dirt pages are the only PRESENT ones
         // — a memfd written at exactly those slots, everything else never
@@ -1692,8 +2030,10 @@ mod dirty_log_tests {
             &mut mem,
             1,
             Some(&parent),
+            false,
         )
-        .expect("mincore oracle split");
+        .expect("mincore oracle split")
+        .unwrap_landed();
 
         assert_eq!(h_dirty, h_oracle, "the contract split must be byte-identical to the mincore split restricted to the same subset");
 
@@ -1709,8 +2049,10 @@ mod dirty_log_tests {
             4,
             Some(&parent),
             &body,
+            false,
         )
-        .expect("dirty split, pool width 4");
+        .expect("dirty split, pool width 4")
+        .unwrap_landed();
         assert_eq!(h_pool, h_dirty, "hash-pool width must not change the manifest");
     }
 

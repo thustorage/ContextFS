@@ -1,9 +1,9 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through p63 (2026-08-23). The p56–p62 capture arc closed with the armed-bundle flip LANDED — `AGENTVFS_FC_LIVE` + lazy_build + capture_dir are the block-arm defaults (p57's `AGENTVFS_FC_ASYNC_HARVEST` stays opt-in), certified ×2 zero-env (gate24 STAMPED #8; the p53/p58 veto CLOSED on evidence); p63 falsified the residual-drain hazard and folded the 1 Hz sampler into the gate24 driver. Per-phase outcomes live in the Research Sequence / Decision Gates below and in baselines-config §4 (capture-arc evidence §4ag–§4as; gate24 STAMPED #4–#8); open items are in “What Remains Open” (p60c async copy-back shelved pending owner sign-off).
-- Branch baseline: `explore` at `4f0ff56`
-- Original: revision 4 (2026-08-01), superseding revisions 1–3; first condensed revision 2026-08-16; full text of both in git history; second condensed revision 2026-08-19; third condensation 2026-08-23 (Status bullet, resolved-history, and the Expected Progression ledger folded to pointers — full text in git history)
-- Keeps decisions, results, and open items; evidence chains and per-phase detail in `docs/superpowers/specs/` (one dated spec per phase through Phase 27) and gate scripts in `scripts/`. Phases 28–38 were lean (no spec) — this file is their design record.
+- Status: research sequence complete through p71 (2026-08-28). The p56–p63 capture arc closed with the armed-bundle flip LANDED (block-arm defaults: `AGENTVFS_FC_LIVE` + lazy_build + capture_dir; p57's `AGENTVFS_FC_ASYNC_HARVEST` opt-in; gate24 STAMPED #8; the p53/p58 veto CLOSED on evidence; p63 falsified the residual-drain hazard). The p64–p71 latency/store-scaling arc then closed the checkpoint side: the KVM dirty-page contract is the fs-arm default (LOG_SHMFD-union restore-sound); the index stack is two-tier .idx tables + heads-only snap (p65–p68); meta.log gets operator compaction (p69); sibling mem-writers ride the append epoch (p70); and the fs-arm checkpoint's store-mutation half lands post-resume (p71 async land, default-on — gate v26 reset checkpoints below agentenv). The agent-state matrix record: v25 full-matrix re-baseline (8 instances × 3 arms; storage law 3.0× marginal for agentvfs; head-to-head 17/40); v26 (p71) flips the subset to 5/6 checkpoint rows for agentvfs. Per-phase outcomes live in the Research Sequence / Decision Gates below and in baselines-config §4 (evidence §4ag–§4bd; matrix gates §3b–§3e); open items are in “What Remains Open” (p60c async copy-back shelved pending owner sign-off).
+- Branch baseline: `explore` at `0c5d218`
+- Original: revision 4 (2026-08-01), superseding revisions 1–3; condensed revisions 2026-08-16, 2026-08-19, 2026-08-23 (Status bullet, resolved-history, and the Expected Progression ledger folded to pointers), 2026-08-28 (status through p71; the p64–p71 arc added; Phase 39/40 entries and the negative-dentry saga condensed — full text of every prior form in git history)
+- Keeps decisions, results, and open items; evidence chains and per-phase detail in `docs/superpowers/specs/` (dated specs through Phase 27, plus the Phase 24/42/56 dated specs) and gate scripts in `scripts/`. Phases 28+ were lean (no spec) — this file and baselines-config §4 are their design record.
 
 ## Decision
 
@@ -89,7 +89,7 @@ Neither track could drop sandbox fork; the gate decided which *cost* to pay — 
 
 ## Research Sequence
 
-All 38 phases complete. Final house counts: cargo 434/434, clippy clean, gate9d r4 pin 434. §-references point into `benchmarks/agent-state/baselines-config.md`.
+All phases complete through p71. Phases 0–40 below; p56–p71 in the arc sections that follow the gate ledger. House counts at p71: cargo 543/543, clippy clean, gate9d r4 pin 543. §-references point into `benchmarks/agent-state/baselines-config.md`.
 
 ### Foundation (Phases 0–12, 2026-07-28 → 2026-08-05)
 
@@ -500,106 +500,8 @@ design record.
   CLOSED by Phase 39 the next day (shrink-window collapse + flush
   reconstruction; the same probe named a second, wholesale-resurrection
   class — the structural residual recorded there).
-- **Phase 39 — stale-write shrink window; the rewound-log NUL hole closed;
-  gate9d d4 clean legs aligned** (2026-08-19, lean): the p40 spike
-  (`scripts/spike/p40-stale-write-hole.sh` + `p40probe.c`, three ticker
-  shapes) reproduced the Phase-38-recorded hole and named the delivery
-  mechanism — on a WRITEBACK_CACHE mount the guest flushes dirty pages
-  WHOLE. Per-tick writers (bash `>>`, the dig's production log shape, and
-  open+`lseek(SEEK_END)` alike) invalidate the page at each open (no
-  KEEP_CACHE), land the tick at the STALE cached i_size in a fresh page,
-  flush `(offset 0, len = stale i_size)`: payload = rewound prefix + ZERO
-  RUN (the page's sparse middle) + new ticks — the hole lands INSIDE the
-  payload, no past-end offset to collapse (WTRACE on the daemon's write
-  path, out/p40-bashdiag-6: every tick = `off=0, size=stale_i_size`). A
-  kept-open fd (no per-tick open → no invalidation) flushes its full
-  STALE page instead: all pre-rollback content silently RESURRECTS over
-  the rewound tree — rollback defeated, not holed (fpos witness: seed +
-  all 41 ticks survive both swaps; fs-arm-side unfixable without a notify
-  channel — guest dirty pages are unreachable — the block arm's
-  guest-side apply is the structural answer). Fix, TWO arms behind the
-  per-node shrink window (`swap_rebuild` snapshots live regular-file
-  sizes pre-rebuild; armed on every shrink): (a) past-end collapse — a
-  write offset beyond the staged end derives from pre-swap guest state,
-  never sparse intent (the direct-write path; generalizes the O_APPEND
-  collapse); (b) stale-view flush reconstruction — a full-file flush
-  whose first rewound-size bytes match the stage's rewound prefix
-  (lineage check, 64 KiB cap) is a stale VIEW: strip the zero run, land
-  the nonzero suffix contiguously; idempotent (the guest's view only
-  grows), all-zero suffix dropped free (zeros are a hole's content),
-  prefix-mismatch stays positional, the fpos class untouched (its suffix
-  starts nonzero AT the prefix — nothing to strip). Inside-length writes
-  stay positional (the writeback idempotency contract). **The window
-  closes ONLY on its backstop deadline (2× max(entry, attr) + 250 ms —
-  sized past the guest's worst-case revalidation at entry_timeout + one
-  use interval, ~1.5 s on the 0.5 s dig ticker; slower writers are the
-  envelope's recorded outer edge) — never on evidence: an earlier
-  evidence-close design (LOOKUP/GETATTR reply = revalidated) was REFUTED
-  by the dig's tagged trace (WEVICT via=getattr — the driver's own
-  post-GO stat — fired, the ticker's next write still arrived at the
-  stale offset; a reply reaching the guest is not proof the guest applied
-  it).** Recorded ambiguity price: a DELIBERATE rewrite carrying real
-  zeros past the prefix of a just-shrunk file inside the window gets them
-  stripped (Gate-5-envelope class — bounded, named). **The read side,
-  separated by the dig (out/p40-nuldiag-dig + a WTRACE daemon build): at
-  the rollback instant the guest's i_size is still STALE and the kernel
-  zero-pads reads up to it — a transient NUL VIEW (the Gate-5 staleness
-  envelope, read side), never a daemon-side hole: st_size 65 → 8 (the
-  reconstructed size) a second later; the ticker's own post-revalidation
-  flushes small and contiguous. The dig's tickers self-heal two ways — a
-  busy guest drains the log's node pre-swap (rewound=None on the trace:
-  the post-swap re-LOOKUP re-mints at the true size); a surviving node
-  arms the window, the reconstruction carries it (the spike's quiet-guest
-  case). The dig probe's byte scan therefore CONVERGES past the attr
-  window (the atomicity probe's 1.2 s re-check shape): only persistent
-  NULs are failures.** Measured: pre-fix demos ×2 (seek log's first NUL
-  EXACTLY at the rewound end: 118 B = 5 B seed + 71 NUL + 14 post-swap
-  ticks; bash log "0\n" + zeros + ticks); post-fix p40 3/3 PASS — seek
-  AND bash byte-contiguous across two swaps, the fpos boundary pinned;
-  unit cells ×7 (both arms, expiry, per-file precision, all-zero/real
-  suffix, prefix-mismatch — 444/444 + clippy); fs-arm in-place reset digs
-  ×3 26/26, tickers 18/18 with the driver's NEW convergence-checked byte
-  scan (its un-converged first form fired on the transient view — probe
-  gap closed, calibration corrected); block-arm regression dig 26/26.
-  gate9d rider: the d4_*_unset clean legs on kernel 7.0 (the guest's
-  uffd-served first touch wins the populate race) aligned to the FINDING
-  contract — recorded, not forced; 2× 43/43 incl. the FC finding-clean
-  leg observed passing in situ (the QEMU clean leg stays rare; its branch
-  is the same shape).
-- **Phase 40 — open-fd witness: the rollback verb NAMES the resurrection
-  vectors** (2026-08-19, lean): the Phase 39 residual has no honest
-  fs-arm-side FIX — no notify channel exists, writeback-off narrows
-  without closing (MAP_SHARED still leaks), guest drain is the block
-  arm's shape, and stale-write fencing needs the guest's dirty set
-  (fs-arm-invisible) — but the RISK SET is enumerable, so the silent
-  defeat becomes a loud one. `rollback_with_delta` now walks the
-  post-swap handle table under the same control hold and returns
-  `delta.open_rewound`: every file with a WRITABLE handle riding the swap
-  (path, daemon fds, `rewound` flag — set when the file is itself in the
-  delta, i.e. the re-flush lands over REWOUND content); plain
-  `rollback`/`branch_select` clear it. Two miscalibrations, both caught
-  by spike-first evidence: (1) intersecting with the delta missed the
-  fpos boundary class ENTIRELY — its ticks are guest-dirty, never staged,
-  so the file is NOT in the delta, exactly why it resurrects (live trace,
-  AGENTVFS_DEBUG_WITNESS: the handle table held h=8 writable
-  /p40/fpos.log, `hit=false`, against `changed={seek,bash}`); (2)
-  asserting seek.log in the witness misread the guest's open pattern —
-  the seek ticker is per-tick open/close, its fd legitimately absent at
-  the rollback instant (~0.2% mid-tick coincidence, reported not gated).
-  Final shape: ALL writable handles, `rewound`-flagged; read-only
-  excluded. Measured: unit cells ×2 (writable/read-only/unchanged/
-  release/clear matrix + the p40 subdir-append shape); p40 spike PASS —
-  both rollbacks name `/p40/fpos.log fds=[8] rewound=false`, correctly
-  omit seek.log; seek+bash byte-contiguous across both swaps. The witness
-  enumerates RISK; the guest's dirty content stays invisible; the block
-  arm's guest-side apply remains the structural answer for stateful
-  files. The dig flow carries it too (2026-08-19):
-  `adapters_fc._rollback_inplace` records `open_rewound`/`open_rewound_n`
-  into `verbs-detail.jsonl` (host-side, no fixture re-bake); the
-  fs-inplace validation dig passed 26/26, rc-unexpected 0, all three
-  rollbacks witnessing n=0 — empty is the CORRECT evidence for the dig's
-  per-tick open/close tickers (the p40 seek/bash class); the channel
-  proven by the p40 spike's non-empty case.
+- **Phase 39 — stale-write shrink window; the rewound-log NUL hole closed** (2026-08-19, lean): the p40 spike (`scripts/spike/p40-stale-write-hole.sh` + `p40probe.c`, three ticker shapes) named the delivery mechanism — on a WRITEBACK_CACHE mount the guest flushes dirty pages WHOLE: per-tick writers invalidate the page at each open (no KEEP_CACHE), land the tick at the STALE cached i_size in a fresh page, flush `(offset 0, len = stale i_size)` — the hole lands INSIDE the payload, no past-end offset to collapse; a kept-open fd instead flushes its full STALE page, resurrecting all pre-rollback content over the rewound tree — rollback defeated, not holed (fpos witness; fs-arm-side unfixable without a notify channel — guest dirty pages are unreachable — the block arm's guest-side apply is the structural answer). Fix, two arms behind the per-node shrink window (`swap_rebuild` snapshots live regular-file sizes pre-rebuild; armed on every shrink): (a) past-end collapse; (b) stale-view flush reconstruction (lineage-checked prefix match, 64 KiB cap, idempotent; prefix-mismatch stays positional; inside-length writes stay positional). **The window closes ONLY on its backstop deadline (2× max(entry, attr) + 250 ms) — never on evidence:** the evidence-close design was REFUTED by the dig's tagged trace (a reply reaching the guest is not proof the guest applied it). Recorded ambiguity price: deliberate real zeros past the prefix of a just-shrunk file inside the window get stripped (Gate-5-envelope class, bounded, named). The read side is a transient NUL VIEW (the envelope, read side), never a daemon hole — the dig probe's byte scan CONVERGES past the attr window, only persistent NULs are failures. Measured: pre-fix demos ×2 (first NUL exactly at the rewound end); post-fix p40 3/3 PASS — seek AND bash byte-contiguous across two swaps, the fpos boundary pinned; unit cells ×7; fs-arm in-place digs ×3 26/26 with the convergence-checked scan; block-arm regression dig 26/26. gate9d rider: the d4_*_unset clean legs on kernel 7.0 (the guest's uffd-served first touch wins the populate race) aligned to the FINDING contract — recorded, not forced. (Full mechanism trace + WTRACE/WEVICT evidence: pre-condensation text in git history.)
+- **Phase 40 — open-fd witness: the rollback verb NAMES the resurrection vectors** (2026-08-19, lean): the Phase 39 residual has no honest fs-arm-side FIX (no notify channel exists, writeback-off narrows without closing, guest drain is the block arm's shape, stale-write fencing needs the guest's dirty set — fs-arm-invisible), but the RISK SET is enumerable, so the silent defeat becomes a loud one. `rollback_with_delta` walks the post-swap handle table under the same control hold and returns `delta.open_rewound`: every file with a WRITABLE handle riding the swap (path, daemon fds, `rewound` flag); plain `rollback`/`branch_select` clear it. Two spike-caught miscalibrations: intersecting with the delta missed the fpos class ENTIRELY (its ticks are guest-dirty, never staged, so the file is not in the delta — exactly why it resurrects); asserting seek.log misread the guest's per-tick open/close pattern. Final shape: ALL writable handles, `rewound`-flagged. Measured: unit cells ×2; p40 spike PASS — both rollbacks name `/p40/fpos.log fds=[8] rewound=false`, correctly omit seek.log. The dig flow records `open_rewound_n` into verbs-detail.jsonl (26/26, n=0 — the CORRECT evidence for per-tick open/close tickers; the channel proven by the p40 non-empty case). The witness enumerates RISK; the guest's dirty content stays invisible; the block arm's guest-side apply remains the structural answer for stateful files (closed production-side there by Phases 42–44, §4ac).
 
 ## Decision Gates — Results
 
@@ -818,72 +720,7 @@ parse path; the control channel authenticates and enforces branch isolation.
   (seccomp/namespaces, parser fuzzing) declared, not gated — the overlaybd
   survey's attack-surface rider (Kata #12203 page-accounting bypass) adds
   weight.
-- **Recorded residual (Phase 39)**: fs-arm in-place rollback guest-state
-  resurrection: a kept-open fd's (or mmap's) dirty pages re-flush wholesale
-  from offset 0 over the rewound tree (WRITEBACK_CACHE negotiated on this
-  mount; virtio-fs has no notify channel) — unflushed pre-rollback content
-  silently RETURNS; the rollback is defeated, not holed. The complementary
-  rewound-log NUL-hole CLASS is closed (Phase 39 shrink window: past-end
-  collapse + stale-view flush reconstruction); this class is what the window
-  cannot reach — guest dirty pages are fs-arm-invisible (the block arm's
-  guest-side
-  apply is the structural answer; p40's fpos witness pins the boundary).
-  **Phase 40: the vectors are now NAMED — the rollback verb's
-  `delta.open_rewound` lists every file with a WRITABLE handle riding the
-  swap (path, daemon fds, `rewound` flag); the caller can restart the
-  workload or pick the block arm — a witness, not a fix.** **Phase 42
-  (2026-08-19): the class is CLOSED spike-side on the block arm** —
-  guest-side drain (spec
-  `docs/superpowers/specs/2026-08-19-agentvfs-phase42-block-drain-design.md`):
-  stop-first quiesce (two-pass SIGSTOP sweep, all-T wait, dead-man watchdog)
-  BEFORE the FIFREEZE — empties the thaw→apply release window by construction
-  — then replacement apply (mkstemp→metadata→rename per File op: kept-open
-  fds and MAP_SHARED mmaps orphan onto a dead inode, dirty pages flushing
-  nowhere visible). p42 spike (`scripts/spike/p42-block-drain.sh` +
-  `p42probe.c` + `rbdrain-apply.c`): 3/3 `P42_VERDICT[fixed]` PASS — fpos+mmap
-  byte-exactly the rewound content across BOTH rollbacks; bash rewound and
-  growing; tickers alive; `open_rewound == []` on both verb responses; RBDRAIN
-  `viol=0 ∧ held=orphaned+closed shared=0`; stop 0–20 ms / apply 2–4 ms;
-  rollback windows 225–426 ms inside the 279–407 ms pre-drain band — plus 1/1
-  `P42_VERDICT[off]` PASS-DEMO: the pre-drain residual reproduces
-  deterministically (fpos NUL-holed at exactly the rewound end,
-  `first_nul_off=5`; the mmap ticker's current record resurrected over the
-  rewound ring, `firstdiff=10`) — the closure-honesty A/B. Production wiring
-  LANDED 2026-08-19 (Phase 43, `benchmarks/agent-state/`): `rbapply --drain`
-  (holder sweep + replace-apply + orphan verification + RBDRAIN line); driver
-  stop-first sequencing (two-pass sweep, all-T wait, /dev/shm watchdog,
-  thaw→apply→CONT, `asrbdrain=0` opt-out); adapter gates A/B
-  (`open_rewound==[]` + `viol=0 ∧ held=orphaned+closed`, drain fields into
-  verbs-detail.jsonl); default-ON on the block arm, `AGENTVFS_FC_RBDRAIN=0`
-  opts out; zero `src/` diff. 14/14 rbapply_test cells; block reset digs ×3
-  26/26 drain-ON (rollback walls 280–371 ms inside the 279–407 ms pre-drain
-  band; drain cost stop
-  1–3 ms + apply 6–19 ms at dig scale; `open_rewound_n=0` every rollback;
-  dead_slots=0); fs-arm dig 26/26 unchanged; drain-OFF control 26/26. Honest
-  note: `held=0` at the dig's quiescent verb points (gate B binds 0=0; the
-  p42 spike is the standing held≥2 class evidence). Phase 44 LANDED
-  2026-08-20: gate24 re-baselined drain-ON — PASS 6/6 ×2 (`gate24-p44-drain-v2`
-  + `-v3` verification); budgets pre-frozen 450/600 ms against Phase 43's
-  dedicated-dig walls; the verify run FAILED honestly (`C46_DRAIN_FAIL`
-  med=494 max=623); attribution: the tail harvest's sparse `copy_ms` under
-  back-to-back cell I/O (205–233 ms in-gate vs 9–52 dedicated; the pre-drain
-  in-gate distribution 296–820 ms proves the swing pre-exists — not a drain
-  cost); budgets re-frozen 650/900, failed run stamped in gate header +
-  baselines-config — never retconned. p42 promoted into the standing spike
-  battery
-  alongside p40/p41 (baselines-config §4ac); cargo 446/446 + clippy (CI
-  shape) green; `-p agentvfs --all-targets` carries 63 PRE-EXISTING
-  test-target lints, ungated by CI, recorded not fixed; zero `src/` diff.
-  **The class is CLOSED production-side on the block arm** (drain default ON;
-  `AGENTVFS_FC_RBDRAIN=0` / `asrbdrain=0` is the continuity-control arm); the
-  fs arm keeps the witness with its recorded advice. Formerly recorded here,
-  **resolved 2026-08-19** (full text dropped in the 2026-08-23 condensation —
-  git history holds it): (1) gate4 row-5's unlogged-completed-checkpoint race —
-  a check miscalibration, not a daemon bug; row 5 now asserts the contract via
-  `tree_extends` (validated 2× 6/6 + four-case standalone). (2) the p32 spike's
-  vanishing ticker — an FC pause/resume guest-timekeeping over-sleep anomaly
-  (zero fs involvement, NOT the product; the p41 isolation ladder went 29/29
-  CLEAN); absorbed spike-side by the p32 poll window; mechanism open.
+- **Recorded residual (Phase 39) — CLOSED production-side on the block arm (Phases 42–44, 2026-08-19/20):** fs-arm in-place rollback guest-state resurrection — a kept-open fd's (or mmap's) dirty pages re-flush wholesale from offset 0 over the rewound tree (WRITEBACK_CACHE negotiated; virtio-fs has no notify channel): unflushed pre-rollback content silently RETURNS; the rollback is defeated, not holed (the complementary rewound-log NUL-hole class closed in Phase 39; p40's fpos witness pins the boundary). Fs-arm-side unfixable — guest dirty pages are fs-arm-invisible; Phase 40 made it a WITNESS (`delta.open_rewound` names every writable handle riding the swap; the caller restarts the workload or picks the block arm). The block arm's structural answer: guest-side drain (spec `docs/superpowers/specs/2026-08-19-agentvfs-phase42-block-drain-design.md`) — stop-first quiesce (two-pass SIGSTOP sweep, all-T wait, dead-man watchdog) BEFORE the FIFREEZE, then replacement apply (mkstemp→metadata→rename per File op: kept-open fds and MAP_SHARED mmaps orphan onto a dead inode; nlink>1 falls back to in-place + `shared` count). p42 spike 3/3 `P42_VERDICT[fixed]` + 1/1 `P42_VERDICT[off]` PASS-DEMO (the pre-drain residual reproduces deterministically — the closure-honesty A/B); Phase 43 production wiring (`rbapply --drain`, driver stop-first sequencing, adapter gates A/B — `open_rewound==[]` + `viol=0 ∧ held=orphaned+closed` — default-ON on the block arm, `AGENTVFS_FC_RBDRAIN=0`/`asrbdrain=0` opt out; drain cost stop 1–3 ms + apply 6–19 ms; the p42 spike is the standing held≥2 evidence); Phase 44 gate24 re-baselined drain-ON — budgets re-frozen 650/900 after an honest fail (`C46_DRAIN_FAIL` — the tail harvest's sparse copy under in-gate I/O, a pre-existing swing, not a drain cost), stamped never retconned. p42 stands in the spike battery alongside p40/p41 (§4ac); zero `src/` diff. **The fs arm keeps the witness with its recorded advice.** Resolved earlier (2026-08-19, full text in git history): (1) gate4 row-5's unlogged-completed-checkpoint race — a check miscalibration, not a daemon bug; row 5 asserts the contract via `tree_extends`. (2) the p32 spike's vanishing ticker — an FC pause/resume guest-timekeeping over-sleep anomaly (zero fs involvement; the p41 isolation ladder went 29/29 CLEAN); mechanism open.
 - **Recorded flake (2026-08-19)**: one unidentified `cargo test -p agentvfs`
   unit-test failure (fail-fast truncated the aggregate at 238; failing
   binary's output not preserved). 12 subsequent `--no-fail-fast` rounds green
@@ -941,6 +778,11 @@ parse path; the control channel authenticates and enforces branch isolation.
   - Compact merged index (overlaybd production evidence ~16 B/record, <300 KB
     for >50 GB images) — spec input only; feeds roadmap L0.2's open fork
     (CAS-format spill vs separate on-disk structure).
+  - Fork-replay squeeze (the §4az 3–9% child-replay overhead) — MEASURED OUT
+    2026-08-28 (§4bd): hugepages neutral on the heavy fanout cells (f2 walls
+    and per-child heavy-step durations identical; §4c concurs); prefetch
+    already ships on the serve path; the "readahead 32→128" candidate has no
+    in-tree referent.
 
 ## External Technique Survey — overlaybd (2026-08-15)
 
@@ -990,95 +832,7 @@ verification LANDED 2026-08-19 (crate: vendored fuse-backend-rs 0.14.0,
 `src/vendor/rust-vmm/fuse-backend-rs`; kernel: v6.17 fs/fuse/dir.c, shared
 byte-identical by virtio-fs):
 
-1. **Negative dentry caching — LANDED and default-on (owner call
-   2026-08-19).** Before: `lookup` replied bare `Err(ENOENT)`
-   (vfs.rs:6127) — uncached (the kernel's fuse_lookup calls
-   fuse_invalidate_entry_cache on error replies → every re-lookup of a
-   missing name re-issues FUSE_LOOKUP; the 2023 `negative_dentry_timeout`
-   mount-option series never merged, so the daemon reply shape is the only
-   route). Fix, config-grade: reply `Ok(Entry{inode:0, entry_timeout})`;
-   the vendored crate passes nodeid 0 + entry_valid through untouched at
-   every layer (sync/async dispatch, EntryOut conversion, the Vfs
-   router's "Do not hash negative dentry" branch), and the kernel caches
-   the negative dentry for entry_valid (fuse_change_entry_timeout;
-   revalidate sends nothing while the timeout holds). Coherence: inherit
-   the existing 1 s entry_timeout knob — the Gate-5 envelope covers a
-   wrongly-cached negative exactly like other stale reads. Prerequisite
-   LANDED 2026-08-19: the census had no errno dimension; three count-only
-   stage gauges added (`lookup.enoent_miss` / `lookup.enoent_probe` /
-   `getattr.enoent_probe`; hooks vfs.rs:6134/6159/6166/6216) on the
-   existing stages channel — `census_join.py --stages` prints them, zero
-   format change; getattr-ENOENT ≈ probes only (real misses are ESTALE),
-   so the bar keys on lookup. 434/434 + clippy. **First census dig LANDED
-   2026-08-19 (out/p39-enoent-count-1, fsdig8 linear, plain config,
-   rc/oracle green):** ENOENT is **87.0% of exec-phase lookups**
-   (35,311/40,578) — pytest step 88.3% (34,164/38,704), loop step 92.7%,
-   verb windows 33.7%; probes 0 everywhere; lookup total within +0.15% of
-   the p16 landmark (run-to-run noise). The §4l bound does NOT cover this
-   class: TTL arms extended POSITIVE caching only — bare-ENOENT replies
-   stayed uncacheable at every TTL, negatives never in the refuted
-   re-access budget. Unknown the A/B prices: what share of the ~34k
-   pytest-step misses repeat the same (parent,name) within the 1 s
-   window. **A/B LANDED 2026-08-19 (out/p39-negcache-on-1 vs
-   p39-enoent-count-1, same fsdig8 linear dig, plain config, n=1/arm,
-   rc/oracle green):** the knob (`AGENTVFS_NEG_ENTRY_CACHE` — reply shape
-   only; the timeout still follows entry_timeout config, so
-   FUSE_TIMEOUT=0 stays uncached) cut exec-phase lookups 40,578 → 16,747
-   (**−58.7%**; pytest step 38,704 → 15,490, −60.0%) — **68.9% of genuine
-   misses stopped reaching the daemon** (35,311 → 10,983); whole-run
-   lookup 44,802 → 20,417 (−54.4%). Walls flat inside the §4f band (dig
-   73.0 → 72.9 s; pytest step 18.99 → 19.99 s) — no wall claim at n=1;
-   the op-count delta is the tight claim, op counts being
-   rep-deterministic. Reading: most ENOENT traffic is within-window
-   repeat probing (Python import/namespace/.pyc storms); absorption
-   weakest on cold-dcache steps (collect 40.8%), strongest on
-   repeated-path loops (84.6%). Probe sites stay bare-ENOENT by design
-   (a cached `.agentvfs-rbpack` negative would hide a freshly-served
-   pack mid-rollback); probe gauges 0 on both arms. Follow-ups before
-   default-on: a 3-rep dig for the wall read, a reset-shape dig
-   (rollback verbs exercise the cached-negative envelope), and the
-   positive-eviction note (positive lookups rose +9.4% — dentry LRU
-   pressure from cached negatives, n=1 can't establish). **Evidence
-   round LANDED 2026-08-19** (3×3 interleaved linear digs
-   out/p39-negcache-{off,on}-{2,3,4} + reset dig out/p39-negcache-reset-1,
-   knob ON): the op-count delta REPRODUCES tight (exec lookups −60.1%,
-   misses absorbed 69.4%, on-arm miss spread 0.7% across reps); the
-   positive-lookup rise was n=1 noise (median +0.1%). Walls EXCEED the
-   §4f band in the beneficial direction but not decisive at n=3:
-   pytest-step medians 22.65 → 18.74 s (−17.3%), dig wall 76.3 → 73.0 s;
-   within-arm trends opposite, the rep-1 pair reversed sign (one-sided
-   p≈0.10) — mechanistically plausible (~24k fewer round trips ×
-   ~100–200 µs guest-side per-op tax) but 3 more pairs or a drift check
-   would nail it. Reset dig PASS (26/26, 0 rc, 45/45 coverage, 12/12
-   tickers; the rb_pack probe carve-out exercised and benign). The
-   recorded gap — the frozen trajectory has zero delete/move ops, so the
-   probe-missing → rollback-creates risk went unexercised — CLOSED
-   2026-08-19 by a dedicated spike
-   (`scripts/spike/p39-negcache-envelope.sh` + out/p39-envelope-1; fs
-   arm, knob ON, IN-PLACE rollback — the exposed mode: restore rewinds
-   the guest dcache wholesale, and Phase 38's precise generation bumps
-   cannot reach inode-less negative dentries): 3/3 cycles PASS + off-arm
-   control — ~229 window probes absorbed down to 4 daemon misses
-   (probe-level absorption direct), the file visible with content
-   verified at 601–622 ms from resume (envelope 1000+250 ms; control arm
-   immediate at 18 ms); rollback verb 8–17 ms. **Default FLIPPED
-   2026-08-19 (owner call): default-on, opt-out
-   `AGENTVFS_NEG_ENTRY_CACHE=0`; the p39 spike's off-arm was caught
-   silently re-arming (unset = on) and fixed to `=0`; the knob is
-   registered in baselines-config.md. Final evidence round: 7+7
-   interleaved linear reps — op delta CONFIRMED tight (median −59.3%
-   exec lookups, per-rep −58.2…−60.4%; misses absorbed ≈69%); the wall
-   claim did NOT meet its pre-registered rank bar — pytest-step medians
-   21.56 → 20.15 s (−6.5%), heavy overlap (one-sided p=0.0265 at 7+7;
-   0.24 on the intended 4+4 subset) — recorded as suggestive, unproven.
-   WR cell PASS (WR_READBACK hash identical incl. the p20 reference; WR
-   lookup share 68.1%, delta −36.0% — pre-registered smaller than
-   pytest-5631's). No-env reset regression PASS (26/26, 12/12 tickers —
-   the flipped default is safe in the rollback shape in situ).
-   Correction stamped: the rbpack probe sites are exercised only by unit
-   tests — the fs-arm guest never looks up the pack name (that channel
-   is block-arm); earlier phrasing claiming probe hits on reset-1 was
-   wrong (both reset digs read 0). 437/437 + clippy.
+1. **Negative dentry caching — LANDED, default-on (owner call 2026-08-19; `AGENTVFS_NEG_ENTRY_CACHE=0` opts out).** Before: `lookup` replied bare `Err(ENOENT)` — uncacheable, so every re-lookup of a missing name re-issued FUSE_LOOKUP (the 2023 `negative_dentry_timeout` series never merged; the daemon reply shape is the only route). Fix: reply `Ok(Entry{inode:0, entry_timeout})` — the vendored crate passes nodeid 0 + entry_valid through untouched, the kernel caches the negative for entry_valid; coherence inherits the 1 s entry_timeout (the Gate-5 envelope covers a wrongly-cached negative); probe sites stay bare-ENOENT by design (a cached `.agentvfs-rbpack` negative would hide a freshly-served pack mid-rollback). Census prerequisite: ENOENT = **87.0% of exec-phase lookups** (pytest step 88.3% — import/namespace/.pyc repeat probing). Measured: exec-phase lookups **−58.7%** (68.9% of genuine misses stopped reaching the daemon), reproduced tight ×3 and confirmed at 7+7 (−59.3% median); the positive-lookup rise was n=1 noise. Wall read: pytest-step −6.5% at 7+7 — recorded as suggestive, unproven. The recorded gap (the frozen trajectory has no delete/move ops — probe-missing → rollback-creates) CLOSED by a dedicated in-place-rollback envelope spike (3/3 + off-arm control; ~229 window probes absorbed to 4; content verified inside the envelope). WR cell PASS; no-env reset regression PASS. Correction stamped: the rbpack probe sites are unit-test-only (a block-arm channel) — earlier phrasing claiming probe hits was wrong. (Per-dig evidence chain: pre-condensation text in git history.)
 
 2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
    NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
@@ -1142,7 +896,7 @@ pre-spawned daemon on the live store would either recover-truncate the
 active daemon's unfsynced appends or break the commit chain past one
 restore).
 
-## Next Arc — Capture and Block-Arm Improvements (decided 2026-08-21)
+## Arc — Capture and Block-Arm Improvements (p56–p63, decided 2026-08-21)
 
 Owner direction, six points, one spec (`docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md`; one capture variable per gate run — the c46-saga house rule):
 
@@ -1160,12 +914,20 @@ Owner direction, six points, one spec (`docs/superpowers/specs/2026-08-21-agentv
 
 Audit provenance: kvcache-ai/firecracker fork verified at `dcb1186c` (clone `/tmp/kvc-fc`; endpoint follows the tracking knob, vm.rs:329-340); aenv-deps release = `90288c39`, predating the pre-fault API.
 
+## Arc — Checkpoint-Latency Contract and Store Scaling (p64–p71, 2026-08-25 → 2026-08-28)
+
+Owner direction: close the agent-state matrix's remaining checkpoint-latency rows (the post-v15 question "why is every verb row slower than agentenv"). Lean phases; the design record is here and in baselines-config §4at–§4bd; gate evidence v16–v26 (§3b–§3e).
+
+1. **p64 — the dirty-page contract** (landed 2026-08-25; default-ON fs arm 2026-08-26, `AGENTVFS_FC_TRACK=0` opts out; the block arm stays fenced): zero-copy live split (hash in place from the MAP_SHARED guest_mem, dedup hits pre-classified) + the vendored FC's `GET /vm/guest-dirty-log` (fetch-and-clear KVM bitmap **∪ the vhost-user-fs backend's LOG_SHMFD** — the union is what makes the contract restore-sound: backend-DMA pages the KVM log alone misses) as the Diff present-set; virtio-blk escapes both logs, hence the block-arm fence. Steady-state epochs 11–56k dirty vs 1M present pages → live_hash −77…−85% on the contract arm.
+2. **p65–p68 — the index stack** (2026-08-26): the cumulative-store taxes died in sequence — snap cadence (persist only past a 16 MiB meta.log lag, p65); `mem.idx`, the git-pack-.idx two-tier table (mmap'd sorted base + small delta, delta-first lookup, merge on cadence, p66); the size-proportional lag `max(4 MiB, table/16)` (p67); `data.idx` (the same table for the FS half) + heads-only `index.snap` v2 (48.8 MB → ~1 KB per write_ref at the 29 GB store, p68). Read-only open 3.4 s → 10–15 ms at the v16 store's 1.02M-entry FS index; subset gates v17–v20 16/16 each.
+3. **p69 — meta.log compaction** (2026-08-27): `memsnap compact-meta` drops the both-tables-covered prefix (C = min(mem.idx.b_len, data.idx.b_len); Head envelopes are covered by no table and carried live), rebases both tables + the heads snap onto the shortened file via `write_pack_idx`, version gate 6–9 fail-closed for pre-p69 binaries, the meta.log rename lands LAST (every crash window degrades to a cold scan of the still-complete old log). 387.1 MiB → 4.4 KiB in 0.4 s at the v21 store; gate-fresh 86.4 → 1.7 MiB in 2.2 s.
+4. **p70 — the mem-side append epoch** (2026-08-27): `MemStore::begin_append_epoch` — std flock on `mem-append.lock` + resync (consistent-prefix extension + envelope harvest past a new `meta_pos`) closes the serve-leg concurrent-append stale-cursor class (the sibling's record lost via the uncovered merge; the stale-cursor hash serving a silent truncation — both drilled as negative controls). `write_thint` takes it around write+commit; the split path keeps single-writer discipline by design.
+5. **p71 — the mem-side async land** (2026-08-28, default-ON fs arm, `AGENTVFS_FC_ASYNC_LAND=0` opts out): `memsnap split --live --defer-land` splits the live Diff into capture (in-pause: present-set + hash + dedup + miss copies into a pre-reserved arena, ZERO store mutation, guest mappings dropped, `captured <mhash>` — the mhash is final at capture) and land (post-resume, on a `land` line or stdin EOF: the p70 epoch + the dedup-checked replay + mtail/manifest writes + commit — the fsyncs and any due p67 merge off the verb). The lineage promotes `ckpt_manifest`/`mem_base` only at LANDED; rollback/fork/next-checkpoint boundaries force-land; a failed land is recorded and chains past (torn-tail-safe); adapter death lands via EOF. Gate v26 16/16 (40/40 watermarks landed): reset ck 725→190 / 450→285 ms — **below agentenv's 198/367** — linear ck 0.52–0.53× agentenv, fanout ck pytest 619 < agentenv 711; the two-instance head-to-head flips to 5/6 checkpoint rows for agentvfs. The spike's honest arc: mechanism green → standalone all-miss c1 regression (per-record allocs over ~3 GB) → contiguous arena → pre-reserve (estimate = dirty/present pages × 4104 B); bounded +10–22% on the pathological standalone c1 only, no gate-scale c1 regression. Residual closures in the same arc: pid-tagged merge tmps (the open-vs-in-flight-merge race — a live sibling's tmp survives the sweep), full-compact mem.idx rebase (the shared `write_pack_idx` leg; the post-compact open no longer rescans), the §4az fork-replay squeeze measured out (hugepages neutral, §4bd).
+6. **The matrix record** (§3c–§3e): the cumulative-store protocol (one shared store per arm per run; per-verb + instance-end `du` trails). v15 — the first full 8-instance baseline; v21 — the p64–p68 re-baseline (40/40 agentvfs-fc cells improved over v16, checkpoints −41…−79%); v24 — the SWE-bench re-test (4 instances, everything release, network-off: even 10/10); v25 — the full-matrix re-baseline (112/112; head-to-head 17/40 agentvfs — 6/8 linear ck, 8/8 rollbacks, 3/8 forks; the storage marginal law 3.0× holds across v15/v24/v25); v26 — the p71 validation above. Release everywhere: AgentENV v0.1.3 (KVM dirty tracking default-on — the v15-era arm was its older pin + mincore; v24+ re-measures it), agentvfs at the phase tip, FC `053de296e`.
+
 ## Expected Progression
 
-All phases complete through p63 (2026-08-23). The per-phase ledger formerly
-here duplicated the Research Sequence, Decision Gates, and baselines-config.md
-§4 records and was dropped in the 2026-08-23 condensation; git history holds
-the pre-condensation ledger.
+All phases complete through p71 (2026-08-28). The per-phase ledger lives in the Research Sequence, the two arc sections, the Decision Gates, and baselines-config.md §3–§5; git history holds the pre-condensation ledgers.
 
 
 ## References

@@ -522,10 +522,27 @@ struct VhostUserFsBackend {
     // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
     // Spin budget (µs) applied at the end of a kick section: keep polling
     // the avail ring instead of returning to the eventfd sleep. 0 = off
-    // (stock behavior, bit-for-bit). AGENTVFS_VRING_POLL_US at construction.
+    // (stock behavior, bit-for-bit). AGENTVFS_VRING_POLL_US at construction;
+    // the p74 flip (§4bj) makes 250 the default — `=0` opts out.
     poll_us: u64,
     // === AGENTVFS LOCAL CHANGE END ===
 }
+
+// === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
+/// The spin budget (µs), default 250 since the §4bj flip (2026-08-29):
+/// the A/B priced the host cost at ~0.2 of one core while the workload is
+/// fs-dense and zero when the guest goes quiet (the budget expires 250 µs
+/// after the last kick), against serve −23% / wall −5.6% (§4bf) — and the
+/// post-compound re-run confirmed both. `AGENTVFS_VRING_POLL_US=0` opts
+/// out; unset or unparseable selects the default.
+fn vring_poll_us_from_env() -> u64 {
+    parse_vring_poll_us(std::env::var("AGENTVFS_VRING_POLL_US").ok())
+}
+
+fn parse_vring_poll_us(v: Option<String>) -> u64 {
+    v.and_then(|s| s.parse().ok()).unwrap_or(250)
+}
+// === AGENTVFS LOCAL CHANGE END ===
 
 impl VhostUserFsBackend {
     /// Probe-and-cache DAX enablement (see the field note): true when the
@@ -725,10 +742,7 @@ impl VhostUserFsBackendHandler {
             num_queues: 1 + num_request_queues,
             // === AGENTVFS LOCAL CHANGE END ===
             // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
-            poll_us: std::env::var("AGENTVFS_VRING_POLL_US")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+            poll_us: vring_poll_us_from_env(),
             // === AGENTVFS LOCAL CHANGE END ===
         };
 
@@ -1352,6 +1366,16 @@ pub fn create_virtiofs_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vring_poll_us_default_and_optout() {
+        // §4bj flip: unset/garbage -> 250 (default-on); explicit 0 opts
+        // out; an explicit value is honored.
+        assert_eq!(parse_vring_poll_us(None), 250);
+        assert_eq!(parse_vring_poll_us(Some("garbage".into())), 250);
+        assert_eq!(parse_vring_poll_us(Some("0".into())), 0);
+        assert_eq!(parse_vring_poll_us(Some("100".into())), 100);
+    }
 
     #[test]
     fn queue_worker_map_shape() {

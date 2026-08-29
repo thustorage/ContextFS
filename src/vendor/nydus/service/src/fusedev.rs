@@ -850,6 +850,23 @@ pub fn create_vfs_backend(
     }
     // === AGENTVFS LOCAL CHANGE END ===
 
+    // === AGENTVFS LOCAL CHANGE BEGIN: p76 no_writeback knob ===
+    // Default OFF (the §4be owner decision priced at §4bh/p76): strip
+    // WRITEBACK_CACHE from the INIT reply (vfs/sync_io.rs applies
+    // no_writeback to out_opts) — restores the Phase-4 contract on the
+    // wire, makes the kernel honor FOPEN_NOFLUSH, loses writable shared
+    // mmap + close-time error reporting. `AGENTVFS_NO_WRITEBACK=1` arms.
+    // Sits after the hybrid-mode override like the no_opendir knob (the
+    // dig path runs hybrid_mode=true).
+    if fs_type == FsBackendType::AgentVfs {
+        opts.no_writeback = std::env::var("AGENTVFS_NO_WRITEBACK").as_deref() == Ok("1");
+        info!(
+            "agentvfs create_vfs_backend: no_writeback={} (AGENTVFS_NO_WRITEBACK=1 arms)",
+            opts.no_writeback
+        );
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
+
     let vfs = Arc::new(fuse_backend_rs::api::Vfs::new(opts));
     info!(
         "agentvfs create_vfs_backend done: no_opendir={} vfs={:p}",

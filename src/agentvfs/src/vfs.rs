@@ -377,6 +377,19 @@ const ENV_NEG_ENTRY_CACHE: &str = "AGENTVFS_NEG_ENTRY_CACHE";
 /// carry the flag. `=1` arms; unset/0 = the pre-knob behavior.
 const ENV_NOFLUSH_RO: &str = "AGENTVFS_NOFLUSH_RO";
 
+/// p76 no_writeback bundle (opt-in; the §4be owner decision being priced):
+/// `=1` arms two joined halves — nydusd's `create_vfs_backend` sets
+/// `VfsOptions.no_writeback` (WRITEBACK_CACHE stripped from the INIT reply,
+/// restoring the Phase-4 contract on the wire), and AgentVfs replies
+/// FOPEN_NOFLUSH on EVERY open/create (the kernel honors NOFLUSH only
+/// without writeback — the §4be finding). Flush on a clean handle is
+/// already a daemon no-op; a dirty RW handle's staged drain moves from
+/// FLUSH to RELEASE (both at close; release drains — vfs.rs release), and
+/// fsync semantics are unchanged. Costs, recorded at §4be: the guest loses
+/// writable shared mmap and close-time error reporting (writes are
+/// writethrough, errors surface at write(2)).
+const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
+
 /// p73 B1 (**default ON** since the §4bf flip, 2026-08-29): advertise the
 /// vendor INIT bit `AGENTVFS_COMPOUND_RO` (flags2 bit 40) and serve the
 /// compound read-only open opcode — the patched guest kernel folds an RO
@@ -2136,6 +2149,11 @@ pub struct AgentVfs {
     /// p72 A1: armed by `AGENTVFS_NOFLUSH_RO=1` (opt-in; see
     /// ENV_NOFLUSH_RO). Consulted only at `open`'s reply.
     noflush_ro: bool,
+    /// p76: armed by `AGENTVFS_NO_WRITEBACK=1` (opt-in; see
+    /// ENV_NO_WRITEBACK). Consulted at `open`/`create` replies (NOFLUSH on
+    /// every handle); the WRITEBACK_CACHE half sits in nydusd's
+    /// `create_vfs_backend`.
+    no_writeback: bool,
     /// p73 B1: armed by default; `AGENTVFS_COMPOUND_RO=0` opts out (see
     /// ENV_COMPOUND_RO). Gates the INIT advertise and the `compound_ro`
     /// serve.
@@ -2528,6 +2546,7 @@ impl AgentVfs {
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
+            no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() == Ok("1"),
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
             block,
             rb_pack: Mutex::new(None),
@@ -2632,6 +2651,7 @@ impl AgentVfs {
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: false,
             noflush_ro: false,
+            no_writeback: false,
             compound_ro_on: false,
             block: None,
             rb_pack: Mutex::new(None),
@@ -2700,6 +2720,14 @@ impl AgentVfs {
     #[doc(hidden)]
     pub fn set_noflush_ro_for_test(&mut self, on: bool) {
         self.noflush_ro = on;
+    }
+
+    /// p76: test-only override (same env-race rationale; production arming
+    /// is `AGENTVFS_NO_WRITEBACK=1` at `new`, default OFF — the §4be owner
+    /// decision being priced).
+    #[doc(hidden)]
+    pub fn set_no_writeback_for_test(&mut self, on: bool) {
+        self.no_writeback = on;
     }
 
     /// p73 B1: test-only override (same env-race rationale; production
@@ -7650,7 +7678,14 @@ impl FileSystem for AgentVfs {
                 .deleted_entry
                 .filter(|e| e.kind == EntryKind::Blob)
                 .map(|e| e.hash));
-        let noflush = !writable && self.noflush_ro;
+        // p72 A1 (knob-gated): a RO handle can never dirty, so its
+        // close-time FLUSH is a pure round trip — answer NOFLUSH and the
+        // guest skips it. RELEASE still arrives (handle lifecycle
+        // unchanged). p76 (knob-gated): the no_writeback bundle extends
+        // NOFLUSH to writable handles — the kernel honors the flag only
+        // without writeback, and the staged-write drain moves from FLUSH
+        // to RELEASE (both at close; fsync semantics unchanged).
+        let noflush = (!writable && self.noflush_ro) || self.no_writeback;
         let id = {
             let mut handles = self.handles_lock();
             let id = handles.alloc();
@@ -7680,11 +7715,6 @@ impl FileSystem for AgentVfs {
         );
         crate::census_detail::open(id, !writable, matches!(&node.backing, Backing::Base(_)));
         // No KEEP_CACHE: overlay content changes underneath the page cache.
-        // p72 A1 (knob-gated): a RO handle can never dirty, so its
-        // close-time FLUSH is a pure round trip — answer NOFLUSH and the
-        // guest skips it. RELEASE still arrives (handle lifecycle
-        // unchanged); writable handles keep the default so the
-        // staged-write drain still rides flush/fsync.
         let opts = if noflush {
             OpenOptions::NOFLUSH
         } else {
@@ -7869,7 +7899,7 @@ impl FileSystem for AgentVfs {
                     sync: flags_are_sync(args.flags),
                     staged: Some(ChunkedStage::empty()),
                     dirty: false,
-                    noflush: false,
+                    noflush: self.no_writeback,
                     fallback_blob: Some(entry.hash),
                 },
             );
@@ -7877,7 +7907,15 @@ impl FileSystem for AgentVfs {
         };
         self.table.open_handle(node.id);
         let entry_reply = self.reply_entry(&node, &entry)?;
-        Ok((entry_reply, Some(hid), OpenOptions::empty(), None))
+        // p76: the no_writeback bundle NOFLUSHes creates too (the handle is
+        // always writable; the staged drain rides release, as for open).
+        let opts = if self.no_writeback {
+            crate::census::stage_gauge(crate::census::Stage::OpenNoflush, 1);
+            OpenOptions::NOFLUSH
+        } else {
+            OpenOptions::empty()
+        };
+        Ok((entry_reply, Some(hid), opts, None))
     }
 
     /// p73 B1: the compound read-only open (vendor opcode, patched guest
@@ -8200,9 +8238,10 @@ impl FileSystem for AgentVfs {
             },
             1,
         );
-        if !fh.writable && fh.noflush {
-            // p72 A1 debug: the guest flushed a NOFLUSH'd handle — the
-            // flag was ignored somewhere past the daemon.
+        if fh.noflush {
+            // p72 A1 / p76 debug: the guest flushed a NOFLUSH'd handle —
+            // the flag was ignored somewhere past the daemon (RO under A1;
+            // any handle under the p76 no_writeback bundle).
             crate::census::stage_gauge(crate::census::Stage::FlushRoNoflush, 1);
         }
         if fh.dirty {

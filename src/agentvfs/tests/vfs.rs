@@ -3305,6 +3305,50 @@ fn open_noflush_ro_flag_policy() {
     );
 }
 
+/// p76: the no_writeback bundle NOFLUSHes every open AND create (the
+/// kernel honors the flag only without writeback — §4be), and a dirty RW
+/// handle's staged drain survives flush never arriving (release drains —
+/// vfs.rs release).
+#[test]
+fn no_writeback_noflush_all_and_release_drains() {
+    let (_tmp, mut fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+
+    // Knob off (default): neither access mode carries NOFLUSH.
+    for flags in [libc::O_RDONLY as u32, libc::O_RDWR as u32] {
+        let (h, opts, _) = fs.open(&c, e.inode, flags, 0).unwrap();
+        fs.release(&c, e.inode, 0, h.expect("handle"), false, false, None)
+            .unwrap();
+        assert!(!opts.contains(OpenOptions::NOFLUSH), "knob off: {opts:?}");
+    }
+
+    fs.set_no_writeback_for_test(true);
+    // RO and RW opens both flagged.
+    for flags in [libc::O_RDONLY as u32, libc::O_RDWR as u32] {
+        let (h, opts, _) = fs.open(&c, e.inode, flags, 0).unwrap();
+        fs.release(&c, e.inode, 0, h.expect("handle"), false, false, None)
+            .unwrap();
+        assert!(opts.contains(OpenOptions::NOFLUSH), "bundle on: {opts:?}");
+    }
+    // create is flagged too.
+    let args = CreateIn {
+        flags: 0,
+        mode: 0o644,
+        umask: 0,
+        fuse_flags: 0,
+    };
+    let (ce, ch, copts, _) = fs.create(&c, ROOT_ID, &cstr("p76.txt"), args).unwrap();
+    assert!(copts.contains(OpenOptions::NOFLUSH), "create: {copts:?}");
+    // Write, NO flush, release: the drain rides release.
+    let ch = ch.expect("handle");
+    let mut r = SliceReader::new(b"p76-drain");
+    fs.write(&c, ce.inode, ch, &mut r, 9, 0, None, false, 0, 0)
+        .unwrap();
+    fs.release(&c, ce.inode, 0, ch, false, false, None).unwrap();
+    assert_eq!(read_file(&fs, "/p76.txt").unwrap(), b"p76-drain");
+}
+
 /// p72 A2: fh==0 readdir (no_opendir negotiated) paginates the root with
 /// the handle path's cookie semantics, revalidates the cache across a
 /// mutation, and rejects non-dirs.

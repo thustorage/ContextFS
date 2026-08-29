@@ -2352,16 +2352,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (552 — 2026-08-29 re-stamp for p72+p73: +2 fh0 readdir integration, +1 pin-at-install lifecycle, +2 census-detail, +3 compound_ro serve/decline/fh0, +1 compound opt-out init contract; was 543 — p71 follow-ups (arena-backed defer buffer — the standalone-store c1 regression; pid-tagged merge tmp sweeps — the open-vs-in-flight-merge race; full-compact mem.idx rebase unification): +4 drills (arena alloc bound / live-pid tmp survives / compact mem.idx rebase + no-mem case); was 539 — p71 defer-land; was 533 — p70; was 530 — p69; was 522 — p68; was 518 — p67; was 517 — p66; was 507 — p65)"
+log "regression r4: cargo test -p agentvfs (553 — 2026-08-29 re-stamp for p76: +1 no_writeback flag-policy/release-drain; was 552 — p72+p73: +2 fh0 readdir integration, +1 pin-at-install lifecycle, +2 census-detail, +3 compound_ro serve/decline/fh0, +1 compound opt-out init contract; was 543 — p71 follow-ups (arena-backed defer buffer — the standalone-store c1 regression; pid-tagged merge tmp sweeps — the open-vs-in-flight-merge race; full-compact mem.idx rebase unification): +4 drills (arena alloc bound / live-pid tmp survives / compact mem.idx rebase + no-mem case); was 539 — p71 defer-land; was 533 — p70; was 530 — p69; was 522 — p68; was 518 — p67; was 517 — p66; was 507 — p65)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 552 ]]; then
+if [[ ${r4_total:-0} = 553 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 552 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 553 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

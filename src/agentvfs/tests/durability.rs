@@ -389,7 +389,10 @@ fn tier2_fsync_persists_bytes_not_tree() {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().join("store");
     let blob = {
-        let fs = mount_at(&store, &tmp.path().join("cache"), "main");
+        let mut fs = mount_at(&store, &tmp.path().join("cache"), "main");
+        // §4bn flip: the deferred window is the default; this test verifies
+        // the SYNCHRONOUS Tier-2 contract — pin the opt-out posture.
+        fs.set_defer_fsync_ms_for_test(0);
         write_file_opts(&fs, "/durable.txt", b"tier2", 0, true).unwrap();
         let e = fs
             .working_tree()
@@ -419,7 +422,10 @@ fn tier2_fsync_persists_bytes_not_tree() {
 fn osync_write_persists_and_fsyncs_per_write() {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().join("store");
-    let fs = mount_at(&store, &tmp.path().join("cache"), "main");
+    let mut fs = mount_at(&store, &tmp.path().join("cache"), "main");
+    // §4bn flip: pin the synchronous posture (the deferred window is the
+    // default now; this test verifies the sync path).
+    fs.set_defer_fsync_ms_for_test(0);
     write_file_opts(&fs, "/sync.txt", b"osync", libc::O_SYNC, false).unwrap();
     // Every write on an O_SYNC handle persisted AND fsynced inline: nothing
     // left pending even though no fsync/flush-level Tier 2 was requested.

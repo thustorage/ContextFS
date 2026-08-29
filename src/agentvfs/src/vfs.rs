@@ -345,19 +345,21 @@ const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
 /// Unset/anything else = bit-for-bit the uncached path.
 const ENV_OPENDIR_CACHE: &str = "AGENTVFS_OPENDIR_CACHE";
 
-/// Phase 17-F2 deferred Tier 2 group commit (opt-in): a positive integer N
-/// defers fsync-class durability — fsync/fsyncdir/O_SYNC-write return after
-/// the Tier-1 persist and a flusher thread fsyncs the pack every <=N ms.
-/// Unset/0 = today's synchronous semantics, bit-for-bit. The crash window
-/// widens by <=N ms of acknowledged appends (recovery-truncate bounds torn
-/// tails); Tier-3 checkpoints are unaffected (`write_ref` self-syncs).
+/// Phase 17-F2 deferred Tier 2 group commit (**default 50 ms since the
+/// §4bn flip, 2026-08-29**): fsync/fsyncdir/O_SYNC-write return after the
+/// Tier-1 persist and a flusher thread fsyncs the pack every <=N ms.
+/// `=0` opts out to synchronous bit-for-bit; a malformed value fails loudly
+/// (never silently degrades). The crash window widens by <=N ms of
+/// acknowledged appends (recovery-truncate bounds torn tails) — dominated
+/// on the virtiofs shape by daemon-death = guest-death; Tier-3 checkpoints
+/// are unaffected (`write_ref` self-syncs).
 const ENV_DEFER_FSYNC_MS: &str = "AGENTVFS_DEFER_FSYNC_MS";
 
-/// Phase 17-A attrs memo (opt-in): "1" enables a bounded memo of attrs
-/// blocks keyed by content hash. Attrs blocks are content-addressed and
-/// never mutated in place (every mutation mints a new block), so the memo
-/// needs NO invalidation — it only ever serves identical bytes for an
-/// identical hash. Unset/anything else = today's read-through path.
+/// Phase 17-A attrs memo (**default ON since the §4bn flip, 2026-08-29**;
+/// `=0` opts out): a bounded memo of attrs blocks keyed by content hash.
+/// Attrs blocks are content-addressed and never mutated in place (every
+/// mutation mints a new block), so the memo needs NO invalidation — it
+/// only ever serves identical bytes for an identical hash.
 const ENV_ATTRS_MEMO: &str = "AGENTVFS_ATTRS_MEMO";
 
 /// Negative-dentry caching (default ON, opt-out): `lookup` answers GENUINE
@@ -2135,7 +2137,8 @@ pub struct AgentVfs {
     /// The 17-F2 flusher thread (Some iff defer_fsync_ms > 0). Same
     /// stop/join shape as the checkpoint thread; stopped by destroy/drop.
     defer_flusher: Mutex<Option<CheckpointThread>>,
-    /// Phase 17-A: armed by `AGENTVFS_ATTRS_MEMO=1` (opt-in).
+    /// Phase 17-A: armed by `AGENTVFS_ATTRS_MEMO` (default ON since §4bn;
+    /// `=0` opts out).
     attrs_memo_on: bool,
     /// Phase 17-A: hash-keyed memo of attrs blocks (content-addressed,
     /// immutable — no invalidation). Bounded by ATTRS_MEMO_CAP,
@@ -2474,9 +2477,10 @@ impl AgentVfs {
 
         // Phase 17-F2: parse + validate the deferred Tier 2 window up front
         // (a malformed durability knob must fail loudly, never silently
-        // degrade to synchronous — the operator asked for a contract).
+        // degrade — the operator asked for a contract). §4bn flip: unset
+        // defaults to 50 ms; `=0` is the synchronous opt-out.
         let defer_fsync_ms = match std::env::var(ENV_DEFER_FSYNC_MS) {
-            Err(_) => 0,
+            Err(_) => 50,
             Ok(v) => v.parse::<u64>().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2542,7 +2546,7 @@ impl AgentVfs {
             opendir_cache: std::env::var(ENV_OPENDIR_CACHE).as_deref() == Ok("1"),
             defer_fsync_ms,
             defer_flusher: Mutex::new(None),
-            attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
+            attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() != Ok("0"),
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),

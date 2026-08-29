@@ -1,8 +1,8 @@
 # AgentVFS as a Writable Branchable Layer over RAFS
 
-- Status: research sequence complete through p71 (2026-08-28). The p56–p63 capture arc closed with the armed-bundle flip LANDED (block-arm defaults: `AGENTVFS_FC_LIVE` + lazy_build + capture_dir; p57's `AGENTVFS_FC_ASYNC_HARVEST` opt-in; gate24 STAMPED #8; the p53/p58 veto CLOSED on evidence; p63 falsified the residual-drain hazard). The p64–p71 latency/store-scaling arc then closed the checkpoint side: the KVM dirty-page contract is the fs-arm default (LOG_SHMFD-union restore-sound); the index stack is two-tier .idx tables + heads-only snap (p65–p68); meta.log gets operator compaction (p69); sibling mem-writers ride the append epoch (p70); and the fs-arm checkpoint's store-mutation half lands post-resume (p71 async land, default-on — gate v26 reset checkpoints below agentenv). The agent-state matrix record: v25 full-matrix re-baseline (8 instances × 3 arms; storage law 3.0× marginal for agentvfs; head-to-head 17/40); v26 (p71) flips the subset to 5/6 checkpoint rows for agentvfs. Per-phase outcomes live in the Research Sequence / Decision Gates below and in baselines-config §4 (evidence §4ag–§4bd; matrix gates §3b–§3e); open items are in “What Remains Open” (p60c async copy-back shelved pending owner sign-off).
+- Status: research sequence complete through p72 (2026-08-28). The p56–p63 capture arc closed with the armed-bundle flip LANDED (block-arm defaults: `AGENTVFS_FC_LIVE` + lazy_build + capture_dir; p57's `AGENTVFS_FC_ASYNC_HARVEST` opt-in; gate24 STAMPED #8; the p53/p58 veto CLOSED on evidence; p63 falsified the residual-drain hazard). The p64–p71 latency/store-scaling arc then closed the checkpoint side: the KVM dirty-page contract is the fs-arm default (LOG_SHMFD-union restore-sound); the index stack is two-tier .idx tables + heads-only snap (p65–p68); meta.log gets operator compaction (p69); sibling mem-writers ride the append epoch (p70); and the fs-arm checkpoint's store-mutation half lands post-resume (p71 async land, default-on — gate v26 reset checkpoints below agentenv). p72 (owner-directed, fs-arm op counts, block arm off the table): census-detail sizing landed (chain records + lookup-depth histogram on the census stream); A1 (FOPEN_NOFLUSH) REFUTED by the WRITEBACK_CACHE negotiation — surfacing that the guest mount has run writeback cache against the Phase-4 contract all along (VfsOptions::default() overrides the backend's init() exclusions); A2 (no_opendir) LANDED default-on (−10.3% ops, opendir's 21%-of-serve class eliminated, wall −3.1% suggestive). p73 (2026-08-29) then took the two priced levers: B1 (the compound read-only open — vendor opcode + guest kernel patch) LANDED and flipped default-on the same day (`AGENTVFS_COMPOUND_RO=0` opts out; the fs-arm kernel defaults to `vmlinuz-compound`): −19.5% ops, wall −8.5% median, the −≥8% bar met; a three-hop debug arc — the Arc<FS> delegation gap, the out_argvar payload-length return, the filemap_add_folio locked-folio contract — each pinned by probe before fixing; C (vring adaptive polling) LANDED opt-in (`AGENTVFS_VRING_POLL_US`; serve −23%, wall −5.6% median). The agent-state matrix record: v25 full-matrix re-baseline (8 instances × 3 arms; storage law 3.0× marginal for agentvfs; head-to-head 17/40); v26 (p71) flips the subset to 5/6 checkpoint rows for agentvfs. Per-phase outcomes live in the Research Sequence / Decision Gates below and in baselines-config §4 (evidence §4ag–§4be; matrix gates §3b–§3e); open items are in “What Remains Open” (p60c async copy-back shelved pending owner sign-off).
 - Branch baseline: `explore` at `0c5d218`
-- Original: revision 4 (2026-08-01), superseding revisions 1–3; condensed revisions 2026-08-16, 2026-08-19, 2026-08-23 (Status bullet, resolved-history, and the Expected Progression ledger folded to pointers), 2026-08-28 (status through p71; the p64–p71 arc added; Phase 39/40 entries and the negative-dentry saga condensed — full text of every prior form in git history)
+- Original: revision 4 (2026-08-01), superseding revisions 1–3; condensed revisions 2026-08-16, 2026-08-19, 2026-08-23 (Status bullet, resolved-history, and the Expected Progression ledger folded to pointers), 2026-08-28 (status through p71; the p64–p71 arc added; Phase 39/40 entries and the negative-dentry saga condensed — full text of every prior form in git history), 2026-08-28 (second same-day revision: status through p72 — the fs-arm op-count arc), 2026-08-29 (status through p73 — the compound-RO + vring-poll landings)
 - Keeps decisions, results, and open items; evidence chains and per-phase detail in `docs/superpowers/specs/` (dated specs through Phase 27, plus the Phase 24/42/56 dated specs) and gate scripts in `scripts/`. Phases 28+ were lean (no spec) — this file and baselines-config §4 are their design record.
 
 ## Decision
@@ -783,6 +783,23 @@ parse path; the control channel authenticates and enforces branch isolation.
     and per-child heavy-step durations identical; §4c concurs); prefetch
     already ships on the serve path; the "readahead 32→128" candidate has no
     in-tree referent.
+  - Compound open+read+release opcode (p72 sizing, §4be) — LANDED 2026-08-29
+    as p73 B1 (§4bf): vendor opcode + guest kernel patch, ops −19.5%, wall
+    −8.5% median; default-on the same day (`AGENTVFS_COMPOUND_RO=0` opts
+    out; the fs arm boots `vmlinuz-compound` by default). Walk fusion sized
+    dead (≤3.9%).
+  - FOPEN_NOFLUSH on RO opens — REFUTED as designed (§4be): inert under the
+    negotiated WRITEBACK_CACHE; knob in-tree (`AGENTVFS_NOFLUSH_RO`), default
+    off. Revives only with the no_writeback bundle below.
+  - **WRITEBACK_CACHE divergence** (surfaced by the p72 A1 dig): the guest
+    mount negotiates writeback cache — `VfsOptions::default()` carries it and
+    `Vfs::init` discards the backend's init() exclusions — against the
+    Phase-4 contract ("WRITEBACK_CACHE off"; vfs.rs's init exclusion never
+    reaches the wire). The p39/p40 resurrection machinery compensates for
+    exactly this. A `no_writeback` flip at the AgentVfs Vfs construction is
+    priced (guest loses writable shared mmap; writes go writethrough;
+    NOFLUSH unlocks; the resurrection class narrows at the source) —
+    **pending owner decision**.
 
 ## External Technique Survey — overlaybd (2026-08-15)
 
@@ -846,14 +863,17 @@ byte-identical by virtio-fs):
    per-handle staged writes); the router merge whitelist passes only DAX
    bits.
 
-3. **no_opendir-only — feasible, sized, parked.** Eliminates
-   OPENDIR/RELEASEDIR pairs + the per-opendir snapshot build (§4i: opendir
-   4.1k @ ~260 µs/step, ~2.7% of ops). Shape: readdir/readdirplus gain an
-   fh==0 branch resolving from _inode, entries sourced from the 17-O
-   snapshot cache graduated to mandatory; the per-handle nodeid pins (from
-   the measured lost-entry-per-page bug, vfs.rs:7810-7825) need a
-   pin-at-cache-install / unpin-at-invalidate replacement. Revisit only if
-   opendir re-measures hot.
+3. **no_opendir-only — LANDED 2026-08-28, default-on (p72, §4be; the "revisit
+   if opendir re-measures hot" trigger fired: p72 sized opendir at 5.7% of
+   ops and 21% of daemon serve).** Built exactly to this shape: fh==0
+   readdir/readdirplus branches over the per-node snapshot cache graduated
+   to pin-at-install (unpin on bump/replace/evict, drain-evict mirroring
+   close_handle). The knob gates negotiation at `create_vfs_backend` AFTER
+   the hybrid-mode override (which stomps `no_opendir` — the first A/B
+   measured engagement zero and the envprobe arc traced it). Measured 3+3:
+   opendir/releasedir 4.3k→0; total ops −10.3% (readdirplus/readdir counts
+   fall too — no per-entry transient ref churn); wall −3.1% suggestive;
+   reset/fanout armed cells green.
 
 4. Kernel readdir cache (FOPEN_CACHE_DIR) — expected to fall under the §4l
    first-touch refutation; cheap to confirm with the permanent census.
@@ -925,9 +945,13 @@ Owner direction: close the agent-state matrix's remaining checkpoint-latency row
 5. **p71 — the mem-side async land** (2026-08-28, default-ON fs arm, `AGENTVFS_FC_ASYNC_LAND=0` opts out): `memsnap split --live --defer-land` splits the live Diff into capture (in-pause: present-set + hash + dedup + miss copies into a pre-reserved arena, ZERO store mutation, guest mappings dropped, `captured <mhash>` — the mhash is final at capture) and land (post-resume, on a `land` line or stdin EOF: the p70 epoch + the dedup-checked replay + mtail/manifest writes + commit — the fsyncs and any due p67 merge off the verb). The lineage promotes `ckpt_manifest`/`mem_base` only at LANDED; rollback/fork/next-checkpoint boundaries force-land; a failed land is recorded and chains past (torn-tail-safe); adapter death lands via EOF. Gate v26 16/16 (40/40 watermarks landed): reset ck 725→190 / 450→285 ms — **below agentenv's 198/367** — linear ck 0.52–0.53× agentenv, fanout ck pytest 619 < agentenv 711; the two-instance head-to-head flips to 5/6 checkpoint rows for agentvfs. The spike's honest arc: mechanism green → standalone all-miss c1 regression (per-record allocs over ~3 GB) → contiguous arena → pre-reserve (estimate = dirty/present pages × 4104 B); bounded +10–22% on the pathological standalone c1 only, no gate-scale c1 regression. Residual closures in the same arc: pid-tagged merge tmps (the open-vs-in-flight-merge race — a live sibling's tmp survives the sweep), full-compact mem.idx rebase (the shared `write_pack_idx` leg; the post-compact open no longer rescans), the §4az fork-replay squeeze measured out (hugepages neutral, §4bd).
 6. **The matrix record** (§3c–§3e): the cumulative-store protocol (one shared store per arm per run; per-verb + instance-end `du` trails). v15 — the first full 8-instance baseline; v21 — the p64–p68 re-baseline (40/40 agentvfs-fc cells improved over v16, checkpoints −41…−79%); v24 — the SWE-bench re-test (4 instances, everything release, network-off: even 10/10); v25 — the full-matrix re-baseline (112/112; head-to-head 17/40 agentvfs — 6/8 linear ck, 8/8 rollbacks, 3/8 forks; the storage marginal law 3.0× holds across v15/v24/v25); v26 — the p71 validation above. Release everywhere: AgentENV v0.1.3 (KVM dirty tracking default-on — the v15-era arm was its older pin + mincore; v24+ re-measures it), agentvfs at the phase tip, FC `053de296e`.
 
+## Arc — fs-arm request-path levers (p72–p73, 2026-08-28/29)
+
+Owner direction: optimize the fs-arm request path itself, block arm off the table. One lean phase; the full record is baselines-config §4be. Census-detail sizing first (new `AGENTVFS_CENSUS_DETAIL` stream: per-release chain records + lookup path-depth histogram): flush.ro 5.2%, opendir pairs 5.7% (opendir = 21% of daemon serve), walk fusion ≤3.9% (dead — negative dentries gutted it), small-RO-chain compound fusion ~14.4% (the one big lever; priced at a guest kernel patch; unfunded). A1 (FOPEN_NOFLUSH on RO opens) REFUTED as designed: engagement zero; the measured arc (daemon gauges → wire tee → libfuse control) rooted it at the kernel honoring NOFLUSH only without writeback cache, while the fs arm negotiates WRITEBACK_CACHE via `VfsOptions::default()` — `Vfs::init` discards the backend's init() exclusions, so the Phase-4 "WRITEBACK_CACHE off" contract never reached the wire (the p39/p40 resurrection machinery compensates for exactly this divergence; a no_writeback flip is a separate pending owner decision — priced: guest loses writable shared mmap, writes go writethrough, NOFLUSH unlocks). A2 (no_opendir) LANDED default-on: fh==0 readdir/readdirplus over the snapshot cache graduated to pin-at-install; knob at `create_vfs_backend` after the hybrid-mode override (the first A/B's zero-engagement caught the override stomping it); 3+3 A/B −10.3% ops, opendir serve eliminated, wall −3.1% suggestive, all shapes green incl. zero-env certification. p73 (2026-08-29, §4bf) took the two priced levers. B1 — the compound read-only open — LANDED behind `AGENTVFS_COMPOUND_RO` (default off) + the `vmlinuz-compound` guest kernel (`kernel-dax/fuse-compound-ro.patch`, stacked on the dax patch): one round trip replaces an RO small-file open+reads+flush+release chain, the reply filling guest page-cache folios under an fh-0 handle (no FLUSH/RELEASE; exact-fill-or-decline on both ends; scratch/deleted/non-regular/oversized decline to the stock open; fh-0 read/flush/fsync defensive tails daemon-side, lseek local-fallback guest-side). The debug arc is the record's heart: engagement-zero with both-way negotiation rooted at the crate's explicit-delegation `FileSystem for Arc<FS>` blanket impl missing the new method (trait-default ENOSYS); then guest-side discard of every serve (`fuse_simple_request` + out_argvar returns the payload length, not 0); then a boot wedge on the first multi-folio compound (`filemap_add_folio` returns the folio locked — the read-side fill→mark→unlock contract). 3+3 + 2-control A/B: 7,104–7,236 compound/cell (≈ the sized 7,014 chains), declines 0, ops −19.5%, wall −8.5% median (bar met), controls zero-engagement both directions, 8/8 oracles. C — vring adaptive polling (`AGENTVFS_VRING_POLL_US`, default 0): a spin phase at the end of process_kick; serve −23%, wall −5.6% median, opt-in.
+
 ## Expected Progression
 
-All phases complete through p71 (2026-08-28). The per-phase ledger lives in the Research Sequence, the two arc sections, the Decision Gates, and baselines-config.md §3–§5; git history holds the pre-condensation ledgers.
+All phases complete through p73 (2026-08-29). The per-phase ledger lives in the Research Sequence, the arc sections, the Decision Gates, and baselines-config.md §3–§5; git history holds the pre-condensation ledgers.
 
 
 ## References

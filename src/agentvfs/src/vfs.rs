@@ -6853,6 +6853,7 @@ impl FileSystem for AgentVfs {
             Ok(n) => n,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                 crate::census::stage_gauge(crate::census::Stage::LookupEnoentMiss, 0);
+                crate::census_detail::lookup_name(parent, name_b, true);
                 if self.neg_entry_cache {
                     // A negative dentry carries no inode, so rollback/branch
                     // invalidation (generation bumps) cannot reach it — the
@@ -6873,6 +6874,7 @@ impl FileSystem for AgentVfs {
         match self.entry_for(&node) {
             Ok(e) => {
                 crate::census_detail::lookup_ok(parent, e.inode);
+                crate::census_detail::lookup_name(parent, name_b, false);
                 Ok(e)
             }
             Err(e) => {
@@ -6924,6 +6926,7 @@ impl FileSystem for AgentVfs {
             // Zero timeout: size follows the current pack (see lookup).
             return Ok((attr, Duration::ZERO));
         }
+        crate::census_detail::getattr_req(inode);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         Ok((self.attr_for(&node)?, self.attr_timeout))
     }

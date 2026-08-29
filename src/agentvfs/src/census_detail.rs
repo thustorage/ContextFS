@@ -28,6 +28,19 @@
 //!   rbytes <= threshold.
 //! - Walk-fusion scope = sum over depth buckets of (d-1)*count / total
 //!   positive lookups.
+//!
+//! p75 TTL-lever sizing (2026-08-29): two more line shapes pricing the
+//! revalidation class (the p74 §4bh top count class — lookup+getattr 29%
+//! of ops). Both timeouts are currently 1.0 s (vfs.rs defaults), so the
+//! sizing question is the repetition structure BEYOND 1 s:
+//!   {"type":"lk","mono_ms":M,"h":H,"miss":0|1}   per genuine lookup exit
+//!   {"type":"ga","mono_ms":M,"ino":I}            per genuine getattr
+//! H = FNV-1a(swap_epoch || parent || name) — the epoch (bumped by
+//! clear_depth) keeps a reminted parent id from conflating two dirs across
+//! a tree swap. The offline report simulates cached-entry absorption at
+//! candidate TTLs (window anchored at the last SERVED arrival — a hit does
+//! not extend a dentry's timeout). Probe-class exits (rb_pack, dot
+//! entries) are excluded, matching the stage-gauge semantics.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +68,9 @@ struct Detail {
     /// [0] parent-unknown, [1..=10] depth, [11] deeper than 10.
     depth_hist: [AtomicU64; 12],
     chains_emitted: AtomicU64,
+    /// p75: tree-swap epoch mixed into the lookup name hash (a reminted
+    /// parent id after a swap must not join the pre-swap name stream).
+    epoch: AtomicU64,
 }
 
 static DETAIL: OnceLock<Option<Detail>> = OnceLock::new();
@@ -69,6 +85,7 @@ fn get() -> Option<&'static Detail> {
                 depth: Mutex::new(HashMap::new()),
                 depth_hist: Default::default(),
                 chains_emitted: AtomicU64::new(0),
+                epoch: AtomicU64::new(0),
             })
         })
         .as_ref()
@@ -174,6 +191,54 @@ pub fn forget(ino: u64) {
 pub fn clear_depth() {
     if let Some(d) = get() {
         d.depth.lock().unwrap().clear();
+        d.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// p75: FNV-1a over the swap epoch, parent id, and the name bytes — the
+/// repetition key for the lookup TTL sizing (a hash, never the path: the
+/// stream is a spike artifact and guest paths stay out of it).
+fn name_hash(epoch: u64, parent: u64, name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in epoch
+        .to_le_bytes()
+        .into_iter()
+        .chain(parent.to_le_bytes())
+        .chain(name.iter().copied())
+    {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// p75: one genuine lookup exit (miss or hit). Probe-class exits (rb_pack,
+/// dot entries) never reach here, matching the stage gauges.
+pub fn lookup_name(parent: u64, name: &[u8], miss: bool) {
+    if let Some(d) = get() {
+        if let Some(census) = crate::census::get() {
+            let h = name_hash(d.epoch.load(Ordering::Relaxed), parent, name);
+            census.write_event(&format!(
+                "{{\"type\":\"lk\",\"mono_ms\":{},\"h\":{},\"miss\":{}}}",
+                census.event_mono_ms(),
+                h,
+                miss as u8
+            ));
+        }
+    }
+}
+
+/// p75: one genuine getattr arrival (the attr-TTL sizing stream).
+pub fn getattr_req(ino: u64) {
+    if let Some(d) = get() {
+        let _ = d;
+        if let Some(census) = crate::census::get() {
+            census.write_event(&format!(
+                "{{\"type\":\"ga\",\"mono_ms\":{},\"ino\":{}}}",
+                census.event_mono_ms(),
+                ino
+            ));
+        }
     }
 }
 
@@ -210,6 +275,8 @@ mod tests {
         lookup_ok(1, 2);
         forget(2);
         clear_depth();
+        lookup_name(1, b"no-such-file", true);
+        getattr_req(2);
         assert!(snap_fields().is_none());
     }
 }

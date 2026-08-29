@@ -86,13 +86,16 @@ pub enum Op {
     Releasedir,
     Setupmapping,
     Removemapping,
+    /// p73 B1: the compound read-only open vendor opcode.
+    CompoundRo,
 }
 
-const OP_NAMES: [&str; 32] = [
+const OP_NAMES: [&str; 33] = [
     "lookup", "forget", "batch_forget", "getattr", "setattr", "readlink", "symlink", "mknod",
     "mkdir", "unlink", "rmdir", "rename", "link", "open", "create", "read", "write", "flush",
     "fsync", "release", "statfs", "setxattr", "getxattr", "listxattr", "removexattr", "opendir",
     "readdir", "readdirplus", "fsyncdir", "releasedir", "setupmapping", "removemapping",
+    "compound_ro",
 ];
 
 /// Phase 17 stage timers (spec:
@@ -134,9 +137,28 @@ pub enum Stage {
     LookupEnoentMiss,
     LookupEnoentProbe,
     GetattrEnoentProbe,
+    /// p72 lever sizing: opens/flushes split by handle access mode.
+    /// NOFLUSH's removable set is flush.ro (a RO handle can never be
+    /// dirty, so its flush is a pure round trip). Count-only gauges.
+    OpenRo,
+    OpenRw,
+    FlushRo,
+    FlushRw,
+    /// p72 A1 engagement proof: NOFLUSH replies actually issued at open.
+    OpenNoflush,
+    /// p72 A1 debug: flush arrivals on handles whose open DID carry
+    /// NOFLUSH (kernel ignored) vs RO handles without the flag.
+    FlushRoNoflush,
+    /// p73 C: vring adaptive-poll spin iterations / spins that found work.
+    /// Count-only gauges recorded from the nydusd serve loop.
+    VringPollSpin,
+    VringPollHit,
+    /// p73 B1: compound-RO declines (per-file ineligibility) — the A/B's
+    /// engagement cross-check against CompoundRo serves.
+    CompoundRoDecline,
 }
 
-const STAGE_NAMES: [&str; 14] = [
+const STAGE_NAMES: [&str; 23] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -151,6 +173,15 @@ const STAGE_NAMES: [&str; 14] = [
     "lookup.enoent_miss",
     "lookup.enoent_probe",
     "getattr.enoent_probe",
+    "open.ro",
+    "open.rw",
+    "flush.ro",
+    "flush.rw",
+    "open.noflush",
+    "flush.ro_noflush",
+    "vring.poll_spin",
+    "vring.poll_hit",
+    "compound_ro.decline",
 ];
 
 #[derive(Default)]
@@ -195,8 +226,8 @@ fn json_escape(s: &str) -> String {
 /// The census state. Created by `create` (unit-testable) or `init` (the
 /// process-global, env-armed path).
 pub struct Census {
-    ops: [OpEntry; 32],
-    stages: [OpEntry; 14],
+    ops: [OpEntry; 33],
+    stages: [OpEntry; 23],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -208,7 +239,8 @@ impl Census {
     pub fn create(path: &Path, role: &str) -> std::io::Result<Census> {
         let f = std::fs::File::create(path)?;
         let c = Census {
-            ops: Default::default(),
+            // std's Default for arrays stops at 32 elements; Op has 33.
+            ops: std::array::from_fn(|_| OpEntry::default()),
             stages: Default::default(),
             mm: Default::default(),
             marker_seq: AtomicU64::new(0),
@@ -228,6 +260,12 @@ impl Census {
         self.t0.elapsed().as_millis()
     }
 
+    /// Step-window correlation for spike events (census_detail chain
+    /// records carry it so the offline join can cut them by markers).
+    pub(crate) fn event_mono_ms(&self) -> u128 {
+        self.mono_ms()
+    }
+
     fn write_line(&self, line: &str) {
         let mut out = self.out.lock().unwrap();
         let _ = out.write_all(line.as_bytes());
@@ -235,6 +273,12 @@ impl Census {
         // Per-line flush: the daemon dies by SIGTERM and there is no drop
         // path to rely on.
         let _ = out.flush();
+    }
+
+    /// Spike-event writer (census_detail chain records): same per-line
+    /// flush discipline as markers — spike artifacts, never the store.
+    pub(crate) fn write_event(&self, line: &str) {
+        self.write_line(line);
     }
 
     fn record(&self, op: Op, ns: u64, bytes: u64) {
@@ -330,13 +374,17 @@ impl Census {
                 e.bytes.load(Ordering::Relaxed)
             ));
         }
+        let detail = crate::census_detail::snap_fields()
+            .map(|f| format!(",\"detail\":{{{f}}}"))
+            .unwrap_or_default();
         format!(
-            "{{\"type\":\"snap\",\"mono_ms\":{},\"wall_ms\":{},\"fs\":{{{}}},\"mm\":{},\"stages\":{{{}}}}}",
+            "{{\"type\":\"snap\",\"mono_ms\":{},\"wall_ms\":{},\"fs\":{{{}}},\"mm\":{},\"stages\":{{{}}}{}}}",
             self.mono_ms(),
             wall_ms(),
             fs,
             mm,
-            stages
+            stages,
+            detail
         )
     }
 

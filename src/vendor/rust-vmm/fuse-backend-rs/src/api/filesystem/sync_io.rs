@@ -14,7 +14,9 @@ use super::{
     Context, DirEntry, Entry, FileLock, GetxattrReply, IoctlData, ListxattrReply, ZeroCopyReader,
     ZeroCopyWriter,
 };
-use crate::abi::fuse_abi::{stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid};
+use crate::abi::fuse_abi::{
+    stat64, statvfs64, CompoundRoOut, CreateIn, FsOptions, OpenOptions, SetattrValid,
+};
 #[cfg(feature = "virtiofs")]
 pub use crate::abi::virtio_fs::RemovemappingOne;
 #[cfg(feature = "virtiofs")]
@@ -346,6 +348,23 @@ pub trait FileSystem {
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
         // Matches the behavior of libfuse.
         Ok((None, OpenOptions::empty(), None))
+    }
+
+    /// AGENTVFS LOCAL CHANGE (p73 B1): compound read-only open — the guest
+    /// kernel patch's FUSE_COMPOUND_RO. On success returns the reply header
+    /// plus the WHOLE file content (≤ max_size bytes), which the server
+    /// writes into the guest's page-cache folios as the reply payload.
+    /// Returning `Err(ENOSYS)` marks the feature off for the mount (the
+    /// guest never retries); a per-file decline is `Ok` with
+    /// `content_size == 0` (the guest falls back to the stock open).
+    /// The default declines with ENOSYS.
+    fn compound_ro(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        _max_size: u64,
+    ) -> io::Result<(CompoundRoOut, Vec<u8>)> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
     /// Create and open a file.
@@ -1055,6 +1074,17 @@ impl<FS: FileSystem> FileSystem for Arc<FS> {
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
         self.deref().open(ctx, inode, flags, fuse_flags)
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: p73 B1 compound-RO delegation ===
+    fn compound_ro(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        max_size: u64,
+    ) -> io::Result<(CompoundRoOut, Vec<u8>)> {
+        self.deref().compound_ro(ctx, inode, max_size)
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 
     fn create(
         &self,

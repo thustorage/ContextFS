@@ -17,8 +17,8 @@ use agentvfs::working_tree::EntryKind;
 use agentvfs::{serialize_working_tree_v2, Backing, NodeKey};
 use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
 use fuse_backend_rs::api::filesystem::{
-    Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, ZeroCopyReader,
-    ZeroCopyWriter,
+    Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, OpenOptions,
+    ZeroCopyReader, ZeroCopyWriter,
 };
 use nydus_api::ConfigV2;
 
@@ -1515,17 +1515,35 @@ fn statfs_and_init_options() {
     let (_t, fs) = mount("main");
     let opts = fs.init(fuse_backend_rs::abi::fuse_abi::FsOptions::all()).unwrap();
     use fuse_backend_rs::abi::fuse_abi::FsOptions;
+    // p73 B1: the default-on compound advertise rides INIT_EXT (flags2 bit
+    // 40).
     let want = FsOptions::ASYNC_READ
         | FsOptions::PARALLEL_DIROPS
         | FsOptions::BIG_WRITES
         | FsOptions::ATOMIC_O_TRUNC
         | FsOptions::HANDLE_KILLPRIV
-        | FsOptions::CACHE_SYMLINKS;
+        | FsOptions::CACHE_SYMLINKS
+        | FsOptions::INIT_EXT
+        | FsOptions::AGENTVFS_COMPOUND_RO;
     assert_eq!(opts, want);
     assert!(!opts.contains(FsOptions::WRITEBACK_CACHE));
     let st = fs.statfs(&ctx(), ROOT_ID).unwrap();
     assert_eq!(st.f_namemax, 255);
     assert!(st.f_blocks > 0);
+}
+
+/// p73 B1: the `=0` opt-out drops the compound advertise (INIT_EXT leaves
+/// with it — nothing else in the default set needs flags2).
+#[test]
+fn init_options_compound_optout() {
+    let (_t, mut fs) = mount("main");
+    fs.set_compound_ro_for_test(false);
+    let opts = fs
+        .init(fuse_backend_rs::abi::fuse_abi::FsOptions::all())
+        .unwrap();
+    use fuse_backend_rs::abi::fuse_abi::FsOptions;
+    assert!(!opts.contains(FsOptions::AGENTVFS_COMPOUND_RO));
+    assert!(!opts.contains(FsOptions::INIT_EXT));
 }
 
 #[test]
@@ -2661,12 +2679,25 @@ fn opendir_cache_hit_reuses_snapshot_and_pins_balance() {
     assert!(present && v1 == v0, "a hit must not bump the dir version");
     assert_eq!(p1, p2, "a hit does not re-install the snapshot Arc");
     // Pin balance: every per-handle pin dropped at releasedir (both
-    // opendirs), so no child carries leftover open-handle refs.
+    // opendirs); the p72 slot itself holds exactly one pin per entry for
+    // the slot's lifetime (fh==0 readdir has no handle to pin through).
+    for (name, ino, _) in &e2 {
+        let n = fs.inode_table().get(*ino).unwrap();
+        assert_eq!(
+            n.open_handles, 1,
+            "cache-slot pin on {:?}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    // ...and the slot's pins drop with it (mutation invalidation).
+    write_file(&fs, "/slot-drop", b"x").unwrap();
+    let (_, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    assert!(!present, "the create bumped the slot away");
     for (name, ino, _) in &e2 {
         let n = fs.inode_table().get(*ino).unwrap();
         assert_eq!(
             n.open_handles, 0,
-            "leftover dir-handle pin on {:?}",
+            "slot pin dropped on {:?}",
             String::from_utf8_lossy(name)
         );
     }
@@ -3242,4 +3273,187 @@ fn staged_commit_skips_pass2_on_v4_store() {
         agentvfs::object_hash(b"bman", &body),
         "v4 entry names the manifest-body hash"
     );
+}
+
+/// p72 A1: NOFLUSH rides read-only opens only, and only when the knob is
+/// armed — a RO handle can never dirty, so its close-time FLUSH is a pure
+/// round trip; the staged-write drain on writable handles keeps flush.
+#[test]
+fn open_noflush_ro_flag_policy() {
+    let (_tmp, mut fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+
+    // Knob off (default): no flags on either access mode.
+    let (h, opts, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    fs.release(&c, e.inode, 0, h.expect("handle"), false, false, None)
+        .unwrap();
+    assert!(!opts.contains(OpenOptions::NOFLUSH), "knob off: {opts:?}");
+
+    fs.set_noflush_ro_for_test(true);
+    let (h, opts, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
+    fs.release(&c, e.inode, 0, h.expect("handle"), false, false, None)
+        .unwrap();
+    assert!(opts.contains(OpenOptions::NOFLUSH), "knob on, RO: {opts:?}");
+
+    let (h, opts, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    fs.release(&c, e.inode, 0, h.expect("handle"), false, false, None)
+        .unwrap();
+    assert!(
+        !opts.contains(OpenOptions::NOFLUSH),
+        "knob on, WR must keep flush: {opts:?}"
+    );
+}
+
+/// p72 A2: fh==0 readdir (no_opendir negotiated) paginates the root with
+/// the handle path's cookie semantics, revalidates the cache across a
+/// mutation, and rejects non-dirs.
+#[test]
+fn fh0_readdir_paginates_and_revalidates() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let mut seen = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut batch = Vec::new();
+        fs.readdir(&c, ROOT_ID, 0, 0, offset, &mut |de: DirEntry| {
+            if batch.len() == 2 {
+                return Ok(0); // buffer full: not consumed
+            }
+            batch.push((de.name.to_vec(), de.offset));
+            Ok(1)
+        })
+        .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        offset = batch.last().unwrap().1;
+        seen.extend(batch.into_iter().map(|(n, _)| n));
+    }
+    seen.sort();
+    assert_eq!(seen, entry_names(&dir_entries(&fs, "/").unwrap()));
+    // Mutation invalidates the mandatory cache: the next fh0 listing
+    // rebuilds and serves it.
+    write_file(&fs, "/fh0-new", b"x").unwrap();
+    let mut seen2 = Vec::new();
+    fs.readdir(&c, ROOT_ID, 0, 0, 0, &mut |de: DirEntry| {
+        seen2.push(de.name.to_vec());
+        Ok(1)
+    })
+    .unwrap();
+    assert!(seen2.contains(&b"fh0-new".to_vec()));
+    // fh0 on a regular file is ENOTDIR.
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let err = fs
+        .readdir(&c, e.inode, 0, 0, 0, &mut |_de| Ok(1))
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+}
+
+/// p72 A2: fh==0 readdirplus serves attrs with entries and keeps the
+/// plus-ref accounting (one ref per consumed entry, repaid here).
+#[test]
+fn fh0_readdirplus_serves_attrs_and_balances_refs() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let mut names = Vec::new();
+    let mut plus_refs: Vec<u64> = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut batch = Vec::new();
+        fs.readdirplus(&c, ROOT_ID, 0, 0, offset, &mut |de: DirEntry, e: Entry| {
+            if batch.len() == 2 {
+                return Ok(0); // not consumed: the fs drops its transient ref
+            }
+            batch.push((de.name.to_vec(), de.offset, e.inode));
+            Ok(1)
+        })
+        .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        offset = batch.last().unwrap().1;
+        names.extend(batch.iter().map(|(n, _, _)| n.clone()));
+        plus_refs.extend(batch.into_iter().map(|(_, _, ino)| ino));
+    }
+    names.sort();
+    assert_eq!(names, entry_names(&dir_entries(&fs, "/").unwrap()));
+    for ino in plus_refs {
+        fs.forget(&c, ino, 1);
+    }
+}
+
+/// p73 B1: the compound-RO serve returns the whole file (fh 0,
+/// content_size == len) byte-for-byte with the stock read path, for both
+/// base-backed and WorkingTree (overlay) content; the knob gates ENOSYS.
+#[test]
+fn compound_ro_serves_whole_file() {
+    let (_t, mut fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+
+    // Knob off (the `=0` opt-out; default is ON since the §4bf flip):
+    // ENOSYS — the guest marks the feature off for the mount.
+    fs.set_compound_ro_for_test(false);
+    let err = fs.compound_ro(&c, e.inode, 128 * 1024).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOSYS));
+
+    fs.set_compound_ro_for_test(true);
+    let want = read_file(&fs, "/hello.txt").unwrap();
+    assert!(!want.is_empty());
+    let (out, content) = fs.compound_ro(&c, e.inode, 128 * 1024).unwrap();
+    assert_eq!(out.open.fh, 0);
+    assert_eq!(out.content_size, want.len() as u64);
+    assert_eq!(content, want);
+
+    // Overlay (WorkingTree) content compounds byte-for-byte too.
+    write_file(&fs, "/compound-new", b"fresh overlay bytes").unwrap();
+    let e2 = lp(&fs, "/compound-new").unwrap();
+    let (out2, content2) = fs.compound_ro(&c, e2.inode, 128 * 1024).unwrap();
+    assert_eq!(out2.open.fh, 0);
+    assert_eq!(out2.content_size, content2.len() as u64);
+    assert_eq!(content2, b"fresh overlay bytes");
+}
+
+/// p73 B1: per-file declines reply EMPTY (content_size 0) so the guest
+/// falls back to the stock open — over the guest's folio budget
+/// (max_size < i_size) and non-regular inodes.
+#[test]
+fn compound_ro_decline_policy() {
+    let (_t, mut fs) = mount("main");
+    fs.set_compound_ro_for_test(true);
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let size = read_file(&fs, "/hello.txt").unwrap().len() as u64;
+    assert!(size > 1);
+
+    // The guest's folio budget below our size → decline.
+    let (out, content) = fs.compound_ro(&c, e.inode, size - 1).unwrap();
+    assert_eq!(out.content_size, 0);
+    assert!(content.is_empty());
+
+    // A directory declines (the guest gates S_ISREG; belt and suspenders).
+    let (out, content) = fs.compound_ro(&c, ROOT_ID, 128 * 1024).unwrap();
+    assert_eq!(out.content_size, 0);
+    assert!(content.is_empty());
+}
+
+/// p73 B1: the fh-0 compound-handle tails — read serves from the tree/base
+/// (the guest's page cache was evicted), flush/fsync/release are no-ops.
+#[test]
+fn compound_ro_fh0_tails() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let want = read_file(&fs, "/hello.txt").unwrap();
+
+    let mut w = VecWriter::default();
+    let n = fs
+        .read(&c, e.inode, 0, &mut w, want.len() as u32, 0, None, 0)
+        .unwrap();
+    assert_eq!(&w.0[..n], &want[..]);
+
+    fs.flush(&c, e.inode, 0, 0).unwrap();
+    fs.fsync(&c, e.inode, false, 0).unwrap();
+    fs.release(&c, e.inode, 0, 0, false, false, None).unwrap();
 }

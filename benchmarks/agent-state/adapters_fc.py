@@ -965,11 +965,18 @@ class FcAgentvfsAdapter:
             # CONFIG_OVERLAY_FS_REDIRECT_DIR=y there lets the guest rename
             # LOWER dirs (stock answers EXDEV), and the block initrd's
             # overlay.ko is vermagic-paired to it (a stock-kernel block boot
-            # fails loudly at the overlay mount). AGENTVFS_FC_KERNEL wins.
+            # fails loudly at the overlay mount). Plain fs-arm runs default
+            # to vmlinuz-compound (2026-08-29, the p73 B1 flip, §4bf):
+            # vmlinuz-dax + the compound-RO patch — with the daemon knob
+            # default-on the RO small-file open+read+flush+release chain
+            # folds into one round trip (ops −19.5%, wall −8.5% median).
+            # AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
                 "AGENTVFS_FC_KERNEL",
                 str(FIX / "vmlinuz-dax")
                 if (self._dax() or self._block()) and (FIX / "vmlinuz-dax").exists()
+                else str(FIX / "vmlinuz-compound")
+                if (FIX / "vmlinuz-compound").exists()
                 else str(FIX / "vmlinuz")),
             "initrd_path": os.environ.get(
                 "AGENTVFS_FC_INITRD",

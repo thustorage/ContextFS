@@ -146,8 +146,10 @@ pub struct Node {
     /// across opendirs while both counters match. Lifecycle is the node's:
     /// eviction (deleted+drained), `install`, and `clear` drop it with the
     /// node — exactly the invalidation boundary; `bump_dir_version` clears
-    /// it eagerly. Live nodes are never evicted (`evict_if_drained`), so a
-    /// cached nodeid always resolves — no cache-held pins are needed.
+    /// it eagerly. p72 A2: an installed slot holds one open-handle pin per
+    /// entry nodeid (dropped wherever the slot drops) so fh==0 readdir
+    /// pagination — no opendir handle to pin through — cannot lose a
+    /// drain-evicted child between pages.
     /// Runtime-only: skipped from the fork state blob (a restored daemon
     /// rebuilds lazily; `restore_state`'s epoch bump stale-checks anything
     /// the install kept). Fork tests never arm the cache, so the Phase 6
@@ -526,9 +528,13 @@ impl InodeTable {
     /// reads the mode's immutable file-type bits.
     pub fn bump_dir_version(&self, id: u64) {
         let mut inner = self.lock();
-        if let Some(node) = inner.by_id.get_mut(&id) {
+        let old = inner.by_id.get_mut(&id).map(|node| {
             node.dir_version = node.dir_version.saturating_add(1);
-            node.dir_cache = None;
+            // p72 A2: the slot's pins drop with it.
+            node.dir_cache.take()
+        });
+        if let Some(Some(slot)) = old {
+            Self::unpin_snapshot(&mut inner, &slot.entries);
         }
     }
 
@@ -536,6 +542,11 @@ impl InodeTable {
     /// — only when the dir's version still equals `expect_version` and the
     /// node is live (fail-closed: a raced mutation discards the build instead
     /// of caching a stale list; the next opendir rebuilds).
+    /// p72 A2 (no_opendir): an installed slot now PINS its entry nodeids
+    /// (one open-handle ref each, dropped when the slot drops) — fh==0
+    /// readdir pagination has no opendir handle to hold them, and an
+    /// unpinned snapshot-only child could drain-evict between pages (the
+    /// lost-entry-per-page class).
     pub fn cache_dir_snapshot(
         &self,
         id: u64,
@@ -544,14 +555,48 @@ impl InodeTable {
         entries: std::sync::Arc<Vec<DirSnapEntry>>,
     ) {
         let mut inner = self.lock();
-        if let Some(node) = inner.by_id.get_mut(&id) {
-            if !node.deleted && node.dir_version == expect_version {
-                node.dir_cache = Some(DirCacheSlot {
-                    version: expect_version,
-                    epoch,
-                    entries,
-                });
+        // Validate + extract the old slot first: the pin section also needs
+        // &mut Inner, so the node borrow must end before it.
+        let old_slot = match inner.by_id.get_mut(&id) {
+            Some(node) if !node.deleted && node.dir_version == expect_version => {
+                node.dir_cache.take()
             }
+            // fail-closed: a raced mutation discards the build
+            _ => return,
+        };
+        if let Some(old) = old_slot {
+            Self::unpin_snapshot(&mut inner, &old.entries);
+        }
+        Self::pin_snapshot(&mut inner, &entries);
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.dir_cache = Some(DirCacheSlot {
+                version: expect_version,
+                epoch,
+                entries,
+            });
+        }
+    }
+
+    /// p72 A2: one open-handle pin per cached entry nodeid (skipped when the
+    /// child already left the table between build and install — the fh0
+    /// readers skip it via node lookup, the plain-readdir name is the
+    /// sanctioned stale entry).
+    fn pin_snapshot(inner: &mut Inner, entries: &[DirSnapEntry]) {
+        for e in entries {
+            if let Some(n) = inner.by_id.get_mut(&e.nodeid) {
+                n.open_handles = n.open_handles.saturating_add(1);
+            }
+        }
+    }
+
+    fn unpin_snapshot(inner: &mut Inner, entries: &[DirSnapEntry]) {
+        for e in entries {
+            if let Some(n) = inner.by_id.get_mut(&e.nodeid) {
+                n.open_handles = n.open_handles.saturating_sub(1);
+            }
+            // Mirror close_handle: an entry whose last ref was the slot's
+            // pin drains and (when deleted) evicts here.
+            Self::evict_if_drained(inner, e.nodeid);
         }
     }
 
@@ -645,7 +690,12 @@ impl InodeTable {
             .unwrap_or(false);
         if drained {
             // The identity key was already retired by mark_deleted.
-            inner.by_id.remove(&id);
+            // p72 A2: an evicted node's cache slot unpins its entries.
+            if let Some(node) = inner.by_id.remove(&id) {
+                if let Some(slot) = node.dir_cache {
+                    Self::unpin_snapshot(inner, &slot.entries);
+                }
+            }
         }
     }
 }
@@ -892,5 +942,71 @@ mod tests {
         assert_eq!(t2.get_by_key(&overlay_key(b"/live")).unwrap().id, live.id);
         // t2's own root (Base(7)) is gone; the restored root is Base(1).
         assert_eq!(t2.get(1).unwrap().key, NodeKey::Base(1));
+    }
+
+    #[test]
+    fn dir_cache_slot_pins_entries_and_unpins_on_every_drop() {
+        // p72 A2: an installed slot holds one open-handle pin per entry
+        // nodeid; bump (mutation invalidation) and eviction both drop the
+        // pins, and a child whose last ref was the pin drain-evicts.
+        let t = InodeTable::new(1);
+        let (dir, _) = t
+            .get_or_alloc(overlay_key(b"/d"), b"/d", b"/d", Backing::Overlay, true)
+            .unwrap();
+        let (a, _) = t
+            .get_or_alloc(overlay_key(b"/d/a"), b"/d/a", b"/d/a", Backing::Overlay, true)
+            .unwrap();
+        let (b, _) = t
+            .get_or_alloc(overlay_key(b"/d/b"), b"/d/b", b"/d/b", Backing::Overlay, true)
+            .unwrap();
+        let entries = std::sync::Arc::new(vec![
+            DirSnapEntry { name: b"a".to_vec(), nodeid: a.id, type_: 8 },
+            DirSnapEntry { name: b"b".to_vec(), nodeid: b.id, type_: 8 },
+        ]);
+        let (oa, ob) = (
+            t.get(a.id).unwrap().open_handles,
+            t.get(b.id).unwrap().open_handles,
+        );
+
+        let v = t.get(dir.id).unwrap().dir_version;
+        t.cache_dir_snapshot(dir.id, v, 1, entries.clone());
+        assert_eq!(t.get(a.id).unwrap().open_handles, oa + 1, "pin at install");
+        assert_eq!(t.get(b.id).unwrap().open_handles, ob + 1);
+
+        // Mutation invalidation unpins.
+        t.bump_dir_version(dir.id);
+        assert!(t.get(dir.id).unwrap().dir_cache.is_none());
+        assert_eq!(t.get(a.id).unwrap().open_handles, oa, "unpin on bump");
+
+        // Reinstall, then evict the DIR (deleted + drained): the slot's
+        // pins drop with the node...
+        let v = t.get(dir.id).unwrap().dir_version;
+        t.cache_dir_snapshot(dir.id, v, 1, entries);
+        assert_eq!(t.get(a.id).unwrap().open_handles, oa + 1);
+        t.mark_deleted(dir.id, None);
+        t.forget(dir.id, 1);
+        assert!(t.get(dir.id).is_none(), "deleted+drained dir evicts");
+        assert_eq!(t.get(a.id).unwrap().open_handles, oa, "eviction unpins");
+
+        // ...and a DELETED child whose last ref was the pin drain-evicts on
+        // unpin (the mirror of close_handle).
+        let (c, _) = t
+            .get_or_alloc(overlay_key(b"/d2/c"), b"/d2/c", b"/d2/c", Backing::Overlay, true)
+            .unwrap();
+        let (d2, _) = t
+            .get_or_alloc(overlay_key(b"/d2"), b"/d2", b"/d2", Backing::Overlay, true)
+            .unwrap();
+        let entries2 = std::sync::Arc::new(vec![DirSnapEntry {
+            name: b"c".to_vec(),
+            nodeid: c.id,
+            type_: 8,
+        }]);
+        let v = t.get(d2.id).unwrap().dir_version;
+        t.cache_dir_snapshot(d2.id, v, 1, entries2);
+        t.mark_deleted(c.id, None);
+        t.forget(c.id, 1);
+        assert!(t.get(c.id).is_some(), "cache pin keeps the deleted child");
+        t.bump_dir_version(d2.id);
+        assert!(t.get(c.id).is_none(), "unpin drain-evicts the deleted child");
     }
 }

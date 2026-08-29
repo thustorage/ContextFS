@@ -34,6 +34,14 @@ impl FileSystem for Vfs {
             } else {
                 n_opts.out_opts.remove(FsOptions::ZERO_MESSAGE_OPENDIR);
             }
+            // AGENTVFS LOCAL CHANGE (p72): log the no_opendir negotiation
+            // inputs at INIT — the knob sits behind the hybrid-mode
+            // override in nydusd, and this line is the field proof.
+            info!(
+                "vfs init: no_opendir_armed={} kernel_zero_msg_opendir={}",
+                n_opts.no_opendir,
+                !(opts & FsOptions::ZERO_MESSAGE_OPENDIR).is_empty()
+            );
             if n_opts.no_writeback {
                 n_opts.out_opts.remove(FsOptions::WRITEBACK_CACHE);
             }
@@ -59,7 +67,10 @@ impl FileSystem for Vfs {
             for fs in superblocks.iter().flatten() {
                 let sub = fs.init(n_opts.out_opts)?;
                 merged |= sub
-                    & (FsOptions::MAP_ALIGNMENT | FsOptions::PERFILE_DAX | FsOptions::INIT_EXT);
+                    & (FsOptions::MAP_ALIGNMENT
+                        | FsOptions::PERFILE_DAX
+                        | FsOptions::INIT_EXT
+                        | FsOptions::AGENTVFS_COMPOUND_RO);
             }
             n_opts.out_opts = merged;
             // === AGENTVFS LOCAL CHANGE END ===
@@ -350,6 +361,20 @@ impl FileSystem for Vfs {
             (Right(fs), idata) => fs.open(ctx, idata.ino(), flags, fuse_flags),
         }
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: p73 B1 compound-RO forwarding ===
+    fn compound_ro(
+        &self,
+        ctx: &Context,
+        inode: VfsInode,
+        max_size: u64,
+    ) -> Result<(CompoundRoOut, Vec<u8>)> {
+        match self.get_real_rootfs(inode)? {
+            (Left(fs), idata) => fs.compound_ro(ctx, idata.ino(), max_size),
+            (Right(fs), idata) => fs.compound_ro(ctx, idata.ino(), max_size),
+        }
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 
     fn create(
         &self,

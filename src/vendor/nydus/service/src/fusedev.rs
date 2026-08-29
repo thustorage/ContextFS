@@ -819,9 +819,8 @@ pub fn create_vfs_backend(
         // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs backend type ===
         FsBackendType::AgentVfs => {
             // AgentVfs is writable and keeps per-handle staged writes, so
-            // open/opendir must reach the backend (same shape as
-            // passthroughfs). killpriv_v2 matches the advertised
-            // HANDLE_KILLPRIV support.
+            // open must reach the backend (same shape as passthroughfs).
+            // killpriv_v2 matches the advertised HANDLE_KILLPRIV support.
             opts.no_open = false;
             opts.no_opendir = false;
             opts.killpriv_v2 = true;
@@ -835,8 +834,29 @@ pub fn create_vfs_backend(
         opts.killpriv_v2 = true;
     }
 
-    let vfs = fuse_backend_rs::api::Vfs::new(opts);
-    Ok(Arc::new(vfs))
+    // === AGENTVFS LOCAL CHANGE BEGIN: p72 A2 no_opendir knob ===
+    // Default ON since the p72 A/B (2026-08-28, §4be): the kernel stops
+    // sending OPENDIR/RELEASEDIR and issues READDIR/READDIRPLUS with fh=0,
+    // which AgentVfs serves from its per-node snapshot cache
+    // (pin-at-install). `AGENTVFS_NOOPENDIR=0` opts out. Must sit AFTER the
+    // hybrid-mode override above, which stomps no_opendir (the dig's
+    // virtiofs path runs hybrid_mode=true — the p72 envprobe arc).
+    if fs_type == FsBackendType::AgentVfs {
+        opts.no_opendir = std::env::var("AGENTVFS_NOOPENDIR").as_deref() != Ok("0");
+        info!(
+            "agentvfs create_vfs_backend: no_opendir={} (AGENTVFS_NOOPENDIR=0 opts out)",
+            opts.no_opendir
+        );
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
+
+    let vfs = Arc::new(fuse_backend_rs::api::Vfs::new(opts));
+    info!(
+        "agentvfs create_vfs_backend done: no_opendir={} vfs={:p}",
+        vfs.options().no_opendir,
+        Arc::as_ptr(&vfs)
+    );
+    Ok(vfs)
 }
 
 #[cfg(test)]

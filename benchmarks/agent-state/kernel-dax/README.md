@@ -51,3 +51,31 @@ for DAX runs when present; `G13_KERNEL` / `AGENTVFS_FC_KERNEL` override.
 The `-dax` kernel has virtiofs built in, so the initramfs skips the
 `virtiofs.ko` copy/insmod (both scripts detect this via the kver regex not
 matching).
+
+## p73 B1: compound read-only open (fuse-compound-ro.patch)
+
+`fs/fuse/{file.c,fuse_i.h,inode.c}`, ~240 lines, stacked ON the dax patch:
+
+- New vendor opcode `FUSE_COMPOUND_RO` (0x41470001, outside upstream's
+  range — both ends are ours) negotiated by INIT flags2 bit 40
+  (`FUSE_AGENTVFS_COMPOUND_RO`, guest offers, daemon intersects). One round
+  trip replaces an RO small-file (≤128 KiB) open + reads + flush + release
+  chain: the reply writes the whole file into fresh page-cache folios
+  attached with KEEP_CACHE under an fh-0 handle (the no_open shape — no
+  FLUSH/RELEASE ever sent; reads, mmaps, and lseeks serve locally).
+- Exact fill or decline: any reply whose `content_size` ≠ the guest's
+  i_size (incl. the daemon's empty per-file decline) falls back to the
+  stock open — the compound must never break an open, and ENOSYS marks the
+  feature off for the mount.
+- Folios live off the mapping until the reply succeeds, so unwinding never
+  has to remove cached content; a raced filler keeps its own copy
+  (`filemap_add_folio` EEXIST).
+
+Build the variant (leaves vmlinuz-dax untouched):
+
+    COMPOUND_RO=1 bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-compound
+
+The two variants share the build tree; the script fails loudly if asked to
+build dax on a compound-patched tree (revert with `patch -p1 -R` or
+re-extract).

@@ -76,6 +76,27 @@ impl<'a, S: BitmapSlice + Default> Reader<'a, S> {
     }
 }
 
+/// AGENTVFS LOCAL CHANGE (p72 wire debug, env-gated, spike-only — not for
+/// production): tee every fusedev reply byte stream to the file named by
+/// FUSE_WIRE_LOG (raw FUSE messages, header included, back to back).
+#[cfg(target_os = "linux")]
+fn wire_log(data: &[u8]) {
+    use std::io::Write as _;
+    use std::sync::OnceLock;
+    static LOG: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    if data.is_empty() {
+        return;
+    }
+    if let Some(mut f) = LOG
+        .get_or_init(|| {
+            std::env::var_os("FUSE_WIRE_LOG").and_then(|p| std::fs::File::create(p).ok())
+        })
+        .as_ref()
+    {
+        let _ = f.write_all(data);
+    }
+}
+
 /// Writer to send FUSE reply to the FUSE driver.
 ///
 /// There are a few special properties to follow:
@@ -149,6 +170,10 @@ impl<'a, S: BitmapSlice> FuseDevWriter<'a, S> {
             Some(Writer::FuseDev(w)) => w.buf.as_slice(),
             _ => &[],
         };
+        // AGENTVFS LOCAL CHANGE (p72 wire debug, env-gated, not for
+        // production): tee every reply (header+payload) to $FUSE_WIRE_LOG.
+        wire_log(&self.buf);
+        wire_log(o);
         let res = match (self.buf.len(), o.len()) {
             (0, 0) => Ok(0),
             (0, _) => write(self.fd, o),
@@ -282,6 +307,7 @@ impl<'a, S: BitmapSlice> FuseDevWriter<'a, S> {
     }
 
     fn do_write(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+        wire_log(data);
         write(fd, data).map_err(|e| {
             error! {"fail to write to fuse device fd {}: {}, {:?}", fd, e, data};
             io::Error::other(format!("{e}"))
@@ -316,6 +342,15 @@ impl<S: BitmapSlice> Write for FuseDevWriter<'_, S> {
         } else {
             if bufs.is_empty() {
                 return Ok(0);
+            }
+            // AGENTVFS LOCAL CHANGE (p72 wire debug): tee the vectored form.
+            {
+                let total: usize = bufs.iter().map(|b| b.len()).sum();
+                let mut flat = Vec::with_capacity(total);
+                for b in bufs {
+                    flat.extend_from_slice(b);
+                }
+                wire_log(&flat);
             }
             writev(self.fd, bufs)
                 .inspect(|&x| {

@@ -162,6 +162,8 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Rename as u32 => self.rename(ctx),
             x if x == Opcode::Link as u32 => self.link(ctx),
             x if x == Opcode::Open as u32 => self.open(ctx),
+            // AGENTVFS LOCAL CHANGE (p73 B1): the vendor opcode arm.
+            x if x == Opcode::CompoundRo as u32 => self.compound_ro(ctx),
             x if x == Opcode::Read as u32 => self.read(ctx),
             x if x == Opcode::Write as u32 => self.write(ctx),
             x if x == Opcode::Statfs as u32 => self.statfs(ctx),
@@ -469,6 +471,18 @@ impl<F: FileSystem + Sync> Server<F> {
             Err(e) => ctx.reply_error(e),
         }
     }
+
+    // === AGENTVFS LOCAL CHANGE BEGIN: p73 B1 compound-RO dispatch ===
+    fn compound_ro<S: BitmapSlice>(&self, mut ctx: SrvContext<'_, F, S>) -> Result<usize> {
+        let CompoundRoIn { max_size, .. } =
+            ctx.r.read_obj().map_err(Error::DecodeMessage)?;
+
+        match self.fs.compound_ro(ctx.context(), ctx.nodeid(), max_size) {
+            Ok((out, content)) => ctx.reply_ok(Some(out), Some(&content)),
+            Err(e) => ctx.reply_error(e),
+        }
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
 
     fn read<S: BitmapSlice>(&self, mut ctx: SrvContext<'_, F, S>) -> Result<usize> {
         let ReadIn {

@@ -8,6 +8,7 @@
 
 pub mod attrs;
 pub mod census;
+pub mod census_detail;
 pub mod compress;
 pub mod dax_dirty;
 pub mod error;

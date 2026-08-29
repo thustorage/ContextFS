@@ -76,7 +76,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuse_backend_rs::abi::fuse_abi::{
-    stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid, FUSE_ATTR_DAX,
+    stat64, statvfs64, CompoundRoOut, CreateIn, FsOptions, OpenOptions, SetattrValid,
+    FUSE_ATTR_DAX,
 };
 use fuse_backend_rs::abi::virtio_fs::{RemovemappingOne, SetupmappingFlags};
 use fuse_backend_rs::api::filesystem::{
@@ -367,6 +368,29 @@ const ENV_ATTRS_MEMO: &str = "AGENTVFS_ATTRS_MEMO";
 /// defensive dot entries) stay bare ENOENT either way — a cached negative
 /// for the pack name would hide a freshly-served pack mid-rollback.
 const ENV_NEG_ENTRY_CACHE: &str = "AGENTVFS_NEG_ENTRY_CACHE";
+
+/// p72 A1 (opt-in pending the A/B): read-only opens reply FOPEN_NOFLUSH —
+/// a RO handle can never become dirty, so its close-time FLUSH is a pure
+/// round trip (the daemon's flush on a clean handle is already a no-op;
+/// p72 census: flush.ro = 5.2% of all ops on the record dig). The
+/// staged-write drain rides flush/fsync on WRITABLE handles, which never
+/// carry the flag. `=1` arms; unset/0 = the pre-knob behavior.
+const ENV_NOFLUSH_RO: &str = "AGENTVFS_NOFLUSH_RO";
+
+/// p73 B1 (**default ON** since the §4bf flip, 2026-08-29): advertise the
+/// vendor INIT bit `AGENTVFS_COMPOUND_RO` (flags2 bit 40) and serve the
+/// compound read-only open opcode — the patched guest kernel folds an RO
+/// small-file open+read+flush+release chain into ONE request whose reply
+/// fills the guest page cache directly (A/B: ops −19.5%, wall −8.5%
+/// median). Inert against stock guests (they never offer bit 40). `=0`
+/// opts out (the advertise is dropped; a patched guest gets ENOSYS once
+/// and falls back to the stock open path).
+const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
+
+/// p73 B1: whole-file content cap for a compound reply — mirrors the guest
+/// patch's `FUSE_COMPOUND_RO_MAX` (its folio budget). Larger files decline
+/// to the stock open path.
+const COMPOUND_RO_CAP: u64 = 128 * 1024;
 
 /// 17-A memo bound (blocks average ~150 B; 4096 entries ~= 600 KB).
 /// Clear-on-full: blunt, but the memo is a pure read cache of immutable
@@ -659,6 +683,10 @@ struct FileHandle {
     staged: Option<ChunkedStage>,
     #[serde(skip)]
     dirty: bool,
+    /// p72 A1 debug (runtime-only): the open reply carried FOPEN_NOFLUSH —
+    /// a flush arriving on such a handle means the guest ignored the flag.
+    #[serde(skip)]
+    noflush: bool,
     /// Overlay blob hash captured at open: keeps a deleted-but-open overlay
     /// file readable after its WorkingTree entry is tombstoned.
     fallback_blob: Option<Hash>,
@@ -2105,6 +2133,13 @@ pub struct AgentVfs {
     /// behavior). Only the genuine-miss exit of `lookup` consults it — the
     /// internal probe sites ignore it and always reply bare ENOENT.
     neg_entry_cache: bool,
+    /// p72 A1: armed by `AGENTVFS_NOFLUSH_RO=1` (opt-in; see
+    /// ENV_NOFLUSH_RO). Consulted only at `open`'s reply.
+    noflush_ro: bool,
+    /// p73 B1: armed by default; `AGENTVFS_COMPOUND_RO=0` opts out (see
+    /// ENV_COMPOUND_RO). Gates the INIT advertise and the `compound_ro`
+    /// serve.
+    compound_ro_on: bool,
     /// Phase 25 block-hybrid shared state (builder + harvest driver; the
     /// builder retains the mount/RAFS configs and bootstrap its views
     /// need). None on the fs arm (default).
@@ -2492,6 +2527,8 @@ impl AgentVfs {
             attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() == Ok("1"),
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
+            noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
+            compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
             block,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2594,6 +2631,8 @@ impl AgentVfs {
             attrs_memo_on: false,
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: false,
+            noflush_ro: false,
+            compound_ro_on: false,
             block: None,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2653,6 +2692,21 @@ impl AgentVfs {
     #[doc(hidden)]
     pub fn set_neg_entry_cache_for_test(&mut self, on: bool) {
         self.neg_entry_cache = on;
+    }
+
+    /// p72 A1: test-only override (same env-race rationale; production
+    /// arming is `AGENTVFS_NOFLUSH_RO=1` at `new`, default OFF pending the
+    /// A/B).
+    #[doc(hidden)]
+    pub fn set_noflush_ro_for_test(&mut self, on: bool) {
+        self.noflush_ro = on;
+    }
+
+    /// p73 B1: test-only override (same env-race rationale; production
+    /// arming is default-ON at `new`, `AGENTVFS_COMPOUND_RO=0` opts out).
+    #[doc(hidden)]
+    pub fn set_compound_ro_for_test(&mut self, on: bool) {
+        self.compound_ro_on = on;
     }
 
     /// Phase 21: test-only probes of the DAX scratch registry.
@@ -3569,6 +3623,7 @@ impl AgentVfs {
                                 sync: fh.sync,
                                 staged: None,
                                 dirty: false,
+                                noflush: fh.noflush,
                                 fallback_blob: fh.fallback_blob,
                             },
                         )
@@ -3748,6 +3803,9 @@ impl AgentVfs {
             .collect();
         let mut handles = self.handles_lock();
         rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+        // The inode table resets with the swap; depth state re-derives from
+        // the new lineage's lookups.
+        crate::census_detail::clear_depth();
         for fh in handles.files.values_mut() {
             fh.staged = None;
             fh.dirty = false;
@@ -5496,10 +5554,10 @@ impl AgentVfs {
     /// cache is armed AND the (dir_version, tree epoch) pair still matches.
     /// The entries are cloned out of the shared Arc — the handle owns its
     /// Vec, so the Phase 6 fork state blob shape is unchanged.
-    fn opendir_cache_entries(&self, node: &Node) -> Option<Vec<DirSnapEntry>> {
-        if !self.opendir_cache {
-            return None;
-        }
+    /// Unconditional cache read (validity = the (dir_version, tree epoch)
+    /// pair still matches). The p72 fh==0 readdir path is mandatory-cache;
+    /// the 17-O opendir path reads it through the `opendir_cache` knob.
+    fn dir_cache_lookup(&self, node: &Node) -> Option<Vec<DirSnapEntry>> {
         let slot = node.dir_cache.as_ref()?;
         if slot.version != node.dir_version
             || slot.epoch != self.tree_epoch.load(Ordering::Relaxed)
@@ -5507,6 +5565,39 @@ impl AgentVfs {
             return None;
         }
         Some((*slot.entries).clone())
+    }
+
+    fn opendir_cache_entries(&self, node: &Node) -> Option<Vec<DirSnapEntry>> {
+        if !self.opendir_cache {
+            return None;
+        }
+        self.dir_cache_lookup(node)
+    }
+
+    /// p72 A2 (no_opendir): entry source for READDIR/READDIRPLUS arriving
+    /// with fh==0 — the kernel negotiated no_opendir, so no opendir handle
+    /// exists. Mandatory per-node snapshot cache (pins held by the slot
+    /// itself): a hit revalidates (dir_version, tree epoch); a miss builds
+    /// dir_snapshot and installs (cache_dir_snapshot fail-closes on a raced
+    /// mutation — the fresh build is served uncached).
+    fn dir_entries_fh0(&self, inode: u64) -> io::Result<Vec<DirSnapEntry>> {
+        let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
+        if !self.is_dir_node(&node)? {
+            return Err(io_err(libc::ENOTDIR));
+        }
+        if let Some(cached) = self.dir_cache_lookup(&node) {
+            crate::census::stage_gauge(crate::census::Stage::OpendirCacheHit, 0);
+            return Ok(cached);
+        }
+        crate::census::stage_gauge(crate::census::Stage::OpendirCacheMiss, 0);
+        let built = self.dir_snapshot(&node)?;
+        self.table.cache_dir_snapshot(
+            node.id,
+            node.dir_version,
+            self.tree_epoch.load(Ordering::Relaxed),
+            std::sync::Arc::new(built.clone()),
+        );
+        Ok(built)
     }
 
     fn dir_snapshot(&self, node: &Node) -> io::Result<Vec<DirSnapEntry>> {
@@ -5733,6 +5824,40 @@ impl AgentVfs {
             }
         }
         Ok(result)
+    }
+
+    /// p73 B1: read for a compound-RO handle (fh 0). The guest's compound
+    /// open fills the page cache with KEEP_CACHE and never opens a daemon
+    /// handle, so FUSE_READ with fh 0 only arrives when the cache was
+    /// evicted under pressure — serve straight from the tree/base exactly
+    /// like the staged-less tail of `read` (compound handles are read-only;
+    /// there is no staged view and no fallback snapshot — resolve live).
+    fn read_fh0(
+        &self,
+        inode: u64,
+        w: &mut dyn ZeroCopyWriter,
+        size: u32,
+        offset: u64,
+    ) -> io::Result<usize> {
+        let node = self
+            .table
+            .get(inode)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        if let Some(e) = self.wt.lookup(&node.path) {
+            if e.kind != EntryKind::Blob {
+                return Err(io_err(libc::EIO));
+            }
+            return self.read_overlay(&e.hash, w, size, offset);
+        }
+        match node.backing {
+            Backing::Base(ino) => self.read_base(ino, w, size, offset),
+            Backing::Overlay => match node.deleted_entry {
+                Some(e) if e.kind == EntryKind::Blob => {
+                    self.read_overlay(&e.hash, w, size, offset)
+                }
+                _ => Ok(0),
+            },
+        }
     }
 
     fn base_xattr(&self, node: &Node, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
@@ -6649,6 +6774,12 @@ impl FileSystem for AgentVfs {
             // mark (see entry_for); overlay files stay on the FUSE path.
             opts |= FsOptions::INIT_EXT | FsOptions::PERFILE_DAX;
         }
+        if self.compound_ro_on {
+            // p73 B1: the vendor bit lives in flags2 (bit 40), so INIT_EXT
+            // rides along. A stock guest kernel ignores unknown flags2
+            // bits; the patched one compounds RO small-file opens.
+            opts |= FsOptions::INIT_EXT | FsOptions::AGENTVFS_COMPOUND_RO;
+        }
         Ok(opts)
     }
 
@@ -6740,7 +6871,10 @@ impl FileSystem for AgentVfs {
             Err(e) => return Err(e),
         };
         match self.entry_for(&node) {
-            Ok(e) => Ok(e),
+            Ok(e) => {
+                crate::census_detail::lookup_ok(parent, e.inode);
+                Ok(e)
+            }
             Err(e) => {
                 // The ref is owed only for a successful reply.
                 self.table.forget(node.id, 1);
@@ -6754,6 +6888,7 @@ impl FileSystem for AgentVfs {
         if inode == RB_PACK_INO {
             return; // synthetic: no table ref, no scratch
         }
+        crate::census_detail::forget(inode);
         self.table.forget(inode, count);
         // Phase 21 §10: a drained scratch-backed node drops its scratch.
         self.maybe_drop_scratch(inode);
@@ -6765,6 +6900,7 @@ impl FileSystem for AgentVfs {
             if inode == RB_PACK_INO {
                 continue; // synthetic: no table ref, no scratch
             }
+            crate::census_detail::forget(inode);
             self.table.forget(inode, count);
             self.maybe_drop_scratch(inode);
         }
@@ -7511,6 +7647,7 @@ impl FileSystem for AgentVfs {
                 .deleted_entry
                 .filter(|e| e.kind == EntryKind::Blob)
                 .map(|e| e.hash));
+        let noflush = !writable && self.noflush_ro;
         let id = {
             let mut handles = self.handles_lock();
             let id = handles.alloc();
@@ -7523,14 +7660,37 @@ impl FileSystem for AgentVfs {
                     sync: flags_are_sync(flags),
                     staged,
                     dirty: false,
+                    noflush,
                     fallback_blob,
                 },
             );
             id
         };
         self.table.open_handle(node.id);
+        crate::census::stage_gauge(
+            if writable {
+                crate::census::Stage::OpenRw
+            } else {
+                crate::census::Stage::OpenRo
+            },
+            1,
+        );
+        crate::census_detail::open(id, !writable, matches!(&node.backing, Backing::Base(_)));
         // No KEEP_CACHE: overlay content changes underneath the page cache.
-        Ok((Some(id), OpenOptions::empty(), None))
+        // p72 A1 (knob-gated): a RO handle can never dirty, so its
+        // close-time FLUSH is a pure round trip — answer NOFLUSH and the
+        // guest skips it. RELEASE still arrives (handle lifecycle
+        // unchanged); writable handles keep the default so the
+        // staged-write drain still rides flush/fsync.
+        let opts = if noflush {
+            OpenOptions::NOFLUSH
+        } else {
+            OpenOptions::empty()
+        };
+        if opts.contains(OpenOptions::NOFLUSH) {
+            crate::census::stage_gauge(crate::census::Stage::OpenNoflush, 1);
+        }
+        Ok((Some(id), opts, None))
     }
 
     #[allow(clippy::type_complexity)]
@@ -7706,6 +7866,7 @@ impl FileSystem for AgentVfs {
                     sync: flags_are_sync(args.flags),
                     staged: Some(ChunkedStage::empty()),
                     dirty: false,
+                    noflush: false,
                     fallback_blob: Some(entry.hash),
                 },
             );
@@ -7716,11 +7877,84 @@ impl FileSystem for AgentVfs {
         Ok((entry_reply, Some(hid), OpenOptions::empty(), None))
     }
 
+    /// p73 B1: the compound read-only open (vendor opcode, patched guest
+    /// kernel). One round trip replaces an RO small-file
+    /// open + read(s) + flush + release chain: the reply carries the whole
+    /// file, which the guest writes into its page cache under an fh-0
+    /// handle (KEEP_CACHE — the guest ORs the flag in itself). A per-file
+    /// decline is an EMPTY reply (content_size 0; the guest requires an
+    /// exact fill of its i_size, which is always > 0 on this path, so it
+    /// falls back to the stock open). Declined: anything but a live,
+    /// non-deleted, regular, non-empty file within the cap — scratch-backed
+    /// nodes in particular (the DAX window may hold guest writes the FUSE
+    /// path cannot see).
+    fn compound_ro(
+        &self,
+        _ctx: &Context,
+        inode: Self::Inode,
+        max_size: u64,
+    ) -> io::Result<(CompoundRoOut, Vec<u8>)> {
+        let _op_t = crate::census::time(crate::census::Op::CompoundRo);
+        if !self.compound_ro_on {
+            return Err(io_err(libc::ENOSYS));
+        }
+        let decline = || -> io::Result<(CompoundRoOut, Vec<u8>)> {
+            crate::census::stage_gauge(crate::census::Stage::CompoundRoDecline, 1);
+            Ok((CompoundRoOut::default(), Vec::new()))
+        };
+        let node = self
+            .table
+            .get(inode)
+            .ok_or_else(|| io_err(libc::ESTALE))?;
+        if node.scratch || node.deleted {
+            return decline();
+        }
+        let attr = self.attr_for(&node)?;
+        let size = attr.st_size;
+        if (attr.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || size <= 0
+            || size as u64 > COMPOUND_RO_CAP.min(max_size)
+        {
+            return decline();
+        }
+        // The same dispatch as `read`'s staged-less tail (whole file,
+        // offset 0). No handle exists, so there is no staged view to
+        // shadow — and a RO compound never has one to begin with.
+        let mut w = VecWriter::default();
+        let n = if let Some(e) = self.wt.lookup(&node.path) {
+            if e.kind != EntryKind::Blob {
+                return decline();
+            }
+            self.read_overlay(&e.hash, &mut w, size as u32, 0)?
+        } else {
+            match node.backing {
+                Backing::Base(ino) => self.read_base(ino, &mut w, size as u32, 0)?,
+                Backing::Overlay => match node.deleted_entry {
+                    Some(e) if e.kind == EntryKind::Blob => {
+                        self.read_overlay(&e.hash, &mut w, size as u32, 0)?
+                    }
+                    _ => return decline(),
+                },
+            }
+        };
+        let content = w.0;
+        // Exact fill or decline: a short read would poison the guest's
+        // page cache (it attaches the folios as uptodate).
+        if n as u64 != size as u64 || content.len() as u64 != size as u64 {
+            return decline();
+        }
+        let out = CompoundRoOut {
+            open: Default::default(), // fh 0, no flags
+            content_size: content.len() as u64,
+        };
+        Ok((out, content))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         _ctx: &Context,
-        _inode: Self::Inode,
+        inode: Self::Inode,
         handle: Self::Handle,
         w: &mut dyn ZeroCopyWriter,
         size: u32,
@@ -7731,6 +7965,11 @@ impl FileSystem for AgentVfs {
         let _op_t = crate::census::time_sized(crate::census::Op::Read, size as u64);
         if size == 0 {
             return Ok(0);
+        }
+        if handle == 0 {
+            // p73 B1: a compound-RO handle — the guest's page cache was
+            // evicted under it; serve straight from the tree/base.
+            return self.read_fh0(inode, w, size, offset);
         }
         if handle == RB_PACK_HANDLE {
             // The synthetic pack: slice the CURRENT side buffer directly —
@@ -7753,6 +7992,7 @@ impl FileSystem for AgentVfs {
             )?;
             return Ok((end - offset) as usize);
         }
+        crate::census_detail::read(handle, size as u64);
         let (node_id, fallback) = {
             let handles = self.handles_lock();
             let fh = handles.files.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
@@ -7815,6 +8055,7 @@ impl FileSystem for AgentVfs {
         if !fh.writable {
             return Err(io_err(libc::EBADF));
         }
+        crate::census_detail::write_req(handle, size as u64);
         let node = self
             .table
             .get(fh.node)
@@ -7936,11 +8177,31 @@ impl FileSystem for AgentVfs {
         if handle == RB_PACK_HANDLE {
             return Ok(()); // synthetic: nothing to persist
         }
+        if handle == 0 {
+            // p73 B1: a compound-RO handle is read-only — never dirty,
+            // nothing to persist (the guest patch skips FLUSH itself; this
+            // is the defensive tail).
+            return Ok(());
+        }
         let mut handles = self.handles_lock();
         let fh = handles
             .files
             .get_mut(&handle)
             .ok_or_else(|| io_err(libc::EBADF))?;
+        // p72 sizing: NOFLUSH's removable set is the RO share (never dirty).
+        crate::census::stage_gauge(
+            if fh.writable {
+                crate::census::Stage::FlushRw
+            } else {
+                crate::census::Stage::FlushRo
+            },
+            1,
+        );
+        if !fh.writable && fh.noflush {
+            // p72 A1 debug: the guest flushed a NOFLUSH'd handle — the
+            // flag was ignored somewhere past the daemon.
+            crate::census::stage_gauge(crate::census::Stage::FlushRoNoflush, 1);
+        }
         if fh.dirty {
             let node = self
                 .table
@@ -7964,6 +8225,11 @@ impl FileSystem for AgentVfs {
         handle: Self::Handle,
     ) -> io::Result<()> {
         let _op_t = crate::census::time(crate::census::Op::Fsync);
+        if handle == 0 {
+            // p73 B1: a compound-RO handle has nothing staged and must not
+            // drag a pack fsync along — a RO fsync is a no-op.
+            return Ok(());
+        }
         // Phase 21 §8: a scratch-backed node fsyncs its scratch fd (metadata
         // + data) first — guest writes through the DAX window are durable at
         // this fsync exactly like FUSE-path staged writes.
@@ -8173,7 +8439,7 @@ impl FileSystem for AgentVfs {
     fn release(
         &self,
         _ctx: &Context,
-        _inode: Self::Inode,
+        inode: Self::Inode,
         _flags: u32,
         handle: Self::Handle,
         _flush: bool,
@@ -8184,6 +8450,7 @@ impl FileSystem for AgentVfs {
         if handle == RB_PACK_HANDLE {
             return Ok(()); // synthetic: no handle-map entry, no node ref
         }
+        crate::census_detail::release(handle, inode);
         let taken = {
             let mut handles = self.handles_lock();
             handles.files.remove(&handle)
@@ -8482,13 +8749,31 @@ impl FileSystem for AgentVfs {
     fn readdir(
         &self,
         _ctx: &Context,
-        _inode: Self::Inode,
+        inode: Self::Inode,
         handle: Self::Handle,
         _size: u32,
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
     ) -> io::Result<()> {
         let _op_t = crate::census::time(crate::census::Op::Readdir);
+        if handle == 0 {
+            // p72 A2 (no_opendir negotiated): serve from the per-node
+            // snapshot cache — same offset-as-index cookie semantics as the
+            // handle path.
+            let entries = self.dir_entries_fh0(inode)?;
+            for (idx, e) in entries.iter().enumerate().skip(offset as usize) {
+                let r = add_entry(DirEntry {
+                    ino: e.nodeid,
+                    offset: (idx + 1) as u64,
+                    type_: e.type_,
+                    name: &e.name,
+                })?;
+                if r == 0 {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let handles = self.handles_lock();
         let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
         for (idx, e) in dh.entries.iter().enumerate().skip(offset as usize) {
@@ -8508,14 +8793,22 @@ impl FileSystem for AgentVfs {
     fn readdirplus(
         &self,
         _ctx: &Context,
-        _inode: Self::Inode,
+        inode: Self::Inode,
         handle: Self::Handle,
         _size: u32,
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
     ) -> io::Result<()> {
         let _op_t = crate::census::time(crate::census::Op::Readdirplus);
-        let entries: Vec<(u64, u64, Vec<u8>, u32)> = {
+        let entries: Vec<(u64, u64, Vec<u8>, u32)> = if handle == 0 {
+            // p72 A2 (no_opendir): same source as fh0 readdir.
+            self.dir_entries_fh0(inode)?
+                .iter()
+                .enumerate()
+                .skip(offset as usize)
+                .map(|(i, e)| ((i + 1) as u64, e.nodeid, e.name.clone(), e.type_))
+                .collect()
+        } else {
             let handles = self.handles_lock();
             let dh = handles.dirs.get(&handle).ok_or_else(|| io_err(libc::EBADF))?;
             dh.entries

@@ -84,6 +84,11 @@ const FOPEN_CACHE_DIR: u32 = 8;
 /// the file is stream-like (no file position at all)
 const FOPEN_STREAM: u32 = 16;
 
+/// don't flush data cache on close (unless FUSE_WRITEBACK_CACHE)
+// AGENTVFS LOCAL CHANGE: mainline bit (linux/fuse.h), lets a backend skip
+// the close-time FLUSH round trip for handles that can never be dirty.
+const FOPEN_NOFLUSH: u32 = 32;
+
 bitflags! {
     /// Options controlling the behavior of files opened by the server in response
     /// to an open or create request.
@@ -98,6 +103,8 @@ bitflags! {
         const CACHE_DIR = FOPEN_CACHE_DIR;
         /// the file is stream-like (no file position at all)
         const STREAM = FOPEN_STREAM;
+        /// don't flush data cache on close (unless FUSE_WRITEBACK_CACHE)
+        const NOFLUSH = FOPEN_NOFLUSH;
     }
 }
 
@@ -199,6 +206,11 @@ const PERFILE_DAX: u64 = 0x2_0000_0000;
 
 // this flag indicates whether the guest kernel enable resend
 const HAS_RESEND: u64 = 1_u64 << 39;
+
+// AGENTVFS LOCAL CHANGE (p73 B1): vendor INIT flag (flags2) — the guest
+// kernel patch offers it, the daemon advertises it when the compound-RO
+// knob is armed. Bit 40 is outside every upstream assignment as of 6.17.
+pub const AGENTVFS_COMPOUND_RO: u64 = 1_u64 << 40;
 
 // This flag indicates whether to enable fd-passthrough. It was defined in the
 // Anolis kernel but not in the upstream kernel. To avoid collision, we'll set
@@ -464,6 +476,10 @@ bitflags! {
 
         /// indicates whether the kernel support resend inflight request
         const HAS_RESEND = HAS_RESEND;
+
+        /// AGENTVFS LOCAL CHANGE (p73 B1): the vendor compound-RO
+        /// negotiation bit (guest offer × daemon advertise).
+        const AGENTVFS_COMPOUND_RO = AGENTVFS_COMPOUND_RO;
     }
 }
 
@@ -736,6 +752,10 @@ pub enum Opcode {
     CopyFileRange = 47,
     SetupMapping = 48,
     RemoveMapping = 49,
+    // AGENTVFS LOCAL CHANGE (p73 B1): vendor opcode, deliberately outside
+    // upstream's range — both ends (guest kernel patch + this daemon) are
+    // ours; a stock peer never speaks it.
+    CompoundRo = 0x4147_0001,
     MaxOpcode = 50,
 
     /* Reserved opcodes: helpful to detect structure endian-ness in case of e.g. virtiofs */
@@ -745,6 +765,11 @@ pub enum Opcode {
 
 impl From<u32> for Opcode {
     fn from(op: u32) -> Opcode {
+        // AGENTVFS LOCAL CHANGE (p73): the vendor opcode sits above
+        // MaxOpcode — pass it through before the catch-all clamp.
+        if op == Opcode::CompoundRo as u32 {
+            return Opcode::CompoundRo;
+        }
         if op >= Opcode::MaxOpcode as u32 {
             return Opcode::MaxOpcode;
         }
@@ -928,6 +953,28 @@ pub struct OpenOut {
     pub passthrough: u32,
 }
 unsafe impl ByteValued for OpenOut {}
+
+// === AGENTVFS LOCAL CHANGE: p73 B1 compound-RO wire structs ===
+/// Compound read-only open request (the guest kernel patch's
+/// fuse_compound_ro_in): the open flags plus the reply's folio capacity.
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct CompoundRoIn {
+    pub open: OpenIn,
+    pub max_size: u64,
+}
+unsafe impl ByteValued for CompoundRoIn {}
+
+/// Compound read-only open reply header (fuse_compound_ro_out): the file
+/// content follows as the reply payload (written straight into the guest's
+/// page-cache folios by the virtio-fs transport).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct CompoundRoOut {
+    pub open: OpenOut,
+    pub content_size: u64,
+}
+unsafe impl ByteValued for CompoundRoOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

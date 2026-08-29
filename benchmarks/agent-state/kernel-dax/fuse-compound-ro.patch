@@ -1,0 +1,252 @@
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -231,6 +231,131 @@
+ 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
+ }
+ 
++/* === AgentVFS p73: compound read-only open (vendor extension) === */
++/*
++ * One round trip replacing OPEN+READs for small read-only files: the reply
++ * writes the content into fresh folios which are then attached to the page
++ * cache, so reads AND mmaps serve locally and the close sends neither
++ * FLUSH nor RELEASE (no daemon handle exists — the no_open shape:
++ * fuse_file args == NULL). Folios live OFF the mapping until the reply
++ * succeeds, so unwinding never has to remove cached content; a raced
++ * filler keeps its own copy (filemap_add_folio EEXIST drops ours).
++ */
++static bool fuse_compound_ro_ok(struct fuse_conn *fc, struct inode *inode,
++				struct file *file)
++{
++	loff_t size = i_size_read(inode);
++
++	return fc->compound_ro && S_ISREG(inode->i_mode) &&
++	       (file->f_flags & O_ACCMODE) == O_RDONLY &&
++	       size > 0 && size <= FUSE_COMPOUND_RO_MAX;
++}
++
++static int fuse_compound_ro_open(struct fuse_mount *fm, struct inode *inode,
++				 struct file *file)
++{
++	struct fuse_conn *fc = fm->fc;
++	struct address_space *mapping = inode->i_mapping;
++	loff_t size = i_size_read(inode);
++	unsigned int nr = DIV_ROUND_UP(size, PAGE_SIZE);
++	struct fuse_args_pages ap = {};
++	struct fuse_args *args = &ap.args;
++	struct fuse_compound_ro_in inarg;
++	struct fuse_compound_ro_out outarg;
++	struct fuse_folio_desc *descs;
++	struct fuse_file *ff;
++	struct folio **folios;
++	loff_t content;
++	unsigned int i;
++	int err, ret = -EAGAIN;	/* anything but success = stock open */
++
++	folios = kcalloc(nr, sizeof(*folios), GFP_KERNEL_ACCOUNT);
++	if (!folios)
++		return -EAGAIN;	/* fall back to the stock open */
++	descs = kcalloc(nr, sizeof(*descs), GFP_KERNEL_ACCOUNT);
++	if (!descs) {
++		kfree(folios);
++		return -EAGAIN;
++	}
++	for (i = 0; i < nr; i++) {
++		folios[i] = folio_alloc(GFP_KERNEL_ACCOUNT | __GFP_ZERO, 0);
++		if (!folios[i])
++			goto out_free;
++		descs[i].offset = 0;
++		descs[i].length = min_t(loff_t, size - ((loff_t)i << PAGE_SHIFT),
++					PAGE_SIZE);
++	}
++	ap.folios = folios;
++	ap.descs = descs;
++	ap.num_folios = nr;
++
++	memset(&inarg, 0, sizeof(inarg));
++	memset(&outarg, 0, sizeof(outarg));
++	inarg.open.flags = file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY);
++	inarg.max_size = size;
++
++	args->opcode = FUSE_COMPOUND_RO;
++	args->nodeid = get_node_id(inode);
++	args->in_numargs = 1;
++	args->in_args[0].size = sizeof(inarg);
++	args->in_args[0].value = &inarg;
++	args->out_numargs = 2;
++	args->out_pages = 1;		/* the last out arg is the folios */
++	args->out_argvar = true;
++	args->out_args[0].size = sizeof(outarg);
++	args->out_args[0].value = &outarg;
++	args->out_args[1].size = size;
++
++	err = fuse_simple_request(fm, args);
++	/* out_argvar semantics: the return is 0/-errno on failure, else the
++	 * payload length actually written into the folios (>= 0). */
++	if (err < 0) {
++		if (err == -ENOSYS)
++			fc->compound_ro = 0;	/* daemon predates p73 */
++		goto out_free;
++	}
++	content = outarg.content_size;
++	/* Exact fill only: payload length AND content_size must both equal
++	 * i_size; anything else declines to the stock open. */
++	if (err != size || content != size)
++		goto out_free;
++
++	/* Attach the filled folios; a raced filler keeps its own copy.
++	 * filemap_add_folio() takes the folio LOCKED and returns it still
++	 * locked on success — fill, mark, unlock is the read-side contract
++	 * (on EEXIST the error path already cleared the lock). */
++	for (i = 0; i < nr; i++) {
++		struct folio *folio = folios[i];
++
++		folios[i] = NULL;
++		folio_mark_uptodate(folio);
++		if (filemap_add_folio(mapping, folio, (loff_t)i,
++				      GFP_KERNEL_ACCOUNT) == 0)
++			folio_unlock(folio);
++		folio_put(folio);
++	}
++
++	ff = fuse_file_alloc(fm, false);	/* no args: no release */
++	if (!ff)
++		goto out_free;
++	ff->nodeid = get_node_id(inode);
++	ff->fh = 0;
++	/* KEEP_CACHE: the reply just populated the page cache with current
++	 * content — fuse_open's post-invalidation must keep it. */
++	ff->open_flags = outarg.open.open_flags | FOPEN_KEEP_CACHE;
++	ff->compound = true;
++	file->private_data = ff;
++	ret = 0;
++
++out_free:
++	for (i = 0; i < nr; i++)
++		if (folios[i])
++			folio_put(folios[i]);
++	kfree(descs);
++	kfree(folios);
++	return ret;
++}
++
+ static int fuse_open(struct inode *inode, struct file *file)
+ {
+ 	struct fuse_mount *fm = get_fuse_mount(inode);
+@@ -262,7 +387,13 @@
+ 	if (is_wb_truncate || dax_truncate)
+ 		fuse_set_nowrite(inode);
+ 
+-	err = fuse_do_open(fm, get_node_id(inode), file, false);
++	/* p73: a successful compound open sets file->private_data (the fuse_file
++	 * with no daemon handle); any failure inside falls back to the stock
++	 * open — the compound must never break an open. */
++	if (fuse_compound_ro_ok(fc, inode, file))
++		(void)fuse_compound_ro_open(fm, inode, file);
++	if (!file->private_data)
++		err = fuse_do_open(fm, get_node_id(inode), file, false);
+ 	if (!err) {
+ 		ff = file->private_data;
+ 		err = fuse_finish_open(inode, file);
+@@ -454,6 +585,10 @@
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+ 
++	/* p73: a compound-opened file has no daemon handle to flush */
++	if (ff->compound)
++		return 0;
++
+ 	if (ff->open_flags & FOPEN_NOFLUSH && !fm->fc->writeback_cache)
+ 		return 0;
+ 
+@@ -2550,6 +2685,12 @@
+ 
+ 	if (fm->fc->no_lseek)
+ 		goto fallback;
++	/* p73: a compound-opened file has no daemon handle (fh 0); the page
++	 * cache holds the whole file, so the local fallback answers every
++	 * whence correctly (SEEK_DATA/HOLE included — non-sparse semantics
++	 * are the safe over-approximation). */
++	if (ff->compound)
++		goto fallback;
+ 
+ 	args.opcode = FUSE_LSEEK;
+ 	args.nodeid = ff->nodeid;
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -261,6 +261,9 @@
+ 	/** FOPEN_* flags returned by open */
+ 	u32 open_flags;
+ 
++	/** p73: opened via FUSE_COMPOUND_RO — no daemon handle exists */
++	bool compound;
++
+ 	/** Entry on inode's write_files list */
+ 	struct list_head write_entry;
+ 
+@@ -360,6 +363,35 @@
+ 	struct fuse_release_args release_args;
+ };
+ 
++/* === AgentVFS p73: compound read-only open (vendor extension) === */
++/*
++ * One round trip replacing OPEN+READs for small read-only files: the reply
++ * writes the whole content straight into fresh page-cache folios (the
++ * virtio-fs reply-into-guest-buffer shape), so reads AND mmaps serve
++ * locally and the close sends neither FLUSH nor RELEASE (no daemon handle
++ * exists — the no_open path shape, fuse_file args == NULL).
++ *
++ * Wire opcode: deliberately outside upstream's fuse_opcode range (both
++ * ends are ours). Negotiation: INIT flags2 bit FUSE_AGENTVFS_COMPOUND_RO
++ * (offered by the guest, advertised by the server, intersected by the
++ * fuse-backend-rs capable&want rule) — stock kernels and stock daemons
++ * both fall back to the stock open path.
++ */
++#define FUSE_COMPOUND_RO		0x41470001
++#define FUSE_AGENTVFS_COMPOUND_RO	(1ULL << 40)
++/* Only small files compound; the p72 census sized the class at <=128 KiB. */
++#define FUSE_COMPOUND_RO_MAX		(128 * 1024)
++
++struct fuse_compound_ro_in {
++	struct fuse_open_in open;	/* flags (+ open_flags) */
++	__u64 max_size;			/* folio capacity the reply may fill */
++};
++
++struct fuse_compound_ro_out {
++	struct fuse_open_out open;	/* fh (unused, 0) + open_flags */
++	__u64 content_size;		/* bytes actually served */
++};
++
+ #define FUSE_ARGS(args) struct fuse_args args = {}
+ 
+ /** The request IO state (for asynchronous processing) */
+@@ -766,6 +798,9 @@
+ 	/** Is open/release not implemented by fs? */
+ 	unsigned no_open:1;
+ 
++	/** p73: server speaks FUSE_COMPOUND_RO (negotiated at INIT, flags2) */
++	unsigned compound_ro:1;
++
+ 	/** Is opendir/releasedir not implemented by fs? */
+ 	unsigned no_opendir:1;
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1358,6 +1358,8 @@
+ 				fc->async_dio = 1;
+ 			if (flags & FUSE_WRITEBACK_CACHE)
+ 				fc->writeback_cache = 1;
++			if (flags & FUSE_AGENTVFS_COMPOUND_RO)
++				fc->compound_ro = 1;
+ 			if (flags & FUSE_PARALLEL_DIROPS)
+ 				fc->parallel_dirops = 1;
+ 			if (flags & FUSE_HANDLE_KILLPRIV)
+@@ -1491,6 +1493,9 @@
+ 		FUSE_HAS_EXPIRE_ONLY | FUSE_DIRECT_IO_ALLOW_MMAP |
+ 		FUSE_NO_EXPORT_SUPPORT | FUSE_HAS_RESEND | FUSE_ALLOW_IDMAP |
+ 		FUSE_REQUEST_TIMEOUT;
++	/* p73: offer the compound-RO vendor bit (flags2) — the server
++	 * intersects; a stock server's reply simply lacks it. */
++	flags |= FUSE_AGENTVFS_COMPOUND_RO;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;

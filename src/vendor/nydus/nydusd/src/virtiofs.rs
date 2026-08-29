@@ -519,6 +519,12 @@ struct VhostUserFsBackend {
     // appears belongs to a queue that never carried a request.
     num_queues: usize,
     // === AGENTVFS LOCAL CHANGE END ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
+    // Spin budget (µs) applied at the end of a kick section: keep polling
+    // the avail ring instead of returning to the eventfd sleep. 0 = off
+    // (stock behavior, bit-for-bit). AGENTVFS_VRING_POLL_US at construction.
+    poll_us: u64,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 impl VhostUserFsBackend {
@@ -718,6 +724,12 @@ impl VhostUserFsBackendHandler {
             quiesce: AtomicBool::new(false),
             num_queues: 1 + num_request_queues,
             // === AGENTVFS LOCAL CHANGE END ===
+            // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
+            poll_us: std::env::var("AGENTVFS_VRING_POLL_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            // === AGENTVFS LOCAL CHANGE END ===
         };
 
         Ok(VhostUserFsBackendHandler {
@@ -762,6 +774,29 @@ impl VhostUserFsBackendHandler {
             // Without EVENT_IDX, a single call is enough.
             self.backend.process_queue(vring_state)?;
         }
+        // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
+        // The queue just went quiet; spin-poll it for up to poll_us before
+        // returning to the eventfd sleep. Notifications stay ENABLED during
+        // the spin (the drain loop above re-enabled them), so a concurrent
+        // kick still wakes the worker — polling only shortens the path for
+        // arrivals inside the budget window. Safe at any budget.
+        let budget = self.backend.poll_us;
+        if budget > 0 {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_micros(budget);
+            loop {
+                agentvfs::census::stage_gauge(agentvfs::census::Stage::VringPollSpin, 0);
+                if self.backend.process_queue(vring_state)? {
+                    agentvfs::census::stage_gauge(agentvfs::census::Stage::VringPollHit, 0);
+                    break; // found work; the next kick section continues it
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        // === AGENTVFS LOCAL CHANGE END ===
         Ok(())
     }
     // === AGENTVFS LOCAL CHANGE END ===

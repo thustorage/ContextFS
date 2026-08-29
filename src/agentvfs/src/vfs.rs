@@ -6954,9 +6954,12 @@ impl FileSystem for AgentVfs {
             // Zero timeout: size follows the current pack (see lookup).
             return Ok((attr, Duration::ZERO));
         }
-        crate::census_detail::getattr_req(inode);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
-        Ok((self.attr_for(&node)?, self.attr_timeout))
+        let st = self.attr_for(&node)?;
+        // p75b: the mode rides the repetition line (dir-vs-file storm
+        // attribution — §4bi follow-up).
+        crate::census_detail::getattr_req(inode, st.st_mode);
+        Ok((st, self.attr_timeout))
     }
 
     fn setattr(

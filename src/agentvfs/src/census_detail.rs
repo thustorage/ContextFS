@@ -229,14 +229,18 @@ pub fn lookup_name(parent: u64, name: &[u8], miss: bool) {
 }
 
 /// p75: one genuine getattr arrival (the attr-TTL sizing stream).
-pub fn getattr_req(ino: u64) {
+/// p75b: carries the mode so the report can split dirs from files — the
+/// §4bi storm attribution (dir-attr invalidation on child mutations vs
+/// file attr_version races) decides which kernel patch the lever is.
+pub fn getattr_req(ino: u64, mode: u32) {
     if let Some(d) = get() {
         let _ = d;
         if let Some(census) = crate::census::get() {
             census.write_event(&format!(
-                "{{\"type\":\"ga\",\"mono_ms\":{},\"ino\":{}}}",
+                "{{\"type\":\"ga\",\"mono_ms\":{},\"ino\":{},\"mode\":{}}}",
                 census.event_mono_ms(),
-                ino
+                ino,
+                mode
             ));
         }
     }
@@ -276,7 +280,7 @@ mod tests {
         forget(2);
         clear_depth();
         lookup_name(1, b"no-such-file", true);
-        getattr_req(2);
+        getattr_req(2, 0o40755);
         assert!(snap_fields().is_none());
     }
 }

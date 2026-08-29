@@ -12,11 +12,22 @@
 # small-file open+read+flush+release chain) and installs vmlinuz-compound
 # (LOCALVERSION -compound), leaving vmlinuz-dax untouched.
 #
+# ATTRCACHE=1 additionally applies fuse-attrcache-keep.patch (p77: the
+# getattr-storm fix — atime joins the cache mask, fuse_dir_changed stops
+# invalidating dir attrs; §4bl) ON TOP of the compound stack and installs
+# vmlinuz-attrcache (LOCALVERSION -attrcache), leaving the others untouched.
+# ATIME_ONLY=1 applies only the inode.c half (fuse-atime-cache.patch — the
+# §4bl bisect arm) and installs vmlinuz-atimeonly.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
-#        BASE_CONFIG (default /boot/config-6.17.0-35-generic)
+#        BASE_CONFIG (default /boot/config-6.17.0-35-generic; this host
+#                    rotated — use the saved /mnt/disk/agentstate/kbuild/
+#                    config-6.17.13-dax-base to keep variant A/Bs clean)
 #        COMPOUND_RO (default unset; 1 = the p73 compound variant)
+#        ATTRCACHE (default unset; 1 = the p77 attrcache variant)
+#        ATIME_ONLY (default unset; 1 = the p77 bisect variant)
 set -euo pipefail
 
 KVER=6.17.13
@@ -26,9 +37,13 @@ BASE_CONFIG=${BASE_CONFIG:-/boot/config-6.17.0-35-generic}
 PATCHDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCH=$PATCHDIR/fuse-dax-async-removemapping.patch
 COMPOUND_PATCH=$PATCHDIR/fuse-compound-ro.patch
+ATTRCACHE_PATCH=$PATCHDIR/fuse-attrcache-keep.patch
+ATIME_PATCH=$PATCHDIR/fuse-atime-cache.patch
 SRC=$KBUILD/linux-$KVER
 VARIANT=dax
 if [ "${COMPOUND_RO:-}" = "1" ]; then VARIANT=compound; fi
+if [ "${ATTRCACHE:-}" = "1" ]; then VARIANT=attrcache; fi
+if [ "${ATIME_ONLY:-}" = "1" ]; then VARIANT=atimeonly; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -44,7 +59,7 @@ if patch -p1 -R --dry-run -s < "$PATCH" >/dev/null 2>&1; then
 else
   patch -p1 < "$PATCH"
 fi
-if [ "$VARIANT" = compound ]; then
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then
   if patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound patch already applied"
   else
@@ -56,6 +71,23 @@ elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
   # opcode in "vmlinuz-dax".
   echo "[kernel-dax] ERROR: compound patch applied but building dax —" >&2
   echo "  revert (patch -p1 -R < $COMPOUND_PATCH) or extract a fresh tree." >&2
+  exit 1
+fi
+if [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then
+  # The atime half of the attrcache patch (the whole file for attrcache,
+  # the inode.c-only file for the bisect arm).
+  P=$ATTRCACHE_PATCH; [ "$VARIANT" = atimeonly ] && P=$ATIME_PATCH
+  if patch -p1 -R --dry-run -s < "$P" >/dev/null 2>&1; then
+    echo "[kernel-dax] $VARIANT patch already applied"
+  else
+    patch -p1 < "$P"
+  fi
+elif patch -p1 -R --dry-run -s < "$ATTRCACHE_PATCH" >/dev/null 2>&1 || \
+     patch -p1 -R --dry-run -s < "$ATIME_PATCH" >/dev/null 2>&1; then
+  # Same shared-tree guard: a non-attrcache build on an attrcache-patched
+  # tree would silently ship the getattr-storm change.
+  echo "[kernel-dax] ERROR: attrcache/atime patch applied but building $VARIANT —" >&2
+  echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
 

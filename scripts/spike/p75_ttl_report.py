@@ -28,7 +28,8 @@ TTLS_S = [1.0, 2.0, 5.0, 10.0, 30.0, 60.0, float("inf")]
 
 def load_streams(path):
     """One census file -> ({key: [mono_ms,...]}, {ino: [mono_ms,...]}) for
-    lk (key = (miss, h)) and ga lines."""
+    lk (key = (miss, h)) and ga lines. p75b: ga keys become (is_dir, ino)
+    when the line carries the mode."""
     lk, ga = {}, {}
     with open(path) as f:
         for line in f:
@@ -40,7 +41,8 @@ def load_streams(path):
             if t == "lk":
                 lk.setdefault((o["miss"], o["h"]), []).append(o["mono_ms"])
             elif t == "ga":
-                ga.setdefault(o["ino"], []).append(o["mono_ms"])
+                is_dir = (o.get("mode", 0) & 0o170000) == 0o040000
+                ga.setdefault((is_dir, o["ino"]), []).append(o["mono_ms"])
     return lk, ga
 
 
@@ -83,7 +85,8 @@ def cell_report(d):
         return None
     # Total ops from each file's last snap (cumulative per process).
     total_ops = 0
-    classes = {"lk_miss": Acc(), "lk_hit": Acc(), "ga": Acc()}
+    classes = {"lk_miss": Acc(), "lk_hit": Acc(), "ga": Acc(),
+               "ga_dir": Acc(), "ga_file": Acc()}
     for p in files:
         lk, ga = load_streams(p)
         with open(p) as f:
@@ -98,14 +101,17 @@ def cell_report(d):
             total_ops += sum(v[0] for v in last_snap.get("fs", {}).values())
         for (miss, _h), arr in lk.items():
             classes["lk_miss" if miss else "lk_hit"].add(arr)
-        for _ino, arr in ga.items():
+        for (is_dir, _ino), arr in ga.items():
             classes["ga"].add(arr)
+            classes["ga_dir" if is_dir else "ga_file"].add(arr)
 
     print(f"== {d}")
     print(f"   census files: {len(files)}  total ops: {total_ops}")
     for name, label in (("lk_miss", "lookup ENOENT (negative-TTL lever)"),
                         ("lk_hit", "lookup hit   (positive entry-TTL lever)"),
-                        ("ga", "getattr      (attr-TTL lever)")):
+                        ("ga", "getattr      (attr-TTL lever)"),
+                        ("ga_dir", "  of which DIR"),
+                        ("ga_file", "  of which FILE")):
         a = classes[name]
         if not a.total:
             continue

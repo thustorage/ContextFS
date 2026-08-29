@@ -1,0 +1,53 @@
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -131,7 +131,12 @@
+ 
+ static void fuse_dir_changed(struct inode *dir)
+ {
+-	fuse_invalidate_attr(dir);
++	/* agentvfs p77 attrcache-keep (§4bl): don't invalidate dir attrs on
++	 * child mutations — the attr TTL bounds nlink/mtime staleness
++	 * already, and the daemon has no fresher nlink/mtime to offer (the
++	 * measured storm: 97-100% of getattr repeats arrive sub-1s).
++	 * iversion still bumps (readdirplus/offset consistency untouched).
++	 */
+ 	inode_maybe_inc_iversion(dir, false);
+ }
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -257,7 +257,11 @@
+ 	attr->mtimensec = min_t(u32, attr->mtimensec, NSEC_PER_SEC - 1);
+ 	attr->ctimensec = min_t(u32, attr->ctimensec, NSEC_PER_SEC - 1);
+ 
+-	inode_set_atime(inode, attr->atime, attr->atimensec);
++	/* agentvfs p77: cached atime is guest-maintained — don't clobber it
++	 * with the daemon's (stale) one.
++	 */
++	if (!(cache_mask & STATX_ATIME))
++		inode_set_atime(inode, attr->atime, attr->atimensec);
+ 	/* mtime from server may be stale due to local buffered write */
+ 	if (!(cache_mask & STATX_MTIME)) {
+ 		inode_set_mtime(inode, attr->mtime, attr->mtimensec);
+@@ -319,10 +322,19 @@
+ {
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
+ 
+-	if (!fc->writeback_cache || !S_ISREG(inode->i_mode))
++	if (!fc->writeback_cache)
+ 		return 0;
+ 
+-	return STATX_MTIME | STATX_CTIME | STATX_SIZE;
++	/* agentvfs p77 attrcache-keep (§4bl): atime is guest-maintained
++	 * (read/readdir invalidations) and the daemon never has a fresher
++	 * one — cache it instead of round-tripping per stat.
++	 */
++	if (S_ISDIR(inode->i_mode))
++		return STATX_ATIME;
++	if (!S_ISREG(inode->i_mode))
++		return 0;
++
++	return STATX_MTIME | STATX_CTIME | STATX_SIZE | STATX_ATIME;
+ }
+ 
+ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr,

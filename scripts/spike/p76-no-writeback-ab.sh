@@ -20,6 +20,11 @@
 #   correctness — the dig's own rc_validation + completeness oracles
 #                 (a shared-writable-mmap consumer would fail here)
 #
+# Post-flip note (§4bp, 2026-08-29): the knob defaults ON now, so the
+# script pins BOTH arms — on =1, off =0 (an unpinned "off" arm would
+# engage). The pinned re-run doubles as the stacked wall reading on the
+# final posture (memo+defer default-on).
+#
 # Usage: OUT=<dir> bash scripts/spike/p76-no-writeback-ab.sh
 # Host must be otherwise idle; no leftover firecracker/nydusd processes.
 set -euo pipefail
@@ -42,7 +47,7 @@ for i in 1 2 3; do
       --out-dir "$OUT/on-$i"
   fi
   if [ ! -f "$OUT/off-$i"/*/run/rc-validation.json ]; then
-    AGENTVFS_FC_CENSUS=1 python3 harness.py \
+    AGENTVFS_FC_CENSUS=1 AGENTVFS_NO_WRITEBACK=0 python3 harness.py \
       --adapter agentvfs-fc --instance fsdig8__pytest-5631 --shape linear \
       --out-dir "$OUT/off-$i"
   fi

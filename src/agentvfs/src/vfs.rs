@@ -379,17 +379,18 @@ const ENV_NEG_ENTRY_CACHE: &str = "AGENTVFS_NEG_ENTRY_CACHE";
 /// carry the flag. `=1` arms; unset/0 = the pre-knob behavior.
 const ENV_NOFLUSH_RO: &str = "AGENTVFS_NOFLUSH_RO";
 
-/// p76 no_writeback bundle (opt-in; the §4be owner decision being priced):
-/// `=1` arms two joined halves — nydusd's `create_vfs_backend` sets
+/// p76 no_writeback bundle (**default ON since the §4bp flip, 2026-08-29**;
+/// `=0` opts out): two joined halves — nydusd's `create_vfs_backend` sets
 /// `VfsOptions.no_writeback` (WRITEBACK_CACHE stripped from the INIT reply,
 /// restoring the Phase-4 contract on the wire), and AgentVfs replies
 /// FOPEN_NOFLUSH on EVERY open/create (the kernel honors NOFLUSH only
 /// without writeback — the §4be finding). Flush on a clean handle is
 /// already a daemon no-op; a dirty RW handle's staged drain moves from
 /// FLUSH to RELEASE (both at close; release drains — vfs.rs release), and
-/// fsync semantics are unchanged. Costs, recorded at §4be: the guest loses
-/// writable shared mmap and close-time error reporting (writes are
-/// writethrough, errors surface at write(2)).
+/// fsync semantics are unchanged. Costs, recorded at §4bk and corrected at
+/// §4bo: close-time error reporting moves to write(2), the write shape is
+/// writethrough, mmap'd writes flush per-page (MAP_SHARED|PROT_WRITE still
+/// works on 6.17 — the iomap writepages path).
 const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
 
 /// p73 B1 (**default ON** since the §4bf flip, 2026-08-29): advertise the
@@ -2550,7 +2551,7 @@ impl AgentVfs {
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
-            no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() == Ok("1"),
+            no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() != Ok("0"),
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
             block,
             rb_pack: Mutex::new(None),
@@ -2727,8 +2728,8 @@ impl AgentVfs {
     }
 
     /// p76: test-only override (same env-race rationale; production arming
-    /// is `AGENTVFS_NO_WRITEBACK=1` at `new`, default OFF — the §4be owner
-    /// decision being priced).
+    /// is default-ON at `new` since the §4bp flip — `AGENTVFS_NO_WRITEBACK=0`
+    /// opts out).
     #[doc(hidden)]
     pub fn set_no_writeback_for_test(&mut self, on: bool) {
         self.no_writeback = on;

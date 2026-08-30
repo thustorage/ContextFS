@@ -35,8 +35,10 @@ STORE_DUMP=$ROOT/target/release/store_dump
 for b in "$NYDUSD" "$FC" "$STORE_DUMP"; do
   [ -x "$b" ] || { echo "missing $b" >&2; exit 1; }
 done
-if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null || pgrep -x memsnap >/dev/null; then
-  echo "leftover firecracker/nydusd/memsnap processes — kill them first" >&2
+# 2026-08-30 (p80): the resident AgentENV server's warm FC pool/sandboxes
+# (…/aenv/…) are not ours — only agentstate-cell daemons block.
+if pgrep -af 'firecracker|nydusd|memsnap' | grep -v '/aenv/' | grep -q .; then
+  echo "leftover agentstate firecracker/nydusd/memsnap processes — kill them first" >&2
   exit 1
 fi
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$SUM"; }

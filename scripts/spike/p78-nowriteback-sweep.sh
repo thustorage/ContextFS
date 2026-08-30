@@ -26,15 +26,18 @@ EXTRA_ENV=()
 if [ "$POSTURE" = b ]; then
   EXTRA_ENV=(AGENTVFS_NO_WRITEBACK=1)
 fi
-TAG="p78-$POSTURE"
+TAG="${P78_TAG:-p78-$POSTURE}"
 
 wait_clear() {
   # Component teardowns reap asynchronously (fanout's memsnap children exit
   # behind the cell return) — wait until the host is actually clear; fail
   # loudly after 120 s.
   for _ in $(seq 1 240); do
-    if ! pgrep -x firecracker >/dev/null && ! pgrep -x nydusd >/dev/null \
-       && ! pgrep -x memsnap >/dev/null; then
+    # 2026-08-30 (p80): the AgentENV server is resident for the agentenv-fc
+    # column and holds a warm FC pool + sandbox VMs under its own home
+    # (…/aenv/…) — not ours; only agentstate-cell daemons block. Same
+    # resident-server conditions as the v28-r3 gate record.
+    if ! pgrep -af 'firecracker|nydusd|memsnap' | grep -v '/aenv/' | grep -q .; then
       return 0
     fi
     sleep 0.5

@@ -283,8 +283,10 @@ rbad() { echo "GATE24_FAIL $1" | tee -a "$SUM"; FAIL_N=$((FAIL_N + 1)); }
 [ -x "$ROOT/target/release/nydusd" ] || { echo "build the release daemon first: cargo build --release -p nydusd" >&2; exit 1; }
 [ -x "$ROOT/target/release/memsnap" ] && [ -x "$ROOT/target/release/store_dump" ] \
   || { echo "build the release tools: cargo build --release -p agentvfs" >&2; exit 1; }
-if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null || pgrep -x memsnap >/dev/null; then
-  echo "leftover firecracker/nydusd/memsnap processes — kill them first" >&2
+# 2026-08-30 (p80): the resident AgentENV server's warm FC pool/sandboxes
+# (…/aenv/…) are not ours — only agentstate-cell daemons block.
+if pgrep -af 'firecracker|nydusd|memsnap' | grep -v '/aenv/' | grep -q .; then
+  echo "leftover agentstate firecracker/nydusd/memsnap processes — kill them first" >&2
   exit 1
 fi
 

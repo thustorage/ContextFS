@@ -30,8 +30,10 @@ FIX=/mnt/disk/agentstate/fc-fixture
 IID=fsdig8__pytest-5631
 FC=${AGENTVFS_FC_BIN:-$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker}
 
-if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null; then
-  echo "leftover firecracker/nydusd processes — kill them first" >&2; exit 1
+# 2026-08-30 (p80): the resident AgentENV server's warm FC pool/sandboxes
+# (…/aenv/…) are not ours — only agentstate-cell daemons block.
+if pgrep -af 'firecracker|nydusd' | grep -v '/aenv/' | grep -q .; then
+  echo "leftover agentstate firecracker/nydusd processes — kill them first" >&2; exit 1
 fi
 
 rm -rf "$OUT"; mkdir -p "$OUT"

@@ -3284,8 +3284,9 @@ fn open_noflush_ro_flag_policy() {
     let c = ctx();
     let e = lp(&fs, "/hello.txt").unwrap();
 
-    // Knob off (§4bp: the no_writeback bundle defaults ON in production —
-    // pin it off here so the RO knob's policy is measured alone).
+    // Knob off (production default is OFF — §4bp's default-ON flip was
+    // reverted at §4bq; pin it off here so the RO knob's policy is
+    // measured alone).
     fs.set_no_writeback_for_test(false);
     let (h, opts, _) = fs.open(&c, e.inode, libc::O_RDONLY as u32, 0).unwrap();
     fs.release(&c, e.inode, 0, h.expect("handle"), false, false, None)
@@ -3317,9 +3318,9 @@ fn no_writeback_noflush_all_and_release_drains() {
     let c = ctx();
     let e = lp(&fs, "/hello.txt").unwrap();
 
-    // Knob off (test-constructor posture; production default flipped ON at
-    // §4bp — pin it off to measure the off shape): neither access mode
-    // carries NOFLUSH.
+    // Knob off (test-constructor posture; production default is OFF —
+    // §4bp's default-ON flip was reverted at §4bq — pin it off to measure
+    // the off shape): neither access mode carries NOFLUSH.
     fs.set_no_writeback_for_test(false);
     for flags in [libc::O_RDONLY as u32, libc::O_RDWR as u32] {
         let (h, opts, _) = fs.open(&c, e.inode, flags, 0).unwrap();

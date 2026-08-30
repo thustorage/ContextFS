@@ -3355,6 +3355,43 @@ fn no_writeback_noflush_all_and_release_drains() {
     assert_eq!(read_file(&fs, "/p76.txt").unwrap(), b"p76-drain");
 }
 
+/// p80 (§4br): a dirty handle's staged length is visible to getattr BEFORE
+/// the drain — read(2) already shadows staged content, so stat must agree
+/// on the size. The writethrough (no_writeback) guest revalidates i_size
+/// via GETATTR and mmap bounds-checks against it: django's
+/// multiprocessing-heap Arena (create → write 64 KiB → mmap) read back
+/// size 0 pre-fix → "mmap length is greater than file size" (§4bq).
+#[test]
+fn getattr_overlays_staged_write_size() {
+    let (_tmp, mut fs) = mount("main");
+    let c = ctx();
+    let args = CreateIn {
+        flags: 0,
+        mode: 0o644,
+        umask: 0,
+        fuse_flags: 0,
+    };
+    let (ce, ch, _, _) = fs.create(&c, ROOT_ID, &cstr("p80-arena"), args).unwrap();
+    let ch = ch.expect("handle");
+    let (st, _) = fs.getattr(&c, ce.inode, None).unwrap();
+    assert_eq!(st.st_size, 0, "fresh create");
+
+    let data = vec![0u8; 65536];
+    let mut r = SliceReader::new(&data[..]);
+    fs.write(&c, ce.inode, ch, &mut r, 65536, 0, None, false, 0, 0)
+        .unwrap();
+    let (st, _) = fs.getattr(&c, ce.inode, None).unwrap();
+    assert_eq!(st.st_size, 65536, "staged length visible pre-drain");
+    assert_eq!(st.st_blocks, 128, "blocks track the overlaid size");
+
+    // The Arena shape: unlink the name, then mmap the open fd — the
+    // deleted-open node's getattr must still see the staged length.
+    fs.unlink(&c, ROOT_ID, &cstr("p80-arena")).unwrap();
+    let (st, _) = fs.getattr(&c, ce.inode, Some(ch)).unwrap();
+    assert_eq!(st.st_size, 65536, "deleted-open staged size holds");
+    fs.release(&c, ce.inode, 0, ch, false, false, None).unwrap();
+}
+
 /// p72 A2: fh==0 readdir (no_opendir negotiated) paginates the root with
 /// the handle path's cookie semantics, revalidates the cache across a
 /// mutation, and rejects non-dirs.

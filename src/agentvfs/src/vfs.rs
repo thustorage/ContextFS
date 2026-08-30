@@ -4533,7 +4533,45 @@ impl AgentVfs {
         Ok(st)
     }
 
+    /// p80 (§4br): staged-write size visibility. read(2) already shadows a
+    /// dirty handle's staged content (vfs.rs read), so stat must agree on
+    /// the SIZE: without writeback cache (the p76 knob) the guest's
+    /// page-cache i_size is not authoritative, it revalidates via GETATTR,
+    /// and mmap bounds-checks against the answer — the pre-fix WT-only
+    /// answer broke django's multiprocessing-heap Arena (create → write →
+    /// mmap read back size 0 → "mmap length is greater than file size";
+    /// §4bq). Overlay the max staged length across this node's open handles
+    /// (max only ever grows the answer; the committed WT size stays
+    /// authoritative for shrinks). mtime is deliberately NOT overlaid
+    /// (git-style consumers need exact committed values; staged mtime is a
+    /// recorded non-goal). Side effect, accepted: the rollback shrink
+    /// window's pre-swap sizes (vfs.rs restore path) now include pending
+    /// staged lengths — strictly more protective against the p40 stale-view
+    /// flush class, which is exactly the content the guest re-flushes after
+    /// a restore. Takes handles_lock — callers must not hold it.
     fn attr_for(&self, node: &Node) -> io::Result<stat64> {
+        let mut st = self.attr_for_committed(node)?;
+        if node.open_handles > 0 {
+            let staged_max = {
+                let handles = self.handles_lock();
+                handles
+                    .files
+                    .values()
+                    .filter(|fh| fh.node == node.id)
+                    .filter_map(|fh| fh.staged.as_ref().map(|s| s.len))
+                    .max()
+            };
+            if let Some(len) = staged_max {
+                if len > st.st_size as u64 {
+                    st.st_size = len as i64;
+                    st.st_blocks = ((len + 511) / 512) as i64;
+                }
+            }
+        }
+        Ok(st)
+    }
+
+    fn attr_for_committed(&self, node: &Node) -> io::Result<stat64> {
         if node.deleted {
             if let Some(e) = node.deleted_entry {
                 return self.overlay_stat(node, &e);
@@ -5627,6 +5665,9 @@ impl AgentVfs {
             return Ok(cached);
         }
         crate::census::stage_gauge(crate::census::Stage::OpendirCacheMiss, 0);
+        // p81: the miss carries the dir inode (first-touch vs
+        // invalidation split — see census_detail::opendir_miss).
+        crate::census_detail::opendir_miss(node.id);
         let built = self.dir_snapshot(&node)?;
         self.table.cache_dir_snapshot(
             node.id,

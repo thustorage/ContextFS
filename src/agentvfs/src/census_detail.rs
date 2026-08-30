@@ -246,6 +246,24 @@ pub fn getattr_req(ino: u64, mode: u32) {
     }
 }
 
+/// p81: fh0 readdir/readdirplus dir-cache miss, carrying the dir inode (the
+/// mandatory-cache site in `dir_entries_fh0`; the inert 17-O knob path is
+/// not instrumented). Repeat misses on one inode = invalidation-re-touch
+/// (the cache never evicts — unbounded, version/epoch-checked), first miss
+/// on an inode ≈ first touch: the split prices the patch-vs-drop lever.
+pub fn opendir_miss(ino: u64) {
+    if let Some(d) = get() {
+        let _ = d;
+        if let Some(census) = crate::census::get() {
+            census.write_event(&format!(
+                "{{\"type\":\"om\",\"mono_ms\":{},\"ino\":{}}}",
+                census.event_mono_ms(),
+                ino
+            ));
+        }
+    }
+}
+
 /// Extra snap fields, or None when disarmed (the snap line is unchanged).
 pub fn snap_fields() -> Option<String> {
     let d = get()?;

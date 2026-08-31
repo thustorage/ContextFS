@@ -156,9 +156,16 @@ pub enum Stage {
     /// p73 B1: compound-RO declines (per-file ineligibility) — the A/B's
     /// engagement cross-check against CompoundRo serves.
     CompoundRoDecline,
+    /// p90 fork-path pricing: payload bytes served to the guest per content
+    /// source — read_overlay (the CAS store: the sealed delta) vs
+    /// read_base (the RAFS base image). All read arms (plain / fh0 /
+    /// compound) funnel through these two fns, so the split is complete;
+    /// staged (dirty-open) views bypass by design. Bytes gauges.
+    ReadOverlayBytes,
+    ReadBaseBytes,
 }
 
-const STAGE_NAMES: [&str; 23] = [
+const STAGE_NAMES: [&str; 25] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -182,6 +189,8 @@ const STAGE_NAMES: [&str; 23] = [
     "vring.poll_spin",
     "vring.poll_hit",
     "compound_ro.decline",
+    "read.overlay_bytes",
+    "read.base_bytes",
 ];
 
 #[derive(Default)]
@@ -227,7 +236,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 23],
+    stages: [OpEntry; 25],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,

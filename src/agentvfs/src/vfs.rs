@@ -5884,6 +5884,8 @@ impl AgentVfs {
         let mut buf = vec![0u8; real];
         self.store.pread_blob(&view, offset, &mut buf).map_err(map_cas)?;
         w.write_all(&buf)?;
+        // p90: sealed-delta (CAS) bytes served to the guest.
+        crate::census::stage_gauge(crate::census::Stage::ReadOverlayBytes, real as u64);
         Ok(real)
     }
 
@@ -5916,6 +5918,8 @@ impl AgentVfs {
                 break;
             }
         }
+        // p90: base-image (RAFS blobcache) bytes served to the guest.
+        crate::census::stage_gauge(crate::census::Stage::ReadBaseBytes, result as u64);
         Ok(result)
     }
 

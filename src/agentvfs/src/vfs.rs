@@ -379,22 +379,24 @@ const ENV_NEG_ENTRY_CACHE: &str = "AGENTVFS_NEG_ENTRY_CACHE";
 /// carry the flag. `=1` arms; unset/0 = the pre-knob behavior.
 const ENV_NOFLUSH_RO: &str = "AGENTVFS_NOFLUSH_RO";
 
-/// p76 no_writeback bundle (**opt-in**: `=1` arms; default OFF): two joined
-/// halves — nydusd's `create_vfs_backend` sets `VfsOptions.no_writeback`
-/// (WRITEBACK_CACHE stripped from the INIT reply, restoring the Phase-4
-/// contract on the wire), and AgentVfs replies FOPEN_NOFLUSH on EVERY
-/// open/create (the kernel honors NOFLUSH only without writeback — the §4be
-/// finding). Flush on a clean handle is already a daemon no-op; a dirty RW
-/// handle's staged drain moves from FLUSH to RELEASE (both at close; release
-/// drains — vfs.rs release), and fsync semantics are unchanged. Costs,
-/// recorded at §4bk and corrected at §4bo: close-time error reporting moves
-/// to write(2), the write shape is writethrough, mmap'd writes flush
-/// per-page (MAP_SHARED|PROT_WRITE still works on 6.17 — the iomap
-/// writepages path). Defaulted ON at §4bp (2026-08-29); reverted to opt-in
-/// at §4bq (2026-08-30) after the v28 gate caught a deterministic in-guest
-/// regression with it armed (django-11532 orig74 / sphinx-9229 orig227:
-/// guest mmap of a writethrough-updated file raises "mmap length is greater
-/// than file size", init dies on SIGBUS, guest panics).
+/// p76 no_writeback bundle (**default ON** since the §4bs re-flip,
+/// 2026-08-31; `=0` opts out): two joined halves — nydusd's
+/// `create_vfs_backend` sets `VfsOptions.no_writeback` (WRITEBACK_CACHE
+/// stripped from the INIT reply, restoring the Phase-4 contract on the
+/// wire), and AgentVfs replies FOPEN_NOFLUSH on EVERY open/create (the
+/// kernel honors NOFLUSH only without writeback — the §4be finding). Flush
+/// on a clean handle is already a daemon no-op; a dirty RW handle's staged
+/// drain moves from FLUSH to RELEASE (both at close; release drains —
+/// vfs.rs release), and fsync semantics are unchanged. Costs, recorded at
+/// §4bk and corrected at §4bo: close-time error reporting moves to
+/// write(2), the write shape is writethrough, mmap'd writes flush per-page
+/// (MAP_SHARED|PROT_WRITE still works on 6.17 — the iomap writepages path).
+/// Flip history: defaulted ON at §4bp (2026-08-29); reverted to opt-in at
+/// §4bq (2026-08-30) after the v28 gate caught the staged-size getattr
+/// regression (django orig74 / sphinx orig227); the p80 fix (the attr_for
+/// staged-length overlay — vfs.rs) closed the mechanism daemon-side, and
+/// the armed sweep + stacked A/B re-certified (§4br addendum) → §4bs
+/// re-flip (owner call).
 const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
 
 /// p73 B1 (**default ON** since the §4bf flip, 2026-08-29): advertise the
@@ -2555,7 +2557,7 @@ impl AgentVfs {
             attrs_memo: Mutex::new(std::collections::HashMap::new()),
             neg_entry_cache: std::env::var(ENV_NEG_ENTRY_CACHE).as_deref() != Ok("0"),
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
-            no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() == Ok("1"), // opt-in since §4bq (see ENV_NO_WRITEBACK)
+            no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() != Ok("0"), // default ON (§4bs re-flip on the p80 fix; =0 opts out)
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
             block,
             rb_pack: Mutex::new(None),
@@ -2732,8 +2734,8 @@ impl AgentVfs {
     }
 
     /// p76: test-only override (same env-race rationale; production arming
-    /// is opt-in `AGENTVFS_NO_WRITEBACK=1` at `new` — default OFF since §4bq,
-    /// the §4bp default-ON flip reverted after the v28 in-guest regression).
+    /// is default-ON at `new` (§4bs re-flip on the p80 fix, 2026-08-31) —
+    /// `AGENTVFS_NO_WRITEBACK=0` opts out).
     #[doc(hidden)]
     pub fn set_no_writeback_for_test(&mut self, on: bool) {
         self.no_writeback = on;

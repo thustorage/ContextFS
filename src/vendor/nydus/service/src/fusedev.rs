@@ -851,22 +851,23 @@ pub fn create_vfs_backend(
     // === AGENTVFS LOCAL CHANGE END ===
 
     // === AGENTVFS LOCAL CHANGE BEGIN: p76 no_writeback knob ===
-    // Opt-in (`AGENTVFS_NO_WRITEBACK=1` arms; default OFF). Flipped default-ON
-    // at §4bp (2026-08-29, owner call; priced §4bk, consumer-certified §4bo),
-    // reverted to opt-in at §4bq (2026-08-30): the v28 gate caught a
-    // deterministic in-guest regression with the knob armed — django-11532
-    // orig74 / sphinx-9229 orig227 (guest mmap of a writethrough-updated
-    // file → "ValueError: mmap length is greater than file size", init
-    // SIGBUS → kernel panic). When armed: strip WRITEBACK_CACHE from the
-    // INIT reply (vfs/sync_io.rs applies no_writeback to out_opts) —
-    // restores the Phase-4 contract on the wire and makes the kernel honor
-    // FOPEN_NOFLUSH (AgentVfs replies it on every open/create — the flush
-    // class leaves the wire). Sits after the hybrid-mode override like the
-    // no_opendir knob (the dig path runs hybrid_mode=true).
+    // Default ON (§4bs re-flip, 2026-08-31 — owner call; on the p80 fix:
+    // the §4bq regression — staged-write size invisible to getattr under
+    // writethrough — is fixed daemon-side by the attr_for staged overlay;
+    // armed sweep + stacked A/B re-certified, §4br addendum). History:
+    // flipped default-ON at §4bp (2026-08-29), reverted to opt-in at §4bq
+    // (2026-08-30, the v28 gate catch). When armed: strip WRITEBACK_CACHE
+    // from the INIT reply (vfs/sync_io.rs applies no_writeback to
+    // out_opts) — restores the Phase-4 contract on the wire and makes the
+    // kernel honor FOPEN_NOFLUSH (AgentVfs replies it on every
+    // open/create — the flush class leaves the wire).
+    // `AGENTVFS_NO_WRITEBACK=0` opts out. Sits after the hybrid-mode
+    // override like the no_opendir knob (the dig path runs
+    // hybrid_mode=true).
     if fs_type == FsBackendType::AgentVfs {
-        opts.no_writeback = std::env::var("AGENTVFS_NO_WRITEBACK").as_deref() == Ok("1");
+        opts.no_writeback = std::env::var("AGENTVFS_NO_WRITEBACK").as_deref() != Ok("0");
         info!(
-            "agentvfs create_vfs_backend: no_writeback={} (AGENTVFS_NO_WRITEBACK=1 arms)",
+            "agentvfs create_vfs_backend: no_writeback={} (AGENTVFS_NO_WRITEBACK=0 opts out)",
             opts.no_writeback
         );
     }

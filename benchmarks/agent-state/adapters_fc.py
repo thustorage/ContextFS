@@ -413,6 +413,20 @@ class FcAgentvfsAdapter:
         return True
 
     @staticmethod
+    def _settled_baseline():
+        # p83 settled prepare-baseline — DEFAULT ON since the §4bv flip
+        # (c1 capture 808→74 ms, −91%); AGENTVFS_FC_SETTLED_BASELINE=0
+        # opts out. The baseline Full's trigger moves from ASRUN_BOOT to
+        # PREFAULT_DONE: the vendored FC resets the KVM dirty bitmap on
+        # the Full snapshot/create, so baselining the pre-faulted RAM
+        # folds the pre-fault's dirty pages into the baseline instead of
+        # c1's window
+        v = os.environ.get("AGENTVFS_FC_SETTLED_BASELINE")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return True
+
+    @staticmethod
     def _fuse_timeouts():
         # FUSE entry/attr cache seconds (default 1.0 — the v6/v7 record's
         # value). AGENTVFS_FC_FUSE_TIMEOUT=<secs> raises both for the fs-
@@ -1050,6 +1064,15 @@ class FcAgentvfsAdapter:
         if self.pool_size:
             self._pool_spawn()  # first warm FC; FC-only pool has no fs state
         if self.restore_mode != "file":
+            if self._settled_baseline() and self._prefault():
+                # p83: baseline the SETTLED RAM — wait for the guest's
+                # pre-fault to finish (a few seconds after ASRUN_BOOT;
+                # ASRUN_BOOT stays the boot-failure bound above). With
+                # asprefault=0 PREFAULT_DONE never prints, so the knob
+                # falls back to the ASRUN_BOOT trigger. A pre-fault that
+                # FAILS (ASRUN_WARN, no marker) trips the timeout loudly —
+                # never baseline on unsettled RAM by accident.
+                self._glog_tail("PREFAULT_DONE", timeout=60)
             self._baseline_full()
 
     def _baseline_full(self):

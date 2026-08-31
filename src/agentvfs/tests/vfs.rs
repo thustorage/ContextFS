@@ -2689,67 +2689,84 @@ fn opendir_cache_hit_reuses_snapshot_and_pins_balance() {
             String::from_utf8_lossy(name)
         );
     }
-    // ...and the slot's pins drop with it (mutation invalidation).
-    write_file(&fs, "/slot-drop", b"x").unwrap();
-    let (_, present, _, _) = dir_cache_state(&fs, ROOT_ID);
-    assert!(!present, "the create bumped the slot away");
+    // p81: a child-set mutation PATCHES the slot in place instead of
+    // dropping it — the slot survives under the bumped version, every
+    // pre-existing entry keeps its pin, and the new child gains one.
+    write_file(&fs, "/slot-patch", b"x").unwrap();
+    let (v2, present, count2, _) = dir_cache_state(&fs, ROOT_ID);
+    assert!(present, "p81: the create patches the slot, not drops it");
+    assert_eq!(v2, v1 + 1, "the patch still bumps the dir version");
+    assert_eq!(count2, e2.len() + 1, "the patched slot carries the new child");
     for (name, ino, _) in &e2 {
         let n = fs.inode_table().get(*ino).unwrap();
         assert_eq!(
-            n.open_handles, 0,
-            "slot pin dropped on {:?}",
+            n.open_handles, 1,
+            "slot pin kept across the patch on {:?}",
             String::from_utf8_lossy(name)
         );
     }
+    let np = lp(&fs, "/slot-patch").unwrap();
+    assert_eq!(
+        fs.inode_table().get(np.inode).unwrap().open_handles,
+        1,
+        "the patched-in child gains the slot pin"
+    );
 }
 
 #[test]
-fn opendir_cache_create_invalidates() {
+fn opendir_cache_create_patches_in_place() {
     let (_t, mut fs) = mount("main");
     fs.set_opendir_cache(true);
     let _ = dir_entries(&fs, "/").unwrap();
-    let (v0, _, _, _) = dir_cache_state(&fs, ROOT_ID);
+    let (v0, _, count0, _) = dir_cache_state(&fs, ROOT_ID);
     write_file(&fs, "/newfile", b"x").unwrap();
-    let (v1, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    // p81: the bump patches the snapshot in place instead of clearing it.
+    let (v1, present, count1, _) = dir_cache_state(&fs, ROOT_ID);
     assert_eq!(v1, v0 + 1, "create bumps the parent's dir version");
-    assert!(!present, "the bump clears the stale snapshot eagerly");
+    assert!(present, "p81: the slot survives, patched");
+    assert_eq!(count1, count0 + 1, "the patch inserts the new child");
     let names = entry_names(&dir_entries(&fs, "/").unwrap());
-    assert!(names.contains(&b"newfile".to_vec()), "rebuild sees the create");
+    assert!(names.contains(&b"newfile".to_vec()), "patched serve sees the create");
 }
 
 #[test]
-fn opendir_cache_unlink_invalidates() {
+fn opendir_cache_unlink_patches_in_place() {
     let (_t, mut fs) = mount("main");
     fs.set_opendir_cache(true);
     write_file(&fs, "/victim", b"x").unwrap();
     let _ = dir_entries(&fs, "/").unwrap();
-    let (v0, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    let (v0, present, count0, _) = dir_cache_state(&fs, ROOT_ID);
     assert!(present);
     fs.unlink(&ctx(), ROOT_ID, &cstr("victim")).unwrap();
-    let (v1, present, _, _) = dir_cache_state(&fs, ROOT_ID);
+    // p81: the bump patches the snapshot in place instead of clearing it.
+    let (v1, present, count1, _) = dir_cache_state(&fs, ROOT_ID);
     assert_eq!(v1, v0 + 1, "unlink bumps the parent's dir version");
-    assert!(!present);
+    assert!(present, "p81: the slot survives, patched");
+    assert_eq!(count1, count0 - 1, "the patch removes the unlinked child");
     let names = entry_names(&dir_entries(&fs, "/").unwrap());
-    assert!(!names.contains(&b"victim".to_vec()), "rebuild sees the unlink");
+    assert!(!names.contains(&b"victim".to_vec()), "patched serve sees the unlink");
 }
 
 #[test]
-fn opendir_cache_rename_invalidates_both_parents() {
+fn opendir_cache_rename_patches_both_parents() {
     let (_t, mut fs) = mount("main");
     fs.set_opendir_cache(true);
     write_file(&fs, "/moveme", b"x").unwrap();
     let etc = lp(&fs, "/etc").unwrap();
     let _ = dir_entries(&fs, "/").unwrap();
     let _ = dir_entries(&fs, "/etc").unwrap();
-    let (vr, _, _, _) = dir_cache_state(&fs, ROOT_ID);
-    let (ve, _, _, _) = dir_cache_state(&fs, etc.inode);
+    let (vr, _, cr, _) = dir_cache_state(&fs, ROOT_ID);
+    let (ve, _, ce, _) = dir_cache_state(&fs, etc.inode);
     fs.rename(&ctx(), ROOT_ID, &cstr("moveme"), etc.inode, &cstr("moveme"), 0)
         .unwrap();
-    let (vr2, present_r, _, _) = dir_cache_state(&fs, ROOT_ID);
-    let (ve2, present_e, _, _) = dir_cache_state(&fs, etc.inode);
+    // p81: both parents' slots are patched in place, not cleared.
+    let (vr2, present_r, cr2, _) = dir_cache_state(&fs, ROOT_ID);
+    let (ve2, present_e, ce2, _) = dir_cache_state(&fs, etc.inode);
     assert_eq!(vr2, vr + 1, "rename bumps the source parent");
     assert_eq!(ve2, ve + 1, "rename bumps the destination parent");
-    assert!(!present_r && !present_e);
+    assert!(present_r && present_e, "p81: both slots survive, patched");
+    assert_eq!(cr2, cr - 1, "source parent's patch drops the moved child");
+    assert_eq!(ce2, ce + 1, "destination parent's patch gains the moved child");
     assert!(!entry_names(&dir_entries(&fs, "/").unwrap()).contains(&b"moveme".to_vec()));
     assert!(entry_names(&dir_entries(&fs, "/etc").unwrap()).contains(&b"moveme".to_vec()));
     fs.forget(&ctx(), etc.inode, 1);
@@ -3434,6 +3451,94 @@ fn fh0_readdir_paginates_and_revalidates() {
         .readdir(&c, e.inode, 0, 0, 0, &mut |_de| Ok(1))
         .unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+}
+
+/// p81: patch instead of drop — child-set mutations amend the fh0 snapshot
+/// cache in place, so the post-mutation listing is EXACT (Phase-4
+/// visibility: the created child appears, the removed one is gone, the
+/// moved one lists under its new name) AND still a cache HIT.
+#[test]
+fn fh0_dir_cache_patches_instead_of_dropping() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("p81"), 0o755, 0).unwrap();
+    let d = lp(&fs, "/p81").unwrap();
+    let list = |ino: u64| {
+        let mut names = Vec::new();
+        fs.readdir(&c, ino, 0, 0, 0, &mut |de: DirEntry| {
+            names.push(de.name.to_vec());
+            Ok(1)
+        })
+        .unwrap();
+        names.sort();
+        names
+    };
+    write_file(&fs, "/p81/a", b"a").unwrap();
+    let hits0 = fs.dir_cache_hit_count_for_test();
+
+    // Warm: the first listing builds (a miss), the second hits.
+    assert_eq!(list(d.inode), vec![b"a".to_vec()]);
+    assert_eq!(fs.dir_cache_hit_count_for_test(), hits0, "first listing builds");
+    assert_eq!(list(d.inode), vec![b"a".to_vec()]);
+    assert_eq!(fs.dir_cache_hit_count_for_test(), hits0 + 1);
+
+    // Create patches the slot: the new child is visible, still a hit.
+    let args = CreateIn {
+        flags: 0,
+        mode: 0o644,
+        umask: 0,
+        fuse_flags: 0,
+    };
+    let (be, bh, _, _) = fs.create(&c, d.inode, &cstr("b"), args).unwrap();
+    fs.release(&c, be.inode, 0, bh.expect("handle"), false, false, None)
+        .unwrap();
+    assert_eq!(list(d.inode), vec![b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(
+        fs.dir_cache_hit_count_for_test(),
+        hits0 + 2,
+        "create patches, not drops"
+    );
+
+    // Unlink patches it out: gone, still a hit.
+    fs.unlink(&c, d.inode, &cstr("a")).unwrap();
+    assert_eq!(list(d.inode), vec![b"b".to_vec()]);
+    assert_eq!(
+        fs.dir_cache_hit_count_for_test(),
+        hits0 + 3,
+        "unlink patches, not drops"
+    );
+
+    // Same-dir rename: the child moves under the new name, still a hit.
+    fs.rename(&c, d.inode, &cstr("b"), d.inode, &cstr("c"), 0)
+        .unwrap();
+    assert_eq!(list(d.inode), vec![b"c".to_vec()]);
+    assert_eq!(
+        fs.dir_cache_hit_count_for_test(),
+        hits0 + 4,
+        "rename patches, not drops"
+    );
+
+    // Cross-dir rename + rename-over: warm a second dir, move into it,
+    // then replace its occupant — every listing stays exact and cached.
+    fs.mkdir(&c, ROOT_ID, &cstr("p81x"), 0o755, 0).unwrap();
+    let x = lp(&fs, "/p81x").unwrap();
+    write_file(&fs, "/p81x/x", b"x").unwrap();
+    assert_eq!(list(x.inode), vec![b"x".to_vec()]); // builds
+    assert_eq!(list(x.inode), vec![b"x".to_vec()]); // hits
+    let hits1 = fs.dir_cache_hit_count_for_test();
+    fs.rename(&c, d.inode, &cstr("c"), x.inode, &cstr("c"), 0)
+        .unwrap();
+    assert_eq!(list(d.inode), Vec::<Vec<u8>>::new());
+    assert_eq!(list(x.inode), vec![b"c".to_vec(), b"x".to_vec()]);
+    assert_eq!(
+        fs.dir_cache_hit_count_for_test(),
+        hits1 + 2,
+        "both parents patched"
+    );
+    fs.rename(&c, x.inode, &cstr("c"), x.inode, &cstr("x"), 0)
+        .unwrap();
+    assert_eq!(list(x.inode), vec![b"x".to_vec()], "rename-over replaces");
+    assert_eq!(fs.dir_cache_hit_count_for_test(), hits1 + 3);
 }
 
 /// p72 A2: fh==0 readdirplus serves attrs with entries and keeps the

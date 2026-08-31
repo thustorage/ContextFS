@@ -19,8 +19,10 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 cd "$REPO/benchmarks/agent-state"
 
-if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null; then
-  echo "leftover firecracker/nydusd processes — kill them first" >&2
+# 2026-08-30 (p80): the resident AgentENV server's warm FC pool/sandboxes
+# (…/aenv/…) are not ours — only agentstate-cell daemons block.
+if pgrep -af 'firecracker|nydusd' | grep -v '/aenv/' | grep -q .; then
+  echo "leftover agentstate firecracker/nydusd processes — kill them first" >&2
   exit 1
 fi
 

@@ -146,7 +146,8 @@ pub struct Node {
     /// across opendirs while both counters match. Lifecycle is the node's:
     /// eviction (deleted+drained), `install`, and `clear` drop it with the
     /// node — exactly the invalidation boundary; `bump_dir_version` clears
-    /// it eagerly. p72 A2: an installed slot holds one open-handle pin per
+    /// it eagerly, p81 `bump_and_patch` amends it in place. p72 A2: an
+    /// installed slot holds one open-handle pin per
     /// entry nodeid (dropped wherever the slot drops) so fh==0 readdir
     /// pagination — no opendir handle to pin through — cannot lose a
     /// drain-evicted child between pages.
@@ -181,6 +182,31 @@ pub struct DirSnapEntry {
     pub nodeid: u64,
     /// `libc::DT_*` dirent type (from the mode's immutable file-type bits).
     pub type_: u32,
+}
+
+/// p81 (patch instead of drop): the exact child-set change a mutation op
+/// applies to one parent dir, handed to `bump_and_patch` so the cached
+/// snapshot is amended in place instead of dropped. Every variant carries
+/// only what the caller already knows (the child name, its freshly
+/// allocated/stable nodeid, its dtype) — no tree re-read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirCacheDelta {
+    /// A child appeared under `name` (create/mkdir/mknod/symlink/link, or
+    /// the rename destination). Pins the child nodeid like install does.
+    Insert {
+        /// Child name (single path component).
+        name: Vec<u8>,
+        /// Child nodeid (freshly allocated, or rename-stable).
+        nodeid: u64,
+        /// `libc::DT_*` dirent type (immutable file-type bits).
+        dtype: u32,
+    },
+    /// A child left the child set under `name` (unlink/rmdir, or the rename
+    /// source). Unpins the removed entry's nodeid like drop does.
+    Remove {
+        /// Child name (single path component).
+        name: Vec<u8>,
+    },
 }
 
 #[derive(Default)]
@@ -535,6 +561,84 @@ impl InodeTable {
         });
         if let Some(Some(slot)) = old {
             Self::unpin_snapshot(&mut inner, &slot.entries);
+        }
+    }
+
+    /// p81 (patch instead of drop): bump a dir's child-set version AND
+    /// apply the mutation's exact child-set `deltas` to the cached snapshot
+    /// under the same lock hold, so the very next fh0 readdir HITS with an
+    /// EXACT listing (Phase-4 visibility: a created child appears, a
+    /// removed one does not). A slice (not one delta) so a same-dir rename
+    /// patches Remove+Insert in ONE bump — no window where the moved child
+    /// is listed under neither name. No slot: the bump alone is the pre-p81
+    /// drop. The slot's version rides the bump (epoch untouched — a patch
+    /// is not a restore/rollback). Pin discipline mirrors install/drop:
+    /// Insert pins the child nodeid (`pin_snapshot`), Remove unpins the
+    /// removed entry's nodeid and re-checks drain eviction
+    /// (`unpin_snapshot`); a same-name occupant is replaced in place and
+    /// its pin moves to the new nodeid.
+    pub fn bump_and_patch(&self, id: u64, deltas: &[DirCacheDelta]) {
+        let mut inner = self.lock();
+        // Bump + take the slot first: the pin section also needs &mut Inner.
+        let (version, slot) = match inner.by_id.get_mut(&id) {
+            Some(node) => {
+                node.dir_version = node.dir_version.saturating_add(1);
+                (node.dir_version, node.dir_cache.take())
+            }
+            None => return,
+        };
+        let Some(mut slot) = slot else {
+            // Nothing to patch — the bump is the pre-p81 drop.
+            return;
+        };
+        let (mut pinned, mut unpinned) = (Vec::new(), Vec::new());
+        {
+            let entries = std::sync::Arc::make_mut(&mut slot.entries);
+            for delta in deltas {
+                match delta {
+                    DirCacheDelta::Insert { name, nodeid, dtype } => {
+                        let e = DirSnapEntry {
+                            name: name.clone(),
+                            nodeid: *nodeid,
+                            type_: *dtype,
+                        };
+                        match entries.iter().position(|x| x.name == *name) {
+                            // Same nodeid (create-over keeping the identity):
+                            // dtype refresh only, the pin is unchanged.
+                            Some(pos) if entries[pos].nodeid == *nodeid => {
+                                entries[pos].type_ = *dtype;
+                            }
+                            // A different nodeid held the name (create-over
+                            // of a base occupant, rename-over): the pin
+                            // moves.
+                            Some(pos) => {
+                                let old = entries.remove(pos);
+                                entries.insert(pos, e.clone());
+                                pinned.push(e);
+                                unpinned.push(old);
+                            }
+                            None => {
+                                entries.push(e.clone());
+                                pinned.push(e);
+                            }
+                        }
+                    }
+                    DirCacheDelta::Remove { name } => {
+                        // Absent name (a raced patch already dropped it):
+                        // the listing stays exact, the version still bumps.
+                        if let Some(pos) = entries.iter().position(|x| x.name == *name) {
+                            unpinned.push(entries.remove(pos));
+                        }
+                    }
+                }
+            }
+        }
+        // The patched snapshot is valid under the freshly bumped version.
+        slot.version = version;
+        Self::unpin_snapshot(&mut inner, &unpinned);
+        Self::pin_snapshot(&mut inner, &pinned);
+        if let Some(node) = inner.by_id.get_mut(&id) {
+            node.dir_cache = Some(slot);
         }
     }
 
@@ -1008,5 +1112,151 @@ mod tests {
         assert!(t.get(c.id).is_some(), "cache pin keeps the deleted child");
         t.bump_dir_version(d2.id);
         assert!(t.get(c.id).is_none(), "unpin drain-evicts the deleted child");
+    }
+
+    #[test]
+    fn bump_and_patch_amends_slot_and_balances_pins() {
+        // p81: the mutation bump patches the cached snapshot in place — the
+        // slot stays installed under the bumped version (the next readdir
+        // HITS) with install/drop-exact pin accounting.
+        let t = InodeTable::new(1);
+        let (dir, _) = t
+            .get_or_alloc(overlay_key(b"/d"), b"/d", b"/d", Backing::Overlay, true)
+            .unwrap();
+        let (a, _) = t
+            .get_or_alloc(overlay_key(b"/d/a"), b"/d/a", b"/d/a", Backing::Overlay, true)
+            .unwrap();
+        let (b, _) = t
+            .get_or_alloc(overlay_key(b"/d/b"), b"/d/b", b"/d/b", Backing::Overlay, true)
+            .unwrap();
+        let entries = std::sync::Arc::new(vec![DirSnapEntry {
+            name: b"a".to_vec(),
+            nodeid: a.id,
+            type_: 8,
+        }]);
+        let v = t.get(dir.id).unwrap().dir_version;
+        t.cache_dir_snapshot(dir.id, v, 7, entries);
+        let (oa, ob) = (
+            t.get(a.id).unwrap().open_handles,
+            t.get(b.id).unwrap().open_handles,
+        );
+
+        // Insert: entry appended, child pinned, slot valid under v+1.
+        t.bump_and_patch(
+            dir.id,
+            &[DirCacheDelta::Insert {
+                name: b"b".to_vec(),
+                nodeid: b.id,
+                dtype: 8,
+            }],
+        );
+        let n = t.get(dir.id).unwrap();
+        assert_eq!(n.dir_version, v + 1);
+        let slot = n.dir_cache.as_ref().expect("patch keeps the slot");
+        assert_eq!(slot.version, v + 1, "patched slot hits under the new version");
+        assert_eq!(slot.epoch, 7, "a patch is not a restore/rollback");
+        assert_eq!(slot.entries.len(), 2);
+        assert_eq!(t.get(b.id).unwrap().open_handles, ob + 1, "Insert pins");
+        assert_eq!(t.get(a.id).unwrap().open_handles, oa);
+
+        // Remove: entry gone, pin dropped.
+        t.bump_and_patch(
+            dir.id,
+            &[DirCacheDelta::Remove {
+                name: b"a".to_vec(),
+            }],
+        );
+        let n = t.get(dir.id).unwrap();
+        assert_eq!(n.dir_version, v + 2);
+        let slot = n.dir_cache.as_ref().unwrap();
+        assert_eq!(slot.entries.len(), 1);
+        assert_eq!(slot.entries[0].name, b"b".to_vec());
+        assert_eq!(t.get(a.id).unwrap().open_handles, oa - 1, "Remove unpins");
+        // The unpin mirrors close_handle: a deleted child whose last ref
+        // was the pin drain-evicts.
+        t.mark_deleted(a.id, None);
+        t.forget(a.id, 1);
+        assert!(t.get(a.id).is_none(), "unpinned deleted child drain-evicts");
+
+        // Same-name replace (create-over / rename-over): the pin moves to
+        // the new nodeid.
+        let (b2, _) = t
+            .get_or_alloc(overlay_key(b"/d/b2"), b"/d/b2", b"/d/b2", Backing::Overlay, true)
+            .unwrap();
+        let ob2 = t.get(b2.id).unwrap().open_handles;
+        t.bump_and_patch(
+            dir.id,
+            &[DirCacheDelta::Insert {
+                name: b"b".to_vec(),
+                nodeid: b2.id,
+                dtype: 4,
+            }],
+        );
+        let n = t.get(dir.id).unwrap();
+        let slot = n.dir_cache.as_ref().unwrap();
+        assert_eq!(slot.entries.len(), 1);
+        assert_eq!(slot.entries[0].nodeid, b2.id);
+        assert_eq!(slot.entries[0].type_, 4);
+        assert_eq!(t.get(b.id).unwrap().open_handles, ob, "old occupant unpinned");
+        assert_eq!(t.get(b2.id).unwrap().open_handles, ob2 + 1, "new occupant pinned");
+
+        // Same-name, same nodeid (create-over keeping the identity): dtype
+        // refresh only, the pin is net-zero.
+        t.bump_and_patch(
+            dir.id,
+            &[DirCacheDelta::Insert {
+                name: b"b".to_vec(),
+                nodeid: b2.id,
+                dtype: 8,
+            }],
+        );
+        assert_eq!(t.get(b2.id).unwrap().open_handles, ob2 + 1, "net-zero pin");
+        assert_eq!(t.get(dir.id).unwrap().dir_cache.as_ref().unwrap().entries[0].type_, 8);
+
+        // Rename shape: Remove+Insert in ONE bump (same-dir rename).
+        let (c, _) = t
+            .get_or_alloc(overlay_key(b"/d/c"), b"/d/c", b"/d/c", Backing::Overlay, true)
+            .unwrap();
+        let oc = t.get(c.id).unwrap().open_handles;
+        let before = t.get(dir.id).unwrap().dir_version;
+        t.bump_and_patch(
+            dir.id,
+            &[
+                DirCacheDelta::Remove {
+                    name: b"b".to_vec(),
+                },
+                DirCacheDelta::Insert {
+                    name: b"c".to_vec(),
+                    nodeid: c.id,
+                    dtype: 8,
+                },
+            ],
+        );
+        let n = t.get(dir.id).unwrap();
+        assert_eq!(n.dir_version, before + 1, "one bump for the whole delta set");
+        let slot = n.dir_cache.as_ref().unwrap();
+        assert_eq!(slot.entries.len(), 1);
+        assert_eq!(slot.entries[0].name, b"c".to_vec());
+        assert_eq!(t.get(b2.id).unwrap().open_handles, ob2, "moved-out child unpinned");
+        assert_eq!(t.get(c.id).unwrap().open_handles, oc + 1, "moved-in child pinned");
+
+        // No slot: the bump alone is the pre-p81 drop.
+        let (dir2, _) = t
+            .get_or_alloc(overlay_key(b"/d2x"), b"/d2x", b"/d2x", Backing::Overlay, true)
+            .unwrap();
+        let w2 = t.get(dir2.id).unwrap().dir_version;
+        t.bump_and_patch(
+            dir2.id,
+            &[DirCacheDelta::Insert {
+                name: b"x".to_vec(),
+                nodeid: c.id,
+                dtype: 8,
+            }],
+        );
+        let n2 = t.get(dir2.id).unwrap();
+        assert_eq!(n2.dir_version, w2 + 1);
+        assert!(n2.dir_cache.is_none(), "no slot to patch stays slot-less");
+        // The slot-less delta pinned nothing.
+        assert_eq!(t.get(c.id).unwrap().open_handles, oc + 1);
     }
 }

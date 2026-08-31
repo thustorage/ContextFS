@@ -93,7 +93,7 @@ use serde::{Deserialize, Serialize};
 use crate::attrs::{attrs_shared, read_attrs_block, read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED};
 use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
-use crate::inode_table::{Backing, DirSnapEntry, InodeTable, Node, NodeKey};
+use crate::inode_table::{Backing, DirCacheDelta, DirSnapEntry, InodeTable, Node, NodeKey};
 use crate::object_store::{ObjectStore, CHUNK_SIZE};
 use crate::tree_serialize::{rebuild_working_tree, rebuild_working_tree_locked, serialize_working_tree_v2};
 use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
@@ -2136,6 +2136,9 @@ pub struct AgentVfs {
     /// Phase 17 opendir cache: armed by `AGENTVFS_OPENDIR_CACHE=1` (opt-in;
     /// unset = bit-for-bit the uncached path, the spec's landing mode).
     opendir_cache: bool,
+    /// p81: snapshot-cache hits served by the fh0/opendir read paths (the
+    /// patch-instead-of-drop gauge). Runtime-only counter.
+    dir_cache_hits: AtomicU64,
     /// Phase 17-F2 deferred Tier 2: 0 = synchronous (the Phase 4 contract,
     /// bit-for-bit); >0 = fsync-class ops return after the Tier-1 persist
     /// and the flusher thread covers them within <=N ms (see
@@ -2551,6 +2554,7 @@ impl AgentVfs {
             identity: Mutex::new(()),
             tree_epoch: AtomicU64::new(0),
             opendir_cache: std::env::var(ENV_OPENDIR_CACHE).as_deref() == Ok("1"),
+            dir_cache_hits: AtomicU64::new(0),
             defer_fsync_ms,
             defer_flusher: Mutex::new(None),
             attrs_memo_on: std::env::var(ENV_ATTRS_MEMO).as_deref() != Ok("0"),
@@ -2656,6 +2660,7 @@ impl AgentVfs {
             identity: Mutex::new(()),
             tree_epoch: AtomicU64::new(0),
             opendir_cache: false,
+            dir_cache_hits: AtomicU64::new(0),
             defer_fsync_ms: 0,
             defer_flusher: Mutex::new(None),
             attrs_memo_on: false,
@@ -2715,6 +2720,13 @@ impl AgentVfs {
             .lock()
             .expect("attrs memo mutex poisoned")
             .len()
+    }
+
+    /// p81: snapshot-cache hits served so far (fh0 + opendir read paths;
+    /// the census OpendirCacheHit gauge is disarmed under `cargo test`).
+    #[doc(hidden)]
+    pub fn dir_cache_hit_count_for_test(&self) -> u64 {
+        self.dir_cache_hits.load(Ordering::Relaxed)
     }
 
     /// Negative-dentry caching: test-only override (same env-race
@@ -5664,6 +5676,7 @@ impl AgentVfs {
         }
         if let Some(cached) = self.dir_cache_lookup(&node) {
             crate::census::stage_gauge(crate::census::Stage::OpendirCacheHit, 0);
+            self.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
         crate::census::stage_gauge(crate::census::Stage::OpendirCacheMiss, 0);
@@ -5976,11 +5989,12 @@ impl AgentVfs {
         newname: &[u8],
         src: &Node,
         dst: Option<&Node>,
-    ) -> io::Result<()> {
+    ) -> io::Result<u32> {
         // copy_up first (its own identity section; content IO stays off the
         // lock): the source becomes an overlay entry carrying a minted id.
         self.copy_up(src)?;
         let to;
+        let src_dtype;
         {
             // Identity critical section: parent paths refreshed, src/dst
             // revalidated, then the move + table path scan — atomically
@@ -5997,10 +6011,13 @@ impl AgentVfs {
             let to_rafs = join_path(&nparent.rafs_path, newname);
             // The name must still name the resolved source — a rename
             // landing since the probe linearizes before this op (ENOENT).
-            match self.recheck_node(src, &from, &from_rafs)? {
-                Recheck::Overlay(_) => {}
+            // p81: the rechecked entry's mode carries the moved child's
+            // dtype for the parents' cache patch (immutable file-type bits,
+            // copy-up-preserving).
+            src_dtype = match self.recheck_node(src, &from, &from_rafs)? {
+                Recheck::Overlay(e) => dt_from_mode(e.mode),
                 Recheck::Base | Recheck::Gone => return Err(io_err(libc::ENOENT)),
-            }
+            };
             if let Some(d) = dst {
                 if !matches!(self.recheck_node(d, &to, &to_rafs)?, Recheck::Gone) {
                     let d_entry = self.wt.lookup(&to);
@@ -6030,7 +6047,7 @@ impl AgentVfs {
         if let Some(d) = dst {
             self.maybe_drop_scratch(d.id);
         }
-        Ok(())
+        Ok(src_dtype)
     }
 
     /// Directory rename (the base-prefix rule — the subtlest semantic in the
@@ -7244,8 +7261,6 @@ impl FileSystem for AgentVfs {
                 attrs,
             };
             self.wt.upsert(&path, e);
-            // Phase 17 opendir cache: the parent's child set changed.
-            self.table.bump_dir_version(pnode.id);
             let (n, _) = self.table.get_or_alloc(
                 NodeKey::Overlay(id),
                 &path,
@@ -7253,6 +7268,16 @@ impl FileSystem for AgentVfs {
                 Backing::Overlay,
                 true,
             )?;
+            // p81: patch the parent's cached child list instead of dropping
+            // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
+            self.table.bump_and_patch(
+                pnode.id,
+                &[DirCacheDelta::Insert {
+                    name: name_b.to_vec(),
+                    nodeid: n.id,
+                    dtype: dt_from_mode(e.mode),
+                }],
+            );
             node = n;
             entry = e;
         }
@@ -7338,8 +7363,6 @@ impl FileSystem for AgentVfs {
                 attrs,
             };
             self.wt.upsert(&path, e);
-            // Phase 17 opendir cache: the parent's child set changed.
-            self.table.bump_dir_version(pnode.id);
             let (n, _) = self.table.get_or_alloc(
                 NodeKey::Overlay(id),
                 &path,
@@ -7347,6 +7370,16 @@ impl FileSystem for AgentVfs {
                 Backing::Overlay,
                 true,
             )?;
+            // p81: patch the parent's cached child list instead of dropping
+            // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
+            self.table.bump_and_patch(
+                pnode.id,
+                &[DirCacheDelta::Insert {
+                    name: name_b.to_vec(),
+                    nodeid: n.id,
+                    dtype: dt_from_mode(e.mode),
+                }],
+            );
             node = n;
             entry = e;
         }
@@ -7415,8 +7448,6 @@ impl FileSystem for AgentVfs {
                 attrs,
             };
             self.wt.upsert(&path, e);
-            // Phase 17 opendir cache: the parent's child set changed.
-            self.table.bump_dir_version(pnode.id);
             let (n, _) = self.table.get_or_alloc(
                 NodeKey::Overlay(id),
                 &path,
@@ -7424,6 +7455,16 @@ impl FileSystem for AgentVfs {
                 Backing::Overlay,
                 true,
             )?;
+            // p81: patch the parent's cached child list instead of dropping
+            // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
+            self.table.bump_and_patch(
+                pnode.id,
+                &[DirCacheDelta::Insert {
+                    name: name_b.to_vec(),
+                    nodeid: n.id,
+                    dtype: dt_from_mode(e.mode),
+                }],
+            );
             node = n;
             entry = e;
         }
@@ -7459,8 +7500,14 @@ impl FileSystem for AgentVfs {
                 Recheck::Gone => return Err(io_err(libc::ENOENT)),
             };
             self.hide_path(&path, self.rafs_has(&rafs_path));
-            // Phase 17 opendir cache: the parent's child set changed.
-            self.table.bump_dir_version(pnode.id);
+            // p81: patch the parent's cached child list instead of dropping
+            // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
+            self.table.bump_and_patch(
+                pnode.id,
+                &[DirCacheDelta::Remove {
+                    name: name_b.to_vec(),
+                }],
+            );
             self.sever_node(&node, snapshot)?;
         }
         // A whiteout under a base dir must be reachable from the root at
@@ -7504,8 +7551,14 @@ impl FileSystem for AgentVfs {
                 Recheck::Gone => return Err(io_err(libc::ENOENT)),
             };
             self.hide_path(&path, self.rafs_has(&rafs_path));
-            // Phase 17 opendir cache: the parent's child set changed.
-            self.table.bump_dir_version(pnode.id);
+            // p81: patch the parent's cached child list instead of dropping
+            // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
+            self.table.bump_and_patch(
+                pnode.id,
+                &[DirCacheDelta::Remove {
+                    name: name_b.to_vec(),
+                }],
+            );
             self.sever_node(&node, snapshot)?;
         }
         // Same whiteout chain-completeness rule as unlink.
@@ -7560,17 +7613,34 @@ impl FileSystem for AgentVfs {
             }
         }
 
-        if src_is_dir {
+        let src_dtype = if src_is_dir {
             self.rename_dir(olddir, old_b, newdir, new_b, &src, dst.as_ref())?;
+            libc::DT_DIR as u32
         } else {
-            self.rename_file(olddir, old_b, newdir, new_b, &src, dst.as_ref())?;
+            self.rename_file(olddir, old_b, newdir, new_b, &src, dst.as_ref())?
+        };
+        // p81: patch BOTH parents' cached child lists instead of dropping
+        // them (the Phase 17 bump). The moved child keeps its nodeid —
+        // identity keys are rename-invariant (Phase 14), copy-up flips
+        // backing in place; only a rename-over's DST is severed, and its
+        // entry is replaced in place (the pin moves to the src nodeid).
+        // The renamed dir's own listing rides along unchanged (its node and
+        // subtree re-point, rename-stable), so it needs no bump.
+        let remove = DirCacheDelta::Remove {
+            name: old_b.to_vec(),
+        };
+        let insert = DirCacheDelta::Insert {
+            name: new_b.to_vec(),
+            nodeid: src.id,
+            dtype: src_dtype,
+        };
+        if oparent.id == nparent.id {
+            // One bump: no window where the child lists under neither name.
+            self.table.bump_and_patch(oparent.id, &[remove, insert]);
+        } else {
+            self.table.bump_and_patch(oparent.id, &[remove]);
+            self.table.bump_and_patch(nparent.id, &[insert]);
         }
-        // Phase 17 opendir cache: a rename changes the child sets of BOTH
-        // parents (a rename-over also retires the dst child). The renamed
-        // dir's own listing rides along unchanged (its node and subtree
-        // re-point, rename-stable), so it needs no bump.
-        self.table.bump_dir_version(oparent.id);
-        self.table.bump_dir_version(nparent.id);
         Ok(())
     }
 
@@ -7627,9 +7697,6 @@ impl FileSystem for AgentVfs {
                 return Err(io_err(libc::EEXIST));
             }
             let (g, e) = self.link_establish_group(&src, &new_path)?;
-            // Phase 17 opendir cache: the destination parent's child set
-            // changed (the source parent's did not — link adds no name).
-            self.table.bump_dir_version(nparent.id);
             // The reply node is the group node: get-or-allocate by the shared
             // key returns the (re-keyed) source node — hardlink aliasing by
             // nodeid.
@@ -7640,6 +7707,17 @@ impl FileSystem for AgentVfs {
                 Backing::Overlay,
                 true,
             )?;
+            // p81: patch the destination parent's cached child list instead
+            // of dropping it (the Phase 17 bump). The source parent's did
+            // not change — link adds no name.
+            self.table.bump_and_patch(
+                nparent.id,
+                &[DirCacheDelta::Insert {
+                    name: name_b.to_vec(),
+                    nodeid: n.id,
+                    dtype: dt_from_mode(e.mode),
+                }],
+            );
             entry = e;
             node = n;
         }
@@ -7875,10 +7953,6 @@ impl FileSystem for AgentVfs {
                     attrs,
                 };
                 self.wt.upsert(&path, entry);
-                // Phase 17 opendir cache: the parent's child set changed (a
-                // create over a base occupant also retires its identity —
-                // the bump covers both).
-                self.table.bump_dir_version(pnode.id);
                 if attrs_shared(&block) {
                     if let Some(g) = block.inode_id {
                         update_link_group(&self.wt, &self.store, &path, hash)
@@ -7923,6 +7997,19 @@ impl FileSystem for AgentVfs {
                             .0
                     }
                 };
+                // p81: patch the parent's cached child list instead of
+                // dropping it (the Phase 17 bump). A create-over REPLACES
+                // the same-name entry in place: an overlay occupant keeps
+                // its nodeid (net-zero pin), a base occupant's pin moves to
+                // the fresh node — the patch covers the retired identity.
+                self.table.bump_and_patch(
+                    pnode.id,
+                    &[DirCacheDelta::Insert {
+                        name: name_b.to_vec(),
+                        nodeid: node.id,
+                        dtype: libc::DT_REG as u32,
+                    }],
+                );
                 (node, entry, path)
             };
             break (node, entry, path);
@@ -8801,6 +8888,7 @@ impl FileSystem for AgentVfs {
         let entries: Vec<DirSnapEntry> = match self.opendir_cache_entries(&node) {
             Some(cached) => {
                 crate::census::stage_gauge(crate::census::Stage::OpendirCacheHit, 0);
+                self.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
                 cached
             }
             None => {

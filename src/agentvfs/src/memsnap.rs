@@ -1764,24 +1764,27 @@ pub(crate) fn hash_pool_live<T>(
 }
 
 /// The --defer-land replay: append every capture-buffered MISS through the
-/// same calls writer_loop would have used, in arrival order. Each write's
-/// own dedup re-check is the authority — it absorbs duplicates within the
-/// arena (two hashers can classify the same page a MISS when nothing was
-/// appended at capture) as well as any record a sibling writer appended in
-/// the capture→land window. The caller holds the p70 append epoch across
-/// this AND the zero-chunk prime, mtail/manifest writes and commit that
-/// follow, so the whole land is one serialized epoch
-/// (memsnap_fc::DeferredSplit::land is that caller).
+/// p86 vectored batch appender (framing computed over the arena's pieces,
+/// one writev per ~1 MiB batch — the per-record write(2), record-Vec
+/// alloc, and body memcpy of the old per-record loop all go away). The
+/// per-write dedup re-check rides each push, unchanged — the authority
+/// that absorbs duplicates within the arena (two hashers can classify the
+/// same page a MISS when nothing was appended at capture) as well as any
+/// record a sibling writer appended in the capture→land window. The caller
+/// holds the p70 append epoch across this AND the zero-chunk prime,
+/// mtail/manifest writes and commit that follow, so the whole land is one
+/// serialized epoch (memsnap_fc::DeferredSplit::land is that caller).
 pub(crate) fn replay_deferred(store: &mut MemStore, deferred: &DeferredArena) -> Result<()> {
+    let mut batch = store.mem_batch_appender();
     for slot in &deferred.index {
         let bytes = deferred.slice(slot);
         if slot.pre_encoded {
-            store.write_record_pre_encoded(slot.hash, bytes)?;
+            batch.push_pre_encoded(slot.hash, bytes)?;
         } else {
-            store.write_record_hashed(CHUNK_TAG, bytes, slot.hash)?;
+            batch.push_record(CHUNK_TAG, bytes, slot.hash)?;
         }
     }
-    Ok(())
+    batch.finish()
 }
 
 /// Lift (branch, root) out of the tail's AVFSST01 blob. The blob is
@@ -3189,5 +3192,152 @@ mod pool_writer_gate_tests {
 
         assert_eq!(body_slots, ref_slots,
             "the batched ref feed must land the body feed's slots (2 full batches + a 22-page tail)");
+    }
+}
+
+#[cfg(test)]
+mod p86_land_bench {
+    //! p86: the land-replay cost decomposition bench — NOT a correctness
+    //! test (ignored; run `cargo test -p agentvfs --release
+    //! land_replay_decomposition -- --ignored --nocapture`). Prices the
+    //! serial replay loop's phases on a synthetic 500k-record arena
+    //! (~2.05 GiB, the c2 land shape): pure probe (all-HIT replay),
+    //! encode-only (the per-record frame + blake3 checksum pass), the full
+    //! all-MISS replay, and the commit's fsync floor. The p84 lesson
+    //! applies: measure before building the coalescing lever.
+    use super::*;
+    use crate::pack_store::encode_data_record;
+    use std::time::Instant;
+
+    const N: usize = 500_000;
+
+    fn bench_store(dir: &std::path::Path) -> MemStore {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+        MemStore::open(dir).expect("MemStore::open")
+    }
+
+    /// Distinct page bodies: the slot index in the first 8 payload bytes,
+    /// the rest zero — every record is a distinct chunk, no rng needed.
+    fn synth_body(i: usize) -> Vec<u8> {
+        let mut b = PAGE_SIZE.to_le_bytes().to_vec();
+        b.extend_from_slice(&(i as u64).to_le_bytes());
+        b.resize(8 + PAGE_SIZE as usize, 0);
+        b
+    }
+
+    #[test]
+    #[ignore]
+    fn land_replay_decomposition_bench() {
+        let t = Instant::now();
+        let mut arena = DeferredArena::with_page_estimate(N);
+        for i in 0..N {
+            let body = synth_body(i);
+            let h = object_hash(CHUNK_TAG, &body);
+            arena.push(h, None, Some(&body));
+        }
+        let (recs, bytes) = arena.stats();
+        println!(
+            "build: {:.1} ms ({} records, {} MiB arena)",
+            t.elapsed().as_secs_f64() * 1e3,
+            recs,
+            bytes >> 20
+        );
+
+        // Encode-only: the per-record frame + blake3 checksum pass over
+        // the arena bytes (no store, no syscall).
+        let t = Instant::now();
+        let mut sink = 0usize;
+        for i in 0..N {
+            let rec = encode_data_record(CHUNK_TAG, arena.slice(&arena.index[i])).unwrap();
+            sink += rec.len();
+        }
+        std::hint::black_box(sink);
+        let encode_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("encode-only: {encode_ms:.1} ms ({:.2} us/record)", encode_ms / N as f64 * 1e3);
+
+        // p86 ablations: the batcher's per-record primitives in isolation
+        // (50k samples each — the arena head exceeds L3, so the body reads
+        // are DRAM-cold for every variant alike).
+        let m = N.min(50_000);
+        // (a) incremental blake3 over header‖body (the piecewise checksum)
+        let hdr = [7u8; 14];
+        let mut acc = 0u64;
+        let t = Instant::now();
+        for i in 0..m {
+            let mut h = blake3::Hasher::new();
+            h.update(&hdr);
+            h.update(arena.slice(&arena.index[i]));
+            acc ^= u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap());
+        }
+        let incr_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("(a) incremental blake3: {incr_ms:.1} ms ({:.2} us/record)", incr_ms / m as f64 * 1e3);
+        std::hint::black_box(acc);
+        // (b) one-shot blake3 over the same bodies (checksum8's shape)
+        let t = Instant::now();
+        for i in 0..m {
+            let d = blake3::hash(arena.slice(&arena.index[i]));
+            acc ^= u64::from_le_bytes(d.as_bytes()[..8].try_into().unwrap());
+        }
+        let oneshot_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("(b) one-shot blake3: {oneshot_ms:.1} ms ({:.2} us/record)", oneshot_ms / m as f64 * 1e3);
+        std::hint::black_box(acc);
+        // (c) the intra-batch pending set: insert+contains per record
+        let mut set = std::collections::HashSet::new();
+        let t = Instant::now();
+        for i in 0..m {
+            set.insert(arena.index[i].hash);
+            if set.len() >= 256 {
+                set.clear();
+            }
+        }
+        let set_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("(c) pending-set insert: {set_ms:.1} ms ({:.2} us/record)", set_ms / m as f64 * 1e3);
+        std::hint::black_box(set.len());
+        // (d) the write shape on this fs: 200 MiB as 1 MiB writes vs 4104 B writes
+        let tmpw = tempfile::tempdir_in("/mnt/disk/tmp").unwrap();
+        let wpath = tmpw.path().join("w.bin");
+        let mut w = std::fs::OpenOptions::new().append(true).create_new(true).open(&wpath).unwrap();
+        let mib = vec![7u8; 1 << 20];
+        let t = Instant::now();
+        for _ in 0..200 {
+            std::io::Write::write_all(&mut w, &mib).unwrap();
+        }
+        let big_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        for _ in 0..(200 * (1 << 20) / 4104) {
+            std::io::Write::write_all(&mut w, &mib[..4104]).unwrap();
+        }
+        let small_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("(d) 200 MiB append: 1 MiB writes {big_ms:.1} ms vs 4104 B writes {small_ms:.1} ms ({:.2} us/write)", small_ms / (200.0 * (1 << 20) as f64 / 4104.0) * 1e3);
+        drop(w);
+
+        // All-MISS replay against an empty store: probe + encode + append
+        // + envelope + insert. /mnt/disk, NOT /tmp — the root LV is tight.
+        let tmp = tempfile::tempdir_in("/mnt/disk/tmp").unwrap();
+        let mut mem = bench_store(tmp.path());
+        let _epoch = mem.begin_append_epoch().unwrap();
+        let t = Instant::now();
+        replay_deferred(&mut mem, &arena).unwrap();
+        let full_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("all-MISS replay: {full_ms:.1} ms ({:.2} us/record)", full_ms / N as f64 * 1e3);
+
+        // The commit = the fsync floor at ~2 GiB appended.
+        let t = Instant::now();
+        mem.commit().unwrap();
+        let commit_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("commit (fsync floor): {commit_ms:.1} ms");
+
+        // All-HIT replay (everything now present): the pure probe cost.
+        let t = Instant::now();
+        replay_deferred(&mut mem, &arena).unwrap();
+        let hit_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("all-HIT replay (pure probe): {hit_ms:.1} ms ({:.2} us/record)", hit_ms / N as f64 * 1e3);
+
+        println!(
+            "derived per-record: write-side {:.2} us = encode {:.2} + syscalls/envelope/insert ~{:.2} (us)",
+            (full_ms - hit_ms) / N as f64 * 1e3,
+            encode_ms / N as f64 * 1e3,
+            (full_ms - hit_ms - encode_ms) / N as f64 * 1e3
+        );
     }
 }

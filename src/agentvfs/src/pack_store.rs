@@ -3591,6 +3591,165 @@ pub fn encode_mem_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     encode_data_record(tag, body)
 }
 
+// -- p86: the batch append (the defer-land replay's write path) -----------
+
+/// One batch's flush ceilings: ~1 MiB of record bytes or 256 records.
+/// (The vectored-write variant priced itself out: 3 iovecs per record
+/// made the kernel's writev walk the bottleneck, and an incremental
+/// blake3 Hasher over header‖body measured 2.6× slower per record than
+/// one-shot over the contiguous record — the gather buffer below is the
+/// fast shape: frame into one reused buffer, checksum8 over the hot
+/// bytes, one write(2) per batch.)
+const MEM_BATCH_MAX_BYTES: usize = 1 << 20;
+const MEM_BATCH_MAX_RECS: usize = 256;
+
+impl MemStore {
+    /// p86: begin a batch appender over mem.pack — the defer-land replay's
+    /// write path. Pushes are bookkeeping only (dedup probe + the record
+    /// list); framing rides the flush — magic ‖ le32 payload_len ‖ u8
+    /// tag_len ‖ tag ‖ body ‖ le64 checksum8, assembled in one reused
+    /// gather buffer and checksum8'd over the hot contiguous bytes (the
+    /// incremental blake3 Hasher over header‖body measured 2.6× slower
+    /// per record) — byte-identical to encode_data_record's output. The
+    /// dedup probe rides each push (the same authority append_record_bytes
+    /// applies — the index, plus the batch's own pending set for
+    /// intra-batch duplicates), and the index envelopes + delta inserts
+    /// follow each batch's write in record order. `finish` flushes the
+    /// tail; dropping a non-empty batcher abandons the unflushed records
+    /// (the land's error paths fail loudly upstream regardless).
+    pub(crate) fn mem_batch_appender(&mut self) -> MemBatchAppender<'_, '_> {
+        MemBatchAppender { store: self, buf: Vec::new(), recs: Vec::new(), pending: std::collections::HashSet::new(), bytes: 0 }
+    }
+}
+
+/// One pending record in a MemBatchAppender; the tag and body borrow the
+/// caller's arena.
+enum MemBatchRec<'b> {
+    /// A (tag, body) to frame at flush.
+    Plain { hash: Hash, tag: &'b [u8], body: &'b [u8] },
+    /// A fully-framed record (the capture's lz4-encoded spans) — one
+    /// piece, nothing to compute.
+    PreEncoded { hash: Hash, record: &'b [u8] },
+}
+
+pub(crate) struct MemBatchAppender<'s, 'b> {
+    store: &'s mut MemStore,
+    /// p86: the per-batch gather buffer — the framing pass's output, one
+    /// write(2) per batch.
+    buf: Vec<u8>,
+    recs: Vec<MemBatchRec<'b>>,
+    /// Hashes pending in the CURRENT unflushed batch: the per-record
+    /// path's probe saw each earlier record's index insert before the next
+    /// probe; the batcher's inserts land at flush, so without this set a
+    /// duplicate inside one batch would double-append (the defer arena's
+    /// intra-capture duplicates are the normal case, not an edge).
+    pending: std::collections::HashSet<Hash>,
+    bytes: usize,
+}
+
+impl<'b> MemBatchAppender<'_, 'b> {
+    /// Buffer one plaintext (tag, body) record, dedup-probed. The hash is
+    /// the caller's (debug-checked as in write_record_hashed). Framing is
+    /// deferred to the flush.
+    pub(crate) fn push_record(&mut self, tag: &'b [u8], body: &'b [u8], hash: Hash) -> Result<()> {
+        debug_assert_eq!(
+            object_hash(tag, body),
+            hash,
+            "mem_batch: caller-supplied hash does not match the body"
+        );
+        if self.store.index.contains(&hash) || !self.pending.insert(hash) {
+            return Ok(());
+        }
+        if tag.len() > u8::MAX as usize {
+            return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
+        }
+        let payload_len = 1 + tag.len() + body.len();
+        if payload_len > u32::MAX as usize {
+            return Err(CasError::InvalidInput("object too large for a pack record".into()));
+        }
+        self.bytes += DATA_RECORD_OVERHEAD as usize + payload_len;
+        self.recs.push(MemBatchRec::Plain { hash, tag, body });
+        self.maybe_flush()
+    }
+
+    /// Buffer one fully-framed record (the capture's pre-encoded spans),
+    /// dedup-probed.
+    pub(crate) fn push_pre_encoded(&mut self, hash: Hash, record: &'b [u8]) -> Result<()> {
+        if self.store.index.contains(&hash) || !self.pending.insert(hash) {
+            return Ok(());
+        }
+        self.bytes += record.len();
+        self.recs.push(MemBatchRec::PreEncoded { hash, record });
+        self.maybe_flush()
+    }
+
+    fn maybe_flush(&mut self) -> Result<()> {
+        if self.bytes >= MEM_BATCH_MAX_BYTES || self.recs.len() >= MEM_BATCH_MAX_RECS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Flush the tail. Idempotent on an empty batch.
+    pub(crate) fn finish(mut self) -> Result<()> {
+        self.flush()
+    }
+
+    /// Frame the batch into the gather buffer (one-shot checksum8 over the
+    /// hot contiguous record — the incremental Hasher measured 2.6×
+    /// slower per record), one write(2), then the per-record bookkeeping
+    /// in record order (offset from the running cursor, the index
+    /// envelope, the delta insert) — append_record_bytes' exact sequence,
+    /// batched. A write error rolls the file back to the batch start (the
+    /// per-record path's partial-append rule); nothing is indexed for
+    /// unwritten bytes.
+    fn flush(&mut self) -> Result<()> {
+        if self.recs.is_empty() {
+            return Ok(());
+        }
+        let batch_start = self.store.mem_len;
+        self.buf.clear();
+        self.buf.reserve(self.bytes);
+        for rec in &self.recs {
+            match rec {
+                MemBatchRec::Plain { tag, body, .. } => {
+                    let rec_start = self.buf.len();
+                    self.buf.extend_from_slice(RECORD_MAGIC);
+                    self.buf
+                        .extend_from_slice(&((1 + tag.len() + body.len()) as u32).to_le_bytes());
+                    self.buf.push(tag.len() as u8);
+                    self.buf.extend_from_slice(tag);
+                    self.buf.extend_from_slice(body);
+                    let c = checksum8(&self.buf[rec_start..]);
+                    self.buf.extend_from_slice(&c.to_le_bytes());
+                }
+                MemBatchRec::PreEncoded { record, .. } => {
+                    self.buf.extend_from_slice(record);
+                }
+            }
+        }
+        if let Err(e) = self.store.mem.write_all(&self.buf) {
+            let _ = self.store.mem.set_len(batch_start); // roll back a partial append
+            return Err(CasError::Io(e));
+        }
+        for rec in self.recs.drain(..) {
+            let (hash, record_len) = match rec {
+                MemBatchRec::Plain { hash, tag, body } => {
+                    (hash, DATA_RECORD_OVERHEAD + (1 + tag.len() + body.len()) as u64)
+                }
+                MemBatchRec::PreEncoded { hash, record } => (hash, record.len() as u64),
+            };
+            let offset = self.store.mem_len;
+            self.store.mem_len += record_len;
+            self.store.pending.push(encode_index_mem_record(&hash, offset, record_len));
+            self.store.index.insert(hash, IndexEntry { offset, record_len })?;
+        }
+        self.pending.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! p66/p68: the .idx table (build/probe/round-trip, binary search vs a
@@ -3599,6 +3758,63 @@ mod tests {
     //! stale-table reopen, tail replay, torn-table recovery, snap
     //! migration — lives in tests/pack_store.rs with the crash1-10 drills.
     use super::*;
+
+    /// p86: the batch append lands byte-identical mem.pack bytes and the
+    /// same reads as the per-record write path — across the 256-record
+    /// flush boundary and mixing plaintext + pre-encoded records (the
+    /// replay's two arms).
+    #[test]
+    fn mem_batch_append_matches_per_record_writes() {
+        let bodies: Vec<Vec<u8>> = (0..600u32)
+            .map(|i| {
+                let mut b = (i as u64).to_le_bytes().to_vec();
+                b.resize(256, (i % 251) as u8);
+                b
+            })
+            .collect();
+        let hashes: Vec<Hash> = bodies.iter().map(|b| object_hash(b"tst", b)).collect();
+        // The first 40 records ride the pre-encoded arm.
+        let pre: Vec<Vec<u8>> = bodies[..40]
+            .iter()
+            .map(|b| encode_data_record(b"tst", b).unwrap())
+            .collect();
+
+        // Store A: the per-record path.
+        let tmp_a = tempfile::tempdir().unwrap();
+        std::fs::write(tmp_a.path().join("version"), b"2\n").unwrap();
+        let mut a = MemStore::open(tmp_a.path()).unwrap();
+        for (i, (h, b)) in hashes.iter().zip(&bodies).enumerate() {
+            if i < 40 {
+                a.write_record_pre_encoded(*h, &pre[i]).unwrap();
+            } else {
+                a.write_record_hashed(b"tst", b, *h).unwrap();
+            }
+        }
+        drop(a);
+
+        // Store B: the batcher (flushes at 256 records / ~1 MiB).
+        let tmp_b = tempfile::tempdir().unwrap();
+        std::fs::write(tmp_b.path().join("version"), b"2\n").unwrap();
+        let mut b_store = MemStore::open(tmp_b.path()).unwrap();
+        {
+            let mut batch = b_store.mem_batch_appender();
+            for (i, (h, body)) in hashes.iter().zip(&bodies).enumerate() {
+                if i < 40 {
+                    batch.push_pre_encoded(*h, &pre[i]).unwrap();
+                } else {
+                    batch.push_record(b"tst", body, *h).unwrap();
+                }
+            }
+            batch.finish().unwrap();
+        }
+
+        let bytes_a = std::fs::read(tmp_a.path().join("mem.pack")).unwrap();
+        let bytes_b = std::fs::read(tmp_b.path().join("mem.pack")).unwrap();
+        assert_eq!(bytes_a, bytes_b, "batch append must land byte-identical mem.pack bytes");
+        for (h, body) in hashes.iter().zip(&bodies).step_by(37) {
+            assert_eq!(b_store.read_record(b"tst", h).unwrap(), *body);
+        }
+    }
 
     #[test]
     fn pack_idx_merge_due_truth_table() {

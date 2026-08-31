@@ -101,7 +101,7 @@ fi
 # --- 3. shared initramfs ------------------------------------------------------
 # rebuilt when missing or when this script (the /init heredoc) changed
 build_irfs() {
-  local mopts="$1" out="$2"
+  local mopts="$1" out="$2" kmod="${3:-required}"
   # the virtiofs module must match the GUEST kernel (vmlinuz), not the
   # host's uname -r — they diverge after a host kernel upgrade (latent
   # until a 6.17-host -> 7.0-host rebuild produced an unloadable module)
@@ -111,9 +111,27 @@ build_irfs() {
   echo "[fc-fixture] guest kernel: $GUEST_KVER (initramfs $out, mount opts '${mopts:-none}')"
   rm -rf "$FIX/irfs" && mkdir -p "$FIX/irfs/bin" "$FIX/irfs/lib/modules"
   cp "$(command -v busybox)" "$FIX/irfs/bin/busybox"
-  zstd -d -c "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko.zst" \
-    > "$FIX/irfs/lib/modules/virtiofs.ko" 2>/dev/null \
-    || cp "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko" "$FIX/irfs/lib/modules/"
+  # Ship the guest kernel's virtiofs.ko when the host still carries it —
+  # /lib/modules/<guest-kver> rots once the host kernel rotates past the
+  # frozen guest kernel (p92: the 6.17.0-35 tree is a module-less leftover
+  # here). kmod=required (the plain irfs — stock-kernel boots DO insmod it)
+  # dies loudly; kmod=optional (the DAX irfs — only ever boots the -dax
+  # kernels, whose virtiofs is BUILT IN) omits it: the init's insmod below
+  # is already conditional on the file being present.
+  if zstd -d -c "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko.zst" \
+       > "$FIX/irfs/lib/modules/.virtiofs.ko.tmp" 2>/dev/null \
+     || cp "/lib/modules/$GUEST_KVER/kernel/fs/fuse/virtiofs.ko" \
+       "$FIX/irfs/lib/modules/.virtiofs.ko.tmp" 2>/dev/null; then
+    mv "$FIX/irfs/lib/modules/.virtiofs.ko.tmp" "$FIX/irfs/lib/modules/virtiofs.ko"
+  else
+    rm -f "$FIX/irfs/lib/modules/.virtiofs.ko.tmp"
+    if [ "$kmod" = "optional" ]; then
+      echo "[fc-fixture] virtiofs.ko for $GUEST_KVER not on this host — omitting from $out (the -dax kernels have virtiofs built in)"
+    else
+      echo "[fc-fixture] virtiofs.ko for $GUEST_KVER not on this host and $out boots the stock kernel — cannot build" >&2
+      exit 1
+    fi
+  fi
   sed "s/@MOUNT_OPTS@/$mopts/" > "$FIX/irfs/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -151,10 +169,12 @@ fi
 # DAX variant: dax=inode — per-inode DAX driven by the daemon's FUSE_ATTR_DAX
 # attr marks (base regular files only); plain `-o dax` (always mode) would
 # route overlay files into the DAX fault path, which v1 declines.
+# kmod=optional: this irfs only ever boots the -dax kernels (virtiofs built
+# in), so a host without the stock guest kernel's module tree still builds.
 if [ "$DAX" = "1" ]; then
   if [ ! -f "$FIX/irfs-dax.cpio.gz" ] || [ "${BASH_SOURCE[0]}" -nt "$FIX/irfs-dax.cpio.gz" ]; then
     echo "[fc-fixture] building DAX initramfs"
-    build_irfs "-o dax=inode" "$FIX/irfs-dax.cpio.gz"
+    build_irfs "-o dax=inode" "$FIX/irfs-dax.cpio.gz" optional
   fi
 fi
 

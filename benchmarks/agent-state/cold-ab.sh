@@ -24,6 +24,8 @@ fi
 for i in 1 2 3; do
   AGENTVFS_FC_DAX=1 python3 harness.py --adapter agentvfs-fc \
     --instance fsdig8__pytest-5631 --shape linear --out-dir "$OUT/on-$i"
-  python3 harness.py --adapter agentvfs-fc \
+  # pinned OFF — since the p92 flip (§4ce) the fs-arm default is DAX-on,
+  # so an unpinned "off" arm would engage the window
+  AGENTVFS_FC_DAX=0 python3 harness.py --adapter agentvfs-fc \
     --instance fsdig8__pytest-5631 --shape linear --out-dir "$OUT/off-$i"
 done

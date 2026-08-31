@@ -163,9 +163,13 @@ pub enum Stage {
     /// staged (dirty-open) views bypass by design. Bytes gauges.
     ReadOverlayBytes,
     ReadBaseBytes,
+    /// p92: a marked-prefix base file whose chunk layout the DAX map
+    /// pipeline cannot express (dedup-fragmented across the blob) — counted
+    /// at the mark predicate, which leaves it UNMARKED (plain FUSE path).
+    DaxUnmappable,
 }
 
-const STAGE_NAMES: [&str; 25] = [
+const STAGE_NAMES: [&str; 26] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -191,6 +195,7 @@ const STAGE_NAMES: [&str; 25] = [
     "compound_ro.decline",
     "read.overlay_bytes",
     "read.base_bytes",
+    "dax.unmappable",
 ];
 
 #[derive(Default)]
@@ -236,7 +241,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 25],
+    stages: [OpEntry; 26],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,

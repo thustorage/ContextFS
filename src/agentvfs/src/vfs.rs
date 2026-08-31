@@ -4650,10 +4650,42 @@ impl AgentVfs {
         !under(&self.dax_exclude_prefixes)
     }
 
+    /// Whether a base file's chunk layout can actually ride the DAX window.
+    /// The map pipeline (dax_map_node_range) expresses the whole-file range
+    /// as ONE fd+offset run, so the file's chunks must sit in a single blob,
+    /// contiguous in uncompressed-offset space — the exact rules
+    /// `dax_chunks_for_range` enforces at SETUPMAPPING. Pack-build chunk
+    /// dedup can point a file's chunk at an EARLIER blob offset (the p92
+    /// fsdig8wr failure: fr_CA.utf8/LC_COLLATE shares a 1 MiB collation
+    /// chunk with another locale), making the list non-contiguous. A marked
+    /// but unmappable file turns guest read(2)s into ENOSYS — the guest
+    /// commits to the DAX path at the mark, there is no per-read fallback —
+    /// so the mark must imply mappable. Files that fail the layout check
+    /// stay unmarked and read through the plain FUSE path (correct, merely
+    /// not window-served). Runs per lookup/getattr; the walk is a handful of
+    /// in-memory metadata reads at these chunk sizes.
+    fn dax_layout_mappable(&self, rafs_path: &[u8]) -> bool {
+        let Ok(ri) = self.rafs_ext_inode_by_path(rafs_path) else {
+            return false;
+        };
+        if !ri.is_reg() {
+            return false;
+        }
+        match self.dax_chunks_for_range(&*ri, 0, ri.size()) {
+            Ok(_) => true,
+            Err(_) => {
+                crate::census::stage_gauge(crate::census::Stage::DaxUnmappable, 0);
+                false
+            }
+        }
+    }
+
     fn entry_for(&self, node: &Node) -> io::Result<Entry> {
         let attr = self.attr_for(node)?;
         // Per-inode DAX mark (honored on `-o dax=inode` mounts): base-backed
-        // regular files under `dax_prefixes`, OR scratch-backed overlay
+        // regular files under `dax_prefixes` whose chunk layout the window
+        // map can express (dax_layout_mappable — a dedup-fragmented file
+        // stays unmarked and reads plain, p92), OR scratch-backed overlay
         // nodes (Phase 21 §1: the mark never lapses — a copied-up marked
         // file keeps FUSE_ATTR_DAX for its whole lifetime, so the guest's
         // cached S_DAX stays valid). Fresh overlay files (never base) stay
@@ -4662,7 +4694,8 @@ impl AgentVfs {
             && (attr.st_mode & libc::S_IFMT) == libc::S_IFREG
             && (node.scratch
                 || (matches!(node.backing, Backing::Base(_))
-                    && self.dax_marks_node(&node.rafs_path)))
+                    && self.dax_marks_node(&node.rafs_path)
+                    && self.dax_layout_mappable(&node.rafs_path)))
         {
             FUSE_ATTR_DAX
         } else {
@@ -6299,6 +6332,12 @@ impl AgentVfs {
             match blob_idx {
                 None => blob_idx = Some(chunk.blob_index()),
                 Some(idx) if idx != chunk.blob_index() => {
+                    warn!(
+                        "agentvfs: DAX chunks not single-blob (ENOSYS): chunk {} blob {} != {}",
+                        i,
+                        chunk.blob_index(),
+                        idx
+                    );
                     return Err(io_err(libc::ENOSYS));
                 }
                 _ => {}
@@ -6308,6 +6347,10 @@ impl AgentVfs {
             let cend = cstart + chunk.uncompressed_size() as u64;
             if let Some(pe) = prev_end {
                 if cstart != pe {
+                    warn!(
+                        "agentvfs: DAX chunks non-contiguous (ENOSYS): chunk {} starts at {} != {}",
+                        i, cstart, pe
+                    );
                     return Err(io_err(libc::ENOSYS));
                 }
             }
@@ -6341,10 +6384,24 @@ impl AgentVfs {
         // guest keeps them on the plain FUSE path and this ENOSYS is
         // defensive.
         if matches!(node.backing, Backing::Overlay) {
+            warn!(
+                "agentvfs: DAX read mapping declined (ENOSYS): overlay-backed node, \
+                 path {:?} foffset {} len {}",
+                String::from_utf8_lossy(&node.rafs_path),
+                foffset,
+                len
+            );
             return Err(io_err(libc::ENOSYS));
         }
         let rafs_inode = self.rafs_ext_inode_by_path(&node.rafs_path)?;
         if !rafs_inode.is_reg() {
+            warn!(
+                "agentvfs: DAX read mapping declined (ENOSYS): not a regular file in the \
+                 RAFS metadata, path {:?} foffset {} len {}",
+                String::from_utf8_lossy(&node.rafs_path),
+                foffset,
+                len
+            );
             return Err(io_err(libc::ENOSYS));
         }
 
@@ -8630,9 +8687,13 @@ impl FileSystem for AgentVfs {
         if !self.dax_marks_node(&node.rafs_path) {
             return 0;
         }
-        match self.rafs_ext_inode_by_path(&node.rafs_path) {
-            Ok(ri) if ri.is_reg() => FUSE_ATTR_DAX,
-            _ => 0,
+        // Same mark contract as entry_for (p92): the chunk layout must be
+        // window-mappable, else the file stays unmarked (a marked-but-
+        // unmappable file reads back ENOSYS in the guest).
+        if self.dax_layout_mappable(&node.rafs_path) {
+            FUSE_ATTR_DAX
+        } else {
+            0
         }
     }
     // === AGENTVFS LOCAL CHANGE END ===

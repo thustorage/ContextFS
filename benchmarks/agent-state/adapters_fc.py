@@ -459,14 +459,22 @@ class FcAgentvfsAdapter:
         # files map host blobcache pages straight into the guest — zero
         # FUSE/vhost-user round trips per access. Per-inode marking
         # (dax=inode mount): only base regular files ride DAX; overlay files
-        # stay on the FUSE path. Default OFF; AGENTVFS_FC_DAX=1. Window size
+        # stay on the FUSE path. DEFAULT ON on the fs arm since the p92
+        # flip (§4ce, owner call 2026-08-31): the p91 one-kernel
+        # certification means the flipped posture keeps the compound win,
+        # and the recorded value is the RAM-image elision (§4g/§4s — marked
+        # content never enters the guest page cache; the fanout-at-scale
+        # memory economy). AGENTVFS_FC_DAX=0 opts out. The block arm stays
+        # OFF (mutually exclusive — the daemon rejects both). Window size
         # MiB: AGENTVFS_FC_DAX_WINDOW (default 512). Known v1 narrowing: an
         # in-place non-extending write to a DAX-marked base file fails
         # EACCES in the guest (the daemon logs "DAX write mapping
         # declined") — never observed in the gated workloads; the spike
         # asserts zero hits.
         v = os.environ.get("AGENTVFS_FC_DAX")
-        return v is not None and v not in ("0", "false", "off")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return not FcAgentvfsAdapter._block()
 
     @staticmethod
     def _dax_window_mib():

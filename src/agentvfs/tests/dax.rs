@@ -1895,3 +1895,147 @@ fn compound_ro_declines_dax_marked_inodes() {
     assert_eq!(out.content_size, 15);
     assert_eq!(content, b"agentvfs smoke\n");
 }
+
+/// p92 regression: pack-build chunk dedup can make a file's chunk list
+/// non-contiguous in the blob (a duplicated chunk points backward). The
+/// DAX map pipeline expresses a range as ONE fd+offset run, so such a file
+/// is unmappable — and a marked-but-unmappable file turns guest read(2)s
+/// into ENOSYS (the fsdig8wr fr_CA.utf8/LC_COLLATE failure: `cp -a /usr/lib`
+/// died mid-copy, the WR_READBACK oracle caught the partial tree). The mark
+/// must imply mappable: the layout predicate leaves the file UNMARKED, and
+/// the guest reads it through the plain FUSE path.
+#[test]
+fn dax_dedup_fragmented_file_stays_unmarked() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("mkdir");
+    // Two 1 MiB single-chunk patterns; a.bin = [P Q], b.bin = [Q P].
+    // Whichever file the packer walks second has both chunks deduped to the
+    // first's blob offsets — in swapped order, hence non-contiguous.
+    let p: Vec<u8> = (0..1024 * 1024).map(|i| (i % 253) as u8).collect();
+    let q: Vec<u8> = (0..1024 * 1024).map(|i| ((i * 7 + 1) % 251) as u8).collect();
+    let a: Vec<u8> = [p.as_slice(), q.as_slice()].concat();
+    let b: Vec<u8> = [q.as_slice(), p.as_slice()].concat();
+    std::fs::write(src.join("a.bin"), &a).expect("write a.bin");
+    std::fs::write(src.join("b.bin"), &b).expect("write b.bin");
+
+    let blobs = root.join("blobs");
+    let cache = root.join("cache");
+    std::fs::create_dir_all(&blobs).expect("mkdir blobs");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let bootstrap = root.join("boot.rafs");
+    let out = Command::new(nydus_image())
+        .arg("create")
+        .arg("-t")
+        .arg("dir-rafs")
+        .arg("-B")
+        .arg(&bootstrap)
+        .arg("-D")
+        .arg(&blobs)
+        .arg("--compressor")
+        .arg("none")
+        .arg(&src)
+        .output()
+        .expect("run nydus-image");
+    assert!(
+        out.status.success(),
+        "nydus-image failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let ea = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"a.bin\0").unwrap())
+        .expect("lookup a.bin");
+    let eb = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"b.bin\0").unwrap())
+        .expect("lookup b.bin");
+    let a_marked = ea.attr_flags & FUSE_ATTR_DAX != 0;
+    let b_marked = eb.attr_flags & FUSE_ATTR_DAX != 0;
+    assert_ne!(
+        a_marked, b_marked,
+        "exactly one of the two mirror files is dedup-fragmented"
+    );
+    let (frag_entry, frag_bytes) = if a_marked { (eb, &b) } else { (ea, &a) };
+
+    // The unmarked file still serves correct bytes through the plain FUSE
+    // path — the guest-visible contract the p92 fix restores.
+    assert_eq!(
+        read_content(&fs, frag_entry.inode, frag_bytes.len() as u64),
+        *frag_bytes,
+        "unmarked (dedup-fragmented) file must read correctly via FUSE"
+    );
+    // And its setupmapping still declines loudly rather than mapping a
+    // wrong range — the defensive ENOSYS stays as the backstop.
+    let mut handler = RecordingHandler::default();
+    let err = fs
+        .setupmapping(&ctx, frag_entry.inode, 0, 0, 4096, 0, 0, &mut handler)
+        .expect_err("unmappable file's setupmapping must decline");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOSYS));
+}
+
+/// p92 diagnostic (host-only, env-gated, ignored by default): mount the REAL
+/// fsdig8wr DAX pack and probe /usr/lib/locale/fr_CA.utf8/LC_COLLATE — the
+/// one file whose guest read(2) returned ENOSYS under DAX. Per-2MiB-unit
+/// setupmapping + full read(2)-equivalent content oracle against the rootfs.
+/// Run: P92_FIXTURE=/mnt/disk/agentstate/fc-fixture/fsdig8wr__pytest-5631 \
+///   cargo test -p agentvfs --release --test dax p92_probe -- --ignored --nocapture
+#[test]
+#[ignore]
+fn p92_lc_collate_pack_probe() {
+    let Ok(fix) = std::env::var("P92_FIXTURE") else {
+        eprintln!("P92_FIXTURE unset — skipping");
+        return;
+    };
+    let fix = PathBuf::from(fix);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let fs = mount_agentvfs_prefixed(
+        true,
+        &["/usr"],
+        &[],
+        &fix.join("boot-dax.rafs"),
+        &fix.join("blobs-dax"),
+        &cache,
+    );
+    let ctx = Context::default();
+    let mut ino = 1u64;
+    for comp in ["usr", "lib", "locale", "fr_CA.utf8", "LC_COLLATE"] {
+        let name = std::ffi::CString::new(comp).unwrap();
+        ino = fs
+            .lookup(&ctx, ino, &name)
+            .unwrap_or_else(|e| panic!("lookup {comp}: {e}"))
+            .inode;
+    }
+    let entry = fs
+        .getattr(&ctx, ino, None)
+        .expect("getattr LC_COLLATE")
+        .0;
+    let size = entry.st_size as u64;
+    eprintln!("LC_COLLATE size={size}");
+
+    // Per-2MiB-unit setupmapping (the guest's dmap unit).
+    let mut handler = RecordingHandler::default();
+    let mut off = 0u64;
+    while off < size {
+        let len = std::cmp::min(0x200000, size - off);
+        match fs.setupmapping(&ctx, ino, 0, off, len, 0, off, &mut handler) {
+            Ok(()) => eprintln!("  unit @{off:#x} len {len:#x}: OK"),
+            Err(e) => eprintln!("  unit @{off:#x} len {len:#x}: FAIL {e}"),
+        }
+        off += 0x200000;
+    }
+
+    // Whole-file content oracle through the daemon read path.
+    let got = read_content(&fs, ino, size);
+    let want = std::fs::read(
+        "/mnt/disk/agentstate/fc-fixture/fsdig8wr__pytest-5631/rootfs/usr/lib/locale/fr_CA.utf8/LC_COLLATE",
+    )
+    .expect("rootfs original");
+    assert_eq!(got.len(), want.len(), "length mismatch");
+    assert_eq!(got, want, "content mismatch");
+    eprintln!("content oracle: OK");
+}

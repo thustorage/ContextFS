@@ -940,7 +940,7 @@ impl PageSink for InlineSink<'_> {
 // differ across pool widths; the record content set and the manifest bytes
 // cannot.
 //
-// The live split's zero-copy feed (WorkMsg::Ref) rides the same pipeline
+// The live split's zero-copy feed (WorkMsg::RefBatch) rides the same pipeline
 // with a different work item: no body crosses either channel up-front —
 // the feed names a page by its slot, the hashers read the bytes in place
 // through the shared PageSource (the paused VM's read-only guest mapping)
@@ -954,7 +954,12 @@ impl PageSink for InlineSink<'_> {
 // decision its own index check would make. p82: on the defer-land arm the
 // miss copy moves INTO the hashers (each writes a reserved defer-arena
 // span; the writer only indexes it) — the GiB-scale miss volume copies at
-// pool width instead of one serial writer memcpy.
+// pool width instead of one serial writer memcpy. p85: with the copies
+// parallel, the per-page channel handoffs became the contention floor
+// (the p84 width probe: c2 2750→596 ms t1→t16, a 3.5× per-hasher
+// degradation) — Refs now cross the work channel as REF_BATCH runs and
+// completions return as DoneMsg::Batch; dispatch order never affects
+// semantics (the p84 max-seq gate is arrival-order-independent).
 
 /// Where a work item's page bytes live on the zero-copy live path: slot →
 /// mapped bytes. The mapping is PROT_READ MAP_SHARED over the paused VM's
@@ -968,12 +973,19 @@ pub(crate) trait PageSource: Send + Sync {
 
 /// One non-zero page's work item in parse order. `Body` is the copy path
 /// (the QEMU and file splits): the chunk body le64(4096) ‖ page bytes,
-/// owned. `Ref` is the zero-copy live path: just the slot — the hasher
-/// resolves the bytes through the pool's shared PageSource and copies only
-/// when the dedup classification says MISS.
+/// owned. `RefBatch` is the zero-copy live path: just the slots — the
+/// hasher resolves the bytes through the pool's shared PageSource and
+/// copies only when the dedup classification says MISS.
+/// p85: refs ride ONE channel message per REF_BATCH run — the p84 width
+/// probe (c2 hash_walk 2750→596 ms t1→t16, a 3.5× per-hasher degradation)
+/// showed the per-page handoffs (shared-mutex dequeue + sync_channel
+/// send/recv, ~1 µs/page each side) are the pool's contention floor;
+/// batching cuts both 64×. Dispatch order never affects semantics: the
+/// writer's per-slot max-seq gate (p84) is arrival-order-independent.
 enum WorkMsg {
     Body { seq: u64, block: usize, slot: usize, body: Vec<u8> },
-    Ref { seq: u64, block: usize, slot: usize },
+    /// (seq, block, slot) run, parse order preserved within the batch.
+    RefBatch(Vec<(u64, usize, usize)>),
 }
 
 /// The hasher-side context of the zero-copy live feed: where a slot's bytes
@@ -992,12 +1004,17 @@ struct LiveCtx {
 /// before any completion can name the block (the application drain still
 /// guards, keeping the invariant explicit rather than a channel accident).
 /// A completion with body None is a zero slot assignment.
+/// p85: `Batch` packs hasher completions into one channel message (the
+/// mirror of WorkMsg::RefBatch — the handoff, not the work, was the floor).
+/// The writer flattens batches into the same Declare/Completion handling;
+/// the dense-seq loudness count covers batched completions identically.
 enum DoneMsg {
     Declare { pages: usize },
     /// p82: on the defer arm a MISS ships `span` — the bytes are already
     /// in the arena (hasher-written) and body/record stay None; the
     /// streaming arms ship bytes as before.
     Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>>, record: Option<Vec<u8>>, span: Option<ArenaSpan> },
+    Batch(Vec<DoneMsg>),
 }
 
 /// The pre-reserve ceiling for `DeferredArena::with_page_estimate`: the
@@ -1278,12 +1295,22 @@ impl ArenaFace {
 
 /// The parse thread's handle to the pool: one seq per slot-assigning record
 /// (pages and zeros share the space, preserving their interleave).
+/// p85: `ref_buf` batches page_ref items into one RefBatch send per
+/// REF_BATCH refs — the per-page work-channel handoff was the pool's
+/// contention floor (the p84 width probe). Seqs are still assigned in
+/// parse order at push time; batching changes dispatch order only.
 pub(crate) struct PoolSink {
     seq: u64,
     zero: Hash,
     work: mpsc::SyncSender<WorkMsg>,
     done: mpsc::SyncSender<DoneMsg>,
+    ref_buf: Vec<(u64, usize, usize)>,
 }
+
+/// p85: pages per batched channel message, both directions. 64 keeps the
+/// bounded queues' in-flight footprint at workers*4 batches ≈ a few
+/// hundred KB while cutting the handoff count 64×.
+const REF_BATCH: usize = 64;
 
 impl PageSink for PoolSink {
     fn declare(&mut self, block: &mut BlockManifest) -> Result<()> {
@@ -1314,11 +1341,28 @@ impl PoolSink {
     /// The zero-copy live path: name a page by its slot. The pool's shared
     /// PageSource holds the bytes; the hashers scan (zero check), hash in
     /// place, and copy only a dedup MISS. Same seq space as page/zero.
+    /// p85: buffered — refs cross the work channel as RefBatch runs of
+    /// REF_BATCH; the pool scope calls flush_refs() when the feed ends.
     pub(crate) fn page_ref(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()> {
         let seq = self.seq;
         self.seq += 1;
+        self.ref_buf.push((seq, block, slot));
+        if self.ref_buf.len() >= REF_BATCH {
+            self.flush_refs()?;
+        }
+        Ok(())
+    }
+
+    /// Send the buffered refs as one RefBatch. Idempotent on an empty
+    /// buffer; a send failure means the hashers are gone — the writer's
+    /// join surfaces the primary error.
+    pub(crate) fn flush_refs(&mut self) -> Result<()> {
+        if self.ref_buf.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.ref_buf);
         self.work
-            .send(WorkMsg::Ref { seq, block, slot })
+            .send(WorkMsg::RefBatch(batch))
             .map_err(|_| corrupt("hash pool: hasher threads gone"))
     }
 }
@@ -1353,7 +1397,60 @@ fn hasher_loop(
     defer: Option<ArenaFace>,
 ) {
     let zero = zero_chunk_hash();
-    loop {
+    // p85: completions cross the done channel in batches of REF_BATCH —
+    // the p84 width probe priced the per-message handoff, not the hashing,
+    // as the pool's contention floor. Flushed at capacity and once more
+    // after the loop drains (no completion lost; the writer's dense-seq
+    // count stays exact).
+    let mut out: Vec<DoneMsg> = Vec::with_capacity(REF_BATCH);
+    // One Ref work item → its completion. None: the impossible live-less
+    // Ref (the caller breaks).
+    let ref_completion = |live: &Option<LiveCtx>,
+                          defer: &Option<ArenaFace>,
+                          seq: u64,
+                          block: usize,
+                          slot: usize|
+     -> Option<DoneMsg> {
+        let live = live.as_ref()?;
+        let page = live.pages.page(slot);
+        Some(if page.iter().all(|&b| b == 0) {
+            DoneMsg::Completion { seq, block, slot, hash: zero, body: None, record: None, span: None }
+        } else {
+            let hash = object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
+            let hit = live.index.contains(&hash);
+            if hit {
+                DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
+            } else if let Some(face) = &defer {
+                // p82: the miss copy happens HERE, in the hasher — one
+                // reserved arena span, no body through the channel, no
+                // writer memcpy.
+                let record = if compress {
+                    let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                    body.extend_from_slice(page);
+                    crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                        .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                } else {
+                    None
+                };
+                // An encode failure degrades exactly as before: a
+                // plaintext span, encoded at land by write_record_hashed's
+                // own encode point.
+                let span = face.write(page, record.as_deref());
+                DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: Some(span) }
+            } else {
+                let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                body.extend_from_slice(page);
+                let record = if compress {
+                    crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                        .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                } else {
+                    None
+                };
+                DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None }
+            }
+        })
+    };
+    'work: loop {
         let msg = {
             let guard = match work.lock() {
                 Ok(g) => g,
@@ -1364,65 +1461,50 @@ fn hasher_loop(
         let Ok(msg) = msg else {
             break;
         };
-        let completion = match msg {
+        match msg {
             WorkMsg::Body { seq, block, slot, body } => {
                 let hash = object_hash(CHUNK_TAG, &body);
+                // P20-F1: on a compressed store the hasher also encodes the
+                // record (lz4, the mem policy codec). An encode failure
+                // degrades to `record: None`; the writer's own encode point
+                // retries and latches any error properly.
                 let record = if compress {
                     crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
                         .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
                 } else {
                     None
                 };
-                DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None }
+                out.push(DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None });
             }
-            // Only the live pool sends Refs; its LiveCtx is always present.
-            WorkMsg::Ref { seq, block, slot } => match &live {
-                None => break,
-                Some(live) => {
-                    let page = live.pages.page(slot);
-                    if page.iter().all(|&b| b == 0) {
-                        DoneMsg::Completion { seq, block, slot, hash: zero, body: None, record: None, span: None }
-                    } else {
-                        let hash =
-                            object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
-                        let hit = live.index.contains(&hash);
-                        if hit {
-                            DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
-                        } else if let Some(face) = &defer {
-                            // p82: the miss copy happens HERE, in the
-                            // hasher — one reserved arena span, no body
-                            // through the channel, no writer memcpy.
-                            let record = if compress {
-                                let mut body = PAGE_SIZE.to_le_bytes().to_vec();
-                                body.extend_from_slice(page);
-                                crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
-                                    .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
-                            } else {
-                                None
-                            };
-                            // An encode failure degrades exactly as before:
-                            // a plaintext span, encoded at land by
-                            // write_record_hashed's own encode point.
-                            let span = face.write(page, record.as_deref());
-                            DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: Some(span) }
-                        } else {
-                            let mut body = PAGE_SIZE.to_le_bytes().to_vec();
-                            body.extend_from_slice(page);
-                            let record = if compress {
-                                crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
-                                    .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
-                            } else {
-                                None
-                            };
-                            DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None }
+            WorkMsg::RefBatch(refs) => {
+                for (seq, block, slot) in refs {
+                    match ref_completion(&live, &defer, seq, block, slot) {
+                        Some(c) => {
+                            out.push(c);
+                            if out.len() >= REF_BATCH {
+                                let batch = std::mem::replace(&mut out, Vec::with_capacity(REF_BATCH));
+                                if done.send(DoneMsg::Batch(batch)).is_err() {
+                                    break 'work; // the writer is gone; its join surfaces the failure
+                                }
+                            }
                         }
+                        None => break 'work,
                     }
                 }
-            },
-        };
-        if done.send(completion).is_err() {
-            break; // the writer is gone; its join surfaces the failure
+            }
         }
+        if out.len() >= REF_BATCH {
+            let batch = std::mem::replace(&mut out, Vec::with_capacity(REF_BATCH));
+            if done.send(DoneMsg::Batch(batch)).is_err() {
+                break; // the writer is gone; its join surfaces the failure
+            }
+        }
+    }
+    // p85 tail flush: the partial batch rides one last send so no
+    // completion is lost. A send error means the writer is gone — its
+    // join surfaces the failure.
+    if !out.is_empty() {
+        let _ = done.send(DoneMsg::Batch(out));
     }
 }
 
@@ -1465,64 +1547,78 @@ fn writer_loop(
     let mut received = 0u64;
     let mut max_seq: Option<u64> = None;
     let mut first_err: Option<CasError> = None;
+    // p85: hasher completions arrive as DoneMsg::Batch runs (the
+    // handoff-reduction flip); flatten into a reused inbox and drain —
+    // the per-message handling below is the p84 logic unchanged.
+    let mut inbox: std::collections::VecDeque<DoneMsg> = std::collections::VecDeque::new();
     while let Ok(msg) = done.recv() {
         match msg {
-            DoneMsg::Declare { pages } => {
-                page_hashes.push(vec![zero; pages]);
-                last_seq.push(vec![0; pages]);
-            }
-            DoneMsg::Completion { seq, block, slot, hash, body, record, span } => {
-                received += 1;
-                max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
-                if first_err.is_none() {
-                    // P20-F1: a pre-encoded record appends verbatim; the
-                    // writer never re-compresses the pool's work.
-                    // No-bytes completions (zero pages, dedup HITS) append
-                    // nothing: the all-hit incremental workload takes this
-                    // arm for every page.
-                    let appended_ok = match (&defer, span, record, body) {
-                        // p82: the miss bytes are ALREADY in the arena —
-                        // the hasher wrote its reserved span. The writer
-                        // only appends the fixed-size index entry (arrival
-                        // order; the replay's dedup re-check absorbs
-                        // duplicates and sibling appends).
-                        (Some(buf), Some(span), _, _) => match buf.lock() {
-                            Ok(mut held) => {
-                                held.push_span(hash, span);
-                                Ok(hash)
-                            }
-                            Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
-                        },
-                        // --defer-land capture, writer-copied shape (a Body
-                        // item on a live pool): no store mutation — the
-                        // miss's bytes are copied into the arena for the
-                        // land replay. HITs and zero pages carry no bytes
-                        // and buffer nothing.
-                        (Some(buf), None, record, body) => match buf.lock() {
-                            Ok(mut held) => {
-                                held.push(hash, record.as_deref(), body.as_deref());
-                                Ok(hash)
-                            }
-                            Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
-                        },
-                        (None, _, Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
-                        (None, _, None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
-                        (None, _, None, None) => Ok(hash), // zero/dedup-hit slot: nothing to append
-                    };
-                    if let Err(e) = appended_ok {
-                        first_err = Some(e);
+            DoneMsg::Batch(batch) => inbox.extend(batch),
+            other => inbox.push_back(other),
+        }
+        while let Some(msg) = inbox.pop_front() {
+            match msg {
+                DoneMsg::Declare { pages } => {
+                    page_hashes.push(vec![zero; pages]);
+                    last_seq.push(vec![0; pages]);
+                }
+                DoneMsg::Completion { seq, block, slot, hash, body, record, span } => {
+                    received += 1;
+                    max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
+                    if first_err.is_none() {
+                        // P20-F1: a pre-encoded record appends verbatim; the
+                        // writer never re-compresses the pool's work.
+                        // No-bytes completions (zero pages, dedup HITS) append
+                        // nothing: the all-hit incremental workload takes this
+                        // arm for every page.
+                        let appended_ok = match (&defer, span, record, body) {
+                            // p82: the miss bytes are ALREADY in the arena —
+                            // the hasher wrote its reserved span. The writer
+                            // only appends the fixed-size index entry (arrival
+                            // order; the replay's dedup re-check absorbs
+                            // duplicates and sibling appends).
+                            (Some(buf), Some(span), _, _) => match buf.lock() {
+                                Ok(mut held) => {
+                                    held.push_span(hash, span);
+                                    Ok(hash)
+                                }
+                                Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
+                            },
+                            // --defer-land capture, writer-copied shape (a Body
+                            // item on a live pool): no store mutation — the
+                            // miss's bytes are copied into the arena for the
+                            // land replay. HITs and zero pages carry no bytes
+                            // and buffer nothing.
+                            (Some(buf), None, record, body) => match buf.lock() {
+                                Ok(mut held) => {
+                                    held.push(hash, record.as_deref(), body.as_deref());
+                                    Ok(hash)
+                                }
+                                Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
+                            },
+                            (None, _, Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
+                            (None, _, None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
+                            (None, _, None, None) => Ok(hash), // zero/dedup-hit slot: nothing to append
+                        };
+                        if let Err(e) = appended_ok {
+                            first_err = Some(e);
+                        }
+                    }
+                    // p84: direct fill under the max-seq gate. The block/slot
+                    // guard stays loud — Declare structurally precedes its
+                    // block's completions (same-channel order), so any
+                    // violation is corruption, never a guess.
+                    if block >= page_hashes.len() || slot >= page_hashes[block].len() {
+                        first_err
+                            .get_or_insert(corrupt("hash pool: completion names an undeclared slot"));
+                    } else if seq >= last_seq[block][slot] {
+                        page_hashes[block][slot] = hash;
+                        last_seq[block][slot] = seq;
                     }
                 }
-                // p84: direct fill under the max-seq gate. The block/slot
-                // guard stays loud — Declare structurally precedes its
-                // block's completions (same-channel order), so any
-                // violation is corruption, never a guess.
-                if block >= page_hashes.len() || slot >= page_hashes[block].len() {
-                    first_err
-                        .get_or_insert(corrupt("hash pool: completion names an undeclared slot"));
-                } else if seq >= last_seq[block][slot] {
-                    page_hashes[block][slot] = hash;
-                    last_seq[block][slot] = seq;
+                // Hashers never nest batches — loud, never a guess.
+                DoneMsg::Batch(_) => {
+                    first_err.get_or_insert(corrupt("hash pool: nested completion batch"));
                 }
             }
         }
@@ -1583,8 +1679,12 @@ pub(crate) fn hash_pool<T>(
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
         drop(shared_work);
-        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx };
+        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx, ref_buf: Vec::new() };
         let parsed = feed(&mut sink);
+        // p85: flush the buffered Ref tail (a partial batch) before closing
+        // the send halves. A send error here means the hashers are gone —
+        // the writer's dense-seq count and the joins below stay loud.
+        let _ = sink.flush_refs();
         drop(sink); // close both send halves: hashers drain, then the writer
         let hashes = writer
             .join()
@@ -1643,8 +1743,12 @@ pub(crate) fn hash_pool_live<T>(
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
         drop(shared_work);
-        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx };
+        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx, ref_buf: Vec::new() };
         let parsed = feed(&mut sink);
+        // p85: flush the buffered Ref tail (a partial batch) before closing
+        // the send halves. A send error here means the hashers are gone —
+        // the writer's dense-seq count and the joins below stay loud.
+        let _ = sink.flush_refs();
         drop(sink); // close both send halves: hashers drain, then the writer
         let hashes = writer
             .join()
@@ -2999,5 +3103,91 @@ mod pool_writer_gate_tests {
         let err = writer_loop(&mut mem, rx, zero, None).unwrap_err();
         assert!(matches!(err, CasError::Corrupt(_)),
             "undeclared block must stay loud, got {err:?}");
+    }
+
+    /// p85: the writer flattens DoneMsg::Batch into the same per-message
+    /// handling — a batched permuted arrival lands parse-last (max-seq)
+    /// exactly like singletons.
+    #[test]
+    fn writer_flattens_batches_parse_last_wins() {
+        let zero = zero_chunk_hash();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(8);
+        let h = |tag: &[u8]| object_hash(CHUNK_TAG, tag);
+        let (a, b, c) = (h(b"A"), h(b"B"), h(b"C"));
+        tx.send(DoneMsg::Declare { pages: 2 }).unwrap();
+        // Batch first, then a singleton: slot0 gets A(seq0) then C(seq2),
+        // slot1 gets B(seq1).
+        tx.send(DoneMsg::Batch(vec![
+            completion(2, 0, 0, c),
+            completion(0, 0, 0, a),
+        ]))
+        .unwrap();
+        tx.send(completion(1, 0, 1, b)).unwrap();
+        drop(tx);
+        let slots = writer_loop(&mut mem, rx, zero, None).expect("writer");
+        assert_eq!(slots, vec![vec![c, b]],
+            "batch flattening keeps parse-last (max-seq) semantics");
+    }
+
+    /// p85: the batched ref feed (150 pages = 2×REF_BATCH + 22, crossing
+    /// the capacity-flush and tail-flush paths) lands byte-identical slots
+    /// to the body feed.
+    #[test]
+    fn batched_ref_feed_matches_body_feed_across_batch_tails() {
+        struct VecPages(Vec<u8>);
+        impl PageSource for VecPages {
+            fn page(&self, slot: usize) -> &[u8] {
+                &self.0[slot * PAGE_SIZE as usize..(slot + 1) * PAGE_SIZE as usize]
+            }
+        }
+        // Distinct-ish fills with repeats and zeros (0 => zero page).
+        let fills: Vec<u8> = (0..150u32).map(|i| ((i * 7 + 3) % 11) as u8).collect();
+        let mut flat = Vec::with_capacity(fills.len() * PAGE_SIZE as usize);
+        for &f in &fills {
+            flat.extend(std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8).into_iter().flatten());
+        }
+        let src = Arc::new(VecPages(flat));
+        let mut blocks = || {
+            vec![BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: fills.len() as u64 * PAGE_SIZE,
+                page_hashes: vec![],
+            }]
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let ((), body_slots) = hash_pool(3, &mut mem, |sink| {
+            let mut blocks = blocks();
+            sink.declare(&mut blocks[0])?;
+            for (i, &f) in fills.iter().enumerate() {
+                if f == 0 {
+                    sink.zero(&mut blocks, 0, i)?;
+                } else {
+                    let mut b = PAGE_SIZE.to_le_bytes().to_vec();
+                    b.extend_from_slice(&[f; PAGE_SIZE as usize]);
+                    sink.page(&mut blocks, 0, i, b)?;
+                }
+            }
+            Ok(())
+        })
+        .expect("body feed");
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let mut mem2 = store(tmp2.path());
+        let ((), ref_slots) = hash_pool_live(3, &mut mem2, src, None, |sink| {
+            let mut blocks = blocks();
+            sink.declare(&mut blocks[0])?;
+            for (i, _) in fills.iter().enumerate() {
+                sink.page_ref(&mut blocks, 0, i)?;
+            }
+            Ok(())
+        })
+        .expect("ref feed");
+
+        assert_eq!(body_slots, ref_slots,
+            "the batched ref feed must land the body feed's slots (2 full batches + a 22-page tail)");
     }
 }

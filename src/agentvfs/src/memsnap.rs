@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
@@ -950,7 +951,10 @@ impl PageSink for InlineSink<'_> {
 // table; no store-sized key-set clone, no per-page lock against a
 // store-sized map — and the writer's appends are visible to the next
 // lookup). Hits ship the bare hash; the writer appends nothing — the same
-// decision its own index check would make.
+// decision its own index check would make. p82: on the defer-land arm the
+// miss copy moves INTO the hashers (each writes a reserved defer-arena
+// span; the writer only indexes it) — the GiB-scale miss volume copies at
+// pool width instead of one serial writer memcpy.
 
 /// Where a work item's page bytes live on the zero-copy live path: slot →
 /// mapped bytes. The mapping is PROT_READ MAP_SHARED over the paused VM's
@@ -990,7 +994,10 @@ struct LiveCtx {
 /// A completion with body None is a zero slot assignment.
 enum DoneMsg {
     Declare { pages: usize },
-    Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>>, record: Option<Vec<u8>> },
+    /// p82: on the defer arm a MISS ships `span` — the bytes are already
+    /// in the arena (hasher-written) and body/record stay None; the
+    /// streaming arms ship bytes as before.
+    Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>>, record: Option<Vec<u8>>, span: Option<ArenaSpan> },
 }
 
 /// The pre-reserve ceiling for `DeferredArena::with_page_estimate`: the
@@ -1004,12 +1011,26 @@ const DEFER_RESERVE_MAX_PAGES: usize = ((8u64 << 30) / (8 + PAGE_SIZE)) as usize
 /// used (`pre_encoded` = the pool's lz4-framed record, appended verbatim;
 /// a plaintext body encodes at land, as the streaming arm's write_record
 /// does inline). Fixed-size: the index Vec is the only per-record
-/// metadata.
+/// metadata. `spilled`: the bytes live in `DeferredArena::spill` (the p82
+/// overflow fallback) and `off` is the spill index.
 struct DeferredSlot {
     hash: Hash,
     off: u64,
     len: u32,
     pre_encoded: bool,
+    spilled: bool,
+}
+
+/// p82 (copy in the hasher): a hasher-written arena span, shipped in a
+/// completion INSTEAD of the bytes — the miss-body copy moves into the
+/// hashers and no bulk bytes cross the done channel. Copy: it is three
+/// scalars. `spilled` spans name a `DeferredArena::spill` entry by `off`.
+#[derive(Clone, Copy)]
+struct ArenaSpan {
+    off: u64,
+    len: u32,
+    pre_encoded: bool,
+    spilled: bool,
 }
 
 /// The --defer-land capture's miss arena (the c1 fix): every buffered
@@ -1019,10 +1040,44 @@ struct DeferredSlot {
 /// ~700k misses ≈ 3 GB in per-record boxes cost the capture ~300-400 ms)
 /// — plus the small fixed-size index, in arrival order. HITs and zero
 /// pages buffer nothing — the streaming arm's no-append cases.
-#[derive(Default)]
+///
+/// p82 (copy in the hasher): in the pool arm the byte region is written by
+/// the HASHERS, not the writer — each reserves a span on the atomic
+/// `cursor` (capacity-checked CAS) and copies the miss body in directly,
+/// while the writer pushes index entries only (the reset-ck attribution:
+/// the writer's serial GiB-scale memcpy was the hash_walk bound, thread
+/// width aside). Physical byte order becomes nondeterministic (hasher
+/// arrival order); the `index` stays in the writer's arrival order, and
+/// replay_deferred's per-write dedup re-check makes the order irrelevant.
+/// Lifetime rule: a span's write completes before its DoneMsg send, and
+/// the pool joins before the capture returns (the guest mappings drop
+/// afterwards), so no arena byte is ever read unwritten or after the
+/// mappings die. A reservation that would overflow the capacity spills to
+/// the mutex-guarded `spill` list — never past the capacity.
 pub(crate) struct DeferredArena {
     bytes: Vec<u8>,
     index: Vec<DeferredSlot>,
+    /// p82: parallel reservation frontier over `bytes` — hasher spans are
+    /// reserved by CAS on this counter and finalized into `bytes.len()` by
+    /// writer_loop's tail (the last thread standing). Serial-shape arenas
+    /// never move it.
+    cursor: AtomicU64,
+    /// p82: overflow spill — spans the pre-reserved capacity could not hold
+    /// (an under-estimate, or lz4 framing inflating past 4104 B/page on a
+    /// compressed store). One Vec per spilled record, indexed by
+    /// `DeferredSlot::off` when `spilled`.
+    spill: Vec<Vec<u8>>,
+}
+
+impl Default for DeferredArena {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            index: Vec::new(),
+            cursor: AtomicU64::new(0),
+            spill: Vec::new(),
+        }
+    }
 }
 
 impl DeferredArena {
@@ -1045,6 +1100,8 @@ impl DeferredArena {
     /// span. `record`/`body` are exactly writer_loop's append payload (the
     /// hasher's pre-encoded record when present, else the plaintext chunk
     /// body); neither means a HIT or zero page — nothing is buffered.
+    /// Serial-shape paths only — the pool arm's bytes are hasher-written
+    /// spans (see `ArenaFace`/`push_span`).
     pub(crate) fn push(&mut self, hash: Hash, record: Option<&[u8]>, body: Option<&[u8]>) {
         let (bytes, pre_encoded) = match (record, body) {
             (Some(rec), _) => (rec, true),
@@ -1058,12 +1115,52 @@ impl DeferredArena {
             off,
             len: bytes.len() as u32, // record framing is u32-length-bounded
             pre_encoded,
+            spilled: false,
         });
+    }
+
+    /// p82: index a hasher-written span — the pool arm's push. The bytes
+    /// are already in the arena region (`spilled`: in `spill`); only the
+    /// fixed-size index entry is appended here, in arrival order.
+    fn push_span(&mut self, hash: Hash, span: ArenaSpan) {
+        self.index.push(DeferredSlot {
+            hash,
+            off: span.off,
+            len: span.len,
+            pre_encoded: span.pre_encoded,
+            spilled: span.spilled,
+        });
+    }
+
+    /// p82: publish the parallel writes — set `bytes.len()` to the
+    /// reservation frontier. writer_loop's tail calls it: the done channel
+    /// has closed, which needs every hasher exited, which needs every
+    /// reserved span fully written.
+    fn finalize(&mut self) {
+        let filled = *self.cursor.get_mut() as usize;
+        debug_assert!(filled <= self.bytes.capacity(), "cursor past capacity");
+        if filled > self.bytes.len() {
+            // SAFETY: every byte below the frontier was written by exactly
+            // one hasher (CAS reservations are disjoint and capacity-
+            // checked), and each write happened-before its hasher's exit,
+            // which happened-before this call (thread join order).
+            unsafe { self.bytes.set_len(filled) };
+        }
+    }
+
+    /// p82 attribution: (buffered record count, total buffered bytes).
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        let spilled = self.spill.iter().map(Vec::len).sum::<usize>();
+        (self.index.len(), self.bytes.len() + spilled)
     }
 
     /// One buffered record's bytes.
     fn slice(&self, slot: &DeferredSlot) -> &[u8] {
-        &self.bytes[slot.off as usize..(slot.off + u64::from(slot.len)) as usize]
+        if slot.spilled {
+            &self.spill[slot.off as usize][..slot.len as usize]
+        } else {
+            &self.bytes[slot.off as usize..(slot.off + u64::from(slot.len)) as usize]
+        }
     }
 }
 
@@ -1071,6 +1168,113 @@ impl DeferredArena {
 /// pool writer thread's mutex, drained by the caller once the pool has
 /// joined (single-threaded from then on).
 pub(crate) type DeferredBuf = Arc<Mutex<DeferredArena>>;
+
+/// p82: a hasher's write face on a pre-reserved defer arena. The miss-body
+/// copy moves from the writer into the hashers: each reserves a span on
+/// the arena's atomic cursor (lock-free, capacity-checked CAS) and writes
+/// the record bytes straight into the Vec's reserved spare capacity —
+/// data-race free because reserved spans are disjoint. Overflow spills
+/// under the arena mutex instead of writing past the capacity.
+///
+/// SAFETY: `base` and `cursor` point into the Arc-held arena's
+/// allocations, valid while the arena lives, and the face holds that Arc.
+/// The arena must not be moved (`std::mem::take`) or dropped until the
+/// pool has joined — callers drain only after `hash_pool_live` returns.
+#[derive(Clone)]
+struct ArenaFace {
+    arena: DeferredBuf,
+    base: *mut u8,
+    cap: usize,
+    cursor: *const AtomicU64,
+}
+
+// The raw handles reference the Arc-held arena and travel with it.
+unsafe impl Send for ArenaFace {}
+
+impl ArenaFace {
+    /// Lift the write face out of the arena (one brief lock: the region
+    /// and the cursor are stable for the arena's lifetime).
+    fn new(buf: &DeferredBuf) -> Self {
+        let mut held = buf.lock().expect("defer-land buffer lock poisoned");
+        Self {
+            base: held.bytes.as_mut_ptr(),
+            cap: held.bytes.capacity(),
+            cursor: &held.cursor as *const AtomicU64,
+            arena: Arc::clone(buf),
+        }
+    }
+
+    /// Reserve `len` bytes of the region; None = overflow, caller spills.
+    fn reserve(&self, len: usize) -> Option<u64> {
+        // SAFETY: the cursor lives in the Arc-held arena, alive here.
+        let cursor = unsafe { &*self.cursor };
+        let mut cur = cursor.load(Ordering::Relaxed);
+        loop {
+            let end = cur.checked_add(len as u64)?;
+            if end > self.cap as u64 {
+                return None; // never past capacity — the spill absorbs it
+            }
+            match cursor.compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// One MISS body into a reserved span; the span rides the completion.
+    /// `record` = an already-encoded record (compressed stores, copied
+    /// verbatim — variable-size spans); absent = the plaintext chunk body
+    /// built from `page` (le64(4096) ‖ page — the fixed 4104 B span of the
+    /// uncompressed mem policy).
+    fn write(&self, page: &[u8], record: Option<&[u8]>) -> ArenaSpan {
+        let (total, pre_encoded) = match record {
+            Some(rec) => (rec.len(), true),
+            None => (8 + PAGE_SIZE as usize, false),
+        };
+        if let Some(off) = self.reserve(total) {
+            // SAFETY: [off, off+total) sits inside the reserved capacity
+            // and is exclusively ours (the CAS reservation); the arena
+            // outlives the face and no other thread touches this span.
+            unsafe {
+                let dst = self.base.add(off as usize);
+                match record {
+                    Some(rec) => dst.copy_from_nonoverlapping(rec.as_ptr(), total),
+                    None => {
+                        dst.copy_from_nonoverlapping(PAGE_SIZE.to_le_bytes().as_ptr(), 8);
+                        dst.add(8)
+                            .copy_from_nonoverlapping(page.as_ptr(), PAGE_SIZE as usize);
+                    }
+                }
+            }
+            return ArenaSpan {
+                off,
+                len: total as u32, // record framing is u32-length-bounded
+                pre_encoded,
+                spilled: false,
+            };
+        }
+        // Overflow: heap copy + spill under the arena mutex.
+        let bytes = match record {
+            Some(rec) => rec.to_vec(),
+            None => {
+                let mut v = Vec::with_capacity(8 + PAGE_SIZE as usize);
+                v.extend_from_slice(&PAGE_SIZE.to_le_bytes());
+                v.extend_from_slice(page);
+                v
+            }
+        };
+        let mut held = self.arena.lock().expect("defer-land buffer lock poisoned");
+        let off = held.spill.len() as u64;
+        let len = bytes.len() as u32;
+        held.spill.push(bytes);
+        ArenaSpan {
+            off,
+            len,
+            pre_encoded,
+            spilled: true,
+        }
+    }
+}
 
 /// The parse thread's handle to the pool: one seq per slot-assigning record
 /// (pages and zeros share the space, preserving their interleave).
@@ -1101,7 +1305,7 @@ impl PageSink for PoolSink {
         let seq = self.seq;
         self.seq += 1;
         self.done
-            .send(DoneMsg::Completion { seq, block, slot, hash: self.zero, body: None, record: None })
+            .send(DoneMsg::Completion { seq, block, slot, hash: self.zero, body: None, record: None, span: None })
             .map_err(|_| corrupt("hash pool: writer thread gone"))
     }
 }
@@ -1137,12 +1341,16 @@ impl PoolSink {
 /// on the hash path) and classified against the store's live index (one
 /// two-tier probe per lookup: the delta map, then the mmap'd base's binary
 /// search): a HIT ships the bare hash (nothing to append), a MISS builds
-/// the 4104-byte body — the one copy — for the writer to append.
+/// the 4104-byte body — the one copy. p82: with a defer arena the hasher
+/// writes that copy into its reserved span DIRECTLY (the writer indexes
+/// the span; no bulk bytes cross the done channel, no writer memcpy);
+/// without one, the body rides the completion for the writer to append.
 fn hasher_loop(
     work: Arc<Mutex<mpsc::Receiver<WorkMsg>>>,
     done: mpsc::SyncSender<DoneMsg>,
     compress: bool,
     live: Option<LiveCtx>,
+    defer: Option<ArenaFace>,
 ) {
     let zero = zero_chunk_hash();
     loop {
@@ -1165,7 +1373,7 @@ fn hasher_loop(
                 } else {
                     None
                 };
-                DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record }
+                DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None }
             }
             // Only the live pool sends Refs; its LiveCtx is always present.
             WorkMsg::Ref { seq, block, slot } => match &live {
@@ -1173,13 +1381,30 @@ fn hasher_loop(
                 Some(live) => {
                     let page = live.pages.page(slot);
                     if page.iter().all(|&b| b == 0) {
-                        DoneMsg::Completion { seq, block, slot, hash: zero, body: None, record: None }
+                        DoneMsg::Completion { seq, block, slot, hash: zero, body: None, record: None, span: None }
                     } else {
                         let hash =
                             object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
                         let hit = live.index.contains(&hash);
                         if hit {
-                            DoneMsg::Completion { seq, block, slot, hash, body: None, record: None }
+                            DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
+                        } else if let Some(face) = &defer {
+                            // p82: the miss copy happens HERE, in the
+                            // hasher — one reserved arena span, no body
+                            // through the channel, no writer memcpy.
+                            let record = if compress {
+                                let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+                                body.extend_from_slice(page);
+                                crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                                    .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                            } else {
+                                None
+                            };
+                            // An encode failure degrades exactly as before:
+                            // a plaintext span, encoded at land by
+                            // write_record_hashed's own encode point.
+                            let span = face.write(page, record.as_deref());
+                            DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: Some(span) }
                         } else {
                             let mut body = PAGE_SIZE.to_le_bytes().to_vec();
                             body.extend_from_slice(page);
@@ -1189,7 +1414,7 @@ fn hasher_loop(
                             } else {
                                 None
                             };
-                            DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record }
+                            DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None }
                         }
                     }
                 }
@@ -1219,6 +1444,10 @@ fn hasher_loop(
 /// each MISS completion's record-or-body is pushed to the shared buffer in
 /// arrival order for the land replay (replay_deferred), and the store is
 /// left untouched — mem_len, pending envelopes and the index all unmoved.
+/// p82: on the pool arm the miss bytes arrive ALREADY copied — the hasher
+/// wrote its reserved arena span — and the writer's defer bookkeeping is
+/// the fixed-size index entry alone (the arena's tail finalize publishes
+/// the byte frontier once every hasher has exited).
 fn writer_loop(
     store: &mut MemStore,
     done: mpsc::Receiver<DoneMsg>,
@@ -1232,30 +1461,41 @@ fn writer_loop(
     while let Ok(msg) = done.recv() {
         match msg {
             DoneMsg::Declare { pages } => page_hashes.push(vec![zero; pages]),
-            DoneMsg::Completion { seq, block, slot, hash, body, record } => {
+            DoneMsg::Completion { seq, block, slot, hash, body, record, span } => {
                 if first_err.is_none() {
                     // P20-F1: a pre-encoded record appends verbatim; the
                     // writer never re-compresses the pool's work.
                     // No-bytes completions (zero pages, dedup HITS) append
                     // nothing: the all-hit incremental workload takes this
                     // arm for every page.
-                    let appended_ok = match (&defer, record, body) {
-                        // --defer-land capture: no store mutation — the
+                    let appended_ok = match (&defer, span, record, body) {
+                        // p82: the miss bytes are ALREADY in the arena —
+                        // the hasher wrote its reserved span. The writer
+                        // only appends the fixed-size index entry (arrival
+                        // order; the replay's dedup re-check absorbs
+                        // duplicates and sibling appends).
+                        (Some(buf), Some(span), _, _) => match buf.lock() {
+                            Ok(mut held) => {
+                                held.push_span(hash, span);
+                                Ok(hash)
+                            }
+                            Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
+                        },
+                        // --defer-land capture, writer-copied shape (a Body
+                        // item on a live pool): no store mutation — the
                         // miss's bytes are copied into the arena for the
-                        // land replay (arrival order; the replay's dedup
-                        // re-check absorbs duplicates and sibling
-                        // appends). HITs and zero pages carry neither
-                        // field and buffer nothing.
-                        (Some(buf), record, body) => match buf.lock() {
+                        // land replay. HITs and zero pages carry no bytes
+                        // and buffer nothing.
+                        (Some(buf), None, record, body) => match buf.lock() {
                             Ok(mut held) => {
                                 held.push(hash, record.as_deref(), body.as_deref());
                                 Ok(hash)
                             }
                             Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
                         },
-                        (None, Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
-                        (None, None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
-                        (None, None, None) => Ok(hash), // zero/dedup-hit slot: nothing to append
+                        (None, _, Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
+                        (None, _, None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
+                        (None, _, None, None) => Ok(hash), // zero/dedup-hit slot: nothing to append
                     };
                     if let Err(e) = appended_ok {
                         first_err = Some(e);
@@ -1273,6 +1513,16 @@ fn writer_loop(
                 }
                 _ => break,
             }
+        }
+    }
+    // p82: the done channel closing means every hasher has exited, so every
+    // reserved arena span is fully written — publish the byte frontier now;
+    // the arena is single-threaded from here (the pool joins before the
+    // capture returns, and the replay reads only after that).
+    if let Some(buf) = &defer {
+        match buf.lock() {
+            Ok(mut held) => held.finalize(),
+            Err(_) => return Err(corrupt("hash pool: defer-land buffer lock poisoned")),
         }
     }
     if let Some(e) = first_err {
@@ -1315,7 +1565,7 @@ pub(crate) fn hash_pool<T>(
         for _ in 0..workers {
             let rx = Arc::clone(&shared_work);
             let tx = done_tx.clone();
-            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress, None)));
+            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress, None, None)));
         }
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
@@ -1343,8 +1593,9 @@ pub(crate) fn hash_pool<T>(
 /// to the next probe) — are ever copied to a body. Same pipeline, same seq
 /// discipline, same byte-identical-manifest-for-any-width invariant;
 /// `feed`'s output rides through unchanged. With `defer` (the --defer-land
-/// capture) the writer appends nothing: each MISS's record-or-body lands
-/// in the shared buffer instead (see writer_loop), the store untouched.
+/// capture) the writer appends nothing: each MISS lands in the shared
+/// buffer instead — p82: copied there by the HASHER into a reserved arena
+/// span (the writer only indexes it; see ArenaFace), the store untouched.
 pub(crate) fn hash_pool_live<T>(
     workers: usize,
     store: &mut MemStore,
@@ -1361,6 +1612,10 @@ pub(crate) fn hash_pool_live<T>(
     let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
     let (done_tx, done_rx) = mpsc::sync_channel::<DoneMsg>(workers * 4);
     let shared_work = Arc::new(Mutex::new(work_rx));
+    // p82: the defer arm's write face — the miss-body copy rides the
+    // hashers' threads instead of the writer's (the arena must already be
+    // pre-reserved-shaped by the caller; the face borrows its region).
+    let face = defer.as_ref().map(ArenaFace::new);
     std::thread::scope(|s| {
         let store_ref = &mut *store;
         let writer = s.spawn(move || writer_loop(store_ref, done_rx, zero, defer));
@@ -1369,7 +1624,8 @@ pub(crate) fn hash_pool_live<T>(
             let rx = Arc::clone(&shared_work);
             let tx = done_tx.clone();
             let live = live.clone();
-            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress, Some(live))));
+            let face = face.clone();
+            hashers.push(s.spawn(move || hasher_loop(rx, tx, compress, Some(live), face)));
         }
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
@@ -2471,6 +2727,168 @@ mod pool_live_tests {
         for slot in [0usize, n / 2, n - 1] {
             let body = mem.read_record(CHUNK_TAG, &slots[0][slot]).unwrap();
             assert_eq!(&body[8..16], &((slot + 1) as u64).to_le_bytes(), "slot {slot}");
+        }
+    }
+
+    /// p82 (copy in the hasher): a defer-land capture whose miss bodies are
+    /// hasher-written arena spans lands byte-identically to the streaming
+    /// arm — same slot map, same record wire bytes, same mem_len — over
+    /// duplicate content classes, zero pages and distinct pages, and the
+    /// replay is idempotent (a re-land appends nothing).
+    #[test]
+    fn defer_pool_hasher_copy_matches_the_streaming_arm() {
+        // 48 pages: three duplicate classes, zero pages, and a distinct
+        // page per slot — duplicate MISSes buffer twice (nothing appends
+        // at capture, so both classify MISS); the replay's dedup re-check
+        // absorbs the repeats.
+        let fills: Vec<u8> = (0..48u8)
+            .map(|i| match i % 6 {
+                0 => 11,
+                1 => 0,
+                2 => 22,
+                3 => i / 6 + 40,
+                4 => 11,
+                _ => 33,
+            })
+            .collect();
+        let feed = |sink: &mut PoolSink| {
+            let mut blocks = vec![BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: fills.len() as u64 * PAGE_SIZE,
+                page_hashes: vec![],
+            }];
+            sink.declare(&mut blocks[0])?;
+            for (i, _) in fills.iter().enumerate() {
+                sink.page_ref(&mut blocks, 0, i)?;
+            }
+            Ok(())
+        };
+        // The streaming arm (the pool's equivalence oracle): its MISS
+        // records append straight to the store.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = seed_store(tmp.path());
+        let ((), slots_stream) =
+            hash_pool_live(8, &mut mem, pages_from(&fills), None, feed).expect("streaming arm");
+        let streamed_len = mem.mem_len();
+        mem.commit().unwrap();
+
+        // The defer arm at width 8: capture into a pre-reserved arena (the
+        // production shape), then land through the replay.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let mut mem2 = seed_store(tmp2.path());
+        let buf: DeferredBuf =
+            Arc::new(Mutex::new(DeferredArena::with_page_estimate(fills.len())));
+        let before = mem2.mem_len();
+        let ((), slots_defer) =
+            hash_pool_live(8, &mut mem2, pages_from(&fills), Some(Arc::clone(&buf)), feed)
+                .expect("defer capture");
+        assert_eq!(mem2.mem_len(), before, "the capture leaves the store untouched");
+        assert_eq!(slots_defer, slots_stream, "the slot map is arm-invariant");
+        let held = std::mem::take(&mut *buf.lock().unwrap());
+        // Every non-zero page buffered once per MISS — the uncompressed
+        // mem policy's FIXED 4104 B span (le64 ‖ page) for each.
+        let (recs, bytes) = held.stats();
+        assert_eq!(recs, 40, "every non-zero page is a MISS on a fresh store");
+        assert_eq!(
+            bytes,
+            recs * (8 + PAGE_SIZE as usize),
+            "fixed-size spans, none spilled"
+        );
+        replay_deferred(&mut mem2, &held).unwrap();
+        mem2.commit().unwrap();
+        assert_eq!(
+            mem2.mem_len(),
+            streamed_len,
+            "land appends exactly the streaming arm's record bytes"
+        );
+        // Byte-identical store content: every slot's record is a member of
+        // both stores with the same wire bytes (zero slots carry the zero
+        // hash but append no record — neither arm primes it here).
+        for h in slots_stream[0].iter() {
+            if *h == zero_chunk_hash() {
+                continue;
+            }
+            assert!(mem2.contains(h), "landed store must index {h}");
+            assert_eq!(
+                mem.read_record_raw(h).unwrap(),
+                mem2.read_record_raw(h).unwrap(),
+                "record wire bytes for {h}"
+            );
+        }
+        // Replay idempotent: re-landing the same arena dedups to nothing.
+        let after = mem2.mem_len();
+        replay_deferred(&mut mem2, &held).unwrap();
+        assert_eq!(mem2.mem_len(), after, "a re-land appends nothing");
+    }
+
+    /// p82 on a compressed (version "3\n") store: defer MISSes ride
+    /// VARIABLE-SIZE pre-encoded spans — the hasher lz4-encodes, reserves
+    /// the exact encoded length in the arena, and the land still matches
+    /// the streaming arm byte for byte.
+    #[test]
+    fn defer_pool_variable_spans_on_a_compressed_store() {
+        let fills: Vec<u8> = vec![1, 0, 2, 1, 0, 3, 2, 0, 4, 1, 3, 5];
+        let feed = |sink: &mut PoolSink| {
+            let mut blocks = vec![BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: fills.len() as u64 * PAGE_SIZE,
+                page_hashes: vec![],
+            }];
+            sink.declare(&mut blocks[0])?;
+            for (i, _) in fills.iter().enumerate() {
+                sink.page_ref(&mut blocks, 0, i)?;
+            }
+            Ok(())
+        };
+        let open_v3 = |dir: &std::path::Path| {
+            std::fs::write(dir.join("version"), b"3\n").expect("seed version");
+            MemStore::open(dir).expect("MemStore::open")
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = open_v3(tmp.path());
+        assert!(mem.compressed());
+        let ((), slots_stream) =
+            hash_pool_live(4, &mut mem, pages_from(&fills), None, feed).expect("streaming arm");
+        let streamed_len = mem.mem_len();
+        mem.commit().unwrap();
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let mut mem2 = open_v3(tmp2.path());
+        let buf: DeferredBuf =
+            Arc::new(Mutex::new(DeferredArena::with_page_estimate(fills.len())));
+        let ((), slots_defer) =
+            hash_pool_live(4, &mut mem2, pages_from(&fills), Some(Arc::clone(&buf)), feed)
+                .expect("defer capture");
+        assert_eq!(slots_defer, slots_stream, "the slot map is arm-invariant");
+        let held = std::mem::take(&mut *buf.lock().unwrap());
+        let (recs, bytes) = held.stats();
+        assert_eq!(recs, 9, "every non-zero page buffers its MISS");
+        // lz4 crushes constant-fill pages: the encoded spans are far
+        // smaller than the 4104 B plaintext shape (variable-size spans).
+        assert!(
+            bytes < recs * (8 + PAGE_SIZE as usize),
+            "pre-encoded spans are variable-size ({bytes} B for {recs} records)"
+        );
+        replay_deferred(&mut mem2, &held).unwrap();
+        mem2.commit().unwrap();
+        assert_eq!(
+            mem2.mem_len(),
+            streamed_len,
+            "land appends exactly the streaming arm's encoded record bytes"
+        );
+        for h in slots_stream[0].iter() {
+            if *h == zero_chunk_hash() {
+                continue; // zero slots append no record in either arm
+            }
+            assert!(mem2.contains(h), "landed store must index {h}");
+            assert_eq!(
+                mem.read_record_raw(h).unwrap(),
+                mem2.read_record_raw(h).unwrap(),
+                "encoded record wire bytes for {h}"
+            );
+            // and the landed c-records decode to the plaintext chunk body
+            let body = mem2.read_record(CHUNK_TAG, h).unwrap();
+            assert_eq!(body.len(), 8 + PAGE_SIZE as usize);
         }
     }
 }

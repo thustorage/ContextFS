@@ -533,6 +533,17 @@ fn split_present_pages(
     commit_split(store, mem_size, vmstate, fs_root, page_hashes)
 }
 
+/// p82: env-gated per-leg split timing (the reset-ck attribution). When
+/// AGENTVFS_SPLIT_TIMING_LOG names a file, append `<tag> <ms>` per leg.
+fn split_leg_log(tag: &str, t0: std::time::Instant) {
+    if let Some(p) = std::env::var_os("AGENTVFS_SPLIT_TIMING_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{tag} {:.3}", t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
 /// The live (memfd) sibling of split_present_pages (p64): same validation,
 /// parent inheritance, zero-chunk priming, present-over-parent assembly and
 /// commit, but the page source is `pages` — the split's own RO mappings of
@@ -570,6 +581,7 @@ fn split_present_pages_live(
     if vmstate.is_empty() {
         return Err(CasError::InvalidInput("empty vmstate file".into()));
     }
+    let mut leg_t = std::time::Instant::now();
 
     let parent_slots: Option<Vec<Hash>> = match parent {
         None => None,
@@ -590,6 +602,8 @@ fn split_present_pages_live(
             Some(pm.blocks.into_iter().next().expect("len checked").page_hashes)
         }
     };
+    split_leg_log("parent_decode", leg_t);
+    leg_t = std::time::Instant::now();
 
     let zero = zero_chunk_hash();
     // --defer-land: the capture mutates nothing — the prime rides the land
@@ -615,6 +629,12 @@ fn split_present_pages_live(
     } else {
         0
     };
+    split_leg_log("present_set", leg_t);
+    split_leg_log(
+        &format!("meta present={} defer={}", present.iter().filter(|p| **p).count(), defer_land),
+        std::time::Instant::now(),
+    );
+    leg_t = std::time::Instant::now();
     let (deferred, walked): (DeferredArena, Vec<Hash>) = if hash_threads <= 1 {
         let mut deferred = if defer_land {
             DeferredArena::with_page_estimate(miss_est)
@@ -690,6 +710,16 @@ fn split_present_pages_live(
         };
         (deferred, block_hashes.into_iter().next().expect("len checked"))
     };
+    split_leg_log("hash_walk", leg_t);
+    split_leg_log(
+        &format!(
+            "walk_misses={} miss_bytes={}",
+            deferred.stats().0,
+            deferred.stats().1
+        ),
+        std::time::Instant::now(),
+    );
+    leg_t = std::time::Instant::now();
 
     let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
     for (slot, is_present) in present.iter().enumerate() {
@@ -697,15 +727,16 @@ fn split_present_pages_live(
             page_hashes[slot] = walked[slot];
         }
     }
+    split_leg_log("assemble_hashes", leg_t);
+    leg_t = std::time::Instant::now();
     if defer_land {
-        Ok(LiveSplit::Captured(DeferredSplit {
-            recs: assemble_split(mem_size, vmstate, fs_root, page_hashes)?,
-            deferred,
-        }))
+        let recs = assemble_split(mem_size, vmstate, fs_root, page_hashes)?;
+        split_leg_log("assemble_recs", leg_t);
+        Ok(LiveSplit::Captured(DeferredSplit { recs, deferred }))
     } else {
-        Ok(LiveSplit::Landed(commit_split(
-            store, mem_size, vmstate, fs_root, page_hashes,
-        )?))
+        let landed = commit_split(store, mem_size, vmstate, fs_root, page_hashes)?;
+        split_leg_log("commit", leg_t);
+        Ok(LiveSplit::Landed(landed))
     }
 }
 
@@ -1137,7 +1168,9 @@ pub fn split_firecracker_live(
             "live regions tile {tiled:#x} bytes, expected the declared mem_size {mem_size:#x}"
         )));
     }
+    let map_t = std::time::Instant::now();
     let pages = Arc::new(LivePages::map(memfd, regions)?);
+    split_leg_log("map_guest_mem", map_t);
     let out = split_present_pages_live(
         mem_size, vmstate, fs_root, store, hash_threads, parent, &pages, None, defer_land,
     )?;

@@ -20,7 +20,6 @@
 //!   verbatim from the first non-ram section header to end of stream and
 //!   never parsed.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -931,11 +930,12 @@ impl PageSink for InlineSink<'_> {
 // forward (seq, hash, body, record?) to a single writer thread; the writer
 // alone touches the
 // store (append order is unconstrained: every read is by-hash positional)
-// and applies slot assignments through a seq-keyed BTreeMap, draining the
-// contiguous in-order prefix so duplicate slots stay last-writer-wins in
-// PARSE order regardless of completion order. Zero records bypass the pool
-// (never hashed) but still carry a seq straight to the writer, keeping the
-// seq space total over every slot assignment — a page→zero duplicate pair
+// and applies slot assignments directly under a per-slot max-seq gate
+// (p84): highest seq = parse-last, so duplicate slots stay last-writer-
+// wins in PARSE order regardless of completion order. Zero records bypass
+// the pool (never hashed) but still carry a seq straight to the writer,
+// keeping the seq space total over every slot assignment — a page→zero
+// duplicate pair
 // resolves the same as under the inline path. mem.pack's byte order may
 // differ across pool widths; the record content set and the manifest bytes
 // cannot.
@@ -1455,13 +1455,25 @@ fn writer_loop(
     defer: Option<DeferredBuf>,
 ) -> Result<Vec<Vec<Hash>>> {
     let mut page_hashes: Vec<Vec<Hash>> = Vec::new();
-    let mut pending: BTreeMap<u64, (usize, usize, Hash)> = BTreeMap::new();
-    let mut next_seq = 0u64;
+    // p84: direct slot fill with a per-slot max-seq gate replaces the
+    // per-seq BTreeMap in-order-prefix drain: the gate is EXACTLY the
+    // parse-order last-writer-wins the drain applied (highest seq =
+    // parse-last), minus a tree insert/lookup per completion (the ~0.5-1
+    // us x 566k serial floor under p82's hasher-direct copies). Seqs are
+    // dense from 0 (PoolSink), so arrival order is irrelevant to the fill.
+    let mut last_seq: Vec<Vec<u64>> = Vec::new();
+    let mut received = 0u64;
+    let mut max_seq: Option<u64> = None;
     let mut first_err: Option<CasError> = None;
     while let Ok(msg) = done.recv() {
         match msg {
-            DoneMsg::Declare { pages } => page_hashes.push(vec![zero; pages]),
+            DoneMsg::Declare { pages } => {
+                page_hashes.push(vec![zero; pages]);
+                last_seq.push(vec![0; pages]);
+            }
             DoneMsg::Completion { seq, block, slot, hash, body, record, span } => {
+                received += 1;
+                max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
                 if first_err.is_none() {
                     // P20-F1: a pre-encoded record appends verbatim; the
                     // writer never re-compresses the pool's work.
@@ -1501,17 +1513,17 @@ fn writer_loop(
                         first_err = Some(e);
                     }
                 }
-                pending.insert(seq, (block, slot, hash));
-            }
-        }
-        loop {
-            match pending.first_key_value() {
-                Some((&seq, &(block, slot, hash))) if seq == next_seq && block < page_hashes.len() => {
+                // p84: direct fill under the max-seq gate. The block/slot
+                // guard stays loud — Declare structurally precedes its
+                // block's completions (same-channel order), so any
+                // violation is corruption, never a guess.
+                if block >= page_hashes.len() || slot >= page_hashes[block].len() {
+                    first_err
+                        .get_or_insert(corrupt("hash pool: completion names an undeclared slot"));
+                } else if seq >= last_seq[block][slot] {
                     page_hashes[block][slot] = hash;
-                    next_seq += 1;
-                    pending.pop_first();
+                    last_seq[block][slot] = seq;
                 }
-                _ => break,
             }
         }
     }
@@ -1528,9 +1540,10 @@ fn writer_loop(
     if let Some(e) = first_err {
         return Err(e);
     }
-    if !pending.is_empty() {
-        // A completion vanished (a hasher died between recv and send): the
-        // manifest would be missing slots. Loud, never a guess.
+    // p84: seqs are dense from 0 (PoolSink), so a lost completion (a hasher
+    // dead between recv and send — the stuck-drain check's exact intent)
+    // breaks the count. Loud, never a guess.
+    if received != max_seq.map_or(0, |m| m + 1) {
         return Err(corrupt("hash pool: lost page completions"));
     }
     Ok(page_hashes)
@@ -2890,5 +2903,101 @@ mod pool_live_tests {
             let body = mem2.read_record(CHUNK_TAG, h).unwrap();
             assert_eq!(body.len(), 8 + PAGE_SIZE as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_writer_gate_tests {
+    //! p84: the writer's direct slot fill + per-slot max-seq gate. Two
+    //! drills against writer_loop itself (no threads): permuted-arrival
+    //! fill must be byte-identical to parse-order last-writer-wins, and
+    //! the dense-seq count must stay loud on a lost completion.
+    use super::*;
+
+    fn store(dir: &std::path::Path) -> MemStore {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+        MemStore::open(dir).expect("MemStore::open")
+    }
+
+    fn completion(seq: u64, block: usize, slot: usize, hash: Hash) -> DoneMsg {
+        DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
+    }
+
+    /// Permuted arrival with duplicate-slot re-assignments: every slot
+    /// lands on its PARSE-LAST (max-seq) value — exactly the old
+    /// in-order-drain outcome, arrival order irrelevant.
+    #[test]
+    fn writer_gate_permuted_arrival_is_parse_last_writer_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(16);
+        // Parse order (seq): slot0=A, slot1=B, slot0=C (re-assign),
+        // slot2=zero, slot1=D (re-assign), slot3=E.
+        let h = |tag: &[u8]| object_hash(CHUNK_TAG, tag);
+        let (a, b, c, d, e) = (h(b"A"), h(b"B"), h(b"C"), h(b"D"), h(b"E"));
+        let zero = zero_chunk_hash();
+        tx.send(DoneMsg::Declare { pages: 4 }).unwrap();
+        // Arrive deliberately out of order (a hasher race).
+        for m in [
+            completion(4, 0, 1, d),
+            completion(0, 0, 0, a),
+            completion(5, 0, 3, e),
+            completion(2, 0, 0, c),
+            completion(1, 0, 1, b),
+            completion(3, 0, 2, zero),
+        ] {
+            tx.send(m).unwrap();
+        }
+        drop(tx);
+        let slots = writer_loop(&mut mem, rx, zero, None).expect("writer");
+        // slot0: A(seq0) then C(seq2) -> C; slot1: B(seq1) then D(seq4) -> D.
+        assert_eq!(slots, vec![vec![c, d, zero, e]],
+            "every slot lands on its max-seq (parse-last) assignment");
+    }
+
+    /// The dense-seq count is the lost-completion alarm: a gap in the
+    /// from-0 seq space fails LOUD, and a complete run stays green.
+    #[test]
+    fn writer_gate_lost_completion_stays_loud() {
+        let zero = zero_chunk_hash();
+        // Missing seq 2 of {0..=3}: a hasher died between recv and send.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(8);
+        tx.send(DoneMsg::Declare { pages: 4 }).unwrap();
+        for (seq, slot) in [(0u64, 0usize), (1, 1), (3, 3)] {
+            tx.send(completion(seq, 0, slot, zero)).unwrap();
+        }
+        drop(tx);
+        let err = writer_loop(&mut mem, rx, zero, None).unwrap_err();
+        assert!(matches!(err, CasError::Corrupt(_)),
+            "lost completion must stay loud, got {err:?}");
+        // Complete dense set {0..=3}: green.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let mut mem2 = store(tmp2.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(8);
+        tx.send(DoneMsg::Declare { pages: 4 }).unwrap();
+        for (seq, slot) in [(0u64, 0usize), (1, 1), (2, 2), (3, 3)] {
+            tx.send(completion(seq, 0, slot, zero)).unwrap();
+        }
+        drop(tx);
+        let slots = writer_loop(&mut mem2, rx, zero, None).expect("writer");
+        assert_eq!(slots, vec![vec![zero; 4]]);
+    }
+
+    /// A completion naming an undeclared block is corruption, never a
+    /// silent drop (the old drain would have wedged then errored).
+    #[test]
+    fn writer_gate_undeclared_block_is_loud() {
+        let zero = zero_chunk_hash();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(8);
+        tx.send(DoneMsg::Declare { pages: 1 }).unwrap();
+        tx.send(completion(0, 5, 0, zero)).unwrap(); // block 5 never declared
+        drop(tx);
+        let err = writer_loop(&mut mem, rx, zero, None).unwrap_err();
+        assert!(matches!(err, CasError::Corrupt(_)),
+            "undeclared block must stay loud, got {err:?}");
     }
 }

@@ -970,27 +970,31 @@ class FcAgentvfsAdapter:
                 self._machine_cfg())
         self.fc("PUT", "/boot-source", {
             # kernel override (AGENTVFS_FC_KERNEL): guest-kernel A/Bs —
-            # the stock fixture kernel is Ubuntu 6.17.0-35-generic. DAX runs
-            # default to vmlinuz-dax (6.17.13 + async-removemapping patch,
-            # virtiofs built in) — the stock kernel deadlocks when a DAX
-            # inode is evicted inside the virtio-fs completion worker (see
-            # benchmarks/agent-state/kernel-dax/). BLOCK runs default to
-            # vmlinuz-dax too (2026-08-17, the REDIRECT_DIR owner call):
-            # CONFIG_OVERLAY_FS_REDIRECT_DIR=y there lets the guest rename
-            # LOWER dirs (stock answers EXDEV), and the block initrd's
-            # overlay.ko is vermagic-paired to it (a stock-kernel block boot
-            # fails loudly at the overlay mount). Plain fs-arm runs default
-            # to vmlinuz-compound (2026-08-29, the p73 B1 flip, §4bf):
-            # vmlinuz-dax + the compound-RO patch — with the daemon knob
-            # default-on the RO small-file open+read+flush+release chain
-            # folds into one round trip (ops −19.5%, wall −8.5% median).
+            # the stock fixture kernel is Ubuntu 6.17.0-35-generic. BLOCK
+            # runs default to vmlinuz-dax (2026-08-17, the REDIRECT_DIR
+            # owner call): CONFIG_OVERLAY_FS_REDIRECT_DIR=y there lets the
+            # guest rename LOWER dirs (stock answers EXDEV), and the block
+            # initrd's overlay.ko is vermagic-paired to it (a stock-kernel
+            # block boot fails loudly at the overlay mount). FS-arm runs —
+            # plain AND DAX — default to vmlinuz-compound (2026-08-29, the
+            # p73 B1 flip, §4bf; DAX narrowed to it 2026-08-31, p91):
+            # vmlinuz-dax + the compound-RO patch, one shared config with
+            # CONFIG_FUSE_DAX=y — the stock kernel deadlocks when a DAX
+            # inode is evicted inside the virtio-fs completion worker (the
+            # async-removemapping patch both variants carry), and the
+            # daemon knob default-on folds the RO small-file
+            # open+read+flush+release chain into one round trip (ops
+            # −19.5%, wall −8.5% median). vmlinuz-dax remains the fallback
+            # for a DAX run on a host without the compound build.
             # AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
                 "AGENTVFS_FC_KERNEL",
                 str(FIX / "vmlinuz-dax")
-                if (self._dax() or self._block()) and (FIX / "vmlinuz-dax").exists()
+                if self._block() and (FIX / "vmlinuz-dax").exists()
                 else str(FIX / "vmlinuz-compound")
                 if (FIX / "vmlinuz-compound").exists()
+                else str(FIX / "vmlinuz-dax")
+                if self._dax() and (FIX / "vmlinuz-dax").exists()
                 else str(FIX / "vmlinuz")),
             "initrd_path": os.environ.get(
                 "AGENTVFS_FC_INITRD",
@@ -2837,7 +2841,7 @@ class FcAgentvfsAdapter:
             cfg = {
                 "version": 2,
                 "backend": {"type": "localfs",
-                            "localfs": {"dir": str(self.fixture / "blobs")}},
+                            "localfs": {"dir": str(self._fixture_blobs())}},
                 "cache": {"type": "blobcache", "compressed": False,
                           "validate": False,
                           "filecache": {"work_dir": str(cdir / "cache")}},
@@ -2848,6 +2852,20 @@ class FcAgentvfsAdapter:
                              "entry_timeout_secs": self._fuse_timeouts()[0],
                              "attr_timeout_secs": self._fuse_timeouts()[1],
                              "parent_store": str(self._store()),
+                             # p91: fork children under DAX need the full
+                             # mark config — the restored guest holds cached
+                             # S_DAX state from the parent's mount and will
+                             # SETUPMAPPING-marked inodes; a child daemon
+                             # without it answers ENOSYS under a live guest.
+                             # (Same values as the parent's _write_cfg.)
+                             **({"dax": True,
+                                 "dax_prefixes": json.loads(os.environ.get(
+                                     "AGENTVFS_FC_DAX_PREFIXES",
+                                     '["/opt/miniconda3", "/usr"]')),
+                                 "dax_exclude_prefixes": json.loads(os.environ.get(
+                                     "AGENTVFS_FC_DAX_EXCLUDES",
+                                     '["/opt/miniconda3/conda-meta"]'))}
+                                if self._dax() and not self._block() else {}),
                              # Phase 25: fork children get their own
                              # images_dir; their upper is a per-child copy
                              # of the fork checkpoint's (bound below).

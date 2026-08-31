@@ -1837,3 +1837,61 @@ fn dax_save_state_never_fetches_and_captures_bitmap_only_dirt() {
         .expect("lookup on restore side");
     assert_eq!(read_content(&fs2, entry.inode, 0x200000), after);
 }
+
+/// p91: a DAX-marked inode must never take the compound-RO path — the
+/// guest's compound fill attaches page-cache folios, and an inode holding
+/// both page-cache folios and DAX exceptional entries trips fs/dax.c's
+/// get_next_unlocked_entry WARN_ON_ONCE(!xa_is_value) and the DAX fault
+/// errors (the p91 sweep's guest SIGBUS on the compound kernel +
+/// dax=inode mount combination; the pre-p91 vmlinuz-dax pick never offered
+/// the opcode, so the mix is new). The daemon declines; unmarked files
+/// still compound.
+#[test]
+fn compound_ro_declines_dax_marked_inodes() {
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let ctx = Context::default();
+
+    // Mark /etc: issue (15 B — well under the compound cap) is marked.
+    let fs = mount_agentvfs_prefixed(true, &["/etc"], &[], &bootstrap, &blobs, &cache);
+    let etc = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"etc\0").unwrap())
+        .expect("lookup /etc");
+    let issue = fs
+        .lookup(&ctx, etc.inode, std::ffi::CStr::from_bytes_with_nul(b"issue\0").unwrap())
+        .expect("lookup /etc/issue");
+    assert_ne!(issue.attr_flags & FUSE_ATTR_DAX, 0, "the mark applied");
+    let (out, content) = fs
+        .compound_ro(&ctx, issue.inode, 128 * 1024)
+        .expect("compound_ro on a marked inode");
+    assert_eq!(out.content_size, 0, "a DAX-marked inode must decline");
+    assert!(content.is_empty(), "a decline's reply is empty");
+
+    // Mark /usr instead: the same file is unmarked and compounds.
+    let fs = mount_agentvfs_prefixed(true, &["/usr"], &[], &bootstrap, &blobs, &cache);
+    let etc = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"etc\0").unwrap())
+        .expect("lookup /etc");
+    let issue = fs
+        .lookup(&ctx, etc.inode, std::ffi::CStr::from_bytes_with_nul(b"issue\0").unwrap())
+        .expect("lookup /etc/issue");
+    assert_eq!(issue.attr_flags & FUSE_ATTR_DAX, 0, "unmarked outside the scope");
+    let (out, content) = fs
+        .compound_ro(&ctx, issue.inode, 128 * 1024)
+        .expect("compound_ro on an unmarked inode");
+    assert_eq!(out.content_size, 15);
+    assert_eq!(content, b"agentvfs smoke\n");
+
+    // Control: DAX disabled entirely — the decline never fires.
+    let fs = mount_agentvfs(false, &bootstrap, &blobs, &cache);
+    let etc = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"etc\0").unwrap())
+        .expect("lookup /etc");
+    let issue = fs
+        .lookup(&ctx, etc.inode, std::ffi::CStr::from_bytes_with_nul(b"issue\0").unwrap())
+        .expect("lookup /etc/issue");
+    let (out, content) = fs
+        .compound_ro(&ctx, issue.inode, 128 * 1024)
+        .expect("compound_ro with DAX off");
+    assert_eq!(out.content_size, 15);
+    assert_eq!(content, b"agentvfs smoke\n");
+}

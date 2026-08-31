@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# p91 consumer sweep — the DAX-on posture certification (§4cd):
+# AGENTVFS_FC_DAX=1 on the rewired adapter (fs-arm DAX runs now get
+# vmlinuz-compound — the dax patch + the compound-RO opcode in one guest).
+#
+# Components (serial; each skips completed cells):
+#   1. fsdig8 reset + fanout, DAX armed + census: oracles + DAX engagement
+#      (SHMEM_MAP lines) + compound engagement (compound_ro census ops) —
+#      the combined mechanism is the thing under test.
+#   2. gate25 cross-host (default posture — block arm; DAX is mount-rejected
+#      there by design, so these re-certify the shared repo state: the
+#      adapter kernel-pick change + the p83–p90 deltas on the block side).
+#   3. p27 redirect-rename (default posture).
+#   4. gate24 block-hybrid 6/6 (default posture).
+#
+# Usage: bash scripts/spike/p91-dax-compound-sweep.sh
+# Host must be otherwise idle (the AgentENV resident pool is excluded per
+# the p80 convention).
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$REPO/benchmarks/agent-state"
+TAG="${P91_TAG:-p91-daxon}"
+
+wait_clear() {
+  # Component teardowns reap asynchronously — wait until the host is
+  # actually clear; fail loudly after 120 s. The resident AgentENV server's
+  # warm pool lives under /aenv/ and is not ours (p80 convention).
+  for _ in $(seq 1 240); do
+    if ! pgrep -af 'firecracker|nydusd|memsnap' | grep -v '/aenv/' | grep -q .; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "processes still alive after 120 s" >&2
+  return 1
+}
+
+wait_clear
+
+echo "== [$TAG] 1. fsdig8 reset + fanout, AGENTVFS_FC_DAX=1 (census armed)"
+for shape in reset fanout; do
+  cell="$REPO/out/$TAG-cert/$shape"
+  if [ ! -f "$cell"/*/run/rc-validation.json ]; then
+    env AGENTVFS_FC_CENSUS=1 AGENTVFS_FC_DAX=1 python3 harness.py \
+      --adapter agentvfs-fc --instance fsdig8__pytest-5631 --shape "$shape" \
+      --out-dir "$cell" >/dev/null
+  fi
+  python3 - "$cell" <<'EOF'
+import glob, json, sys
+cell = sys.argv[1]
+rc = json.load(open(glob.glob(f"{cell}/*/run/rc-validation.json")[0]))
+shmem = 0
+for f in glob.glob(f"{cell}/**/nydusd*.log", recursive=True):
+    shmem += sum(1 for line in open(f, errors="replace") if "SHMEM_MAP" in line)
+compound = overlay_mb = base_mb = 0
+lifetimes = 0
+for f in glob.glob(f"{cell}/**/census-fs-*.jsonl", recursive=True):
+    last = None
+    for line in open(f):
+        try: o = json.loads(line)
+        except json.JSONDecodeError: continue
+        if o.get("type") == "snap": last = o
+    if last:
+        lifetimes += 1
+        compound += last.get("fs", {}).get("compound_ro", [0])[0]
+        st = last.get("stages", {})
+        overlay_mb += st.get("read.overlay_bytes", [0,0,0,0])[3] / 1048576
+        base_mb += st.get("read.base_bytes", [0,0,0,0])[3] / 1048576
+print(f"  {cell.split('/')[-1]}: rc_ok={rc['completeness']['ok']} "
+      f"unexpected={len(rc['unexpected'])} shmem_maps={shmem} "
+      f"compound_ro={compound} overlay_mb={overlay_mb:.1f} base_mb={base_mb:.1f} "
+      f"lifetimes={lifetimes}")
+# p91 lesson: a failed verb never trips rc-validation (the parent completes
+# its steps either way) — count them explicitly; a fork failure hid behind
+# a green rc in sweep r1.
+vd = glob.glob(f"{cell}/*/verbs-detail.jsonl")
+failed = 0
+for f in vd:
+    for line in open(f):
+        try: o = json.loads(line)
+        except json.JSONDecodeError: continue
+        if o.get("status") == "failed": failed += 1
+if failed:
+    print(f"  *** {failed} FAILED verbs — the cell is NOT clean")
+    sys.exit(1)
+EOF
+done
+
+echo "== [$TAG] 2. gate25 cross-host (default posture)"
+wait_clear
+OUT=/mnt/disk/agentstate/gate25-$TAG bash "$REPO/scripts/gate25-cross-host.sh" 2>&1 | tail -3
+
+echo "== [$TAG] 3. p27 redirect-rename (default posture)"
+wait_clear
+OUT=/mnt/disk/agentstate/p27-$TAG bash "$REPO/scripts/spike/p27-redirect-rename.sh" 2>&1 | tail -3
+
+echo "== [$TAG] 4. gate24 block-hybrid (default posture)"
+wait_clear
+OUT=/mnt/disk/agentstate/gate24-$TAG bash "$REPO/scripts/gate24-block-hybrid.sh" 2>&1 | grep -E 'GATE24_(SUMMARY|VERDICT)'
+
+echo "== [$TAG] sweep done"

@@ -8096,6 +8096,20 @@ impl FileSystem for AgentVfs {
         if node.scratch || node.deleted {
             return decline();
         }
+        // p91: a DAX-marked inode must never take the compound path — the
+        // guest's compound fill attaches PAGE-CACHE folios, and an inode
+        // holding both page-cache folios and DAX exceptional entries trips
+        // fs/dax.c's get_next_unlocked_entry WARN_ON_ONCE(!xa_is_value) and
+        // the DAX fault errors (the p91 sweep's guest SIGBUS on the
+        // compound kernel + dax=inode mount combination; vmlinuz-dax never
+        // offered the opcode, so the mix is new with the p91 kernel rewire).
+        // Compound serves the unmarked rest; marked files ride the window.
+        if self.dax_enabled
+            && matches!(node.backing, Backing::Base(_))
+            && self.dax_marks_node(&node.rafs_path)
+        {
+            return decline();
+        }
         let attr = self.attr_for(&node)?;
         let size = attr.st_size;
         if (attr.st_mode & libc::S_IFMT) != libc::S_IFREG

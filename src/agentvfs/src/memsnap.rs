@@ -3341,3 +3341,120 @@ mod p86_land_bench {
         );
     }
 }
+
+#[cfg(test)]
+mod p88_capture_bench {
+    //! p88: pricing probes for the post-p85 capture residual — NOT
+    //! correctness tests (ignored; run `cargo test -p agentvfs --release
+    //! p88 -- --ignored --nocapture`). The open question: c2's hash_walk
+    //! runs 435 ms at t16 (12 µs/miss/hasher) vs 2750 ms at t1 (4.9
+    //! µs/miss) — what degrades 2.5× per hasher? The remaining per-page
+    //! shared state after p85's channel batching is the TieredIndex probe:
+    //! delta RwLock read + base RwLock read + Arc clone per lookup. Two
+    //! instruments: (1) the probe's threaded throughput in isolation,
+    //! (2) the full capture pool's width curve in-process (synthetic page
+    //! source, no VM, defer-land shape — the c2 capture's exact pipeline).
+    use super::*;
+    use std::time::Instant;
+
+    const P: usize = 100_000;
+
+    fn bench_store(dir: &std::path::Path) -> MemStore {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+        MemStore::open(dir).expect("MemStore::open")
+    }
+
+    /// (1) TieredIndex::contains threaded throughput over a 100k-entry
+    /// store, 50% present / 50% absent hashes per thread.
+    #[test]
+    #[ignore]
+    fn p88_index_probe_scaling() {
+        let tmp = tempfile::tempdir_in("/mnt/disk/tmp").unwrap();
+        {
+            let mut mem = bench_store(tmp.path());
+            for i in 0..P {
+                mem.write_record(b"tst", format!("probe-seed-{i}").as_bytes()).unwrap();
+            }
+            mem.commit().unwrap();
+        }
+        // Reopen: the seeded records sit behind the adopted base table.
+        let mem = bench_store(tmp.path());
+        let index = mem.shared_index();
+        let present: Vec<Hash> =
+            (0..P).map(|i| object_hash(b"tst", format!("probe-seed-{i}").as_bytes())).collect();
+        let absent: Vec<Hash> =
+            (0..P).map(|i| object_hash(b"tst", format!("probe-absent-{i}").as_bytes())).collect();
+        for width in [1usize, 4, 16] {
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for tno in 0..width {
+                    let index = Arc::clone(&index);
+                    let present = &present[..];
+                    let absent = &absent[..];
+                    s.spawn(move || {
+                        let mut hits = 0usize;
+                        for i in 0..P {
+                            let h = if i % 2 == 0 {
+                                &present[(i * 7919 + tno * 31) % P]
+                            } else {
+                                &absent[(i * 104729 + tno * 17) % P]
+                            };
+                            hits += index.contains(h) as usize;
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "probe width {width}: {ms:.1} ms, {:.2} Mprobes/s",
+                (P * width) as f64 / ms / 1000.0
+            );
+        }
+    }
+
+    /// (2) The capture pool's width curve over 200k distinct non-zero
+    /// pages (~820 MiB), defer-land shape, empty store (all MISS).
+    #[test]
+    #[ignore]
+    fn p88_pool_capture_scaling() {
+        struct VecPages(Vec<u8>);
+        impl PageSource for VecPages {
+            fn page(&self, slot: usize) -> &[u8] {
+                &self.0[slot * PAGE_SIZE as usize..(slot + 1) * PAGE_SIZE as usize]
+            }
+        }
+        const PAGES: usize = 200_000;
+        let mut flat = Vec::with_capacity(PAGES * PAGE_SIZE as usize);
+        for i in 0..PAGES {
+            flat.extend_from_slice(&(i as u64).to_le_bytes());
+            flat.resize(flat.len() + PAGE_SIZE as usize - 8, (i % 251) as u8);
+        }
+        let src = Arc::new(VecPages(flat));
+        for width in [1usize, 4, 16] {
+            let tmp = tempfile::tempdir_in("/mnt/disk/tmp").unwrap();
+            let mut mem = bench_store(tmp.path());
+            let buf: DeferredBuf =
+                Arc::new(Mutex::new(DeferredArena::with_page_estimate(PAGES)));
+            let src = Arc::clone(&src);
+            let t = Instant::now();
+            let ((), slots) = hash_pool_live(width, &mut mem, src, Some(buf), |sink| {
+                let mut blocks = vec![BlockManifest {
+                    name: b"pc.ram".to_vec(),
+                    used_length: PAGES as u64 * PAGE_SIZE,
+                    page_hashes: vec![],
+                }];
+                sink.declare(&mut blocks[0])?;
+                for i in 0..PAGES {
+                    sink.page_ref(&mut blocks, 0, i)?;
+                }
+                Ok(())
+            })
+            .expect("capture");
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let per = ms / PAGES as f64 * 1e3;
+            std::hint::black_box(&slots);
+            println!("pool width {width}: {ms:.1} ms ({per:.2} us/miss)");
+        }
+    }
+}

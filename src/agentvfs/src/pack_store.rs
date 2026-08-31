@@ -3732,6 +3732,27 @@ impl<'b> MemBatchAppender<'_, 'b> {
             let _ = self.store.mem.set_len(batch_start); // roll back a partial append
             return Err(CasError::Io(e));
         }
+        // p87: kick writeback on the batch's range as it lands — the
+        // land's commit fsync then waits on the tail, not the whole
+        // replay's bytes (~2.3 GiB at c2 ≈ 0.5-0.55 s measured in the
+        // p86 bench). Advisory only: pacing is a hint, not a durability
+        // step — the commit's fsync remains the guarantee (the
+        // image_builder pace_writeback convention); a failure is
+        // debug-logged, never fatal.
+        let rc = unsafe {
+            libc::sync_file_range(
+                self.store.mem.as_raw_fd(),
+                batch_start as libc::off64_t,
+                self.buf.len() as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+        if rc != 0 {
+            log::debug!(
+                "memsnap land: sync_file_range kick: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         for rec in self.recs.drain(..) {
             let (hash, record_len) = match rec {
                 MemBatchRec::Plain { hash, tag, body } => {

@@ -37,6 +37,7 @@ BASE_CONFIG=${BASE_CONFIG:-/boot/config-6.17.0-35-generic}
 PATCHDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCH=$PATCHDIR/fuse-dax-async-removemapping.patch
 COMPOUND_PATCH=$PATCHDIR/fuse-compound-ro.patch
+SKIP_PATCH=$PATCHDIR/fuse-compound-dax-skip.patch
 ATTRCACHE_PATCH=$PATCHDIR/fuse-attrcache-keep.patch
 ATIME_PATCH=$PATCHDIR/fuse-atime-cache.patch
 SRC=$KBUILD/linux-$KVER
@@ -64,6 +65,17 @@ if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = ati
     echo "[kernel-dax] compound patch already applied"
   else
     patch -p1 < "$COMPOUND_PATCH"
+  fi
+  # p92 follow-up, rides the compound stack unconditionally: never compound
+  # a DAX inode (the daemon declines those unconditionally since p91 — the
+  # attempt is a guaranteed-wasted round trip, ~44% of compound attempts on
+  # the flipped posture). Not a variant: there is no configuration where
+  # the skip loses anything (the compound bit is only ever negotiated with
+  # our daemon, which always declines S_DAX inodes).
+  if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] compound dax-skip patch already applied"
+  else
+    patch -p1 < "$SKIP_PATCH"
   fi
 elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
   # The variants share the tree and patches never revert themselves — a

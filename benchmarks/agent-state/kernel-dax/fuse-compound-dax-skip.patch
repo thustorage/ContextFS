@@ -1,0 +1,20 @@
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -248,7 +248,16 @@
+ 
+ 	return fc->compound_ro && S_ISREG(inode->i_mode) &&
+ 	       (file->f_flags & O_ACCMODE) == O_RDONLY &&
+-	       size > 0 && size <= FUSE_COMPOUND_RO_MAX;
++	       size > 0 && size <= FUSE_COMPOUND_RO_MAX &&
++	       /* p92 follow-up: never compound a DAX inode. The p91 daemon
++		* declines compounds on DAX-marked inodes unconditionally
++		* (the compound fill's page-cache folios must not mix with
++		* DAX exceptional entries on one inode), so the attempt is a
++		* guaranteed-wasted round trip — ~44% of all compound
++		* attempts on the flipped posture (p92 census: 5.7k/13.1k
++		* per reset cell, 23.5k/53.6k per fanout cell). The daemon
++		* decline stays as the backstop for unpatched guests. */
++	       !FUSE_IS_DAX(inode);
+ }
+ 
+ static int fuse_compound_ro_open(struct fuse_mount *fm, struct inode *inode,

@@ -19,6 +19,12 @@
 # ATIME_ONLY=1 applies only the inode.c half (fuse-atime-cache.patch — the
 # §4bl bisect arm) and installs vmlinuz-atimeonly.
 #
+# PROBE=1 applies fuse-dax-reclaim-probe.patch (p98: reclaim-wedge
+# instrumentation — worker/waiter/inflight-removemapping counters, a 1 Hz
+# state dump per site, reclaim stage markers) ON TOP of the compound stack,
+# installs vmlinuz-daxprobe (LOCALVERSION -daxprobe), then REVERTS the probe
+# patch so the shared tree stays at the compound stack.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
@@ -28,6 +34,7 @@
 #        COMPOUND_RO (default unset; 1 = the p73 compound variant)
 #        ATTRCACHE (default unset; 1 = the p77 attrcache variant)
 #        ATIME_ONLY (default unset; 1 = the p77 bisect variant)
+#        PROBE (default unset; 1 = the p98 reclaim-probe variant)
 set -euo pipefail
 
 KVER=6.17.13
@@ -40,11 +47,13 @@ COMPOUND_PATCH=$PATCHDIR/fuse-compound-ro.patch
 SKIP_PATCH=$PATCHDIR/fuse-compound-dax-skip.patch
 ATTRCACHE_PATCH=$PATCHDIR/fuse-attrcache-keep.patch
 ATIME_PATCH=$PATCHDIR/fuse-atime-cache.patch
+PROBE_PATCH=$PATCHDIR/fuse-dax-reclaim-probe.patch
 SRC=$KBUILD/linux-$KVER
 VARIANT=dax
 if [ "${COMPOUND_RO:-}" = "1" ]; then VARIANT=compound; fi
 if [ "${ATTRCACHE:-}" = "1" ]; then VARIANT=attrcache; fi
 if [ "${ATIME_ONLY:-}" = "1" ]; then VARIANT=atimeonly; fi
+if [ "${PROBE:-}" = "1" ]; then VARIANT=daxprobe; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -60,29 +69,37 @@ if patch -p1 -R --dry-run -s < "$PATCH" >/dev/null 2>&1; then
 else
   patch -p1 < "$PATCH"
 fi
-if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then
-  if patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
+# p98 guard-hole fix: skip rides on top of compound and sits inside its
+# file.c context, so once skip is applied a bare compound reverse-check
+# MISFIRES — and re-applying compound then fuzz-matches duplicate anchors
+# and corrupts file.c. skip applied => compound underneath, so probe the
+# stack top-first.
+compound_stack_present() {
+  patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1 && return 0
+  patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1
+}
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ]; then
+  if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] compound+dax-skip patches already applied"
+  elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound patch already applied"
+    # p92 follow-up, rides the compound stack unconditionally: never compound
+    # a DAX inode (the daemon declines those unconditionally since p91 — the
+    # attempt is a guaranteed-wasted round trip, ~44% of compound attempts on
+    # the flipped posture). Not a variant: there is no configuration where
+    # the skip loses anything (the compound bit is only ever negotiated with
+    # our daemon, which always declines S_DAX inodes).
+    patch -p1 < "$SKIP_PATCH"
   else
     patch -p1 < "$COMPOUND_PATCH"
-  fi
-  # p92 follow-up, rides the compound stack unconditionally: never compound
-  # a DAX inode (the daemon declines those unconditionally since p91 — the
-  # attempt is a guaranteed-wasted round trip, ~44% of compound attempts on
-  # the flipped posture). Not a variant: there is no configuration where
-  # the skip loses anything (the compound bit is only ever negotiated with
-  # our daemon, which always declines S_DAX inodes).
-  if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
-    echo "[kernel-dax] compound dax-skip patch already applied"
-  else
     patch -p1 < "$SKIP_PATCH"
   fi
-elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
+elif compound_stack_present; then
   # The variants share the tree and patches never revert themselves — a
   # dax build on a compound-patched tree would silently ship the vendor
   # opcode in "vmlinuz-dax".
-  echo "[kernel-dax] ERROR: compound patch applied but building dax —" >&2
-  echo "  revert (patch -p1 -R < $COMPOUND_PATCH) or extract a fresh tree." >&2
+  echo "[kernel-dax] ERROR: compound stack applied but building dax —" >&2
+  echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
 if [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then
@@ -100,6 +117,22 @@ elif patch -p1 -R --dry-run -s < "$ATTRCACHE_PATCH" >/dev/null 2>&1 || \
   # tree would silently ship the getattr-storm change.
   echo "[kernel-dax] ERROR: attrcache/atime patch applied but building $VARIANT —" >&2
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
+  exit 1
+fi
+if [ "$VARIANT" = daxprobe ]; then
+  # p98 probe rides the compound stack; revert on any exit so the shared
+  # tree stays at the compound stack for the other variants.
+  if patch -p1 -R --dry-run -s < "$PROBE_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] probe patch already applied"
+  else
+    patch -p1 < "$PROBE_PATCH"
+  fi
+  trap 'patch -p1 -R -s < "$PROBE_PATCH" >/dev/null 2>&1 || true' EXIT
+elif patch -p1 -R --dry-run -s < "$PROBE_PATCH" >/dev/null 2>&1; then
+  # Same shared-tree guard: a non-probe build on a probe-patched tree would
+  # silently ship the reclaim instrumentation.
+  echo "[kernel-dax] ERROR: probe patch applied but building $VARIANT —" >&2
+  echo "  revert (patch -p1 -R < $PROBE_PATCH) first." >&2
   exit 1
 fi
 

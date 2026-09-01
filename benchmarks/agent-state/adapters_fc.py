@@ -459,17 +459,16 @@ class FcAgentvfsAdapter:
         # files map host blobcache pages straight into the guest — zero
         # FUSE/vhost-user round trips per access. Per-inode marking
         # (dax=inode mount): only base regular files ride DAX; overlay files
-        # stay on the FUSE path. Default OFF again since the §4cj revert
-        # (2026-09-01): the v29 gate caught a flaky guest-side wedge — a
-        # post-restore DAX window-reclaim stall (the faulting task parks in
-        # the nr_free_ranges wait_event, the reclaim worker never sends a
-        # REMOVEMAPPING; ~1/5 on pylint reset, never in fsdig8's cells) —
-        # the default stays opt-in until the reclaim path is rooted.
-        # AGENTVFS_FC_DAX=1 arms it (0/1 both honored on both arms; the
-        # daemon rejects block+DAX). Window size MiB: AGENTVFS_FC_DAX_WINDOW
+        # stay on the FUSE path. Default ON since the §4cl re-flip
+        # (2026-09-01, owner call): the §4cj revert's wedge stayed unrooted
+        # but never recurred across 147 post-revert DAX-on cells (99 repro +
+        # 48 v30 matrix), and the fs-arm kernel default is now
+        # vmlinuz-daxprobe — any recurrence self-reports the reclaim state
+        # (§4ck). AGENTVFS_FC_DAX=0 opts out (0/1 both honored on both arms;
+        # the daemon rejects block+DAX). Window size MiB: AGENTVFS_FC_DAX_WINDOW
         # (default 512).
         v = os.environ.get("AGENTVFS_FC_DAX")
-        return v is not None and v not in ("0", "false", "off")
+        return v is None or v not in ("0", "false", "off")
 
     @staticmethod
     def _dax_window_mib():
@@ -784,6 +783,13 @@ class FcAgentvfsAdapter:
         if memserve_bsock:
             # the vendored daemon's cooperative-registration marked block
             env["AGENTVFS_MEMSERVE_SOCK"] = str(memserve_bsock)
+        if os.environ.get("AGENTVFS_DEBUG_CK_RM_HOLD_MS") and not self._block():
+            # p98 hazard injection: the ck hook arms this trigger file right
+            # before each verb-path pause; the daemon holds the next
+            # removemapping reply across the snapshot boundary (a
+            # deterministic consumed-not-replied loss).
+            env["AGENTVFS_DEBUG_RM_HOLD_FILE"] = str(self.sandbox / "rm-hold-arm")
+            env["AGENTVFS_DEBUG_RM_HOLD_MS"] = os.environ["AGENTVFS_DEBUG_CK_RM_HOLD_MS"]
         argv = [NYDUSD, "virtiofs",
                 "--sock", str(dir / "vhost.sock"),
                 "--rlimit-nofile", "0",
@@ -979,21 +985,20 @@ class FcAgentvfsAdapter:
             # guest rename LOWER dirs (stock answers EXDEV), and the block
             # initrd's overlay.ko is vermagic-paired to it (a stock-kernel
             # block boot fails loudly at the overlay mount). FS-arm runs —
-            # plain AND DAX — default to vmlinuz-compound (2026-08-29, the
-            # p73 B1 flip, §4bf; DAX narrowed to it 2026-08-31, p91):
-            # vmlinuz-dax + the compound-RO patch, one shared config with
-            # CONFIG_FUSE_DAX=y — the stock kernel deadlocks when a DAX
-            # inode is evicted inside the virtio-fs completion worker (the
-            # async-removemapping patch both variants carry), and the
-            # daemon knob default-on folds the RO small-file
-            # open+read+flush+release chain into one round trip (ops
-            # −19.5%, wall −8.5% median). vmlinuz-dax remains the fallback
-            # for a DAX run on a host without the compound build.
+            # plain AND DAX — default to vmlinuz-daxprobe (2026-09-01, the
+            # §4cl re-flip, owner call): the compound stack (compound-RO +
+            # S_DAX skip + async removemapping) PLUS the §4ck gated reclaim
+            # probe — zero measured cost (v30 walls match v29 within noise,
+            # probe silent in all 147 clean cells) and any wedge recurrence
+            # self-reports the guest-side reclaim state at 1 Hz.
+            # vmlinuz-compound / vmlinuz-dax remain the fallbacks.
             # AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
                 "AGENTVFS_FC_KERNEL",
                 str(FIX / "vmlinuz-dax")
                 if self._block() and (FIX / "vmlinuz-dax").exists()
+                else str(FIX / "vmlinuz-daxprobe")
+                if (FIX / "vmlinuz-daxprobe").exists()
                 else str(FIX / "vmlinuz-compound")
                 if (FIX / "vmlinuz-compound").exists()
                 else str(FIX / "vmlinuz-dax")
@@ -2008,6 +2013,36 @@ class FcAgentvfsAdapter:
             # p57-val2 never-strand rule); a lost land stays lost (the
             # lineage chains past it) and this capture proceeds.
             m_mland = self._force_land_mem("checkpoint-retry")
+        # p98 hazard injection (debug knob AGENTVFS_DEBUG_CK_RM_HOLD_MS, fs
+        # arm only): arm the daemon's rm-hold trigger, then pause only once a
+        # removemapping reply is engaged-held — a deterministic
+        # consumed-not-replied loss across the snapshot boundary.
+        hold_ms = int(os.environ.get("AGENTVFS_DEBUG_CK_RM_HOLD_MS", "0"))
+        if hold_ms and not self._block():
+            tH = time.perf_counter()
+            trig = self.sandbox / "rm-hold-arm"
+            dlog = self.act / "nydusd.log"
+            mark = dlog.stat().st_size if dlog.exists() else 0
+            trig.write_text("1")
+            engaged = False
+            while time.time() - tH < 20:
+                try:
+                    with open(dlog, "rb") as f:
+                        f.seek(mark)
+                        engaged = b"RM-HOLD engaged" in f.read()
+                except FileNotFoundError:
+                    pass
+                if engaged:
+                    break
+                time.sleep(0.05)
+            if not engaged:
+                trig.unlink(missing_ok=True)
+                print("[p98] rm-hold never engaged within 20s — pausing "
+                      "without the hazard", flush=True)
+            else:
+                print(f"[p98] rm-hold engaged after "
+                      f"{(time.perf_counter() - tH) * 1e3:.0f}ms — pausing "
+                      "into the held request", flush=True)
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         t1 = time.perf_counter()

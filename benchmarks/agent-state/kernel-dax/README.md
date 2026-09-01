@@ -79,3 +79,34 @@ Build the variant (leaves vmlinuz-dax untouched):
 The two variants share the build tree; the script fails loudly if asked to
 build dax on a compound-patched tree (revert with `patch -p1 -R` or
 re-extract).
+
+## p94: compound S_DAX skip (fuse-compound-dax-skip.patch)
+
+Rides the compound stack unconditionally (not a variant): never offer the
+compound opcode for an S_DAX inode — the daemon declines those
+unconditionally, so the attempt is a guaranteed-wasted round trip. The skip
+sits INSIDE the compound patch's `file.c` context, which is why the build
+script probes the stack top-first (skip applied ⇒ compound underneath): a
+bare compound reverse-check misfires with skip applied, and re-applying
+compound then fuzz-matches duplicate anchors and corrupts `file.c` (the
+p98 guard hole, found and fixed 2026-09-01).
+
+## p77: attrcache variants (fuse-attrcache-keep.patch, fuse-atime-cache.patch)
+
+`ATTRCACHE=1` (→ `vmlinuz-attrcache`) / `ATIME_ONLY=1` (→
+`vmlinuz-atimeonly`, the §4bl bisect arm): the getattr-storm fix — atime
+joins the cache mask and `fuse_dir_changed` stops invalidating dir attrs.
+
+## p98: reclaim-wedge probe (fuse-dax-reclaim-probe.patch)
+
+`PROBE=1` (→ `vmlinuz-daxprobe`): §4cj/§4ck wedge instrumentation on top of
+the compound stack — file-static counters, a 1 Hz ratelimited state dump
+(gated on `free==0` at the worker site so healthy cells emit nothing),
+range-waitq waiter sites, async-removemapping send/complete accounting, and
+reclaim stage markers. The build script REVERTS the probe patch on exit so
+the shared tree stays at the compound stack; a non-probe build fails loudly
+if the probe patch is left applied.
+
+    PROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-daxprobe

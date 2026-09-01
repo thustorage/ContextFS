@@ -409,6 +409,17 @@ const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
 /// and falls back to the stock open path).
 const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
 
+/// p98 hazard-injection debug knob (the reclaim-wedge spike): when
+/// `AGENTVFS_DEBUG_RM_HOLD_FILE` names a path AND that path exists, the next
+/// REMOVEMAPPING handler deletes the file, sleeps
+/// `AGENTVFS_DEBUG_RM_HOLD_MS` (default 8000) BEFORE processing, and logs
+/// `RM-HOLD engaged`/`RM-HOLD released` — so a harness can hold one reply
+/// across an FC pause/restore boundary and reproduce the
+/// consumed-not-replied loss deterministically. Debug only; unset file =
+/// inert.
+const ENV_DEBUG_RM_HOLD_FILE: &str = "AGENTVFS_DEBUG_RM_HOLD_FILE";
+const ENV_DEBUG_RM_HOLD_MS: &str = "AGENTVFS_DEBUG_RM_HOLD_MS";
+
 /// p73 B1: whole-file content cap for a compound reply — mirrors the guest
 /// patch's `FUSE_COMPOUND_RO_MAX` (its folio budget). Larger files decline
 /// to the stock open path.
@@ -2214,6 +2225,10 @@ pub struct AgentVfs {
     /// map is empty, so the window check costs one relaxed atomic load per
     /// write outside swap windows.
     shrink_window_active: std::sync::atomic::AtomicBool,
+    /// p98 hazard-injection debug knob — see ENV_DEBUG_RM_HOLD_FILE. None =
+    /// inert (the per-removemapping cost is one branch).
+    debug_rm_hold_file: Option<std::path::PathBuf>,
+    debug_rm_hold_ms: u64,
 }
 
 enum ChildKind {
@@ -2567,6 +2582,13 @@ impl AgentVfs {
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
             shrink_window_active: std::sync::atomic::AtomicBool::new(false),
+            debug_rm_hold_file: std::env::var(ENV_DEBUG_RM_HOLD_FILE)
+                .ok()
+                .map(std::path::PathBuf::from),
+            debug_rm_hold_ms: std::env::var(ENV_DEBUG_RM_HOLD_MS)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8000),
         };
         fs.start_checkpoint_thread(cfg.checkpoint_interval_secs)?;
         fs.start_defer_flusher();
@@ -2673,6 +2695,9 @@ impl AgentVfs {
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
             shrink_window_active: std::sync::atomic::AtomicBool::new(false),
+            // the view never serves DAX — the p98 debug knob stays inert.
+            debug_rm_hold_file: None,
+            debug_rm_hold_ms: 0,
         })
     }
 
@@ -8630,6 +8655,20 @@ impl FileSystem for AgentVfs {
         let _op_t = crate::census::time(crate::census::Op::Removemapping);
         if !self.dax_enabled {
             return Err(io_err(libc::ENOSYS));
+        }
+        // p98 hazard injection (debug only — see ENV_DEBUG_RM_HOLD_FILE):
+        // hold this reply so an FC pause can land mid-flight, reproducing
+        // the consumed-not-replied restore loss deterministically.
+        if let Some(f) = &self.debug_rm_hold_file {
+            if f.exists() {
+                let _ = std::fs::remove_file(f);
+                warn!(
+                    "agentvfs: RM-HOLD engaged, holding removemapping reply {}ms (p98 injection)",
+                    self.debug_rm_hold_ms
+                );
+                std::thread::sleep(std::time::Duration::from_millis(self.debug_rm_hold_ms));
+                warn!("agentvfs: RM-HOLD released");
+            }
         }
         let result = vu_req.unmap(requests.clone());
         // The guest has dropped these dmappings regardless of forwarding

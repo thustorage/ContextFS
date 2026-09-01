@@ -1,0 +1,169 @@
+--- a/fs/fuse/dax.c
++++ b/fs/fuse/dax.c
+@@ -92,6 +92,30 @@
+ 	unsigned long nr_ranges;
+ };
+ 
++/* ---- daxprobe: reclaim-wedge instrumentation (p98), probe variant ---- */
++static unsigned long daxprobe_passes, daxprobe_skip_refcnt, daxprobe_skip_igrab;
++static unsigned long daxprobe_waits, daxprobe_wakes;
++static unsigned long daxprobe_inflight_rm, daxprobe_rm_sent, daxprobe_rm_done;
++static int daxprobe_maxref, daxprobe_stage;
++static unsigned long daxprobe_stage_idx;
++
++static void daxprobe_state(struct fuse_conn_dax *fcd, const char *site)
++{
++	static unsigned long next[4];
++	unsigned long now = jiffies;
++	int i = site[0] & 3;
++
++	if (time_before(now, next[i]))
++		return;
++	next[i] = now + HZ;
++	pr_info("daxprobe[%s]: free=%ld busy=%lu nr=%lu inflight_rm=%lu rm_sent=%lu rm_done=%lu passes=%lu skip_ref=%lu skip_igrab=%lu maxref=%d waits=%lu wakes=%lu stage=%d idx=%lu\n",
++		site, fcd->nr_free_ranges, fcd->nr_busy_ranges, fcd->nr_ranges,
++		daxprobe_inflight_rm, daxprobe_rm_sent, daxprobe_rm_done,
++		daxprobe_passes, daxprobe_skip_refcnt, daxprobe_skip_igrab,
++		daxprobe_maxref, daxprobe_waits, daxprobe_wakes,
++		daxprobe_stage, daxprobe_stage_idx);
++}
++
+ static inline struct fuse_dax_mapping *
+ node_to_dmap(struct interval_tree_node *node)
+ {
+@@ -306,6 +330,8 @@
+ 		dmap_reinit_add_to_free_pool(fcd, dmap);
+ 	}
+ 	spin_unlock(&fcd->lock);
++	daxprobe_inflight_rm -= rm->num;
++	daxprobe_rm_done++;
+ 	kfree(rm);
+ }
+ 
+@@ -370,6 +396,8 @@
+ 		rm->args.nocreds = true;
+ 		rm->args.end = fuse_dax_rm_end;
+ 
++		daxprobe_inflight_rm += rm->num;
++		daxprobe_rm_sent++;
+ 		ret = fuse_simple_background(fm, &rm->args, GFP_NOFS);
+ 		if (ret)
+ 			fuse_dax_rm_end(fm, &rm->args, ret);
+@@ -840,8 +868,12 @@
+ 	if (write)
+ 		sb_start_pagefault(sb);
+ retry:
+-	if (retry && !(fcd->nr_free_ranges > 0))
++	if (retry && !(fcd->nr_free_ranges > 0)) {
++		daxprobe_waits++;
++		daxprobe_state(fcd, "fault");
+ 		wait_event(fcd->range_waitq, (fcd->nr_free_ranges > 0));
++		daxprobe_wakes++;
++	}
+ 
+ 	/*
+ 	 * We need to serialize against not only truncate but also against
+@@ -937,9 +969,13 @@
+ 	 * igrab() was done to make sure inode won't go under us, and this
+ 	 * further avoids the race with evict().
+ 	 */
++	daxprobe_stage = 10;
+ 	ret = dmap_writeback_invalidate(inode, dmap);
+-	if (ret)
++	daxprobe_stage = 11;
++	if (ret) {
++		daxprobe_stage = 19;
+ 		return ret;
++	}
+ 
+ 	/* Remove dax mapping from inode interval tree now */
+ 	interval_tree_remove(&dmap->itn, &fi->dax->tree);
+@@ -949,7 +985,9 @@
+ 	 * and worker thread is trying to reclaim memory in parallel.  Don't
+ 	 * warn in that case.
+ 	 */
++	daxprobe_stage = 12;
+ 	ret = dmap_removemapping_one(inode, dmap);
++	daxprobe_stage = 13;
+ 	if (ret && ret != -ENOTCONN) {
+ 		pr_warn("Failed to remove mapping. offset=0x%llx len=0x%llx ret=%d\n",
+ 			dmap->window_offset, dmap->length, ret);
+@@ -1099,10 +1137,13 @@
+ 		 * free up a range and wake us up.
+ 		 */
+ 		if (!fi->dax->nr && !(fcd->nr_free_ranges > 0)) {
++			daxprobe_waits++;
++			daxprobe_state(fcd, "reclaim");
+ 			if (wait_event_killable_exclusive(fcd->range_waitq,
+ 					(fcd->nr_free_ranges > 0))) {
+ 				return ERR_PTR(-EINTR);
+ 			}
++			daxprobe_wakes++;
+ 		}
+ 	}
+ }
+@@ -1157,7 +1198,10 @@
+ 	loff_t dmap_end = (dmap_start + FUSE_DAX_SZ) - 1;
+ 
+ 	filemap_invalidate_lock(inode->i_mapping);
++	daxprobe_stage = 1;
++	daxprobe_stage_idx = start_idx;
+ 	ret = fuse_dax_break_layouts(inode, dmap_start, dmap_end);
++	daxprobe_stage = 2;
+ 	if (ret) {
+ 		pr_debug("virtio_fs: fuse_dax_break_layouts() failed. err=%d\n",
+ 			 ret);
+@@ -1166,7 +1210,9 @@
+ 
+ 	down_write(&fi->dax->sem);
+ 	ret = lookup_and_reclaim_dmap_locked(fcd, inode, start_idx);
++	daxprobe_stage = 3;
+ 	up_write(&fi->dax->sem);
++	daxprobe_stage = 4;
+ out_mmap_sem:
+ 	filemap_invalidate_unlock(inode->i_mapping);
+ 	return ret;
+@@ -1195,9 +1241,15 @@
+ 
+ 		list_for_each_entry_safe(pos, temp, &fcd->busy_ranges,
+ 						busy_list) {
++			int ref = refcount_read(&pos->refcnt);
++
++			if (ref > daxprobe_maxref)
++				daxprobe_maxref = ref;
+ 			/* skip this range if it's in use. */
+-			if (refcount_read(&pos->refcnt) > 1)
++			if (ref > 1) {
++				daxprobe_skip_refcnt++;
+ 				continue;
++			}
+ 
+ 			inode = igrab(pos->inode);
+ 			/*
+@@ -1205,8 +1257,10 @@
+ 			 * up all the ranges anyway, continue to
+ 			 * next range.
+ 			 */
+-			if (!inode)
++			if (!inode) {
++				daxprobe_skip_igrab++;
+ 				continue;
++			}
+ 			/*
+ 			 * Take this element off list and add it tail. If
+ 			 * this element can't be freed, it will help with
+@@ -1235,7 +1289,14 @@
+ 	int ret;
+ 	struct fuse_conn_dax *fcd = container_of(work, struct fuse_conn_dax,
+ 						 free_work.work);
++	daxprobe_passes++;
++	/* p98 v2: heartbeat only at the wedge condition (free==0) — the */
++	/* 1 Hz unconditional print perturbed the hazard away (19/19 clean). */
++	if (!(fcd->nr_free_ranges > 0))
++		daxprobe_state(fcd, "worker");
+ 	ret = try_to_free_dmap_chunks(fcd, FUSE_DAX_RECLAIM_CHUNK);
++	daxprobe_stage = 0;
++	daxprobe_maxref = 0;
+ 	if (ret) {
+ 		pr_debug("fuse: try_to_free_dmap_chunks() failed with err=%d\n",
+ 			 ret);

@@ -6693,6 +6693,35 @@ impl AgentVfs {
         Ok(())
     }
 
+    /// p96: mirror a FUSE-path write into the node's DAX scratch — the
+    /// scratch IS the data plane the guest's DAX window serves without
+    /// asking again, so it must carry the staged bytes the moment they land
+    /// (the v29 gate's pylint orig-98 failure: an O_TRUNC rewrite left the
+    /// scratch at 0 bytes — the next read's setupmapping answered EINVAL —
+    /// and a plain append silently served pre-write bytes through the
+    /// window). The span is read back from the stage (the source of truth
+    /// post-mutation, rewound-reconstruction shapes included). Sets
+    /// fuse_dirty so the next commit ingests the scratch whole-file (same
+    /// bytes the staged drain lands — idempotent).
+    fn dax_scratch_mirror_write(
+        &self,
+        node: &Node,
+        stage: &ChunkedStage,
+        start: u64,
+        len: u64,
+    ) -> io::Result<()> {
+        let path = self.dax_scratch_ensure(node)?;
+        let mut buf = vec![0u8; len as usize];
+        self.stage_read(stage, start, &mut buf)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.write_all_at(&buf, start)?;
+        self.dax_scratch_set_dirty(node.id);
+        Ok(())
+    }
+
     /// Phase 21 §4: set the conservative dirty bit for FUSE-side mutations
     /// of a scratch-backed node that do not change its length (utimens).
     fn dax_scratch_set_dirty(&self, node_id: u64) {
@@ -8407,6 +8436,19 @@ impl FileSystem for AgentVfs {
         }
         if !done {
             self.stage_write(stage, r, size as u64, start)?;
+        }
+        // p96: a scratch-backed node's DAX data plane must stay coherent
+        // with the staged content — the guest reads the scratch file through
+        // the DAX window WITHOUT asking again. Pre-fix, FUSE writes only
+        // touched the stage: an O_TRUNC rewrite left the scratch at 0 bytes
+        // (the next read's setupmapping answered EINVAL — the v29 gate's
+        // pylint orig-98 failure) and a plain append silently served
+        // pre-write bytes through the window. Mirror the just-written span
+        // (read back from the stage: the rewound-reconstruction path's
+        // resize+suffix shape lands correctly too). Rare class — writes to
+        // marked files — so the extra pwrite is never hot.
+        if node.scratch {
+            self.dax_scratch_mirror_write(&node, fh.staged.as_ref().ok_or_else(|| io_err(libc::EIO))?, start, size as u64)?;
         }
         fh.dirty = true;
         if !fh.sync {

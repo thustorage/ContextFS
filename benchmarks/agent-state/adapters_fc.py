@@ -459,22 +459,17 @@ class FcAgentvfsAdapter:
         # files map host blobcache pages straight into the guest — zero
         # FUSE/vhost-user round trips per access. Per-inode marking
         # (dax=inode mount): only base regular files ride DAX; overlay files
-        # stay on the FUSE path. DEFAULT ON on the fs arm since the p92
-        # flip (§4ce, owner call 2026-08-31): the p91 one-kernel
-        # certification means the flipped posture keeps the compound win,
-        # and the recorded value is the RAM-image elision (§4g/§4s — marked
-        # content never enters the guest page cache; the fanout-at-scale
-        # memory economy). AGENTVFS_FC_DAX=0 opts out. The block arm stays
-        # OFF (mutually exclusive — the daemon rejects both). Window size
-        # MiB: AGENTVFS_FC_DAX_WINDOW (default 512). Known v1 narrowing: an
-        # in-place non-extending write to a DAX-marked base file fails
-        # EACCES in the guest (the daemon logs "DAX write mapping
-        # declined") — never observed in the gated workloads; the spike
-        # asserts zero hits.
+        # stay on the FUSE path. Default OFF again since the §4cj revert
+        # (2026-09-01): the v29 gate caught a flaky guest-side wedge — a
+        # post-restore DAX window-reclaim stall (the faulting task parks in
+        # the nr_free_ranges wait_event, the reclaim worker never sends a
+        # REMOVEMAPPING; ~1/5 on pylint reset, never in fsdig8's cells) —
+        # the default stays opt-in until the reclaim path is rooted.
+        # AGENTVFS_FC_DAX=1 arms it (0/1 both honored on both arms; the
+        # daemon rejects block+DAX). Window size MiB: AGENTVFS_FC_DAX_WINDOW
+        # (default 512).
         v = os.environ.get("AGENTVFS_FC_DAX")
-        if v is not None:
-            return v not in ("0", "false", "off")
-        return not FcAgentvfsAdapter._block()
+        return v is not None and v not in ("0", "false", "off")
 
     @staticmethod
     def _dax_window_mib():

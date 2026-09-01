@@ -11,7 +11,7 @@
 #
 # Shape: fsdig8 fanout (fork f1 = 4 light children, then f2 = 4 heavy
 # children; peak concurrency = parent + 4), 2+2 interleaved
-# (on = zero-env default, off = AGENTVFS_FC_DAX=0). A 1 Hz sampler records,
+# (on = AGENTVFS_FC_DAX=1 — the default flip was reverted at §4cj; off = =0). A 1 Hz sampler records,
 # per live firecracker process, Pss (smaps_rollup — shared window pages
 # attributed fractionally, per-guest copies at full weight) plus host
 # MemAvailable/Cached. The AgentENV warm pool (/aenv/ cmdline) is excluded.
@@ -99,7 +99,7 @@ for i in 1 2; do
       sampler "$cell.sampler.jsonl"
       SPID=$!
       if [ "$arm" = on ]; then
-        env -u AGENTVFS_FC_DAX AGENTVFS_FC_CENSUS=1 python3 harness.py \
+        env AGENTVFS_FC_DAX=1 AGENTVFS_FC_CENSUS=1 python3 harness.py \
           --adapter agentvfs-fc --instance "$INST" --shape fanout \
           --out-dir "$cell" >/dev/null
       else

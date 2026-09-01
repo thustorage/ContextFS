@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# p92 consumer sweep — the DAX default-ON flip certification (§4ce):
-# the knob's fs-arm default flipped to ON (owner call 2026-08-31). The p91
-# one-kernel work (§4cd) already certified the DAX+compound combination, so
-# this sweep proves (a) the ZERO-ENV posture now engages BOTH mechanisms and
-# stays green, and (b) AGENTVFS_FC_DAX=0 still opts out (zero engagement).
+# p92 consumer sweep — the DAX flip certification (§4ce) and, post-§4cj
+# (revert to opt-in pending the reclaim wedge), THE DAX-on certification
+# harness for the re-flip: component 1 arms AGENTVFS_FC_DAX=1 explicitly
+# and proves both mechanisms engage and stay green; 1b proves =0 disengages.
 #
 # Components (serial; each skips completed cells):
-#   1. fsdig8 reset + fanout, env -u AGENTVFS_FC_DAX (the flip under test)
-#      + census: oracles green, SHMEM_MAPs > 0 (DAX engaged BY DEFAULT),
-#      compound_ro > 0 (the p91 combination kept), zero failed verbs.
+#   1. fsdig8 reset + fanout, AGENTVFS_FC_DAX=1 + census: oracles green,
+#      SHMEM_MAPs > 0 (DAX engaged), compound_ro > 0 (the p91 combination
+#      kept), zero failed verbs.
 #   1b. one linear opt-out control (AGENTVFS_FC_DAX=0): zero SHMEM_MAPs.
 #   2. gate25 cross-host (default posture — the block arm stays DAX-inert).
 #   3. p27 redirect-rename (default posture).
@@ -40,11 +39,11 @@ wait_clear() {
 
 wait_clear
 
-echo "== [$TAG] 1. fsdig8 reset + fanout, env -u AGENTVFS_FC_DAX (census armed)"
+echo "== [$TAG] 1. fsdig8 reset + fanout, AGENTVFS_FC_DAX=1 (census armed)"
 for shape in reset fanout; do
   cell="$REPO/out/$TAG-cert/$shape"
   if [ ! -f "$cell"/*/run/rc-validation.json ]; then
-    env -u AGENTVFS_FC_DAX AGENTVFS_FC_CENSUS=1 python3 harness.py \
+    env AGENTVFS_FC_CENSUS=1 AGENTVFS_FC_DAX=1 python3 harness.py \
       --adapter agentvfs-fc --instance fsdig8__pytest-5631 --shape "$shape" \
       --out-dir "$cell" >/dev/null
   fi
@@ -85,8 +84,8 @@ for f in vd:
 if failed:
     print(f"  *** {failed} FAILED verbs — the cell is NOT clean")
     sys.exit(1)
-# The flip's engagement proof: the ZERO-ENV posture must engage BOTH
-# mechanisms (DAX window + compound opcode).
+# Engagement proof: the armed posture must engage BOTH mechanisms (DAX
+# window + compound opcode).
 if shmem == 0:
     print("  *** zero SHMEM_MAPs on the zero-env posture — the flip did NOT engage DAX")
     sys.exit(1)

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use fuse_backend_rs::abi::fuse_abi::{stat64, SetattrValid, FUSE_ATTR_DAX};
 use fuse_backend_rs::abi::virtio_fs::{RemovemappingOne, SetupmappingFlags};
-use fuse_backend_rs::api::filesystem::{Context, FileSystem, ZeroCopyWriter};
+use fuse_backend_rs::api::filesystem::{Context, FileSystem, ZeroCopyReader, ZeroCopyWriter};
 use fuse_backend_rs::transport::FsCacheReqHandler;
 use nydus_api::ConfigV2;
 
@@ -2038,4 +2038,133 @@ fn p92_lc_collate_pack_probe() {
     assert_eq!(got.len(), want.len(), "length mismatch");
     assert_eq!(got, want, "content mismatch");
     eprintln!("content oracle: OK");
+}
+
+/// Minimal ZeroCopyReader over a byte slice (the tests/vfs.rs SliceReader
+/// pattern — test crates don't share helpers).
+#[derive(Default)]
+struct SliceReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl SliceReader {
+    fn new(data: &[u8]) -> Self {
+        Self { data: data.to_vec(), pos: 0 }
+    }
+}
+
+impl io::Read for SliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = std::cmp::min(buf.len(), self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl ZeroCopyReader for SliceReader {
+    fn read_to(
+        &mut self,
+        f: &mut dyn fuse_backend_rs::file_traits::FileReadWriteVolatile,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let n = std::cmp::min(count, self.data.len() - self.pos);
+        let slice = unsafe {
+            fuse_backend_rs::file_buf::FileVolatileSlice::from_mut_slice(
+                &mut self.data[self.pos..self.pos + n],
+            )
+        };
+        let mut written = 0;
+        while written < n {
+            let s = slice
+                .offset(written)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let k = f.write_at_volatile(s, off + written as u64)?;
+            if k == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "volatile write"));
+            }
+            written += k;
+        }
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// p96 regression (the v29 gate's pylint orig-98 failure): pip's editable
+/// install rewrites the MARKED site-packages/easy-install.pth in place
+/// (copy-up → scratch); python startup then re-reads it through the DAX
+/// window. The FUSE write path staged the new content WITHOUT updating the
+/// scratch file — with O_TRUNC the scratch sat at 0 bytes, the next read's
+/// setupmapping answered EINVAL, and the guest's read(2) failed
+/// "Invalid argument"; with a plain append the window silently served the
+/// pre-write bytes. The scratch is the DAX data plane: FUSE writes to a
+/// scratch-backed node must write through to it.
+#[test]
+fn dax_scratch_reflects_fuse_writes() {
+    // Case A — O_TRUNC rewrite (pip's open(path, 'w') shape): the scratch
+    // must carry the new content, and a read setupmapping must not EINVAL.
+    {
+        let (_tmp, bootstrap, blobs, cache) = build_fixture();
+        let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+        let ctx = Context::default();
+        let entry = fs
+            .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"hello.txt\0").unwrap())
+            .expect("lookup hello.txt");
+        assert_ne!(entry.attr_flags & FUSE_ATTR_DAX, 0, "marked");
+        let (handle, _, _) = fs
+            .open(&ctx, entry.inode, (libc::O_RDWR | libc::O_TRUNC) as u32, 0)
+            .expect("open O_RDWR|O_TRUNC");
+        let data = b"rewritten via the FUSE write path\n";
+        let mut r = SliceReader::new(data);
+        let h = handle.unwrap();
+        let n = fs
+            .write(&ctx, entry.inode, h, &mut r, data.len() as u32, 0, None, false, 0, 0)
+            .expect("write");
+        assert_eq!(n, data.len());
+        // pip CLOSED before python read — the staged drain rides release.
+        fs.release(&ctx, entry.inode, 0, h, false, false, None).expect("release");
+        // The DAX data plane must already carry the write (the guest can map
+        // and read it back without any further daemon round trip).
+        assert_eq!(
+            std::fs::read(scratch_path(&cache, entry.inode)).expect("read scratch"),
+            data,
+            "scratch must mirror the FUSE write (O_TRUNC left it at 0 bytes — the pylint EINVAL)"
+        );
+        let mut handler = RecordingHandler::default();
+        fs.setupmapping(&ctx, entry.inode, 0, 0, 4096, 0, 0x400000, &mut handler)
+            .expect("read setupmapping post-rewrite must not EINVAL");
+        // The FUSE read path stays the content oracle.
+        assert_eq!(read_content(&fs, entry.inode, data.len() as u64), data);
+    }
+    // Case B — append (no truncate): the scratch must extend with the
+    // staged append; pre-fix it silently served the pre-write bytes.
+    {
+        let (_tmp, bootstrap, blobs, cache) = build_fixture();
+        let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+        let ctx = Context::default();
+        let etc = fs
+            .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"etc\0").unwrap())
+            .expect("lookup /etc");
+        let issue = fs
+            .lookup(&ctx, etc.inode, std::ffi::CStr::from_bytes_with_nul(b"issue\0").unwrap())
+            .expect("lookup /etc/issue");
+        let (handle, _, _) = fs
+            .open(&ctx, issue.inode, (libc::O_RDWR | libc::O_APPEND) as u32, 0)
+            .expect("open O_RDWR|O_APPEND");
+        let mut r = SliceReader::new(b"++dax");
+        let h = handle.unwrap();
+        fs.write(&ctx, issue.inode, h, &mut r, 5, 15, None, false, 0, 0)
+            .expect("append write");
+        fs.release(&ctx, issue.inode, 0, h, false, false, None).expect("release");
+        let mut want = b"agentvfs smoke\n".to_vec();
+        want.extend_from_slice(b"++dax");
+        assert_eq!(
+            std::fs::read(scratch_path(&cache, issue.inode)).expect("read scratch"),
+            want,
+            "scratch must mirror the FUSE append (pre-fix: silent stale bytes through the window)"
+        );
+        assert_eq!(read_content(&fs, issue.inode, want.len() as u64), want);
+    }
 }

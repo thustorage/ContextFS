@@ -280,6 +280,31 @@ def sh_out(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw).stdout.strip()
 
 
+# ---- guest-wedge self-report (p99) ----------------------------------------
+# The §4ck daxprobe kernel rides every fs-arm cell: ANY "daxprobe[" line
+# in guest.log means the guest's DAX free-range list hit zero — the wedge
+# precondition (zero occurrences across the 147 clean p98/v30 cells) —
+# ratelimited to 1 Hz while it persists. "blocked for more than" is the
+# khungtaskd signature (the original v29 wedge's own trace). wait_done
+# polls guest.log at 1 Hz for the cell's whole life, so it doubles as the
+# cell-wide wedge watchdog: fail fast with the evidence archived instead
+# of burning the full wait timeout on a wedged guest.
+_WEDGE_DAXPROBE_MIN = 2   # ≥2 ratelimited lines = sustained exhaustion
+
+
+def _wedge_lines(text, off):
+    """Complete-line scan of guest.log text from byte offset off (the file
+    is appended unbuffered; a trailing partial line waits for its \n).
+    Returns (new_off, daxprobe_lines, hung_task_lines)."""
+    end = text.rfind("\n", off)
+    if end < 0:
+        return off, [], []
+    chunk = text[off:end]
+    dax = [l for l in chunk.splitlines() if "daxprobe[" in l]
+    hung = [l for l in chunk.splitlines() if "blocked for more than" in l]
+    return end + 1, dax, hung
+
+
 class FcAgentvfsAdapter:
     name = "agentvfs-fc"
 
@@ -1257,6 +1282,7 @@ class FcAgentvfsAdapter:
 
     def wait_done(self):
         t0 = time.time()
+        wedge_off, dax_hits, hung_hits = 0, [], []
         while True:
             if time.time() - t0 > wait_done_timeout_s(3600):
                 raise TimeoutError("guest never finished")
@@ -1264,6 +1290,46 @@ class FcAgentvfsAdapter:
                 text = (self.sandbox / "guest.log").read_text(errors="replace")
             except FileNotFoundError:
                 text = ""
+            wedge_off, d, h = _wedge_lines(text, wedge_off)
+            dax_hits += d
+            hung_hits += h
+            if len(dax_hits) >= _WEDGE_DAXPROBE_MIN or hung_hits:
+                # the wedge self-report (see _wedge_lines): fail the cell
+                # with the evidence archived — the old shape burned the
+                # full timeout and left the verdict to a post-hoc grep.
+                # Grace first: the probe v2 stuck-reclaim watchdog dumps
+                # the full guest task state ~2 s into the wedge — wait for
+                # the log to go quiet (5 s) so teardown archives the dump
+                # (run/guest.log), capped at 45 s.
+                glog = self.sandbox / "guest.log"
+                last = -1
+                deadline = time.time() + 45
+                while time.time() < deadline:
+                    time.sleep(5)
+                    try:
+                        size = glog.stat().st_size
+                    except FileNotFoundError:
+                        size = 0
+                    if size == last:
+                        break
+                    last = size
+                try:
+                    text = glog.read_text(errors="replace")
+                except FileNotFoundError:
+                    text = ""
+                try:
+                    (self.run_dir / "run" / "wedge-evidence.txt").write_text(
+                        "daxprobe lines:\n" + "\n".join(dax_hits)
+                        + "\nhung-task lines:\n" + "\n".join(hung_hits)
+                        + "\n\nguest.log tail:\n" + text[-4000:])
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"guest wedge self-report: {len(dax_hits)} daxprobe "
+                    f"line(s), {len(hung_hits)} hung-task line(s), first: "
+                    f"{(dax_hits + hung_hits)[0]!r} — evidence "
+                    f"run/wedge-evidence.txt + the watchdog dump in "
+                    f"run/guest.log")
             if "ASRUN_DONE" in text:
                 self._land_guest_logs(text)
                 return

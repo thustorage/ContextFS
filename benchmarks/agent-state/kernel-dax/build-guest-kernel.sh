@@ -43,6 +43,7 @@ FIX=${FIX:-/mnt/disk/agentstate/fc-fixture}
 BASE_CONFIG=${BASE_CONFIG:-/boot/config-6.17.0-35-generic}
 PATCHDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCH=$PATCHDIR/fuse-dax-async-removemapping.patch
+NOWAIT_PATCH=$PATCHDIR/fuse-dax-reclaim-nowait.patch
 COMPOUND_PATCH=$PATCHDIR/fuse-compound-ro.patch
 SKIP_PATCH=$PATCHDIR/fuse-compound-dax-skip.patch
 ATTRCACHE_PATCH=$PATCHDIR/fuse-attrcache-keep.patch
@@ -68,6 +69,17 @@ if patch -p1 -R --dry-run -s < "$PATCH" >/dev/null 2>&1; then
   echo "[kernel-dax] patch already applied"
 else
   patch -p1 < "$PATCH"
+fi
+# p102 reclaim-nowait fix (dax.c only; rides the base stack unconditionally):
+# the reclaim worker breaks layouts NON-blocking (dax_break_layout cb=NULL
+# -> -ERESTARTSYS on a busy page) and skips to the next busy range instead
+# of parking in wait_page_idle on one stubborn inode until the window wedges
+# (the p101 wedge). Every variant wants it; there is no config where
+# blocking-in-worker wins.
+if patch -p1 -R --dry-run -s < "$NOWAIT_PATCH" >/dev/null 2>&1; then
+  echo "[kernel-dax] nowait patch already applied"
+else
+  patch -p1 < "$NOWAIT_PATCH"
 fi
 # p98 guard-hole fix: skip rides on top of compound and sits inside its
 # file.c context, so once skip is applied a bare compound reverse-check

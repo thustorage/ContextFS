@@ -37,6 +37,33 @@ and answered the unmaps — the guest simply never ran the completion.
 - The reclaim path (`dmap_removemapping_one`, fault context) stays
   synchronous — blocking there is safe and required.
 
+## p102: reclaim-nowait (fuse-dax-reclaim-nowait.patch)
+
+`fs/fuse/dax.c` only, rides the base stack unconditionally. The second
+wedge class, captured by the p98/p99 probe arc (v29 gate, then twice more
+at p101 N=8 scale): the reclaim worker parked in `dax_break_layout`'s
+`wait_page_idle` on one stubborn inode (a permanently busy page —
+`folio_ref_count - folio_mapcount != 0` with no in-flight holder), the
+free list pinned at 0, and every later fault/read sleeping on
+`range_waitq` (v29's `python` hung-task) — while the worker's list-rotate
+never advances past the stuck list head.
+
+- `lookup_and_reclaim_dmap` (worker-only caller) now uses
+  `dax_break_layout(..., NULL)`: cb=NULL is the upstream non-blocking
+  form — the first busy page answers `-ERESTARTSYS` instead of waiting.
+- `try_to_free_dmap_chunks` treats `-ERESTARTSYS` as skip: the range was
+  already rotated to the busy-list tail, so the pass moves on to the next
+  range; a full rotation without a free ends the pass (no spin).
+- `fuse_dax_free_mem_worker` backs off to 100 ms when a pass freed
+  nothing (was: unconditional 1 ms requeue); progress still requeues at
+  1 ms. `try_to_free_dmap_chunks` now returns the freed count.
+- Net effect: a permanently-unfreeable range costs its 2 MiB of window
+  instead of the whole guest's DAX path; transiently busy inodes are
+  retried every pass. The evict/truncate path keeps the waiting
+  `fuse_dax_break_layouts`.
+- The p98 probe (v4) rides on top and counts `skip_busy` — a sustained
+  nonzero rate with `free==0` is the post-fix degraded state to report.
+
 ## Build / install
 
 `build-guest-kernel.sh` (vanilla 6.17.13 + patch, config from the stock
@@ -105,7 +132,9 @@ the compound stack — file-static counters, a 1 Hz ratelimited state dump
 range-waitq waiter sites, async-removemapping send/complete accounting, and
 reclaim stage markers. The build script REVERTS the probe patch on exit so
 the shared tree stays at the compound stack; a non-probe build fails loudly
-if the probe patch is left applied.
+if the probe patch is left applied. The harness consumes the stream:
+`wait_done` in `adapters_fc.py` fails a cell in seconds on ≥2 `daxprobe[`
+lines or any khungtaskd line and archives `run/wedge-evidence.txt` (§4cm).
 
     PROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh

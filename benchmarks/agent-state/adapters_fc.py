@@ -500,6 +500,30 @@ class FcAgentvfsAdapter:
         return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "512"))
 
     @staticmethod
+    def _dax_cache_dir(default):
+        # p105 shared DAX cache (AGENTVFS_FC_DAX_SHARED_CACHE): the
+        # blobcache filecache work_dir SHARED across daemons. The blob
+        # files are digest-named, opened create(true)+truncate(false),
+        # and pwritten with digest-identical content (the vendor
+        # filecache, verified p105), so concurrent daemons on one dir
+        # publish the same bytes once; FC mmaps the SAME file into every
+        # guest's DAX window -> ONE host page-cache copy for N guests
+        # (the p103 finding: per-sandbox work_dirs give N private
+        # copies). DEFAULT ON since the §4cr flip (2026-09-02, owner
+        # call): v32 full matrix 112/112 with it armed, RAM −31% at N=8
+        # on the p105 ladder. =<path> relocates the shared dir;
+        # =0/false/off opts out to the per-sandbox cache. GC is manual.
+        v = os.environ.get("AGENTVFS_FC_DAX_SHARED_CACHE")
+        if FcAgentvfsAdapter._block():
+            return default
+        if v is not None and v in ("0", "false", "off"):
+            return default
+        p = Path(v) if v and v not in ("1", "true", "on") \
+            else Path("/mnt/disk/agentstate/dax-cache-shared")
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @staticmethod
     def _block():
         # Phase 25 block-hybrid serving arm (spec:
         # docs/superpowers/specs/2026-08-17-agentvfs-phase24-block-hybrid-design.md):
@@ -658,7 +682,7 @@ class FcAgentvfsAdapter:
                         "localfs": {"dir": str(self._fixture_blobs())}},
             "cache": {"type": "blobcache", "compressed": False,
                       "validate": False,
-                      "filecache": {"work_dir": str(dir / "cache")}},
+                      "filecache": {"work_dir": str(self._dax_cache_dir(dir / "cache"))}},
             "rafs": {"mode": "direct", "validate": False,
                      "enable_xattr": True, **self._rafs_prefetch()},
             "agentvfs": {"store": str(store or (self._store())),
@@ -2948,7 +2972,7 @@ class FcAgentvfsAdapter:
                             "localfs": {"dir": str(self._fixture_blobs())}},
                 "cache": {"type": "blobcache", "compressed": False,
                           "validate": False,
-                          "filecache": {"work_dir": str(cdir / "cache")}},
+                          "filecache": {"work_dir": str(self._dax_cache_dir(cdir / "cache"))}},
                 "rafs": {"mode": "direct", "validate": False,
                          "enable_xattr": True, **self._rafs_prefetch()},
                 "agentvfs": {"store": str(cdir / "store"),

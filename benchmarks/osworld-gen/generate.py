@@ -104,7 +104,7 @@ def load_tasks(cfg, osworld_repo):
     tasks = []  # (domain, task_id, example_dict)
     if cfg.get("tasks_meta"):
         meta_path = Path(cfg["tasks_meta"])
-        if not meta_path.is_absolute():
+        if not meta_path.is_absolute() and not meta_path.exists():
             meta_path = osworld_repo / meta_path
         meta = json.loads(meta_path.read_text())
         pairs = [(d, t) for d, ids in meta.items() for t in ids]
@@ -126,6 +126,19 @@ def load_tasks(cfg, osworld_repo):
             continue
         tasks.append((domain, task_id, example))
     return tasks
+
+
+def find_completed(workdir):
+    """Task ids that already have a non-empty <id>.steps.jsonl in any run dir."""
+    done = set()
+    if workdir.exists():
+        for p in workdir.glob("*/[0-9]*.steps.jsonl"):
+            try:
+                if p.stat().st_size > 0:
+                    done.add(p.name.split(".steps.jsonl")[0])
+            except OSError:
+                pass
+    return done
 
 
 def build_env_and_agent(cfg, osworld_repo):
@@ -317,6 +330,8 @@ def main():
     ap.add_argument("--tasks-meta", help="override tasks_meta path")
     ap.add_argument("--max-steps", type=int,
                     help="override max_steps (short verification runs)")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="regenerate tasks that already have a steps.jsonl")
     ap.add_argument("--dry-run", action="store_true",
                     help="list tasks, check config/disk; no VM, no API calls")
     args = ap.parse_args()
@@ -344,6 +359,13 @@ def main():
         tasks = [t for t in tasks if t[1] == args.only]
         if not tasks:
             raise SystemExit(f"--only {args.only}: no such task")
+    if not args.overwrite and not args.only:
+        completed = find_completed(HERE / cfg["workdir"])
+        if completed:
+            before = len(tasks)
+            tasks = [t for t in tasks if t[1] not in completed]
+            log(f"skip-existing: {before - len(tasks)} task(s) already have "
+                f"trajectories ({sorted(completed)})")
     log(f"{len(tasks)} task(s) selected")
     for domain, task_id, ex in tasks:
         log(f"  {domain}/{task_id}: {ex['instruction'][:80]}...")

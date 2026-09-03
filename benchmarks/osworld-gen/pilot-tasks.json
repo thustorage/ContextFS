@@ -1,0 +1,4 @@
+{
+  "_comment": "Pilot batch for osworld-gen: cross-domain sample before the full 108-task run. 001 (thunderbird/calendar) and 023 (terminal/conda) are run separately. 052=mocked-website browser, 019=video editing (heavy writes), 092=Blender 3D, 097=LibreOffice document, 012=file management.",
+  "tasks": ["052", "019", "092", "097", "012"]
+}

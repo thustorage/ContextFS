@@ -143,7 +143,15 @@ def _effect_steps(events, shadow_dir, stats):
         for _seq, ref, sha, ev in vers:
             if sha is not None and sha == prev_sha:
                 continue
-            data = (shadow_dir / ref).read_bytes()
+            shadow_file = shadow_dir / ref
+            if not shadow_file.exists():
+                # shadow fetch failed or over budget: keep the record
+                st = {"kind": "write", "path": path, "size": ev.get("size"),
+                      "sha256": sha, "content_ref": None, "_ts": ev.get("ts", 0)}
+                stats["n_write"] += 1
+                steps.append(st)
+                continue
+            data = shadow_file.read_bytes()
             if prev_data is None:
                 st = _content_step(path, data)
                 stats["n_write"] += 1

@@ -39,6 +39,7 @@
   "trace_include": ["/home/user", "/root"],
   "trace_exclude": [],
   "shadow_max_bytes": 16777216,
+  "shadow_budget_bytes": 2147483648,
 
   "osworld_repo": "../OSWorld-V2",
   "tmp_root": "/mnt/disk/tmp/oswgen",

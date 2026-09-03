@@ -192,6 +192,7 @@ def run_task(cfg, env, agent, domain, task_id, example, run_dir):
         controller, password=cfg["client_password"],
         include=cfg.get("trace_include"), exclude=cfg.get("trace_exclude"),
         shadow_max_bytes=cfg.get("shadow_max_bytes"),
+        shadow_budget_bytes=cfg.get("shadow_budget_bytes"),
         record_reads=cfg.get("record_reads", True))
     log(f"[{task_id}] tracer {'installed' if installed else 'already present'}")
     trace_remote.stop_trace(controller, password=cfg["client_password"])
@@ -261,17 +262,15 @@ def run_task(cfg, env, agent, domain, task_id, example, run_dir):
     log(f"[{task_id}] score={score}")
 
     trace_remote.stop_trace(controller, password=cfg["client_password"])
-    tb = trace_remote.fetch_trace(controller, task_dir,
-                                  password=cfg["client_password"])
-    with tarfile.open(tb) as tf:
-        try:
-            tf.extractall(task_dir, filter="data")
-        except TypeError:  # python < 3.12
-            tf.extractall(task_dir)
-        # tarball wraps .../oswtrace -> rename to trace/
-    extracted = task_dir / "oswtrace"
-    if extracted.exists():
-        extracted.rename(task_dir / "trace")
+    trace_dir = trace_remote.fetch_trace(controller, task_dir,
+                                         password=cfg["client_password"])
+    shadow_tar = task_dir / "oswtrace-shadow.tar"
+    if shadow_tar.exists():
+        with tarfile.open(shadow_tar) as tf:
+            try:
+                tf.extractall(trace_dir, filter="data")
+            except TypeError:  # python < 3.12
+                tf.extractall(trace_dir)
     (task_dir / "sync.json").write_text(json.dumps({"marks": sync_marks}))
 
     steps, stats = convert(task_dir)
@@ -315,6 +314,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--only", help="single task id (smoke test)")
+    ap.add_argument("--tasks-meta", help="override tasks_meta path")
     ap.add_argument("--max-steps", type=int,
                     help="override max_steps (short verification runs)")
     ap.add_argument("--dry-run", action="store_true",
@@ -322,6 +322,9 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.tasks_meta:
+        cfg["tasks_meta"] = args.tasks_meta
+        cfg["tasks"] = []
     if args.max_steps:
         cfg["max_steps"] = args.max_steps
     # non-secret env (WEBSITE_HOST_SUFFIX, OSWORLD_FILE_BASE_URL, ...) must be

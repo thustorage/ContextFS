@@ -130,7 +130,8 @@ python3 benchmarks/osworld-gen/osw_trace_to_replay.py out/<run>/raw/<task_id> ou
 | `sleep_after_execution` | pause after each action, upstream default behavior |
 | `record_reads` | record fanotify read events (default true) |
 | `trace_include` / `trace_exclude` | guest path prefixes for write shadowing / extra exclusions |
-| `shadow_max_bytes` | max file size snapshotted into the shadow store |
+| `shadow_max_bytes` | max size of a single file snapshotted into the shadow store |
+| `shadow_budget_bytes` | total shadow-store budget (default 2 GiB); beyond it writes are recorded with size+sha256 but no content |
 | `osworld_repo` | path to the OSWorld-V2 clone (default `../OSWorld-V2`) |
 | `tmp_root` / `min_free_gb` | host temp root (never `/tmp`) and disk guard |
 | `client_password` | guest sudo password (stock OSWorld image: `osworld-public-evaluation`) |

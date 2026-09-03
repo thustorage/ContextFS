@@ -53,7 +53,8 @@ def wait_ready(controller, timeout_s=180):
 
 
 def install_tracer(controller, password="", include=None, exclude=None,
-                   shadow_max_bytes=None, record_reads=True):
+                   shadow_max_bytes=None, record_reads=True,
+                   shadow_budget_bytes=None):
     """Upload guest/ into the VM and (re)run install.sh. Always re-installs:
     cheap (~2s) and guarantees the guest runs the current tracer code even if
     the VM was not reverted to the snapshot between tasks."""
@@ -64,6 +65,8 @@ def install_tracer(controller, password="", include=None, exclude=None,
         args += ["--exclude", p]
     if shadow_max_bytes:
         args += ["--shadow-max-bytes", str(shadow_max_bytes)]
+    if shadow_budget_bytes:
+        args += ["--shadow-budget-bytes", str(shadow_budget_bytes)]
     if not record_reads:
         args += ["--no-reads"]
     argstr = " ".join(f"'{a}'" for a in args)
@@ -109,14 +112,31 @@ def clear_trace(controller, password=""):
 
 
 def fetch_trace(controller, dest_dir, password=""):
-    """Stop-gap: tar /var/log/oswtrace out of the guest into dest_dir."""
+    """Pull /var/log/oswtrace out of the guest into dest_dir/trace/.
+
+    events.jsonl is fetched directly (small, critical). The shadow store can
+    be GBs after package installs, so it is tarred WITHOUT gzip (gzip CPU was
+    killing the guest agent) and fetched separately; shadow failure degrades
+    write steps to content_ref=null instead of losing the whole trajectory.
+    """
     dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    _run(controller, _sudo(
-        f"tar czf {TARBALL} -C /var/log oswtrace && chmod 644 {TARBALL}",
-        password), timeout=600)
-    data = controller.get_file(TARBALL)
+    trace_dir = dest_dir / "trace"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    _run(controller, _sudo("chmod -R a+r /var/log/oswtrace", password))
+
+    data = controller.get_file("/var/log/oswtrace/events.jsonl")
     if data is None:
-        raise RuntimeError("failed to download trace tarball from guest")
-    (dest_dir / "oswtrace.tar.gz").write_bytes(data)
-    return dest_dir / "oswtrace.tar.gz"
+        raise RuntimeError("failed to download events.jsonl from guest")
+    (trace_dir / "events.jsonl").write_bytes(data)
+
+    try:
+        _run(controller, _sudo(
+            "tar cf /tmp/oswtrace-shadow.tar -C /var/log/oswtrace shadow && "
+            "chmod 644 /tmp/oswtrace-shadow.tar", password), timeout=1800)
+        blob = controller.get_file("/tmp/oswtrace-shadow.tar")
+        if blob is None:
+            raise RuntimeError("shadow tarball download returned None")
+        (dest_dir / "oswtrace-shadow.tar").write_bytes(blob)
+    except Exception as e:
+        print(f"[trace_remote] WARNING: shadow fetch failed: {e}")
+    return trace_dir

@@ -19,21 +19,27 @@ chmod 0777 /var/log/oswtrace /var/log/oswtrace/shadow
 
 # bash hook: covers interactive shells (the terminal-typed commands that make
 # up most OSWorld agent exec activity). auditd covers the rest when present.
+# /etc/profile.d alone only reaches LOGIN shells; gnome-terminal spawns
+# non-login interactive bash, so source it from /etc/bash.bashrc too.
 cat > /etc/profile.d/osw-trace.sh <<'HOOK'
 osw_trace_hook() {
-  local c b cb
+  local c b cb d
+  d="${OSW_TRACE_DIR:-/var/log/oswtrace}"
   c=$(HISTTIMEFORMAT= history 1 | sed 's/^ *[0-9]* *//')
   if [ -n "$c" ] && [ "$c" != "${OSW_TRACE_LAST_CMD:-}" ]; then
     OSW_TRACE_LAST_CMD="$c"
     b=$(printf '%s' "$c" | base64 -w0)
     cb=$(printf '%s' "$PWD" | base64 -w0)
     printf '{"ts": %s, "kind": "exec", "source": "bash", "pid": %s, "comm": "bash", "command_b64": "%s", "cwd_b64": "%s"}\n' \
-      "$(date +%s.%N)" "$$" "$b" "$cb" >> /var/log/oswtrace/events.jsonl 2>/dev/null || true
+      "$(date +%s.%N)" "$$" "$b" "$cb" >> "$d/events.jsonl" 2>/dev/null || true
   fi
 }
 PROMPT_COMMAND="osw_trace_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 HOOK
 chmod 0644 /etc/profile.d/osw-trace.sh
+if ! grep -q "osw-trace.sh" /etc/bash.bashrc 2>/dev/null; then
+  echo '[ -f /etc/profile.d/osw-trace.sh ] && . /etc/profile.d/osw-trace.sh' >> /etc/bash.bashrc
+fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   cat > /etc/systemd/system/osw-trace.service <<'UNIT'

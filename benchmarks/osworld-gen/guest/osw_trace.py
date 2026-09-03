@@ -80,6 +80,7 @@ DEFAULT_EXCLUDE = [
     "/var/log/oswtrace",
 ]
 DEFAULT_SHADOW_MAX = 16 * 1024 * 1024
+DEFAULT_SHADOW_BUDGET = 2 * 1024 * 1024 * 1024  # total shadow bytes
 # subtree ignores: no events at all for these (kernel-side)
 KERNEL_IGNORE = ["/proc", "/sys", "/dev", "/run", "/var/log/oswtrace"]
 
@@ -89,6 +90,8 @@ _running = True
 _lock = threading.Lock()
 _agg = {}  # (kind, pid, comm, path) -> [count, first_ts]
 _path_seq = {}  # path -> last shadow seq
+_shadow_bytes = 0  # total bytes in the shadow store
+_pressure = 0  # consecutive full-buffer reads; drop read events when high
 
 
 def log(msg):
@@ -136,8 +139,9 @@ def excluded(path, excludes):
     return False
 
 
-def shadow_write(fd, pid, comm, path, shadow_max):
+def shadow_write(fd, pid, comm, path, shadow_max, shadow_budget):
     """Snapshot the just-closed file's content from the event fd."""
+    global _shadow_bytes
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -145,7 +149,7 @@ def shadow_write(fd, pid, comm, path, shadow_max):
         size = st.st_size
         ev = {"ts": now(), "kind": "write", "pid": pid, "comm": comm,
               "path": path, "size": size}
-        if size <= shadow_max:
+        if size <= shadow_max and _shadow_bytes + size <= shadow_budget:
             key = hashlib.sha1(path.encode()).hexdigest()[:16]
             seq = _path_seq.get(path, 0) + 1
             _path_seq[path] = seq
@@ -163,6 +167,7 @@ def shadow_write(fd, pid, comm, path, shadow_max):
                     remaining -= len(chunk)
                     h.update(chunk)
                     out.write(chunk)
+            _shadow_bytes += size
             ev["shadow"] = f"{key}/{seq}"
             ev["sha256"] = h.hexdigest()
         append_event(ev)
@@ -178,7 +183,9 @@ def read_comm(pid):
         return "?"
 
 
-def fanotify_loop(includes, excludes, shadow_max, flush_interval, record_reads=True):
+def fanotify_loop(includes, excludes, shadow_max, flush_interval, record_reads=True,
+                  shadow_budget=DEFAULT_SHADOW_BUDGET):
+    global _pressure
     libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     fa_fd = libc.fanotify_init(FAN_CLOEXEC, O_RDONLY | O_LARGEFILE | O_CLOEXEC)
     if fa_fd < 0:
@@ -203,6 +210,14 @@ def fanotify_loop(includes, excludes, shadow_max, flush_interval, record_reads=T
                 data = os.read(fa_fd, buf)
             except OSError:
                 data = b""
+            # pressure guard: a repeatedly full buffer means events are
+            # arriving faster than we can process (package installs); shed
+            # read events and keep only write shadowing until it quiets
+            if len(data) >= buf:
+                _pressure += 1
+            elif len(data) < buf // 2:
+                _pressure = 0
+            shed_reads = _pressure >= 3
             off = 0
             while off + META.size <= len(data):
                 event_len, _vers, _res, _mlen, mask, fd, pid = META.unpack_from(data, off)
@@ -218,11 +233,12 @@ def fanotify_loop(includes, excludes, shadow_max, flush_interval, record_reads=T
                             if not excluded(path, excludes) and any(
                                     path == inc or path.startswith(inc.rstrip("/") + "/")
                                     for inc in includes):
-                                shadow_write(fd, pid, read_comm(pid), path, shadow_max)
+                                shadow_write(fd, pid, read_comm(pid), path,
+                                             shadow_max, shadow_budget)
                         elif mask & (FAN_ACCESS | FAN_MODIFY):
                             if not excluded(path, excludes):
                                 if mask & FAN_ACCESS:
-                                    if record_reads:
+                                    if record_reads and not shed_reads:
                                         aggregate("read", pid, read_comm(pid), path)
                                 else:
                                     aggregate("modify", pid, read_comm(pid), path)
@@ -316,6 +332,7 @@ def cmd_run(argv):
     includes = list(DEFAULT_INCLUDE)
     excludes = list(DEFAULT_EXCLUDE)
     shadow_max = DEFAULT_SHADOW_MAX
+    shadow_budget = DEFAULT_SHADOW_BUDGET
     flush_interval = 1.0
     record_reads = True
     i = 0
@@ -326,6 +343,8 @@ def cmd_run(argv):
             excludes.append(argv[i + 1]); i += 2
         elif argv[i] == "--shadow-max-bytes":
             shadow_max = int(argv[i + 1]); i += 2
+        elif argv[i] == "--shadow-budget-bytes":
+            shadow_budget = int(argv[i + 1]); i += 2
         elif argv[i] == "--flush-interval":
             flush_interval = float(argv[i + 1]); i += 2
         elif argv[i] == "--no-reads":
@@ -363,7 +382,7 @@ def cmd_run(argv):
         log("exec capture: bash hook only (no auditd)")
     try:
         fanotify_loop(includes, excludes, shadow_max, flush_interval,
-                      record_reads)
+                      record_reads, shadow_budget)
     finally:
         if use_audit:
             audit_del_rules()

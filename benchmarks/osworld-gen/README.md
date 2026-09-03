@@ -30,7 +30,10 @@ Per task (`generate.py`):
      where OSWorld agents type most shell commands
 3. Runs the agent loop (`mm_agents.PromptAgent`, external LLM API configured
    in `gen-config.json`), recording per step: think latency (predict wall
-   time), the GUI action dict, action wall time, reward/done.
+   time), the GUI action dict, action wall time, reward/done, and the step
+   screenshot (`raw/<task>/step_*.png` + `screenshot_sha256` in traj.jsonl —
+   used for replay-time divergence detection and debugging, not by replay
+   itself).
 4. Phase marks (`agent_start`, `eval_start`) are written into the trace so
    the converter can split setup/agent/eval effects and align guest/host
    clocks.

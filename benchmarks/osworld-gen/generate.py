@@ -19,6 +19,7 @@ Run:
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -163,6 +164,15 @@ def build_env_and_agent(cfg, osworld_repo):
     return env, agent
 
 
+def _save_screenshot(task_dir, name, obs):
+    """Persist a step screenshot; returns (filename, sha256) or (None, None)."""
+    data = (obs or {}).get("screenshot")
+    if not data:
+        return None, None
+    (task_dir / name).write_bytes(data)
+    return name, hashlib.sha256(data).hexdigest()
+
+
 def run_task(cfg, env, agent, domain, task_id, example, run_dir):
     """One task: trace + agent loop + evaluate + convert."""
     task_dir = run_dir / "raw" / task_id
@@ -191,6 +201,7 @@ def run_task(cfg, env, agent, domain, task_id, example, run_dir):
     log(f"[{task_id}] waiting {cfg['ready_wait_s']}s for the desktop to settle")
     time.sleep(cfg["ready_wait_s"])
     obs = env._get_obs()
+    _save_screenshot(task_dir, "step_0_initial.png", obs)
     sync_marks.append({"label": "agent_start",
                        "host_ts": trace_remote.mark(controller, "agent_start")})
 
@@ -215,6 +226,8 @@ def run_task(cfg, env, agent, domain, task_id, example, run_dir):
                 obs, reward, done, info = env.step(
                     action, pause=cfg["sleep_after_execution"])
                 act_s = time.monotonic() - t_act
+                shot_name = f"step_{step_idx + 1:04d}_{j}.png"
+                shot_file, shot_sha = _save_screenshot(task_dir, shot_name, obs)
                 traj.write(json.dumps({
                     "step_num": step_idx + 1,
                     "action_timestamp": datetime.datetime.now().strftime(
@@ -225,6 +238,8 @@ def run_task(cfg, env, agent, domain, task_id, example, run_dir):
                     "reward": reward,
                     "done": done,
                     "info": info,
+                    "screenshot_file": shot_file,
+                    "screenshot_sha256": shot_sha,
                     "think_s": round(think_s, 3) if j == 0 else None,
                     "act_s": round(act_s, 3),
                 }, ensure_ascii=False) + "\n")
@@ -300,11 +315,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--only", help="single task id (smoke test)")
+    ap.add_argument("--max-steps", type=int,
+                    help="override max_steps (short verification runs)")
     ap.add_argument("--dry-run", action="store_true",
                     help="list tasks, check config/disk; no VM, no API calls")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.max_steps:
+        cfg["max_steps"] = args.max_steps
     # non-secret env (WEBSITE_HOST_SUFFIX, OSWORLD_FILE_BASE_URL, ...) must be
     # set before task classes are imported — website.py reads them at import
     for k, v in (cfg.get("extra_env") or {}).items():

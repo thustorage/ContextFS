@@ -212,9 +212,12 @@ def convert(task_dir):
             stats["n_think"] += 1
             stats["think_seconds_total"] += rec["think_s"]
         if rec.get("action") not in (None, ""):
-            steps.append({"kind": "gui", "action": rec["action"],
-                          "orig_duration_s": rec.get("act_s"),
-                          "step": rec.get("step_num")})
+            gui = {"kind": "gui", "action": rec["action"],
+                   "orig_duration_s": rec.get("act_s"),
+                   "step": rec.get("step_num")}
+            if rec.get("screenshot_sha256"):
+                gui["screenshot_sha256"] = rec["screenshot_sha256"]
+            steps.append(gui)
             stats["n_gui"] += 1
         steps.extend(bucket(prev, hi))
         prev = hi

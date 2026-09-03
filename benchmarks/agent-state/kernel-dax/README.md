@@ -134,7 +134,11 @@ reclaim stage markers. The build script REVERTS the probe patch on exit so
 the shared tree stays at the compound stack; a non-probe build fails loudly
 if the probe patch is left applied. The harness consumes the stream:
 `wait_done` in `adapters_fc.py` fails a cell in seconds on ≥2 `daxprobe[`
-lines or any khungtaskd line and archives `run/wedge-evidence.txt` (§4cm).
+lines or any khungtaskd line and archives `run/wedge-evidence.txt` (§4cm),
+and `_scan_fork_children` does the same for fork children (§4cs). Probe v5
+adds the ratelimited `daxprobe[skip]` skip-busy report and the (inert in
+our guests) `daxprobe[umount]` end-of-life dump; both sites are evidence,
+excluded from the wedge count (§4cs).
 
     PROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh

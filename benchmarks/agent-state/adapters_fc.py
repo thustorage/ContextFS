@@ -300,9 +300,50 @@ def _wedge_lines(text, off):
     if end < 0:
         return off, [], []
     chunk = text[off:end]
-    dax = [l for l in chunk.splitlines() if "daxprobe[" in l]
+    dax = [l for l in chunk.splitlines()
+           if "daxprobe[" in l
+           and "daxprobe[umount]" not in l
+           and "daxprobe[skip]" not in l]
     hung = [l for l in chunk.splitlines() if "blocked for more than" in l]
     return end + 1, dax, hung
+
+
+def _scan_fork_children(children, label, run_dir, texts=None):
+    """p107: fork children ride the wedge self-report too (the §4cm blind
+    spot — wait_done sees only the active lineage's shared guest.log; a
+    wedged child used to ride the 600 s fork deadline). Scans each live
+    child's dir-local guest.log (offset/counter state rides the child
+    dict); on the sustained signature marks the child wedged and archives
+    run/wedge-evidence-<label>-c<i>.txt. `texts`: optional per-child
+    pre-read log text (the awaited child's read is reused). Returns the
+    newly wedged children."""
+    wedged = []
+    for s in children:
+        if s.get("done_seen") or s.get("wedged"):
+            continue
+        text = (texts or {}).get(s["idx"])
+        if text is None:
+            try:
+                text = (s["dir"] / "guest.log").read_text(errors="replace")
+            except FileNotFoundError:
+                text = ""
+        s["_woff"], d, h = _wedge_lines(text, s.get("_woff", 0))
+        if d or h:
+            s["dax_hits"] = s.get("dax_hits", []) + d
+            s["hung_hits"] = s.get("hung_hits", []) + h
+        if len(s.get("dax_hits", [])) >= _WEDGE_DAXPROBE_MIN \
+                or s.get("hung_hits"):
+            s["wedged"] = True
+            try:
+                (run_dir / "run"
+                 / f"wedge-evidence-{label}-c{s['idx']}.txt").write_text(
+                    "daxprobe lines:\n" + "\n".join(s["dax_hits"])
+                    + "\nhung-task lines:\n" + "\n".join(s["hung_hits"])
+                    + "\n\nguest.log tail:\n" + text[-4000:])
+            except OSError:
+                pass
+            wedged.append(s)
+    return wedged
 
 
 class FcAgentvfsAdapter:
@@ -3134,7 +3175,15 @@ class FcAgentvfsAdapter:
                         text = (c["dir"] / "guest.log").read_text(errors="replace")
                     except FileNotFoundError:
                         text = ""
+                    # p107: fork children ride the wedge self-report — a
+                    # wedged child fails the verb in seconds with the
+                    # evidence archived, not the 600 s deadline
+                    _scan_fork_children(children, label, self.run_dir,
+                                        {c["idx"]: text})
+                    if c.get("wedged"):
+                        break
                     if "ASRUN_DONE" in text or "CHILD_DONE" in text:
+                        c["done_seen"] = True
                         break
                     time.sleep(0.5)
                 done_at = time.perf_counter()
@@ -3164,6 +3213,7 @@ class FcAgentvfsAdapter:
                     "store_bytes": store_bytes,
                     "served_bytes": served,
                     "done": "ASRUN_DONE" in text or "CHILD_DONE" in text,
+                    "wedged": bool(c.get("wedged")),
                 })
         finally:
             for c in children:

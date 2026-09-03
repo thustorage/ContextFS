@@ -20,7 +20,7 @@
  	/* Wait queue for a dax range to become free */
  	wait_queue_head_t range_waitq;
  
-@@ -92,6 +97,115 @@
+@@ -92,6 +97,127 @@
  	unsigned long nr_ranges;
  };
  
@@ -35,6 +35,7 @@
 +static struct address_space *daxprobe_stage_mapping;
 +static unsigned long daxprobe_stage_end_idx;
 +static unsigned long daxprobe_wdog_last_passes;
++static unsigned long daxprobe_wdog_last_skip;
 +
 +static void daxprobe_state(struct fuse_conn_dax *fcd, const char *site)
 +{
@@ -112,6 +113,17 @@
 +						 daxprobe_wdog);
 +	int stage = daxprobe_stage;
 +
++	/* p98 v5b: skip-busy report — a ratelimited line whenever the
++	 * nowait skip counter moves (the post-fix visibility of the busy
++	 * condition; excluded from the harness's wedge count). */
++	if (daxprobe_skip_busy != daxprobe_wdog_last_skip) {
++		daxprobe_wdog_last_skip = daxprobe_skip_busy;
++		pr_info("daxprobe[skip]: skip_busy=%lu free=%ld busy=%lu passes=%lu rm_sent=%lu rm_done=%lu\n",
++			daxprobe_skip_busy, fcd->nr_free_ranges,
++			fcd->nr_busy_ranges, daxprobe_passes,
++			daxprobe_rm_sent, daxprobe_rm_done);
++	}
++
 +	if (stage != 0 && stage == daxprobe_wdog_last_stage &&
 +	    daxprobe_passes == daxprobe_wdog_last_passes &&
 +	    !(fcd->nr_free_ranges > 0)) {
@@ -136,7 +148,7 @@
  static inline struct fuse_dax_mapping *
  node_to_dmap(struct interval_tree_node *node)
  {
-@@ -306,6 +420,8 @@
+@@ -306,6 +432,8 @@
  		dmap_reinit_add_to_free_pool(fcd, dmap);
  	}
  	spin_unlock(&fcd->lock);
@@ -145,7 +157,7 @@
  	kfree(rm);
  }
  
-@@ -370,6 +486,8 @@
+@@ -370,6 +498,8 @@
  		rm->args.nocreds = true;
  		rm->args.end = fuse_dax_rm_end;
  
@@ -154,7 +166,7 @@
  		ret = fuse_simple_background(fm, &rm->args, GFP_NOFS);
  		if (ret)
  			fuse_dax_rm_end(fm, &rm->args, ret);
-@@ -840,8 +958,12 @@
+@@ -840,8 +970,12 @@
  	if (write)
  		sb_start_pagefault(sb);
  retry:
@@ -168,7 +180,7 @@
  
  	/*
  	 * We need to serialize against not only truncate but also against
-@@ -937,9 +1059,13 @@
+@@ -937,9 +1071,13 @@
  	 * igrab() was done to make sure inode won't go under us, and this
  	 * further avoids the race with evict().
  	 */
@@ -183,7 +195,7 @@
  
  	/* Remove dax mapping from inode interval tree now */
  	interval_tree_remove(&dmap->itn, &fi->dax->tree);
-@@ -949,7 +1075,9 @@
+@@ -949,7 +1087,9 @@
  	 * and worker thread is trying to reclaim memory in parallel.  Don't
  	 * warn in that case.
  	 */
@@ -193,7 +205,7 @@
  	if (ret && ret != -ENOTCONN) {
  		pr_warn("Failed to remove mapping. offset=0x%llx len=0x%llx ret=%d\n",
  			dmap->window_offset, dmap->length, ret);
-@@ -1099,10 +1227,13 @@
+@@ -1099,10 +1239,13 @@
  		 * free up a range and wake us up.
  		 */
  		if (!fi->dax->nr && !(fcd->nr_free_ranges > 0)) {
@@ -207,7 +219,7 @@
  		}
  	}
  }
-@@ -1157,6 +1288,11 @@
+@@ -1157,6 +1300,11 @@
  	loff_t dmap_end = (dmap_start + FUSE_DAX_SZ) - 1;
  
  	filemap_invalidate_lock(inode->i_mapping);
@@ -219,7 +231,7 @@
  	/*
  	 * Worker-only context (sole caller: try_to_free_dmap_chunks): never
  	 * block on a busy layout. A range whose pages stay pinned (or just
-@@ -1169,6 +1305,8 @@
+@@ -1169,6 +1317,8 @@
  	 * The evict/truncate path keeps the waiting fuse_dax_break_layouts.
  	 */
  	ret = dax_break_layout(inode, dmap_start, dmap_end, NULL);
@@ -228,7 +240,7 @@
  	if (ret) {
  		pr_debug("virtio_fs: dax_break_layout() failed. err=%d\n",
  			 ret);
-@@ -1177,7 +1315,9 @@
+@@ -1177,7 +1327,9 @@
  
  	down_write(&fi->dax->sem);
  	ret = lookup_and_reclaim_dmap_locked(fcd, inode, start_idx);
@@ -238,7 +250,7 @@
  out_mmap_sem:
  	filemap_invalidate_unlock(inode->i_mapping);
  	return ret;
-@@ -1207,9 +1347,15 @@
+@@ -1207,9 +1359,15 @@
  
  		list_for_each_entry_safe(pos, temp, &fcd->busy_ranges,
  						busy_list) {
@@ -255,7 +267,7 @@
  
  			inode = igrab(pos->inode);
  			/*
-@@ -1217,8 +1363,10 @@
+@@ -1217,8 +1375,10 @@
  			 * up all the ranges anyway, continue to
  			 * next range.
  			 */
@@ -267,7 +279,7 @@
  			/*
  			 * Take this element off list and add it tail. If
  			 * this element can't be freed, it will help with
-@@ -1241,6 +1389,7 @@
+@@ -1241,6 +1401,7 @@
  		 * rotation without a single free ends the pass; the worker
  		 * backs off on it. */
  		if (ret == -ERESTARTSYS) {
@@ -275,7 +287,7 @@
  			if (++skipped >= busy_snapshot)
  				return nr_freed;
  			continue;
-@@ -1257,7 +1406,14 @@
+@@ -1257,7 +1418,14 @@
  	int ret;
  	struct fuse_conn_dax *fcd = container_of(work, struct fuse_conn_dax,
  						 free_work.work);
@@ -290,7 +302,7 @@
  	if (ret < 0) {
  		pr_debug("fuse: try_to_free_dmap_chunks() failed with err=%d\n",
  			 ret);
-@@ -1303,6 +1459,8 @@
+@@ -1303,6 +1471,8 @@
  	INIT_LIST_HEAD(&fcd->free_ranges);
  	INIT_LIST_HEAD(&fcd->busy_ranges);
  	INIT_DELAYED_WORK(&fcd->free_work, fuse_dax_free_mem_worker);
@@ -299,12 +311,21 @@
  
  	id = dax_read_lock();
  	nr_pages = dax_direct_access(fcd->dev, 0, PHYS_PFN(dax_size),
-@@ -1446,8 +1604,10 @@
+@@ -1446,8 +1616,19 @@
  {
  	struct fuse_conn_dax *fcd = fc->dax;
  
 -	if (fcd)
 +	if (fcd) {
++		/* p98 v5: end-of-life counters dump (the cell's final reading —
++		 * skip_busy rides it; lands in the archived guest.log at
++		 * shutdown; the harness's wedge scan excludes this site). */
++		pr_info("daxprobe[umount]: free=%ld busy=%lu nr=%lu inflight_rm=%lu rm_sent=%lu rm_done=%lu passes=%lu skip_ref=%lu skip_igrab=%lu maxref=%d waits=%lu wakes=%lu stage=%d idx=%lu skip_busy=%lu\n",
++			fcd->nr_free_ranges, fcd->nr_busy_ranges, fcd->nr_ranges,
++			daxprobe_inflight_rm, daxprobe_rm_sent, daxprobe_rm_done,
++			daxprobe_passes, daxprobe_skip_refcnt, daxprobe_skip_igrab,
++			daxprobe_maxref, daxprobe_waits, daxprobe_wakes,
++			daxprobe_stage, daxprobe_stage_idx, daxprobe_skip_busy);
  		cancel_delayed_work_sync(&fcd->free_work);
 +		cancel_delayed_work_sync(&fcd->daxprobe_wdog);
 +	}

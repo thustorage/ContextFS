@@ -1,0 +1,48 @@
+{
+  "_comment": "Copy to gen-config.json and fill in api_key. gen-config.json is gitignored. NOTE: plain deepseek-v4-flash is TEXT-ONLY; OSWorld screenshot observation requires the vision variant deepseek-v4-flash-vision-exp (same price, images auto-resized to <=384 tokens).",
+
+  "provider": "openai",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-v4-flash-vision-exp",
+  "api_key": "REPLACE_WITH_API_KEY",
+  "api_key_env": "",
+  "extra_env": {},
+  "extra_body": {},
+
+  "temperature": 0.5,
+  "top_p": 0.9,
+  "max_tokens": 16384,
+  "max_trajectory_length": 3,
+  "action_space": "pyautogui",
+  "observation_type": "screenshot",
+
+  "vm_provider": "docker",
+  "path_to_vm": "",
+  "snapshot_name": "init_state",
+  "headless": true,
+  "screen_width": 1920,
+  "screen_height": 1080,
+  "client_password": "osworld-public-evaluation",
+  "os_type": "Ubuntu",
+
+  "test_config_base_dir": "evaluation_examples",
+  "eval_version": "v2",
+  "tasks": [],
+  "tasks_meta": "",
+
+  "max_steps": 150,
+  "max_minutes_per_task": 60,
+  "sleep_after_execution": 1.0,
+  "ready_wait_s": 60,
+
+  "record_reads": true,
+  "trace_include": ["/home/user", "/root"],
+  "trace_exclude": [],
+  "shadow_max_bytes": 16777216,
+
+  "osworld_repo": "../OSWorld-V2",
+  "tmp_root": "/mnt/disk/tmp/oswgen",
+  "min_free_gb": 20,
+  "workdir": "out",
+  "run_id": ""
+}

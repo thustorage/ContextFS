@@ -1516,14 +1516,21 @@ def main():
     # checkpoint, so memory snapshots carry it into restores and forks.
     # check=False: a mirror miss degrades to the trajectory's own mechanics.
     pip = str(Path(conda_env) / "pip")
-    inst = subprocess.run(
-        [pip, "install", "--no-cache-dir", "-q", "pytest-httpbin", "httpbin"],
-        env=env, check=False, capture_output=True, text=True)
-    print(f"pytest-httpbin staging rc={inst.returncode}: "
-          f"{(inst.stdout + inst.stderr).strip()[-120:]}", flush=True)
+    try:
+        inst = subprocess.run(
+            [pip, "install", "--no-cache-dir", "-q", "pytest-httpbin", "httpbin"],
+            env=env, check=False, capture_output=True, text=True)
+    except OSError as e:
+        # non-SWE-bench guests (e.g. OSWorld desktop) have no such pip;
+        # staging is a no-op there
+        inst = None
+        print(f"pytest-httpbin staging skipped: {e}", flush=True)
+    if inst is not None:
+        print(f"pytest-httpbin staging rc={inst.returncode}: "
+              f"{(inst.stdout + inst.stderr).strip()[-120:]}", flush=True)
 
     httpbin_proc = None
-    if inst.returncode == 0:
+    if inst is not None and inst.returncode == 0:
         httpbin_proc = subprocess.Popen(
             [str(Path(conda_env) / "python"), "-m", "httpbin.core",
              "--host", "127.0.0.1", "--port", "8765"],

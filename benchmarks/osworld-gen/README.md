@@ -136,6 +136,26 @@ python3 benchmarks/osworld-gen/osw_trace_to_replay.py out/<run>/raw/<task_id> ou
 | `tmp_root` / `min_free_gb` | host temp root (never `/tmp`) and disk guard |
 | `client_password` | guest sudo password (stock OSWorld image: `osworld-public-evaluation`) |
 
+## Replay validation (null arm)
+
+`replay_check.py` replays a frozen trajectory inside the OSWorld docker VM
+with no state capture — validates that the extended replay_driver kinds
+(marker/gui/read/write/edit-unified_diff) drive a real desktop to completion
+before FC adapter work:
+
+```bash
+~/.venvs/osworld-gen/bin/python benchmarks/osworld-gen/replay_check.py \
+    --config benchmarks/osworld-gen/gen-config.json --task 001 \
+    --think-cap 0 --gui-mode exec [--verify] [--max-steps N]
+```
+
+Reported so far (docker provider, think-cap 0): task 001 — 49,859 steps in
+~7 min, gui 149/149 rc=0, reads 99.7% present; task 012 — gui 120/150,
+exec 2/3 (`sudo vim` is interactive — expected fail), reads 99.8% present;
+edit failures concentrate on Thunderbird-internal state files (app rewrites
+them nondeterministically). `--verify` uploads recorded screenshots and logs
+GUI-VERIFY mean-abs-pixel-diff per gui step.
+
 ## Known limitations (spike scope)
 
 - fanotify marks the whole mount; path filtering is userspace, so heavy

@@ -106,6 +106,15 @@ def _exec_command(ev):
     return ev.get("comm", "?")
 
 
+def _exec_step(ev):
+    st = {"kind": "exec", "command": _exec_command(ev),
+          "pid": ev.get("pid"), "comm": ev.get("comm", "?"),
+          "_ts": ev.get("ts", 0)}
+    if ev.get("cwd_b64"):
+        st["cwd"] = base64.b64decode(ev["cwd_b64"]).decode("utf-8", "replace")
+    return st
+
+
 def _effect_steps(events, shadow_dir, stats):
     """Convert guest events into ordered effect steps. Every returned step
     carries "_ts" (guest clock) for the caller's bucket assignment."""
@@ -114,9 +123,7 @@ def _effect_steps(events, shadow_dir, stats):
     for ev in sorted(events, key=lambda e: e.get("ts", 0)):
         kind = ev.get("kind")
         if kind == "exec":
-            steps.append({"kind": "exec", "command": _exec_command(ev),
-                          "pid": ev.get("pid"), "comm": ev.get("comm", "?"),
-                          "_ts": ev.get("ts", 0)})
+            steps.append(_exec_step(ev))
             stats["n_exec"] += 1
         elif kind == "read":
             steps.append({"kind": "read", "path": ev["path"],

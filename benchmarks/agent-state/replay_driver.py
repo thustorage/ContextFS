@@ -46,6 +46,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -56,9 +57,53 @@ import urllib.request
 from pathlib import Path
 
 
+def apply_unified_diff(text, diff):
+    """Apply a unified diff to text. Exact hunk placement at the stated line
+    numbers, with a small search window for drift (GUI-origin diffs apply to
+    quasi-deterministic state). Raises ValueError when a hunk cannot apply."""
+    lines = text.splitlines(keepends=True)
+    # difflib-generated lines lack trailing newlines when the source file
+    # had none; keepends keep the patch faithful
+    hunks = []
+    cur = None
+    for raw in diff.splitlines():
+        if raw.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw)
+            if not m:
+                raise ValueError(f"bad hunk header: {raw}")
+            cur = {"old_start": int(m.group(1)), "lines": []}
+            hunks.append(cur)
+        elif cur is not None and raw[:1] in (" ", "-", "+"):
+            cur["lines"].append(raw)
+    out = []
+    src = 0  # 0-based cursor into lines
+    for h in hunks:
+        want = [l[1:] for l in h["lines"] if l[0] in (" ", "-")]
+        at = h["old_start"] - 1
+        found = None
+        for cand in range(max(0, at - 20), min(len(lines), at + 21)):
+            if [l.rstrip("\n") for l in lines[cand:cand + len(want)]] == want:
+                found = cand
+                break
+        if found is None:
+            raise ValueError(f"hunk at -{h['old_start']} does not apply")
+        out.extend(lines[src:found])
+        for l in h["lines"]:
+            if l[0] == " ":
+                out.append(lines[found]); found += 1
+            elif l[0] == "-":
+                found += 1
+            else:
+                out.append(l[1:] if l[1:].endswith("\n") else l[1:] + "\n")
+        src = found
+    out.extend(lines[src:])
+    return "".join(out)
+
+
 class Driver:
     def __init__(self, steps, workspace, run_dir, think_cap, exec_env,
-                 transport="file"):
+                 transport="file", gui_mode="auto", gui_verify_dir=None,
+                 gui_timeout=60):
         self.steps = steps
         self.pc = 0
         self.workspace = workspace
@@ -66,6 +111,14 @@ class Driver:
         self.think_cap = think_cap
         self.exec_env = exec_env
         self.transport = transport
+        # osworld-gen trajectory kinds (marker/gui/read) — Phase OSW:
+        # gui_mode: exec (run pyautogui code in-guest), skip (log only),
+        # auto (exec iff a display + pyautogui are reachable)
+        self.gui_mode = gui_mode
+        self.gui_verify_dir = Path(gui_verify_dir) if gui_verify_dir else None
+        self.gui_timeout = gui_timeout
+        self.phase = None
+        self._gui_usable = None
         # Phase 16 census step markers (armed via guest-init.sh's
         # AGENTVFS_CENSUS=1; no-op otherwise — non-census arms unchanged)
         self.census_markers = os.environ.get("AGENTVFS_CENSUS") == "1"
@@ -812,7 +865,7 @@ class Driver:
     def step_exec(self, s):
         r = subprocess.run(
             ["bash", "-c", s["command"]],
-            cwd=self.workspace,
+            cwd=s.get("cwd") or self.workspace,
             env=self.exec_env,
             # captured (was DEVNULL) into run/exec.log for rc forensics
             stdout=subprocess.PIPE,
@@ -825,14 +878,33 @@ class Driver:
         p = Path(s["path"])
         if not p.is_absolute():
             p = Path(self.workspace) / p
+        if "content" not in s and "content_b64" not in s:
+            # osworld-gen: over-budget write, content not captured
+            print(f"write: {p}: content_ref null (not captured), skipping",
+                  file=sys.stderr)
+            return 0
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(s["content"])
+        if "content_b64" in s:
+            p.write_bytes(base64.b64decode(s["content_b64"]))
+        else:
+            p.write_text(s["content"])
         return 0
 
     def step_edit(self, s):
         p = Path(s["path"])
         if not p.is_absolute():
             p = Path(self.workspace) / p
+        if "unified_diff" in s:
+            # osworld-gen edits: GUI-origin file changes as unified diffs
+            old = p.read_bytes()
+            text = old.decode("utf-8", "surrogateescape")
+            try:
+                new = apply_unified_diff(text, s["unified_diff"])
+            except ValueError as e:
+                print(f"edit: unified_diff failed on {p}: {e}", file=sys.stderr)
+                return 1
+            p.write_bytes(new.encode("utf-8", "surrogateescape"))
+            return 0
         text = p.read_text()
         for e in s["edits"]:
             old, new = e["oldText"], e["newText"]
@@ -843,6 +915,105 @@ class Driver:
                 return 1
             text = text.replace(old, new, 1)
         p.write_text(text)
+        return 0
+
+    # --------------------------------------- osworld-gen step kinds (Phase OSW)
+    def step_marker(self, s):
+        self.phase = s["phase"]
+        print(f"PHASE {s['phase']}", file=sys.stderr)
+        return 0
+
+    def _gui_check(self):
+        """auto mode: exec gui steps iff a display + pyautogui are usable."""
+        if self._gui_usable is not None:
+            return self._gui_usable
+        if self.gui_mode == "skip":
+            self._gui_usable = False
+            return False
+        env = self._gui_env()
+        try:
+            r = subprocess.run(["python3", "-c", "import pyautogui"],
+                               env=env, capture_output=True, timeout=20)
+            self._gui_usable = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            self._gui_usable = False
+        print(f"gui steps: {'exec' if self._gui_usable else 'skip'}",
+              file=sys.stderr)
+        return self._gui_usable
+
+    @staticmethod
+    def _gui_env():
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0")
+        xauth = Path("/home/user/.Xauthority")
+        if "XAUTHORITY" not in env and xauth.exists():
+            env["XAUTHORITY"] = str(xauth)
+        return env
+
+    def step_gui(self, s):
+        """Replay one recorded pyautogui action in-guest. Quasi-deterministic
+        by nature; failures are logged and replay continues (rc recorded)."""
+        code = s.get("action") or ""
+        if not isinstance(code, str) or self.gui_mode == "skip" \
+                or not self._gui_check():
+            return 0
+        if code in ("DONE", "WAIT", "FAIL"):
+            return 0
+        timeout = max(self.gui_timeout,
+                      int((s.get("orig_duration_s") or 0) * 3) + 10)
+        try:
+            r = subprocess.run(["python3", "-c", code], env=self._gui_env(),
+                               capture_output=True, text=True, timeout=timeout)
+            rc = r.returncode
+            if rc != 0:
+                print(f"gui step {s.get('step')}: rc={rc} "
+                      f"stderr={r.stderr.strip()[-160:]}", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print(f"gui step {s.get('step')}: TIMEOUT {timeout}s",
+                  file=sys.stderr)
+            rc = 124
+        self._gui_verify(s)
+        return rc
+
+    def _gui_verify(self, s):
+        """Best-effort divergence check: mean abs pixel diff vs the recorded
+        screenshot (needs --gui-verify-dir + PIL in the guest)."""
+        ref = s.get("screenshot_file")
+        if not self.gui_verify_dir or not ref:
+            return
+        ref_path = self.gui_verify_dir / ref
+        if not ref_path.exists():
+            return
+        try:
+            import io
+            import pyautogui
+            from PIL import Image, ImageChops
+            cur = pyautogui.screenshot()
+            want = Image.open(ref_path).convert("RGB")
+            got = cur.convert("RGB").resize(want.size)
+            diff = ImageChops.difference(want, got)
+            h = diff.convert("L").histogram()
+            mean = sum(i * n for i, n in enumerate(h)) / (want.size[0] * want.size[1])
+            print(f"GUI-VERIFY step={s.get('step')} mean_abs_diff={mean:.1f}",
+                  file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 — verify is advisory
+            print(f"GUI-VERIFY step={s.get('step')}: unavailable ({e})",
+                  file=sys.stderr)
+
+    def step_read(self, s):
+        """Re-issue recorded read pressure: stream the file s['count'] times.
+        Missing files are recorded rc=1 (quasi-deterministic GUI replay may
+        legitimately diverge) but never stop the run."""
+        p = Path(s["path"])
+        count = s.get("count", 1)
+        try:
+            for _ in range(count):
+                with open(p, "rb") as f:
+                    while f.read(1 << 20):
+                        pass
+        except OSError as e:
+            print(f"read: {p}: {e}", file=sys.stderr)
+            return 1
         return 0
 
     def probe_atomicity_write(self, s):
@@ -1164,6 +1335,12 @@ class Driver:
                 rc = self.step_write(s)
             elif kind == "edit":
                 rc = self.step_edit(s)
+            elif kind == "read":
+                rc = self.step_read(s)
+            elif kind == "marker":
+                rc = self.step_marker(s)
+            elif kind == "gui":
+                rc = 0  # children share one display; parent drives the GUI
             self.log(pc, kind, f"child{idx}:{s.get('command', s.get('path', ''))[:60]}",
                      time.time(), 0.0, rc)
             done += 1
@@ -1223,6 +1400,15 @@ class Driver:
             elif kind == "edit":
                 rc = self.step_edit(s)
                 detail = s["path"]
+            elif kind == "marker":
+                rc = self.step_marker(s)
+                detail = s["phase"]
+            elif kind == "gui":
+                rc = self.step_gui(s)
+                detail = f"step{s.get('step')} {str(s.get('action'))[:60]}"
+            elif kind == "read":
+                rc = self.step_read(s)
+                detail = f"{s['path']} x{s.get('count', 1)}"
             elif kind == "verb":
                 verb = s["verb"]
                 extra = {k: v for k, v in s.items() if k not in ("kind", "verb")}
@@ -1288,6 +1474,15 @@ def main():
     ap.add_argument("--transport", choices=["file", "serial"], default="file",
                     help="file = atverb/go mailbox in run-dir; serial = "
                          "ATVERB/GO lines over the console (in-guest)")
+    ap.add_argument("--gui-mode", choices=["auto", "exec", "skip"],
+                    default="auto",
+                    help="osworld-gen gui steps: exec = run pyautogui code "
+                         "in-guest; skip = log only; auto = exec iff a "
+                         "display + pyautogui are reachable")
+    ap.add_argument("--gui-verify-dir",
+                    help="dir of recorded step screenshots (raw/<task>/) for "
+                         "advisory GUI-VERIFY divergence lines (needs PIL)")
+    ap.add_argument("--gui-timeout", type=int, default=60)
     args = ap.parse_args()
 
     steps = [json.loads(l) for l in Path(args.steps).read_text().splitlines()
@@ -1363,7 +1558,9 @@ def main():
 
     try:
         driver = Driver(steps, args.workspace, run_dir, args.think_cap, env,
-                        transport=args.transport)
+                        transport=args.transport, gui_mode=args.gui_mode,
+                        gui_verify_dir=args.gui_verify_dir,
+                        gui_timeout=args.gui_timeout)
         rc = driver.run()
     finally:
         if httpbin_proc is not None and httpbin_proc.poll() is None:

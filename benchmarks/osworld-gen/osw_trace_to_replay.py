@@ -232,6 +232,7 @@ def convert(task_dir):
                    "step": rec.get("step_num")}
             if rec.get("screenshot_sha256"):
                 gui["screenshot_sha256"] = rec["screenshot_sha256"]
+                gui["screenshot_file"] = rec.get("screenshot_file")
             steps.append(gui)
             stats["n_gui"] += 1
         steps.extend(bucket(prev, hi))

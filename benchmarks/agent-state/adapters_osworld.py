@@ -22,6 +22,7 @@ verbs ARE answered (nothing restores here — the driver must be released).
 """
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -37,9 +38,40 @@ import trace_remote  # noqa: E402  (guest command helpers)
 
 from adapters_git import cumulative_enabled, cumulative_store_root, \
     wait_done_timeout_s  # noqa: E402
+from adapters_fc import FIX as FC_FIX, FcAgentvfsAdapter  # noqa: E402
 
 GUEST_DIR = "/tmp/oswreplay"
 POLL_S = 1.0
+
+
+class OsworldFcAdapter(FcAgentvfsAdapter):
+    """osworld-fc: the agentvfs-FC arm on the shared OSWorld desktop pack.
+
+    All 30 tasks ride ONE RAFS pack (fc_fixture_osworld.sh); the guest picks
+    the workload via astask=<instance> on the kernel cmdline
+    (guest-init-desktop.sh). Desktop RAM is bigger than the CLI envelope
+    (AGENTVFS_FC_OSW_MEM_MIB, default 8192 — desktop + apps + prefault).
+    The fixture is prebuilt; prepare() must never fall back to the
+    per-instance SWE-bench builder, so _fixture_dir points at the shared
+    pack (the parent's fc_fixture.sh call then sees boot.rafs present).
+    """
+
+    name = "osworld-fc"
+
+    def _fixture_dir(self):
+        return FC_FIX / "osworld-desktop"
+
+    def _extra_boot_args(self):
+        return f" astask={self.iid}"
+
+    def _mem_size_mib(self):
+        return int(os.environ.get("AGENTVFS_FC_OSW_MEM_MIB", "8192"))
+
+    def _build_fixture(self, dax):
+        argv = ["bash", str(Path(__file__).parent / "fc_fixture_osworld.sh")]
+        if dax:
+            argv.append("--dax")
+        subprocess.run(argv, check=True)
 
 
 def log(msg):

@@ -673,7 +673,7 @@ class FcAgentvfsAdapter:
         return self.fixture / ("blobs-dax" if self._dax() else "blobs")
 
     def _machine_cfg(self):
-        cfg = {"vcpu_count": 2, "mem_size_mib": 4096,
+        cfg = {"vcpu_count": 2, "mem_size_mib": self._mem_size_mib(),
                "track_dirty_pages": self._track_dirty()}
         if self._hugepages():
             # fail loud at prepare, not at the first FC boot: a 4 GiB VM
@@ -1012,14 +1012,34 @@ class FcAgentvfsAdapter:
         raise TimeoutError(f"guest marker {marker!r} never appeared")
 
     # ---------------------------------------------------------- harness API
+    def _fixture_dir(self):
+        """Per-instance fixture dir; the OSWorld arm overrides this with the
+        single shared desktop pack (fc_fixture_osworld.sh)."""
+        return FIX / self.iid
+
+    def _extra_boot_args(self):
+        """Arm-specific extra kernel cmdline (OSWorld: astask=<id>)."""
+        return ""
+
+    def _mem_size_mib(self):
+        return 4096
+
+    def _build_fixture(self, dax):
+        """Build the per-instance fixture when missing; the OSWorld arm
+        overrides with fc_fixture_osworld.sh (shared prebuilt pack)."""
+        argv = ["bash", str(Path(__file__).parent / "fc_fixture.sh"), self.iid]
+        if dax:
+            argv.append("--dax")
+        sh(argv)
+
     def prepare(self):
-        self.fixture = FIX / self.iid
+        self.fixture = self._fixture_dir()
         if not (self.fixture / "boot.rafs").exists():
-            sh(["bash", str(Path(__file__).parent / "fc_fixture.sh"), self.iid])
+            self._build_fixture(dax=False)
         if self._dax() and not self._fixture_bootstrap().exists():
             # DAX pack variant (uncompressed blob); the record fixture stays
             # untouched — separate boot-dax.rafs / blobs-dax / irfs-dax files
-            sh(["bash", str(Path(__file__).parent / "fc_fixture.sh"), self.iid, "--dax"])
+            self._build_fixture(dax=True)
         if self.restore_mode != "file" and \
                 not os.access("/dev/userfaultfd", os.R_OK | os.W_OK):
             raise RuntimeError("/dev/userfaultfd not accessible; "
@@ -1099,6 +1119,7 @@ class FcAgentvfsAdapter:
                 str(FIX / ("irfs-block-overlay.cpio.gz" if self._block()
                            else "irfs-dax.cpio.gz" if self._dax() else "irfs.cpio.gz"))),
             "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off asshape={self.shape}"
+                         + self._extra_boot_args()
                          + ("" if self._prefault() else " asprefault=0")
                          # Phase 16 census: guest-init.sh greps the cmdline
                          # and exports AGENTVFS_CENSUS=1 → the driver emits

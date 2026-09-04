@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Freeze generated OSWorld trajectories into frozen/ (the replay artifact set).
 
+NOTE: frozen/*.steps.jsonl are gitignored (data artifacts, ~550MB). Only
+FREEZE.json and the small <id>.meta.json files are tracked. Distribute the
+trajectories as a tarball, e.g.:
+  tar czf /mnt/disk1/benchmarks/osworld-trajectories-frozen-$(date +%F).tar.gz \
+      -C benchmarks/osworld-gen frozen
+(benchmarks/trajectory-gen/frozen is tracked because it is only ~300KB; the
+OSWorld set is three orders of magnitude larger — different convention.)
+
 Mirrors benchmarks/trajectory-gen/frozen conventions: copies
 <id>.steps.jsonl + <id>.meta.json and writes FREEZE.json with provenance,
 selection criteria, and per-task stats. When a task has multiple runs the

@@ -923,6 +923,13 @@ class Driver:
         print(f"PHASE {s['phase']}", file=sys.stderr)
         return 0
 
+    @staticmethod
+    def _gui_python():
+        # OSWorld image: pyautogui lives in the osworld-server venv, not the
+        # system python — AGENTSTATE_GUI_PYTHON overrides (the desktop
+        # guest-init exports the venv interpreter)
+        return os.environ.get("AGENTSTATE_GUI_PYTHON", "python3")
+
     def _gui_check(self):
         """auto mode: exec gui steps iff a display + pyautogui are usable."""
         if self._gui_usable is not None:
@@ -932,9 +939,12 @@ class Driver:
             return False
         env = self._gui_env()
         try:
-            r = subprocess.run(["python3", "-c", "import pyautogui"],
+            r = subprocess.run([self._gui_python(), "-c", "import pyautogui"],
                                env=env, capture_output=True, timeout=20)
             self._gui_usable = r.returncode == 0
+            if not self._gui_usable:
+                print(f"gui check failed: {r.stderr.strip()[-200:]}",
+                      file=sys.stderr)
         except (OSError, subprocess.TimeoutExpired):
             self._gui_usable = False
         print(f"gui steps: {'exec' if self._gui_usable else 'skip'}",
@@ -962,7 +972,8 @@ class Driver:
         timeout = max(self.gui_timeout,
                       int((s.get("orig_duration_s") or 0) * 3) + 10)
         try:
-            r = subprocess.run(["python3", "-c", code], env=self._gui_env(),
+            r = subprocess.run([self._gui_python(), "-c", code],
+                               env=self._gui_env(),
                                capture_output=True, text=True, timeout=timeout)
             rc = r.returncode
             if rc != 0:

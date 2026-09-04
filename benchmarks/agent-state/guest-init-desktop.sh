@@ -3,21 +3,31 @@
 # contract as guest-init.sh (ASRUN_BOOT / PREFAULT_DONE / ASRUN_DONE, driver
 # on /dev/ttyS0), but first brings up a headless desktop session:
 #   dbus (system) -> Xvfb :0 1920x1080 (auth off) -> openbox as uid 1000
-# The recorded trajectories assume 1920x1080 (osworld-gen meta). GUI steps
-# replay via pyautogui/XTEST against Xvfb; divergence is measured with
-# GUI-VERIFY lines when the adapter passes --gui-verify-dir.
 #
-# Task + shape come from the kernel cmdline: astask=001 asshape=linear
-# (steps baked at /opt/agentstate/tasks/steps-<task>-<shape>.jsonl by
-# fc_fixture_osworld.sh).
+# GOTCHA (bisected 2026-09-04, 999-cell): the tree's util-linux 2.37 mount(1)
+# and shadow su(1) fail EPERM/"must be superuser" even as PID 1 root with
+# full caps, while the raw mount(2) syscall works fine. ALL mounts and the
+# uid drop below therefore go through python ctypes/direct syscalls, never
+# util-linux mount or su.
 echo ASRUN_BOOT
-mount -t proc proc /proc 2>/dev/null
-mount -t sysfs sysfs /sys 2>/dev/null
+
+# --- mounts via raw mount(2) (see GOTCHA above) ------------------------------
+python3 - <<'EOF'
+import ctypes, ctypes.util
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+def mount(src, tgt, fstype):
+    if libc.mount(src.encode(), tgt.encode(), fstype.encode(), 0, None) != 0:
+        e = ctypes.get_errno()
+        print(f"ASRUN_FATAL: mount {fstype} on {tgt}: errno={e}")
+import os
+os.makedirs("/dev/shm", exist_ok=True)
+os.makedirs("/run/dbus", exist_ok=True)
+mount("proc", "/proc", "proc")
+mount("sysfs", "/sys", "sysfs")
+mount("tmpfs", "/dev/shm", "tmpfs")
+EOF
+cat /proc/cmdline
 [ -c /dev/null ] || echo "ASRUN_FATAL: /dev/null is not a char device (store-served /dev)"
-mkdir -p /dev/shm
-mount -t tmpfs tmpfs /dev/shm || echo "ASRUN_FATAL: tmpfs /dev/shm mount failed"
-mkdir -p /tmp /var/tmp /run/dbus
-chmod 1777 /tmp /var/tmp
 
 # smaller prefault than the CLI arms: the desktop session (Xvfb + apps)
 # already faults in hundreds of MiB; keep NPT-warmth without OOM risk under
@@ -41,6 +51,11 @@ if grep -q "ascensus=1" /proc/cmdline; then
 fi
 export AGENTSTATE_CONDA_ENV=/usr/bin
 export HOME=/root
+# pyautogui lives in the osworld-server venv site-packages (py3.10 ==
+# the tree's system python3): put it on PYTHONPATH so the driver's plain
+# python3 gui subprocesses import it; venv interpreter as fallback
+export PYTHONPATH=/home/user/server/.venv/lib/python3.10/site-packages
+export AGENTSTATE_GUI_PYTHON=/home/user/server/.venv/bin/python
 
 # --- desktop session --------------------------------------------------------
 dbus-daemon --system --fork 2>/dev/null || echo "ASRUN_WARN: dbus failed"
@@ -50,9 +65,20 @@ for i in $(seq 1 50); do
     sleep 0.2
 done
 [ -S /tmp/.X11-unix/X0 ] || echo "ASRUN_FATAL: Xvfb :0 not up"
-# WM as the desktop user (uid 1000; the flattened tree's files are uid 1000)
-su -s /bin/bash user -c 'DISPLAY=:0 HOME=/home/user openbox >/tmp/openbox.log 2>&1 &'
-sleep 1
+# python-xlib insists on reading ~/.Xauthority even with Xvfb -ac
+touch /root/.Xauthority
+# WM as the desktop user (uid 1000; the flattened tree's files are uid 1000) —
+# via direct setgid/setuid (su is broken here, see GOTCHA)
+python3 - <<'EOF' || echo "ASRUN_WARN: openbox launch failed"
+import os, subprocess, time
+def demote():
+    os.setgid(1000)
+    os.setuid(1000)
+subprocess.Popen(["openbox"], env={"DISPLAY": ":0", "HOME": "/home/user"},
+                 preexec_fn=demote, stdout=open("/tmp/openbox.log", "wb"),
+                 stderr=subprocess.STDOUT)
+time.sleep(1)
+EOF
 
 mkdir -p /tmp/asrun
 cd /home/user

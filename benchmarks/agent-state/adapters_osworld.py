@@ -47,7 +47,7 @@ POLL_S = 1.0
 
 
 class OsworldFcAdapter(FcAgentvfsAdapter):
-    """osworld-fc: the agentvfs-FC arm on the shared OSWorld desktop pack.
+    """osworld-agentvfs-fc: the agentvfs-FC arm on the shared OSWorld desktop pack.
 
     All 30 tasks ride ONE RAFS pack (fc_fixture_osworld.sh); the guest picks
     the workload via astask=<instance> on the kernel cmdline
@@ -58,7 +58,7 @@ class OsworldFcAdapter(FcAgentvfsAdapter):
     pack (the parent's fc_fixture.sh call then sees boot.rafs present).
     """
 
-    name = "osworld-fc"
+    name = "osworld-agentvfs-fc"
 
     def _fixture_dir(self):
         return FC_FIX / "osworld-desktop"
@@ -125,7 +125,7 @@ touch /work/run/bringup-done
 class OsworldAgentenvAdapter(AgentenvFcAdapter):
     """osworld-agentenv-fc: the OSWorld desktop workload on the AgentENV
     production arm (FC + overlaybd + envd) — the comparison row against
-    osworld-fc (agentvfs) on identical frozen steps.
+    osworld-agentvfs-fc (agentvfs) on identical frozen steps.
 
     Cold-creates from the local-registry import of the desktop rootfs
     (IMAGE below; built by osworld_agentenv_image.sh — first create
@@ -137,7 +137,7 @@ class OsworldAgentenvAdapter(AgentenvFcAdapter):
     """
 
     name = "osworld-agentenv-fc"
-    MEM_MB = 8192  # desktop + apps (the osworld-fc default envelope)
+    MEM_MB = 8192  # desktop + apps (the osworld-agentvfs-fc default envelope)
     PROBE = "/home/user/agentstate-probe.bin"
     IMAGE = "localhost:5050/osworld-desktop:latest"
     SETUP_STATE = Path("/mnt/disk/agentstate/setup-state")

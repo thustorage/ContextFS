@@ -149,7 +149,8 @@ class NullAdapter:
 ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "branchfs-criu": BranchfsCriuAdapter, "agentvfs-fc": FcAgentvfsAdapter,
             "agentenv-fc": AgentenvFcAdapter, "deltabox-sim": DeltaboxSimAdapter,
-            "osworld-null": OsworldNullAdapter, "osworld-fc": OsworldFcAdapter,
+            "osworld-null": OsworldNullAdapter,
+            "osworld-agentvfs-fc": OsworldFcAdapter,
             "osworld-agentenv-fc": OsworldAgentenvAdapter}
 
 

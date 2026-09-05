@@ -92,6 +92,11 @@ sudo modprobe ublk_drv
 export AENV_HOME_PATH=/mnt/disk/agentenv/home
 export AENV_DEPS_PATH=/mnt/disk/agentenv/deps
 
+# 2b. the harness adapters hardcode this key (adapters_agentenv.py API_KEY);
+#     without AENV_API_KEY the server generates a random managed key into
+#     $AENV_HOME/secrets/api-key and every adapter call 401s
+export AENV_API_KEY=agentstate-swe-bench-retest-2026
+
 # 3. one-time root setup (KVM group, ublk device perms, overlaybd config,
 #    network sysctls) — binary is already built (make release)
 sudo ./target/release/server --setup-host --runtime-user zzh --runtime-group zzh

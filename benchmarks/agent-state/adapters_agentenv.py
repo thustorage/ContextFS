@@ -53,9 +53,6 @@ AENV = str(REPO / "thirdparty/AgentENV/target/release/aenv")
 SERVER = "http://localhost:8000"
 API_KEY = "agentstate-swe-bench-retest-2026"  # v0.1.3 validates: 32–256 URL-safe chars
 TTL = 3600          # sandbox lifetime, seconds (generous on purpose)
-# envelope: 4 GiB on every arm (owner decision 2026-08-10, matrix.json
-# "envelope" amendment — 2048 in the v5 run)
-MEM_MB = 4096
 GRUN = "/work/run"  # in-guest run dir (file-transport mailbox)
 # host-side snapshot store (A4): the API's diskSizeMB is the 64 GiB virtual
 # disk, not the snapshot delta, so checkpoint store cost is du'd here
@@ -151,6 +148,10 @@ def api(method, path, body=None, timeout=900):
 
 class AgentenvFcAdapter:
     name = "agentenv-fc"
+    # envelope: 4 GiB on every arm (owner decision 2026-08-10, matrix.json
+    # "envelope" amendment — 2048 in the v5 run); OSWorld desktop overrides
+    MEM_MB = 4096
+    PROBE = "/testbed/agentstate-probe.bin"
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -184,7 +185,7 @@ class AgentenvFcAdapter:
             time.sleep(1)
         raise TimeoutError(f"envd never ready on {sid}")
 
-    def _put(self, guest_path, content: bytes, sid=None):
+    def _put(self, guest_path, content: bytes, sid=None, timeout=300):
         """Upload a file via envd's POST /files through the server proxy
         (aenv exec has no stdin). envd creates the parent dirs."""
         req = urllib.request.Request(
@@ -193,9 +194,31 @@ class AgentenvFcAdapter:
                      "x-agentenv-sandbox-id": sid or self.sid,
                      "x-agentenv-target-port": "49983",
                      "Content-Type": "application/octet-stream"})
-        with urllib.request.urlopen(req, timeout=300) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             if r.status != 200:
                 raise RuntimeError(f"upload {guest_path} -> {r.status}")
+
+    PUT_CHUNK = 8 << 20  # 8 MiB — bigger single POST /files bodies wedge
+                         # envd (097: 130MB put -> 200, then 502 on every
+                         # later call; repro: debug_aenv_upload.py)
+
+    def _put_chunked(self, local_path, guest_path, sid=None):
+        """Ship a large file as PUT_CHUNK parts + in-guest concat, with a
+        post-concat size check (the wedge is silent — a 200 with empty
+        follow-up execs)."""
+        size = Path(local_path).stat().st_size
+        n = max(1, -(-size // self.PUT_CHUNK))
+        prefix = guest_path + ".part."
+        with open(local_path, "rb") as fh:
+            for i in range(n):
+                self._put(f"{prefix}{i:04d}", fh.read(self.PUT_CHUNK),
+                          sid=sid)
+        rc, out = self._exec(
+            f"cat {prefix}* > {guest_path} && rm -f {prefix}* "
+            f"&& stat -c %s {guest_path}", sid=sid)
+        got = int(out.strip() or -1)
+        if rc != 0 or got != size:
+            raise RuntimeError(f"chunked put {guest_path}: {got}/{size}")
 
     def _get(self, guest_path, sid=None):
         req = urllib.request.Request(
@@ -225,7 +248,7 @@ class AgentenvFcAdapter:
         t0 = time.perf_counter()
         sb = api("POST", "/sandboxes-cold",
                  {"image": image_name(self.iid), "timeout": TTL,
-                  "memoryMB": MEM_MB, "autoPause": False,
+                  "memoryMB": self.MEM_MB, "autoPause": False,
                   "allowInternetAccess": False},   # replay is network-off
                  timeout=3600)                     # first use converts the OCI image
         self.sid = sb["sandboxID"]
@@ -497,7 +520,7 @@ class AgentenvFcAdapter:
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
                     else 12)
         # inheritance reference: probe file hash at the fork instant
-        _, psha = self._exec("sha256sum /testbed/agentstate-probe.bin"
+        _, psha = self._exec(f"sha256sum {self.PROBE}"
                              " 2>/dev/null | cut -d' ' -f1")
         pre_snap = self._snap_bytes()
         t0 = time.perf_counter()
@@ -550,7 +573,7 @@ class AgentenvFcAdapter:
                     self._get(f"{GRUN}/steps-log.csv", sid=c["sid"]))
             except Exception:  # noqa: BLE001 — forensic only
                 pass
-            _, csha = self._exec("sha256sum /testbed/agentstate-probe.bin"
+            _, csha = self._exec(f"sha256sum {self.PROBE}"
                                  " 2>/dev/null | cut -d' ' -f1", sid=c["sid"])
             c["probe_sha_match"] = (bool(csha.strip())
                                     and csha.strip() == psha.strip())

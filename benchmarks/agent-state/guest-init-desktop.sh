@@ -49,8 +49,23 @@ SHAPE=${SHAPE:-linear}
 if grep -q "ascensus=1" /proc/cmdline; then
     export AGENTVFS_CENSUS=1
 fi
+
+# per-task post-setup state (see capture_setup_state.py): the guest is
+# offline, so what the task's real setup downloaded/installed at generation
+# time (023: ~/miniconda3 + ~/ROBOX) is restored from a pack tarball.
+# tar is pure userspace (not the broken mount/su — see GOTCHA) and runs
+# while we are still root, BEFORE the desktop session starts.
+if [ -f "/opt/agentstate/setup/${TASK}.tar.gz" ]; then
+    echo "ASRUN_SETUP extracting ${TASK} setup state"
+    tar -xzf "/opt/agentstate/setup/${TASK}.tar.gz" -C / \
+        --numeric-owner --sparse \
+        || echo "ASRUN_WARN: setup-state extract failed"
+fi
 export AGENTSTATE_CONDA_ENV=/usr/bin
-export HOME=/root
+# generation ran as the desktop user — exec steps use ~/ROBOX-style paths
+# that must expand to /home/user, not /root (023 linear lesson: 84/84
+# executed but tilde-execs all rc 1 under HOME=/root)
+export HOME=/home/user
 # pyautogui lives in the osworld-server venv site-packages (py3.10 ==
 # the tree's system python3): put it on PYTHONPATH so the driver's plain
 # python3 gui subprocesses import it; venv interpreter as fallback
@@ -65,8 +80,10 @@ for i in $(seq 1 50); do
     sleep 0.2
 done
 [ -S /tmp/.X11-unix/X0 ] || echo "ASRUN_FATAL: Xvfb :0 not up"
-# python-xlib insists on reading ~/.Xauthority even with Xvfb -ac
-touch /root/.Xauthority
+# python-xlib insists on reading ~/.Xauthority even with Xvfb -ac — the
+# driver runs with HOME=/home/user (generation ran as the desktop user;
+# ~/ROBOX-style exec steps must expand the same), openbox as uid 1000
+touch /root/.Xauthority /home/user/.Xauthority
 # WM as the desktop user (uid 1000; the flattened tree's files are uid 1000) —
 # via direct setgid/setuid (su is broken here, see GOTCHA)
 python3 - <<'EOF' || echo "ASRUN_WARN: openbox launch failed"

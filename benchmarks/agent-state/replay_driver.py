@@ -863,16 +863,30 @@ class Driver:
         return 0
 
     def step_exec(self, s):
-        r = subprocess.run(
-            ["bash", "-c", s["command"]],
-            cwd=s.get("cwd") or self.workspace,
-            env=self.exec_env,
-            # captured (was DEVNULL) into run/exec.log for rc forensics
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        self._exec_log(self.pc, s["command"], r.returncode, r.stdout)
-        return r.returncode
+        try:
+            r = subprocess.run(
+                ["bash", "-c", s["command"]],
+                cwd=s.get("cwd") or self.workspace,
+                env=self.exec_env,
+                # DEVNULL: a command reading stdin would otherwise consume
+                # the serial-mailbox bytes the driver itself listens on
+                stdin=subprocess.DEVNULL,
+                # captured (was DEVNULL) into run/exec.log for rc forensics
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                # generation ran under the osworld-server 60s kill + 3
+                # client retries; 180s bounds a stuck command here
+                timeout=180,
+            )
+            rc, out = r.returncode, r.stdout
+        except OSError as e:
+            # missing cwd/interpreter: a failed step, not a dead driver
+            # (023: ~/ROBOX exists only after the task's setup ran)
+            rc, out = 127, f"spawn failed: {e}\n".encode()
+        except subprocess.TimeoutExpired as e:
+            rc, out = 124, (e.stdout or b"") + b"\n[driver] timeout 180s\n"
+        self._exec_log(self.pc, s["command"], rc, out)
+        return rc
 
     def step_write(self, s):
         p = Path(s["path"])

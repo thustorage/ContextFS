@@ -41,7 +41,8 @@ from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
 from adapters_fc import FcAgentvfsAdapter  # noqa: E402
 from adapters_agentenv import AgentenvFcAdapter  # noqa: E402
 from adapters_deltabox import DeltaboxSimAdapter  # noqa: E402
-from adapters_osworld import OsworldFcAdapter, OsworldNullAdapter  # noqa: E402
+from adapters_osworld import OsworldAgentenvAdapter, OsworldFcAdapter, \
+    OsworldNullAdapter  # noqa: E402
 
 
 def sh(cmd, check=True, **kw):
@@ -148,7 +149,8 @@ class NullAdapter:
 ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "branchfs-criu": BranchfsCriuAdapter, "agentvfs-fc": FcAgentvfsAdapter,
             "agentenv-fc": AgentenvFcAdapter, "deltabox-sim": DeltaboxSimAdapter,
-            "osworld-null": OsworldNullAdapter, "osworld-fc": OsworldFcAdapter}
+            "osworld-null": OsworldNullAdapter, "osworld-fc": OsworldFcAdapter,
+            "osworld-agentenv-fc": OsworldAgentenvAdapter}
 
 
 # Accepted per-arm rc divergences (cross-arm check vs the null-arm

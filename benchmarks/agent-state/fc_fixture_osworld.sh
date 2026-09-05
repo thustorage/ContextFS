@@ -63,19 +63,29 @@ for meta in "$FROZEN"/*.meta.json; do
 done
 echo "[fc-fixture-osworld] $NTASKS tasks x 3 shapes injected"
 
+# per-task post-setup state (capture_setup_state.py): the FC guest is
+# offline, so task setup that downloaded/installed things at generation
+# (023: miniconda+ROBOX) rides the pack as tarballs, extracted at boot
+mkdir -p "$OUT/rootfs/opt/agentstate/setup"
+for tb in /mnt/disk/agentstate/setup-state/*.tar.gz; do
+  [ -f "$tb" ] || continue
+  dst="$OUT/rootfs/opt/agentstate/setup/$(basename "$tb")"
+  [ "$dst" -nt "$tb" ] || cp "$tb" "$dst"
+done
+
 # --- 2. RAFS pack -------------------------------------------------------------
-if [ ! -f "$OUT/boot.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot.rafs" ] \
-   || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot.rafs" ] \
-   || [ "$OUT/rootfs/opt/agentstate/rbapply" -nt "$OUT/boot.rafs" ]; then
+# anything under opt/agentstate (driver, init, rbapply, steps, setup
+# tarballs) invalidates the pack — steps-only changes must repack too
+if [ ! -f "$OUT/boot.rafs" ] || \
+   [ -n "$(find "$OUT/rootfs/opt/agentstate" -newer "$OUT/boot.rafs" -print -quit 2>/dev/null)" ]; then
   echo "[fc-fixture-osworld] packing RAFS (31G tree — takes a while)"
   mkdir -p "$OUT/blobs"
   "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot.rafs" -D "$OUT/blobs" "$OUT/rootfs"
 fi
 
 if [ "$DAX" = "1" ]; then
-  if [ ! -f "$OUT/boot-dax.rafs" ] || [ "$OUT/rootfs/opt/agentstate/replay_driver.py" -nt "$OUT/boot-dax.rafs" ] \
-     || [ "$OUT/rootfs/opt/agentstate/guest-init.sh" -nt "$OUT/boot-dax.rafs" ] \
-     || [ "$OUT/rootfs/opt/agentstate/rbapply" -nt "$OUT/boot-dax.rafs" ]; then
+  if [ ! -f "$OUT/boot-dax.rafs" ] || \
+     [ -n "$(find "$OUT/rootfs/opt/agentstate" -newer "$OUT/boot-dax.rafs" -print -quit 2>/dev/null)" ]; then
     echo "[fc-fixture-osworld] packing DAX RAFS (uncompressed)"
     mkdir -p "$OUT/blobs-dax"
     "$NYDUS_IMAGE" create -t dir-rafs -B "$OUT/boot-dax.rafs" -D "$OUT/blobs-dax" \

@@ -39,6 +39,8 @@ import trace_remote  # noqa: E402  (guest command helpers)
 from adapters_git import cumulative_enabled, cumulative_store_root, \
     wait_done_timeout_s  # noqa: E402
 from adapters_fc import FIX as FC_FIX, FcAgentvfsAdapter  # noqa: E402
+from adapters_agentenv import AgentenvFcAdapter, api as aenv_api, \
+    TTL as AENV_TTL, GRUN as AENV_GRUN  # noqa: E402
 
 GUEST_DIR = "/tmp/oswreplay"
 POLL_S = 1.0
@@ -76,6 +78,157 @@ class OsworldFcAdapter(FcAgentvfsAdapter):
 
 def log(msg):
     print(f"[osworld-null {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# in-guest desktop bring-up for the AgentENV arm: mounts via raw mount(2)
+# (the jammy util-linux EPERM lesson from guest-init-desktop.sh), per-task
+# setup state, then dbus -> Xvfb -> openbox. Ran once per cold-created
+# sandbox; restored sandboxes resume with the session already live.
+OSW_BRINGUP = r"""#!/bin/bash
+mkdir -p /work/run
+exec > /work/run/bringup.log 2>&1
+set -x
+TASK=$(cat /work/astask 2>/dev/null || echo 001)
+python3 - <<'PYEOF'
+import ctypes, ctypes.util, os
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+os.makedirs("/dev/shm", exist_ok=True)
+os.makedirs("/run/dbus", exist_ok=True)
+for src, tgt, fs in (("proc", "/proc", "proc"), ("sysfs", "/sys", "sysfs"),
+                     ("tmpfs", "/dev/shm", "tmpfs")):
+    libc.mount(src.encode(), tgt.encode(), fs.encode(), 0, None)
+PYEOF
+# per-task post-setup state rides the image (envd wedges on big uploads)
+if [ -f "/opt/agentstate/setup/${TASK}.tar.gz" ]; then
+    tar -xzf "/opt/agentstate/setup/${TASK}.tar.gz" -C / \
+        --numeric-owner --sparse
+fi
+dbus-daemon --system --fork || true
+Xvfb :0 -ac -screen 0 1920x1080x24 -nolisten tcp &
+for i in $(seq 1 50); do [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.2; done
+touch /root/.Xauthority /home/user/.Xauthority
+chown user:user /home/user/.Xauthority
+python3 - <<'PYEOF'
+import os, subprocess, time
+def demote():
+    os.setgid(1000)
+    os.setuid(1000)
+subprocess.Popen(["openbox"], env={"DISPLAY": ":0", "HOME": "/home/user"},
+                 preexec_fn=demote, stdout=open("/tmp/openbox.log", "wb"),
+                 stderr=subprocess.STDOUT)
+time.sleep(1)
+PYEOF
+touch /work/run/bringup-done
+"""
+
+
+class OsworldAgentenvAdapter(AgentenvFcAdapter):
+    """osworld-agentenv-fc: the OSWorld desktop workload on the AgentENV
+    production arm (FC + overlaybd + envd) — the comparison row against
+    osworld-fc (agentvfs) on identical frozen steps.
+
+    Cold-creates from the local-registry import of the desktop rootfs
+    (IMAGE below; built by osworld_agentenv_image.sh — first create
+    converts OCI -> overlaybd server-side, slow once). Per-task setup
+    state (capture_setup_state.py) rides /tmp/setup-state.tar.gz into the
+    guest and is extracted by OSW_BRINGUP before the desktop starts. All
+    verb machinery (checkpoint/rollback/fork, mailbox, egress fastfail)
+    is the parent's, unchanged.
+    """
+
+    name = "osworld-agentenv-fc"
+    MEM_MB = 8192  # desktop + apps (the osworld-fc default envelope)
+    PROBE = "/home/user/agentstate-probe.bin"
+    IMAGE = "localhost:5050/osworld-desktop:latest"
+    SETUP_STATE = Path("/mnt/disk/agentstate/setup-state")
+
+    def prepare(self):
+        # the desktop bring-up hangs intermittently (~1 in 3 sandboxes:
+        # empty bringup.log, envd fine otherwise — 018/097/003 all green
+        # on the NEXT sandbox). One recreate-and-retry absorbs the flake.
+        for attempt in range(2):
+            t0 = time.perf_counter()
+            sb = aenv_api("POST", "/sandboxes-cold",
+                          {"image": self.IMAGE, "timeout": AENV_TTL,
+                           "memoryMB": self.MEM_MB, "autoPause": False,
+                           "allowInternetAccess": False},
+                          timeout=3600)  # first use converts the OCI image
+            self.sid = sb["sandboxID"]
+            self.prepare_s = round(time.perf_counter() - t0, 1)
+            self._wait_envd(self.sid)
+            self._put("/work/replay_driver.py",
+                      Path(self.cfg["driver"]).read_bytes())
+            # steps are baked into the image (the 003 annotated.jsonl is
+            # 104MB — envd degrades after such puts: later execs return
+            # 200/empty and the setsid'd bring-up dies silently). The FC
+            # arm reads the same baked file; annotate.py edits must be
+            # followed by a pack rebuild AND an image rebuild.
+            self._put("/work/astask", self.iid.encode())
+            self._put("/work/osw_bringup.sh", OSW_BRINGUP.encode())
+            rc, out = self._exec(
+                "chmod +x /work/osw_bringup.sh; "
+                "pgrep -f '[o]sw_bringup' >/dev/null && echo RUNNING && exit 0; "
+                "setsid nohup /work/osw_bringup.sh >/dev/null 2>&1 < /dev/null & "
+                "echo LAUNCHED")
+            if "LAUNCHED" not in out and "RUNNING" not in out:
+                raise RuntimeError(
+                    f"bringup launch failed rc={rc}: {out[:300]}")
+            if self._wait_bringup(900):
+                return
+            self._archive_bringup(attempt)
+            if attempt == 0:
+                aenv_api("DELETE", f"/sandboxes/{self.sid}", timeout=60)
+                self.sid = None
+        raise TimeoutError("desktop bring-up never finished across 2 "
+                           "sandboxes (see run/bringup-*.log)")
+
+    def _wait_bringup(self, budget_s):
+        deadline = time.time() + budget_s
+        while time.time() < deadline:
+            rc, out = self._exec("test -f /work/run/bringup-done && "
+                                 "echo READY || echo WAIT", timeout=60)
+            if "READY" in out:
+                return True
+            time.sleep(3)
+        return False
+
+    def _archive_bringup(self, attempt):
+        """Best-effort forensics from the about-to-die sandbox."""
+        try:
+            blog = self._get("/work/run/bringup.log").decode(
+                errors="replace")
+        except Exception:  # noqa: BLE001
+            blog = "<bringup.log missing>"
+        try:
+            rc, ps = self._exec("ps aux | head -15; ls -la /work /work/run",
+                                timeout=60)
+        except Exception as e:  # noqa: BLE001
+            ps = f"<ps exec failed: {e}>"
+        (self.run_dir / "run").mkdir(exist_ok=True)
+        (self.run_dir / "run" / f"bringup-{attempt}.log").write_text(
+            blog + "\n--- ps/ls ---\n" + ps)
+
+    def start_driver(self):
+        rc, out = self._exec("pgrep -f '[r]eplay_driver.py' >/dev/null "
+                             "&& echo RUNNING || echo START")
+        if "RUNNING" in out:
+            return
+        # the backgrounded group gets its own std redirects — an
+        # unredirected subshell holds envd's exec stream open until the
+        # driver exits (parent comment, observed hang)
+        rc, out = self._exec(
+            f"( mkdir -p {AENV_GRUN} && cd /home/user && "
+            "DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority HOME=/home/user "
+            "PYTHONPATH=/home/user/server/.venv/lib/python3.10/site-packages "
+            "AGENTSTATE_CONDA_ENV=/usr/bin nohup python3 "
+            f"/work/replay_driver.py "
+            f"/opt/agentstate/tasks/steps-{self.iid}-{self.cfg['shape']}.jsonl "
+            f"--workspace /home/user --run-dir {AENV_GRUN} "
+            f"--think-cap {self.cfg['think_cap']} --gui-mode exec "
+            f"> {AENV_GRUN}/driver.log 2>&1 < /dev/null ) "
+            "> /dev/null 2>&1 < /dev/null & echo driver-started")
+        if "driver-started" not in out:
+            raise RuntimeError(f"driver launch failed rc={rc}: {out[:300]}")
 
 
 class OsworldNullAdapter:
@@ -154,6 +307,7 @@ class OsworldNullAdapter:
             f"echo {pw!r} | sudo -S sh -c '"
             f"umask 0000; cd {GUEST_DIR}; "
             f"setsid nohup env DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority "
+            f"HOME=/home/user "
             f"AGENTSTATE_CONDA_ENV=/usr/bin "
             f"python3 replay_driver.py annotated.jsonl "
             f"--workspace /home/user --run-dir run --transport file "

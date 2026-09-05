@@ -488,19 +488,18 @@ fn restore_rejects_bad_blob() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "wrong magic");
     assert_untouched(&fs2);
 
-    // Right magic, corrupt JSON.
+    // Right magic, corrupt payload.
     let mut bad_json = b"AVFSST01".to_vec();
     bad_json.extend_from_slice(b"{not json");
     let err = fs2.restore_state(&bad_json).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "corrupt json");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "corrupt payload");
     assert_untouched(&fs2);
 
-    // Right magic, valid JSON, wrong version (a version this build does not
-    // know — the current version must restore cleanly, checked below).
-    let mut doc: serde_json::Value = serde_json::from_slice(&blob[8..]).unwrap();
+    // Right magic, valid payload, wrong version (a version this build does
+    // not know — the current version must restore cleanly, checked below).
+    let mut doc = agentvfs::vfs::state_blob_to_json(&blob).unwrap();
     doc["version"] = 99u32.into();
-    let mut bad_version = b"AVFSST01".to_vec();
-    bad_version.extend_from_slice(&serde_json::to_vec(&doc).unwrap());
+    let bad_version = agentvfs::vfs::state_blob_from_json(&doc).unwrap();
     let err = fs2.restore_state(&bad_version).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "wrong version");
     assert_untouched(&fs2);

@@ -334,9 +334,29 @@ First desktop-workload matrix, on the frozen OSWorld-V2 trajectories (`benchmark
 
 agentenv's per-checkpoint cost tracks workload RAM dirtiness (0.7 GB on GUI-idle 008/022; 7.4–8.2 GB on the edit/write-heavy 018/023/024/052/092) — page-granular diff memory with no cross-snapshot content dedup — and each new image generation pays a 36–41 GB base-layer copy on its first snapshot. agentvfs's whole-cell store stays at 0.6–10.4 GB, driven by FS churn rather than RAM dirtiness (setup-state extraction lands in the baseline, off the verb path). Per-cell totals: agentvfs ≤10.4 GB vs agentenv 19–62 GB on the dirty-heavy half of the matrix.
 
-**Infra findings folded into the arms**: (i) envd `POST /files` wedges on >~8 MB cumulative uploads — silent 200s with nothing written, then 502s (repro `debug_aenv_upload.py`); chunked puts don't save it → all large payloads (steps, setup state) baked into the image. (ii) Desktop bring-up hangs on ~1/4 of cold-created sandboxes (empty bringup.log, envd otherwise healthy) — adapter recreates the sandbox once and archives ps/ls forensics (`bringup-*.log`); every hung cell went green on the recreate. (iii) regctl needs `~/.config/regctl/config.json` `tls=disabled` for the localhost registry. (iv) Generation-faithful exec needs `HOME=/home/user` on all osworld arms (the 023 first run's tilde-execs all rc 1 under `HOME=/root`; rerun green).
+**Verbs — reset shape (2026-09-05; 3 checkpoints + 3 rollbacks per cell; ms, per-verb rows):**
 
-**Caveats**: linear shape only (reset/fanout not yet run on this family — fanout on agentvfs needs `AGENTVFS_FC_OSW_MEM_MIB=6144`, 5×8 GiB won't fit); offline execs fail fast by design (quasi-determinism contract); execs run non-login `bash -c`, so bare `conda` gets rc 127 (captured `.bashrc` init never sourced) — `--exec-login` deferred, tonight's matrix shares one exec contract; 001's agentvfs wall is from the pre-sweep debug era (not comparable, cell green).
+| task | agentvfs ckpt | agentvfs rollback | agentenv ckpt | agentenv rollback |
+|---|---|---|---|---|
+| 018 | 2199/690/655 | 1022/1026/1058 | 5236/788/282 | 662/503/537 |
+| 023 | 760 (c1 only) | **HANG — see below** | 2958/4222/423 | 615/922/609 |
+| 092 | 1259/2043/1799 | 662/989/1012 | 3882/4873/2018 | 720/996/741 |
+
+**Verbs — fanout shape (2 checkpoints + 2 forks N=4 per cell; fork latency = children booted + suffix replayed, agentvfs-fc semantics; ms):**
+
+| task | agentvfs ckpt | agentvfs fork | agentenv ckpt | agentenv fork |
+|---|---|---|---|---|
+| 018 | 2052/706 | 2080/1782 | 4587/4532 | 2818/3132 |
+| 023 | 1171/2160 | 16181/2255 | 2858/5083 | 2052/3248 |
+| 092 | 2029/1693 | 2312/1784 | 4541/4736 | 2824/3156 |
+
+Read: agentvfs wins every checkpoint column on 023 (0.09–0.43×) and 092; agentenv's delete+resume rollback converges with agentvfs's in-place uffd restore at desktop scale (018: 0.5–0.66 vs 1.02 s — the SWE direction inverts) and wins 092's tail (0.72–1.0 vs 0.66–1.01 s — noise-level parity); forks are 1.2–2.9 s both arms except 023-f1's suffix-replay-bound 16.2 s on agentvfs (children re-run 023's slow offline execs). Fanout guests run 6 GiB (`AGENTVFS_FC_OSW_MEM_MIB`/`AGENTVFS_AENV_OSW_MEM_MB` — 5×8 GiB doesn't fit this host).
+
+**023 reset on agentvfs = the family's one red cell (root-caused, fix pending).** The rollback's fs half (`POST /api/v2/agentvfs/rollback`) spins the daemon's api-server thread at 100% CPU with the guest parked and zero FUSE traffic (live-caught: curl hung 9+ min, thread +300 ticks/3 s; driver's go-wait died at its 900 s budget). 018/092 reset green on identical machinery. Distinctive 023 state: ~50k overlay files from the miniconda3+ROBOX setup extraction (largest inode table of the three). Suspect: the `swap_rebuild` sweeps (`pre_swap_sizes` + orphan sweep, per-live-node attr/store resolution) at that table scale — next step is a profiled fix, not a bigger timeout. Folded hardening from the chase: FC snapshot-state limit 10 MB → 256 MB (vendored fork — the vhost-user DEVICE_STATE blob scales with live inodes; 018's mid-task vmstate measured 259.8 MB on the JSON-era blob), and the agentvfs state blob switched JSON → bincode (v4; the JSON form printed every path byte as a number array — the 259.8 MB).
+
+**Validation notes (both shapes)**: lineage rc validation extended so ACCEPTED_RC_DIVERGENCE also covers within-arm restore flips (registered: 092's `find / -iname "*Bauhaus*"` racing transient /proc+/tmp membership, symmetric 0↔1; 023-on-agentenv's `ping -c 3 8.8.8.8` cold-REJECT rc 1 vs post-restore-flows rc 0 — AgentENV netns restore leaks egress on the desktop image; environment artifact, FS state untouched). agentenv-fc `post_verb` no longer dies on a failed fork's childless row (the KeyError that stranded a cell's watcher), and teardown now purges the AgentENV snapshot stores — the server does not reclaim layers on template delete (the 337 GB ENOSPC that killed the first 018 fanout attempt).
+
+**Caveats**: 023 reset on agentvfs red as recorded above (023 reset IS green on agentenv); offline execs fail fast by design (quasi-determinism contract); execs run non-login `bash -c`, so bare `conda` gets rc 127 (captured `.bashrc` init never sourced) — `--exec-login` deferred, the matrix shares one exec contract; 001's agentvfs wall is from the pre-sweep debug era (not comparable, cell green).
 ## 4. Settled findings (2026-08-12/13 digs)
 
 **a. NPF-storm root cause (fixed, folded into §2).** In-guest exec-speed gap = NPF-exit storms on FC's demand-mapped RAM (no hardware dirty logging, this AMD host): first-touch population (no BIOS pre-touch; ~1 s per fresh guest GiB) + dirty-tracking write-protect re-arms per snapshot epoch. Proof: `kvm_exit` histograms (797k NPFs FC vs 1.3k qemu, one 18 s initrd probe). Fix: `track_dirty_pages` OFF (Diffs = mincore-resident, agentenv design point) + guest-RAM pre-fault at boot + parallel fork spawn + prepare-time baseline Full. Measured dead ends, all no-ops: host THP, `mitigations=off`, KSM, guest kernel class, CPUID exposure, FC debug-vs-release.

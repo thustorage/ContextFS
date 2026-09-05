@@ -934,16 +934,18 @@ struct RbPack {
 
 /// Magic prefix of the `AgentVfs::save_state` blob.
 const STATE_BLOB_MAGIC: &[u8; 8] = b"AVFSST01";
-/// Current blob layout version. v3 (Phase 21): `DaxMapRec.writable` +
-/// `Node.scratch`. v2 blobs decode (both fields serde-default to
-/// false/all-RO — accurate for a pre-writable-DAX capture) and are accepted
-/// by `restore_state`; anything newer fails closed on the version check
-/// (the Phase 20 format-compat precedent: a new-format consumer errors,
-/// never silently downgrades — a silently RO re-map would SIGBUS the
-/// resumed guest's first write).
-const STATE_BLOB_VERSION: u32 = 3;
+/// Current blob layout version. v4 (2026-09-05): payload switches from
+/// serde_json to bincode — the JSON form serialized every path byte as a
+/// JSON number array (`[47,104,…]`), and the monotonically-growing inode
+/// table (§4d: live nodes linger) blew the blob past FC's 256MB
+/// deserialization limit on a mid-task desktop checkpoint (osworld 018,
+/// ~30k steps in). v3 (Phase 21): `DaxMapRec.writable` + `Node.scratch`.
+/// v4 accepts NO old blobs: a bincode frame cannot be mistaken for JSON,
+/// and the version gate fails closed as before (the Phase 20
+/// format-compat precedent).
+const STATE_BLOB_VERSION: u32 = 4;
 /// Oldest blob layout version `restore_state` accepts.
-const STATE_BLOB_MIN_VERSION: u32 = 2;
+const STATE_BLOB_MIN_VERSION: u32 = 4;
 
 /// The minimal faithful AgentVfs state (Phase 6 spec): the mounted branch
 /// and its committed root, the inode table VERBATIM (generations restored
@@ -988,6 +990,32 @@ struct DaxMapRec {
     /// loadable (all-RO re-maps — accurate for a pre-Phase-21 capture).
     #[serde(default)]
     writable: bool,
+}
+
+/// Test/debug view of a state blob: the wire format is bincode since v4,
+/// so tests assert on this JSON projection instead of parsing the payload
+/// directly. Not a stable API.
+#[doc(hidden)]
+pub fn state_blob_to_json(blob: &[u8]) -> io::Result<serde_json::Value> {
+    let payload = blob.strip_prefix(STATE_BLOB_MAGIC.as_slice()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "agentvfs: state blob: bad magic")
+    })?;
+    let state: StateBlob = bincode::deserialize(payload).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("agentvfs: state blob: {e}"))
+    })?;
+    serde_json::to_value(&state).map_err(io::Error::other)
+}
+
+/// Inverse of `state_blob_to_json` for tests that doctor blob fields.
+/// Not a stable API.
+#[doc(hidden)]
+pub fn state_blob_from_json(v: &serde_json::Value) -> io::Result<Vec<u8>> {
+    let state: StateBlob = serde_json::from_value(v.clone()).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("agentvfs: state blob: {e}"))
+    })?;
+    let mut out = STATE_BLOB_MAGIC.to_vec();
+    bincode::serialize_into(&mut out, &state).map_err(io::Error::other)?;
+    Ok(out)
 }
 
 /// Phase 21 writable DAX: one daemon-owned scratch file, keyed by node id.
@@ -3748,7 +3776,9 @@ impl AgentVfs {
                 .collect(),
         };
         let mut out = STATE_BLOB_MAGIC.to_vec();
-        serde_json::to_writer(&mut out, &blob).map_err(io::Error::from)?;
+        // bincode, not JSON — see STATE_BLOB_VERSION v4 note (the JSON
+        // array-per-byte encoding was the >256MB desktop-blob blow-up)
+        bincode::serialize_into(&mut out, &blob).map_err(io::Error::other)?;
         Ok(out)
     }
 
@@ -3764,13 +3794,12 @@ impl AgentVfs {
     /// under the control mutex with the Phase 5 lock order — the handles
     /// guard is held across the locked rebuild, matching `swap_tree`.
     pub fn restore_state(&self, blob: &[u8]) -> io::Result<()> {
-        let json = blob.strip_prefix(STATE_BLOB_MAGIC.as_slice()).ok_or_else(|| {
+        let payload = blob.strip_prefix(STATE_BLOB_MAGIC.as_slice()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "agentvfs: state blob: bad magic",
             )
-        })?;
-        let state: StateBlob = serde_json::from_slice(json).map_err(|e| {
+        })?;        let state: StateBlob = bincode::deserialize(payload).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("agentvfs: state blob: {e}"),

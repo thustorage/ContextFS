@@ -589,8 +589,7 @@ fn dax_mappings_ride_state_blob_and_remap() {
 
     // And the re-established registry serializes again.
     let blob2 = fs2.save_state().expect("save_state after remap");
-    let json = &blob2[b"AVFSST01".len()..];
-    let v: serde_json::Value = serde_json::from_slice(json).expect("blob json");
+    let v = agentvfs::vfs::state_blob_to_json(&blob2).expect("blob decode");
     assert_eq!(v["dax_mappings"].as_array().map(|a| a.len()), Some(1));
 }
 
@@ -680,11 +679,10 @@ fn dax_write_mapping_without_scratch_still_declined() {
     assert_eq!(handler.maps.len(), 1, "only the RO mapping went through");
     assert_eq!(handler.maps[0].flags, 0);
 
-    // The RO record serializes with writable=false (v3 shape).
+    // The RO record serializes with writable=false.
     fs.commit().expect("commit");
     let blob = fs.save_state().expect("save_state");
-    let v: serde_json::Value =
-        serde_json::from_slice(&blob[b"AVFSST01".len()..]).expect("blob json");
+    let v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
     assert_eq!(v["dax_mappings"][0]["writable"], false);
 }
 
@@ -789,9 +787,8 @@ fn dax_save_state_with_dirty_scratch_forces_commit() {
     // Bare save_state (no prior commit): the dirty scratch forces ingestion
     // + commit first, so the captured root reflects the window content.
     let blob = fs.save_state().expect("save_state forces ingestion");
-    let v: serde_json::Value =
-        serde_json::from_slice(&blob[b"AVFSST01".len()..]).expect("blob json");
-    assert_eq!(v["version"], 3, "v3 blob");
+    let v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
+    assert_eq!(v["version"], 4, "v4 blob (bincode payload)");
     assert_eq!(v["dax_mappings"][0]["writable"], true);
 
     // Restore-side readback oracle: a fresh daemon on the same store reads
@@ -959,41 +956,23 @@ fn dax_stateblob_v2_decodes_readonly() {
     fs.commit().expect("commit");
     let blob = fs.save_state().expect("save_state");
 
-    // Doctor the v3 blob into an authentic v2 shape: version 2, no
-    // `writable` on mapping records, no `scratch` on nodes.
-    let mut v: serde_json::Value =
-        serde_json::from_slice(&blob[b"AVFSST01".len()..]).expect("blob json");
+    // Doctor the blob to a version below the accepted range: restore must
+    // fail closed (v4 accepts only v4 — the pre-bincode JSON blobs are
+    // undecodable by construction, so the old v2-acceptance path is gone).
+    let mut v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
     v["version"] = serde_json::json!(2);
-    for rec in v["dax_mappings"].as_array_mut().expect("mappings") {
-        rec.as_object_mut().unwrap().remove("writable");
-    }
-    for node in v["table"]["nodes"].as_array_mut().expect("nodes") {
-        node.as_object_mut().unwrap().remove("scratch");
-    }
-    let mut v2blob = b"AVFSST01".to_vec();
-    serde_json::to_writer(&mut v2blob, &v).expect("encode v2 blob");
-
-    // v2 decodes: records default to read-only and restore exactly as a
-    // pre-writable-DAX capture would.
+    let v2blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode v2 blob");
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");
     let fs2 = mount_agentvfs_at(true, &bootstrap, &blobs, &cache2, &cache.join("store"));
-    fs2.restore_state(&v2blob).expect("v2 blob decodes");
-    let mut handler2 = RecordingHandler::default();
-    let n = fs2
-        .restore_dax_mappings(&mut handler2)
-        .expect("restore_dax_mappings");
-    assert_eq!(n, 1);
-    assert_eq!(handler2.maps[0].flags, 0, "v2 records re-map read-only");
-    assert_eq!(fs2.dax_scratch_len_for_test(), 0, "no scratches in a v2 capture");
+    let err = fs2.restore_state(&v2blob).expect_err("v2 must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-    // Fail closed on version skew: a newer-than-v3 blob is rejected, never
+    // And above the range: a newer-than-v4 blob is rejected, never
     // silently downgraded (the Phase 20 precedent).
-    let mut v4 = v.clone();
-    v4["version"] = serde_json::json!(4);
-    let mut v4blob = b"AVFSST01".to_vec();
-    serde_json::to_writer(&mut v4blob, &v4).expect("encode v4 blob");
-    let err = fs2.restore_state(&v4blob).expect_err("v4 must fail closed");
+    v["version"] = serde_json::json!(5);
+    let v5blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode v5 blob");
+    let err = fs2.restore_state(&v5blob).expect_err("v5 must fail closed");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -1113,8 +1092,7 @@ fn dax_restore_base_only_record_and_bogus_record() {
 
     let blob = fs.save_state().expect("save_state");
     // Doctor in a bogus record naming a nonexistent node id.
-    let mut v: serde_json::Value =
-        serde_json::from_slice(&blob[b"AVFSST01".len()..]).expect("blob json");
+    let mut v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
     v["dax_mappings"].as_array_mut().unwrap().push(serde_json::json!({
         "node": 999999u64,
         "foffset": 0,
@@ -1122,8 +1100,7 @@ fn dax_restore_base_only_record_and_bogus_record() {
         "moffset": 0xA00000u64,
         "writable": false,
     }));
-    let mut blob = b"AVFSST01".to_vec();
-    serde_json::to_writer(&mut blob, &v).expect("encode doctored blob");
+    let blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode doctored blob");
 
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");

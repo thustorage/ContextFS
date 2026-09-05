@@ -411,6 +411,19 @@ class AgentenvFcAdapter:
                     api("DELETE", f"/templates/{snap}", timeout=300)
                 except Exception:  # noqa: BLE001
                     pass
+            # the server does NOT reclaim snapshot layers on template
+            # delete — they accumulate until the disk fills (018 fanout
+            # died ENOSPC at 337GB of orphaned layers, 2026-09-05). With no
+            # live sandboxes/templates left, purging the store is safe.
+            import shutil
+            for store in SNAP_STORES:
+                if store.exists():
+                    for child in store.iterdir():
+                        try:
+                            shutil.rmtree(child) if child.is_dir() \
+                                else child.unlink()
+                        except OSError:
+                            pass
 
     # --------------------------------------------- cumulative store (metric)
     def cumulative_store_paths(self):
@@ -648,7 +661,10 @@ class AgentenvFcAdapter:
         failure)."""
         if req["verb"] != "fork":
             return
-        for c in m["children"]:
+        # a failed fork's metric row has no children list — deleting
+        # nothing must not kill the watcher thread (018 fanout, 2026-09-05:
+        # KeyError here stranded the driver's next go-wait)
+        for c in m.get("children", []):
             if c["sid"]:
                 try:
                     api("DELETE", f"/sandboxes/{c['sid']}", timeout=60)

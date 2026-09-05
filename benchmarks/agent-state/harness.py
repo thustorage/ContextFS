@@ -186,6 +186,25 @@ def _curl_fastfail_stamps():
 
 ACCEPTED_RC_DIVERGENCE = _curl_fastfail_stamps()
 
+# OSWorld family: `find / -iname "*Bauhaus*" 2>/dev/null` (092) flips rc
+# 0<->1 across restore lineages — the walk races transient /proc + /tmp
+# membership, symmetric both directions, no lost-write signature.
+for _orig, _rc in ((41456, 1), (68784, 0)):
+    ACCEPTED_RC_DIVERGENCE[("osworld-agentvfs-fc", "092", _orig)] = {
+        "rc": _rc,
+        "note": "workload race: find / observes transient /proc//tmp "
+                "membership; symmetric 0<->1 flips across lineages"}
+# OSWorld 023 on the agentenv arm: `ping -c 3 8.8.8.8` fails rc 1 in the
+# cold netns (REJECT policy) but SUCCEEDS after a snapshot restore — the
+# resumed desktop's fresh netns flows (the egress fastfail shim restores
+# fast-FAIL, but the route exists at all on this image). Netns restore
+# mechanics, not FS fidelity — the benchmark's subject is FS/runtime.
+ACCEPTED_RC_DIVERGENCE[("osworld-agentenv-fc", "023", 19927)] = {
+    "rc": 0,
+    "note": "netns restore leaks egress on the desktop image: cold=REJECT "
+            "(ping rc 1), restored=flows (rc 0). Environment artifact of "
+            "AgentENV's snapshot netns, not an FS-state divergence"}
+
 
 def _step_records(run_dir):
     """All STEP records from a cell's logs, in lineage-chronological order
@@ -298,12 +317,21 @@ def validate_rcs(run_dir, arm, instance):
         ref = occ[0]
         for r in occ[1:]:
             if r["rc"] != ref["rc"]:
-                unexpected.append({
+                entry = {
                     "orig": orig, "kind": ref["kind"],
                     "reference": {"rc": ref["rc"], "idx": ref["idx"],
                                   "lineage": ref.get("lin")},
                     "rerun": {"rc": r["rc"], "idx": r["idx"],
-                              "lineage": r.get("lin")}})
+                              "lineage": r.get("lin")}}
+                # the registry also covers within-arm lineage flips that
+                # are workload races (rc must match the rerun's) — 092's
+                # `find / -iname` reads transient /proc//tmp membership
+                acc = ACCEPTED_RC_DIVERGENCE.get((arm, instance, orig))
+                if acc and acc["rc"] == r["rc"]:
+                    entry["note"] = acc["note"]
+                    accepted.append(entry)
+                else:
+                    unexpected.append(entry)
     # cross-arm vs the null reference (natural first pass, no state ops)
     ref_log = (Path(run_dir).parent / f"{instance}.null.linear"
                / "run" / "driver.log")

@@ -25,6 +25,9 @@ lz4 = "1.28"
 zstd = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# state blob payload (save_state/restore_state) — binary since v4; see
+# vfs.rs STATE_BLOB_VERSION
+bincode = "1"
 fuse-backend-rs = { workspace = true, features = ["virtiofs"] }
 log = "0.4"
 nydus-api = { path = "../vendor/nydus/api" }

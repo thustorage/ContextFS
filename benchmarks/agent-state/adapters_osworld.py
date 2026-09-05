@@ -138,7 +138,10 @@ class OsworldAgentenvAdapter(AgentenvFcAdapter):
 
     name = "osworld-agentenv-fc"
     MEM_MB = 8192  # desktop + apps (the osworld-agentvfs-fc default envelope)
-    PROBE = "/home/user/agentstate-probe.bin"
+    # PROBE stays the parent's /testbed/agentstate-probe.bin: the probe
+    # steps write there (annotate.py PROBE_FILE; the driver root-creates
+    # /testbed in-guest). Pointing it at /home/user makes every fanout
+    # child "mismatch" on a file that never exists (018, 2026-09-05).
     IMAGE = "localhost:5050/osworld-desktop:latest"
     SETUP_STATE = Path("/mnt/disk/agentstate/setup-state")
 
@@ -150,7 +153,11 @@ class OsworldAgentenvAdapter(AgentenvFcAdapter):
             t0 = time.perf_counter()
             sb = aenv_api("POST", "/sandboxes-cold",
                           {"image": self.IMAGE, "timeout": AENV_TTL,
-                           "memoryMB": self.MEM_MB, "autoPause": False,
+                           # fanout runs 5 desktops at once — shrink per the
+                           # osworld-agentvfs-fc precedent (6 GiB x 5 fits)
+                           "memoryMB": int(os.environ.get(
+                               "AGENTVFS_AENV_OSW_MEM_MB", self.MEM_MB)),
+                           "autoPause": False,
                            "allowInternetAccess": False},
                           timeout=3600)  # first use converts the OCI image
             self.sid = sb["sandboxID"]

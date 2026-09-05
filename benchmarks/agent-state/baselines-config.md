@@ -298,7 +298,41 @@ First desktop-workload matrix, on the frozen OSWorld-V2 trajectories (`benchmark
 
 **The §4b pattern reproduces on the desktop family, with the expected twist**: agentenv's overlaybd path replays 2–22× faster per wall on read/GUI-dominated tasks, and the gap collapses on exec-bound work (003: 1.33× — compute dominates, FS serving stops mattering). 023's outsized 22.5× is the offline-exec asymmetry: agentenv's fast-fail egress kills pip/conda retries in ms while the agentvfs guest (no net device) burns real timeouts — a workload artifact, recorded, not a serving-path claim.
 
-**Verbs** (osworld-agentvfs-fc, linear cells: 5 checkpoints each): 023 checkpoints 0.9–2.7 s with store growth to 10.4 GB end-of-cell (writes from the conda/agent FS churn + the 1.1 GB setup-state extraction in the baseline); agentenv-fc checkpoints 2.6–4.1 s, and its **first checkpoint costs +35.9 GB store** (sealed overlaybd upper + memory layer + base-layer copy into the snapshot repo) — the structural store-cost asymmetry between block-level COW snapshots and content-addressed deltas, now measured on a desktop-scale guest.
+**Verbs — checkpoint latency** (ms; median over the cell's 5 checkpoints, [min–max]; linear shape carries no rollback/fork verbs on this family yet):
+
+| task | agentvfs | agentenv | avfs/aenv |
+|---|---|---|---|
+| 001 | 1075 [823–3417] | 3434 [2613–4121] | 0.31 |
+| 003 | 440 [379–973] | 3839 [2986–6029] | 0.11 |
+| 004 | 1332 [261–3882] | 2992 [2824–5095] | 0.45 |
+| 008 | 425 [184–3625] | 587 [570–617] | 0.72 |
+| 018 | 2364 [1366–3488] | 5638 [5213–5980] | 0.42 |
+| 022 | 227 [183–362] | 689 [597–1269] | 0.33 |
+| 023 | 1615 [585–3422] | 6290 [2847–6463] | 0.26 |
+| 024 | 1554 [1294–3285] | 5631 [5201–6209] | 0.28 |
+| 052 | 1368 [985–2734] | 5509 [2708–5590] | 0.25 |
+| 092 | 2470 [1298–2751] | 5280 [3456–5751] | 0.47 |
+| 097 | 346 [285–1475] | 4626 [3526–6303] | 0.07 |
+
+**agentvfs wins checkpoint latency on all 10 desktop tasks (ratio 0.07–0.72, median 0.31)** — the §2 memsnap/uffd path scales to the 8 GiB desktop envelope with no blow-up; agentenv's pause→seal→diff-mem capture pays 0.6–6.5 s per checkpoint at this RAM/dirtiness scale. Widest margins on the read-heavy tasks (097/003: 0.07/0.11), narrowest on the GUI-idle 008 (0.72 — nothing dirty on either side, both near floor).
+
+**Verbs — store cost** (GB): agentvfs column = end-of-cell cumulative store (5 checkpoints + workload deltas; content-addressed, baseline Full off the verb path per §2). agentenv column = Σ per-checkpoint snapshot-store growth (page-granular diff memory + sealed disk upper; no content dedup), first checkpoint noted separately when it carried the one-time base-layer copy into the snapshot repo:
+
+| task | agentvfs end-of-cell | agentenv Σcell | agentenv per-ckpt (post-first) | agentenv first ckpt |
+|---|---|---|---|---|
+| 001 | 4.2 | 54.4 | 4.6 | **35.9** (base copy) |
+| 003 | 4.7 | 25.1 | 5.3 | 3.9 |
+| 004 | 3.9 | 19.1 | 3.8 | 3.8 |
+| 008 | 0.7 | 3.3 | 0.7 | 0.7 |
+| 018 | 9.0 | 39.9 | 8.2 | 7.5 |
+| 022 | 0.6 | 3.6 | 0.7 | 0.7 |
+| 023 | 10.4 | 31.3 | 8.0 | 4.2 |
+| 024 | 8.4 | 40.0 | 8.1 | 7.7 |
+| 052 | 8.6 | 33.8 | 7.6 | 3.4 |
+| 092 | 9.2 | 34.3 | 7.4 | 5.0 |
+| 097 | 5.2 | 61.8 | 5.2 | **41.1** (base copy, post-rebuild image) |
+
+agentenv's per-checkpoint cost tracks workload RAM dirtiness (0.7 GB on GUI-idle 008/022; 7.4–8.2 GB on the edit/write-heavy 018/023/024/052/092) — page-granular diff memory with no cross-snapshot content dedup — and each new image generation pays a 36–41 GB base-layer copy on its first snapshot. agentvfs's whole-cell store stays at 0.6–10.4 GB, driven by FS churn rather than RAM dirtiness (setup-state extraction lands in the baseline, off the verb path). Per-cell totals: agentvfs ≤10.4 GB vs agentenv 19–62 GB on the dirty-heavy half of the matrix.
 
 **Infra findings folded into the arms**: (i) envd `POST /files` wedges on >~8 MB cumulative uploads — silent 200s with nothing written, then 502s (repro `debug_aenv_upload.py`); chunked puts don't save it → all large payloads (steps, setup state) baked into the image. (ii) Desktop bring-up hangs on ~1/4 of cold-created sandboxes (empty bringup.log, envd otherwise healthy) — adapter recreates the sandbox once and archives ps/ls forensics (`bringup-*.log`); every hung cell went green on the recreate. (iii) regctl needs `~/.config/regctl/config.json` `tls=disabled` for the localhost registry. (iv) Generation-faithful exec needs `HOME=/home/user` on all osworld arms (the 023 first run's tilde-execs all rc 1 under `HOME=/root`; rerun green).
 

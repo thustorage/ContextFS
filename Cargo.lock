@@ -32,6 +32,7 @@ dependencies = [
 name = "agentvfs"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "blake3",
  "fuse-backend-rs",
  "libc",

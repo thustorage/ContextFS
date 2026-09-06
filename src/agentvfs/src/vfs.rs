@@ -3895,14 +3895,20 @@ impl AgentVfs {
         // the rewound EOF for up to the guest's revalidation envelope —
         // stage_write would zero-extend the gap (the rewound-log NUL hole,
         // the p40 spike). Scratch nodes are excluded: their sizes ride the
-        // Phase 21 DAX machinery (re-materialized below).
+        // Phase 21 DAX machinery (re-materialized below). The probe runs
+        // per LIVE NODE and reads only mode+size, so it must not pay
+        // st_nlink (need_nlink=false — see overlay_stat): a marked
+        // hardlink member's group scan is O(tree) with an unmemoized attrs
+        // store read per entry, and H marked nodes x T entries per swap
+        // made a conda-scale rollback an hour-class 100%-CPU spin (the
+        // OSWorld 023 reset hang).
         let pre_swap_sizes: Vec<(u64, u64)> = self
             .table
             .live_ids_matching(&|n: &Node| !n.scratch)
             .into_iter()
             .filter_map(|id| {
                 let node = self.table.get(id)?;
-                let st = self.attr_for(&node).ok()?;
+                let st = self.attr_for(&node, false).ok()?;
                 ((st.st_mode & libc::S_IFMT) == libc::S_IFREG).then_some((id, st.st_size as u64))
             })
             .collect();
@@ -3935,7 +3941,8 @@ impl AgentVfs {
                 // A node the swap orphaned (rollback-deleted path, or a
                 // base-only restore the attr probe can no longer resolve)
                 // is not a shrink — the orphan sweep / ESTALE own those.
-                let Ok(st) = self.attr_for(&node) else {
+                // need_nlink=false, same per-node sweep argument as above.
+                let Ok(st) = self.attr_for(&node, false) else {
                     continue;
                 };
                 if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && (st.st_size as u64) < old_size {
@@ -4548,7 +4555,7 @@ impl AgentVfs {
         Ok(st)
     }
 
-    fn overlay_stat(&self, node: &Node, e: &WtEntry) -> io::Result<stat64> {
+    fn overlay_stat(&self, node: &Node, e: &WtEntry, need_nlink: bool) -> io::Result<stat64> {
         let block = self.read_attrs_opt(e)?;
         let size = match e.kind {
             EntryKind::Blob | EntryKind::Symlink => {
@@ -4557,8 +4564,15 @@ impl AgentVfs {
             _ => 0,
         };
         // nlink via link_count for live entries; a deleted node's path is
-        // tombstoned, so count surviving group members directly.
-        let nlink = if e.kind == EntryKind::Tree {
+        // tombstoned, so count surviving group members directly. The count
+        // is priced for per-op guest replies: a marked hardlink member's
+        // scan is O(tree) with an unmemoized attrs store read per entry, so
+        // per-LIVE-NODE swap probes (the Phase 39 shrink window, which
+        // never reads nlink) pass need_nlink=false — H marked nodes x T
+        // entries per rollback was the OSWorld 023 reset's hour-class spin.
+        let nlink = if !need_nlink {
+            1u64
+        } else if e.kind == EntryKind::Tree {
             2u64
         } else if node.deleted {
             match block.inode_id.filter(|_| attrs_shared(&block)) {
@@ -4617,8 +4631,8 @@ impl AgentVfs {
     /// staged lengths — strictly more protective against the p40 stale-view
     /// flush class, which is exactly the content the guest re-flushes after
     /// a restore. Takes handles_lock — callers must not hold it.
-    fn attr_for(&self, node: &Node) -> io::Result<stat64> {
-        let mut st = self.attr_for_committed(node)?;
+    fn attr_for(&self, node: &Node, need_nlink: bool) -> io::Result<stat64> {
+        let mut st = self.attr_for_committed(node, need_nlink)?;
         if node.open_handles > 0 {
             let staged_max = {
                 let handles = self.handles_lock();
@@ -4639,10 +4653,10 @@ impl AgentVfs {
         Ok(st)
     }
 
-    fn attr_for_committed(&self, node: &Node) -> io::Result<stat64> {
+    fn attr_for_committed(&self, node: &Node, need_nlink: bool) -> io::Result<stat64> {
         if node.deleted {
             if let Some(e) = node.deleted_entry {
-                return self.overlay_stat(node, &e);
+                return self.overlay_stat(node, &e, need_nlink);
             }
             return match node.backing {
                 Backing::Base(ino) => self.base_stat(node, ino),
@@ -4675,7 +4689,7 @@ impl AgentVfs {
                 if let Some(ino) = self.virtual_rafs_ino(node, &e)? {
                     return self.base_stat(node, ino);
                 }
-                self.overlay_stat(node, &e)
+                self.overlay_stat(node, &e, need_nlink)
             }
         }
     }
@@ -4735,7 +4749,7 @@ impl AgentVfs {
     }
 
     fn entry_for(&self, node: &Node) -> io::Result<Entry> {
-        let attr = self.attr_for(node)?;
+        let attr = self.attr_for(node, true)?;
         // Per-inode DAX mark (honored on `-o dax=inode` mounts): base-backed
         // regular files under `dax_prefixes` whose chunk layout the window
         // map can express (dax_layout_mappable — a dedup-fragmented file
@@ -4774,7 +4788,7 @@ impl AgentVfs {
     /// dentry afterwards (Gate 5 semantics). The store reads in
     /// overlay_stat are content-addressed and rollback-immune.
     fn reply_entry(&self, node: &Node, e: &WtEntry) -> io::Result<Entry> {
-        let attr = self.overlay_stat(node, e)?;
+        let attr = self.overlay_stat(node, e, true)?;
         // The mark-never-lapses rule covers create-family replies too
         // (link() of a scratch-backed node answers with the group node):
         // every attr-bearing reply must agree with `entry_for` or the
@@ -7168,7 +7182,7 @@ impl FileSystem for AgentVfs {
             return Ok((attr, Duration::ZERO));
         }
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
-        let st = self.attr_for(&node)?;
+        let st = self.attr_for(&node, true)?;
         // p75b: the mode rides the repetition line (dir-vs-file storm
         // attribution — §4bi follow-up).
         crate::census_detail::getattr_req(inode, st.st_mode);
@@ -7209,7 +7223,7 @@ impl FileSystem for AgentVfs {
                     }
                 }
             }
-            let st = self.attr_for(&node)?;
+            let st = self.attr_for(&node, true)?;
             return Ok((st, self.attr_timeout));
         }
 
@@ -7315,7 +7329,7 @@ impl FileSystem for AgentVfs {
             }
             self.table.bump_generation(node.id);
         }
-        let st = self.attr_for(&node)?;
+        let st = self.attr_for(&node, true)?;
         Ok((st, self.attr_timeout))
     }
 
@@ -8250,7 +8264,7 @@ impl FileSystem for AgentVfs {
         {
             return decline();
         }
-        let attr = self.attr_for(&node)?;
+        let attr = self.attr_for(&node, true)?;
         let size = attr.st_size;
         if (attr.st_mode & libc::S_IFMT) != libc::S_IFREG
             || size <= 0

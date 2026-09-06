@@ -454,6 +454,53 @@ fn rollback_bumps_all_live_generations() {
 }
 
 #[test]
+fn rollback_swap_probes_skip_hardlink_group_scans() {
+    // 023-scale regression (the OSWorld 023 reset hang, 2026-09-06): the
+    // swap's pre/post-rebuild probes run once per LIVE NODE and consume only
+    // mode+size. Routed through attr_for's st_nlink, every marked
+    // hardlink-group member paid link_count's O(tree) member scan — one
+    // unmemoized attrs store read per tree entry per marked node — H x T
+    // reads per rollback (023's conda setup: ~14.6k marked files over a
+    // ~50k-entry tree -> an hour-scale 100%-CPU spin inside the verb).
+    // The shrink window never reads nlink, so the probes must not either.
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("g"), 0o755, 0).unwrap();
+    let g = lp(&fs, "/g").unwrap();
+    const PLAIN: usize = 4000;
+    const MARKED: usize = 900;
+    for i in 0..PLAIN {
+        write_file(&fs, &format!("/g/p{i}"), b"x").unwrap();
+    }
+    for i in 0..MARKED {
+        let src = format!("/g/m{i}");
+        write_file(&fs, &src, b"shared").unwrap();
+        let e = lp(&fs, &src).unwrap();
+        fs.link(&c, e.inode, g.inode, &cstr(&format!("l{i}")))
+            .unwrap();
+        fs.forget(&c, e.inode, 1);
+    }
+    let r1 = fs.commit().expect("commit");
+    write_file(&fs, "/g/post", b"v2").unwrap();
+
+    let t0 = std::time::Instant::now();
+    fs.rollback(&r1).expect("rollback");
+    let elapsed = t0.elapsed();
+    eprintln!("rollback over {PLAIN} plain + {MARKED} marked nodes: {elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "swap probes must be per-node cheap (pre-fix: H x T attrs reads): {elapsed:?}"
+    );
+    // The swap landed: the post-commit write is gone, group content and
+    // st_nlink survive on the guest-visible path (real link_count there).
+    assert!(lp(&fs, "/g/post").is_err());
+    assert_eq!(read_file(&fs, "/g/m0").unwrap(), b"shared");
+    assert_eq!(read_file(&fs, "/g/l0").unwrap(), b"shared");
+    assert_eq!(getattr(&fs, "/g/m0").unwrap().st_nlink, 2);
+    fs.forget(&c, g.inode, 1);
+}
+
+#[test]
 fn rollback_with_delta_invalidates_precisely_and_sweeps_orphans() {
     // Phase 38: the delta rollback's invalidation is PRECISE — generations
     // bump only for the delta's paths (an unchanged path keeps the guest's

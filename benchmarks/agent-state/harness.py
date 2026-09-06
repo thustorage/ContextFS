@@ -204,6 +204,14 @@ ACCEPTED_RC_DIVERGENCE[("osworld-agentenv-fc", "023", 19927)] = {
     "note": "netns restore leaks egress on the desktop image: cold=REJECT "
             "(ping rc 1), restored=flows (rc 0). Environment artifact of "
             "AgentENV's snapshot netns, not an FS-state divergence"}
+# OSWorld 052 on the agentenv arm: `find / -iname "*travelhub*" 2>/dev/null`
+# flips rc 0->1 on the restored lineage — the same transient /proc+/tmp
+# membership race as 092's Bauhaus find (registered above), three rollbacks
+# re-running the same step.
+ACCEPTED_RC_DIVERGENCE[("osworld-agentenv-fc", "052", 17428)] = {
+    "rc": 1,
+    "note": "workload race: find / observes transient /proc//tmp "
+            "membership on the restored lineage (092's Bauhaus class)"}
 
 
 def _step_records(run_dir):

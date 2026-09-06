@@ -475,12 +475,18 @@ class Driver:
         at.write_text(json.dumps({"seq": seq, "verb": verb, **extra,
                                   "pc": self.pc, "ts": time.time()}))
         go = self.run_dir / f"go-{seq}.json"
-        t0 = time.time()
-        while not go.exists():
-            if time.time() - t0 > 900:
-                raise TimeoutError(f"go seq={seq} ({verb}) timed out")
+        # The budget counts POLLS, not wall time: a restore can re-anchor
+        # the guest clock (AgentENV delete+create-from-snapshot starts the
+        # resumed VM at host now) or suspend the process across the whole
+        # inter-verb segment — a wall deadline anchored at park time is
+        # already expired when the restored driver resumes (the 003
+        # agentenv reset death: exec-heavy segment > 900 s). 18000 x 50 ms
+        # = the same 900 s of actual waiting.
+        for _ in range(18000):
+            if go.exists():
+                return json.loads(go.read_text())
             time.sleep(0.05)
-        return json.loads(go.read_text())
+        raise TimeoutError(f"go seq={seq} ({verb}) timed out")
 
     def _wait_go_serial(self, verb, extra, seq):
         """Guest-side protocol: ATVERB out on the serial console, GO lines
@@ -490,10 +496,9 @@ class Driver:
         deltas); a bare "rb" token on the GO line triggers the apply."""
         payload = {"seq": seq, "verb": verb, **extra, "pc": self.pc}
         print(f"ATVERB {seq} {verb} {json.dumps(payload)}", flush=True)
-        t0 = time.time()
         buf = ""
         try:
-            return self._wait_go_serial_loop(verb, seq, t0, buf)
+            return self._wait_go_serial_loop(verb, seq, buf)
         finally:
             # Any exit from the wait (GO, timeout, apply failure) must
             # leave the upper writable — a forgotten freeze wedges the
@@ -503,11 +508,11 @@ class Driver:
             self._thaw_upper()
             self._drain_cleanup()
 
-    def _wait_go_serial_loop(self, verb, seq, t0, buf):
-        while True:
+    def _wait_go_serial_loop(self, verb, seq, buf):
+        # Poll-count budget, not wall time (same restore-suspend argument as
+        # _wait_go_file): 1800 select ticks x 0.5 s = the same 900 s.
+        for _ in range(1800):
             r, _, _ = select.select([sys.stdin], [], [], 0.5)
-            if time.time() - t0 > 900:
-                raise TimeoutError(f"go seq={seq} ({verb}) timed out")
             if not r:
                 continue
             chunk = os.read(sys.stdin.fileno(), 4096)
@@ -566,6 +571,7 @@ class Driver:
                                          int((time.monotonic() - t_cont) * 1000)),
                                       flush=True)
                     return res
+        raise TimeoutError(f"go seq={seq} ({verb}) timed out")
 
     def apply_rb_manifest(self, b64):
         """Phase 30: replay the rollback's tree_delta ops through the live

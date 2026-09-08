@@ -1,0 +1,33 @@
+{
+  "_comment": "Copy to gen-config.json and fill in api_key. gen-config.json is gitignored. Run with: ./run.sh",
+
+  "provider": "deepseek",
+  "model": "deepseek-v4-flash",
+  "api_key": "REPLACE_WITH_API_KEY",
+
+  "thinking": "high",
+
+  "_model_params": "Resolved from pi's built-in deepseek catalog (no models.json needed): api=openai-completions, baseUrl=https://api.deepseek.com, reasoning=true, contextWindow=1000000, maxTokens=384000, compat={thinkingFormat:deepseek, requiresReasoningContentOnAssistantMessages:true, supportsStore:false, supportsDeveloperRole:false}. deepseek-v4-flash supports only thinking=high or xhigh; minimal/low/medium map to null.",
+
+  "agent": "pi",
+  "agent_version": "",
+
+  "dataset": "terminal-bench/terminal-bench@4.0.0",
+  "env": "docker",
+
+  "include_tasks": [],
+  "exclude_tasks": ["terminal-bench/fp8-rmsnorm-gemm", "terminal-bench/jax-speedrun-gpu", "terminal-bench/math-eval-grader"],
+  "n_tasks": 0,
+
+  "n_attempts": 1,
+  "n_concurrent": 4,
+  "agent_timeout_multiplier": 1.0,
+  "disable_verification": false,
+
+  "tmp_root": "/mnt/disk/tmp/tbgen",
+  "jobs_dir": "/mnt/disk/tmp/tbgen/jobs",
+  "job_name": "",
+
+  "_host_network": "this host has no docker bridge egress; host-network.yaml overlay is required (same fix as trajectory-gen's --network host). Breaks multi-container compose tasks — exclude them.",
+  "host_network": true
+}

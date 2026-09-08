@@ -1,0 +1,11 @@
+# Host-network overlay for harbor's docker environments.
+# This gate host has no docker bridge egress (verified for SWE-bench trajgen,
+# 2026-08-06): containers on bridge networks cannot reach the internet, so
+# agent install (apt/nvm/npm) and the LLM API are unreachable. Compose
+# overlay putting the task's main service on the host network, same fix as
+# benchmarks/trajectory-gen's `docker run --network host`.
+# Caveat: breaks multi-container (docker-compose) tasks — main can no longer
+# resolve sidecar service names. Exclude those tasks when using this overlay.
+services:
+  main:
+    network_mode: host

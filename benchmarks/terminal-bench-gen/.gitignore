@@ -1,0 +1,6 @@
+gen-config.json
+jobs/
+__pycache__/
+# frozen trajectories are data artifacts — kept local and distributed as
+# tarballs (see freeze.py / README), not tracked in git
+frozen/

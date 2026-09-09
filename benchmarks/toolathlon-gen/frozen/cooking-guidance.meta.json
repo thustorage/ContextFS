@@ -1,0 +1,26 @@
+{
+  "task": "cooking-guidance",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 148.8,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-06-33-860Z_01a08646-fb04-7c28-af5c-7838a618bd7e.jsonl",
+  "steps_stats": {
+    "n_steps": 31,
+    "n_exec": 17,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 14,
+    "n_readonly_dropped": 12,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 124.994,
+    "session_id": "01a08646-fb04-7c28-af5c-7838a618bd7e"
+  },
+  "steps_file": "cooking-guidance.steps.jsonl",
+  "wall_seconds_total": 149.3
+}

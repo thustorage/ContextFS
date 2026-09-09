@@ -1,0 +1,5 @@
+gen-config.json
+out/
+seed-assets/
+frozen/*.steps.jsonl
+__pycache__/

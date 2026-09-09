@@ -1,0 +1,154 @@
+{
+  "source_runs": [
+    "20260909-130632"
+  ],
+  "frozen_at": "2026-09-09",
+  "generator": "toolathlon-gen",
+  "dataset": "hkust-nlp/Toolathlon tasks/finalpool (15 offline-replayable tasks)",
+  "agent": "pi",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "provider": "custom",
+  "thinking": "high",
+  "selection_criteria": [
+    "all 15 tasks pre-verified offline-only (local MCP servers, no web_search, no credentials; local preprocess+evaluation)",
+    "all generated trajectories with steps>0 frozen (no curation)",
+    "trajectories are capped workload replays; task resolution NOT graded"
+  ],
+  "tasks": [
+    {
+      "task": "arrange-workspace",
+      "status": "ok",
+      "steps": 30,
+      "exec": 15,
+      "write": 0,
+      "edit": 0,
+      "think_s": 24.408
+    },
+    {
+      "task": "cooking-guidance",
+      "status": "ok",
+      "steps": 31,
+      "exec": 17,
+      "write": 0,
+      "edit": 0,
+      "think_s": 124.994
+    },
+    {
+      "task": "courses-ta-hws",
+      "status": "ok",
+      "steps": 26,
+      "exec": 13,
+      "write": 0,
+      "edit": 0,
+      "think_s": 33.727
+    },
+    {
+      "task": "detect-revised-terms",
+      "status": "ok",
+      "steps": 33,
+      "exec": 21,
+      "write": 0,
+      "edit": 0,
+      "think_s": 108.611
+    },
+    {
+      "task": "dietary-health",
+      "status": "ok",
+      "steps": 24,
+      "exec": 12,
+      "write": 1,
+      "edit": 0,
+      "think_s": 97.35
+    },
+    {
+      "task": "excel-data-transformation",
+      "status": "ok",
+      "steps": 41,
+      "exec": 23,
+      "write": 0,
+      "edit": 0,
+      "think_s": 90.333
+    },
+    {
+      "task": "excel-market-research",
+      "status": "ok",
+      "steps": 17,
+      "exec": 9,
+      "write": 0,
+      "edit": 0,
+      "think_s": 32.593
+    },
+    {
+      "task": "imagenet",
+      "status": "ok",
+      "steps": 20,
+      "exec": 11,
+      "write": 1,
+      "edit": 0,
+      "think_s": 36.401
+    },
+    {
+      "task": "interview-report",
+      "status": "ok",
+      "steps": 21,
+      "exec": 10,
+      "write": 1,
+      "edit": 1,
+      "think_s": 41.381
+    },
+    {
+      "task": "paper-checker",
+      "status": "ok",
+      "steps": 37,
+      "exec": 16,
+      "write": 0,
+      "edit": 4,
+      "think_s": 59.056
+    },
+    {
+      "task": "ppt-analysis",
+      "status": "ok",
+      "steps": 34,
+      "exec": 18,
+      "write": 1,
+      "edit": 1,
+      "think_s": 49.831
+    },
+    {
+      "task": "privacy-desensitization",
+      "status": "ok",
+      "steps": 34,
+      "exec": 17,
+      "write": 0,
+      "edit": 0,
+      "think_s": 141.065
+    },
+    {
+      "task": "reimbursement-form-filler",
+      "status": "ok",
+      "steps": 22,
+      "exec": 12,
+      "write": 0,
+      "edit": 0,
+      "think_s": 29.643
+    },
+    {
+      "task": "sales-accounting",
+      "status": "ok",
+      "steps": 10,
+      "exec": 5,
+      "write": 0,
+      "edit": 0,
+      "think_s": 8.381
+    },
+    {
+      "task": "university-course-selection",
+      "status": "ok",
+      "steps": 135,
+      "exec": 71,
+      "write": 0,
+      "edit": 0,
+      "think_s": 208.846
+    }
+  ]
+}

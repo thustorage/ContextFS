@@ -1,0 +1,11 @@
+# Derivative of the Toolathlon task image with the Python/CLI tooling the 15
+# offline tasks need PREINSTALLED, so trajectories contain no pip-install
+# steps and replay stays deterministic under --network none.
+# Build:  docker build -f Dockerfile.agentstate -t toolathlon-task-image-agentstate:20260909 benchmarks/toolathlon-gen/
+FROM docker.io/lockon0927/toolathlon-task-image:1016beta
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends unzip poppler-utils \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip3 install --no-cache-dir \
+    openpyxl pandas pdfplumber python-docx python-pptx \
+    PyPDF2 PyMuPDF xlrd Pillow

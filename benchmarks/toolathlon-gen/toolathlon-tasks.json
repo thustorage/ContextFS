@@ -1,0 +1,131 @@
+{
+  "schema": "toolathlon-tasks/v1",
+  "_comment": "Registry of the 15 Toolathlon (hkust-nlp/Toolathlon, tasks/finalpool) tasks verified fully offline-replayable: all declared MCP servers are local-effect (filesystem/terminal/pdf-tools/excel/word/pptx/memory/howtocook), no web_search, no credentials, local-only preprocess + evaluation. The remaining 93 tasks need external SaaS/web or self-hosted service containers and are excluded.",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be",
+  "_image_comment": "Local derivative of docker.io/lockon0927/toolathlon-task-image:1016beta (digest sha256:4d04fe4e...) built by Dockerfile.agentstate: preinstalls openpyxl/pandas/pdfplumber/python-docx/python-pptx/PyPDF2/PyMuPDF/xlrd/Pillow + unzip/poppler-utils so trajectories carry no pip-install steps and replay offline under --network none. Local image ID in image_digest (no hub digest).",
+  "workspace": "/workspace",
+  "user": "root",
+  "tasks": {
+    "arrange-workspace": {
+      "task_dir": "finalpool/arrange-workspace",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "preprocess extracts initial_workspace.tar.gz (61MB, 22 files) stripping the wrapper dir; move/rename-heavy workload; evaluator demands exact tree equality",
+      "steps": 30
+    },
+    "cooking-guidance": {
+      "task_dir": "finalpool/cooking-guidance",
+      "replay_class": "low",
+      "prompt_notes": "The howtocook recipe database is materialized as markdown files under ./recipes/ (293 dishes, each with ingredient names and quantities). Read them directly instead of calling any recipe service.",
+      "seed_extra": "howtocook_recipes",
+      "notes": "no preprocess; recipes seeded from the task's own groundtruth_workspace/dishes (data source only, not the answers); replay: 1 diverged step (idx 22, read-only find/ pip-list probe, env-sensitive rc) \u2014 needs ACCEPTED_RC_DIVERGENCE registration before matrix use",
+      "steps": 31
+    },
+    "courses-ta-hws": {
+      "task_dir": "finalpool/courses-ta-hws",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "preprocess extracts files.tar.gz in place (542 small C/Python/Rust files); rename/delete-heavy",
+      "steps": 26
+    },
+    "detect-revised-terms": {
+      "task_dir": "finalpool/detect-revised-terms",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "copy-only seeding; 6 PDFs (~1.9MB) -> revised_terms.csv",
+      "steps": 33
+    },
+    "dietary-health": {
+      "task_dir": "finalpool/dietary-health",
+      "replay_class": "clean",
+      "prompt_notes": "Recipe ingredient and quantity data is in ./all_recipes.json (a JSON array of dish objects). Read it directly instead of calling any recipe service.",
+      "seed_extra": "howtocook_json",
+      "notes": "REQUIRES seed-assets/howtocook/all_recipes.json (run fetch_howtocook_assets.sh once); fs-light workload",
+      "steps": 24
+    },
+    "excel-data-transformation": {
+      "task_dir": "finalpool/excel-data-transformation",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "copy-only seeding; xlsx wide->long transform via python/pandas",
+      "steps": 41
+    },
+    "excel-market-research": {
+      "task_dir": "finalpool/excel-market-research",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "copy-only seeding; YoY growth computation over Market_Data.xlsx",
+      "steps": 17
+    },
+    "imagenet": {
+      "task_dir": "finalpool/imagenet",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "copy-only seeding; two large arXiv PDFs (66MB) -> survey.tex; read-heavy",
+      "steps": 20
+    },
+    "interview-report": {
+      "task_dir": "finalpool/interview-report",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "preprocess looks for files.tar.gz in the workspace but upstream ships it at the task root, so it soft-fails under the official harness too \u2014 faithful seeding = 4 initial files only; the agent creates 13 docx reports from scratch",
+      "steps": 21
+    },
+    "paper-checker": {
+      "task_dir": "finalpool/paper-checker",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "preprocess extracts files.tar.gz (my_paper/ LaTeX tree); small text edits across ~5 .tex files",
+      "steps": 37
+    },
+    "ppt-analysis": {
+      "task_dir": "finalpool/ppt-analysis",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "copy-only seeding; 403KB pptx + 60KB PDF -> NOTE.md",
+      "steps": 34
+    },
+    "privacy-desensitization": {
+      "task_dir": "finalpool/privacy-desensitization",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "preprocess extracts files.tar.gz (27 small text files) and creates desensitized_documents/; regex transform workload",
+      "steps": 34
+    },
+    "reimbursement-form-filler": {
+      "task_dir": "finalpool/reimbursement-form-filler",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "preprocess extracts bills/bills.tar.gz (40 receipt PDFs) into bills/; xlsx in-place rewrite",
+      "steps": 22
+    },
+    "sales-accounting": {
+      "task_dir": "finalpool/sales-accounting",
+      "replay_class": "clean",
+      "prompt_notes": "Your memory data is materialized at ./memory/memory.json (a JSONL knowledge graph with transaction records). Read it directly instead of calling any memory service.",
+      "seed_extra": "",
+      "notes": "copy-only seeding; memory.json already ships in initial_workspace; xlsx read-modify-write (append 5 rows)",
+      "steps": 10
+    },
+    "university-course-selection": {
+      "task_dir": "finalpool/university-course-selection",
+      "replay_class": "clean",
+      "prompt_notes": "",
+      "seed_extra": "",
+      "notes": "copy-only seeding; 4.4MB Chinese course-schedule PDF -> 4 xlsx outputs + deletes",
+      "steps": 135
+    }
+  }
+}

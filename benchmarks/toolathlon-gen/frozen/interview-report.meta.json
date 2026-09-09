@@ -1,0 +1,26 @@
+{
+  "task": "interview-report",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 44.7,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-08-47-754Z_01a08649-060a-7f55-99df-f542c8399beb.jsonl",
+  "steps_stats": {
+    "n_steps": 21,
+    "n_exec": 10,
+    "n_write": 1,
+    "n_edit": 1,
+    "n_think": 9,
+    "n_readonly_dropped": 0,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 41.381,
+    "session_id": "01a08649-060a-7f55-99df-f542c8399beb"
+  },
+  "steps_file": "interview-report.steps.jsonl",
+  "wall_seconds_total": 45.2
+}

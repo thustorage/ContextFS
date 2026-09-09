@@ -1,0 +1,26 @@
+{
+  "task": "university-course-selection",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 219.4,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-10-07-003Z_01a0864a-3b9b-7bf0-8564-a7385639c458.jsonl",
+  "steps_stats": {
+    "n_steps": 135,
+    "n_exec": 71,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 64,
+    "n_readonly_dropped": 1,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 208.846,
+    "session_id": "01a0864a-3b9b-7bf0-8564-a7385639c458"
+  },
+  "steps_file": "university-course-selection.steps.jsonl",
+  "wall_seconds_total": 219.9
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tb_report — aggregate the terminal-bench agent-state matrix.
+"""tb_report — aggregate the terminal-bench / toolathlon agent-state matrix.
 
 Reads benchmarks/agent-state/out/<task>.<arm>.<shape>/perop.csv +
 summary.json and prints per-arm/shape/verb latency stats (the perop.csv
@@ -25,7 +25,7 @@ def main():
     cells = {}  # (task, arm, shape) -> summary
     rows = defaultdict(list)  # (arm, shape, verb) -> [latency_us]
     stores = defaultdict(list)  # (arm, shape, verb) -> [store_bytes_delta]
-    for d in sorted(out_dir.glob("*.tb-*.*")):
+    for d in sorted(out_dir.glob("*.tb-*.*")) + sorted(out_dir.glob("*.ta-*.*")):
         if not d.is_dir():
             continue
         summ = d / "summary.json"

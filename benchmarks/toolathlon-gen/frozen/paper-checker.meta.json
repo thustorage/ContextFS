@@ -1,0 +1,26 @@
+{
+  "task": "paper-checker",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 63.5,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-09-03-002Z_01a08649-419a-79b8-9b5c-5b68856325ec.jsonl",
+  "steps_stats": {
+    "n_steps": 37,
+    "n_exec": 16,
+    "n_write": 0,
+    "n_edit": 4,
+    "n_think": 17,
+    "n_readonly_dropped": 2,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 59.056,
+    "session_id": "01a08649-419a-79b8-9b5c-5b68856325ec"
+  },
+  "steps_file": "paper-checker.steps.jsonl",
+  "wall_seconds_total": 63.9
+}

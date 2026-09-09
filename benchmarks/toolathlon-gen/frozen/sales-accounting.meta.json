@@ -1,0 +1,26 @@
+{
+  "task": "sales-accounting",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 11.0,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-10-00-920Z_01a0864a-23d8-77cf-b7eb-4f0d6c36aee9.jsonl",
+  "steps_stats": {
+    "n_steps": 10,
+    "n_exec": 5,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 5,
+    "n_readonly_dropped": 1,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 8.381,
+    "session_id": "01a0864a-23d8-77cf-b7eb-4f0d6c36aee9"
+  },
+  "steps_file": "sales-accounting.steps.jsonl",
+  "wall_seconds_total": 11.5
+}

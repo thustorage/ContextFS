@@ -1,0 +1,26 @@
+{
+  "task": "privacy-desensitization",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 145.9,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-09-26-971Z_01a08649-9f3b-7ef5-ab13-d926c52509a8.jsonl",
+  "steps_stats": {
+    "n_steps": 34,
+    "n_exec": 17,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 17,
+    "n_readonly_dropped": 0,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 141.065,
+    "session_id": "01a08649-9f3b-7ef5-ab13-d926c52509a8"
+  },
+  "steps_file": "privacy-desensitization.steps.jsonl",
+  "wall_seconds_total": 146.3
+}

@@ -44,6 +44,8 @@ from adapters_deltabox import DeltaboxSimAdapter  # noqa: E402
 from adapters_osworld import OsworldAgentenvAdapter, OsworldFcAdapter, \
     OsworldNullAdapter  # noqa: E402
 from adapters_tb import TbAgentenvAdapter, TbFcAdapter, TbNullAdapter  # noqa: E402
+from adapters_toolathlon import (TaAgentenvAdapter, TaFcAdapter,  # noqa: E402
+                                 TaNullAdapter)
 
 
 def sh(cmd, check=True, **kw):
@@ -155,7 +157,10 @@ ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "osworld-agentenv-fc": OsworldAgentenvAdapter,
             "tb-null": TbNullAdapter,
             "tb-agentvfs-fc": TbFcAdapter,
-            "tb-agentenv-fc": TbAgentenvAdapter}
+            "tb-agentenv-fc": TbAgentenvAdapter,
+            "ta-null": TaNullAdapter,
+            "ta-agentvfs-fc": TaFcAdapter,
+            "ta-agentenv-fc": TaAgentenvAdapter}
 
 
 # Accepted per-arm rc divergences (cross-arm check vs the null-arm
@@ -345,7 +350,12 @@ def validate_rcs(run_dir, arm, instance):
                 else:
                     unexpected.append(entry)
     # cross-arm vs the null reference (natural first pass, no state ops)
-    ref_arm = "tb-null" if arm.startswith("tb-") else "null"
+    if arm.startswith("tb-"):
+        ref_arm = "tb-null"
+    elif arm.startswith("ta-"):
+        ref_arm = "ta-null"
+    else:
+        ref_arm = "null"
     ref_log = (Path(run_dir).parent / f"{instance}.{ref_arm}.linear"
                / "run" / "driver.log")
     cross = {"skipped": "null reference missing"}

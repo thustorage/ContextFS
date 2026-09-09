@@ -1,0 +1,26 @@
+{
+  "task": "ppt-analysis",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 54.0,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-09-06-429Z_01a08649-4efd-7226-88af-7b06a6a3381b.jsonl",
+  "steps_stats": {
+    "n_steps": 34,
+    "n_exec": 18,
+    "n_write": 1,
+    "n_edit": 1,
+    "n_think": 14,
+    "n_readonly_dropped": 2,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 49.831,
+    "session_id": "01a08649-4efd-7226-88af-7b06a6a3381b"
+  },
+  "steps_file": "ppt-analysis.steps.jsonl",
+  "wall_seconds_total": 54.5
+}

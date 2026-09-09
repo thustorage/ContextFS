@@ -1,0 +1,26 @@
+{
+  "task": "courses-ta-hws",
+  "provider": "custom",
+  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "thinking": "high",
+  "image": "toolathlon-task-image-agentstate:20260909",
+  "image_digest": "[\"toolathlon-task-image-agentstate@sha256:a61685b7a49ead600908eeb31a4b6e785cadf407abf8fc127365ce55a18422be\"]",
+  "status": "ok",
+  "generation_seconds": 37.5,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-09T13-06-33-965Z_01a08646-fb6d-7e0d-a157-1e30076cfaaf.jsonl",
+  "steps_stats": {
+    "n_steps": 26,
+    "n_exec": 13,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 13,
+    "n_readonly_dropped": 0,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 33.727,
+    "session_id": "01a08646-fb6d-7e0d-a157-1e30076cfaaf"
+  },
+  "steps_file": "courses-ta-hws.steps.jsonl",
+  "wall_seconds_total": 38.1
+}

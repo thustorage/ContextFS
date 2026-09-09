@@ -43,6 +43,7 @@ from adapters_agentenv import AgentenvFcAdapter  # noqa: E402
 from adapters_deltabox import DeltaboxSimAdapter  # noqa: E402
 from adapters_osworld import OsworldAgentenvAdapter, OsworldFcAdapter, \
     OsworldNullAdapter  # noqa: E402
+from adapters_tb import TbAgentenvAdapter, TbFcAdapter, TbNullAdapter  # noqa: E402
 
 
 def sh(cmd, check=True, **kw):
@@ -151,7 +152,10 @@ ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "agentenv-fc": AgentenvFcAdapter, "deltabox-sim": DeltaboxSimAdapter,
             "osworld-null": OsworldNullAdapter,
             "osworld-agentvfs-fc": OsworldFcAdapter,
-            "osworld-agentenv-fc": OsworldAgentenvAdapter}
+            "osworld-agentenv-fc": OsworldAgentenvAdapter,
+            "tb-null": TbNullAdapter,
+            "tb-agentvfs-fc": TbFcAdapter,
+            "tb-agentenv-fc": TbAgentenvAdapter}
 
 
 # Accepted per-arm rc divergences (cross-arm check vs the null-arm
@@ -341,7 +345,8 @@ def validate_rcs(run_dir, arm, instance):
                 else:
                     unexpected.append(entry)
     # cross-arm vs the null reference (natural first pass, no state ops)
-    ref_log = (Path(run_dir).parent / f"{instance}.null.linear"
+    ref_arm = "tb-null" if arm.startswith("tb-") else "null"
+    ref_log = (Path(run_dir).parent / f"{instance}.{ref_arm}.linear"
                / "run" / "driver.log")
     cross = {"skipped": "null reference missing"}
     if ref_log.exists():

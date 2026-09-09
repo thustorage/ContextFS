@@ -374,7 +374,12 @@ class AgentenvFcAdapter:
                     f"test -f {GRUN}/steps-log.csv && echo done || "
                     # [r] anchor: a bare pattern matches this wrapper's own
                     # cmdline and "gone" would never print
-                    f"{{ pgrep -f '[r]eplay_driver.py' >/dev/null || echo gone; }}",
+                    f"{{ pgrep -f '[r]eplay_driver.py' >/dev/null 2>&1 || "
+                    # minimal task images ship no procps (14/21 of the
+                    # terminal-bench set died at the 120s "gone" grace,
+                    # 2026-09-09): /proc cmdline grep fallback, same anchor
+                    f"grep -qs '[r]eplay_driver[.]py' /proc/[0-9]*/cmdline || "
+                    f"echo gone; }}",
                     sid=sid, timeout=60)
             except subprocess.TimeoutExpired:
                 time.sleep(2)

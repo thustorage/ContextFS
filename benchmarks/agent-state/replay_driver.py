@@ -57,6 +57,30 @@ import urllib.request
 from pathlib import Path
 
 
+def proc_has(needle: str) -> bool:
+    """Is a process whose cmdline matches `needle` alive? pgrep -f with a
+    /proc fallback: minimal task images (no procps) still carry /proc
+    (terminal-bench slim images crashed probe_ticker_verify on the missing
+    pgrep binary — the tb-agentvfs-fc reset cells, 2026-09-08). pgrep gets
+    the needle unchanged (its bracket form guards against matching the
+    spawning shell's argv); the /proc scan strips brackets (plain substring;
+    this driver's own cmdline never contains it)."""
+    try:
+        return subprocess.run(["pgrep", "-f", needle],
+                              capture_output=True).returncode == 0
+    except FileNotFoundError:
+        pass
+    hay = needle.replace("[", "").replace("]", "").encode()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            if hay in Path(f"/proc/{name}/cmdline").read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
+
 def apply_unified_diff(text, diff):
     """Apply a unified diff to text. Exact hunk placement at the stated line
     numbers, with a small search window for drift (GUI-origin diffs apply to
@@ -1195,9 +1219,7 @@ class Driver:
         if self._rb_inplace and s.get("expect_inplace"):
             expect = s["expect_inplace"]
         log = f"/tmp/agentstate-ticker-{tag}.log"
-        proc = subprocess.run(
-            ["pgrep", "-f", f"[a]gentstate-ticker-{tag}[.]log"],
-            capture_output=True).returncode == 0
+        proc = proc_has(f"[a]gentstate-ticker-{tag}[.]log")
         p = Path(log)
         # bytes, not text: the Phase-39 rewound-log NUL-hole class (an
         # in-place rollback + a stale-offset append zero-extends the gap)

@@ -105,12 +105,11 @@ Output per run: `out/<run_id>/{gen-config.snapshot.json,
   workspace + baked shapes), `guest-init-toolathlon.sh`,
   `toolathlon_matrix.sh`, and the regression gate
   `scripts/gate27-toolathlon-matrix.sh` (4 diverse tasks × 3 shapes).
-- First gate run: **28/28 green** (`/mnt/disk/tmp/gate27-toolathlon`,
-  2026-09-09): 4 ta-null references + 12 ta-agentvfs-fc + 12
-  ta-agentenv-fc cells. agentvfs-fc vs agentenv-fc medians: linear
-  checkpoint 113 vs 418 ms, rollback 274 vs 493 ms, fork 1.7 vs 3.7 s;
-  agentenv's no-dedup store writes ~8–25× more bytes per cell, the §3d
-  storage trade-off reproduced on this family.
+- gate27 (4 diverse tasks × 3 shapes): **28/28 green** (2026-09-09).
+  Full matrix (`toolathlon_matrix.sh all`, 14 clean tasks): **98/98
+  green** (2026-09-10) — medians: linear checkpoint 119 vs 389 ms,
+  rollback 274 vs 451 ms, fork 2.1 vs 3.6 s, store 6–22 vs 146–180 GB
+  per phase (agentvfs-fc vs agentenv-fc).
 - Only `replay_class: "clean"` tasks enter the matrix (14 tasks;
   cooking-guidance stays out until its one env-sensitive probe step is
   registered in `ACCEPTED_RC_DIVERGENCE`).

@@ -22,10 +22,15 @@
 #   privacy-desensitization       many small writes, regex transforms (34 steps)
 #   university-course-selection   largest trajectory (135 steps), PDF -> xlsx
 #
-# Budgets: linear 2400s / fanout 1500s / reset 900s — gate26-inherited
-# PLACEHOLDERS, pending first-run evidence from a Toolathlon matrix (the
-# task set is different; re-budget in a reviewed commit once walls exist,
-# not a retcon). A breach fails the gate.
+# Budgets (frozen 2026-09-10, evidence: the first-run gate tree
+# /mnt/disk/tmp/gate27-toolathlon — 28 cells, max observed walls
+# linear 45 s / fanout 622 s / reset 33 s; budgets ≈2.6x. Fanout's floor
+# is structural: short trajectories park fork children at the parent's c2
+# checkpoint verb and the adapter discards them at its 600 s deadline, so
+# every short-task fanout cell lands ~610-660 s — the budget must clear
+# that floor. A breach fails the gate; re-budgeting is a separate
+# reviewed commit, not a retcon):
+#   linear 120s, fanout 1300s, reset 90s (env overrides for debugging only).
 #
 # Usage: scripts/gate27-toolathlon-matrix.sh
 #   OUT=...                      results tree (default /mnt/disk/tmp/gate27-toolathlon; host tmp policy: never /tmp)
@@ -49,9 +54,9 @@ TASKS="${GATE_TA_TASKS:-excel-market-research,paper-checker,privacy-desensitizat
 ARMS="${GATE_TA_ARMS:-ta-agentvfs-fc,ta-agentenv-fc}"
 SHAPES="${GATE_TA_SHAPES:-linear,fanout,reset}"
 [ "${GATE_TA_AENV:-1}" = 0 ] && ARMS="${ARMS//,ta-agentenv-fc/}" && ARMS="${ARMS//ta-agentenv-fc/}"
-BUDGET_linear="${GATE_TA_BUDGET_LINEAR:-2400}"
-BUDGET_fanout="${GATE_TA_BUDGET_FANOUT:-1500}"
-BUDGET_reset="${GATE_TA_BUDGET_RESET:-900}"
+BUDGET_linear="${GATE_TA_BUDGET_LINEAR:-120}"
+BUDGET_fanout="${GATE_TA_BUDGET_FANOUT:-1300}"
+BUDGET_reset="${GATE_TA_BUDGET_RESET:-90}"
 # per-task registry images reuse the base image's tag (toolathlon_agentenv_images.sh)
 TA_TAG=$(python3 -c "import json; print(json.load(open('$REG'))['image'].split(':')[-1])")
 

@@ -11,6 +11,19 @@
 #
 # Skips cells whose run dir exists (idempotent reruns). Per-cell stdout in
 # out/<cell>.stdout.log; one-line status rows in out/toolathlon-matrix.log.
+#
+# Deadline note (2026-09-10, 6/14 fanout cells failed before this fix):
+# do NOT export AGENTSTATE_WAIT_DONE_TIMEOUT_S here. tb_matrix.sh sets
+# 7200 for its multi-hour trajectories, but the env var OVERRIDES the
+# adapter's 600 s fork-child wait deadline (adapters_git.py
+# wait_done_timeout_s), and on short Toolathlon trajectories a fork
+# child's suffix slice overlaps the parent's c2 checkpoint verb — the
+# child parks at ATVERB by design (children are discarded after
+# measurement, adapters_fc.py _fork). With the 600 s default the adapter
+# kills the parked child before the driver's own 900 s go-timeout
+# (replay_driver.py _wait_go_serial_loop: 1800 x 0.5 s) and the cell
+# passes (gate27 evidence, same tasks); with 7200 the child rc=1s first
+# and completeness fails. All Toolathlon workloads finish far inside 600 s.
 set -u
 cd /home/zzh/agentvfs-public
 OUT=benchmarks/agent-state/out
@@ -32,8 +45,7 @@ run_cell() {  # arm shape task
     return
   fi
   echo "$(date '+%m-%d %H:%M') START $t $arm $shape" >> "$LOG"
-  AGENTSTATE_WAIT_DONE_TIMEOUT_S=7200 \
-    python3 benchmarks/agent-state/harness.py \
+  python3 benchmarks/agent-state/harness.py \
       --adapter "$arm" --instance "$t" --shape "$shape" \
       --frozen "$FROZEN" > "$d.stdout.log" 2>&1
   local rc=$?

@@ -1,0 +1,32 @@
+{
+  "task": "marketing.linkedin_company_update",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 146.3,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.8,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 5,
+    "passed": 4
+  },
+  "input_tokens": 713321,
+  "output_tokens": 29863,
+  "wall_seconds_total": 146.3,
+  "steps_stats": {
+    "n_steps": 112,
+    "n_toolcall": 88,
+    "n_think": 23,
+    "think_seconds_total": 142.2,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 0,
+    "observation_gaps": 0
+  },
+  "steps_file": "marketing.linkedin_company_update.steps.jsonl"
+}

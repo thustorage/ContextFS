@@ -1,0 +1,32 @@
+{
+  "task": "marketing.instagram_approved_asset_publish",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 28.5,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 1.0,
+  "gen_passed": true,
+  "gen_assertions": {
+    "total": 4,
+    "passed": 4
+  },
+  "input_tokens": 38089,
+  "output_tokens": 4367,
+  "wall_seconds_total": 28.5,
+  "steps_stats": {
+    "n_steps": 16,
+    "n_toolcall": 8,
+    "n_think": 7,
+    "think_seconds_total": 24.4,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 2,
+    "observation_gaps": 0
+  },
+  "steps_file": "marketing.instagram_approved_asset_publish.steps.jsonl"
+}

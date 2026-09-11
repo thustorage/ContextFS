@@ -1,0 +1,29 @@
+# automationbench-gen fixture image — the replay environment for all three
+# ab-* arms (built locally, digest-pinned in automationbench-tasks.json; the
+# generation step does NOT need it — the world is in-process on the host).
+#
+# Everything the replay touches is preinstalled: replay is strictly
+# network-off, so uv sync happens HERE, once, at image build.
+FROM python:3.13-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.6 /uv /uvx /bin/
+
+# guest-init + driver runtime needs beyond python: procps (pgrep — the
+# ticker probes' /proc fallback covers slim images, but keep the binary),
+# bash/mount come with the base; reboot is absent on slim (guest-init's
+# halt/sysrq backstop is the exit path there).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        procps \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/automationbench
+COPY pyproject.toml uv.lock README.md .python-version ./
+COPY automationbench/ ./automationbench/
+RUN uv sync --locked --no-dev
+
+ENV PATH=/opt/automationbench/.venv/bin:/usr/local/bin:/usr/bin:/sbin:/bin \
+    AGENTSTATE_AB_PYTHON=/opt/automationbench/.venv/bin/python
+
+# /workspace (the registry workspace) and /testbed (annotate.py's probe
+# dir) must exist writable
+RUN mkdir -p /workspace /testbed && chmod 0777 /workspace /testbed

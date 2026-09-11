@@ -38,14 +38,18 @@ __pycache__/
 
 # Local-only benchmark corpora and reference papers; not shipped
 benchmarks/AgentBench/
+benchmarks/AutomationBench/
 benchmarks/OSWorld-V2/
 benchmarks/RoadmapBench/
 benchmarks/SWE-bench/
 benchmarks/SWE-smith/
 benchmarks/TASTE-task-synthesis-from-tool-sequence-evolution/
+benchmarks/Toolathlon/
 benchmarks/beaver/
 benchmarks/codeclash/
+benchmarks/cybergym/
 benchmarks/osworld/
+benchmarks/terminal-bench/
 docs/*.pdf
 docs/papers/
 thirdparty/
@@ -60,3 +64,4 @@ CLAUDE.md
 /.gate8/
 baselines/agentfs
 baselines/branchfs
+paper-figs

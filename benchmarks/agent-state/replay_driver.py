@@ -10,6 +10,9 @@ steps deterministically:
            the mounted mirror
   write  — write file (pi write-tool semantics)
   edit   — unique oldText->newText replacement (pi edit-tool semantics)
+  toolcall — replay one recorded SaaS tool call against the in-guest
+           AutomationBench episode world (heap-state family; JSONL to the
+           ab_playback serve process — see step_toolcall)
   verb   — checkpoint/fork/rollback: post run/atverb-<seq>.json and wait
            for run/go-<seq>.json from the harness (quiescent point: no
            step in flight). rollback carries resume_step: the driver
@@ -143,6 +146,11 @@ class Driver:
         self.gui_timeout = gui_timeout
         self.phase = None
         self._gui_usable = None
+        # automationbench-gen toolcall steps (heap-state family): the
+        # long-lived ab_playback serve process holding the episode world.
+        # None until the first toolcall step; a broken helper resets it to
+        # None so the failure repeats loudly per step instead of wedging.
+        self._ab_proc = None
         # Phase 16 census step markers (armed via guest-init.sh's
         # AGENTVFS_CENSUS=1; no-op otherwise — non-census arms unchanged)
         self.census_markers = os.environ.get("AGENTVFS_CENSUS") == "1"
@@ -1071,6 +1079,158 @@ class Driver:
             return 1
         return 0
 
+    # ------------------------------- automationbench-gen kind (heap state)
+    # The step_gui pattern extended to a HEAP-STATE workload: the replayed
+    # effect lives in a separate python process's memory (the episode world
+    # — a pydantic object graph), not the fs. The driver talks JSONL to the
+    # serve mode of /opt/agentstate/ab_playback.py (baked by
+    # fc_fixture_automationbench.sh); the helper mirrors the runner's
+    # tool-dispatch path (update_tool_args {}-normalization + world
+    # injection, error observations instead of crashes). Because the world
+    # lives in the helper's heap, a VM checkpoint/rollback/fork captures it
+    # with the guest's RAM snapshot — the memsnap path this family exists
+    # to exercise (quiescent verb points keep the pipe empty and the helper
+    # idle at capture time, so a restore rewinds driver and world together).
+    AB_HELPER = "/opt/agentstate/ab_playback.py"
+    AB_EVAL_TOOL = "__ab_eval__"
+
+    @staticmethod
+    def _ab_python():
+        # the fixture image's uv venv python (automationbench + deps);
+        # system python3 is the fallback for host-side tests
+        return os.environ.get("AGENTSTATE_AB_PYTHON", "python3")
+
+    def _ab_task(self):
+        """The episode's task id: baked per-task by the fixture (guest-init
+        exports it from /opt/agentstate/ab-task) or passed by the adapter
+        (docker/agentenv arms). Loud when absent — without it the helper
+        cannot even find the task def."""
+        task = os.environ.get("AGENTSTATE_AB_TASK")
+        if not task:
+            print("toolcall: AGENTSTATE_AB_TASK is unset — the adapter/"
+                  "guest-init must name the task (task-def lookup key)",
+                  file=sys.stderr)
+        return task
+
+    def _ab_helper(self):
+        """The long-lived playback process; started lazily at the first
+        toolcall step. The helper checks imports + task defs at startup, so
+        a broken environment dies BEFORE the ready line — surfaced here as
+        a loud rc instead of a silent no-op."""
+        if self._ab_proc is not None:
+            return self._ab_proc
+        helper = Path(os.environ.get("AGENTSTATE_AB_HELPER", self.AB_HELPER))
+        if not helper.exists():
+            print(f"toolcall: helper missing: {helper} (baked by the "
+                  f"fixture; AGENTSTATE_AB_HELPER overrides)", file=sys.stderr)
+            return None
+        try:
+            proc = subprocess.Popen(
+                [self._ab_python(), str(helper), "serve"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                # helper stderr rides the driver's stderr (driver.log /
+                # serial console): import/task-def failures stay visible
+                stderr=None,
+                env=self.exec_env)
+        except OSError as e:
+            print(f"toolcall: helper spawn failed: {e}", file=sys.stderr)
+            return None
+        try:
+            ready = None
+            r, _, _ = select.select([proc.stdout], [], [], 120)
+            if r:
+                ready = json.loads(proc.stdout.readline())
+        except (OSError, json.JSONDecodeError, ValueError):
+            ready = None
+        if not ready or not ready.get("ok"):
+            print(f"toolcall: helper never became ready "
+                  f"(startup import/task-def failure — see its stderr above)",
+                  file=sys.stderr)
+            proc.kill()
+            return None
+        self._ab_proc = proc
+        return proc
+
+    def _ab_request(self, req, timeout=120):
+        """One JSONL round trip with the helper; None on any transport
+        failure (caller records rc 2 and resets the process)."""
+        proc = self._ab_helper()
+        if proc is None:
+            return None
+        try:
+            proc.stdin.write((json.dumps(req) + "\n").encode())
+            proc.stdin.flush()
+            r, _, _ = select.select([proc.stdout], [], [], timeout)
+            if not r:
+                print(f"toolcall: helper timeout {timeout}s "
+                      f"(op {req.get('op')})", file=sys.stderr)
+                proc.kill()
+                return None
+            return json.loads(proc.stdout.readline())
+        except (OSError, ValueError) as e:
+            print(f"toolcall: helper transport failed: {e}", file=sys.stderr)
+            proc.kill()
+            return None
+
+    def _tool_log(self, idx, tool, rc, out):
+        """Append one toolcall step's observation to run/tool.log (same
+        forensics role as exec.log: open/append/close per entry)."""
+        entry = (f"=== toolcall idx={idx} orig={self.steps[idx].get('orig')} "
+                 f"lineage={self.lineage} rc={rc} tool={tool}\n")
+        try:
+            with open(self.run_dir / "tool.log", "ab") as fh:
+                fh.write(entry.encode())
+                fh.write(out[-262144:])
+                if not out.endswith(b"\n"):
+                    fh.write(b"\n")
+        except OSError as e:
+            print(f"tool.log write failed: {e}", file=sys.stderr)
+
+    def step_toolcall(self, s):
+        """Replay one recorded tool call against the in-guest episode world.
+        rc contract: 0 = dispatched — a gen-faithful tool error IS the
+        observation, rc 0 (the agent saw it and continued), and that
+        includes unknown-tool names: verifiers' tool_map KeyError became
+        the observation 'name' at gen time, so the helper reproduces
+        exactly that with no mutation; 2 = broken replay environment
+        (helper/import/task def); 3 = malformed request (replay-side
+        bug); the trailing __ab_eval__ step runs the task's rubric in-guest
+        and writes <run-dir>/ab-eval.json — its rc is the strict pass/fail
+        (deterministic world ⇒ same calls ⇒ same score on every arm; a
+        broken restore shows up as a cross-arm rc mismatch). Steps may
+        carry "gen_ids": the runtime ids their generation observation
+        minted — forwarded so the helper can re-mint them against a fresh
+        world (id-coupled trajectories; see ab_playback's docstring)."""
+        task = self._ab_task()
+        if not task:
+            return 2
+        tool = s.get("tool") or ""
+        resp = self._ab_request({"op": "call", "task": task, "tool": tool,
+                                 "args": s.get("args") or {},
+                                 "gen_ids": s.get("gen_ids"),
+                                 "out": str(self.run_dir / "ab-eval.json")})
+        if resp is None:
+            self._ab_proc = None
+            return 2
+        rc = resp.get("rc", 2)
+        if not resp.get("ok") and rc == 2:
+            self._ab_proc = None
+        if tool == self.AB_EVAL_TOOL:
+            ev = resp.get("eval") or {}
+            print(f"AB-EVAL task={task} partial_credit="
+                  f"{ev.get('partial_credit')} passed={ev.get('passed')} "
+                  f"world_sha256={str(ev.get('world_sha256'))[:16]}",
+                  file=sys.stderr, flush=True)
+            self._tool_log(self.pc, tool, rc,
+                           json.dumps(ev, indent=2).encode(errors="replace"))
+            return rc
+        obs = resp.get("obs") or ""
+        if resp.get("error"):
+            print(f"toolcall {tool}: tool-error observation (gen-faithful): "
+                  f"{obs[:160]}", file=sys.stderr)
+        self._tool_log(self.pc, tool, rc, obs.encode(errors="replace"))
+        return rc
+
     def probe_atomicity_write(self, s):
         unit = hashlib.sha256(s.get("tag", "probe").encode()).hexdigest().encode() + b"\n"
         content = (unit * (s["bytes"] // len(unit) + 1))[: s["bytes"]]
@@ -1394,6 +1554,13 @@ class Driver:
                 rc = self.step_marker(s)
             elif kind == "gui":
                 rc = 0  # children share one display; parent drives the GUI
+            elif kind == "toolcall":
+                # children share the parent's helper PROCESS — an os.fork
+                # cannot copy a separate world. Heap-state forks ride the
+                # fc arm's VM-level fork (fork_len mode resumes this same
+                # run() loop against the forked helper+world), never this
+                # criu-style child path.
+                rc = 0
             self.log(pc, kind, f"child{idx}:{s.get('command', s.get('path', ''))[:60]}",
                      time.time(), 0.0, rc)
             done += 1
@@ -1462,6 +1629,9 @@ class Driver:
             elif kind == "read":
                 rc = self.step_read(s)
                 detail = f"{s['path']} x{s.get('count', 1)}"
+            elif kind == "toolcall":
+                rc = self.step_toolcall(s)
+                detail = f"{s.get('tool')} {str(s.get('args'))[:60]}"
             elif kind == "verb":
                 verb = s["verb"]
                 extra = {k: v for k, v in s.items() if k not in ("kind", "verb")}

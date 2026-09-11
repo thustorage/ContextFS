@@ -1,0 +1,32 @@
+{
+  "task": "hr.multi_app_new_hire_setup",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 465.4,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.0,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 8,
+    "passed": 0
+  },
+  "input_tokens": 2531367,
+  "output_tokens": 109025,
+  "wall_seconds_total": 465.4,
+  "steps_stats": {
+    "n_steps": 426,
+    "n_toolcall": 380,
+    "n_think": 45,
+    "think_seconds_total": 461.2,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 7,
+    "observation_gaps": 0
+  },
+  "steps_file": "hr.multi_app_new_hire_setup.steps.jsonl"
+}

@@ -1,0 +1,32 @@
+{
+  "task": "support.zendesk_intercom_company_sync",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 69.3,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.8571428571428571,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 21,
+    "passed": 18
+  },
+  "input_tokens": 57486,
+  "output_tokens": 14931,
+  "wall_seconds_total": 69.3,
+  "steps_stats": {
+    "n_steps": 37,
+    "n_toolcall": 29,
+    "n_think": 7,
+    "think_seconds_total": 65.0,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 21,
+    "observation_gaps": 0
+  },
+  "steps_file": "support.zendesk_intercom_company_sync.steps.jsonl"
+}

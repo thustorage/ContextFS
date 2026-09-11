@@ -1,0 +1,32 @@
+{
+  "task": "sales.calendly_sla_monitoring",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 81.2,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 1.0,
+  "gen_passed": true,
+  "gen_assertions": {
+    "total": 6,
+    "passed": 6
+  },
+  "input_tokens": 235577,
+  "output_tokens": 17876,
+  "wall_seconds_total": 81.2,
+  "steps_stats": {
+    "n_steps": 47,
+    "n_toolcall": 32,
+    "n_think": 14,
+    "think_seconds_total": 77.1,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 8,
+    "observation_gaps": 0
+  },
+  "steps_file": "sales.calendly_sla_monitoring.steps.jsonl"
+}

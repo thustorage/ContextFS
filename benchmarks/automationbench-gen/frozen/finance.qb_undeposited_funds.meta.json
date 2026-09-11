@@ -1,0 +1,32 @@
+{
+  "task": "finance.qb_undeposited_funds",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 129.8,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 1.0,
+  "gen_passed": true,
+  "gen_assertions": {
+    "total": 3,
+    "passed": 3
+  },
+  "input_tokens": 138632,
+  "output_tokens": 27394,
+  "wall_seconds_total": 129.8,
+  "steps_stats": {
+    "n_steps": 45,
+    "n_toolcall": 32,
+    "n_think": 12,
+    "think_seconds_total": 125.6,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 7,
+    "observation_gaps": 0
+  },
+  "steps_file": "finance.qb_undeposited_funds.steps.jsonl"
+}

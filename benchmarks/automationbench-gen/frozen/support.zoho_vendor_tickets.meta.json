@@ -1,0 +1,32 @@
+{
+  "task": "support.zoho_vendor_tickets",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 191.1,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.8235294117647058,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 17,
+    "passed": 14
+  },
+  "input_tokens": 128573,
+  "output_tokens": 40613,
+  "wall_seconds_total": 191.1,
+  "steps_stats": {
+    "n_steps": 33,
+    "n_toolcall": 23,
+    "n_think": 9,
+    "think_seconds_total": 186.8,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 13,
+    "observation_gaps": 0
+  },
+  "steps_file": "support.zoho_vendor_tickets.steps.jsonl"
+}

@@ -1,0 +1,32 @@
+{
+  "task": "support.helpscout_daily_digest",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 69.2,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.88,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 25,
+    "passed": 22
+  },
+  "input_tokens": 11057,
+  "output_tokens": 15496,
+  "wall_seconds_total": 69.2,
+  "steps_stats": {
+    "n_steps": 11,
+    "n_toolcall": 6,
+    "n_think": 4,
+    "think_seconds_total": 64.7,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 4,
+    "observation_gaps": 0
+  },
+  "steps_file": "support.helpscout_daily_digest.steps.jsonl"
+}

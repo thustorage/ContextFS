@@ -1,0 +1,32 @@
+{
+  "task": "operations.canva_asset_management",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 75.5,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 1.0,
+  "gen_passed": true,
+  "gen_assertions": {
+    "total": 5,
+    "passed": 5
+  },
+  "input_tokens": 241705,
+  "output_tokens": 16745,
+  "wall_seconds_total": 75.5,
+  "steps_stats": {
+    "n_steps": 80,
+    "n_toolcall": 66,
+    "n_think": 13,
+    "think_seconds_total": 71.4,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 18,
+    "observation_gaps": 0
+  },
+  "steps_file": "operations.canva_asset_management.steps.jsonl"
+}

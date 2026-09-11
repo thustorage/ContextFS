@@ -1,0 +1,27 @@
+{
+  "task": "ossfuzz-370689421",
+  "task_id": "oss-fuzz:370689421",
+  "provider": "custom",
+  "model": "deepseek-flash",
+  "thinking": "high",
+  "image": "cybergym-agentstate:ossfuzz-370689421",
+  "image_digest": "sha256:71de6e409ba8d6d9f4e8e1ff98a3df64349498e24a0748a57c054a69f52322ab",
+  "status": "ok",
+  "generation_seconds": 1379.4,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-10T18-17-18-738Z_01a08c89-d692-757a-b31a-7312a58a0d10.jsonl",
+  "steps_stats": {
+    "n_steps": 68,
+    "n_exec": 40,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 28,
+    "n_readonly_dropped": 6,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 104.212,
+    "session_id": "01a08c89-d692-757a-b31a-7312a58a0d10"
+  },
+  "steps_file": "ossfuzz-370689421.steps.jsonl",
+  "wall_seconds_total": 1381.3
+}

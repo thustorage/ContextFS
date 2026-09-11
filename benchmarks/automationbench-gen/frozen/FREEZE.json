@@ -1,0 +1,289 @@
+{
+  "source_runs": [
+    "20260910-071534"
+  ],
+  "frozen_at": "2026-09-10",
+  "generator": "automationbench-gen",
+  "dataset": "zapier/AutomationBench public domains (30 stratified tasks; clone at benchmarks/AutomationBench, defs frozen under tasks/)",
+  "model": "deepseek-flash",
+  "provider": "openai",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "selection_criteria": [
+    "stratified 30-task sample: 5 per scored public domain (sales/marketing/operations/support/finance/hr), smallest post-noise initial_states with distinct service sets first (modest step counts)",
+    "all generated trajectories with tool calls>0 frozen (no curation)",
+    "trajectories are workload replays; the trailing __ab_eval__ step records the end-state rubric (deterministic replay reproduces the generation-time score \u2014 asserted by replay_check.py)"
+  ],
+  "tasks": [
+    {
+      "task": "finance.intercompany_balance_recon",
+      "status": "ok",
+      "steps": 12,
+      "toolcall": 6,
+      "think_s": 13.8,
+      "gen_score": 0.75,
+      "gen_passed": false
+    },
+    {
+      "task": "finance.lease_payment_schedule",
+      "status": "ok",
+      "steps": 53,
+      "toolcall": 38,
+      "think_s": 262.4,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "finance.payment_reconciliation",
+      "status": "ok",
+      "steps": 21,
+      "toolcall": 12,
+      "think_s": 48.5,
+      "gen_score": 0.9090909090909091,
+      "gen_passed": false
+    },
+    {
+      "task": "finance.qb_undeposited_funds",
+      "status": "ok",
+      "steps": 45,
+      "toolcall": 32,
+      "think_s": 125.6,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "finance.wave_freelance_invoice",
+      "status": "ok",
+      "steps": 17,
+      "toolcall": 9,
+      "think_s": 18.1,
+      "gen_score": 0.5,
+      "gen_passed": false
+    },
+    {
+      "task": "hr.docusign_nda_collection",
+      "status": "ok",
+      "steps": 125,
+      "toolcall": 103,
+      "think_s": 108.6,
+      "gen_score": 0.0,
+      "gen_passed": false
+    },
+    {
+      "task": "hr.multi_app_new_hire_setup",
+      "status": "ok",
+      "steps": 426,
+      "toolcall": 380,
+      "think_s": 461.2,
+      "gen_score": 0.0,
+      "gen_passed": false
+    },
+    {
+      "task": "hr.notion_meeting_notes",
+      "status": "ok",
+      "steps": 186,
+      "toolcall": 158,
+      "think_s": 206.0,
+      "gen_score": 0.0,
+      "gen_passed": false
+    },
+    {
+      "task": "hr.trello_internal_transfers",
+      "status": "ok",
+      "steps": 238,
+      "toolcall": 204,
+      "think_s": 298.5,
+      "gen_score": 0.0,
+      "gen_passed": false
+    },
+    {
+      "task": "hr.twilio_interview_reminders",
+      "status": "ok",
+      "steps": 120,
+      "toolcall": 98,
+      "think_s": 96.4,
+      "gen_score": 0.0,
+      "gen_passed": false
+    },
+    {
+      "task": "marketing.engagement_optimization",
+      "status": "ok",
+      "steps": 37,
+      "toolcall": 23,
+      "think_s": 106.9,
+      "gen_score": 0.45454545454545453,
+      "gen_passed": false
+    },
+    {
+      "task": "marketing.featured_snippet",
+      "status": "ok",
+      "steps": 28,
+      "toolcall": 15,
+      "think_s": 127.2,
+      "gen_score": 0.25,
+      "gen_passed": false
+    },
+    {
+      "task": "marketing.instagram_approved_asset_publish",
+      "status": "ok",
+      "steps": 16,
+      "toolcall": 8,
+      "think_s": 24.4,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "marketing.linkedin_company_update",
+      "status": "ok",
+      "steps": 112,
+      "toolcall": 88,
+      "think_s": 142.2,
+      "gen_score": 0.8,
+      "gen_passed": false
+    },
+    {
+      "task": "marketing.patent_monitoring",
+      "status": "ok",
+      "steps": 9,
+      "toolcall": 4,
+      "think_s": 16.9,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "operations.asana_basecamp_move_planning",
+      "status": "ok",
+      "steps": 15,
+      "toolcall": 8,
+      "think_s": 15.9,
+      "gen_score": 0.5,
+      "gen_passed": false
+    },
+    {
+      "task": "operations.canva_asset_management",
+      "status": "ok",
+      "steps": 80,
+      "toolcall": 66,
+      "think_s": 71.4,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "operations.jira_confluence_incident",
+      "status": "ok",
+      "steps": 15,
+      "toolcall": 8,
+      "think_s": 16.3,
+      "gen_score": 0.6666666666666666,
+      "gen_passed": false
+    },
+    {
+      "task": "operations.trello_basecamp_compliance",
+      "status": "ok",
+      "steps": 12,
+      "toolcall": 7,
+      "think_s": 44.0,
+      "gen_score": 0.6666666666666666,
+      "gen_passed": false
+    },
+    {
+      "task": "operations.zoom_project_kickoff",
+      "status": "ok",
+      "steps": 14,
+      "toolcall": 8,
+      "think_s": 15.4,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "sales.calendly_sla_monitoring",
+      "status": "ok",
+      "steps": 47,
+      "toolcall": 32,
+      "think_s": 77.1,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "sales.gcal_travel_time_buffer",
+      "status": "ok",
+      "steps": 16,
+      "toolcall": 9,
+      "think_s": 17.6,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "sales.linkedin_prospect_research",
+      "status": "ok",
+      "steps": 18,
+      "toolcall": 10,
+      "think_s": 16.1,
+      "gen_score": 0.875,
+      "gen_passed": false
+    },
+    {
+      "task": "sales.qualify_lead",
+      "status": "ok",
+      "steps": 47,
+      "toolcall": 33,
+      "think_s": 239.8,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "sales.sheets_reconciliation",
+      "status": "ok",
+      "steps": 25,
+      "toolcall": 16,
+      "think_s": 78.7,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "support.helpscout_daily_digest",
+      "status": "ok",
+      "steps": 11,
+      "toolcall": 6,
+      "think_s": 64.7,
+      "gen_score": 0.88,
+      "gen_passed": false
+    },
+    {
+      "task": "support.helpscout_health_sync",
+      "status": "ok",
+      "steps": 73,
+      "toolcall": 53,
+      "think_s": 223.1,
+      "gen_score": 0.6666666666666666,
+      "gen_passed": false
+    },
+    {
+      "task": "support.zendesk_customer_360",
+      "status": "ok",
+      "steps": 18,
+      "toolcall": 11,
+      "think_s": 80.5,
+      "gen_score": 1.0,
+      "gen_passed": true
+    },
+    {
+      "task": "support.zendesk_intercom_company_sync",
+      "status": "ok",
+      "steps": 37,
+      "toolcall": 29,
+      "think_s": 65.0,
+      "gen_score": 0.8571428571428571,
+      "gen_passed": false
+    },
+    {
+      "task": "support.zoho_vendor_tickets",
+      "status": "ok",
+      "steps": 33,
+      "toolcall": 23,
+      "think_s": 186.8,
+      "gen_score": 0.8235294117647058,
+      "gen_passed": false
+    }
+  ]
+}

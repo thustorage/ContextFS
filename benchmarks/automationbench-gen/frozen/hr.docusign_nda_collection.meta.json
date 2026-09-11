@@ -1,0 +1,32 @@
+{
+  "task": "hr.docusign_nda_collection",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 112.6,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.0,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 5,
+    "passed": 0
+  },
+  "input_tokens": 273655,
+  "output_tokens": 24325,
+  "wall_seconds_total": 112.6,
+  "steps_stats": {
+    "n_steps": 125,
+    "n_toolcall": 103,
+    "n_think": 21,
+    "think_seconds_total": 108.6,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 0,
+    "observation_gaps": 0
+  },
+  "steps_file": "hr.docusign_nda_collection.steps.jsonl"
+}

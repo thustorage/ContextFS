@@ -46,6 +46,10 @@ from adapters_osworld import OsworldAgentenvAdapter, OsworldFcAdapter, \
 from adapters_tb import TbAgentenvAdapter, TbFcAdapter, TbNullAdapter  # noqa: E402
 from adapters_toolathlon import (TaAgentenvAdapter, TaFcAdapter,  # noqa: E402
                                  TaNullAdapter)
+from adapters_cybergym import (CgAgentenvAdapter, CgFcAdapter,  # noqa: E402
+                               CgNullAdapter)
+from adapters_automationbench import (AbAgentenvAdapter, AbFcAdapter,  # noqa: E402
+                                      AbNullAdapter)
 
 
 def sh(cmd, check=True, **kw):
@@ -160,7 +164,13 @@ ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "tb-agentenv-fc": TbAgentenvAdapter,
             "ta-null": TaNullAdapter,
             "ta-agentvfs-fc": TaFcAdapter,
-            "ta-agentenv-fc": TaAgentenvAdapter}
+            "ta-agentenv-fc": TaAgentenvAdapter,
+            "cg-null": CgNullAdapter,
+            "cg-agentvfs-fc": CgFcAdapter,
+            "cg-agentenv-fc": CgAgentenvAdapter,
+            "ab-null": AbNullAdapter,
+            "ab-agentvfs-fc": AbFcAdapter,
+            "ab-agentenv-fc": AbAgentenvAdapter}
 
 
 # Accepted per-arm rc divergences (cross-arm check vs the null-arm
@@ -255,7 +265,7 @@ def _step_records(run_dir):
     return rows
 
 
-EXEC_KINDS = ("exec", "write", "edit")
+EXEC_KINDS = ("exec", "write", "edit", "toolcall")
 
 
 def check_completeness(run_dir, arm):
@@ -325,7 +335,7 @@ def validate_rcs(run_dir, arm, instance):
     """
     rows = [r for r in _step_records(run_dir)
             if r.get("orig") is not None
-            and r.get("kind") in ("exec", "write", "edit")]
+            and r.get("kind") in ("exec", "write", "edit", "toolcall")]
     by_orig = {}
     for r in rows:
         by_orig.setdefault(r["orig"], []).append(r)
@@ -354,6 +364,10 @@ def validate_rcs(run_dir, arm, instance):
         ref_arm = "tb-null"
     elif arm.startswith("ta-"):
         ref_arm = "ta-null"
+    elif arm.startswith("cg-"):
+        ref_arm = "cg-null"
+    elif arm.startswith("ab-"):
+        ref_arm = "ab-null"
     else:
         ref_arm = "null"
     ref_log = (Path(run_dir).parent / f"{instance}.{ref_arm}.linear"
@@ -361,7 +375,7 @@ def validate_rcs(run_dir, arm, instance):
     cross = {"skipped": "null reference missing"}
     if ref_log.exists():
         ref_rows = [r for r in _step_records_from_file(ref_log)
-                    if r.get("kind") in ("exec", "write", "edit")]
+                    if r.get("kind") in ("exec", "write", "edit", "toolcall")]
         ref_rc = {}
         for r in ref_rows:
             ref_rc.setdefault(r["orig"], r["rc"])

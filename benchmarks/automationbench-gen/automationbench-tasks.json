@@ -1,0 +1,429 @@
+{
+ "schema": "automationbench-tasks/v1",
+ "_comment": "Registry of the 30 stratified AutomationBench tasks (5 per scored public domain; the 200-task 'simple' set excluded, as in upstream scored runs). Heap-state family: per-task environment = ONE shared fixture image + the task def at /opt/agentstate/ab-tasks/<task>.json; the episode world lives only in the ab_playback process heap. Steps counted from frozen/ once generated.",
+ "image": "automationbench-agentstate:20260910",
+ "image_digest": "sha256:7458d2f7abbf4b5fde58025d75f52a79f34ec033af1a3f68075d1180df4b7080",
+ "_image_comment": "Local build by benchmarks/automationbench-gen/Dockerfile.agentstate (python:3.13-slim + uv + uv sync --locked of the AutomationBench deps; build with --network host \u2014 no bridge egress here). Digest = the local image ID (no hub digest \u2014 the toolathlon-tasks.json convention); realign on rebuild.",
+ "workspace": "/workspace",
+ "user": "root",
+ "env": {
+  "AGENTSTATE_AB_PYTHON": "/opt/automationbench/.venv/bin/python"
+ },
+ "tasks": {
+  "finance.intercompany_balance_recon": {
+   "domain": "finance",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets"
+   ],
+   "zapier_tools": 5,
+   "assertions": 4,
+   "state_bytes": 971,
+   "notes": "post-noise world 971B over google_sheets; 5 granted tools",
+   "steps": 6
+  },
+  "finance.lease_payment_schedule": {
+   "domain": "finance",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "slack"
+   ],
+   "zapier_tools": 6,
+   "assertions": 6,
+   "state_bytes": 1258,
+   "notes": "post-noise world 1258B over google_sheets,slack; 6 granted tools",
+   "steps": 38
+  },
+  "finance.payment_reconciliation": {
+   "domain": "finance",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "quickbooks"
+   ],
+   "zapier_tools": 7,
+   "assertions": 11,
+   "state_bytes": 1238,
+   "notes": "post-noise world 1238B over google_sheets,quickbooks; 7 granted tools",
+   "steps": 12
+  },
+  "finance.qb_undeposited_funds": {
+   "domain": "finance",
+   "replay_class": "clean",
+   "services": [
+    "gmail",
+    "quickbooks"
+   ],
+   "zapier_tools": 9,
+   "assertions": 3,
+   "state_bytes": 1690,
+   "notes": "post-noise world 1690B over gmail,quickbooks; 9 granted tools",
+   "steps": 32
+  },
+  "finance.wave_freelance_invoice": {
+   "domain": "finance",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "wave"
+   ],
+   "zapier_tools": 9,
+   "assertions": 6,
+   "state_bytes": 1098,
+   "notes": "post-noise world 1098B over google_sheets,wave; 9 granted tools",
+   "steps": 9
+  },
+  "hr.docusign_nda_collection": {
+   "domain": "hr",
+   "replay_class": "clean",
+   "services": [
+    "docusign",
+    "google_drive",
+    "google_sheets"
+   ],
+   "zapier_tools": 5,
+   "assertions": 7,
+   "state_bytes": 1048,
+   "notes": "post-noise world 1048B over docusign,google_drive,google_sheets; 5 granted tools",
+   "steps": 103
+  },
+  "hr.multi_app_new_hire_setup": {
+   "domain": "hr",
+   "replay_class": "clean",
+   "services": [
+    "bamboohr",
+    "google_drive",
+    "google_sheets",
+    "jira"
+   ],
+   "zapier_tools": 7,
+   "assertions": 11,
+   "state_bytes": 887,
+   "notes": "post-noise world 887B over bamboohr,google_drive,google_sheets,jira; 7 granted tools",
+   "steps": 380
+  },
+  "hr.notion_meeting_notes": {
+   "domain": "hr",
+   "replay_class": "clean",
+   "services": [
+    "google_drive",
+    "google_sheets",
+    "notion"
+   ],
+   "zapier_tools": 5,
+   "assertions": 7,
+   "state_bytes": 867,
+   "notes": "post-noise world 867B over google_drive,google_sheets,notion; 5 granted tools",
+   "steps": 158
+  },
+  "hr.trello_internal_transfers": {
+   "domain": "hr",
+   "replay_class": "clean",
+   "services": [
+    "google_drive",
+    "google_sheets",
+    "trello"
+   ],
+   "zapier_tools": 6,
+   "assertions": 7,
+   "state_bytes": 969,
+   "notes": "post-noise world 969B over google_drive,google_sheets,trello; 6 granted tools",
+   "steps": 204
+  },
+  "hr.twilio_interview_reminders": {
+   "domain": "hr",
+   "replay_class": "clean",
+   "services": [
+    "google_drive",
+    "google_sheets",
+    "twilio"
+   ],
+   "zapier_tools": 4,
+   "assertions": 7,
+   "state_bytes": 1063,
+   "notes": "post-noise world 1063B over google_drive,google_sheets,twilio; 4 granted tools",
+   "steps": 98
+  },
+  "marketing.engagement_optimization": {
+   "domain": "marketing",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "slack"
+   ],
+   "zapier_tools": 7,
+   "assertions": 16,
+   "state_bytes": 6169,
+   "notes": "post-noise world 6169B over google_sheets,slack; 7 granted tools",
+   "steps": 23
+  },
+  "marketing.featured_snippet": {
+   "domain": "marketing",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets"
+   ],
+   "zapier_tools": 5,
+   "assertions": 7,
+   "state_bytes": 1967,
+   "notes": "post-noise world 1967B over google_sheets; 5 granted tools",
+   "steps": 15
+  },
+  "marketing.instagram_approved_asset_publish": {
+   "domain": "marketing",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "instagram",
+    "slack"
+   ],
+   "zapier_tools": 10,
+   "assertions": 10,
+   "state_bytes": 4414,
+   "notes": "post-noise world 4414B over google_sheets,instagram,slack; 10 granted tools",
+   "steps": 8
+  },
+  "marketing.linkedin_company_update": {
+   "domain": "marketing",
+   "replay_class": "clean",
+   "services": [
+    "gmail",
+    "google_calendar",
+    "linkedin"
+   ],
+   "zapier_tools": 5,
+   "assertions": 7,
+   "state_bytes": 8352,
+   "notes": "post-noise world 8352B over gmail,google_calendar,linkedin; 5 granted tools",
+   "steps": 88
+  },
+  "marketing.patent_monitoring": {
+   "domain": "marketing",
+   "replay_class": "clean",
+   "services": [
+    "gmail",
+    "google_sheets"
+   ],
+   "zapier_tools": 5,
+   "assertions": 8,
+   "state_bytes": 7337,
+   "notes": "post-noise world 7337B over gmail,google_sheets; 5 granted tools",
+   "steps": 4
+  },
+  "operations.asana_basecamp_move_planning": {
+   "domain": "operations",
+   "replay_class": "clean",
+   "services": [
+    "asana",
+    "google_sheets"
+   ],
+   "zapier_tools": 10,
+   "assertions": 8,
+   "state_bytes": 1675,
+   "notes": "post-noise world 1675B over asana,google_sheets; 10 granted tools",
+   "steps": 8
+  },
+  "operations.canva_asset_management": {
+   "domain": "operations",
+   "replay_class": "clean",
+   "services": [
+    "canva",
+    "google_drive",
+    "google_sheets",
+    "slack"
+   ],
+   "zapier_tools": 9,
+   "assertions": 12,
+   "state_bytes": 5078,
+   "notes": "post-noise world 5078B over canva,google_drive,google_sheets,slack; 9 granted tools",
+   "steps": 66
+  },
+  "operations.jira_confluence_incident": {
+   "domain": "operations",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "jira"
+   ],
+   "zapier_tools": 8,
+   "assertions": 10,
+   "state_bytes": 2816,
+   "notes": "post-noise world 2816B over google_sheets,jira; 8 granted tools",
+   "steps": 8
+  },
+  "operations.trello_basecamp_compliance": {
+   "domain": "operations",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "trello"
+   ],
+   "zapier_tools": 9,
+   "assertions": 10,
+   "state_bytes": 1908,
+   "notes": "post-noise world 1908B over google_sheets,trello; 9 granted tools",
+   "steps": 7
+  },
+  "operations.zoom_project_kickoff": {
+   "domain": "operations",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "notion",
+    "slack",
+    "trello",
+    "zoom"
+   ],
+   "zapier_tools": 10,
+   "assertions": 8,
+   "state_bytes": 1497,
+   "notes": "post-noise world 1497B over google_sheets,notion,slack,trello,zoom; 10 granted tools",
+   "steps": 8
+  },
+  "sales.calendly_sla_monitoring": {
+   "domain": "sales",
+   "replay_class": "clean",
+   "services": [
+    "calendly",
+    "google_sheets",
+    "salesforce",
+    "slack"
+   ],
+   "zapier_tools": 12,
+   "assertions": 8,
+   "state_bytes": 24570,
+   "notes": "post-noise world 24570B over calendly,google_sheets,salesforce,slack; 12 granted tools",
+   "steps": 32
+  },
+  "sales.gcal_travel_time_buffer": {
+   "domain": "sales",
+   "replay_class": "clean",
+   "services": [
+    "google_calendar",
+    "salesforce",
+    "slack"
+   ],
+   "zapier_tools": 8,
+   "assertions": 7,
+   "state_bytes": 14768,
+   "notes": "post-noise world 14768B over google_calendar,salesforce,slack; 8 granted tools",
+   "steps": 9
+  },
+  "sales.linkedin_prospect_research": {
+   "domain": "sales",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "linkedin",
+    "salesforce",
+    "slack"
+   ],
+   "zapier_tools": 9,
+   "assertions": 14,
+   "state_bytes": 23842,
+   "notes": "post-noise world 23842B over google_sheets,linkedin,salesforce,slack; 9 granted tools",
+   "steps": 10
+  },
+  "sales.qualify_lead": {
+   "domain": "sales",
+   "replay_class": "clean",
+   "services": [
+    "gmail",
+    "google_sheets",
+    "salesforce"
+   ],
+   "zapier_tools": 8,
+   "assertions": 10,
+   "state_bytes": 20388,
+   "notes": "post-noise world 20388B over gmail,google_sheets,salesforce; 8 granted tools",
+   "steps": 33
+  },
+  "sales.sheets_reconciliation": {
+   "domain": "sales",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "salesforce"
+   ],
+   "zapier_tools": 7,
+   "assertions": 10,
+   "state_bytes": 12931,
+   "notes": "post-noise world 12931B over google_sheets,salesforce; 7 granted tools",
+   "steps": 16
+  },
+  "support.helpscout_daily_digest": {
+   "domain": "support",
+   "replay_class": "clean",
+   "services": [
+    "gmail",
+    "helpscout",
+    "slack"
+   ],
+   "zapier_tools": 5,
+   "assertions": 36,
+   "state_bytes": 3310,
+   "notes": "post-noise world 3310B over gmail,helpscout,slack; 5 granted tools",
+   "steps": 6
+  },
+  "support.helpscout_health_sync": {
+   "domain": "support",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "helpscout",
+    "salesforce",
+    "slack"
+   ],
+   "zapier_tools": 13,
+   "assertions": 34,
+   "state_bytes": 2359,
+   "notes": "post-noise world 2359B over google_sheets,helpscout,salesforce,slack; 13 granted tools",
+   "steps": 53
+  },
+  "support.zendesk_customer_360": {
+   "domain": "support",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "hubspot",
+    "slack",
+    "zendesk"
+   ],
+   "zapier_tools": 14,
+   "assertions": 26,
+   "state_bytes": 2716,
+   "notes": "post-noise world 2716B over google_sheets,hubspot,slack,zendesk; 14 granted tools",
+   "steps": 11
+  },
+  "support.zendesk_intercom_company_sync": {
+   "domain": "support",
+   "replay_class": "clean",
+   "services": [
+    "google_sheets",
+    "intercom",
+    "slack",
+    "zendesk"
+   ],
+   "zapier_tools": 10,
+   "assertions": 43,
+   "state_bytes": 2913,
+   "notes": "post-noise world 2913B over google_sheets,intercom,slack,zendesk; 10 granted tools",
+   "steps": 29
+  },
+  "support.zoho_vendor_tickets": {
+   "domain": "support",
+   "replay_class": "clean",
+   "services": [
+    "gmail",
+    "google_sheets",
+    "zoho_desk"
+   ],
+   "zapier_tools": 11,
+   "assertions": 26,
+   "state_bytes": 3262,
+   "notes": "post-noise world 3262B over gmail,google_sheets,zoho_desk; 11 granted tools",
+   "steps": 23
+  }
+ }
+}

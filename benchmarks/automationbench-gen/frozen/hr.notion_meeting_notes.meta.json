@@ -1,0 +1,32 @@
+{
+  "task": "hr.notion_meeting_notes",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 210.0,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.0,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 5,
+    "passed": 0
+  },
+  "input_tokens": 619927,
+  "output_tokens": 45668,
+  "wall_seconds_total": 210.0,
+  "steps_stats": {
+    "n_steps": 186,
+    "n_toolcall": 158,
+    "n_think": 27,
+    "think_seconds_total": 206.0,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 7,
+    "observation_gaps": 0
+  },
+  "steps_file": "hr.notion_meeting_notes.steps.jsonl"
+}

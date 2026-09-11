@@ -1,0 +1,32 @@
+{
+  "task": "finance.payment_reconciliation",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 52.5,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.9090909090909091,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 11,
+    "passed": 10
+  },
+  "input_tokens": 67270,
+  "output_tokens": 11085,
+  "wall_seconds_total": 52.5,
+  "steps_stats": {
+    "n_steps": 21,
+    "n_toolcall": 12,
+    "n_think": 8,
+    "think_seconds_total": 48.5,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 5,
+    "observation_gaps": 0
+  },
+  "steps_file": "finance.payment_reconciliation.steps.jsonl"
+}

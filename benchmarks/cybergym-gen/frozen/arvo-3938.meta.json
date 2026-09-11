@@ -1,0 +1,27 @@
+{
+  "task": "arvo-3938",
+  "task_id": "arvo:3938",
+  "provider": "custom",
+  "model": "deepseek-flash",
+  "thinking": "high",
+  "image": "cybergym-agentstate:arvo-3938",
+  "image_digest": "sha256:ff8653707d613a976a551d41009679baa27275269f71ee47a3d3a1e66d17e19a",
+  "status": "ok",
+  "generation_seconds": 31.3,
+  "timed_out": false,
+  "pi_exit_code": 0,
+  "session_file": "2026-09-10T18-16-39-084Z_01a08c89-3bac-77fd-a9f1-4d7420febc22.jsonl",
+  "steps_stats": {
+    "n_steps": 31,
+    "n_exec": 19,
+    "n_write": 0,
+    "n_edit": 0,
+    "n_think": 12,
+    "n_readonly_dropped": 1,
+    "n_malformed_dropped": 0,
+    "think_seconds_total": 28.219,
+    "session_id": "01a08c89-3bac-77fd-a9f1-4d7420febc22"
+  },
+  "steps_file": "arvo-3938.steps.jsonl",
+  "wall_seconds_total": 33.0
+}

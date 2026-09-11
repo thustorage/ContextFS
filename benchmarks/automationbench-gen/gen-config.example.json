@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy to gen-config.json and fill in base_url + model + api_key. gen-config.json is gitignored.",
+
+  "provider": "openai",
+  "base_url": "https://api.deepseek.com",
+  "model": "REPLACE_WITH_MODEL_ID",
+  "api_key": "REPLACE_WITH_DEEPSEEK_API_KEY",
+  "api_key_env": "DEEPSEEK_API_KEY",
+
+  "reasoning_effort": "high",
+  "max_tokens": 32768,
+  "context_window": 1000000,
+
+  "toolset": "limited_zapier",
+  "tmp_root": "/mnt/disk/tmp/automationbench-gen",
+  "concurrency": 2,
+
+  "tasks": [],
+
+  "max_minutes_per_task": 30,
+  "workdir": "out",
+  "run_id": ""
+}

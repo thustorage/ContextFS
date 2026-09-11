@@ -1,0 +1,32 @@
+{
+  "task": "sales.linkedin_prospect_research",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 20.2,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.875,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 8,
+    "passed": 7
+  },
+  "input_tokens": 38802,
+  "output_tokens": 3093,
+  "wall_seconds_total": 20.2,
+  "steps_stats": {
+    "n_steps": 18,
+    "n_toolcall": 10,
+    "n_think": 7,
+    "think_seconds_total": 16.1,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 5,
+    "observation_gaps": 0
+  },
+  "steps_file": "sales.linkedin_prospect_research.steps.jsonl"
+}

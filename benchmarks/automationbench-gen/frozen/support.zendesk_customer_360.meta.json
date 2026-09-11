@@ -1,0 +1,32 @@
+{
+  "task": "support.zendesk_customer_360",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 84.9,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 1.0,
+  "gen_passed": true,
+  "gen_assertions": {
+    "total": 12,
+    "passed": 12
+  },
+  "input_tokens": 53774,
+  "output_tokens": 19244,
+  "wall_seconds_total": 84.9,
+  "steps_stats": {
+    "n_steps": 18,
+    "n_toolcall": 11,
+    "n_think": 6,
+    "think_seconds_total": 80.5,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 1,
+    "id_coupled_steps": 4,
+    "observation_gaps": 0
+  },
+  "steps_file": "support.zendesk_customer_360.steps.jsonl"
+}

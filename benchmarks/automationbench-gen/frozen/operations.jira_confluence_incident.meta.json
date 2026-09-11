@@ -1,0 +1,32 @@
+{
+  "task": "operations.jira_confluence_incident",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 20.4,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.6666666666666666,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 3,
+    "passed": 2
+  },
+  "input_tokens": 23897,
+  "output_tokens": 2877,
+  "wall_seconds_total": 20.4,
+  "steps_stats": {
+    "n_steps": 15,
+    "n_toolcall": 8,
+    "n_think": 6,
+    "think_seconds_total": 16.3,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 6,
+    "observation_gaps": 0
+  },
+  "steps_file": "operations.jira_confluence_incident.steps.jsonl"
+}

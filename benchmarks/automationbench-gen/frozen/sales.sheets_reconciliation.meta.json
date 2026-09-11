@@ -1,0 +1,32 @@
+{
+  "task": "sales.sheets_reconciliation",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 83.0,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 1.0,
+  "gen_passed": true,
+  "gen_assertions": {
+    "total": 3,
+    "passed": 3
+  },
+  "input_tokens": 75349,
+  "output_tokens": 17541,
+  "wall_seconds_total": 83.1,
+  "steps_stats": {
+    "n_steps": 25,
+    "n_toolcall": 16,
+    "n_think": 8,
+    "think_seconds_total": 78.7,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 2,
+    "observation_gaps": 0
+  },
+  "steps_file": "sales.sheets_reconciliation.steps.jsonl"
+}

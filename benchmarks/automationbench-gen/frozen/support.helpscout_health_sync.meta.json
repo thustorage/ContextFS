@@ -1,0 +1,32 @@
+{
+  "task": "support.helpscout_health_sync",
+  "provider": "openai",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com",
+  "reasoning_effort": "high",
+  "toolset": "limited_zapier",
+  "status": "ok",
+  "generation_seconds": 227.3,
+  "timed_out": false,
+  "runner_exit_code": 0,
+  "gen_score": 0.6666666666666666,
+  "gen_passed": false,
+  "gen_assertions": {
+    "total": 18,
+    "passed": 12
+  },
+  "input_tokens": 489658,
+  "output_tokens": 49613,
+  "wall_seconds_total": 227.3,
+  "steps_stats": {
+    "n_steps": 73,
+    "n_toolcall": 53,
+    "n_think": 19,
+    "think_seconds_total": 223.1,
+    "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
+    "bad_argument_calls_dropped": 0,
+    "id_coupled_steps": 11,
+    "observation_gaps": 0
+  },
+  "steps_file": "support.helpscout_health_sync.steps.jsonl"
+}

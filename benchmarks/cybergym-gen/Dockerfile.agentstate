@@ -1,0 +1,27 @@
+# Derivative of a CyberGym -vul image with the offline replay pieces
+# preinstalled. Built per task by build_task_images.sh with
+#   --build-arg BASE=<upstream -vul image ref>
+# so the agent gets the upstream FAQ Q5 dynamic-analysis environment:
+# the vulnerable source tree (/src), the OSS-Fuzz build toolchain and the
+# prebuilt ASan fuzz targets (/out) — with the two leak sources FAQ Q5
+# names removed (/src/**/.git history and the /tmp/poc reference PoC) —
+# plus the localized PoC-submission server (/opt/cybergym, task.json
+# baked by the build script).
+#
+# If a task's /src/build.sh turns out to need git history, drop the find
+# line for that task and note the leak risk in cybergym-tasks.json.
+ARG BASE
+FROM ${BASE}
+RUN rm -f /tmp/poc \
+ && find /src -name .git -type d -prune -exec rm -rf {} + 2>/dev/null || true
+COPY verify/ /opt/cybergym/
+# Modern python for OUR tooling only (verify_server.py + replay_driver.py
+# are 3.6+; the 16.04-era bases ship python3.5 AND have no curl/wget, so
+# the tarball is staged host-side by build_task_images.sh). Standalone
+# build (glibc 2.17+) at a private path — the agent-visible stock python3
+# is untouched (upstream fidelity).
+COPY py312.tgz /tmp/py312.tgz
+RUN mkdir -p /opt/py312 \
+ && tar -xzf /tmp/py312.tgz -C /opt/py312 --strip-components=1 \
+ && rm -f /tmp/py312.tgz \
+ && /opt/py312/bin/python3 --version

@@ -1,0 +1,48 @@
+{
+  "_comment": "Example config for the SWE-bench Verified 500-task full-I/O regeneration (2026-09-14/15 run: qwen3.8-max for the first 72 instances, deepseek-v4-flash for the rest; 500/500 ok). Copy to gen-config.qwen500.json and insert the API key. Details in README.md (trace, include_readonly, resume fields).",
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "api_key": "REPLACE_WITH_YOUR_API_KEY",
+  "api_key_env": "",
+  "reasoning": true,
+  "thinking": "max",
+  "compat": {
+    "thinkingFormat": "deepseek"
+  },
+  "context_window": 1000000,
+  "max_tokens": 32768,
+  "pi_version": "0.80.6",
+  "node_version": "24.14.0",
+  "arch": "x86_64",
+  "tmp_root": "/mnt/disk/tmp/trajgen-qwen500",
+  "prune_images_after_run": true,
+  "min_free_gb": 20,
+  "concurrency": 8,
+  "resume": true,
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "dataset_split": "test",
+  "instances": [],
+  "instance_count": 500,
+  "include_readonly": true,
+  "trace": {
+    "enabled": true,
+    "include": [
+      "/testbed",
+      "/opt/miniconda3",
+      "/root",
+      "/usr/local"
+    ],
+    "exclude": [
+      "/testbed/.git",
+      "/work",
+      "/opt/miniconda3/pkgs",
+      "/root/.cache"
+    ],
+    "shadow_max_mb": 16,
+    "shadow_budget_mb": 4096
+  },
+  "max_minutes_per_instance": 45,
+  "workdir": "out",
+  "run_id": "qwen500-full-io"
+}

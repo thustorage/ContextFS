@@ -128,8 +128,13 @@ granularity.
     container). Its mutating built-in tools map 1:1 to replay steps
     (`bash` → `exec`, `write` → `write`, `edit` → `edit` with
     oldText/newText replacements); `read`/`grep`/`find`/`ls` are
-    read-only and dropped (their latency still accumulates into think
-    gaps). Its session JSONL carries Unix-ms timestamps per message, so
+    read-only — dropped in the original 8-instance frozen corpus (their
+    latency still accumulates into think gaps), but KEPT as replayable
+    steps since the 2026-09 full-I/O corpus regeneration (`read` →
+    native `read` step, grep/find/ls → reconstructed `exec`), and an
+    in-container fanotify fs/exec trace now records every read/write of
+    the bash steps as well (`session_trace_to_replay.py`). Its session
+    JSONL carries Unix-ms timestamps per message, so
     think gaps are recorded, not estimated — the 2024 public SWE-agent
     `.traj` format has no timestamps. Generator implemented at
     `benchmarks/trajectory-gen/` (driver + session converter, converter

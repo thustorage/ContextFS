@@ -19,14 +19,19 @@ Disk layout (host rule: NOTHING touches /tmp; all temp under tmp_root):
 Per instance the driver:
   1. pulls swebench/sweb.eval.<arch>.<iid>:latest (iid lowercased, __ -> _1776_),
   2. starts it with the shared node dir and the instance workdir mounted,
-  3. runs pi headless in /testbed on the instance problem statement,
-  4. copies the pi session out, converts it to <iid>.steps.jsonl,
-  5. writes <iid>.meta.json, removes the workdir, prunes the image
+  3. optionally starts the fs/exec tracer inside the container
+     (config "trace": osworld-gen/guest/osw_trace.py, writing to /work/trace),
+     marks agent_start/agent_end around the pi run,
+  4. runs pi headless in /testbed on the instance problem statement,
+  5. copies the pi session out, converts it to <iid>.steps.jsonl — merged
+     with the trace when tracing is on (session_trace_to_replay.py),
+  6. writes <iid>.meta.json, removes the workdir, prunes the image
      (config: prune_images_after_run).
 """
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -37,6 +42,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONVERTER = HERE / "pi_session_to_replay.py"
+MERGE_CONVERTER = HERE / "session_trace_to_replay.py"
+TRACER = HERE.parent / "osworld-gen" / "guest" / "osw_trace.py"
 NODE_DIST = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.xz"
 
 PROMPT_TEMPLATE = """You are an autonomous software engineer working in /testbed, a checkout of {repo} at the base commit of the GitHub issue below. The conda environment for this repository is already installed and on PATH.
@@ -74,6 +81,15 @@ def load_config(path):
     cfg.setdefault("tmp_root", "/mnt/disk/tmp/trajgen")
     cfg.setdefault("prune_images_after_run", True)
     cfg.setdefault("min_free_gb", 10)
+    cfg.setdefault("include_readonly", True)
+    cfg.setdefault("resume", True)
+    trace = cfg.setdefault("trace", {})
+    trace.setdefault("enabled", False)
+    trace.setdefault("include", ["/testbed", "/opt/miniconda3", "/root", "/usr/local"])
+    trace.setdefault("exclude", ["/testbed/.git", "/work", "/opt/miniconda3/pkgs",
+                                 "/root/.cache"])
+    trace.setdefault("shadow_max_mb", 16)
+    trace.setdefault("shadow_budget_mb", 4096)
     return cfg
 
 
@@ -209,9 +225,30 @@ def sanitize(iid):
     return iid.lower().replace("__", "-").replace("_", "-")
 
 
+def force_rmtree(path, image):
+    """rmtree that survives root-owned debris from killed container runs:
+    falls back to deleting through a throwaway root container (the instance
+    image is always local by the time this is called)."""
+    try:
+        shutil.rmtree(path)
+        return
+    except PermissionError:
+        pass
+    parent, name = str(path.parent), path.name
+    subprocess.run(
+        ["docker", "run", "--rm", "-v", f"{parent}:/rm", image,
+         "rm", "-rf", f"/rm/{name}"],
+        check=False, capture_output=True,
+    )
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def prepare_workdir(cfg, inst, inst_dir):
     """Create the per-instance workdir (bind-mounted at /work)."""
     (inst_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    if cfg["trace"]["enabled"]:
+        # the in-container tracer writes here (OSW_TRACE_DIR=/work/trace)
+        (inst_dir / "trace").mkdir(parents=True, exist_ok=True)
     prompt = PROMPT_TEMPLATE.format(
         repo=inst["repo"], problem_statement=inst["problem_statement"]
     )
@@ -236,6 +273,65 @@ def prepare_workdir(cfg, inst, inst_dir):
         (agent_dir / "models.json").write_text(json.dumps(doc, indent=2))
 
 
+TRACER_PY = (
+    "PY=python3; [ -x /opt/miniconda3/bin/python3 ] && PY=/opt/miniconda3/bin/python3; "
+    "exec $PY /opt/osw_trace.py"
+)
+
+
+def tracer_start(cfg, cname, inst_dir):
+    """Start osw_trace inside the container; True once events.jsonl appears.
+
+    The tracer needs CAP_SYS_ADMIN (fanotify mount marks) — added at docker
+    run time when tracing is enabled. Failure is non-fatal: the instance
+    falls back to the session-only conversion (meta records trace_error).
+    """
+    t = cfg["trace"]
+    args = ["run"]
+    for p in t["include"]:
+        args += ["--include", p]
+    for p in t["exclude"]:
+        args += ["--exclude", p]
+    args += ["--shadow-max-bytes", str(int(t["shadow_max_mb"]) << 20)]
+    args += ["--shadow-budget-bytes", str(int(t["shadow_budget_mb"]) << 20)]
+    sh(["docker", "cp", str(TRACER), f"{cname}:/opt/osw_trace.py"])
+    inner = f"{TRACER_PY} {shlex.join(args)}"
+    subprocess.run(
+        ["docker", "exec", "-d", "-e", "OSW_TRACE_DIR=/work/trace", cname,
+         "sh", "-c", inner],
+        check=True, capture_output=True,
+    )
+    events = inst_dir / "trace" / "events.jsonl"
+    for _ in range(50):
+        if events.exists():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def tracer_mark(inst_dir, label):
+    """Append a phase mark from the host (same clock as the container)."""
+    events = inst_dir / "trace" / "events.jsonl"
+    with open(events, "a") as f:
+        f.write(json.dumps({"ts": time.time(), "kind": "mark", "label": label}) + "\n")
+
+
+def tracer_stop(cname):
+    """SIGTERM the tracer (it flushes its aggregates on exit)."""
+    subprocess.run(
+        ["docker", "exec", cname, "pkill", "-TERM", "-f", "osw_trace.py"],
+        check=False, capture_output=True,
+    )
+    for _ in range(50):
+        r = subprocess.run(
+            ["docker", "exec", cname, "pgrep", "-f", "osw_trace.py"],
+            check=False, capture_output=True,
+        )
+        if r.returncode != 0:
+            return
+        time.sleep(0.2)
+
+
 def run_instance(cfg, inst, out_dir, node_dir):
     """Run pi for one instance. Returns a meta dict (never raises)."""
     iid = inst["instance_id"]
@@ -246,6 +342,9 @@ def run_instance(cfg, inst, out_dir, node_dir):
         "base_commit": inst["base_commit"],
         "dataset": cfg["dataset"],
         "image": image,
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "thinking": cfg.get("thinking") or ("off" if cfg.get("base_url") else "medium"),
         "status": "failed",
     }
     tag = sanitize(iid)
@@ -264,31 +363,45 @@ def run_instance(cfg, inst, out_dir, node_dir):
         ).strip()
 
         if inst_dir.exists():
-            shutil.rmtree(inst_dir)
+            force_rmtree(inst_dir, image)
         prepare_workdir(cfg, inst, inst_dir)
 
         # --network host: bridge egress is not guaranteed on every host
         # (LLM API must be reachable from inside). The shared node dir is
         # read-only; everything pi writes lands in /work (tmp_root).
-        sh(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                cname,
-                "--network",
-                "host",
-                "-v",
-                f"{node_dir}:/opt/node:ro",
-                "-v",
-                f"{inst_dir}:/work",
-                image,
-                "sleep",
-                "infinity",
-            ]
-        )
+        run_args = [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            cname,
+            "--network",
+            "host",
+            "-v",
+            f"{node_dir}:/opt/node:ro",
+            "-v",
+            f"{inst_dir}:/work",
+        ]
+        if cfg["trace"]["enabled"]:
+            # fanotify mount marks need CAP_SYS_ADMIN
+            run_args += ["--cap-add", "SYS_ADMIN"]
+        run_args += [image, "sleep", "infinity"]
+        sh(run_args)
         try:
+            tracing = False
+            if cfg["trace"]["enabled"]:
+                try:
+                    tracing = tracer_start(cfg, cname, inst_dir)
+                except Exception as e:  # noqa: BLE001 — trace loss must not fail the instance
+                    meta["trace_error"] = f"tracer start raised: {e}"
+                if not tracing:
+                    meta.setdefault(
+                        "trace_error",
+                        "tracer did not start (no events.jsonl); fell back to session-only conversion",
+                    )
+                    log(f"[{iid}] WARNING: {meta['trace_error']}")
+            if tracing:
+                tracer_mark(inst_dir, "agent_start")
             thinking = cfg.get("thinking")
             if thinking is None:
                 # Third-party OpenAI-compatible models default to no thinking
@@ -345,6 +458,10 @@ def run_instance(cfg, inst, out_dir, node_dir):
             meta["timed_out"] = timed_out
             meta["pi_exit_code"] = pi_rc
 
+            if tracing:
+                tracer_mark(inst_dir, "agent_end")
+                tracer_stop(cname)
+
             # pi runs as root (edits root-owned /testbed + conda env); make
             # the workdir host-owned again so cleanup and reads work.
             sh(
@@ -373,26 +490,45 @@ def run_instance(cfg, inst, out_dir, node_dir):
             meta["session_file"] = session.name
 
             steps_file = out_dir / f"{iid}.steps.jsonl"
-            conv = subprocess.run(
-                [sys.executable, str(CONVERTER), str(session), "--out", str(steps_file)],
-                capture_output=True,
-                text=True,
-            )
+            conv_args = [sys.executable]
+            if tracing:
+                conv_args += [
+                    str(MERGE_CONVERTER), str(session),
+                    "--trace", str(inst_dir / "trace"),
+                ]
+            else:
+                conv_args += [str(CONVERTER), str(session)]
+            if not cfg.get("include_readonly", True):
+                conv_args.append("--drop-readonly")
+            conv_args += ["--out", str(steps_file)]
+            conv = subprocess.run(conv_args, capture_output=True, text=True)
             if conv.returncode != 0:
                 meta["error"] = f"converter failed: {conv.stderr[:500]}"
                 return meta
             meta["steps_stats"] = json.loads(conv.stderr)
             meta["steps_file"] = steps_file.name
+            if tracing:
+                meta["trace_enabled"] = True
+                # the raw event stream is the full-fidelity I/O record; the
+                # shadow store is not kept (its content is merged into steps)
+                shutil.copy2(
+                    inst_dir / "trace" / "events.jsonl",
+                    out_dir / iid / "trace-events.jsonl",
+                )
             # keep the exact prompt alongside the artifacts
             shutil.copy2(inst_dir / "prompt.md", out_dir / f"{iid}.prompt.md")
-            if meta["steps_stats"]["n_steps"] == 0:
+            workload = sum(
+                meta["steps_stats"].get(k, 0)
+                for k in ("n_exec", "n_write", "n_edit", "n_read")
+            )
+            if workload == 0:
                 meta["error"] = f"empty trajectory (pi_exit_code {pi_rc})"
                 return meta
             meta["status"] = "ok" if not timed_out else "timed_out"
             return meta
         finally:
             sh(["docker", "rm", "-f", cname], check=False, capture_output=True)
-            shutil.rmtree(inst_dir, ignore_errors=True)
+            force_rmtree(inst_dir, image)
             if cfg["prune_images_after_run"]:
                 sh(["docker", "rmi", image], check=False, capture_output=True)
     except Exception as e:  # noqa: BLE001 — per-instance failure must not kill the run
@@ -443,6 +579,18 @@ def main():
     run_id = cfg.get("run_id") or time.strftime("%Y%m%d-%H%M%S")
     out_dir = HERE / cfg.get("workdir", "out") / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.get("resume", True):
+        done = set()
+        for m in out_dir.glob("*.meta.json"):
+            try:
+                em = json.loads(m.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if em.get("status") in ("ok", "timed_out"):
+                done.add(em.get("instance_id"))
+        if done:
+            instances = [i for i in instances if i["instance_id"] not in done]
+            log(f"resume: skipping {len(done)} completed instances in {out_dir}")
     node_dir = setup_node(cfg)
 
     snapshot = {k: v for k, v in cfg.items() if not k.startswith("_")}

@@ -1066,7 +1066,13 @@ class Driver:
     def step_read(self, s):
         """Re-issue recorded read pressure: stream the file s['count'] times.
         Missing files are recorded rc=1 (quasi-deterministic GUI replay may
-        legitimately diverge) but never stop the run."""
+        legitimately diverge) but never stop the run.
+        Trace-sourced reads ({"source":"trace"} from the fs tracer) are the
+        I/O RECORD of a command that replays its own reads anyway: skipped
+        by default, re-enabled with AGENTSTATE_TRACE_READS=1 (e.g. when the
+        trace is the only source of the read workload)."""
+        if s.get("source") == "trace" and os.environ.get("AGENTSTATE_TRACE_READS") != "1":
+            return 0
         p = Path(s["path"])
         count = s.get("count", 1)
         try:

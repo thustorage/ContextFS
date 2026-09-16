@@ -26,10 +26,30 @@ Per SWE-bench Verified instance:
   `/opt/miniconda3/envs/testbed/bin` + image defaults — the image's own
   PATH carries only conda base, and pytest/repo deps live in the
   `testbed` env (verified against the astropy image).
+  When `"trace"` is enabled, the fs/exec tracer
+  (`benchmarks/osworld-gen/guest/osw_trace.py`) runs inside the container
+  for the duration of the pi run (needs `--cap-add SYS_ADMIN`, added
+  automatically), writing fanotify read/write events + shadowed content to
+  `/work/trace`; `agent_start`/`agent_end` marks bracket the pi run. An
+  instance whose tracer fails to start falls back to session-only
+  conversion (`trace_error` in the meta), never to a failed cell.
 4. The session converts with `pi_session_to_replay.py` into
-  `<iid>.steps.jsonl` — `think` / `exec` / `write` / `edit` steps with
-  recorded think gaps (assistant message ts = stream start, entry ts =
-  stream end; verified against a real session).
+  `<iid>.steps.jsonl` — `think` / `exec` / `write` / `edit` / `read` steps
+  with recorded think gaps (assistant message ts = stream start, entry ts =
+  stream end; verified against a real session). Read-only tool calls
+  (read/grep/find/ls) are KEPT by default (2026-09 corpus decision: read
+  trajectories are part of the workload): `read` becomes a native `read`
+  step, grep/find/ls become reconstructed `exec` commands
+  (`--drop-readonly` restores the legacy drop behavior). With tracing on,
+  conversion runs `session_trace_to_replay.py` instead: the session merges
+  with the trace — traced writes/edits become content-carrying steps
+  (recorded bytes; the offline-replay source for network-step outputs such
+  as pip installs), deduped against the session's own write/edit steps;
+  traced reads become `read` steps with `"source":"trace"` (part of the
+  frozen I/O record; the replay driver skips them by default,
+  `AGENTSTATE_TRACE_READS=1` re-enables); the raw event stream is kept as
+  `<iid>/trace-events.jsonl` (the shadow store is not — its content is in
+  the steps).
 5. Writes `<iid>.meta.json` with provenance (model, provider, pi/node
   versions, image digest, timing, step stats), then **removes the
   workdir and prunes the image** (`prune_images_after_run`).
@@ -72,6 +92,9 @@ Config fields:
 | `min_free_gb` | disk guard: abort before pulling if /var/lib/docker or tmp_root has less free |
 | `concurrency` | worker threads (instances in parallel). Peak image disk ≈ concurrency × ~6.5 GB on /var/lib/docker — keep it ≤ 4 on this host (38 GiB free) unless docker's data-root moves to /mnt/disk |
 | `instances` | explicit instance id list; empty = first `instance_count` of the dataset |
+| `include_readonly` | keep read-only tool calls as steps (default true since 2026-09; `false` restores the legacy drop) |
+| `trace` | fs/exec tracing: `enabled`, `include`/`exclude` path lists, `shadow_max_mb` per-file and `shadow_budget_mb` total content caps |
+| `resume` | skip instances with an ok/timed_out meta already in the run's out dir (default true; lets an interrupted 500-task run restart in place) |
 | `max_minutes_per_instance` | hard cap per run; on timeout the session is salvaged and marked `timed_out` |
 | `workdir` | output directory (under `benchmarks/trajectory-gen/`), per-run subdir |
 
@@ -91,7 +114,9 @@ Set `"instance_count": 500`. Realistic expectations (2026-08-06 host):
   docker's data-root to /mnt/disk (needs sudo; not done by the driver).
 - **Cost**: tens of dollars at deepseek-flash prices; hundreds for a
   frontier model.
-- Failed instances are re-runnable: `grep -l '"status": "failed"' out/<run>/*.meta.json`,
+- Failed instances are re-runnable: with `resume` (default) just rerun the
+  same config — completed instances are skipped. Or
+  `grep -l '"status": "failed"' out/<run>/*.meta.json`,
   collect their ids into `"instances"`, and rerun with a fresh `run_id`.
 
 ### `compat` cheatsheet (third-party OpenAI-compatible endpoints)
@@ -120,9 +145,10 @@ out/<run-id>/
   <iid>.steps.jsonl          # replay steps (spec format, no meta line)
   <iid>.meta.json            # provenance + stats
   <iid>/sessions/...         # raw pi session file(s)
+  <iid>/trace-events.jsonl   # raw fs/exec trace (only when "trace" enabled)
 ```
 
-After generation, review the trajectories for realism (spec R3), select 5–8
-instances, then freeze: the chosen `.steps.jsonl` + `.meta.json` become the
+After generation, review the trajectories for realism (spec R3), then
+freeze: the chosen `.steps.jsonl` + `.meta.json` become the
 published artifact. State-verb annotations (`checkpoint`/`fork`/`rollback`)
 are added at replay-annotation time, not here.

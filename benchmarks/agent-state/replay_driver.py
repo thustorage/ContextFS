@@ -946,9 +946,15 @@ class Driver:
         p = Path(s["path"])
         if not p.is_absolute():
             p = Path(self.workspace) / p
+        try:
+            old = p.read_bytes()
+        except OSError as e:
+            # missing target = replay divergence (e.g. the command that
+            # created the file at generation diverged offline), never a crash
+            print(f"edit: {p}: {e}", file=sys.stderr)
+            return 1
         if "unified_diff" in s:
             # osworld-gen edits: GUI-origin file changes as unified diffs
-            old = p.read_bytes()
             text = old.decode("utf-8", "surrogateescape")
             try:
                 new = apply_unified_diff(text, s["unified_diff"])
@@ -957,7 +963,7 @@ class Driver:
                 return 1
             p.write_bytes(new.encode("utf-8", "surrogateescape"))
             return 0
-        text = p.read_text()
+        text = old.decode("utf-8", "surrogateescape")
         for e in s["edits"]:
             old, new = e["oldText"], e["newText"]
             n = text.count(old)
@@ -966,7 +972,7 @@ class Driver:
                       file=sys.stderr)
                 return 1
             text = text.replace(old, new, 1)
-        p.write_text(text)
+        p.write_bytes(text.encode("utf-8", "surrogateescape"))
         return 0
 
     # --------------------------------------- osworld-gen step kinds (Phase OSW)

@@ -152,3 +152,20 @@ After generation, review the trajectories for realism (spec R3), then
 freeze: the chosen `.steps.jsonl` + `.meta.json` become the
 published artifact. State-verb annotations (`checkpoint`/`fork`/`rollback`)
 are added at replay-annotation time, not here.
+
+## Fidelity gate (pre-freeze)
+
+`replay_check.py` null-arm-replays each generated trajectory inside its own
+eval image with `--network none`, then pairs every session step's replay rc
+with its generation-time pi `toolResult.isError` (faithful / faithful-failure
+/ DIVERGED / diverged-benign) and assigns a `replay_class` (clean / low / high)
+for the freeze registry. Trace-sourced steps are histogrammed but not paired.
+
+```bash
+python3 replay_check.py --only pytest-dev__pytest-5631          # smoke
+python3 replay_check.py --run-dir out/qwen500-full-io --all --concurrency 4
+```
+
+Reports land in `/mnt/disk/tmp/swereplay/<iid>-<ts>/report.json` +
+`summary-<ts>.json`. Images are re-pulled (they were pruned at generation)
+and pruned again after each replay (`--keep-images` to retain).

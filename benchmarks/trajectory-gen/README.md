@@ -169,3 +169,15 @@ python3 replay_check.py --run-dir out/qwen500-full-io --all --concurrency 4
 Reports land in `/mnt/disk/tmp/swereplay/<iid>-<ts>/report.json` +
 `summary-<ts>.json`. Images are re-pulled (they were pruned at generation)
 and pruned again after each replay (`--keep-images` to retain).
+
+## Freeze
+
+`freeze.py` promotes a run dir to `frozen500/` (steps + metas + prompts —
+gitignored, tarball-distributed) and writes the tracked `frozen500/FREEZE.json`
+manifest: per-instance provenance (provider/model/thinking, image digest), step
+stats, and the gate's `replay_class`. Raw sessions and trace-events.jsonl stay
+in the run dir and the tarball (the steps already carry the merged trace).
+
+```bash
+python3 freeze.py    # defaults: out/qwen500-full-io -> frozen500/
+```

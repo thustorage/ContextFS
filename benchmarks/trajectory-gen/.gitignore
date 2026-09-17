@@ -3,3 +3,5 @@ out/
 cache/
 __pycache__/
 gen-config.qwen500.json
+frozen500/*
+!frozen500/FREEZE.json

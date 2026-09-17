@@ -22,7 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FROZEN = HERE / "frozen"
 
-CRITERIA = [
+CRITERIA_V1 = [
     "all harvested trajectories with steps>0 frozen (no curation; first corpus)",
     "50/52 trials yielded steps; vllm-deepseek-streaming + vpp-loss-divergence "
     "lost to EnvironmentStartTimeoutError (image pull exceeded env-start timeout)",
@@ -35,11 +35,34 @@ CRITERIA = [
     "overlay — this host has no docker bridge egress)",
 ]
 
+CRITERIA_V2 = [
+    "v2 recollection (2026-09-17): full-I/O trajectories — readonly tool calls "
+    "kept (no longer dropped) + in-container fanotify fs/exec trace merged "
+    "(trace_watcher sidecar; trace events carry source=trace; read steps are "
+    "record-only at replay by default)",
+    "50/50 tasks yielded steps (4 re-run after infra fixes: apt mirror repoint "
+    "to mirrors.ustc.edu.cn over http — deb.debian.org unreachable since "
+    "2026-09-17, agent-setup timeout x4 for ks-solver-cpp, /opt/py312 layer "
+    "for the 2 no-python3 images)",
+    "trace covers all 50; production-planning's trace had 1.04M "
+    "verifier-phase events cut at the session end (watcher used to trace "
+    "verifier containers sharing the trial mount — fixed to skip them)",
+    "agent runs capped at 0.1x task timeout (~48 min) — 19 trials end at "
+    "AgentTimeoutError with salvaged sessions; workload replays, not "
+    "resolution attempts; reward as metadata only",
+    "dataset resolved from the local clone benchmarks/terminal-bench/tasks "
+    "(harbor registry DNS-blocked on this host since 2026-09-17)",
+]
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", type=Path, default=Path("/mnt/disk/tmp/tbgen/corpus"),
                     help="harvest.py output dir with <task>.steps.jsonl + .meta.json")
+    ap.add_argument("--jobs", default="tb40-full",
+                    help="comma-separated source job names (provenance)")
+    ap.add_argument("--v2", action="store_true",
+                    help="v2 corpus: full-I/O criteria + trace stats")
     args = ap.parse_args()
 
     metas = sorted(args.corpus.glob("*.meta.json"))
@@ -72,10 +95,13 @@ def main():
             "edit": stats.get("n_edit", 0),
             "think_s": stats.get("think_seconds_total", 0),
             "cost_usd": m.get("cost_usd"),
+            "trace_enabled": bool(m.get("trace_enabled")),
+            "traced_reads": stats.get("n_trace_read", 0),
+            "traced_write_edit": stats.get("n_trace_write_edit", 0),
         })
 
     freeze = {
-        "source_jobs": ["tb40-full"],
+        "source_jobs": args.jobs.split(","),
         "frozen_at": time.strftime("%Y-%m-%d"),
         "generator": "terminal-bench-gen",
         "dataset": "terminal-bench/terminal-bench@4.0.0",
@@ -83,7 +109,7 @@ def main():
         "model": "deepseek-v4-flash",
         "thinking": "high",
         "agent_timeout_multiplier": 0.1,
-        "selection_criteria": CRITERIA,
+        "selection_criteria": CRITERIA_V2 if args.v2 else CRITERIA_V1,
         "tasks": entries,
     }
     (FROZEN / "FREEZE.json").write_text(json.dumps(freeze, indent=2) + "\n")

@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 CONVERTER = Path(__file__).resolve().parent.parent / "trajectory-gen" / "pi_session_to_replay.py"
+MERGE_CONVERTER = Path(__file__).resolve().parent.parent / "trajectory-gen" / "session_trace_to_replay.py"
 
 
 def newest_session(trial_dir: Path) -> Path | None:
@@ -70,14 +71,21 @@ def harvest_trial(trial_dir: Path, out_dir: Path, force: bool) -> dict:
         meta["status"] = "skipped-exists"
         return meta
 
+    # when trace_watcher traced this trial, merge the fs/exec trace
+    trace_dir = trial_dir / "agent" / "trace"
+    use_trace = (trace_dir / "events.jsonl").exists()
+    conv_cmd = [sys.executable, str(MERGE_CONVERTER), str(session),
+                "--trace", str(trace_dir)] if use_trace else \
+               [sys.executable, str(CONVERTER), str(session)]
     proc = subprocess.run(
-        [sys.executable, str(CONVERTER), str(session), "--out", str(steps_file)],
+        conv_cmd + ["--out", str(steps_file)],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
         meta["error"] = f"converter rc={proc.returncode}: {proc.stderr.strip()[-200:]}"
         return meta
+    meta["trace_enabled"] = use_trace
 
     # converter prints a stats JSON object to stderr
     try:
@@ -85,7 +93,7 @@ def harvest_trial(trial_dir: Path, out_dir: Path, force: bool) -> dict:
     except (ValueError, json.JSONDecodeError):
         pass
     meta["steps_file"] = steps_file.name
-    meta["status"] = "ok" if meta["exception"] is None else meta["exception"]
+    meta["status"] = "ok" if meta.get("exception") is None else meta["exception"]
     return meta
 
 

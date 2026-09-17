@@ -1,71 +1,74 @@
 {
   "source_runs": [
-    "20260903-092454",
-    "20260903-113937",
     "20260903-125606",
-    "20260903-154457"
+    "20260903-154457",
+    "v2-full-300"
   ],
-  "frozen_at": "2026-09-04",
+  "frozen_at": "2026-09-17",
   "generator": "osworld-gen",
   "model": "deepseek-v4-flash-vision-exp",
   "osworld_v2_release": "v2026.08.08",
   "selection_criteria": [
-    "all 30 generated tasks frozen (no curation; first corpus)",
-    "capture completeness verified: gui/exec/read/write/edit all present",
-    "task resolution NOT graded (spec R3; deepseek-v4-flash-vision-exp scores kept as reference only)"
+    "v2 recollection (2026-09-17): max_steps raised 150 -> 300 (v1 hit the cap on all 30) with the same deepseek-v4-flash-vision-exp; deeper trajectories (task completion still rare \u2014 0.x scores are model capability, recorded as reference)",
+    "16 local tasks regenerated; the 14 mock-site tasks (site.hku.icu DNS-dead since ~2026-09-16) carry their v1 trajectories forward",
+    "023 salvaged traj-only (fetch_trace guest command failed deterministically twice \u2014 trace_missing in its meta; no fs trace for this task)"
   ],
   "tasks": [
     {
       "task_id": "001",
-      "source_run": "20260903-092454",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 49890,
-      "gui": 149,
-      "exec": 0,
-      "read": 49468,
-      "write": 59,
-      "edit": 61,
-      "think_s": 422.841
+      "steps": 85861,
+      "gui": 298,
+      "exec": 64,
+      "read": 85038,
+      "write": 94,
+      "edit": 64,
+      "think_s": 754.308,
+      "trace_missing": false
     },
     {
       "task_id": "002",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 49435,
-      "gui": 149,
-      "exec": 50,
-      "read": 48988,
-      "write": 67,
-      "edit": 28,
-      "think_s": 452.616
+      "steps": 67419,
+      "gui": 301,
+      "exec": 175,
+      "read": 66574,
+      "write": 50,
+      "edit": 16,
+      "think_s": 759.845,
+      "trace_missing": false
     },
     {
       "task_id": "003",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 52625,
-      "gui": 140,
-      "exec": 59,
-      "read": 52077,
-      "write": 176,
-      "edit": 20,
-      "think_s": 872.719
+      "steps": 85217,
+      "gui": 300,
+      "exec": 135,
+      "read": 84268,
+      "write": 150,
+      "edit": 61,
+      "think_s": 1033.726,
+      "trace_missing": false
     },
     {
       "task_id": "004",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 39635,
-      "gui": 150,
-      "exec": 0,
-      "read": 39296,
-      "write": 34,
-      "edit": 2,
-      "think_s": 606.083
+      "steps": 75104,
+      "gui": 290,
+      "exec": 62,
+      "read": 74340,
+      "write": 102,
+      "edit": 7,
+      "think_s": 1825.215,
+      "trace_missing": false
     },
     {
       "task_id": "005",
@@ -78,20 +81,22 @@
       "read": 50379,
       "write": 150,
       "edit": 21,
-      "think_s": 548.183
+      "think_s": 548.183,
+      "trace_missing": false
     },
     {
       "task_id": "006",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 37777,
-      "gui": 103,
-      "exec": 23,
-      "read": 37475,
-      "write": 18,
-      "edit": 5,
-      "think_s": 693.757
+      "steps": 65200,
+      "gui": 300,
+      "exec": 73,
+      "read": 64512,
+      "write": 10,
+      "edit": 2,
+      "think_s": 1645.305,
+      "trace_missing": false
     },
     {
       "task_id": "007",
@@ -104,7 +109,8 @@
       "read": 47576,
       "write": 76,
       "edit": 45,
-      "think_s": 481.888
+      "think_s": 481.888,
+      "trace_missing": false
     },
     {
       "task_id": "008",
@@ -117,7 +123,8 @@
       "read": 34371,
       "write": 5,
       "edit": 2,
-      "think_s": 426.434
+      "think_s": 426.434,
+      "trace_missing": false
     },
     {
       "task_id": "009",
@@ -130,46 +137,50 @@
       "read": 41520,
       "write": 12,
       "edit": 2,
-      "think_s": 457.771
+      "think_s": 457.771,
+      "trace_missing": false
     },
     {
       "task_id": "010",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 53709,
-      "gui": 150,
-      "exec": 15,
-      "read": 53242,
-      "write": 103,
-      "edit": 46,
-      "think_s": 410.568
+      "steps": 95843,
+      "gui": 300,
+      "exec": 34,
+      "read": 95004,
+      "write": 139,
+      "edit": 63,
+      "think_s": 1517.935,
+      "trace_missing": false
     },
     {
       "task_id": "011",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 41477,
-      "gui": 124,
-      "exec": 42,
-      "read": 41062,
-      "write": 63,
-      "edit": 33,
-      "think_s": 507.097
+      "steps": 60969,
+      "gui": 300,
+      "exec": 119,
+      "read": 60224,
+      "write": 17,
+      "edit": 6,
+      "think_s": 928.061,
+      "trace_missing": false
     },
     {
       "task_id": "012",
-      "source_run": "20260903-125606",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 40595,
-      "gui": 150,
-      "exec": 3,
-      "read": 40255,
-      "write": 27,
-      "edit": 7,
-      "think_s": 579.617
+      "steps": 62137,
+      "gui": 299,
+      "exec": 145,
+      "read": 61346,
+      "write": 36,
+      "edit": 8,
+      "think_s": 1664.532,
+      "trace_missing": false
     },
     {
       "task_id": "013",
@@ -182,20 +193,22 @@
       "read": 40414,
       "write": 13,
       "edit": 3,
-      "think_s": 466.056
+      "think_s": 466.056,
+      "trace_missing": false
     },
     {
       "task_id": "014",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 45941,
-      "gui": 119,
-      "exec": 30,
-      "read": 45593,
-      "write": 42,
-      "edit": 4,
-      "think_s": 1171.401
+      "steps": 51219,
+      "gui": 192,
+      "exec": 70,
+      "read": 50704,
+      "write": 50,
+      "edit": 9,
+      "think_s": 2666.272,
+      "trace_missing": false
     },
     {
       "task_id": "015",
@@ -208,7 +221,8 @@
       "read": 48195,
       "write": 60,
       "edit": 9,
-      "think_s": 537.852
+      "think_s": 537.852,
+      "trace_missing": false
     },
     {
       "task_id": "016",
@@ -221,20 +235,22 @@
       "read": 44519,
       "write": 34,
       "edit": 13,
-      "think_s": 795.327
+      "think_s": 795.327,
+      "trace_missing": false
     },
     {
       "task_id": "017",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 35681,
-      "gui": 148,
-      "exec": 2,
-      "read": 35376,
-      "write": 1,
-      "edit": 1,
-      "think_s": 440.803
+      "steps": 67024,
+      "gui": 300,
+      "exec": 17,
+      "read": 66395,
+      "write": 6,
+      "edit": 3,
+      "think_s": 759.51,
+      "trace_missing": false
     },
     {
       "task_id": "018",
@@ -247,7 +263,8 @@
       "read": 57989,
       "write": 138,
       "edit": 1745,
-      "think_s": 491.838
+      "think_s": 491.838,
+      "trace_missing": false
     },
     {
       "task_id": "019",
@@ -260,7 +277,8 @@
       "read": 40255,
       "write": 21,
       "edit": 3,
-      "think_s": 898.907
+      "think_s": 898.907,
+      "trace_missing": false
     },
     {
       "task_id": "020",
@@ -273,7 +291,8 @@
       "read": 45411,
       "write": 19,
       "edit": 5,
-      "think_s": 479.961
+      "think_s": 479.961,
+      "trace_missing": false
     },
     {
       "task_id": "021",
@@ -286,7 +305,8 @@
       "read": 38626,
       "write": 14,
       "edit": 1,
-      "think_s": 350.667
+      "think_s": 350.667,
+      "trace_missing": false
     },
     {
       "task_id": "022",
@@ -299,59 +319,64 @@
       "read": 35766,
       "write": 6,
       "edit": 3,
-      "think_s": 546.776
+      "think_s": 546.776,
+      "trace_missing": false
     },
     {
       "task_id": "023",
-      "source_run": "20260903-113937",
+      "source_run": "v2-full-300",
       "status": "ok",
-      "score_reference": 0.0,
-      "steps": 52018,
-      "gui": 115,
-      "exec": 69,
-      "read": 51666,
-      "write": 14,
-      "edit": 1,
-      "think_s": 932.086
+      "score_reference": null,
+      "steps": 601,
+      "gui": 300,
+      "exec": 0,
+      "read": 0,
+      "write": 0,
+      "edit": 0,
+      "think_s": 1077.116,
+      "trace_missing": true
     },
     {
       "task_id": "024",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 48101,
-      "gui": 107,
-      "exec": 39,
-      "read": 47615,
-      "write": 179,
-      "edit": 8,
-      "think_s": 613.76
+      "steps": 67087,
+      "gui": 299,
+      "exec": 111,
+      "read": 66313,
+      "write": 61,
+      "edit": 0,
+      "think_s": 864.332,
+      "trace_missing": false
     },
     {
       "task_id": "025",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 44889,
-      "gui": 142,
-      "exec": 51,
-      "read": 44513,
-      "write": 26,
-      "edit": 4,
-      "think_s": 514.058
+      "steps": 73437,
+      "gui": 300,
+      "exec": 165,
+      "read": 72631,
+      "write": 32,
+      "edit": 6,
+      "think_s": 763.537,
+      "trace_missing": false
     },
     {
       "task_id": "027",
-      "source_run": "20260903-154457",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 33047,
-      "gui": 130,
-      "exec": 21,
-      "read": 32708,
-      "write": 27,
-      "edit": 8,
-      "think_s": 592.139
+      "steps": 61579,
+      "gui": 301,
+      "exec": 82,
+      "read": 60838,
+      "write": 43,
+      "edit": 12,
+      "think_s": 628.961,
+      "trace_missing": false
     },
     {
       "task_id": "028",
@@ -364,7 +389,8 @@
       "read": 54171,
       "write": 61,
       "edit": 21,
-      "think_s": 529.56
+      "think_s": 529.56,
+      "trace_missing": false
     },
     {
       "task_id": "052",
@@ -377,33 +403,36 @@
       "read": 48018,
       "write": 76,
       "edit": 29,
-      "think_s": 447.631
+      "think_s": 447.631,
+      "trace_missing": false
     },
     {
       "task_id": "092",
-      "source_run": "20260903-125606",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.1,
-      "steps": 76105,
-      "gui": 117,
-      "exec": 38,
-      "read": 75768,
-      "write": 25,
-      "edit": 4,
-      "think_s": 1653.099
+      "steps": 84036,
+      "gui": 293,
+      "exec": 99,
+      "read": 83313,
+      "write": 23,
+      "edit": 5,
+      "think_s": 942.644,
+      "trace_missing": false
     },
     {
       "task_id": "097",
-      "source_run": "20260903-125606",
+      "source_run": "v2-full-300",
       "status": "ok",
       "score_reference": 0.0,
-      "steps": 45699,
-      "gui": 140,
-      "exec": 56,
-      "read": 45270,
-      "write": 58,
-      "edit": 22,
-      "think_s": 973.851
+      "steps": 94472,
+      "gui": 300,
+      "exec": 215,
+      "read": 93364,
+      "write": 56,
+      "edit": 234,
+      "think_s": 783.564,
+      "trace_missing": false
     }
   ]
 }

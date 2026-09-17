@@ -5,3 +5,4 @@ __pycache__/
 # frozen trajectories are data artifacts (~550MB) — kept local and
 # distributed as tarballs (see freeze.py / README), not tracked in git
 frozen/*.steps.jsonl
+gen-config.v2.json

@@ -17,6 +17,7 @@ moved out of out/ — earlier runs may predate tracer fixes).
 
 Run: python3 benchmarks/osworld-gen/freeze.py
 """
+import argparse
 import json
 import shutil
 import time
@@ -33,18 +34,36 @@ CRITERIA = [
     "scores kept as reference only)",
 ]
 
+CRITERIA_V2 = [
+    "v2 recollection (2026-09-17): max_steps raised 150 -> 300 (v1 hit the cap "
+    "on all 30) with the same deepseek-v4-flash-vision-exp; deeper trajectories "
+    "(task completion still rare — 0.x scores are model capability, recorded "
+    "as reference)",
+    "16 local tasks regenerated; the 14 mock-site tasks (site.hku.icu DNS-dead "
+    "since ~2026-09-16) carry their v1 trajectories forward",
+    "023 salvaged traj-only (fetch_trace guest command failed deterministically "
+    "twice — trace_missing in its meta; no fs trace for this task)",
+]
+
 
 def main():
-    best = {}  # task_id -> (run_name, meta_path, steps_path); latest run wins
-    for run in sorted(OUT.iterdir()):
-        if not run.is_dir():
-            continue
-        for meta_p in run.glob("*.meta.json"):
-            m = json.loads(meta_p.read_text())
-            steps_p = run / f"{m['task_id']}.steps.jsonl"
-            if not steps_p.exists() or steps_p.stat().st_size == 0:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", action="append", default=None,
+                    help="run-output dir to scan (repeatable; later dirs win)")
+    ap.add_argument("--v2", action="store_true", help="v2 corpus criteria")
+    args = ap.parse_args()
+    out_dirs = [Path(d) for d in args.out_dir] if args.out_dir else [OUT]
+    best = {}  # task_id -> (run_name, meta_path, steps_path); latest dir wins
+    for out in out_dirs:
+        for run in sorted(out.iterdir()):
+            if not run.is_dir():
                 continue
-            best[m["task_id"]] = (run.name, meta_p, steps_p)
+            for meta_p in run.glob("*.meta.json"):
+                m = json.loads(meta_p.read_text())
+                steps_p = run / f"{m['task_id']}.steps.jsonl"
+                if not steps_p.exists() or steps_p.stat().st_size == 0:
+                    continue
+                best[m["task_id"]] = (run.name, meta_p, steps_p)
 
     FROZEN.mkdir(exist_ok=True)
     for old in FROZEN.glob("*"):
@@ -71,6 +90,7 @@ def main():
             "write": s["n_write"],
             "edit": s["n_edit"],
             "think_s": s["think_seconds_total"],
+            "trace_missing": bool(m.get("trace_missing")),
         })
     freeze = {
         "source_runs": sorted({e["source_run"] for e in entries}),
@@ -78,7 +98,7 @@ def main():
         "generator": "osworld-gen",
         "model": "deepseek-v4-flash-vision-exp",
         "osworld_v2_release": "v2026.08.08",
-        "selection_criteria": CRITERIA,
+        "selection_criteria": CRITERIA_V2 if args.v2 else CRITERIA,
         "tasks": entries,
     }
     (FROZEN / "FREEZE.json").write_text(json.dumps(freeze, indent=2))

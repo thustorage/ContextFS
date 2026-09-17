@@ -59,7 +59,14 @@ def build_trace(tmp: Path) -> Path:
         {"ts": 1033.0, "kind": "read", "pid": 1, "comm": "cat",
          "path": "/opt/x", "count": 1},
         {"ts": 1033.5, "kind": "mark", "label": "agent_end"},
+        # verifier-phase pollution: minutes past the session end -> cut
+        {"ts": 2000.0, "kind": "write", "pid": 9, "comm": "bash",
+         "path": "/verifier-wrote-this", "size": 3,
+         "sha256": sha(b"x\n"), "shadow": "k/9"},
+        {"ts": 2001.0, "kind": "read", "pid": 9, "comm": "cat",
+         "path": "/verifier-read", "count": 1},
     ]
+    (shadow / "9").write_bytes(b"x\n")
     with open(trace / "events.jsonl", "w") as f:
         for ev in events:
             f.write(json.dumps(ev) + "\n")
@@ -72,7 +79,7 @@ def main():
         session = build_session(tmp)
         trace = build_trace(tmp)
 
-        steps, stats = merge(str(session), trace)
+        steps, stats = merge(str(session), trace, materialize_content=True)
         for st in steps:
             assert not any(k.startswith("_") for k in st), st
 
@@ -121,6 +128,9 @@ def main():
         # the traced duplicate of the session's own write was deduped
         assert sum(1 for s in steps if s.get("path") == "/testbed/fix.py") == 1
         assert stats["n_trace_dedup"] == 1
+        # verifier-phase events (minutes past the session end) are cut
+        assert not any("verifier" in str(s.get("path", "")) for s in steps)
+        assert stats["n_trace_tail_dropped"] == 2
         assert stats["n_trace_read"] == 3
         assert stats["n_trace_write_edit"] == 3
         assert stats["n_trace_exec_skipped"] == 1

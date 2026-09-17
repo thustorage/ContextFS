@@ -9,6 +9,7 @@ build-*/
 
 # Local dig/spike evidence logs (out/p39-*, out/unit-flake-chase-*, ...)
 out/
+out-v2/
 
 # Editor droppings
 *.swp

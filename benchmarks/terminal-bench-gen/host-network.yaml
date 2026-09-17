@@ -6,6 +6,9 @@
 # benchmarks/trajectory-gen's `docker run --network host`.
 # Caveat: breaks multi-container (docker-compose) tasks — main can no longer
 # resolve sidecar service names. Exclude those tasks when using this overlay.
+# cap_add SYS_ADMIN: the trace_watcher sidecar's fanotify tracer needs it.
 services:
   main:
     network_mode: host
+    cap_add:
+      - SYS_ADMIN

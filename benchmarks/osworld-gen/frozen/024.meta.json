@@ -15,20 +15,20 @@
     1920,
     1080
   ],
-  "max_steps": 150,
+  "max_steps": 300,
   "result": 0.0,
   "timed_out": false,
-  "generation_seconds": 1416.0,
+  "generation_seconds": 3316.6,
   "steps_stats": {
-    "n_think": 150,
-    "n_gui": 107,
-    "n_exec": 39,
-    "n_read": 47615,
-    "n_modify": 450,
-    "n_write": 179,
-    "n_edit": 8,
-    "think_seconds_total": 613.76,
-    "n_steps": 48101
+    "n_think": 300,
+    "n_gui": 299,
+    "n_exec": 111,
+    "n_read": 66313,
+    "n_modify": 564,
+    "n_write": 61,
+    "n_edit": 0,
+    "think_seconds_total": 864.332,
+    "n_steps": 67087
   },
   "osworld_v2_commit": "1c81bd34b2cbbb50d8db5b6948a956870e8e707c",
   "generator": "osworld-gen"

@@ -35,6 +35,10 @@ Merge policy:
   part of the frozen I/O record and feed the fidelity gate.
 - modify events (touch noise) are counted in stats only.
 
+Memory: shadow contents are materialized LAZILY at output time (the 2026-09-17
+fix — production-planning's 4.2 GB shadow store OOM-killed the eager path at
+32 GiB free). Intermediate step records carry shadow refs ("_shadow*") only.
+
 Known gaps (recorded, not fixed here): file deletions and renames are not
 captured by the tracer (fanotify EVENT_MASK is ACCESS|MODIFY|CLOSE_WRITE) —
 they replay through the causing bash command itself.
@@ -42,20 +46,124 @@ they replay through the causing bash command itself.
 Usage: session_trace_to_replay.py SESSION --trace TRACE_DIR [--out STEPS]
 """
 import argparse
+import base64
+import difflib
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-# appended, not prepended: osworld-gen module names collide with this dir's
-sys.path.append(str(HERE.parent / "osworld-gen"))
 
-from osw_trace_to_replay import _effect_steps, _load_jsonl  # noqa: E402
 from pi_session_to_replay import convert, load_branch  # noqa: E402
 
+INLINE_CAP = 256 * 1024  # inline text content up to this many bytes
 
-def merge(session_path, trace_dir, include_readonly=True):
+
+def _load_jsonl(path):
+    if not path.exists():
+        return []
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _effect_steps_lazy(events, stats):
+    """Trace events -> ordered lightweight step records (shadow refs, no
+    content reads). Mirrors osw_trace_to_replay._effect_steps' version-chain
+    logic: first version of a path -> write, later versions -> edit."""
+    steps = []
+    versions = {}  # path -> [(seq, shadow_ref, sha256, size)]
+    for ev in sorted(events, key=lambda e: e.get("ts", 0)):
+        kind = ev.get("kind")
+        if kind == "exec":
+            stats["n_exec"] += 1
+        elif kind == "read":
+            steps.append({"kind": "read", "path": ev["path"],
+                          "count": ev.get("count", 1), "_ts": ev.get("ts", 0)})
+            stats["n_read"] += 1
+        elif kind == "modify":
+            stats["n_modify"] += 1
+        elif kind == "write":
+            ref = ev.get("shadow")
+            if ref:
+                versions.setdefault(ev["path"], []).append(
+                    (int(ref.rsplit("/", 1)[1]), ref, ev.get("sha256"), ev))
+            else:
+                steps.append({"kind": "write", "path": ev["path"],
+                              "size": ev.get("size"), "sha256": ev.get("sha256"),
+                              "content_ref": None, "_ts": ev.get("ts", 0)})
+                stats["n_write"] += 1
+    # versions -> write (first) + edit (subsequent); identical-content
+    # consecutive versions are touch-noise, skipped (sha compare only)
+    for path, vers in versions.items():
+        vers.sort(key=lambda v: v[0])  # seq only — full-tuple compare crashes on dicts
+        prev_ref = None
+        prev_sha = None
+        for _seq, ref, sha, ev in vers:
+            if sha is not None and sha == prev_sha:
+                continue
+            if prev_ref is None:
+                st = {"kind": "write", "path": path, "_shadow": ref}
+                stats["n_write"] += 1
+            else:
+                st = {"kind": "edit", "path": path,
+                      "_shadow_old": prev_ref, "_shadow_new": ref}
+                if sha is not None:
+                    st["new_sha256"] = sha
+                if prev_sha is not None:
+                    st["old_sha256"] = prev_sha
+                stats["n_edit"] += 1
+            st["_ts"] = ev.get("ts", 0)
+            steps.append(st)
+            prev_ref = ref
+            prev_sha = sha
+    steps.sort(key=lambda s: s.get("_ts", 0))
+    return steps
+
+
+def _decode_text(data: bytes):
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def materialize(st, shadow_dir):
+    """Turn shadow refs into content (read at most two <=16 MB files)."""
+    if "_shadow" in st:
+        data = (shadow_dir / st.pop("_shadow")).read_bytes()
+        text = _decode_text(data) if len(data) <= INLINE_CAP else None
+        if text is not None:
+            st["content"] = text
+        else:
+            st["content_b64"] = base64.b64encode(data).decode()
+        return st
+    old_ref = st.pop("_shadow_old", None)
+    new_ref = st.pop("_shadow_new", None)
+    if old_ref is None:
+        return st
+    old = (shadow_dir / old_ref).read_bytes()
+    new = (shadow_dir / new_ref).read_bytes()
+    old_t = _decode_text(old)
+    new_t = _decode_text(new)
+    if old_t is not None and new_t is not None and len(new) <= INLINE_CAP:
+        st["unified_diff"] = "".join(difflib.unified_diff(
+            old_t.splitlines(keepends=True), new_t.splitlines(keepends=True),
+            fromfile=st["path"], tofile=st["path"]))
+    else:
+        st["kind"] = "write"
+        st.pop("old_sha256", None)
+        st["content_b64"] = base64.b64encode(new).decode()
+    return st
+
+
+def merge(session_path, trace_dir, include_readonly=True,
+          materialize_content=False):
     _, branch = load_branch(str(session_path))
     session_steps, stats = convert(
         branch, include_readonly=include_readonly, with_ts=True
@@ -63,14 +171,23 @@ def merge(session_path, trace_dir, include_readonly=True):
 
     trace_dir = Path(trace_dir)
     events = _load_jsonl(trace_dir / "events.jsonl")
-    shadow_dir = trace_dir / "shadow"
     trace_stats = {
         "n_exec": 0, "n_read": 0, "n_modify": 0, "n_write": 0, "n_edit": 0,
     }
     plain = [e for e in events if e.get("kind") != "mark"]
-    effects = _effect_steps(plain, shadow_dir, trace_stats)
-    n_trace_exec = sum(1 for s in effects if s["kind"] == "exec")
-    effects = [s for s in effects if s["kind"] != "exec"]
+    effects = _effect_steps_lazy(plain, trace_stats)
+
+    # Cut the trace at the agent's session end (+2 s for in-flight writes):
+    # anything later is verifier-phase or teardown noise, not agent work.
+    session_end = max(
+        (s["_end"] for s in session_steps if "_end" in s), default=None
+    )
+    if session_end is not None:
+        cut = session_end + 2.0
+        n_dropped_tail = sum(1 for s in effects if s.get("_ts", 0) > cut)
+        effects = [s for s in effects if s.get("_ts", 0) <= cut]
+    else:
+        n_dropped_tail = 0
 
     out = []
     n_dedup = 0
@@ -127,22 +244,25 @@ def merge(session_path, trace_dir, include_readonly=True):
             drain(end, dedup_paths)
     drain(float("inf"), set())
 
-    # private converter annotations (_readonly etc.) never reach the artifact
-    for step in out:
-        for k in [k for k in step if k.startswith("_")]:
-            del step[k]
-
     stats.update(
         {
             "n_marker": sum(1 for s in out if s["kind"] == "marker"),
             "n_trace_read": n_trace_read,
             "n_trace_write_edit": n_trace_write,
             "n_trace_dedup": n_dedup,
-            "n_trace_exec_skipped": n_trace_exec,
+            "n_trace_exec_skipped": trace_stats["n_exec"],
             "n_trace_modify": trace_stats["n_modify"],
+            "n_trace_tail_dropped": n_dropped_tail,
         }
     )
     stats["n_steps"] = len(out)
+    if materialize_content:
+        shadow_dir = trace_dir / "shadow"
+        for st in out:
+            materialize(st, shadow_dir)
+    for st in out:
+        for k in [k for k in st if k.startswith("_")]:
+            del st[k]
     return out, stats
 
 
@@ -160,14 +280,20 @@ def main():
 
     steps, stats = merge(args.session, args.trace,
                          include_readonly=not args.drop_readonly)
-    for step in steps:
-        for k in [k for k in step if k.startswith("_")]:
-            del step[k]
-    text = "\n".join(json.dumps(s, ensure_ascii=False) for s in steps) + "\n"
+    shadow_dir = Path(args.trace) / "shadow"
+
+    def emit(write):
+        for step in steps:
+            materialize(step, shadow_dir)
+            for k in [k for k in step if k.startswith("_")]:
+                del step[k]
+            write(json.dumps(step, ensure_ascii=False) + "\n")
+
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
+        with open(args.out, "w", encoding="utf-8") as f:
+            emit(f.write)
     else:
-        sys.stdout.write(text)
+        emit(sys.stdout.write)
     json.dump(stats, sys.stderr, indent=2)
     sys.stderr.write("\n")
 

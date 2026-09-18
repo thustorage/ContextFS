@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 110.9,
+  "generation_seconds": 139.1,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 0.45454545454545453,
@@ -15,18 +15,19 @@
     "total": 11,
     "passed": 5
   },
-  "input_tokens": 233841,
-  "output_tokens": 25527,
-  "wall_seconds_total": 110.9,
+  "input_tokens": 132641,
+  "output_tokens": 30537,
   "steps_stats": {
-    "n_steps": 37,
-    "n_toolcall": 23,
-    "n_think": 13,
-    "think_seconds_total": 106.9,
+    "n_steps": 33,
+    "n_toolcall": 22,
+    "n_think": 10,
+    "think_seconds_total": 134.7,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 0,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
     "id_coupled_steps": 14,
     "observation_gaps": 0
   },
-  "steps_file": "marketing.engagement_optimization.steps.jsonl"
+  "steps_file": "marketing.engagement_optimization.steps.jsonl",
+  "wall_seconds_total": 139.1
 }

@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 75.5,
+  "generation_seconds": 50.0,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 1.0,
@@ -15,18 +15,19 @@
     "total": 5,
     "passed": 5
   },
-  "input_tokens": 241705,
-  "output_tokens": 16745,
-  "wall_seconds_total": 75.5,
+  "input_tokens": 103266,
+  "output_tokens": 9673,
   "steps_stats": {
-    "n_steps": 80,
-    "n_toolcall": 66,
-    "n_think": 13,
-    "think_seconds_total": 71.4,
+    "n_steps": 34,
+    "n_toolcall": 24,
+    "n_think": 9,
+    "think_seconds_total": 45.9,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 0,
-    "id_coupled_steps": 18,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
+    "id_coupled_steps": 13,
     "observation_gaps": 0
   },
-  "steps_file": "operations.canva_asset_management.steps.jsonl"
+  "steps_file": "operations.canva_asset_management.steps.jsonl",
+  "wall_seconds_total": 50.0
 }

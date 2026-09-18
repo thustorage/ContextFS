@@ -20,10 +20,12 @@ Per task:
   2. the export converts to <task>.steps.jsonl: one {"kind":"think"} per
      assistant turn (per-turn latency = model_time_s / num_model_calls —
      the export records no per-turn timestamps; labeled in meta), one
-     {"kind":"toolcall","tool":NAME,"args":{...}} per recorded call
-     (argument JSON parsed at convert time), and a trailing
-     {"kind":"toolcall","tool":"__ab_eval__"} step that replays the task's
-     rubric in-guest (the osworld-gen phase-marker analogue).
+     {"kind":"toolcall","tool":NAME,"args":{...},"observation":...} per
+     recorded call (argument JSON parsed at convert time; calls whose
+     arguments do not parse are KEPT as _bad_arguments steps with the raw
+     text and their error observation — the full-I/O record), and a
+     trailing {"kind":"toolcall","tool":"__ab_eval__"} step that replays
+     the task's rubric in-guest (the osworld-gen phase-marker analogue).
   3. <task>.meta.json records model/toolset/score provenance (the gen-time
      partial_credit IS the replay expectation: same initial world + same
      calls ⇒ same end state — replay_check.py asserts it).
@@ -173,7 +175,10 @@ def convert_export(export, task, initial_state_text=""):
         # parse EVERY call in the turn first (bad ones too — the runner
         # answered them with an error observation, so they hold a slot in
         # the turn's tool-message run and dropping them silently would
-        # shift the pairing for the good ones that follow)
+        # shift the pairing for the good ones that follow). Bad-argument
+        # calls are KEPT as flagged steps (full-I/O record; replay skips
+        # their dispatch — the runner never executed them, so skipping
+        # reproduces the gen-time world exactly).
         parsed = []
         for tc in m.get("tool_calls") or []:
             # the runner export serializes each call as a JSON STRING in
@@ -184,10 +189,14 @@ def convert_export(export, task, initial_state_text=""):
                 try:
                     tc = json.loads(tc)
                 except json.JSONDecodeError:
-                    parsed.append(None)
+                    parsed.append({"kind": "toolcall", "tool": None,
+                                   "args": {}, "_bad_arguments": True,
+                                   "args_raw": tc[:4000]})
                     continue
             if not isinstance(tc, dict):
-                parsed.append(None)
+                parsed.append({"kind": "toolcall", "tool": None,
+                               "args": {}, "_bad_arguments": True,
+                               "args_raw": repr(tc)[:4000]})
                 continue
             fn = tc.get("function") or tc
             raw = fn.get("arguments") or "{}"
@@ -197,10 +206,16 @@ def convert_export(export, task, initial_state_text=""):
                 try:
                     args = json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
-                    parsed.append(None)
+                    parsed.append({"kind": "toolcall",
+                                   "tool": fn.get("name"),
+                                   "args": {}, "_bad_arguments": True,
+                                   "args_raw": str(raw)[:4000]})
                     continue
             if not isinstance(args, dict):
-                parsed.append(None)
+                parsed.append({"kind": "toolcall",
+                               "tool": fn.get("name"),
+                               "args": {}, "_bad_arguments": True,
+                               "args_raw": str(raw)[:4000]})
                 continue
             parsed.append({"kind": "toolcall", "tool": fn.get("name"),
                            "args": args})
@@ -214,15 +229,18 @@ def convert_export(export, task, initial_state_text=""):
             obs_list.append(str(messages[j].get("content")))
             j += 1
         for k, step in enumerate(parsed):
-            if step is None:
+            # every call's observation is part of the full-I/O record
+            obs = obs_list[k] if k < len(obs_list) else ""
+            if not obs:
+                obs_gaps += 1
+            step["observation"] = obs
+            if step.get("_bad_arguments"):
                 bad_args += 1
+                steps.append(step)
                 continue
             # record the runtime ids this call's GEN observation minted —
             # ab_playback re-mints them against a fresh world and
             # rewrites later args through its gen->replay id map
-            obs = obs_list[k] if k < len(obs_list) else ""
-            if not obs:
-                obs_gaps += 1
             gen_ids = minted_ids(obs, initial_state_text)
             if gen_ids:
                 step["gen_ids"] = gen_ids
@@ -240,7 +258,10 @@ def convert_export(export, task, initial_state_text=""):
         "think_source": ("model_time_s/num_model_calls (per-turn average — "
                          "the export records no per-turn timestamps)"
                          if think_s else "none (no model latency recorded)"),
-        "bad_argument_calls_dropped": bad_args,
+        "bad_argument_calls": bad_args,
+        "bad_argument_note": ("kept as _bad_arguments steps (full-I/O "
+                              "record); replay skips their dispatch — the "
+                              "runner never executed them"),
         "id_coupled_steps": id_coupled,
         "observation_gaps": obs_gaps,
     }

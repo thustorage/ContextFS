@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 146.3,
+  "generation_seconds": 201.2,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 0.8,
@@ -15,18 +15,19 @@
     "total": 5,
     "passed": 4
   },
-  "input_tokens": 713321,
-  "output_tokens": 29863,
-  "wall_seconds_total": 146.3,
+  "input_tokens": 1093153,
+  "output_tokens": 41722,
   "steps_stats": {
-    "n_steps": 112,
-    "n_toolcall": 88,
-    "n_think": 23,
-    "think_seconds_total": 142.2,
+    "n_steps": 179,
+    "n_toolcall": 146,
+    "n_think": 31,
+    "think_seconds_total": 196.8,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 1,
+    "bad_argument_calls": 1,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
     "id_coupled_steps": 0,
     "observation_gaps": 0
   },
-  "steps_file": "marketing.linkedin_company_update.steps.jsonl"
+  "steps_file": "marketing.linkedin_company_update.steps.jsonl",
+  "wall_seconds_total": 201.2
 }

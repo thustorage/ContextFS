@@ -6,27 +6,28 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 20.3,
+  "generation_seconds": 22.2,
   "timed_out": false,
   "runner_exit_code": 0,
-  "gen_score": 0.5,
-  "gen_passed": false,
+  "gen_score": 1.0,
+  "gen_passed": true,
   "gen_assertions": {
     "total": 4,
-    "passed": 2
+    "passed": 4
   },
-  "input_tokens": 27466,
-  "output_tokens": 3185,
-  "wall_seconds_total": 20.3,
+  "input_tokens": 26936,
+  "output_tokens": 3406,
   "steps_stats": {
-    "n_steps": 15,
-    "n_toolcall": 8,
+    "n_steps": 17,
+    "n_toolcall": 10,
     "n_think": 6,
-    "think_seconds_total": 15.9,
+    "think_seconds_total": 17.7,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 0,
-    "id_coupled_steps": 6,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
+    "id_coupled_steps": 7,
     "observation_gaps": 0
   },
-  "steps_file": "operations.asana_basecamp_move_planning.steps.jsonl"
+  "steps_file": "operations.asana_basecamp_move_planning.steps.jsonl",
+  "wall_seconds_total": 22.2
 }

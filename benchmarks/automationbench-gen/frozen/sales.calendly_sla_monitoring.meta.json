@@ -6,27 +6,28 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 81.2,
+  "generation_seconds": 666.0,
   "timed_out": false,
   "runner_exit_code": 0,
-  "gen_score": 1.0,
-  "gen_passed": true,
+  "gen_score": 0.75,
+  "gen_passed": false,
   "gen_assertions": {
-    "total": 6,
+    "total": 8,
     "passed": 6
   },
-  "input_tokens": 235577,
-  "output_tokens": 17876,
-  "wall_seconds_total": 81.2,
+  "input_tokens": 3372205,
+  "output_tokens": 142752,
   "steps_stats": {
-    "n_steps": 47,
-    "n_toolcall": 32,
-    "n_think": 14,
-    "think_seconds_total": 77.1,
+    "n_steps": 215,
+    "n_toolcall": 167,
+    "n_think": 46,
+    "think_seconds_total": 661.7,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 1,
-    "id_coupled_steps": 8,
+    "bad_argument_calls": 1,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
+    "id_coupled_steps": 21,
     "observation_gaps": 0
   },
-  "steps_file": "sales.calendly_sla_monitoring.steps.jsonl"
+  "steps_file": "sales.calendly_sla_monitoring.steps.jsonl",
+  "wall_seconds_total": 666.0
 }

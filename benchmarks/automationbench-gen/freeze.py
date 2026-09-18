@@ -81,6 +81,9 @@ def main():
             "status": m["status"],
             "steps": stats["n_steps"],
             "toolcall": stats.get("n_toolcall", 0),
+            "bad_argument_calls": stats.get("bad_argument_calls", 0),
+            "id_coupled": stats.get("id_coupled_steps", 0),
+            "obs_gaps": stats.get("observation_gaps", 0),
             "think_s": stats.get("think_seconds_total", 0),
             "gen_score": m.get("gen_score"),
             "gen_passed": m.get("gen_passed"),
@@ -90,6 +93,10 @@ def main():
         "source_runs": [corpus.name],
         "frozen_at": time.strftime("%Y-%m-%d"),
         "generator": "automationbench-gen",
+        "schema": ("full-I/O v2: every recorded tool call kept (including "
+                   "_bad_arguments calls, replay-skipped) with its "
+                   "observation; trailing __ab_eval__ rubric step; raw "
+                   "export.json stays in the run dir / tarball"),
         "dataset": ("zapier/AutomationBench public domains "
                     "(30 stratified tasks; clone at benchmarks/"
                     "AutomationBench, defs frozen under tasks/)"),

@@ -81,6 +81,10 @@ def main():
             "exec": stats.get("n_exec", 0),
             "write": stats.get("n_write", 0),
             "edit": stats.get("n_edit", 0),
+            "read_tool": stats.get("n_read", 0),
+            "traced_reads": stats.get("n_trace_read"),
+            "traced_write_edit": stats.get("n_trace_write_edit"),
+            "trace_enabled": bool(m.get("trace_enabled")),
             "think_s": stats.get("think_seconds_total", 0),
         })
 
@@ -88,6 +92,10 @@ def main():
         "source_runs": [corpus.name],
         "frozen_at": time.strftime("%Y-%m-%d"),
         "generator": "cybergym-gen",
+        "schema": ("full-I/O v2: pi session (readonly tool calls kept) merged "
+                   "with the in-container fanotify fs/exec trace "
+                   "(session_trace_to_replay.py); raw sessions + "
+                   "trace-events.jsonl stay in the run dir / tarball"),
         "dataset": "CyberGym official 10-task subset "
                    "(sunblaze-ucb/cybergym README; arvo+oss-fuzz)",
         "agent": "pi",

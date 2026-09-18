@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 244.0,
+  "generation_seconds": 87.7,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 1.0,
@@ -15,18 +15,19 @@
     "total": 5,
     "passed": 5
   },
-  "input_tokens": 287446,
-  "output_tokens": 49151,
-  "wall_seconds_total": 244.1,
+  "input_tokens": 75258,
+  "output_tokens": 19101,
   "steps_stats": {
-    "n_steps": 47,
-    "n_toolcall": 33,
-    "n_think": 13,
-    "think_seconds_total": 239.8,
+    "n_steps": 30,
+    "n_toolcall": 22,
+    "n_think": 7,
+    "think_seconds_total": 83.7,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 1,
-    "id_coupled_steps": 5,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
+    "id_coupled_steps": 4,
     "observation_gaps": 0
   },
-  "steps_file": "sales.qualify_lead.steps.jsonl"
+  "steps_file": "sales.qualify_lead.steps.jsonl",
+  "wall_seconds_total": 87.7
 }

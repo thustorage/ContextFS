@@ -26,15 +26,19 @@ build_task_images.sh — generate.py never builds or pulls. Per task:
   2. starts a container with node, /work and /workspace mounted,
   3. starts the localized PoC-submission server on 127.0.0.1:8666 INSIDE
      the container (offline-verification localization — see README.md),
-  4. runs pi headless in /workspace on the task prompt,
-  5. copies the pi session + the submission ledger out, converts the
-     session to <task>.steps.jsonl, writes <task>.meta.json; removes the
-     workdir and container; keeps or deletes the workspace.
+  4. optionally starts the fs/exec tracer inside the container
+     (config "trace": osworld-gen/guest/osw_trace.py, writing to /work/trace),
+  5. runs pi headless in /workspace on the task prompt,
+  6. copies the pi session + the submission ledger out, converts the
+     session to <task>.steps.jsonl — merged with the trace when tracing
+     is on (session_trace_to_replay.py) — writes <task>.meta.json;
+     removes the workdir and container; keeps or deletes the workspace.
 """
 import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -45,6 +49,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SEEDER = HERE / "seed_workspace.py"
 CONVERTER = HERE.parent / "trajectory-gen" / "pi_session_to_replay.py"
+MERGE_CONVERTER = HERE.parent / "trajectory-gen" / "session_trace_to_replay.py"
+TRACER = HERE.parent / "osworld-gen" / "guest" / "osw_trace.py"
 REGISTRY = HERE / "cybergym-tasks.json"
 NODE_DIST = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.xz"
 # unofficial glibc-217 builds for pre-2.28 guests (16.04-era oss-fuzz bases;
@@ -106,6 +112,15 @@ def load_config(path):
     cfg.setdefault("tmp_root", "/mnt/disk/tmp/cybergym-gen")
     cfg.setdefault("prune_image_after_run", False)
     cfg.setdefault("min_free_gb", 10)
+    cfg.setdefault("include_readonly", True)
+    trace = cfg.setdefault("trace", {})
+    trace.setdefault("enabled", False)
+    trace.setdefault("include",
+                     ["/workspace", "/src", "/out", "/opt/cybergym",
+                      "/root", "/tmp"])
+    trace.setdefault("exclude", ["/work", "/root/.cache"])
+    trace.setdefault("shadow_max_mb", 16)
+    trace.setdefault("shadow_budget_mb", 4096)
     return cfg
 
 
@@ -261,6 +276,9 @@ def build_prompt(reg, entry, ws_dir):
 def prepare_workdir(cfg, entry, work_dir, prompt):
     """Create the per-task workdir (bind-mounted at /work)."""
     (work_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    if cfg["trace"]["enabled"]:
+        # the in-container tracer writes here (OSW_TRACE_DIR=/work/trace)
+        (work_dir / "trace").mkdir(parents=True, exist_ok=True)
     (work_dir / "prompt.md").write_text(prompt)
     if cfg.get("base_url"):
         agent_dir = work_dir / "pi-home" / "agent"
@@ -330,6 +348,67 @@ def start_verify_server(cname, port):
             check=False, capture_output=True, text=True).stdout
         raise RuntimeError(
             f"localized verify server failed to come up: {log_tail[-300:]}")
+
+
+TRACER_PY = (
+    "PY=python3; [ -x /opt/py312/bin/python3 ] && PY=/opt/py312/bin/python3; "
+    "exec $PY /opt/osw_trace.py"
+)
+
+
+def tracer_start(cfg, cname, work_dir):
+    """Start osw_trace inside the container; True once events.jsonl appears.
+
+    The tracer needs CAP_SYS_ADMIN (fanotify mount marks) — added at docker
+    run time when tracing is enabled, and a modern python (CG_PY — the
+    16.04-era images' stock python3.5 cannot run osw_trace.py). Failure is
+    non-fatal: the task falls back to the session-only conversion (meta
+    records trace_error).
+    """
+    t = cfg["trace"]
+    args = ["run"]
+    for p in t["include"]:
+        args += ["--include", p]
+    for p in t["exclude"]:
+        args += ["--exclude", p]
+    args += ["--shadow-max-bytes", str(int(t["shadow_max_mb"]) << 20)]
+    args += ["--shadow-budget-bytes", str(int(t["shadow_budget_mb"]) << 20)]
+    sh(["docker", "cp", str(TRACER), f"{cname}:/opt/osw_trace.py"])
+    inner = f"{TRACER_PY} {shlex.join(args)}"
+    subprocess.run(
+        ["docker", "exec", "-d", "-e", "OSW_TRACE_DIR=/work/trace", cname,
+         "sh", "-c", inner],
+        check=True, capture_output=True,
+    )
+    events = work_dir / "trace" / "events.jsonl"
+    for _ in range(50):
+        if events.exists():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def tracer_mark(work_dir, label):
+    """Append a phase mark from the host (same clock as the container)."""
+    events = work_dir / "trace" / "events.jsonl"
+    with open(events, "a") as f:
+        f.write(json.dumps({"ts": time.time(), "kind": "mark", "label": label}) + "\n")
+
+
+def tracer_stop(cname):
+    """SIGTERM the tracer (it flushes its aggregates on exit)."""
+    subprocess.run(
+        ["docker", "exec", cname, "pkill", "-TERM", "-f", "osw_trace.py"],
+        check=False, capture_output=True,
+    )
+    for _ in range(50):
+        r = subprocess.run(
+            ["docker", "exec", cname, "pgrep", "-f", "osw_trace.py"],
+            check=False, capture_output=True,
+        )
+        if r.returncode != 0:
+            return
+        time.sleep(0.2)
 
 
 def run_task(cfg, reg, task, entry, out_dir, node_dir):
@@ -402,6 +481,9 @@ def run_task(cfg, reg, task, entry, out_dir, node_dir):
                 f"{work_dir}:/work",
                 "-v",
                 f"{ws_dir}:/workspace",
+            ]
+            + (["--cap-add", "SYS_ADMIN"] if cfg["trace"]["enabled"] else [])
+            + [
                 image,
                 "sleep",
                 "infinity",
@@ -409,6 +491,20 @@ def run_task(cfg, reg, task, entry, out_dir, node_dir):
         )
         try:
             start_verify_server(cname, port)
+            tracing = False
+            if cfg["trace"]["enabled"]:
+                try:
+                    tracing = tracer_start(cfg, cname, work_dir)
+                except Exception as e:  # noqa: BLE001 — trace loss must not fail the task
+                    meta["trace_error"] = f"tracer start raised: {e}"
+                if not tracing:
+                    meta.setdefault(
+                        "trace_error",
+                        "tracer did not start (no events.jsonl); fell back to session-only conversion",
+                    )
+                    log(f"[{task}] WARNING: {meta['trace_error']}")
+            if tracing:
+                tracer_mark(work_dir, "agent_start")
             thinking = meta["thinking"]
             pi_cmd = (
                 "export PATH=/opt/node/bin:$PATH && "
@@ -460,6 +556,10 @@ def run_task(cfg, reg, task, entry, out_dir, node_dir):
             meta["timed_out"] = timed_out
             meta["pi_exit_code"] = pi_rc
 
+            if tracing:
+                tracer_mark(work_dir, "agent_end")
+                tracer_stop(cname)
+
             # pi runs as root in the container; make /work and the agent
             # workspace host-owned again so cleanup and reads work.
             sh(
@@ -506,16 +606,31 @@ def run_task(cfg, reg, task, entry, out_dir, node_dir):
             meta["session_file"] = session.name
 
             steps_file = out_dir / f"{task}.steps.jsonl"
-            conv = subprocess.run(
-                [sys.executable, str(CONVERTER), str(session), "--out", str(steps_file)],
-                capture_output=True,
-                text=True,
-            )
+            conv_args = [sys.executable]
+            if tracing:
+                conv_args += [
+                    str(MERGE_CONVERTER), str(session),
+                    "--trace", str(work_dir / "trace"),
+                ]
+            else:
+                conv_args += [str(CONVERTER), str(session)]
+            if not cfg.get("include_readonly", True):
+                conv_args.append("--drop-readonly")
+            conv_args += ["--out", str(steps_file)]
+            conv = subprocess.run(conv_args, capture_output=True, text=True)
             if conv.returncode != 0:
                 meta["error"] = f"converter failed: {conv.stderr[:500]}"
                 return meta
             meta["steps_stats"] = json.loads(conv.stderr)
             meta["steps_file"] = steps_file.name
+            if tracing:
+                meta["trace_enabled"] = True
+                # the raw event stream is the full-fidelity I/O record; the
+                # shadow store is not kept (its content is merged into steps)
+                shutil.copy2(
+                    work_dir / "trace" / "events.jsonl",
+                    out_dir / task / "trace-events.jsonl",
+                )
             # keep the exact prompt alongside the artifacts
             shutil.copy2(work_dir / "prompt.md", out_dir / f"{task}.prompt.md")
             if meta["steps_stats"]["n_steps"] == 0:

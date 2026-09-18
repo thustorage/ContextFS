@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 268.4,
+  "generation_seconds": 331.4,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 1.0,
@@ -15,18 +15,19 @@
     "total": 4,
     "passed": 4
   },
-  "input_tokens": 293416,
-  "output_tokens": 26736,
-  "wall_seconds_total": 268.4,
+  "input_tokens": 204870,
+  "output_tokens": 46647,
   "steps_stats": {
-    "n_steps": 53,
-    "n_toolcall": 38,
-    "n_think": 14,
-    "think_seconds_total": 262.4,
+    "n_steps": 50,
+    "n_toolcall": 37,
+    "n_think": 12,
+    "think_seconds_total": 326.2,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 1,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
     "id_coupled_steps": 21,
     "observation_gaps": 0
   },
-  "steps_file": "finance.lease_payment_schedule.steps.jsonl"
+  "steps_file": "finance.lease_payment_schedule.steps.jsonl",
+  "wall_seconds_total": 331.4
 }

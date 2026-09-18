@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 129.8,
+  "generation_seconds": 86.9,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 1.0,
@@ -15,18 +15,19 @@
     "total": 3,
     "passed": 3
   },
-  "input_tokens": 138632,
-  "output_tokens": 27394,
-  "wall_seconds_total": 129.8,
+  "input_tokens": 78509,
+  "output_tokens": 17272,
   "steps_stats": {
-    "n_steps": 45,
-    "n_toolcall": 32,
-    "n_think": 12,
-    "think_seconds_total": 125.6,
+    "n_steps": 30,
+    "n_toolcall": 21,
+    "n_think": 8,
+    "think_seconds_total": 82.9,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 0,
-    "id_coupled_steps": 7,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
+    "id_coupled_steps": 6,
     "observation_gaps": 0
   },
-  "steps_file": "finance.qb_undeposited_funds.steps.jsonl"
+  "steps_file": "finance.qb_undeposited_funds.steps.jsonl",
+  "wall_seconds_total": 86.9
 }

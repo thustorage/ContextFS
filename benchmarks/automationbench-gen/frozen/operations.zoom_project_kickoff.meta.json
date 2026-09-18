@@ -6,27 +6,28 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 19.2,
+  "generation_seconds": 24.5,
   "timed_out": false,
   "runner_exit_code": 0,
-  "gen_score": 1.0,
-  "gen_passed": true,
+  "gen_score": 0.6,
+  "gen_passed": false,
   "gen_assertions": {
     "total": 5,
-    "passed": 5
+    "passed": 3
   },
-  "input_tokens": 21917,
-  "output_tokens": 2970,
-  "wall_seconds_total": 19.2,
+  "input_tokens": 23069,
+  "output_tokens": 3836,
   "steps_stats": {
     "n_steps": 14,
     "n_toolcall": 8,
     "n_think": 5,
-    "think_seconds_total": 15.4,
+    "think_seconds_total": 20.2,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 0,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
     "id_coupled_steps": 6,
     "observation_gaps": 0
   },
-  "steps_file": "operations.zoom_project_kickoff.steps.jsonl"
+  "steps_file": "operations.zoom_project_kickoff.steps.jsonl",
+  "wall_seconds_total": 24.5
 }

@@ -1212,7 +1212,16 @@ class Driver:
         broken restore shows up as a cross-arm rc mismatch). Steps may
         carry "gen_ids": the runtime ids their generation observation
         minted — forwarded so the helper can re-mint them against a fresh
-        world (id-coupled trajectories; see ab_playback's docstring)."""
+        world (id-coupled trajectories; see ab_playback's docstring).
+        Steps flagged "_bad_arguments" are NOT dispatched: at gen time the
+        runner could not parse the arguments, never executed the call, and
+        answered an error observation — skipping reproduces exactly that
+        (no mutation); the step's recorded observation is the I/O log."""
+        if s.get("_bad_arguments"):
+            self._tool_log(self.pc, s.get("tool") or "<bad-arguments>", 0,
+                           (s.get("observation") or "").encode(
+                               errors="replace"))
+            return 0
         task = self._ab_task()
         if not task:
             return 2

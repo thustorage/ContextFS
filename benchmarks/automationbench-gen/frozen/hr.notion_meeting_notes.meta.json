@@ -6,7 +6,7 @@
   "reasoning_effort": "high",
   "toolset": "limited_zapier",
   "status": "ok",
-  "generation_seconds": 210.0,
+  "generation_seconds": 414.3,
   "timed_out": false,
   "runner_exit_code": 0,
   "gen_score": 0.0,
@@ -15,18 +15,19 @@
     "total": 5,
     "passed": 0
   },
-  "input_tokens": 619927,
-  "output_tokens": 45668,
-  "wall_seconds_total": 210.0,
+  "input_tokens": 1838036,
+  "output_tokens": 95842,
   "steps_stats": {
-    "n_steps": 186,
-    "n_toolcall": 158,
-    "n_think": 27,
-    "think_seconds_total": 206.0,
+    "n_steps": 379,
+    "n_toolcall": 338,
+    "n_think": 40,
+    "think_seconds_total": 410.2,
     "think_source": "model_time_s/num_model_calls (per-turn average \u2014 the export records no per-turn timestamps)",
-    "bad_argument_calls_dropped": 0,
-    "id_coupled_steps": 7,
+    "bad_argument_calls": 0,
+    "bad_argument_note": "kept as _bad_arguments steps (full-I/O record); replay skips their dispatch \u2014 the runner never executed them",
+    "id_coupled_steps": 9,
     "observation_gaps": 0
   },
-  "steps_file": "hr.notion_meeting_notes.steps.jsonl"
+  "steps_file": "hr.notion_meeting_notes.steps.jsonl",
+  "wall_seconds_total": 414.3
 }

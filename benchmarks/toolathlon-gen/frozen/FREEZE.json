@@ -1,12 +1,13 @@
 {
   "source_runs": [
-    "20260909-130632"
+    "20260918-074435"
   ],
-  "frozen_at": "2026-09-09",
+  "frozen_at": "2026-09-18",
   "generator": "toolathlon-gen",
+  "schema": "full-I/O v2: pi session (readonly tool calls kept) merged with the in-container fanotify fs/exec trace (session_trace_to_replay.py); raw sessions + trace-events.jsonl stay in the run dir / tarball",
   "dataset": "hkust-nlp/Toolathlon tasks/finalpool (15 offline-replayable tasks)",
   "agent": "pi",
-  "model": "deepseek-v4.1-flash-expires-on-0910",
+  "model": "deepseek-flash",
   "provider": "custom",
   "thinking": "high",
   "selection_criteria": [
@@ -18,137 +19,197 @@
     {
       "task": "arrange-workspace",
       "status": "ok",
-      "steps": 30,
+      "steps": 1576,
       "exec": 15,
       "write": 0,
       "edit": 0,
-      "think_s": 24.408
+      "read_tool": 4,
+      "traced_reads": 1545,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 28.948
     },
     {
       "task": "cooking-guidance",
       "status": "ok",
-      "steps": 31,
-      "exec": 17,
-      "write": 0,
+      "steps": 80068,
+      "exec": 28,
+      "write": 2,
       "edit": 0,
-      "think_s": 124.994
+      "read_tool": 0,
+      "traced_reads": 80011,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 340.026
     },
     {
       "task": "courses-ta-hws",
       "status": "ok",
-      "steps": 26,
-      "exec": 13,
+      "steps": 2411,
+      "exec": 12,
       "write": 0,
       "edit": 0,
-      "think_s": 33.727
+      "read_tool": 0,
+      "traced_reads": 2385,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 27.585
     },
     {
       "task": "detect-revised-terms",
       "status": "ok",
-      "steps": 33,
-      "exec": 21,
+      "steps": 2085,
+      "exec": 19,
       "write": 0,
       "edit": 0,
-      "think_s": 108.611
+      "read_tool": 7,
+      "traced_reads": 2031,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 296.542
     },
     {
       "task": "dietary-health",
       "status": "ok",
-      "steps": 24,
+      "steps": 2108,
       "exec": 12,
       "write": 1,
       "edit": 0,
-      "think_s": 97.35
+      "read_tool": 5,
+      "traced_reads": 2077,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 240.737
     },
     {
       "task": "excel-data-transformation",
       "status": "ok",
-      "steps": 41,
+      "steps": 8023,
       "exec": 23,
       "write": 0,
       "edit": 0,
-      "think_s": 90.333
+      "read_tool": 0,
+      "traced_reads": 7947,
+      "traced_write_edit": 32,
+      "trace_enabled": true,
+      "think_s": 310.104
     },
     {
       "task": "excel-market-research",
       "status": "ok",
-      "steps": 17,
-      "exec": 9,
+      "steps": 1669,
+      "exec": 5,
       "write": 0,
       "edit": 0,
-      "think_s": 32.593
+      "read_tool": 0,
+      "traced_reads": 1655,
+      "traced_write_edit": 3,
+      "trace_enabled": true,
+      "think_s": 27.223
     },
     {
       "task": "imagenet",
       "status": "ok",
-      "steps": 20,
-      "exec": 11,
+      "steps": 426,
+      "exec": 13,
       "write": 1,
       "edit": 0,
-      "think_s": 36.401
+      "read_tool": 2,
+      "traced_reads": 397,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 21.732
     },
     {
       "task": "interview-report",
       "status": "ok",
-      "steps": 21,
-      "exec": 10,
+      "steps": 1225,
+      "exec": 7,
       "write": 1,
-      "edit": 1,
-      "think_s": 41.381
+      "edit": 0,
+      "read_tool": 2,
+      "traced_reads": 1205,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 65.161
     },
     {
       "task": "paper-checker",
       "status": "ok",
-      "steps": 37,
-      "exec": 16,
-      "write": 0,
-      "edit": 4,
-      "think_s": 59.056
+      "steps": 692,
+      "exec": 17,
+      "write": 1,
+      "edit": 3,
+      "read_tool": 10,
+      "traced_reads": 635,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 91.035
     },
     {
       "task": "ppt-analysis",
       "status": "ok",
-      "steps": 34,
-      "exec": 18,
+      "steps": 2342,
+      "exec": 14,
       "write": 1,
-      "edit": 1,
-      "think_s": 49.831
+      "edit": 0,
+      "read_tool": 0,
+      "traced_reads": 2316,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 51.672
     },
     {
       "task": "privacy-desensitization",
       "status": "ok",
-      "steps": 34,
-      "exec": 17,
+      "steps": 650,
+      "exec": 13,
       "write": 0,
       "edit": 0,
-      "think_s": 141.065
+      "read_tool": 0,
+      "traced_reads": 622,
+      "traced_write_edit": 0,
+      "trace_enabled": true,
+      "think_s": 148.696
     },
     {
       "task": "reimbursement-form-filler",
       "status": "ok",
-      "steps": 22,
-      "exec": 12,
+      "steps": 7357,
+      "exec": 13,
       "write": 0,
       "edit": 0,
-      "think_s": 29.643
+      "read_tool": 0,
+      "traced_reads": 7317,
+      "traced_write_edit": 16,
+      "trace_enabled": true,
+      "think_s": 49.809
     },
     {
       "task": "sales-accounting",
       "status": "ok",
-      "steps": 10,
-      "exec": 5,
+      "steps": 2153,
+      "exec": 9,
       "write": 0,
       "edit": 0,
-      "think_s": 8.381
+      "read_tool": 1,
+      "traced_reads": 2123,
+      "traced_write_edit": 12,
+      "trace_enabled": true,
+      "think_s": 15.333
     },
     {
       "task": "university-course-selection",
       "status": "ok",
-      "steps": 135,
-      "exec": 71,
+      "steps": 6298,
+      "exec": 47,
       "write": 0,
       "edit": 0,
-      "think_s": 208.846
+      "read_tool": 0,
+      "traced_reads": 6193,
+      "traced_write_edit": 9,
+      "trace_enabled": true,
+      "think_s": 194.304
     }
   ]
 }

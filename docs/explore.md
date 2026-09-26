@@ -1,971 +1,515 @@
-# AgentVFS as a Writable Branchable Layer over RAFS
+# Pando — the explore-branch system record
 
-- Status: research sequence complete through p72 (2026-08-28). The p56–p63 capture arc closed with the armed-bundle flip LANDED (block-arm defaults: `AGENTVFS_FC_LIVE` + lazy_build + capture_dir; p57's `AGENTVFS_FC_ASYNC_HARVEST` opt-in; gate24 STAMPED #8; the p53/p58 veto CLOSED on evidence; p63 falsified the residual-drain hazard). The p64–p71 latency/store-scaling arc then closed the checkpoint side: the KVM dirty-page contract is the fs-arm default (LOG_SHMFD-union restore-sound); the index stack is two-tier .idx tables + heads-only snap (p65–p68); meta.log gets operator compaction (p69); sibling mem-writers ride the append epoch (p70); and the fs-arm checkpoint's store-mutation half lands post-resume (p71 async land, default-on — gate v26 reset checkpoints below agentenv). p72 (owner-directed, fs-arm op counts, block arm off the table): census-detail sizing landed (chain records + lookup-depth histogram on the census stream); A1 (FOPEN_NOFLUSH) REFUTED by the WRITEBACK_CACHE negotiation — surfacing that the guest mount has run writeback cache against the Phase-4 contract all along (VfsOptions::default() overrides the backend's init() exclusions); A2 (no_opendir) LANDED default-on (−10.3% ops, opendir's 21%-of-serve class eliminated, wall −3.1% suggestive). p73 (2026-08-29) then took the two priced levers: B1 (the compound read-only open — vendor opcode + guest kernel patch) LANDED and flipped default-on the same day (`AGENTVFS_COMPOUND_RO=0` opts out; the fs-arm kernel defaults to `vmlinuz-compound`): −19.5% ops, wall −8.5% median, the −≥8% bar met; a three-hop debug arc — the Arc<FS> delegation gap, the out_argvar payload-length return, the filemap_add_folio locked-folio contract — each pinned by probe before fixing; C (vring adaptive polling) LANDED opt-in (`AGENTVFS_VRING_POLL_US`; serve −23%, wall −5.6% median). The same-day consumer sweep certified the flipped config (§4bg: reset/fanout compound engagement in every daemon lifetime; gate25, p27, gate24 6/6 all PASS), and gate14 v27 re-baselined the matrix on the p71–p73 stack (§3f: 64/64 PASS, head-to-head vs carried agentenv-v25 17/40 → **21/40** — pylint linear ck flips (7/8), the first fanout-ck wins (pytest 0.95, sphinx 0.90), pytest reset ck 0.81 holds the v26 flip at full scale; verb medians v27/v25 0.994 — the levers cut exec-phase ops, verbs neutral by design). The agent-state matrix record: v25 full-matrix re-baseline (8 instances × 3 arms; storage law 3.0× marginal for agentvfs; head-to-head 17/40); v26 (p71) flips the subset to 5/6 checkpoint rows for agentvfs. Per-phase outcomes live in the Research Sequence / Decision Gates below and in baselines-config §4 (evidence §4ag–§4be; matrix gates §3b–§3e); open items are in “What Remains Open” (p60c async copy-back shelved pending owner sign-off).
-- Branch baseline: `explore` at `0c5d218`
-- Original: revision 4 (2026-08-01), superseding revisions 1–3; condensed revisions 2026-08-16, 2026-08-19, 2026-08-23 (Status bullet, resolved-history, and the Expected Progression ledger folded to pointers), 2026-08-28 (status through p71; the p64–p71 arc added; Phase 39/40 entries and the negative-dentry saga condensed — full text of every prior form in git history), 2026-08-28 (second same-day revision: status through p72 — the fs-arm op-count arc), 2026-08-29 (status through p73 — the compound-RO + vring-poll landings)
-- Keeps decisions, results, and open items; evidence chains and per-phase detail in `docs/superpowers/specs/` (dated specs through Phase 27, plus the Phase 24/42/56 dated specs) and gate scripts in `scripts/`. Phases 28+ were lean (no spec) — this file and baselines-config §4 are their design record.
+**Pando** (formerly **AgentVFS** — renamed 2026-09; code, crate, knob, and path identifiers keep the `agentvfs` spelling) is a writable, branchable, checkpointable filesystem layer for agent sandboxes. It lives inside a vendored Nydus virtio-fs daemon and is paired with content-addressed memory snapshots, so a running sandbox forks in milliseconds and near-zero bytes — memory and filesystem together — then checkpoints, branches, and rolls back its filesystem at file granularity on a lazy-loaded immutable base.
 
-## Decision
+This file is the branch's single design and evidence record. It merges and supersedes `benchmarks/agent-state/baselines-config.md` (deleted in the same change; its §-anchors, cited by code comments and gate scripts across the repo, resolve through the map in §16). Per-phase design specs live in `docs/superpowers/specs/`, gates in `scripts/`, spikes in `scripts/spike/`, the benchmark harness in `benchmarks/agent-state/`.
 
-AgentVFS is the **writable, branchable, checkpointable layer** inside a Nydus virtio-fs daemon — Nydus owns cold immutable data and the virtio transport, AgentVFS everything mutable; the filesystem half branches by reference, not copy.
+- Branch: `explore` at `6319836` (2026-09-18) — 384 non-merge commits atop the 2026-05-23 base (`e11a778`).
+- Research sequence complete through **p107** (2026-09-02); benchmark matrices through the CyberGym + AutomationBench families (2026-09-11); trajectory corpora through the v2 full-I/O recollection (2026-09-18).
+- House counts: `cargo test -p agentvfs` 567 green (gate9d r4 pin 567), clippy clean, all harness binaries release.
+- Prior forms: this file's revisions through 2026-08-29 and baselines-config.md's through 2026-09-11 are in git history; evidence chains behind condensed entries are in the gate/spike scripts and `out/` trees.
+
+## 1. Decision
+
+Pando is the **writable, branchable layer** inside a Nydus virtio-fs daemon — Nydus owns cold immutable data and the virtio transport, Pando everything mutable; the filesystem half branches by reference, not copy.
+
+Eight decisions (revisions 1–4, all still standing):
+
+1. **The writable layer, not a whole filesystem.** RAFS is read-only by construction; nydusd's writable slot was `PassthroughFs` over a host directory; Pando replaces it.
+2. **Skip `OverlayFs`.** Implements `fuse_backend_rs::api::filesystem::FileSystem` directly with `RafsSuper` as its own base — no second union engine, no second whiteout model.
+3. **Vendor, don't submodule.** Nydus sources copied into `src/vendor/nydus/` with provenance recorded (§5).
+4. **Track A (virtio-fs, semantics-first) over Track B (block device, snapshot-first)** for sandbox fork, decided 2026-07-30 at Gate 6. Track B never needed as fallback — but block serving later returned as a *measured option* (the block arm, p19 → p24–p38).
+5. **One daemon.** Composes into vendored nydusd as `FsBackendType::AgentVfs`; the API socket is the control channel; the vhost-user backend carries the device-state override.
+6. **Single-file CAS.** One append-only data file + one append-only metadata file per sandbox; branch, fork, and rollback are offset records.
+7. **EROFS-over-fscache not adopted** in any form (2026-08-02, `docs/erofs-analysis.md`).
+8. **File granularity is the goal; sandbox fork is its delivery vehicle.** For Firecracker: a new virtio-fs frontend device in the VMM (built in the fork) — block-level COW abandons the file-granular claim and duplicates AgentENV (overlaybd over ublk).
+
+Rejected: exporting a Pando FUSE mount through `virtiofsd`/`PassthroughFs` — two userspace filesystem layers, proves nothing.
+
+## 2. Architecture (as it stands)
 
 ```text
-guest  ──virtio-fs──▶  nydusd  ──▶  agentvfs        (mutable, branchable)
-                                    ├─ ObjectStore  (writes)
-                                    └─ RafsSuper    (immutable base, lazy)
+guest kernel 6.17 (vmlinuz-daxprobe = dax + compound-ro + reclaim-nowait + probe stack)
+  │   fs arm (default): virtio-fs root          block arm: virtio-blk overlay-root pair
+  │   (DAX window into host blobcache)          (RO base.ext4 + sparse RW upper, harvest-on-checkpoint)
+  ▼
+nydusd (vendored) ── AgentVfs backend (src/agentvfs)
+  ├─ RafsSuper    immutable base, lazy chunk reads via BlobDevice
+  ├─ WorkingTree  COW overlay (tombstones, rename-stable identity, attrs blocks)
+  ├─ InodeTable   nodeid + generation + refcount; live-plus-draining-zombies bound
+  └─ ObjectStore  single-file CAS: data.pack ‖ meta.log ‖ {mem,data}.idx ‖ heads-only index.snap
+memory side: memsnap split/join/serve — CAS-shaped RAM snapshots (mem.pack), uffd lazy restore,
+  live split from the brokered guest_mem memfd, two-phase capture/land
+VMMs: Firecracker fork (thirdparty/firecracker, virtio-fs-device branch) — in-tree virtio-fs
+  frontend, DEVICE_STATE snapshots, state-only snapshot/create, GET /vm/guest-dirty-log
+  (KVM bitmap ∪ vhost-user LOG_SHMFD), DAX window, KVM_PRE_FAULT_MEMORY; QEMU 11.0.91
+  (mapped-ram capture; the 9a/9b/12-era path, kept as regression)
+control: nydusd API socket (checkpoint/rollback/branch/tree_delta/block verbs); in-guest
+  replay driver over serial/file mailbox
+distribution: Dragonfly P2P for base + CAS artifacts; branch state moves by explicit ref push/pull
+console: local web UI (console/, 2026-08-19)
 ```
 
-Eight decisions (revisions 1–4):
+Resolution order: WorkingTree delta (tombstones) → WorkingTree base → RafsSuper. Base reads go through `BlobDevice` (chunking, caching, prefetch, remote backends); writes copy up into WorkingTree and land in the ObjectStore. One branch per backend process; branch selection is explicit (cgroup routing is meaningless across a VM boundary). Timeouts (`entry_timeout`/`attr_timeout`, default 1.0 s) are explicit, never inherited from nydus's hardcoded 5 s.
 
-1. **AgentVFS is the writable layer, not a whole filesystem.** RAFS read-only by construction; nydusd's writable slot = `PassthroughFs` over a host directory; AgentVFS replaces it.
-2. **Skip `OverlayFs`.** Implements `fuse_backend_rs::api::filesystem::FileSystem` directly, `RafsSuper` as its own base — no second union engine, no second whiteout model.
-3. **Vendor, don't submodule.** Nydus sources copied into `src/vendor/nydus/`, provenance recorded.
-4. **Two snapshot tracks, one gate.** Track A (virtio-fs, semantics-first) vs Track B (block device, snapshot-first), to a decision point, not sequenced. Resolved 2026-07-30: **Track A passed**; Track B never needed — sanctioned fallback only, on VMMs that already have virtio-fs. (Block shape later returned as a *measured option* — Phases 19, 24–38.)
-5. **One daemon.** Composes into the vendored nydusd as `FsBackendType::AgentVfs`; API socket = control channel; vhost-user backend carries the device-state override.
-6. **Single-file CAS.** One append-only data file + one append-only metadata file per sandbox; branch, fork, and rollback are offset records.
-7. **EROFS-over-fscache parked in Phase 9** → analyzed and **not adopted in any form** (2026-08-02, `docs/erofs-analysis.md`).
-8. **File granularity is the goal; sandbox fork is its delivery vehicle.** For Firecracker: Track A — a new virtio-fs frontend device in the VMM — not Track B; block-level COW abandons the file-granular claim and duplicates AgentENV (overlaybd over ublk, memory snapshots included).
+**Single-file CAS.** Commit = append payloads, fsync, append head record, fsync. Rollback appends a head record naming an older tree; fork one naming the same tree — all O(1). Crash recovery: length-prefixed checksummed records, data-before-metadata, valid-up-to = last complete record; torn tails truncate. Dedup rides an explicit hash→offset index (two-tier .idx tables: mmap'd sorted base + small delta, merge on a size-proportional cadence); GC = compaction. Fork topology: the child's store layers a read-only `parent_store` (merged-index dedup, child-local refs).
 
-Rejected: exporting an AgentVFS FUSE mount through `virtiofsd`/`PassthroughFs` — two userspace filesystem layers, proves nothing.
+**Durability contract (three tiers).** Tier 1 Visible (flush/release), Tier 2 Durable bytes (guest fsync → pack fsync; `AGENTVFS_DEFER_FSYNC_MS=50` returns after the Tier-1 persist and fsyncs ≤50 ms behind — the default since 2026-08-29), Tier 3 Committed (checkpoint = serialize + write_ref). WRITEBACK_CACHE is off the wire (the p76/p80 bundle; the p39/p40 stale-write machinery compensates for guest-side cache windows regardless).
 
-## Research Question and Value Claim
+**Memory↔fs atomicity binds both arms:** a checkpoint names one instant — quiesce at the runtime boundary, capture both halves, resume; a skewed pair is worse than a torn tree. On the fs arm the vendored Firecracker's dirty-page contract (KVM dirty bitmap ∪ the vhost-user-fs backend's LOG_SHMFD region — host-side DMA writes the KVM log alone misses) makes dirty-restricted Diff splits restore-sound; virtio-blk escapes both logs, so the block arm stays fenced off it.
 
-Can a running sandbox be forked in milliseconds and near-zero bytes — memory and filesystem together — via a writable AgentVFS layer over an immutable RAFS base that also provides file-granular checkpoint, rollback, and branch semantics at acceptable overhead?
+**Two capture phases, one watermark.** Live checkpoint = state-only `snapshot/create` + in-pause `memsnap split --live` (capture: hash + dedup-classify + miss copies into a pre-reserved arena, zero store mutation; the mhash is final at capture) → land post-resume (append epoch + replay + commit). Lineage state promotes only at LANDED; boundaries force-land; a failed land chains past torn-tail-safe. The block arm's equivalent: in-verb freeze-point harvest capture, post-verb land (p57, opt-in).
 
-The claim: **fork a running sandbox — memory *and* filesystem — in milliseconds and near-zero bytes, then checkpoint, branch, and roll back its filesystem at file granularity, on a lazy-loaded immutable base.** Each half useless alone: VMM snapshot without CAS branching costs *N* images for *N* children; CAS branching without VMM snapshot boots every child cold, re-deriving in-memory state. File granularity is the load-bearing adjective — block COW cannot restore one clobbered file or branch one directory; that space is occupied. `docs/SpeculativeActions.pdf` needs exactly this — fork, explore, commit or discard.
+## 3. Research question and value claim
 
-Primary metrics: time and bytes to fork the *N*th sandbox; physical bytes for *N* forked vs *N* independent sandboxes; resume-to-first-useful-work vs cold boot; rollback and checkpoint latency. Latency is a **budget, not a goal**, measured against **stock nydusd RAFS** (the only overhead this project controls); native ext4 + virtio-blk a reference point — reported, not competed with.
+Can a running sandbox be forked in milliseconds and near-zero bytes — memory and filesystem together — via a writable layer over an immutable RAFS base that also provides file-granular checkpoint, rollback, and branch semantics at acceptable overhead?
 
-## Verified Implementation Facts (Phase 0, 2026-07-28; pinned trees)
+The claim: **fork a running sandbox — memory *and* filesystem — in milliseconds and near-zero bytes, then checkpoint, branch, and roll back its filesystem at file granularity, on a lazy-loaded immutable base.** Each half is useless alone: VMM snapshot without CAS branching costs *N* images for *N* children; CAS branching without VMM snapshot boots every child cold, re-deriving in-memory state. File granularity is the load-bearing adjective — block COW cannot restore one clobbered file or branch one directory; that space is occupied (AgentENV). `docs/SpeculativeActions.pdf` needs exactly this — fork, explore, commit or discard.
 
-- **QEMU** (11.0.91 pinned; system 8.2.2 sufficed except mapped-ram): `vhost-user-fs.c` implements full migration; `SET/CHECK_DEVICE_STATE_FD` in `vhost-user.c`; backend support the only gap; internal-migration only (`vuf_is_internal_migration` hardcoded true).
-- **Nydus** (`e3190057`): present — transport, `RafsSuper`, remote/P2P backends, `block_device.rs`, `block_uffd.rs` (Firecracker-compatible uffd); absent — DEVICE_STATE support in nydusd, any writable CAS layer.
-- **The pinned crates already expose device state** — `vhost 0.15.0` messages 42/43 + the DEVICE_STATE protocol bit; `vhost-user-backend 0.21.0` defaulted `set_device_state_fd`/`check_device_state` (Unsupported). No dependency patch needed; the work is deciding what to serialize.
-- **virtio-fs has no notification queue** (hiprio + N request queues only). Host-initiated invalidation timeout-driven, not push — survivable: guest negotiates AUTO/EXPLICIT_INVAL_DATA, observes host mutations in ~2 s under stock 5 s timeouts. Residuals: attr/data caches expire independently (torn view — Phase 5's atomic-invalidation requirement); mmap'd pages stale regardless of timeouts.
-- **Spike (Gate 0)**: stock nydusd + QEMU 8.2.2 + RAFS (ubuntu:24.04) boots; hardlinks/FIFOs/sockets/symlinks survive RAFS; `user.*` xattr survives (answered in Phase 1); host mutation guest-visible in ~2 s, torn attr/data view.
-- **Kata**: nydusd integration for QEMU/Cloud Hypervisor only (no Firecracker); SaveVM rides QMP migrate. Decision: QEMU directly; Kata cleared as deployment target 2026-08-19 — QEMU and Firecracker included directly.
-- **AgentENV precedent**: 33k-line Rust reimplementation of the overlaybd LSMT format; `SandboxBackend` pause/snapshot/fork with terminal-vs-recoverable capture-error distinction; rootfs via ublk. Model for the crate: reimplement the format in Rust, not link C++.
-- **Existing C++ AgentVFS**: 21k src / 13.6k test LOC; high-level libfuse adapter; `WorkingTree` flat map. Format gaps — hardlinks, xattrs, special files — fixed once in the Rust port (format v2); whole-file blobs later via chunked writes (Phase 8.5).
+Primary metrics: time and bytes to fork the *N*th sandbox; physical bytes for *N* forked vs *N* independent sandboxes; resume-to-first-useful-work vs cold boot; rollback and checkpoint latency. Latency is a **budget, not a goal**, measured against stock nydusd RAFS (the only overhead this project controls); native ext4 + virtio-blk is a reference point — reported, not competed with.
 
-## Vendoring Policy (summary)
+## 4. Verified platform facts (Phase 0, 2026-07-28; pinned trees)
 
-Copy into `src/vendor/nydus/` (`rafs`, `storage`, `service`, `api`, `utils`, `upgrade`, `nydusd`); SPDX headers verbatim; provenance in `src/vendor/nydus/README.md` (upstream `e3190057`, copy date, file list, every local modification); copy only what is reachable; local changes in marked blocks (sync checker enforced); `thirdparty/nydus` for reference/diffing, never a build input. Licensing compatible (Apache-2.0 / BSD-3-Clause); NOTICE attributes the vendored code. `nydus-image` invoked as an external binary.
+- **QEMU** (11.0.91 vendored; system 8.2.2 sufficed except mapped-ram): `vhost-user-fs.c` implements full migration; `SET/CHECK_DEVICE_STATE_FD` in `vhost-user.c`; internal-migration only. QEMU also needs the dirty-logging handshake (`LOG_SHMFD` + `VHOST_F_LOG_ALL`), independent of DEVICE_STATE.
+- **Nydus** (`e3190057`): present — transport, `RafsSuper`, remote/P2P backends, block device + uffd helpers; absent — DEVICE_STATE support in nydusd, any writable CAS layer. The pinned crates (`vhost 0.15.0`, `vhost-user-backend 0.21.0`) already expose device state — no dependency patch needed; the work was deciding what to serialize.
+- **virtio-fs has no notification queue** (hiprio + N request queues only). Host-initiated invalidation is timeout-driven, not push: attr/data caches expire independently (a torn view — Phase 5's atomic-invalidation requirement), and mmap'd pages stay stale regardless of timeouts. This single fact shapes the whole rollback-coherence record (§6.4).
+- **Spike (Gate 0)**: stock nydusd + QEMU 8.2.2 + RAFS boots; hardlinks/FIFOs/sockets/symlinks survive RAFS; `user.*` xattr survives; host mutation guest-visible in ~2 s.
+- **Kata**: nydusd integration is QEMU/Cloud-Hypervisor-only (no Firecracker); cleared as a deployment target 2026-08-19 — QEMU and Firecracker are included directly.
+- **AgentENV precedent**: 33k-line Rust reimplementation of the overlaybd LSMT format; `pause → snapshot → fork` with terminal-vs-recoverable capture errors — the model for the crate's control shape. (AgentENV ≥ v0.1.3 is stale-safe by default via KVM dirty tracking; every pre-v24 recorded agentenv number describes pin `07933a6` + mincore.)
+- **Existing C++ AgentVFS**: 21k src / 13.6k test LOC, high-level libfuse adapter. Its format gaps (hardlinks, xattrs, special files) were fixed once in the Rust port (format v2). Accepted cost — two CAS implementations — mitigated by the conformance oracle: identical blake3 root hashes from C++ and Rust for the same source tree.
 
-## The `agentvfs` Crate
+## 5. Vendoring policy (summary)
 
-`src/agentvfs/`, Rust, implements `FileSystem` and owns all mutable state:
+Copy into `src/vendor/nydus/` (`rafs`, `storage`, `service`, `api`, `utils`, `upgrade`, `nydusd`); SPDX headers verbatim; provenance in `src/vendor/nydus/README.md` (upstream `e3190057`, copy date, file list, every local modification); copy only what is reachable; local changes in marked blocks (sync checker enforced); `thirdparty/nydus` for reference/diffing, never a build input. Licensing compatible (Apache-2.0 / BSD-3-Clause); NOTICE attributes the vendored code. `nydus-image` is invoked as an external binary. The same policy covers the vendored rust-vmm crates (`src/vendor/rust-vmm/fuse-backend-rs`, DAX hooks) and the Firecracker fork (`thirdparty/firecracker`, gitlink-pinned per feature: `0497cf00` serial-safe DAX logging → `99b10743` DAX window → `a6d4e8f7` state-only snapshots → `9049b69fc` pre-fault API → `053de296e` record pin).
 
-```rust
-pub struct AgentVfs {
-    base: Option<Arc<RafsSuper>>,   // immutable lower
-    device: Option<BlobDevice>,     // chunk reads for base files
-    store: ObjectStore,             // mutable CAS — single-file engine
-    tree: RwLock<WorkingTree>,      // COW overlay
-    inodes: InodeTable,             // nodeid + generation + refcount (new work)
-    handles: HandleTable,
-    branch: BranchId,               // one branch per backend process
-}
-```
+## 6. Research sequence
 
-Resolution order: WorkingTree delta (tombstones) → WorkingTree base → RafsSuper. Base reads via `BlobDevice` (chunking, caching, prefetch, remote backends); writes copy up into WorkingTree and land in ObjectStore.
+All phases complete. Gate evidence is summarized in §8.1; per-phase numbers below are the record's headlines, not the full evidence chains (those live in the gate/spike scripts and `out/` trees). Numbering: "Phase N" (spec-driven era, ≤ p44) and "pN" (lean era) are one sequence. The branch's C++-era product line (2026-05 → 07: install/quickstart UX, chmod/chown/utimens, eBPF/fanotify/ptrace telemetry, macOS/Windows ports, the pi rewind extension `extensions/pi`, the speculative-actions benchmark, process-CRIU runtime state, memory-efficient trees + GC, CI hardening) predates the Rust rewrite; p2's port fixed its format gaps once (format v2).
 
-Design constraints: the inode table (nodeid + generation + FORGET refcounting, rename/unlink of open nodeids, readdirplus reference handout) — new work, top risk. Generation counter: runtime state, bumped on mutation, never stored (stored would break dedup or never update). Branch selection explicit (cgroup routing meaningless across a VM boundary). Timeouts (`entry_timeout`/`attr_timeout`) explicit, never inherited from nydus's hardcoded 5 s. Rust for this crate only (vhost-user stack has no C++ equivalent; the backend is the security boundary parsing guest-controlled FUSE messages); C++ adapters, control plane, telemetry stay. Accepted cost — two CAS implementations — mitigated by the conformance oracle: identical blake3 root hashes from C++ and Rust for the same source tree (storage-layout-independent).
+### 6.1 Foundation (p0–p12, 2026-07-28 → 08-05)
 
-## Single-File CAS
+- **p0 — spike.** The three unknowns answered: the stack boots; host mutation guest-visible ~2 s with attr/data tear; device state reachable with no dependency patch.
+- **p1 — vendor Nydus.** Workspace builds; `rafs_smoke.rs` proves `RafsSuper` + `BlobDevice` usable as a library.
+- **p2 — core port + format v2.** ~4.5k LOC; hardlink group ids (write-through-group semantics), xattrs, special-file kinds, uid/gid; C++ reads v2; conformance oracles, property tests, fuzz targets.
+- **p2.5 — single-file CAS.** Pack engine (records, recovery, refs, compaction); 7-case crash matrix; dual-backend root-hash equality.
+- **p3 — FileSystem impl, one daemon.** `vfs.rs`/`inode_table.rs`; nodeids never reused; explicit 1 s timeout defaults; `FsBackendType::AgentVfs` in vendored nydusd.
+- **p4 — boot + durability contract.** The three tiers (§2); WRITEBACK_CACHE declared off — *silently broken until p76*: `VfsOptions::default()` carries it and `Vfs::init` discards the backend's exclusions, so it never left the wire (surfaced by p72, closed by p76–p80).
+- **p5 — control plane + live rollback.** Five apisock verbs (checkpoint/rollback/branch create/select/status); `swap_tree` rebuild with bump-all-live-generations for atomic invalidation.
+- **p6 — sandbox fork, Track A.** save/restore_state carries the inode table *verbatim* with generations (a resumed kernel trusts its caches); the **layered pack store** is the fork topology; DEVICE_STATE + dirty-logging handshake in nydusd. Capture = QMP `stop` → `migrate file:`; one stream carries RAM + the fs blob. Children got full private RAM copies (no stock-QEMU COW) — superseded by p9b/p9d.
+- **p7/p7.5 — performance.** C1 readdir narrowing (4.4–9.0×) stamped, **closed same-day** by the prefix-range writable-tree fast path (0.986–1.502×, budgets frozen).
+- **p8 — Dragonfly + cross-host fork.** Parent pack copied inside the capture stop window, transferred as the explicit ref push; dfdaemon Range requests bypass P2P unless `proxy.prefetch: true` (nydusd is Range-only).
+- **p8.5 — chunked writes.** Blobs > 1 MiB stored as deduped 1 MiB chunk records + manifest; streaming write path, constant-bounded memory; logical model stays whole-file.
+- **p9a — CAS-shaped memory snapshots.** `memsnap split` parses the migration stream into deduplicated 4 KiB chunks in `mem.pack` + per-snapshot manifest (ramblock layout, page→chunk hashes, verbatim device tail, paired FS root); `join` regenerates a valid stream. Manifest v2 (bitmap + non-zero hashes): 4.33 MB → ~1.3 MB.
+- **p9.5 — cross-host memory fetch.** Immutable per-snapshot export artifact; the target range-fetches only records its mem.pack lacks, each frame verified. Live-meta.log died at the gate (dfdaemon completed tasks are immutable).
+- **p9b — uffd-served memory restore (runtime COW).** Children boot page-light; a per-child `memsnap serve` (the child QEMU's parent — Yama) injects uffd MISSING registration via ptrace and serves every guest fault from the CAS image. QEMU-postcopy died on the vhost PAGEFAULT veto + rust-vmm mem-table echo gap. Clean-page sharing is architecturally impossible with vhost-user + stock QEMU: "1× in the store + Σ(per-child touched) resident".
+- **p9.7 — cross-host serve.** Fault-driven fetch: pre-warm manifest + tail; each local miss fetches the coalesced missing run, verifies, adopts, serves; bounded retry then loud serve death; content never fabricated. dfdaemon skips the scheduler for ≤4 MiB ranges (MIN_PIECE_LENGTH) — fault-granular batches go back-to-source.
+- **p9c — Firecracker, Track A device.** In-tree virtio-fs frontend (fork branch `virtio-fs-device`); DEVICE_STATE snapshot support; vendored nydusd unchanged; stock guest images intact. FC restores memory over userfaultfd natively — the sanctioned hook p9b faked with ptrace.
+- **p9d — FC memory CAS + native uffd COW.** Full-snapshot split; lazy restore via FC's cooperative uffd registration. Load-bearing hazard arm: registration unset ⇒ the unregistered-mapper hazard is real on both VMMs (FC: total device death; QEMU: content corruption) — exact with the VMM-agnostic marked block set.
+- **p9e — FC cross-host serve.** `memsnap serve --firecracker --fetch`; no serve-loop change (the `ChunkSource` indirection already resolved chunks).
+- **p10 — speculative-chess on real VM fork.** Deterministic engine shared host↔guest; vmfork candidates over the p9d machinery; merge is M3 file-apply over vsock (the spike proved the pack store has no cross-store merge). The win: winner child's reply ~0.05 s with the inherited ponder cache vs 0.5 s cold; vmfork cannot overlap speculation with the actor's think (snapshot needs quiescence) — the number p11/p12 attack.
+- **p11 — memsnap latency.** Capture stays frozen (pre-copy/live capture rejected — it would move fs-commit pairing onto a sliding dirty-round window). Landed: exec:-streamed split, parallel per-page hashing, mapped-ram format (synthetic conformance), thint touched-set prefetch, fault readahead.
+- **p12 — fork-window latency.** T1 mapped-ram live on vendored QEMU 11.0.91; T2 big-run prefetch floored/padded to >4 MiB spans riding the scheduler; T3 warm pools (one-shot slots). Gate-found fixes: QEMU_VM_COMMAND sections accepted; FC serve EEXIST wake (UFFDIO_WAKE on the skip); FC fork vring-enable fence (reply-bearing round trip).
 
-One append-only data file + one append-only metadata file per sandbox — the shape of RAFS (blob + bootstrap), overlaybd (LSMT), and git packfiles. Commit = append payloads, fsync, append head record, fsync. Rollback appends a head record naming an older tree; fork one naming the same tree — all O(1). Crash recovery: length-prefixed checksummed records, data-before-metadata ordering, valid-up-to = last complete record. Consequences: dedup needs an explicit hash → offset index (same index chunk addressing needs); GC = compaction (rewrite live set, swap — starts offline); Track B gets easier. Landed Phase 2.5 as `pack_store.rs` behind `enum Backend {Dir, Pack}` ("pluggable storage trait" narrowed to an enum). Parked: exporting a checkpoint as a RAFS image.
+### 6.2 The fs-arm residual campaign (p13–p23, 2026-08-13 → 08-16)
 
-## Snapshot: Track A Chosen (2026-07-30)
+Context: the agent-state baselines left a ~3.3× step-time residual vs the agentenv/null frame; this campaign attributes it piece by piece and spends the levers that pay. Also in-window: the **release-nydusd race** (2026-08-13) — gate14 v8rel FAIL rooted to two stat-incoherence mechanisms (st_ino eviction of live nodes; guest-owned mtime clobbered at commit), both fixed with regression pins; release nydusd became the record default. NPF-exit storms on FC's demand-mapped RAM were root-caused (no hardware dirty logging on the AMD host) and closed by `track_dirty_pages` OFF + guest-RAM pre-fault + parallel fork spawn + prepare-time baseline Full; hugetlbfs whole-granule memserve landed opt-in (perf-neutral).
 
-| | Track A (virtio-fs) | Track B (block) |
+- **p13 — virtio-fs DAX window.** Shared-memory window on the FC fork's virtio-fs device (memfd + own KVM memslot, outside the RAM image); per-inode DAX on marked base trees; copy-up declines marked files (fail-fast EACCES); `dax_prefixes`/`dax_exclude_prefixes` scope the mark. Findings: upstream fuse_dax deadlocks on inode eviction (ship `kernel-dax/` 6.17.13 + async-removemapping patch); restore needs the GPA re-allocation skip. Verdict: **store elision (−13.7% RAM image) + interpreter start (−11%), NOT step latency** — cold ≈ warm against a local blobcache; record matrix stayed non-DAX until the p92 flip.
+- **p14 — rename-stable identity.** Overlay identity = minted inode id (content+creation-path derived), not the path; rename does zero identity-table work; `link()` propagates the source id. Follow-up: salt-on-live-collision mint probes at all runtime mint sites; a proptest-exposed ZERO_HASH collision closed via kind-tagged derivations.
+- **p15 — multi-queue serving.** `--request-queues N` end-to-end; serve path rebuilt for real concurrency (direct `VhostUserBackend` impl — the crate's RwLock shim was a hidden second serializer). Correctness green; **latency premise refuted twice** (synthetic 1.25× slower at N=4; real dig neutral). Knob stays opt-in for saturated-worker shapes.
+- **p16 — attribution census.** Permanent off-by-default census: per-opcode count+serve timers on all 32 FileSystem methods, uffd counters, 250 ms JSONL sampler, in-band step markers. Measured: pytest step = **157k FUSE ops** (lookup 25% / flush 14% / getattr 12%); fsync + opendir ≈ 60% of serve; **zero uffd faults on exec steps**. Residual = op count × per-op cost, ~half in-daemon, ~half transport + guest kernel.
+- **p17 — targeted reducers.** The tmpfs cell proved fsync = host durability I/O end-to-end (388 ops: 2.3–5.5 s disk → 5 ms tmpfs). Landed opt-in: deferred Tier-2 fsync (`AGENTVFS_DEFER_FSYNC_MS`; fsync serve 2.6–3.2 s → 4–10 ms/step) and the attrs memo (`AGENTVFS_ATTRS_MEMO`; probe_attrs −67%); the opendir cache failed its ship bar (65% hit vs −70%). Stacked: pytest step 20.1 → 16.2 s, daemon serve 12.7% of wall — **the daemon-serve lever exhausted; the residual is op count × transport/guest-side per-op cost**.
+- **p18 — guest cache TTL cell.** Decisive miss: TTL 300 s buys ops −1.6% vs the −25% bar — the 153k ops/step are first-touch-dominated; guest caches have almost no re-access to absorb at any TTL. Default stays 1.0 s.
+- **p19 — block-hybrid comparison arm.** Reopened the Track-B non-goal as a *measured option* (CAS stays source of truth; image = per-checkpoint derived artifact): full ext4 build 3.6 s warm (10 s kill bar); image content-identical to the virtio-fs serve; **pytest step 7.01 vs 17.33 s median (−60%)** — at the agentenv/null parity frame. The §6.2 attribution confirmed by removal: first-touch op volume × per-op FUSE round trip WAS the residual. Parked as the recorded comparison point → funded on owner product need as p24.
+- **p20 — CAS seekable compression.** zstd-3/lz4 small independently addressable units; identity stays plaintext-keyed; opt-in `version "3\n"` stores. Ratios: fs −57.4%, mem −92.0%; serve-path A/B +2.2% (inside noise) against −61%/−74% store bytes; hasher-thread lz4 makes the c1 dump 2× faster than uncompressed; artifact-v2 carries the ratio onto the wire (gate9.5/9e re-run: wire −25.6% cold / −50.1% fault-driven — SHIP).
+- **p21 — writable DAX.** Copy-up materializes a per-inode scratch file that later mappings target; dirty tracking whole-file; commit ingests dirty scratches through the chunk funnel; save_state force-ingests (fork captures window content exactly); rollback re-materializes scratches under the swap barrier. Free when no marked file is written.
+- **p22 — exact DAX-window dirty tracking.** KVM dirty bitmap on the window memslot (fetch-and-clear `GET /vm/dax-window-dirty`) — soft-dirty/pagemap never see KVM guest writes. Guest cost measured nil.
+- **p23 — ranged CAS ingestion, v4 identity.** Trees name chunked content by manifest-body hash; splice re-hashes only bitmap-dirty chunks (9–10 ms vs 104–111 ms whole-file). The hazmat subtree-CV escape refuted on paper; store versions `"4\n"`/`"5\n"` fail closed on old binaries.
+
+### 6.3 The block arm (p24–p38, 2026-08-17 → 08-18)
+
+The p19 comparison point, funded on owner product need: CAS stays the source of truth, but the guest boots an overlay-root pair (RO base image + small sparse RW upper, both virtio-blk) so first-touch traffic gets in-guest page cache and block transport. At each checkpoint the paused upper is harvested host-side (debugfs state-merge) into the CAS; images are derived artifacts, rebuilt on demand. Phases 28+ were lean (no spec) — these entries are their design record.
+
+- **p24 — design + feasibility spikes, all PASS.** Overlay root; state triple = (RAM snap, CAS root, sparse upper copy); image generations advance only at VM boundaries. Three-way harvest oracle byte-identical over 68,348 entries; drives-in-snapshot create 601 ms / load 10 ms; builder 6.8 s cold / 4.9 s warm (10 s kill bar). Findings: lower-dir rename EXDEV on stock kernels; overlayfs view truncates mtimes; debugfs rdump loses symlink mtimes + hardlink groups (restore script shipped).
+- **p25 — implementation (default off).** `agentvfs.block` config; `upper_harvest.rs` (wave-batched debugfs, loud-fail; whiteouts/opaque dirs/hardlinks); async content-keyed image builder + `ensure_image` verb; `AGENTVFS_FC_BLOCK=1` adapter (symlink-bound drives, state-triple uppers, overlay initrd). Two smokes-caught design corrections: physical-stability (the base symlink never repoints mid-run) and the sync-point checkpoint contract (driver `os.sync()` before verbs).
+- **p26 — gate24 6/6.** Wired block pytest step **7.07 s vs fs-best 17.30 s** (the S2 bar survives wiring); trees matched normalized ×3; write-heavy copy step ~10×; rollback 275 vs 393 ms; forks 4/4 both arms.
+- **p27 — REDIRECT_DIR + gate25.** `vmlinuz-dax` builds `CONFIG_OVERLAY_FS_REDIRECT_DIR=y`; the harvest refuses `trusted.overlay.redirect` loudly (reconstruction priced, landed next phase). gate25 PASS: a cross-host child mints image@R from a fetched store copy (cold mint 6.7 s, reconstruction byte-exact).
+- **p28 — redirect reconstruction + inverse harvest + warm fabric.** Harvest reconstructs lower-dir renames as CAS renames (0 moved children re-ingested — rename is cheap in CAS); `upper_restore` = file-granular restore into offline uppers; warm cross-host fork PASS + parent-blackout control (RAM token crosses only as mem.pack chunks, resume-to-proof ~1 s).
+- **p29 — pure-CAS vmstate + wired restore_path + in-place live rollback.** `memsnap extract-tail` closes the last non-CAS artifact; `restore_path` verb wired (with the jbd2 lesson: debugfs does not replay the journal — `e2fsck -fy` first). `tree_delta.rs` + `rollback{include_delta}`: the CAS swap carries a replay manifest computed in memory; the guest replays ops through its own overlay (kernel-coherent, zero host ext4 surgery) — 164 ms vs the 271 ms restore envelope.
+- **p30 — xattr-lossless manifest + the in-place option priced.** fs arm 31–35 ms (Gate-5 class, no replay needed); block arm correct but 460–1875 ms — restore stays the block default for this shape. Cells caught three real bugs (rollback missing from the sync-point; delta-engine base-blindness; the tty line cap).
+- **p31 — block-arm image GC.** `block/gc_images {keep}` sweeps only positively-identified content-keyed names not in (live ref heads ∪ caller birth anchor); store objects never touched — rollback to a swept generation pays only a rebuild.
+- **p32 — RAM-free checkpoints.** `AGENTVFS_FC_CKPT=fs` (gated on `rollback=inplace`): the verb captures only the fs commit; fs-arm checkpoints 24–35 ms (~10–30×); block-arm 204–395 ms (harvest-bound). RAM-less labels refuse serve/restore/fork loudly.
+- **p33 — batched-fetch rollback pack.** One in-memory pack served synthetically at `/.agentvfs-rbpack`; nine diagnostic digs pinned the fuse-backend-rs Vfs router's `VFS_MAX_INO` (2⁴⁰−1) rejection. Win only ~11%: the apply is guest-syscall-bound, not fetch-bound.
+- **p34 — freeze-point verbs.** The pack rerun CAUGHT a latent nondeterministic harvest corruption: `sync` commits but never checkpoints jbd2, so the paused upper was seconds-stale in patches (dead dir slots, deleted live files). Fix: the driver FIFREEZEs the upper sb before checkpoint/fork/rollback, thaws on the GO (home blocks == fs state by construction). The compiled `rbapply` helper measured out (10–19 ms vs python's 11–17 — the cost was the serial transport, never the apply); kept opt-out.
+- **p35 — manifest-over-pack (pack v2).** The op-order section rides the pack; the RBCHUNK serial channel dies; apply 1159 → 50 ms flat; block in-place rollback 464–498 ms — at the restore envelope's upper edge.
+- **p36 — incremental harvest + sparse-extent copy.** SEEK_DATA/HOLE copy (144–167 → 9–52 ms); per-inode change keys (i_generation + nlink + size + mtime/ctime ns) consulted only when (dev,ino) AND fs UUID match. Tails 395–430 → 208–332 ms; block in-place **279–407 ms — at/under the restore floor**, before counting restore's RAM scaling.
+- **p37 — the flip.** In-place becomes the block arm's default rollback (`AGENTVFS_FC_ROLLBACK=restore` opts out; fs arm keeps restore); gate24 re-baselined on the freeze-point path (6/6; block in-place 321 ms vs fs restore 394 ms). Ticker probes made mode-conditional (`survived`/`orphaned` are first-class expectations; the seq skip past the checkpoint prefix IS the continuity signature). Surfaced the fs-arm in-place process-survival hazard → p38.
+- **p38 — fs-arm in-place swap continuity.** The p32 spike named the killer: the mass generation bump's invalidation storm (dead tickers, getcwd ENOENT, exec SIGBUS). Fix: `swap_tree` split into swap_rebuild + policy — `rollback()`/`branch_select()` keep bump-all (dead guests), `rollback_with_delta` bumps exactly the delta's paths — plus the swap-orphan sweep (overlay nodes whose paths leave the new tree now drain). Fs-arm in-place digs 26/26 ×3, tickers 18/18.
+
+### 6.4 Rollback correctness under live guests (p39–p44, 2026-08-19 → 08-20)
+
+- **p39 — the stale-write shrink window.** On a WRITEBACK_CACHE mount the guest flushes dirty pages whole: per-tick writers land ticks at a stale cached i_size (holes INSIDE the payload); a kept-open fd resurrects all pre-rollback content. Fix behind a per-node shrink window armed on every shrink: past-end collapse + lineage-checked stale-view flush reconstruction (64 KiB cap, idempotent). **The window closes only on its backstop deadline — never on evidence** (a reply reaching the guest is not proof the guest applied it). Recorded price: deliberate real zeros past a just-shrunk file's prefix inside the window get stripped (bounded, named).
+- **p40 — the open-fd witness.** The complementary class — wholesale resurrection from guest-dirty pages of kept-open fds/mmaps — has no honest fs-arm-side fix (no notify channel; guest dirty pages fs-arm-invisible). The rollback verb returns `delta.open_rewound`: every writable handle riding the swap, `rewound`-flagged — the silent defeat becomes a loud one. Two spike-caught miscalibrations recorded (delta-intersection missed the fpos class entirely).
+- **p41 — the p32 vanishing ticker, isolated.** An FC pause/resume guest-timekeeping over-sleep (~10–11 s after the second pause), zero fs involvement; the isolation ladder (pure-FC, device+traffic, served-text+swap, +RAM+storm) went 29/29 CLEAN — the anomaly stays p32-shaped, mechanism open, absorbed spike-side by the poll window.
+- **p42–p44 — the block-arm guest-side drain (the structural answer, production-side).** Stop-first quiesce (two-pass SIGSTOP sweep, all-T wait, dead-man watchdog) BEFORE the FIFREEZE, then replacement apply (mkstemp → metadata → rename per File op: kept-open fds and MAP_SHARED mmaps orphan onto a dead inode; nlink>1 falls back in-place + `shared` count). p42 spike 3/3 fixed + 1/1 off-arm PASS-DEMO (the pre-drain residual reproduces deterministically — the closure-honesty A/B); p43 production wiring (`rbapply --drain`, driver sequencing, adapter gates A/B, default-ON block arm; drain cost stop 1–3 ms + apply 6–19 ms); p44 gate24 re-baselined drain-ON (budgets re-frozen 650/900 after an honestly-stamped miscalibration). **The fs arm keeps the witness with its recorded advice: restart the workload or pick the block arm.**
+
+### 6.5 The capture arc (p45–p63, 2026-08-20 → 08-23)
+
+Owner-directed six-point arc; one capture variable per gate run (the c46-saga house rule). Full evidence: gate24 header stamps #1–#8, never retconned.
+
+- **p45 — harness release flip.** Every recorded split/`dump_us` baseline was a DEBUG build; release splits the same shapes 3–6× faster with byte-identical manifests (full 9349→2881 ms). Historical rows re-framed, never retconned; gates 10/11/12 keep their debug-era frozen budgets (historical forms kept). Gate-11's "parse/append-bound, frozen low" verdict was a debug property. Explicitly not flipped: the thirdparty FC debug binary (the VMM — re-baselines guest step times) and AgentENV's own debug binary (a competitor baseline).
+- **p46 — live split.** The adapter brokers the paused FC's `guest_mem` memfd (pidfd_getfd — a sibling memsnap gets EPERM under yama); `memsnap split --firecracker --live` mincore-walks the same present set the file path would write: manifest byte-identical, 845 vs 7331 ms.
+- **p47 — state-only FC snapshot.** Vendored-FC `a6d4e8f7` makes `mem_file_path` optional on `snapshot/create`; live checkpoint = state-only create + in-pause live split. Verb e2e 1.19–1.72× (fs arm) / 2.23–2.59× (block arm); post-verb tail 1.5 s → 0. Honest semantics: live `latency_us` = the FULL pause window (guest-visible pause grows; the verb-wait shrinks).
+- **p48/p49 — the stale-inherit question.** guest_mem shmem CAN swap under ~27 GiB host anon pressure; the p49 oracle proved a re-dirtied-then-evicted page inherits STALE parent bytes through the mincore walk (**STALE-PROVEN**) — and FC's own mincore fallback shares the hole, so live adds no new risk class. Operating bound recorded; pread/mlock mitigations spike-validated, not wired.
+- **p50–p55 — the c46 saga.** The live-default gate24 re-baseline breached c46's rollback budget repeatedly; five mechanisms falsified in sequence (cache pressure, cold re-fault, upper-image I/O, writeback contention, first-rollback-only) → via negativa a recurring bursty host-level stall class. Budgets re-frozen with each miscalibration stamped (650/900 → 650/2500 → 650/5000 → 900/1100); the 650/5000 run failing on the MEDIAN killed the environmental-band rationale. Resolution (p53/p55): **live defaults ON the fs arm, opt-in the block arm**; p55 PASS 6/6 at 900/1100.
+- **p56 — in-pause pre-fault closes the stale-inherit class.** `KVM_PRE_FAULT_MEMORY` ported from the kvcache-ai FC fork; `memsnap prefault-plan` computes the safe absent set (mincore-absent ∩ (pagemap-swapped ∪ parent-chunk≠zero) — the parent union catches EPT-dirtied-then-evicted pages, which lose their PTE entirely), size-gated 256 MiB, never-raises (`prefault_skipped`). Oracle: FRESH-new-bytes where live and stock both read STALE.
+- **p56b/p56c — swap-evidence gates.** Dirty shmem leaves RAM only via swap, so zero swap PROVES the stale class empty: global meminfo first, else the guest_mem VMAs' smaps Swap sum (tracks evicted guest mass exactly where VmSwap stays flat). Abstentions became proven-safe (9/9, `prefault_us` 8.4–9.7 ms steady-state).
+- **p57 — block-arm async harvest.** Freeze-point sparse copy in-verb (9–52 ms, the CAPTURED watermark); parse/apply/commit land post-verb (~155–295 ms off the wall; LANDED). Three honestly-stamped failed rounds (in-pause force-land inversion; rollback-moved-ref misfire; landed-vs-vanished misclassification) fixed with pins; crash drills + fault injection PASS. Knob `AGENTVFS_FC_ASYNC_HARVEST` opt-in; rollback walls unchanged by design.
+- **p58 — isolation tooling + the failed live flip.** `gate-isolate.sh` (systemd-run scope) + `gate-noise-preflight.sh`; control gate converged; the live-ON gate FAILED c46 on max (3854 vs 1100) under a certified window — the p53 opt-in stood, now on regression-class evidence.
+- **p59 — the tail-storm mechanism attributed.** Posture fragility REFUTED: under a held 2–4 GiB writeback backlog BOTH postures inflate into the same 1.1–2.9 s class; the law is queue-saturation × storm-exposure (the per-commit async image builder: 2.6–3.2 GiB staging + mke2fs, 29–32% duty of gate wall; rollbacks kick builds too). Posture shifts exposure probability only. Mitigation `AGENTVFS_FC_CAPTURE_DIR` relocates harvest copy + parse scratch off-device (flat under the injector) — the on-device land copy-back residual remained, and the knob-ON live-ON gate (p59-v2) FAILED twice on it (85–94% of every inflated tail).
+- **p60a/p60b — measured out.** Builder writeback pacing (Dirty −33%, io.some unchanged, build walls +46% — pacing stretches the exposure window) and build debounce (its sizing premise false: the real ck→rb gap is 3.8–6.3 s) both landed opt-in, never default.
+- **p61 — lazy_build kills the storm at the source.** The speculative per-commit builder kick is suppressed (`ensure_image` stays the synchronous correctness floor); the armed gate v3 (live + capture_dir + lazy) PASSED c46 ×2 (med 455/534; net wall 1010/1048 s — the fastest live-ON ever recorded, faster than the stock control). Priced trade: one sync `ensure_image` per dig prepare (6.8–15.6 s); fork to an unbuilt root pays a full sync build. Consumer sweep (gate25, p27) GREEN.
+- **p62 — the armed-bundle flip LANDED (owner-approved).** Block-arm defaults: live + `lazy_build` + `capture_dir=/dev/shm/agentvfs-capture`, plus the capacity guard (capture fs < 2× upper ⇒ loud on-device fallback, never a mount failure). Certified ×2 zero-env (med 453/387, max 468/492, net 914/939 s — the fastest configuration ever through gate24). **The p53/p58 veto CLOSED on evidence** (gate24 STAMPED #8).
+- **p63 — the residual-drain hazard falsified.** A foreign Dirty mass-expire ≤4.5 GiB across the verb folds flat; the p61 1008 ms excursion re-attributes to the bursty host-stall class (caught unaided once, land-residual-owned). The exposure law keeps two arms; the third candidate is a non-arm. The 1 Hz sampler folded into the gate24 driver.
+
+### 6.6 Checkpoint latency and store scaling (p64–p71, 2026-08-25 → 08-28)
+
+Owner direction: close the matrix's remaining checkpoint-latency rows. The v24 deficit attribution (2026-08-27): every reset/fanout median carries one since-boot superset c1 (hash-dominated, 736–740k pages), and every c2+ is append-bound at 270–700 MB/s effective — the lever is moving the store-mutation half post-resume (p71).
+
+- **p64 — the dirty-page contract.** Zero-copy live split (hash in place from MAP_SHARED guest_mem, dedup hits pre-classified: −8…−22%) + the vendored FC's `GET /vm/guest-dirty-log` = KVM bitmap **∪ the backend's LOG_SHMFD** (the union is what makes dirty-restricted manifests restore-sound — backend-DMA pages the KVM log alone misses; the pre-union arm wedged 2/2 on restore) as the Diff present-set. Steady-state epochs 11–56k dirty vs 1M present pages: live_hash −77…−85%. Default-ON fs arm (`AGENTVFS_FC_TRACK=0` opts out); the block arm stays fenced (virtio-blk escapes both logs). gate14 v16 64/64; exec tax none.
+- **p65 — snap cadence + shared index.** index-mem.snap persists only past a 16 MiB meta.log lag; the dedup index becomes `Arc<RwLock>` (the full-clone per split dies). −55%/−44% on the 29 GB split legs.
+- **p66 — mem.idx.** The git-pack-.idx two-tier table: mmap'd sorted base + small RwLock delta, delta-first lookup, merge on the p65 cadence, crash-mid-merge swept at open. Open 605 → 49 ms (−92%); split legs −23…−32% past p65.
+- **p67 — size-proportional merge lag.** `max(4 MiB, table/16)`; mid-band dirty opens 572 → 23 ms; subset gate v19's six checkpoint rows −14…−53%.
+- **p68 — data.idx + heads-only snap v2.** The FS chunk index gets the same table (one format, two kinds); index.snap shrinks to d0 + branch heads (48.8 MB → ~1 KB per write_ref; read-only open 3.4 s → 10–15 ms at the 1.02M-entry FS index). Adoption ladder refuses a table without a heads source (branch heads predating coverage would be silently lost).
+- **p69 — meta.log compaction.** `memsnap compact-meta` drops the both-tables-covered prefix (C = min(mem.idx.b_len, data.idx.b_len); live heads carried), rebases both tables + the snap, bumps the version gate 6–9 (pre-p69 binaries fail closed), renames meta.log LAST — every crash window degrades to a cold scan of the still-complete old log. 387 MiB → 4.4 KiB at the v21 store; operator-run, idempotent.
+- **p70 — the mem-side append epoch.** `MemStore::begin_append_epoch` (flock + consistent-prefix resync + envelope harvest) closes the serve-leg concurrent-append stale-cursor class — both failure shapes drilled as negative controls (a sibling's record lost via the uncovered merge; the stale-cursor hash serving a silent truncation). `write_thint` takes it; the split path keeps single-writer discipline.
+- **p71 — the mem-side async land.** `split --live --defer-land`: capture in-pause (present-set + hash + dedup-classify + miss copies into a pre-reserved contiguous arena, ZERO store mutation, `captured <mhash>` — final at capture), land post-resume (epoch + dedup-checked replay + mtail/manifest + commit). Lineage promotes only at LANDED; rollback/fork/next-checkpoint force-land; a failed land chains past torn-tail-safe; adapter death lands via EOF. The honest spike arc: mechanism green → all-miss c1 regression (per-record allocs) → contiguous arena → pre-reserve; bounded +10–22% on the pathological standalone c1 only. Gate v26 16/16 (40/40 watermarks landed): reset ck 725→190 / 450→285 ms — **below agentenv's 198/367**; the subset head-to-head flips to 5/6 checkpoint rows for Pando. Residual closures alongside: pid-tagged merge tmps; full-compact mem.idx rebase; the fork-replay squeeze measured out (hugepages neutral).
+
+### 6.7 fs-arm request-path levers (p72–p78, 2026-08-19 → 08-29)
+
+Owner direction: optimize the fs-arm request path itself, block arm off the table. Census-first sizing before every lever.
+
+- **Negative-dentry caching (2026-08-19, landed default-on; `AGENTVFS_NEG_ENTRY_CACHE=0` opts out).** Bare `Err(ENOENT)` lookups were uncacheable — 87.0% of exec-phase lookups were ENOENT import probes re-issued every time. Fix: reply `Ok(Entry{inode:0, entry_timeout})`; probe sites stay bare-ENOENT by design. Exec-phase lookups **−58.7%** (reproduced 7+7); the in-place-rollback envelope gap closed by a dedicated spike; wall −6.5% suggestive.
+- **p72 — census-detail sizing; A1 refuted; A2 landed.** New `AGENTVFS_CENSUS_DETAIL` stream (per-release chain records + lookup-depth histogram): flush.ro 5.2%, opendir pairs 5.7% (21% of daemon serve), walk fusion ≤3.9% (dead), small-RO chains ~14.4% (the one big lever, priced at a guest kernel patch). **A1 (FOPEN_NOFLUSH on RO opens) REFUTED as designed**: the kernel honors NOFLUSH only without writeback cache, and the mount had negotiated WRITEBACK_CACHE all along — the p4 contract never reached the wire; the p39/p40 machinery had been compensating for exactly this. **A2 (no_opendir) LANDED default-on** (`AGENTVFS_NOOPENDIR=0` opts out): fh==0 readdir/readdirplus over the per-node snapshot cache graduated to pin-at-install; opendir/releasedir 4.3k→0, total ops −10.3%, wall −3.1% suggestive. (The first A/B measured engagement zero — the knob sat before the hybrid-mode override that stomps it.)
+- **p73 — the compound read-only open + vring polling.** **B1 LANDED, default-on same day** (`AGENTVFS_COMPOUND_RO=0` opts out; fs arm boots `vmlinuz-compound`): a vendor opcode + guest kernel patch replace an RO small-file (≤128 KiB) open+reads+flush+release chain with ONE round trip, the reply filling guest page-cache folios under an fh-0 handle; exact-fill-or-decline on both ends; scratch/deleted/non-regular/oversized decline to the stock open. The three-hop debug arc (each pinned by probe): the crate's `Arc<FS>` delegation gap (trait-default ENOSYS), the `out_argvar` payload-length return (guest discarded every serve), the `filemap_add_folio` locked-folio contract (boot wedge). Measured: 7,104–7,236 compounds/cell, declines 0, **ops −19.5%, wall −8.5% median** (the ≥8% bar met). **C — vring adaptive polling** (`AGENTVFS_VRING_POLL_US`): a spin phase at the end of `process_kick`; serve −23% → flipped **default-on at 250 µs** after host-cost pricing (~0.2 core while fs-dense, zero when quiet; post-compound serve −31.8%, wall −7.6%).
+- **p74 — post-compound census.** 108.9–110.2k ops/cell (−27% vs pre-arc); the count profile now led by **revalidation** (lookup 17.9k + getattr 14.0k = 29% of ops at 5.4% of serve — a round-trip-count class; 62% of lookups are ENOENT import probes) and **flush.rw 14.9k (14.4%** — repricing no_writeback from the 5.2% RO slice to the full flush class); serve = fsync 52–56% + fh0 readdirplus rebuilds 22–24%.
+- **p75 — the TTL lever sized and mostly refuted.** Per-exit `lk`/`ga` repetition lines (name hashes, never paths) + TTL-absorption simulation: the negative-TTL lever is first-probe-bound (ceiling 2.6% of ops); the positive entry-TTL lever tops out ~5% and is partially honored already; the getattr 12.8% is **invalidation-driven, not TTL-bound** (repeats arrive at median 2 ms through a working 1 s TTL — root-caused to the kernel's inval_mask rule, dir-attr invalidation on child mutations, and the setattr attr_version race). Remaining count levers: the no_writeback bundle and invalidation-reduction (guest patch, semantics trade, unfunded).
+- **p76 — the no_writeback bundle measured.** WRITEBACK_CACHE off the wire (the p4 contract restored) + FOPEN_NOFLUSH on every open/create; the staged drain moves FLUSH→RELEASE. Wire flushes → zero; **ops −20.8%** (getattr/setattr follow the writeback invalidation storms), serve −14.6%, wall −4.5% median. Correction recorded: shared writable mmap still WORKS on the 6.17 kernel (the iomap writepages path) — the "loses writable shared mmap" line was the classic rule, stale here; real costs = the writethrough write shape, no close-time error reporting, per-page mmap flush.
+- **p77 — the getattr class closed, nothing landed.** The attrcache-keep kernel patch won engagement (getattr −50%) but REGRESSED wall +5.8% (the workload's own cache-validation reacting to stale dir mtimes); the atime-only bisect is wall-neutral at −5% of the class. The class resists; `vmlinuz-compound` stays; variant kernels remain spike artifacts.
+- **p78 — the serve classes dissolve into two existing knobs, both flipped default-on.** On the post-p76 profile: `AGENTVFS_DEFER_FSYNC_MS=50` takes fsync serve 2.9–3.9 s → 3 ms (the durability-window trade: mid-window daemon SIGKILL loses ≤50 ms of fsync-acknowledged bytes; dominated by daemon-death = guest-death on the virtiofs shape); `AGENTVFS_ATTRS_MEMO=1` carries the fh0 rebuild path it predates (probe_attrs −71%, readdirplus serve −36%; semantics-free). Stacked: serve −40…−57%, wall −8.7%. The two-posture consumer sweep certified the flips (reset/fanout compound engagement in every daemon lifetime; gate25, p27, gate24 6/6 all PASS; posture B measured no_writeback's blast radius = zero). **Fs-arm default posture: no_opendir + compound_ro (vmlinuz-compound) + vring-poll 250 µs + attrs memo + deferred Tier-2 50 ms + no_writeback** (the last after the p79/p80 saga below).
+
+### 6.8 Consolidation and the DAX default (p79–p107, 2026-08-30 → 09-02)
+
+- **p79/p80 — the no_writeback saga.** The v28 full matrix (the first on the flipped posture) caught django orig74 + sphinx orig227 failing deterministically: create → ftruncate → `mmap(fd,size)` under writethrough read a STALE size ("mmap length is greater than file size" → SIGBUS → panic). Single-knob bisect: NO_WRITEBACK alone fails → **reverted to opt-in within the day**. Rooted host-side in seconds (a nydusd-fuse repro of python's heap.Arena dance): `attr_for` reported only the committed WorkingTree size — with writeback on, the guest never asks, so the gap was latent. Fix: `attr_for` overlays the max staged length across open handles (growth-only; strictly more protective for the p40 shrink window). Re-verified, consumer-swept, **re-flipped default-on 2026-08-31**. The "guest kernel patch" contingency closed — the fix was daemon-side.
+- **p81 — fh0 dir-cache patch-instead-of-drop.** The fh0 rebuild class split 39.1% first-touch / **60.9% invalidation-re-touch** (one hot pytest tmp dir carried 588). `InodeTable::bump_and_patch` replaces bump-and-drop at all 8 mutation sites (rename = Remove+Insert on both parents in one lock hold — no neither-name window); the listing stays EXACT — no staleness envelope. Misses 1,119 → 433 (the pure first-touch floor); readdirplus serve −68%, total serve −33%, wall −1.4%.
+- **p82–p88 — the reset-checkpoint arc (mem-side capture/land to the floor).** Attribution by one-variable steps: the hash walk was bound by the serial writer's miss-body memcpy (hash_walk ≈ miss_bytes / 2.3 GiB/s), not hashing, not demand faults. Landed in sequence: hasher-direct arena spans (p82, big-leg ck −25…−28%); the **settled prepare-baseline** (p83, default-on: the vendored FC resets the KVM dirty bitmap on Full snapshot/create, so moving the baseline trigger to PREFAULT_DONE folds c1's 2.8 GiB pre-fault window out — c1 capture 808→74 ms, dirty set −98%); writer-gate max-seq slot fill (p84, A/B NEUTRAL — the bookkeeping floor refuted; the pipeline is producer-bound); pool handoff batching (p85, c2 hash_walk −27%); batched land append (p86, one gathered write per ~1 MiB batch, c2 land −14%; the first build regressed and the in-file bench's ablations caught why — incremental blake3 misses the SIMD fast path); land writeback pacing (p87, advisory sync_file_range per batch, c2 land −13.5%); **p88 priced the capture side to its floor: DRAM-traffic-bound, no lever remains short of touching fewer bytes.** Arc totals on the dig cell: c1 verb 1444→~103 ms, c2 verb 1198→~553 ms, c2 land ~2526→1877 ms.
+- **p89 — the reset-ck class flips.** The three widest v28 agentenv holds re-measured at HEAD against a fresh agentenv column: ratios now 1.10 / 0.67 / 0.47 (were 3.01 / 2.00 / 1.34); the class moves from agentenv 6/8 to Pando ≥5/8.
+- **p90 — the fork publish lever refuted.** New read-source gauges (`read.overlay_bytes`/`read.base_bytes`): sealed-delta reads ≈ **1% of child read bytes** — a CAS→flat publish for fork children has nothing to cut. The fs/block fork gap is the in-guest exec class, not storage format; the design point stands (CAS for deltas + memory, flat shared base).
+- **p91 — DAX+compound one-kernel certification; two real bugs.** `vmlinuz-compound` already stacked on the dax patch; the fs-arm pick moved to it. Bug 1: compound×DAX had never run — compound fills attached page-cache folios to inodes holding DAX exceptional entries (guest SIGBUS); fixed daemon-side (compound declines DAX-marked inodes). Bug 2: fork children on DAX-on fanout hardcoded the non-DAX blobs dir and carried no mark config; fixed inline. gate13 14/14 on the compound kernel; both mechanisms engaged per cell.
+- **p92 — DAX flipped default-on (owner call); the mark⇒mappable contract.** Value: the p13 elision (marked content never enters the guest page cache; −13.7% RAM image on the linear shape) becomes the default economy. The flip's sweep caught a latent product bug: pack-build chunk dedup can make a file's chunk list non-contiguous in its blob, and the DAX map pipeline expresses a range as one fd+offset run — the guest, committed by the mark, had no fallback (ENOSYS on exactly `fr_CA.utf8/LC_COLLATE`, deterministic ×3). Fix: `dax_layout_mappable` gates both mark sites; unmappable files ride the plain FUSE path (census gauge `dax.unmappable`); the map-path ENOSYS backstops got warn instrumentation.
+- **p93 — DAX value at scale priced.** The fanout live-RAM economy is below the standard rig's resolution (~0.15 GB/VM, directionally wrong-signed overhead; the sharing term is 1–4% of a 4 GiB guest); value stays on the store-elision/cache-relief legs; "one shared window across N children" recorded unmeasured-at-current-scale, not refuted.
+- **p94 — the compound×DAX wasted round trip closed guest-side.** The p91 decline made ~44% of compound attempts doomed round trips; the guest patch never compounds S_DAX inodes (the daemon decline stays as backstop): declines → 0, ops −5.4/−6.4%. Accounting correction: the census counter counts attempts; post-skip it reads the served class directly.
+- **p95 — fh0 readdirplus "rebuilds" priced to the floor.** Post-p81 misses are 100% first-touch (per-lifetime cold tables are the restore model's price); the only lever (carrying dir caches across restore) is below its blast radius. **The fs-arm serve path is at its floor under current semantics.**
+- **p96 — the DAX scratch/FUSE-write coherence fix.** v29 caught pylint orig-98 deterministically: `pip install -e .` rewrites a MARKED file in place (copy-up → scratch), and the FUSE write staged content WITHOUT updating the scratch — the next read through the window hit EINVAL (O_TRUNC) or served pre-write bytes (append). Fix: `dax_scratch_mirror_write` pwrites the staged span into the scratch at write time; `fuse_dirty` set (commit ingests whole-file, idempotent).
+- **p97 — v29: the DAX default reverted to opt-in pending the wedge.** v29: 106/112 green; the only failures were p96's (fixed same night). But one pylint reset cell WEDGED: a guest task parked 860+ s in `__fuse_dax_fault` — the 512 MiB window's 256 ranges exhausted post-restore, the reclaim worker never produced a free range, and the daemon's map/unmap traffic stopped dead (guest-side reclaim stall). Flaky (1/5), never before seen in 20+ DAX-on cells. The p79 precedent: a gate-red default reverts, the fix lands, the flip re-runs.
+- **p98 — the probe kernel; 99 clean cells.** `vmlinuz-daxprobe` carries reclaim/range-waitq/async-rm instrumentation (gated on free==0 after v1's heartbeat perturbed the hazard away). Consumed-not-replied across snapshot eliminated by construction; refcnt starvation and async-rm loss eliminated in healthy operation; wedge-cell forensics: the reclaim pipeline collapses mid-workload, not at a boundary. 99 clean repro cells vs the v29 base rate of 1 wedge / 48 matrix cells — the wedge needs full-matrix-scale exposure.
+- **p99 — v30: 112/112, DAX-on on the probe kernel as the capture vehicle.** The wedge did not recur; cumulative clean exposure 147 cells vs the single v29 occurrence. Headline vs agentenv: checkpoint fanout 254 vs 666 ms, linear 301 vs 658; storage 15.0 vs 296.3 GB (19.7×).
+- **p100 — the wedge self-report wired into the harness.** Any `daxprobe[` line means free-range-list exhaustion: ≥2 sustained lines or any khungtaskd "blocked" line fails the cell in seconds (with evidence file) instead of burning the 3600 s timeout; a retro-scan of every v30 log set the threshold (exactly one transient line matrix-wide). A quiet-window grace lets the watchdog's task dump land first.
+- **p101/p102 — the reclaim wedge ROOTED and FIXED.** The N=8-concurrent scale spike reproduced it (~2/40 cells; the fail-fast caught it in seconds). The stuck-reclaim watchdog's task dump: the reclaim worker parked in `fuse_wait_dax_page` inside `dax_break_layout` — waiting on ONE overlay inode's permanently busy page while holding `filemap_invalidate_lock` exclusive; the worker sleeps in S state (why khungtaskd only ever showed the D-state fault waiter). Fix (`fuse-dax-reclaim-nowait.patch`, every kernel variant): the worker's reclaim uses the non-blocking `dax_break_layout` form, skips busy ranges (list-rotated), bounds fruitless passes, backs off 100 ms when a pass freed nothing — a permanently-unfreeable range now costs its 2 MiB of window instead of the guest's whole DAX path. **32/32 wedge-stress cells green with ZERO probe lines.**
+- **p103 — the DAX sharing blocker measured.** A capacity ladder (fixed 368 MB marked-set read, N=1/4/8): zero RAM sharing materialized — the daemon's blobcache COPIES each touched blob into the per-sandbox work_dir, and FC mmaps that private file; N sandboxes = N daemons = N private copies, exactly the off arm's shape. The lever: a shared content-addressed DAX cache across daemons (digest-named files, one host page-cache copy).
+- **p104 — v31: 112/112 on the nowait-fixed kernel, zero wedge evidence** (second consecutive clean full matrix, the first on the fixed reclaim path). Verbs: checkpoints 0.13–0.92× agentenv, rollbacks 0.67–0.79×, forks 0.36–1.73×; storage 29.2 GB vs 296.3 GB.
+- **p105 — the shared DAX cache implemented and measured.** `AGENTVFS_FC_DAX_SHARED_CACHE` moves the blobcache work_dir to a shared host dir (vendor-verified safe: digest-named, create-no-truncate, pre-sized sparse, digest-identical concurrent publishes; orthogonal to the single-writer CAS session boundary — the shared files are immutable content). capread ladder: on-N8 2.61 GB vs 4.17 per-sandbox-on and 3.76 off (−37%/−31%; slope 0.30 vs 0.47 GB per added guest); kills the per-cell ~378 MB populate churn.
+- **p106 — v32: 112/112 with the shared cache armed → flipped DEFAULT-ON.** One knob-agnostic ticker flap re-proven green in isolation. **Posture: the §6.7 defaults + DAX on vmlinuz-daxprobe + shared DAX cache.**
+- **p107 — fork children ride the wedge self-report; the busy-page question closed.** Fork-child dir-local logs now scanned during the fork verb (a wedged child fails in seconds); probe v5b's skip report measured the busy page as a recurring-but-TRANSIENT condition absorbed by the nowait fix (32/32 stress cells, skip_busy 1–9 per cell, always recovering). The wedge-class observability is complete: transient churn reported, real sticks self-root, free==0 fails fast on main lineage AND children.
+
+### 6.9 Adjacent tooling
+
+Local web console + user guide (`console/`, 2026-08-19); workspace status/log polish; harness binary flips to release (nydusd 2026-08-13 after the release-race fix; memsnap/store_dump p45 — every prior split baseline was debug-class); the agent-state harness itself (2026-08-06 → 08-12: annotate/freeze, replay driver, the five baseline arms, frozen matrix contract, the gate14 runner) — the warmup sweep (5 arms × 3 shapes) showed the fs layer was never the checkpoint cost and queued the memory-snapshot backlog, all four of whose levers landed 2026-08-08: dirty-range-driven incremental split, memserve/uffd lazy restore, drop-the-raw-mem-file after split, and the FC warm pool (FC-only — §7.3's pool-scope rule is why).
+
+## 7. The agent-state benchmark harness
+
+The system under test is measured against four baseline arms under one frozen workload contract (`benchmarks/agent-state/`; design spec `docs/superpowers/specs/2026-08-06-agentvfs-agent-state-baselines-design.md`).
+
+### 7.1 Shared workload environment (identical across all arms)
+
+| item | value |
+|---|---|
+| workload | frozen replay of `benchmarks/trajectory-gen/frozen/<iid>.steps.jsonl` (same `replay_driver.py`, same steps, think-cap 0) |
+| instance env | canonical SWE-bench image content (`/testbed` + `/opt/miniconda3`); identical bytes on all arms |
+| network | off; installs replay against the offline mirror (the driver serves httpbin locally for the requests pair) |
+| state verbs | `checkpoint k`, `rollback k`, `fork N=4` at annotated points; checkpoints fire at quiescent go-waits |
+| measurement | perop.csv: latency_us, store_bytes_delta, rss_bytes_delta per verb; cumulative-store mode rides ONE store per arm across instances |
+
+Envelope: **2 CPU / 4 GiB / no swap / no net** on all arms (amended 2 → 4 GiB 2026-08-10: git-as-checkpointer glue OOM-killed at 2 GiB; the aligned envelope is the fairness contract — every arm rose together; frozen latency bounds re-verified with ≥2.7× headroom). Covered mutable scope: `/testbed`, `/opt/miniconda3`, `/tmp`, `/root` (VM arms: whole guest). Probes around every checkpoint/rollback assert both directions (fs coverage: all arms; runtime-ticker coverage: VM arms only — CRIU dumps exclude the detached ticker). Captured-state asymmetry is architectural (driver process tree ~7–21 MB vs whole-4-GiB-guest snapshot) — recorded in `store_bytes_delta`; never equate across substrate families. Later families widen the envelope as noted (OSWorld 8 GiB guests, fanout guests 6 GiB).
+
+Methodology: cells on the shared host are unreliable for <30% effects — step-level A/Bs run interleaved repeats, and the null arm rides every gate as drift control.
+
+### 7.2 The baseline arms
+
+- **null**: plain docker `--network none` — the exec-walk and rc reference.
+- **git-criu**: docker + CRIU 4.1.1. Checkpoint = `criu dump --track-mem --leave-running --shell-job` + `git add -A && git commit` in two repos (testbed + `/` with exclude negations). Rollback = SIGKILL → `git reset --hard` + `git clean` → eager restore. Fork = per-child worktrees + pointer repair + by-value copy of gitignored built artifacts. Structural residual kept red by owner decision: gitignored-file state is uncapturable, and the checkpointer's commits are workload-visible (`git stash pop` finds nothing to pop).
+- **branchfs-criu**: same CRIU half; fs half = BranchFS (FUSE), one store per covered path (4 stores, group verbs), bases re-bound ro; upstream `531fb41` + 5 POSIX-fidelity patches (`branchfs-patches.patch`; `--passthrough` unusable under CRIU — measured). Checkpoint = per-mount `create <k> -p <current>`; rollback = per-mount abort + eager restore; fork = child branch per path (**by-value across branches**: ~2.1 GB/branch on the conda store; perop records the visible delta only).
+- **deltabox-sim**: same container; one DeltaFS-sim stack per covered path (userspace DeltaBox mechanism simulation). Checkpoint = full dump → SIGSTOP → layer switch → SIGCONT; fork = per-child private upper over the shared frozen stack. Latency floor by design — a semantics reference, not a performance competitor.
+- **agentenv-fc**: AgentENV server (Firecracker + overlaybd/ublk; host kernel 7.0 — 6.17 oopses in `ublk_init_queues`). Checkpoint = `POST /sandboxes/{id}/snapshots`; store reading is **thermal** (cold 2.3–5.9 GB, dedup-warm 0.65–0.93 GB). Rollback = DELETE + create-from-snapshot (+ `_restore_egress_fastfail`, without which replayed curls burn full timeouts). Fork = `POST .../fork {count:4}`, blocking to children-completion. Pin history: `07933a6` + mincore fallback (v6–v15 era — the stale-inherit hole applies to every number that arm produced); **v0.1.3** (`7f4a9b9`, KVM dirty tracking default-on) from v24 on — a different baseline on both axes; v25→v28 fresh-vs-carried reproduced at median 1.007, so v28's column is the carry-forward reference.
+
+### 7.3 agentvfs-fc (system under test) — reference configuration
+
+Firecracker direct (`machine-config {vcpu_count: 2, mem_size_mib: 4096}`), vendored nydusd (release) + writable CAS layer root, kernel+initrd fixture, guest RAM pre-faulted in `guest-init.sh`, in-guest driver over serial/file mailbox. Verbs:
+
+| verb | mechanism |
+|---|---|
+| checkpoint k | state-only `snapshot/create` + in-pause `memsnap split --live --incremental --defer-land` off the brokered `guest_mem` memfd (unioned dirty log; capture in-pause, land post-resume). One-time Full root at **prepare, off the verb path** (the settled baseline, p83 — trigger at PREFAULT_DONE) — aligns the accounting boundary with agentenv (its diff baseline = sandbox creation) |
+| rollback k (fs arm) | agentvfs fs rollback (~20 ms) → kill FC+daemon+serve → fresh daemon on the shared store + warm-pool FC claim → pre-armed memsnap serve → `snapshot/load` **Uffd** backend |
+| rollback k (block arm) | in-place by default since p37: freeze → CAS rollback with delta → drain (stop-first quiesce) → replacement apply through the live overlay → thaw |
+| fork N=4 | per child: own store layered on `parent_store`, own memsnap serve + daemon + FC, per-child uffd load; by-reference children, lazy serve. Children **spawn+load in parallel**; GOs only after ALL loads |
+
+Pool scope: the warm pool is **FC-only** — a pre-spawned daemon on the live store would either recover-truncate the active daemon's unfsynced appends (the `f785819` hazard class) or break the commit chain; the daemon spawns at claim as the store's sole RW owner. The baseline Full is deliberately not pooled.
+
+### 7.4 Knob registry (defaults = the record config)
+
+All in `adapters_fc.py` unless noted. Flip history in §6.
+
+| env | default | effect |
 |---|---|---|
-| Sandbox fork (memory + fs) | required | required |
-| File-granular fs branch | yes | no — block-level |
-| Guest-visible live rollback | yes (Gate 5) | no — swap the device |
-| Snapshot mechanism | 2 trait overrides (landed) | works today |
-| Firecracker | new virtio device (landed, 9c) | near-free |
+| `AGENTVFS_FC_RESTORE` | `uffd` | `file` = legacy chain (Full snapshots + File restore; a Diff mem file cannot be File-loaded) |
+| `AGENTVFS_FC_POOL` | 1 | warm-pool size (FC-only; §7.3) |
+| `AGENTVFS_FC_TRACK` | **on** (fs arm, since p64 leg D) | KVM ∪ LOG_SHMFD dirty-page contract for Diff splits; `0` = mincore census; block arm fenced (virtio-blk escapes both logs) |
+| `AGENTVFS_FC_PREFAULT` | on | guest-RAM pre-fault at boot (`asprefault`); distinct from LIVE_PREFAULT |
+| `AGENTVFS_FC_HUGEPAGES` | off | 2 MiB hugetlbfs guest RAM (whole-granule memserve); needs uffd mode |
+| `AGENTVFS_FC_PREFETCH` | off | RAFS `prefetch_all` blobcache warmup (marginal on localfs) |
+| `AGENTVFS_FC_DAX` | **on** (fs arm; p92 flip → p97 revert → re-flip 2026-09-01, v30-certified, probe kernel riding — §6.8) | per-inode DAX window on marked base trees; block arm fenced (mutually exclusive) |
+| `AGENTVFS_FC_DAX_WINDOW` | 512 | DAX window MiB |
+| `AGENTVFS_FC_DAX_PREFIXES` | `["/opt/miniconda3","/usr"]` | JSON list — per-inode mark scope; `[]` = mark all base files |
+| `AGENTVFS_FC_DAX_EXCLUDES` | `["/opt/miniconda3/conda-meta"]` | JSON list — deny-wins exclusions (runtime-mutated dirs) |
+| `AGENTVFS_FC_DAX_SHARED_CACHE` | **on** (p106 flip, v32-certified) | shared digest-named blobcache across daemons (one host page-cache copy for N guests); `=<path>` relocates, `0` = per-sandbox; GC manual; block arm fenced |
+| `AGENTVFS_FC_FUSE_TIMEOUT` | 1.0 | FUSE entry/attr cache seconds (TTL lever refuted, p18) |
+| `AGENTVFS_FC_CENSUS` | off | Phase-16 attribution census (daemon+memserve JSONL + in-guest step markers) |
+| `AGENTVFS_CENSUS_DIR` | — | daemon-side census output dir |
+| `AGENTVFS_CENSUS_DETAIL` | off | p72/p75/p81 detail lines (chain records, lookup-depth histogram, `lk`/`ga` repetition, fh0 miss splits); needs `AGENTVFS_FC_CENSUS=1` |
+| `AGENTVFS_FC_STORE_BASE` | off | relocates the pack store base (e.g. `/dev/shm` — the fsync decision cell) |
+| `AGENTVFS_OPENDIR_CACHE` | off | p17-O per-dir opendir snapshot cache (perf-refuted, kept opt-in) |
+| `AGENTVFS_DEFER_FSYNC_MS` | 50 (**on** since p78 flip) | deferred Tier-2: fsync-class ops return after the Tier-1 persist, flusher covers ≤N ms; `=0` = synchronous |
+| `AGENTVFS_ATTRS_MEMO` | **on** (since p78 flip) | hash-keyed memo of content-addressed attrs blocks; `=0` opts out; semantics-free |
+| `AGENTVFS_NEG_ENTRY_CACHE` | on | kernel-cacheable negative dentry replies; probe sites stay bare-ENOENT |
+| `AGENTVFS_NOOPENDIR` | **on** (since p72) | negotiate no_opendir — fh=0 readdir(plus) off the snapshot cache, no OPENDIR/RELEASEDIR pairs |
+| `AGENTVFS_NOFLUSH_RO` | off | p72 A1, refuted as designed (kernel honors NOFLUSH only without writeback); subsumed by NO_WRITEBACK |
+| `AGENTVFS_NO_WRITEBACK` | **on** (p76 measured → p79 revert → p80 fix → re-flip 2026-08-31) | `VfsOptions.no_writeback` + FOPEN_NOFLUSH on every open/create; staged drain moves FLUSH→RELEASE. Costs: writethrough write shape, no close-time error reporting, per-page mmap flush |
+| `AGENTVFS_COMPOUND_RO` | **on** (since p73) | advertise vendor INIT flags2 bit 40 + serve `FUSE_COMPOUND_RO` — one round trip for ≤128 KiB RO chains; stock guests never offer the bit |
+| `AGENTVFS_VRING_POLL_US` | 250 (**on** since p73-C flip) | adaptive spin budget at the end of `process_kick`; `=0` opts out |
+| `AGENTVFS_FC_LIVE` | **on** (fs arm since p49; block arm since p62) | state-only `snapshot/create` + in-pause live split off the brokered memfd; `=0` = stock file-path checkpoints (FC Diff mem file + post-verb split). Requires vendored FC ≥ `a6d4e8f7` |
+| `AGENTVFS_FC_LIVE_FADV` / `AGENTVFS_FC_LIVE_REWARM` | off | p51/p52 tail-excursion mitigations — both measured out (excursion is environmental); opt-in |
+| `AGENTVFS_FC_LIVE_PREFAULT` | off | p56: in-pause pre-fault census + `PUT /vm/pre-fault-memory` before the live split (closes the stale-inherit class); swap-gated (p56b/c); never-raises |
+| `AGENTVFS_PREFAULT_MAX_MIB` / `AGENTVFS_PREFAULT_SWAP_FLOOR_MIB` | 256 / 0 | pre-fault size gate; swap floor binding both proof scopes (global, then per-VM guest smaps) |
+| `AGENTVFS_FC_CAPTURE_DIR` | `/dev/shm/agentvfs-capture` (since p62) | block-arm harvest staging off-device; `=off` = on-device; daemon capacity guard falls back loudly when the fs can't hold 2× the upper |
+| `AGENTVFS_FC_BUILD_PACER` | off | p60a builder writeback pacing — measured out (pacing stretches the storm window) |
+| `AGENTVFS_FC_BUILD_DEBOUNCE_MS` | 0 | p60b speculative-build debounce — measured out (sizing premise false) |
+| `AGENTVFS_FC_LAZY_BUILD` | **on** (since p62) | suppress the speculative per-commit image-builder kick; `ensure_image` stays synchronous |
+| `AGENTVFS_FC_ASYNC_HARVEST` | off | p57 block-arm capture/land split (opt-in; rollback walls unchanged by design) |
+| `AGENTVFS_FC_ASYNC_LAND` | **on** (fs arm, since p71) | `split --defer-land`; `=0` = the byte-identical sync split; block arm never (p57 owns that arm's two-phase split) |
+| `AGENTVFS_FC_SETTLED_BASELINE` | **on** (since p83) | prepare-time baseline Full waits for PREFAULT_DONE (c1's dirty window = driver staging + step 0 only) |
+| `AGENTVFS_FC_BLOCK` | off | the block arm (overlay-root pair; symlink-bound drives; control plane side-mounted RO) |
+| `AGENTVFS_FC_ROLLBACK` | block: `inplace`; fs: `restore` | `=restore` prices the VM-restore path on the block arm; `=inplace` opts the fs arm in (Gate-5 class, no replay) |
+| `AGENTVFS_FC_CKPT` | full | `=fs` = RAM-free checkpoints (pure-inplace lineage only; RAM-less labels refuse serve/restore/fork loudly) |
+| `AGENTVFS_FC_RBAPPLY` | on | compiled guest apply helper baked by the fixture; `=0` = the python apply (measured identical) |
+| `AGENTVFS_FC_RBDRAIN` | on (block arm) | guest-side drain gates (A: `open_rewound==[]`; B: `viol==0 ∧ held==orphaned+closed`); `asrbdrain=0` cmdline leg |
+| `AGENTVFS_FC_REQUEST_QUEUES` | 1 | multi-queue serving (p15; perf-refuted, kept for saturated-worker shapes) |
+| `AGENTVFS_STORE_ZSTD` | off | seekable compression at store creation (`version "3\n"`; zstd-3 fs units, lz4 mem pages) |
+| `AGENTVFS_STORE_V4` | — | ranged-ingestion v4/v5 store identity (old binaries fail closed) |
+| `AGENTVFS_NYDUSD_BIN` / `AGENTVFS_MEMSNAP_BIN` / `AGENTVFS_STORE_DUMP_BIN` | `target/release/...` | release defaults since 2026-08-13/20; debug via override |
+| `AGENTVFS_FC_BIN` / `AGENTVFS_FC_KERNEL` / `AGENTVFS_FC_INITRD` / `AGENTVFS_FC_KEEP` | — | binary/kernel/initrd overrides; keep sandboxes |
+| `AGENTVFS_SPLIT_TIMING_LOG` | off | permanent split-leg instrumentation (p82) |
+| `AGENTVFS_FC_OSW_MEM_MIB` / `AGENTVFS_AENV_OSW_MEM_MB` | 6 GiB fanout | OSWorld per-guest RAM (5×8 GiB doesn't fit the host) |
+| `GATE24_SAMPLER` | on | `=0` disables the gate24 driver's 1 Hz Dirty/PSI sampler (p63) |
 
-Neither track could drop sandbox fork; the gate decided which *cost* to pay — Track A passed Gate 6 and everything after. **Atomicity binds both tracks**: memory image and filesystem checkpoint must name one instant (quiesce at `agentvfs_runtime_boundary()` → capture both halves → resume); a skewed pair is worse than a torn tree — it looks like success. Interface: AgentENV's `pause → snapshot → fork`, terminal-vs-recoverable capture errors. Gate 6 addition to Phase 0's record: QEMU also needs the dirty-logging handshake (`LOG_SHMFD` + `VHOST_F_LOG_ALL`), independent of DEVICE_STATE.
+Guest kernels (fs arm): `vmlinuz-daxprobe` by default (= compound stack + reclaim-nowait + probe; the probe is zero-output in healthy cells), fallbacks `vmlinuz-compound` / `vmlinuz-dax`; the block arm keeps `vmlinuz-dax` (its overlay.ko is vermagic-paired). `AGENTVFS_FC_KERNEL` overrides everything. Variant spike kernels (`vmlinuz-attrcache`, `-atimeonly`, `-compound-noskip`) remain on disk as A/B artifacts.
 
-## Research Sequence
+## 8. Results
 
-All phases complete through p71. Phases 0–40 below; p56–p71 in the arc sections that follow the gate ledger. House counts at p71: cargo 543/543, clippy clean, gate9d r4 pin 543. §-references point into `benchmarks/agent-state/baselines-config.md`.
+### 8.1 Gate ledger
 
-### Foundation (Phases 0–12, 2026-07-28 → 2026-08-05)
+Every gate: budgets frozen pre-run, never retconned; miscalibrations stamped as-is (gate24's c46 saga carries stamps #1–#8). Scripts in `scripts/`; the dig battery in `scripts/spike/`.
 
-- **Phase 0 — spike** (2026-07-28): three unknowns answered — stack boots;
-  host mutation guest-visible ~2 s with attr/data tear; device state
-  reachable, no dependency patch.
-- **Phase 1 — vendor Nydus** (2026-07-29): workspace builds; `rafs_smoke.rs`
-  proves `RafsSuper` + `BlobDevice` as a library.
-- **Phase 2 — core port + format v2** (2026-07-29): ~4.5k LOC; hardlink group
-  ids (write-through-group semantics), xattrs, special-file kinds, uid/gid;
-  C++ reads v2; conformance oracles, property tests, fuzz targets.
-- **Phase 2.5 — single-file CAS** (2026-07-29): pack engine (records,
-  recovery, refs, compaction); 7-case crash matrix; dual-backend root-hash
-  equality.
-- **Phase 3 — FileSystem impl, one daemon** (2026-07-29): `vfs.rs` /
-  `inode_table.rs`; nodeids never reused; explicit 1 s timeout defaults;
-  `FsBackendType::AgentVfs` in vendored nydusd (marked blocks).
-- **Phase 4 — boot + durability contract** (2026-07-29): three tiers —
-  Visible (flush/release), Durable bytes (guest fsync → pack fsync),
-  Committed (checkpoint = serialize + write_ref; SIGTERM/SIGUSR1 triggers) —
-  WRITEBACK_CACHE off.
-- **Phase 5 — control plane + live rollback** (2026-07-30): five apisock
-  verbs (checkpoint/rollback/branch create/select/status); `swap_tree`
-  rebuild with bump-all-live-generations for atomic invalidation.
-- **Phase 6 — sandbox fork, Track A** (2026-07-30): save/restore_state
-  carries the inode table *verbatim* with generations — resumed kernel
-  trusts its caches; **layered pack store** (`parent_store` read-only,
-  merged-index dedup, child-local refs) is the fork topology; DEVICE_STATE +
-  dirty-logging handshake in nydusd. Capture = QMP `stop` → `migrate
-  file:`; one stream carries RAM + the AgentVfs blob (memory↔fs pairing
-  structural). Children get full private RAM copies (no stock-QEMU COW
-  exists); the dedup claim was the filesystem half (RAM-side sharing is 9b).
-- **Phase 7 — performance** (2026-07-30): claim side decisive; C1 readdir
-  narrowing (4.4–9.0×) realized, **closed the same day** by Phase 7.5
-  (prefix-range writable-tree iteration; single-pass `walk_children_inodes`
-  replacing O(n²) `get_child_by_index`; by-nodeid readdirplus refs).
-- **Phase 8 — Dragonfly + cross-host fork** (2026-07-31): parent pack copied
-  inside the capture stop window (append-only, quiescent), transferred as
-  the explicit ref push; children open it as `parent_store`. dfdaemon
-  v1.4.5 Range requests bypass P2P unless `proxy.prefetch: true` — nydusd
-  is Range-only, so only that flag makes the base distribute P2P.
-- **Phase 8.5 — chunked writes** (2026-07-31): blobs > 1 MiB stored as
-  deduped 1 MiB chunk records + manifest keyed by the whole-file hash;
-  streaming write path, constant-bounded memory; logical object model stays
-  whole-file (conformance oracle untouched).
-- **Phase 9a — CAS-shaped memory snapshots** (2026-07-31): `memsnap split`
-  parses the migration stream into deduplicated 4 KiB chunks in `mem.pack`
-  + per-snapshot manifest (ramblock layout, page→chunk hashes, verbatim
-  device tail, paired FS root); `memsnap join` regenerates a valid stream.
-  Manifest v2 (bitmap + non-zero hashes): per-snapshot manifest 4.33 MB →
-  ~1.3 MB.
-- **Phase 9.5 — cross-host memory fetch** (2026-07-31): immutable
-  per-snapshot export artifact (mman ‖ mtail ‖ distinct non-zero chunk
-  records); target range-fetches only records its mem.pack lacks, each
-  frame + checksum + re-hash verified. Live-`meta.log` died at the gate
-  (dfdaemon completed tasks are immutable).
-- **Phase 9b — uffd-served memory restore (runtime COW)** (2026-08-01):
-  children boot page-light (`join --light`, `-incoming defer`); per-child
-  `memsnap serve` (the child QEMU's parent — Yama) injects uffd MISSING
-  registration via ptrace (CRIU compel-style), serves every guest fault
-  from the CAS image. QEMU-postcopy died on the vhost PAGEFAULT veto + the
-  rust-vmm mem-table echo gap. Clean-page sharing architecturally
-  impossible with vhost-user + stock QEMU — realized as "1× in the store +
-  Σ(per-child touched) resident".
-- **Phase 9.7 — cross-host serve** (2026-08-01): 9b × 9.5 — fault-driven
-  fetch: pre-warm manifest + tail; each local miss fetches the coalesced
-  missing run (window 32 = 129 KiB), verifies, adopts, serves; bounded
-  retry then loud serve death; content never fabricated. dfdaemon skips
-  the scheduler for ≤ 4 MiB ranges (MIN_PIECE_LENGTH) — fault-granular
-  batches go back-to-source.
-- **Phase 9c — Firecracker, Track A device** (2026-08-02): in-tree
-  virtio-fs frontend device (Firecracker fork, branch `virtio-fs-device`);
-  DEVICE_STATE snapshot support; vendored nydusd backend unchanged; stock
-  guest images intact (fork host-side only). FC restores memory over
-  userfaultfd natively — the sanctioned hook 9b faked with ptrace on QEMU.
-- **Phase 9d — FC memory CAS + native uffd COW** (2026-08-02): full-snapshot
-  split; lazy restore via FC's cooperative uffd registration (inside
-  SET_MEM_TABLE at snapshot/load). Load-bearing hazard arm: registration
-  unset → unregistered-mapper hazard real on both VMMs — FC: backend
-  restore-time ring access zero-instantiates the avail-ring page,
-  destroying `used_event` (total device death); QEMU: content corruption
-  (pre-snapshot write buffer reads back zeros). Both exact with the
-  VMM-agnostic marked block set.
-- **Phase 9e — FC cross-host serve** (2026-08-02): `memsnap serve
-  --firecracker --fetch` — no serve-loop change; FC serve already resolved
-  chunks through the `ChunkSource` indirection.
-- **Phase 10 — speculative-chess on real VM fork** (2026-08-02):
-  speculative candidates moved from cgroup subprocesses to forked
-  Firecracker microVMs over the 9d machinery; deterministic engine shared
-  host↔guest so the only variable is the fork mechanism. Merge is M3
-  file-apply over vsock — the spike proved nydusd's pack store has no
-  cross-store merge.
-- **Phase 11 — memsnap latency** (2026-08-04): capture stays frozen
-  (pre-copy/live capture rejected — would move fs-commit pairing onto a
-  sliding dirty-round window). Landed: exec:-streamed split; parallel
-  per-page hashing; mapped-ram format (synthetic conformance; live arm
-  dormant on host QEMU 8.2.2); thint touched-set prefetch; fault
-  readahead.
-- **Phase 12 — fork-window latency** (2026-08-05): **T1** mapped-ram live
-  on vendored QEMU 11.0.91 (`QEMU_BIN` override; 9a/9b flow re-run on it
-  as regression). **T2** big-run prefetch: artifact-order missing runs
-  floored/padded to > 4 MiB spans ride the scheduler (9.7 MIN_PIECE_LENGTH
-  finding closed). **T3** warm pools: one-shot slots (drain + respawn —
-  uffd registrations per-mm; FC can't re-load). Follow-up: `ChunkSource`
-  is `&self` with internal synchronization — plan under the state lock →
-  network GET unlocked → adopt+commit under the lock, condvar in-flight
-  registry (Gate-12 head-of-line gone).
+| gate | date | result | headline |
+|---|---|---|---|
+| 0 spike | 07-28 | PASS | stock nydusd + QEMU + RAFS boots; host mutation guest-visible ~2 s |
+| 1 conformance | 07-29 | PASS | Rust/C++ root-hash oracles agree; pack backend conforms |
+| 2 read path | 07-29 | 11/11 | RAFS base through the layer; sha256 equality; `user.*` xattr |
+| 3 boot | 07-29 | 18/18 | guest root IS the layer; boot-to-first-command 1.7–1.8 s |
+| 4 mutation + durability | 07-29 | PASS | 7 rungs + 6-row durability matrix; the 512 MiB VmHWM stamp → p8.5 |
+| 5 live rollback | 07-30 | 12 checks | envelope ~1 s at 1.0 s timeouts; rollback op 9–11 ms; claim narrowed to "visible to new opens within the envelope; re-exec/remap for running binaries" |
+| 6 sandbox fork | 07-30 | 8 checks | N=4: capture ~0.93 s; fork 1.7 s; resume-to-work 0.30–0.37 s vs ~1.7 s cold; bytes 3.7× below independent; full-RAM-copy limitation recorded (superseded by 9b/9d) |
+| 7 performance | 07-30 | 7/7 after p7.5 | C1 readdir narrowing stamped then closed same-day, budgets frozen; resume ~11–12× cold boot; fork bytes ~942 KB vs 3.55 MB |
+| 4 re-run (chunked writes) | 07-31 | 11/11 | 1 MiB edit of the 512 MiB file grows data.pack 1.07 MB; VmHWM budget recalibrated (transport-inherent shared-memfd pages) |
+| 8 distribution | 07-31 | 17/17 | Dragonfly fabric; cross-peer origin bytes 0.41%; failure matrix all pass; cold pull fetches the blob exactly once |
+| 9a CAS memory snapshots | 07-31 | 12/12 | split 550 ms; second capture ~17× below monolithic; 4/4 children restored |
+| 9.5 cross-host fetch | 07-31 | 12/12 | 163 MB in 1.01 s cold; warm ≤16 MiB; immutable artifacts |
+| 9b uffd runtime COW | 08-01 | 12/12 | light child served 9.4 MB of the ~170 MB image; N children = Σ(touched) against a 1× image |
+| 9.7 cross-host serve | 08-01 | 13/13 | warm 1.0% of cold; bounded retry then loud death; never fabricate |
+| 9c Firecracker Track A | 08-02 | 44 checks | guest root on the layer via the new device; fork capture 381–485 ms; children resume-to-work 274–333 ms |
+| 9d FC memory CAS + COW | 08-02 | 43/43 | lazy restore 157–176 ms (beats eager); unregistered-mapper hazard exact on both VMMs; mem ~94 MB one-time vs 4×537 MB raw |
+| 9e FC cross-host serve | 08-02 | 20/20 | cold ~7 s through the fabric fetching ~22% of the artifact; torn artifact dies on checksum, zero adopted |
+| 10 speculative chess | 08-02 | 67/67 | cross-mode oracle byte-for-byte; winner reply ~0.05 s with inherited ponder cache vs 0.5 s cold |
+| 11 memsnap latency | 08-04 | 16/16 | streamed split 14–15 ms post-migrate; readahead 7.8–18× fewer fill ioctls; thint prefetch 37–59% faster hinted cold resume |
+| 12 fork-window latency | 08-05 | 16/16 | mapped-ram live at capture parity; >4 MiB P2P prefetch; warm pools 0.68×; the EEXIST-wake + vring-fence flake pair fixed |
+| 13 DAX window | 08-14 | 14/14 | SIGSTOP zero-round-trip proof; baseline store −13.7%; latency neutral → non-DAX record (until p92) |
+| 15 multi-queue | 08-14 | 8/8 | correctness green (rename-exchange storm, migrate-mid-dig); perf refuted, default 1 |
+| 16 attribution census | 08-14 | 17/17 | 157k ops/step; fsync+opendir ≈60% of serve; mm refuted in-window |
+| 17 reducers | 08-15 | 22/22 | deferred Tier-2 + attrs memo landed; opendir cache failed its ship bar |
+| 21 writable DAX | 08-16 | 16/16 | scratch-file write path; fork captures window content exactly |
+| 22 DAX dirty tracking | 08-16 | 10/10 | KVM bitmap on the window memslot; guest cost nil |
+| 23 ranged ingestion v4 | 08-16 | 22/22 | manifest-body identity; 9–10 ms vs 104–111 ms whole-file |
+| 24 block-hybrid | 08-17 → 08-30 | 6/6, many re-baselines | wired block step 7.07 s vs fs-best 17.30 s; in-place 321 ms vs restore 394 ms; the c46 saga; final armed-bundle form = fastest ever through it (914–939 s net) |
+| 25 cross-host child | 08-17 | PASS | image@R minted from a fetched store copy, reconstruction byte-exact, cold mint 6.7 s |
+| 26 terminal-bench | 09-09 | 28 cells | 4 fix-class tasks × 3 shapes × 2 VM arms + null references |
+| 27 Toolathlon | 09-09/10 | 28/28 ×2 | budgets frozen ≈2.6× first-run maxima |
+| 28 CyberGym | 09-11 | 12/12 → 21/21 both arms | budgets 600/700/700 s frozen |
+| 29 AutomationBench | 09-11 | 28/28 | heap-state family gate |
+| 20-S2 fabric re-run | 08-16 | SHIP both bars | compression: wire −25.6% cold / −50.1% fault-driven |
 
-### Closing the fs-arm residual (Phases 13–23, 2026-08-13 → 2026-08-16)
+### 8.2 The gate14 matrix generations (SWE-bench, 8 frozen instances × 3 shapes)
 
-Baselines left a ~3.3× step-time residual vs the agentenv/null frame; this
-campaign attributes it piece by piece and spends the levers that pay.
+The only cross-baseline table (v6.1, 2026-08-11; min–max over per-run cell medians, ms; 182 ok / 10 structural-failed, all git-criu, kept red by owner decision):
 
-- **Phase 13 — virtio-fs DAX window** (2026-08-14, gate13 14/14):
-  shared-memory DAX window on the FC fork's virtio-fs device (memfd + own
-  KVM memslot, outside the RAM image); vhost-user SHMEM_MAP/UNMAP;
-  per-inode DAX on base regular files; daemon chunk→blob-offset map with
-  content oracle; mapping-registry re-map at restore. Findings: (1)
-  upstream fuse_dax deadlocks on inode eviction inside the virtio-fs
-  completion worker (unfixed upstream) → ship
-  `benchmarks/agent-state/kernel-dax/` (6.17.13 + async-removemapping
-  patch), default for DAX runs; (2) copy-up flipping a marked file under a
-  guest-cached S_DAX inode ENOSYSes all later reads → `copy_up` declines
-  mutations of marked files (fail-fast EACCES); `dax_prefixes`/
-  `dax_exclude_prefixes` scope the mark to read-hot trees; (3) restore
-  needed the GPA re-allocation skip + spawn-before-send fix. A/B (§4g):
-  steps neutral warm; interpreter startup −11%; baseline store −13.7%
-  (marked page cache never enters the RAM image). Cold-boot follow-up
-  **refuted the latency premise for a local backend**: DAX delivers store
-  elision + interpreter start, NOT step latency; record matrix stays
-  non-DAX.
-- **Phase 14 — rename-stable identity** (2026-08-14): overlay identity =
-  minted inode id (AVAT tag 4, `derive_inode_id(content, creation_path)`)
-  not the path; rename does ZERO identity-table work; publishers run
-  WT-publish + identity-table transitions in one identity-lock section;
-  `link()` propagates the source id (group join O(1)). Mount-time
-  migration mints wholesale (`format` marker); fork StateBlob v1→v2. Two
-  suite-caught bugs fixed (tombstone-counting re-probe livelock; base
-  nodes under synthesized virtual dirs). Follow-up 2026-08-15: same-kind
-  same-path-after-rename collision closed — salt-on-live-collision mint
-  probe at all 7 runtime mint sites.
-- **Phase 15 — multi-queue serving** (2026-08-14, gate15 8/8; perf premise
-  REFUTED, default stays 1): `--request-queues N` end-to-end (nydusd +
-  FC); serve path rebuilt for real concurrency (direct
-  `VhostUserBackend` impl — the crate's RwLock shim was a hidden second
-  serializer; quiesce-flag drain + vring-guard rendezvous). Correctness
-  all green (rename-exchange storm, migrate-mid-dig at N=4), but the
-  latency claim failed measurement twice: synthetic parallel metadata
-  1.25× SLOWER at N=4; real dig neutral at N=2. Knob stays for
-  saturated-worker shapes.
-- **Phase 16 — residual attribution dig** (2026-08-14, gate16 17/17):
-  permanent off-by-default census (`AGENTVFS_CENSUS_DIR`): per-opcode
-  count+serve-time timers on all 32 FileSystem methods, uffd fault/fill
-  counters, 250 ms JSONL sampler, in-band step markers (setxattr on the
-  mount root). Measured: pytest step = **157k FUSE ops** (lookup 25% /
-  flush 14% / getattr 12%); Σ daemon serve ≈ 46% of the gap vs the
-  null-parity frame; fsync + opendir ≈ 60% of serve time; **ZERO uffd
-  faults on every exec step** — mm suspect dead in-window. Residual = op
-  count × per-op cost: ~half in-daemon, ~half vhost-user transport +
-  guest kernel.
-- **Phase 17 — targeted reducers: fsync + opendir** (2026-08-15, gate17
-  22/22): F1 tmpfs cell decisive — fsync share is host durability I/O
-  end-to-end (388 ops → 5 ms tmpfs vs 2.3–5.5 s disk). 17-F2 deferred
-  Tier 2 group commit landed opt-in (`AGENTVFS_DEFER_FSYNC_MS`,
-  owner-approved contract edit): fsync serve 2.6–3.2 s → 4–10 ms/step on
-  a DISK store; pytest medians 20.1 → 17.1 s. 17-O opendir cache
-  perf-refuted on the real dig (65% hit rate vs the −70% bar) — opt-in,
-  default off. 17-A attrs memo unconditional (−67% probe_attrs). Stacked
-  (§4k): pytest step 20.07 → 16.20 s, Σserve 5.80 → 2.22 s, residual
-  2.19× vs agentenv; in-daemon serve now 12.7% of step wall —
-  **daemon-serve lever exhausted; residual = op count (153k/step) × the
-  transport + guest-kernel per-op half**. Companion fix: proptest-exposed
-  ZERO_HASH inode-id collision closed via kind-tagged derivations.
-- **Phase 18 — guest-side cache TTL cell** (2026-08-15; §4l): decisive
-  MISS, lever perf-refuted. TTL 300 s vs 1 s: ops −1.6% vs the −25% bar,
-  wall −2.4% (noise). The 153k ops/step are FIRST-TOUCH-dominated — guest
-  caches have almost no re-access to absorb at any TTL. Default stays
-  1.0 s.
-- **Phase 19 — block-hybrid comparison arm** (2026-08-15; §4m): reopened
-  the recorded Track-B non-goal as a MEASURED OPTION — every fs-side lever
-  measured out, and the 2.19× residual is first-touch op volume × per-op
-  transport, the cost class only a block transport removes. Image =
-  PER-CHECKPOINT DERIVED ARTIFACT (CAS stays source of truth). S0: full
-  ext4 build 3.6 s warm vs the 10 s kill bar. S1: image content-identical
-  to the virtio-fs serve (sole delta /lost+found). S2: **pytest step 7.01
-  vs 17.33 s median (−60%)** — under the ≤10 s bar, AT the agentenv/null
-  parity frame. **PARKED 2026-08-15 by owner decision** as the recorded
-  comparison point; **REVISITED 2026-08-17 on owner product need** →
-  Phase 24.
-- **Phase 20 — CAS seekable compression** (2026-08-15/16; §4n): zstd-3/lz4
-  small independently addressable units; identity stays plaintext-keyed;
-  opt-in `version "3\n"` stores, default off. S0 ratios: fs −57.4%
-  (zstd-3, 128 KiB units), mem −92.0% (4 KiB units). S1 ships gated-off:
-  step +2.2% (inside §4f); store −74%/checkpoint on real dig RAM. F1
-  hasher-thread lz4 for mem: c1 dump 5.4 vs 10.4 s — 2× faster than
-  uncompressed. F2 artifact-v2 (verbatim c-records + lengths table)
-  carries the ratio onto the wire. F3's write-heavy dig caught the first
-  decode-path cost → F4 decoded-chunk cache. S2 fabric re-run: gate9.5
-  wire −25.6% cold / −39.8% warm; gate9e cold-fetch −50.1% — SHIP, both
-  bars. Verdict: no regression surviving §4f against −61%/−74% store
-  bytes and −15 s/run verb walls.
-- **Phase 21 — writable DAX** (2026-08-16, gate21 16/16): mark never
-  lapses across copy-up; copy-up materializes a per-inode scratch file
-  (`<store>/dax-scratch/`, fsync'd, wiped at mount) that all later
-  mappings target (READ→RO, WRITE→RW); WRITE setupmapping accepted iff
-  scratch-backed, else the loud EACCES stays. Dirty tracking conservative
-  whole-file; commit ingests dirty scratches through the existing chunk
-  funnel; save_state force-ingests + commits when anything is dirty (fork
-  captures window content exactly); rollback re-materializes scratches in
-  place under the swap_tree barrier. Costs: commit +23–31 ms per 1 MiB
-  dirty; free when no marked file is written.
-- **Phase 22 — exact DAX-window dirty tracking** (2026-08-16, gate22
-  10/10): KVM dirty bitmap on the window memslot (GET
-  `/vm/dax-window-dirty`, fetch-and-clear) — soft-dirty/pagemap never see
-  KVM guest writes (EPT-side dirty bits), so the bitmap is the only
-  correct source. Closes the re-dirty gap and grant-only whole-file
-  ingest; mid-pass ingest error re-arms every live-write scratch
-  (evidence re-created, not lost). Window-slot dirty logging costs
-  nothing measurable.
-- **Phase 23 — ranged CAS ingestion, v4 identity** (2026-08-16, gate23
-  22/22; owner call on the Phase 22 deferral): tree names chunked content
-  by the MANIFEST-BODY hash (`bman` tag over the existing body layout)
-  instead of the whole-file stream hash — hazmat subtree-CV escape
-  refuted on paper (the 12-byte `"blob"‖le64` prefix leaves every 1 MiB
-  chunk boundary at input offset ≡ 12 (mod 1024), so no stored chunk value
-  is a subtree CV of the prefixed stream). Store versions `"4\n"`/
-  `"5\n"` (`AGENTVFS_STORE_V4`; old binaries fail closed). Splice
-  re-hashes only bitmap-dirty chunks, reuses the rest from the
-  copy_up-minted predecessor manifest. Two gate-caught bugs fixed (2 MiB
-  fault granules broke the one-live-mapping precondition — attribute now
-  returns file-offset spans; save_state's dirty fetch deadlocked against
-  snapshot/create and then missed bitmap-only dirt — save_state now never
-  fetches; a vhost-user-channel dirty query is the recorded unfunded
-  escape). A/B: 9–10 ms vs 104–111 ms whole-file — SHIP.
+| verb | git-criu | branchfs-criu | deltabox-sim | agentenv-fc | agentvfs-fc (v6) |
+|---|---|---|---|---|---|
+| checkpoint (linear) | 562–1138 | 869–1034 | 170–198 | 557–854 | 263–501 |
+| checkpoint (fanout) | 705–3346 | 913–1327 | 174–206 | 632–1880 | 1593–2294 |
+| checkpoint (reset) | 559–1178 | 850–2135 | 165–198 | 466–714 | 391–1251 |
+| rollback (reset) | 1084–1714 | 1148–2015 | 1081–1630 | 447–619 | 419–631 |
+| fork N=4 (fanout) | 28.9–51.8 s | 4.2–9.0 s | 1.1–1.3 s | 2.9–52.2 s | 4.9–61.3 s |
 
-### The block arm (Phases 24–38, 2026-08-17 → 2026-08-18)
+Store growth per verb (MB): checkpoints 9–102 (branchfs/deltabox), 377–1008 (agentvfs), 508–5876 (agentenv, thermal), 669–1241 (git-criu); **fork: agentvfs 1–16 MB** vs agentenv 0–581 MB (dedup-thermal) vs git-criu 8.35–10.38 GB (branchfs 2–95 visible atop by-value copies). git-criu's red cells: gitignored-file state uncapturable; the checkpointer's commits workload-visible. VM-arm forks block to children-completion (wall ≈ slowest child's suffix replay); CRIU-arm fork rows are setup-only.
 
-The Phase 19 comparison point, funded on owner product need: keep CAS as the
-source of truth, but serve the guest an overlay-root pair (RO base image +
-small RW upper, both virtio-blk) so first-touch traffic gets in-guest page
-cache and block transport. Phases 28–38 are lean; these entries are their
-design record.
+Generation progression (everything release from v13final on; network-off from v15 on; cumulative stores from v15 on):
 
-- **Phase 24 — block-hybrid semantic option** (2026-08-17; spec + feasibility
-  spikes ALL PASS): overlay root; checkpoint state triple = (RAM snap, CAS
-  root, sparse upper copy); host-side debugfs state-merge harvest into the
-  working tree at checkpoint (VM paused); image generations advance only at
-  VM boundaries (symlink repoint at boot/restore/fork). S-a: three-way
-  harvest oracle byte-identical over 68,348 entries + metadata sidecar exact
-  (whiteouts, opaque dirs, hardlinks, xattrs, chown). S-b: snapshot with
-  drives 601 ms, load 10 ms. S-c: full build via the real CAS read path
-  6.8 s cold / 4.9 s warm (10 s kill bar). Findings: lower-dir rename EXDEV
-  on the stock guest kernel (CONFIG_OVERLAY_FS_REDIRECT_DIR unset); the
-  merged overlayfs VIEW truncates mtimes to ms; debugfs rdump loses symlink
-  mtimes + hardlink groups (`p24-rdump-fix.py` restores both unprivileged).
-- **Phase 25 — block-hybrid implementation** (2026-08-17): `agentvfs.block`
-  config (default off); debugfs upper harvest into CAS at checkpoint
-  (fs-arm-parity normalized roots); async content-keyed image builder +
-  `ensure_image` verb; `AGENTVFS_FC_BLOCK=1` adapter (symlink-bound drives,
-  state-triple uppers, overlay initrd).
-- **Phase 26 — comparison gate** (2026-08-17, gate24 6/6): wired block pytest
-  step 7.07 s vs fs-best 17.30 s (the S2 bar survives wiring); trees matched
-  normalized ×3 both digs; WR copy step 1.5–2.2 s vs 18.9–19.8 s (~10×
-  write-heavy); rollback 275 vs 393 ms; forks 4/4 ×2 both arms. Corrections
-  recorded: the physical-stability rule + sync-point checkpoints.
-- **Phase 27 — REDIRECT_DIR + cross-host child** (2026-08-17): owner call —
-  `vmlinuz-dax` builds CONFIG_OVERLAY_FS_REDIRECT_DIR=y (stock-kernel block
-  boots fail loud); p27 PASS (lower-dir rename OK + rename-back; harvest
-  refuses `trusted.overlay.redirect` LOUDLY — reconstruction priced,
-  unfunded). gate25 PASS: child mints image@R from a fetched store copy +
-  the pack — cold mint 6.7 s, reconstruction root byte-exact; fetch priced
-  2.82 GB full store (≈39 MB fs-only).
-- **Phase 28 — redirect reconstruction + inverse harvest + warm fabric**
-  (2026-08-17, lean): harvest reconstructs lower-dir renames as CAS renames
-  (delta move + base-prefix anchor, prefix-mapped whiteouts, loud on
-  unresolvable); `upper_restore` = file-granular restore into OFFLINE
-  uppers. p29 warm cross-host fork PASS + blackout control (RAM token
-  crosses only as mem.pack CAS chunks, load 23 ms, resume-to-proof ~1 s).
-  gate24 re-baselined run5 PASS 6/6 on vmlinuz-dax + refreshed fixture.
-- **Phase 29 — tail-extract + wired restore + in-place rollback**
-  (2026-08-18, lean): `memsnap extract-tail` makes the child's vmstate
-  pure-CAS end to end (regenerates from the fetched store's mtail);
-  `restore_path` verb WIRED (POST `block/restore_path` → BlockShared
-  builder view). p30 caught the journal bug: debugfs does not replay jbd2,
-  so a killed VM's needs_recovery upper let the next kernel mount replay
-  the stale journal OVER the restore's edits — `e2fsck -fy` runs first now.
-  `tree_delta.rs` + `rollback{include_delta}` = in-place live rollback: the
-  CAS swap carries a replay manifest computed IN MEMORY (pre/post-swap
-  visible maps — no extra store walk); the GUEST replays ops through its
-  own overlay (cp -a/rm/ln -s off the RO control plane — kernel-coherent,
-  zero host ext4 surgery). p31 PASS: 164 ms total vs the 271 ms VM-restore
-  envelope; R3 == R1, tree_delta ∅ both ways. DAX page-cache census priced:
-  marked content 0.0 MiB in the guest RAM image vs 38.3 MiB non-DAX.
-- **Phase 30 — xattr-lossless manifest + in-place option, priced**
-  (2026-08-18, lean): manifest lossless (xattr sets compared identity-free;
-  the guest's sxattr sync sets exactly the op's set AND removes leftovers).
-  `AGENTVFS_FC_ROLLBACK=inplace` adapter option (pause → CAS rollback
-  include_delta → resume → RBCHUNK'd manifest → driver apply through the
-  live mount): fs arm 31/35/31 ms (Gate-5 class — no replay needed); block
-  arm correct end-to-end but priced 460/488/1875 ms — RESTORE STAYS
-  DEFAULT for this shape (tail pre-checkpoint ~400–460 ms flat: the block
-  arm's CAS lags the upper, must materialize what the restore path
-  discards free; apply 3.3 ms/op × 424 ops — a batched fetch verb is the
-  recorded optimization). Cells caught three real bugs: rollback missing
-  from the asblocksync sync-point; delta-engine base-blindness
-  (base-covered paths emitted delete instead of base-restore — the engine
-  now probes the base per before-only path, tombstones kept in
-  overlay_map); the tty ~4095 B line cap (manifest RBCHUNK-chunked).
-- **Phase 31 — block-arm image GC** (2026-08-18, lean): POST
-  `block/gc_images {keep:[hex]}` → BlockShared sweep. Images all DERIVED
-  (CAS is the truth; a swept image rebuilds via `ensure_image` ≤ 7 s; the
-  sweep never touches store objects — rollback to a swept generation pays
-  only a rebuild). Keep set = live ref heads ∪ caller keep (the lineage
-  birth anchor — the physical-stability rule); only positively-identified
-  content-keyed names are candidates; report at st_blocks×512 (sparse-real
-  footprint).
-- **Phase 32 — RAM-free checkpoints + apply priced** (2026-08-18, lean):
-  `AGENTVFS_FC_CKPT=fs` (gated on ROLLBACK=inplace — a pure-inplace
-  lineage) captures ONLY the fs commit per checkpoint (verb now
-  flush_all_dirty-first to match DEVICE_STATE ordering), skipping
-  snapshot/create + the memsnap split; state triple collapses to the CAS
-  root; serve/uffd-restore/fork refuse a RAM-less label loudly. fs-arm
-  checkpoints 24/21/35 ms (vs 338–781 ms RAM-inclusive, ~10–30×);
-  block-arm 204/379/395 ms (harvest-bound; the 9–12 s RAM half gone).
-  Apply priced: per-file-content-fetch-bound (~3 ms/op through the RO
-  control plane; the ~375 KB/s serial FIFO can't carry bulk content) — a
-  batched fetch verb is the real lever; designed, deferred.
-- **Phase 33 — batched-fetch rollback pack** (2026-08-18, lean):
-  `rollback_with_delta` assembles every content op's bytes + restore
-  metadata host-locally into ONE in-memory pack served SYNTHETICALLY at
-  `/.agentvfs-rbpack` (assembly failure withdraws the pack + propagates);
-  the guest reads one stream, applies locally. Nine diagnostic digs
-  root-caused the EIO: the fuse-backend-rs Vfs ROUTER's `convert_inode`
-  rejects backend inodes > VFS_MAX_INO (2⁴⁰−1) → RB_PACK_INO = (1<<40)−1.
-  Result: 553/533/1675 ms vs pre-pack 460/488/1875 — only ~11%: fetch was
-  ~0.4 of the ~3 ms/op — apply is guest-syscall-bound, so restore stays
-  block default.
-- **Phase 34 — freeze-point verbs + apply-helper verdict** (2026-08-18,
-  lean): the Phase 33 rerun CAUGHT a latent nondeterministic harvest
-  corruption — the harvest (host debugfs on the paused upper) reads jbd2
-  home blocks, and asblocksync `os.sync()` COMMITS but never CHECKPOINTS
-  the journal, so with constant appenders the image is seconds-stale in
-  patches (run1 crashed 19/26; rerun2's c1 delta silently DELETED three
-  live files). Fix: the sync point is now a FREEZE point — the driver
-  FIFREEZEs the upper sb before checkpoint/fork/rollback ATVERBs, thaws on
-  the GO (ext4_freeze → jbd2_journal_flush ⇒ home blocks == fs state by
-  construction). Verified 8/8 clean reset digs: dead_slots=0, harvest
-  counts deterministic, freeze ~0–70 ms/verb. The compiled-`rbapply`
-  helper lever landed, MEASURED OUT (10–19 ms guest-side vs python's
-  11–17 ms — the "~3 ms/op python" was the serial transport window, never
-  the apply); refuted, kept opt-out (`AGENTVFS_FC_RBAPPLY=0`).
-- **Phase 35 — manifest-over-pack, pack v2** (2026-08-18, lean): biggest
-  remaining leg = the manifest's serial transport (~1.1 s at 424 ops). v2
-  wire: `"RBPK"` magic + version + op-order section (kind+path per op,
-  deletes included, apply order) ahead of the v1 content entries; the
-  RBCHUNK serial channel dies; the driver synthesizes its op list from the
-  pack (v1 parse kept for older daemons); rbapply drives from the op
-  section. Measured ×3: ZERO RBCHUNK lines; apply_us 1159–1259 → **50–51
-  ms FLAT**; block in-place rollback 464–498 ms — at the restore
-  envelope's upper edge. Tail harvest (~410 ms) = ~85% of the wall, THE
-  remaining lever.
-- **Phase 36 — incremental harvest + sparse-extent copy** (2026-08-18,
-  lean): `sparse_copy` rides SEEK_DATA/SEEK_HOLE (the 512 MB upper is
-  ~15–30% allocated; copy 144–167 → 9–52 ms); the harvest got an
-  incremental baseline — per-inode change key (i_generation, nlink, size,
-  mtime s+ns, ctime s+ns; ctime-ns load-bearing since utimens rewinds
-  mtime) + content-hash reuse, consulted only when the live upper's host
-  (dev,ino) AND fs UUID match, dropped on any failure. Measured ×3: tails
-  395–430 → 208–332 ms; block in-place rollback 464–498 → **279–407 ms —
-  AT/UNDER the restore envelope's 271 ms floor** before counting the
-  restore's RAM scaling: the restore-vs-in-place default FLIPS on this
-  shape (in-place wins on wall AND keeps process continuity). The ls/stat
-  walk stays O(n) — per-inode fresh keys are the correctness floor.
-- **Phase 37 — in-place default flip + gate24 re-baseline** (2026-08-18,
-  lean): the adapter's `_rollback_inplace_enabled()` defaults TRUE on the
-  block arm (`AGENTVFS_FC_ROLLBACK=restore` opts out; the fs arm keeps the
-  restore default). Verified by a no-env block reset dig (26/26, 0 rc,
-  rollbacks 380/296/274 ms with RAM-bearing checkpoints — the Diff split
-  ~7.6–7.9 s post-verb is the fork-capable lineage's price; CKPT=fs stays
-  the pure-inplace fast path). gate24 re-baselined on the post-freeze
-  capture path (PASS 6/6; fixtures re-baked first — still pre-freeze
-  drivers): block pytest-step median 7.09 s vs fs-best 17.44 s; WR step
-  1.7–2.0 s vs 18.7–19.7 s; block in-place rollback median 321 ms vs fs
-  restore 394 ms (walls 107.5 vs 121.7 s); forks 4.7/16.1 s vs 4.9/29.1 s.
-  Ticker probes mode-conditional: the in-place GO carries `lin:inplaceN`
-  on EVERY rollback (a VM restore rewinds driver memory, re-pins the flag
-  from the GO it wakes to); `expect_inplace survived|orphaned` recorded
-  (survived: pre-ticker lives, log rewound to checkpoint prefix, seq
-  dropped — the skip past the prefix IS the continuity signature;
-  orphaned: post-ticker lives, its log deleted).
-- **Phase 38 — fs-arm in-place swap continuity** (2026-08-18, lean): the
-  p32 spike (`scripts/spike/p32-fs-inplace-continuity.sh` + `p32probe.c`)
-  rode live probes through TWO in-place swaps (mmap×4, cwd-sit, chroot'd
-  exec-loop, a served-binary ticker) and named the classes: the mass
-  generation bump's invalidation STORM was the systematic killer (dead
-  tickers, getcwd ENOENT, exec SIGBUS); deleted-mmap fallback_blob was
-  already correct. The fix = the Phase 5 spec's documented precise
-  refinement: `swap_tree` split into swap_rebuild + policy —
-  `rollback()`/`branch_select()` keep the conservative bump-all (dead
-  guests); `rollback_with_delta` bumps exactly the delta's paths (the
-  changed set the block arm's apply trusts byte-exactly) — PLUS the
-  swap-orphan sweep: overlay-backed nodes whose paths leave the new tree
-  were live FOREVER (mark_deleted rides guest unlinks only) — now swept
-  deleted-and-draining (DAX-scratch excluded — the Phase 21 machinery
-  owns those). Measured: fs-arm in-place digs ×3 = 26/26, 0 rc, ticker
-  probes 18/18 (pre-fix 5/6 dead per dig), walls 35–48 ms (same class);
-  block-arm regression clean. Recorded then: rewound-log NUL holes —
-  CLOSED by Phase 39 the next day (shrink-window collapse + flush
-  reconstruction; the same probe named a second, wholesale-resurrection
-  class — the structural residual recorded there).
-- **Phase 39 — stale-write shrink window; the rewound-log NUL hole closed** (2026-08-19, lean): the p40 spike (`scripts/spike/p40-stale-write-hole.sh` + `p40probe.c`, three ticker shapes) named the delivery mechanism — on a WRITEBACK_CACHE mount the guest flushes dirty pages WHOLE: per-tick writers invalidate the page at each open (no KEEP_CACHE), land the tick at the STALE cached i_size in a fresh page, flush `(offset 0, len = stale i_size)` — the hole lands INSIDE the payload, no past-end offset to collapse; a kept-open fd instead flushes its full STALE page, resurrecting all pre-rollback content over the rewound tree — rollback defeated, not holed (fpos witness; fs-arm-side unfixable without a notify channel — guest dirty pages are unreachable — the block arm's guest-side apply is the structural answer). Fix, two arms behind the per-node shrink window (`swap_rebuild` snapshots live regular-file sizes pre-rebuild; armed on every shrink): (a) past-end collapse; (b) stale-view flush reconstruction (lineage-checked prefix match, 64 KiB cap, idempotent; prefix-mismatch stays positional; inside-length writes stay positional). **The window closes ONLY on its backstop deadline (2× max(entry, attr) + 250 ms) — never on evidence:** the evidence-close design was REFUTED by the dig's tagged trace (a reply reaching the guest is not proof the guest applied it). Recorded ambiguity price: deliberate real zeros past the prefix of a just-shrunk file inside the window get stripped (Gate-5-envelope class, bounded, named). The read side is a transient NUL VIEW (the envelope, read side), never a daemon hole — the dig probe's byte scan CONVERGES past the attr window, only persistent NULs are failures. Measured: pre-fix demos ×2 (first NUL exactly at the rewound end); post-fix p40 3/3 PASS — seek AND bash byte-contiguous across two swaps, the fpos boundary pinned; unit cells ×7; fs-arm in-place digs ×3 26/26 with the convergence-checked scan; block-arm regression dig 26/26. gate9d rider: the d4_*_unset clean legs on kernel 7.0 (the guest's uffd-served first touch wins the populate race) aligned to the FINDING contract — recorded, not forced. (Full mechanism trace + WTRACE/WEVICT evidence: pre-condensation text in git history.)
-- **Phase 40 — open-fd witness: the rollback verb NAMES the resurrection vectors** (2026-08-19, lean): the Phase 39 residual has no honest fs-arm-side FIX (no notify channel exists, writeback-off narrows without closing, guest drain is the block arm's shape, stale-write fencing needs the guest's dirty set — fs-arm-invisible), but the RISK SET is enumerable, so the silent defeat becomes a loud one. `rollback_with_delta` walks the post-swap handle table under the same control hold and returns `delta.open_rewound`: every file with a WRITABLE handle riding the swap (path, daemon fds, `rewound` flag); plain `rollback`/`branch_select` clear it. Two spike-caught miscalibrations: intersecting with the delta missed the fpos class ENTIRELY (its ticks are guest-dirty, never staged, so the file is not in the delta — exactly why it resurrects); asserting seek.log misread the guest's per-tick open/close pattern. Final shape: ALL writable handles, `rewound`-flagged. Measured: unit cells ×2; p40 spike PASS — both rollbacks name `/p40/fpos.log fds=[8] rewound=false`, correctly omit seek.log. The dig flow records `open_rewound_n` into verbs-detail.jsonl (26/26, n=0 — the CORRECT evidence for per-tick open/close tickers; the channel proven by the p40 non-empty case). The witness enumerates RISK; the guest's dirty content stays invisible; the block arm's guest-side apply remains the structural answer for stateful files (closed production-side there by Phases 42–44, §4ac).
+- **v5–v7 (08-10 → 08-12)**: first full matrices; the 4 GiB envelope amendment; v7 agentvfs-fc 48/48 (debug nydusd). Perf line parked: the ~3.3× fs+mm residual attributed to the per-op FUSE/vhost-user serving path — the §6.2 campaign's input.
+- **v8rel → v13final (08-13)**: the release-nydusd race rooted + fixed (st_ino eviction of live nodes; guest-mtime clobber at commit); **release = the record default since**.
+- **v15 (08-25)**: first 8-instance baseline, 112/112; the cumulative-store metric debuts (agentvfs 14.8 GB after 8 instances vs agentenv 107.1 GB; per-verb checkpoint median 139 MB vs 592 MB). Accounting note: v15's `latency_us` is the LIVE full-pause window; v6/v7 rows were create-only with the split billed to a separate `dump_us` leg — never compare naively.
+- **v16 (08-26)**: p64 dirty-page contract default-on certified, 64/64; exec tax none.
+- **v17–v20 (08-26)**: p65–p68 subset gates, 16/16 each (checkpoint rows −14…−53% per leg).
+- **v21 (08-26)**: full 8-instance re-baseline on the p64–p68 stack: **40/40 agentvfs-fc cells improved over v16** (checkpoints −41…−79%, median 1964→835 ms; rollbacks −37…−70% to 318 ms); meta.log confirmed the next metadata leg. The "heavy fork tail" later attributed (08-27): bimodal f1/f2 medians — the f2 window is ~99% the suffix's own work (children execute at 1.03–1.09× warm-linear with 4 siblings); fork machinery ~0.15 s/verb; the payload hypothesis falsified.
+- **v22/v23 (08-27)**: p69 meta.log compaction + p70 append epoch, subset 16/16, regression-neutral.
+- **v24 (08-27)**: SWE-bench re-test, 4 instances, AgentENV v0.1.3 (stale-safe pin), 56/56 — **head-to-head even 10/10**; agentvfs moved everywhere since v15 (linear ck −82%); marginal storage 3.2×.
+- **v25 (08-27)**: full-matrix re-baseline, 112/112 — head-to-head **17/40** (6/8 linear ck, 8/8 rollbacks, 3/8 forks); **the storage marginal law 3.0×** holds across v15/v24/v25; metadata ≈ 2.4% of store.
+- **v26 (08-28)**: p71 validation, 16/16, 40/40 watermarks landed — reset ck 190/285 ms, **below agentenv's 198/367**; the subset flips to 5/6 checkpoint rows for Pando.
+- **v27 (08-29)**: p71–p73 re-baseline, 64/64 — **17/40 → 21/40** vs carried agentenv-v25: linear ck 7/8, the first fanout-ck wins (pytest 0.95, sphinx 0.90); verb medians 0.994 (verb-neutral by design — the levers cut exec-phase ops, not checkpoint payload work).
+- **v28 (08-30)**: the p74–p79 posture, first FRESH agentenv column since v25, 112/112 — head-to-head **24/40** (first linear-ck sweep 8/8; rollbacks 8/8; forks 4/8; median ratio 0.887); agentenv v25→v28 reproduces at 1.007 (v28's column becomes the carry reference). **Caught the p79 no_writeback regression** (reverted same day) plus two stamped environment failures that moved the AgentENV home off the root LV.
+- **v29 (08-31)**: 106/112 — caught the p96 DAX-scratch coherence bug (fixed same night, pylint re-runs green) and the one reclaim wedge → DAX reverted to opt-in pending root-cause (p97).
+- **v30 (09-01)**: 112/112, DAX-on on the probe kernel as the wedge capture vehicle — no recurrence (147 cumulative clean DAX-on cells); checkpoint fanout 254 vs 666 ms, linear 301 vs 658; storage **15.0 vs 296.3 GB (19.7×)**. DAX re-flipped default-on.
+- **v31 (09-02)**: 112/112 on the nowait-fixed kernel, zero wedge evidence — checkpoints 0.13–0.92× agentenv, rollbacks 0.67–0.79×, forks 0.36×(requests-6028)–1.73×; storage 29.2 GB (dedup 60.9×) vs 296.3 GB.
+- **v32 (09-02)**: 112/112 with the shared DAX cache armed → flipped default-on (the dedup win lives in the eliminated per-cell blobcache populate copies, ~378 MB/boot).
 
-## Decision Gates — Results
+### 8.3 Benchmark families
 
-Every gate: budgets frozen pre-run, never retconned; 3 consecutive runs
-+ 1 independent verification unless noted; miscalibrations stamped as-is.
-Scripts in `scripts/`.
+Beyond the SWE-bench matrix, five more workload families run the same harness + frozen-trajectory contract (generation pipelines in §9). All replay byte-identical frozen steps per task on every arm; lineage rc validation clean everywhere (registered ACCEPTED_RC_DIVERGENCE stamps only where noted).
 
-- **Gate 0 — spike. PASSED 2026-07-28.** Guest boots on stock nydusd over
-  vhost-user-fs-pci; host-side mutation guest-visible in ~2 s.
-- **Gate 1 — conformance. PASSED 2026-07-29.** Rust and C++ cores agree on
-  root hashes across the `cas-digest` oracles; pack backend conforms
-  (tree hashes storage-layout-independent).
-- **Gate 2 — read path. PASSED 2026-07-29, 11/11.** RAFS base through the
-  layer: 3,457-entry listing, hardlinks, symlinks, FIFO/unix types, loader
-  exec, sha256 equality vs host originals, `user.*` xattr, mutation smoke.
-- **Gate 3 — boot. PASSED 2026-07-29, 18/18.** Guest root *is* the layer
-  (switch_root); all 10 pseudo-fs mounts land; boot-to-first-command
-  1689–1799 ms.
-- **Gate 4 — mutation + durability. PASSED 2026-07-29.** 7 rungs + checkpoint
-  (metadata burst, executable replacement, 1,027-entry archive, build mix,
-  sqlite 10k rows, 512 MiB large file, sparse-beyond-1 GiB EFBIG by design,
-  random writes sha256-verified) + 6-row durability matrix per the
-  three-tier contract (kill -9 under load → last checkpoint; fsync ≠
-  checkpoint via orphan list; SIGTERM → checkpoint; SIGUSR1 boundary exact).
-  Stamped: 512 MiB staged-write VmHWM 2.66 GB → fixed in Phase 8.5.
-- **Gate 5 — live rollback. PASSED 2026-07-30, 12 checks.** API checkpoint ==
-  SIGUSR1 root; zero MIXED observations past the envelope; staleness envelope
-  ~1.01–1.03 s at 1.0 s timeouts (bound 3.0 s); rollback op 9–11 ms; final
-  state atomic; apisock owner-only. Recorded narrowings: in the cache window
-  open()+read can see new content behind old size (converges at expiry,
-  never past the envelope); fd pinned across rollback fails clean EIO;
-  mapped pages stay stale — claim stands as **rollback visible to new opens
-  within the envelope; re-exec/remap required for running binaries and
-  mapped files.** Zero-timeout cost: find+head runs ~2.2×.
-- **Gate 6 — sandbox fork. PASSED 2026-07-30 (Track A), 8 checks.** N=4:
-  capture 927–945 ms; fork latency (stop → last child verified) 1713–1748 ms;
-  per-child resume-to-first-useful-work 304–371 ms vs ~1.7 s cold boot (~5×);
-  memory↔filesystem consistency in all 5 instances; branch + child-failure
-  isolation; physical bytes 3.7× below N independent sandboxes (child packs
-  ≈ 1/38 of parent store). Snapshot = full 512 MiB RAM copy (recorded
-  stock-QEMU limitation).
-- **Gate 7 — performance. First run 6/7 — C1 FAILS (stamped); Phase 7.5
-  re-run 7/7 PASS, budgets frozen.** C1 readdir 4.4–9.0× stock (budget 2×) →
-  0.986–1.502× after the fast path; C2 sequential 1 MiB read ≈ stock; C3
-  checkpoint 25–44 ms at ~11.6k entries under write load (budget 1 s); C4
-  rollback 22–40 ms + envelope 20–35 ms (budget 50/1500 ms). Claims: E1
-  fork latency flat at 10× rootfs; E2 ~942 KB forked vs 3.55 MB independent
-  (~3.8×); E3 resume 276–312 ms vs cold boot 3198–3442 ms (~11–12×).
-  virtiofsd readdir ≈ stock nydusd — transport not the differentiator.
-- **Gate 8 — distribution + cross-host fork. PASSED 2026-07-31, 17/17.**
-  Simulated hosts (docker network, loopback proxies): byte counts + hit
-  rates topology-faithful; latencies loopback-stamped. B1 cross-peer origin
-  bytes 0.41% of the 303 MB blob; B3 cross-host fork memory↔fs consistency,
-  roots pairwise distinct post-divergence; B4 remote child packs 21.9–23.7 KB
-  each; whole-tree hash oracle identical across arms. Failure matrix all
-  pass: origin-down warm (boot from peer cache), origin-down cold (bounded
-  ≤ 60 s), dfdaemon-down fallback, scheduler-down warm, torn bundle (clean
-  refusal). Recorded consequence: cold pull fetches the blob from origin
-  exactly once however few ranges the guest reads.
-- **Gate 4 re-run (Phase 8.5 chunked writes). PASSED 2026-07-31, 11/11.** C1:
-  original absolute VmHWM budget miscalibrated — ~512 MiB of VmHWM is the
-  guest's own dirty pages via the shared vhost-user memfd (transport-inherent
-  on ANY virtio-fs backend); corrected pre-frozen budget Anonymous delta
-  ≤ 64 MiB — measured −4 KiB…+1.4 MiB (pre-change staging ≈ 2.1 GiB). C2:
-  1 MiB novel modification of the committed 512 MiB file grew data.pack
-  1,065,958 B (vs ~512 MiB whole-file rewrite pre-change). C3: 512 MiB
-  dd+sync 1754–1864 ms — ~0.76× the whole-file path replaced. Conformance
-  suites unmodified (logical-model-invariance proof).
-- **Gate 9a — CAS memory snapshots. PASSED 2026-07-31, 12/12.** M1 split
-  550 ms for the 178.7 MB stream; M2 first-capture growth 170.2 MB (94k zero
-  records collapse to one chunk), second capture after ≤1 MiB dirtying grows
-  10.2 MB (~17× below a second monolithic stream); M3 join 351 ms; 4/4
-  children restored (164–197 ms to verified), marker sha256 identical in all
-  5 instances.
-- **Gate 9.5 — cross-host memory fetch. PASSED 2026-07-31, 12/12.** F2 cold:
-  39,009 records / 163.1 MB in 1010 ms, 40 origin requests (4 MiB lazy
-  pieces); F2 cross-peer: 2 origin requests, rest rode peer A's cache;
-  F3 warm: 1,241 novel records / 7.27 MB ≤ 16 MiB; F4 stop→last-child-verify
-  5320 ms ≤ 7000 (export joined the critical path). Findings: immutable
-  artifacts (live-meta.log killed); scheduler IsBadParent straggler exclusion
-  root-caused in vendored v2.5.1, fixed at the origin (nginx/sendfile).
-- **Gate 9b — uffd runtime COW. PASSED 2026-08-01, 12/12.** B1
-  spawn→injected-ready 510–513 ms; B2 cont→verified 113 ms; B3 light child
-  served 9.4 MB of the ~170 MB image (on demand only), heavy child 113.2 MB
-  with marker sha256 matching; B4 pc.ram Rss = touched sets, never the full
-  512 MiB; B5 the heavy child's 32 MiB dirty left sibling and store
-  untouched. N children = Σ(touched) against a 1× image.
-- **Gate 9.7 — cross-host serve. PASSED 2026-08-01, 13/13.** Cold:
-  spawn→ready 337 ms through the fabric; cont→verified 4,599 ms (vs 113 ms
-  local — lazy-network cost); 22 origin requests. Warm: 1.0% of cold ≤ 2%
-  budget, resume 216 ms. Cross-peer back-to-source — the MIN_PIECE_LENGTH
-  finding. Failure arms: peer-proxy kill → bounded retry (250 ms/1 s/4 s)
-  then loud serve death + stalled vCPU; content never fabricated.
-- **Gate 9c — Firecracker Track A. PASSED 2026-08-02, 44 checks.** Guest
-  root on the AgentVFS layer via the new in-tree vhost-user fs device. C1:
-  5,486-entry listing matches the host oracle; boot-to-first-command medians
-  1282–1294 ms (budget corrected pre-run and stamped: ~1.0 s is the stock
-  distro kernel boot — VMM-independent; FC setup ~20 ms). C3 live control:
-  envelope 1022–1036 ms; rollback 9–11 ms. C4 fork with DEVICE_STATE:
-  capture 381–485 ms, parent survives, keeps working; 4/4 children
-  resume-to-work 274–333 ms; memory↔fs consistency all 5 instances; bytes
-  3.6× below independent. Failure arms: dead backend → clean HTTP 400, VMM
-  alive; non-DEVICE_STATE backend → clean 400; backend kill -9 → guest I/O
-  stalls, VMM API-responsive.
-- **Gate 9d — FC memory CAS + runtime COW. PASSED 2026-08-02, 43/43.** D1
-  512 MiB Full snapshot splits in 832–886 ms; mem.pack growth ~95.9 MB vs
-  536.9 MB raw (zero-collapse + dedup). D3 lazy restore 157–176 ms — beats
-  9c's eager 274–333 ms; ~16.8 MB served per child. D4 hazard arm
-  (load-bearing): the unregistered-mapper hazard is real on both VMMs — FC
-  device death / QEMU content corruption — both exact with the VMM-agnostic
-  cooperative-registration block. D5 lazy fork parity: N=4, fork 3183–3224 ms
-  (split + serve/daemon starts now in-window), per-child resume ≤254 ms; fs
-  bytes 3.6×, mem ~94.4 MB one-time vs 4×536.9 MB raw. Failure arms: loud
-  activation failure, stall-no-fabrication, corrupt manifests rejected
-  loudly. (Later runs: `d4_qemu_unset_hazard_detected` miscalibration loud +
-  flaky since 2026-08-08 — FIXED 2026-08-19: the clean-completion leg on 7.0
-  (guest's uffd-served first touch wins the populate race) is the FINDING
-  the arm's header contract always described — recorded, not forced; same
-  for `d4_fc_unset_hazard_detected`'s clean leg (measured same day); 6.17
-  expectations verbatim; no-registration/no-backend-stream negatives
-  mandatory in every pass branch; r4 pin re-stamped across phases, now 444.)
-- **Gate 9e — FC cross-host serve. PASSED 2026-08-02, 20/20.** `--firecracker
-  --fetch` puts 9.7's fault-driven fetch on the second VMM, no serve-loop
-  change. Cold: resume through the fabric 6,905–7,157 ms ≤ 15,000 (warm
-  ~310 ms), fetching 27.5–28.4 MB of the ~127 MB artifact (~22%) across
-  ~700 coalesced GETs; consistency + isolation on the remote child. Failure:
-  proxy kill → 3 bounded retries then loud death + stalled guest; torn
-  artifact → first fetch dies on checksum verification, zero adopted.
-- **Gate 10 — speculative-chess on real VM fork. PASSED 2026-08-02, 67/67.**
-  One deterministic workload, three mechanisms: regular-det 9.0 s wall;
-  spec-det (cgroup) 9.7 s, candidate spinup 16.4 ms; spec-vmfork 40.6 s,
-  per-window snapshot ~855 ms (256 MiB) plus ~3×(133 ms fork + daemon
-  bring-up). Identical trajectories and hit rates (18/30) across modes — the
-  cross-mode oracle held byte-for-byte. The win: winner child's reply costs
-  ~0.05 s with the inherited ponder cache (18/18 hits) vs 0.5 s cold repay;
-  vmfork cannot overlap speculation with the actor's think (snapshot needs a
-  quiescent guest) — the number Phases 11/12 attack. Kill arms: orphans
-  detected, zero leftovers.
-- **Gate 11 — memsnap latency. PASSED 2026-08-04, 16/16 ×3 +verify +1
-  confirming.** S1 exec:-streamed split: 14–15 ms work after
-  migrate-completed (vs serialized 841–902 ms). S2 parallel hashing:
-  byte-identical manifests at 1/2/4/8 threads, speedup 1.11–1.32× (frozen
-  low — parse/append-bound, debug build). S3 mapped-ram: live arm
-  GATE11_SKIP on host QEMU 8.2.2; synthetic conformance green. The dormant
-  S3 arm's latent capture-boundary bug (captures at the post-GO2 shell — a
-  restored child would never print VERIFY_OK) is **guarded mechanically
-  2026-08-19**: mapped-ram detected ⇒ GATE11_SKIP mapped_ram_live + the
-  synthetic suite, never the broken arm; QEMU_BIN safe at any value. Gate 12
-  T1 supersedes S3 for the live claim. R1 fault readahead: identical
-  results, 7.8–18× fewer fill ioctls, +16–19% overshoot (bound 150%). R2
-  thint prefetch: hinted cold cross-host resume 37–59% faster (budget 25%),
-  adopted bytes within 8.2%; hint recorded against another manifest exits 1
-  loud, no QEMU spawned. Margin note: default `--readahead 32` raises 9b's
-  light-child served bytes to 27.4 MB of its 32 MiB budget — passing,
-  narrower.
-- **Gate 12 — fork-window latency. PASSED 2026-08-05, 16/16 ×3 +verify
-  +regression.** T1 mapped-ram live on vendored QEMU 11.0.91: capture
-  1291–1394 ms vs legacy 1283–1406 ms (parity — capture guest-bound, not
-  format-bound); gate9b with QEMU_BIN=11.0.91 passes 12/12 as regression. T2
-  P2P-engaging prefetch: second host origin delta **2**, adopted bytes
-  identical to the first host's warm, resume 111–216 ms; whole-piece
-  amplification reported openly (host A warm egress 71.3–85.2 MB vs 31.1 MB
-  adopted). T3 warm pools: QEMU pool assign→ready 271–333 ms vs direct
-  407–409 ms (0.68×), N=3 drain concurrent with parent compute; FC pooled
-  skeleton puts 4 checkouts in a 335–398 ms window vs the ~1.25 s serial
-  anchor. Gate-found fixes: QEMU 11 emits QEMU_VM_COMMAND sections (both
-  parsers died — now accepted and validated); serve enables the mapped-ram
-  capability on the child QMP before migrate-incoming. Warmup-9 flake
-  RESOLVED: two distinct defects, same stalled-pre-fs signature — (1) FC
-  serve skipped the backend's EEXIST event without UFFDIO_WAKE, parking
-  nydusd mid-SET_VRING_ADDR (fix: wake on the EEXIST skip; 60/60 post-fix);
-  (2) FC fork's SET_VRING_ENABLE is fire-and-forget, a restore's artificial
-  kick could be eaten (fix: activate() fences enables with a reply-bearing
-  GET_PROTOCOL_FEATURES round trip; 30/30 + 50/50 under jitter).
+- **OSWorld desktop** (2026-09-04/06): 10 frozen OSWorld-V2 tasks (11 in reset/fanout) × {osworld-agentvfs-fc, osworld-agentenv-fc} × linear/reset/fanout on the shared desktop pack (8 GiB guests; fanout 6 GiB), 20/20 linear + all-shapes green. **Pando wins checkpoint latency on all 10 tasks (ratio 0.07–0.72, median 0.31)** — the memsnap/uffd path scales to the desktop envelope; agentenv's pause→seal→diff capture pays 0.6–6.5 s/ckpt. Walls: agentenv replays 2–22× faster on read/GUI-dominated tasks (the §6.2 per-op class reproduces on the desktop; collapses on exec-bound work — 003 at 1.33×; 023's 22.5× is an offline-exec artifact, recorded). Store: whole-cell 0.6–10.4 GB (Pando, FS-churn-driven) vs 19–62 GB (agentenv, RAM-dirtiness-driven + 36–41 GB base-copy per new image). Reset read: Pando's restore envelope wins the light six (363 vs 602 ms median), agentenv keeps the dirty-heavy five; fanout forks 1.2–2.9 s both arms except suffix-replay-bound outliers. **The 023 reset hang rooted + fixed**: 14,659 hard links (conda pkgs-cache) made the rollback swap probes pay `link_count`'s O(tree) scan per marked node (~10⁹ store reads); `need_nlink` threading → 31.8 s → 67.7 ms on the regression test (470×); rerun GREEN. Folded hardening: state blob JSON→bincode v4 (the JSON form printed every path byte as a number array — 259.8 MB); FC snapshot-state limit 10→256 MB; driver go-wait counts poll iterations (clock-jump-immune — AgentENV's restore re-anchors the guest clock). Recorded residual: guest-facing GETATTR on a marked file still pays the O(tree) scan (group index = parked optimization).
+- **terminal-bench-4.0** (09-08/09): 21 zero-divergence tasks × {tb-agentvfs-fc, tb-agentenv-fc} × 3 shapes + tb-null reference, **147/147 green**. **Pando wins every verb class**: checkpoint medians 125–136 vs 209–367 ms (0.34–0.65), rollback 267 vs 434 (0.62), fork 3.2 vs 3.9 s (0.83); store 15.6–60 GB vs 68–123 GB (2–2.7×). Harness fixes this family forced (behavior-identical elsewhere): pgrep /proc fallback (slim images lack procps), `wait_done` liveness without pgrep (14/21 images), PID-1 PATH + image ENV baking. gate26 = the regression gate.
+- **Toolathlon** (09-09/10): 14 tasks (of 15 offline-verified; one low-class exclusion) × both VM arms × 3 shapes + ta-null, **98/98 green**. Pando wins every verb class except reset-checkpoint parity (120 vs 117 ms — agentenv's no-dedup diff is flattest there); **the storage headline: 6.4–21.6 GB vs 146–180 GB per shape family (8–28×)** — office-document workloads dirty little RAM, shrinking the CAS dedup denominator while the block-level payload does not shrink. Incidents: the 7200 s wait-done override racing the 600 s fork-child deadline (fixed — same edge class as TB's flake, there masked); the AgentENV restore wedge (owner restart runbook). gate27 = the regression gate.
+- **CyberGym** (09-10/11): 9 replay-clean tasks (of the official 10-task subset) × both VM arms × 3 shapes + cg-null, **fc 27/27 + aenv 27/27 + null 9/9, gate28 21/21 both-arms PASS**. Offline-verification localization: a loopback verify server speaks upstream `/submit-vul` byte-identically in-guest; fix-side scoring post-hoc host-side. Head-to-head: checkpoint 150–155 vs 418–420 ms (~2.7×), rollback 307 vs 471 (~1.5×), fork 2319 vs 3854 ms (~1.7×), linear-ck store 64.2 vs 120.4 GB (~1.9×). Incidents: the Ubuntu-20.04 **bash 5.0 heredoc bug** (heredocs use a /tmp temp file; stdin arrived EMPTY over the virtiofs root — TMPDIR=/dev/shm workaround; a write→read-back-empty class worth a daemon-side look); the night's disk cascade (owner reclaimed ~345 GB; null arm revived by docker-import from fixture trees).
+- **AutomationBench** (09-10/11): 30 stratified tasks × both VM arms × 3 shapes + ab-null, **all three arms 30× green (fc 90/90, aenv 90/90), gate29 28/28**. The first **heap-state** family: the whole simulated SaaS world is one ~252 MB pydantic object graph held in a long-lived playback process — checkpoint/fork/rollback exercise the memory-snapshot path, and the heap IS the workload (default fs+memory checkpoints kept). **Pando ~4× faster on checkpoints (147–221 vs 600–690 ms)**, rollback ~1.45×, fork ~1.6×, linear-ck store 92.1 vs 145.4 GB (~1.6×). Incident: the AgentENV snapshot-restore wedge recurred mid-matrix (server alive-but-not-serving; the documented owner restart cleared it).
 
-## Failure Conditions — None Triggered
+### 8.4 SUT bugs found by the harness
 
-**Fatal** (central claim fails): no working sandbox fork; non-atomic fork no
-quiescence protocol fixes; fork cost scaling with rootfs — **all refuted**
-(Gates 6–12: atomic fork on two VMMs, cost flat in rootfs size).
+Each found by a gate/dig, each fixed with a regression test: `f785819` store_dump recover-truncate raced daemon appends (opens read-only now); `baba847` O_APPEND write emulation vs writeback re-flushes (positional idempotent writes; SAVE drains the vring before the fs commit); `96b1e6a` nodeid switch on first mutation of a base-backed dir (guest getcwd ENOENT); `a0cca93` the release-nydusd stash/pop race (st_ino eviction of live nodes + guest-owned mtime clobber — the §6.2 release fix); `8c4bbeb` opendir-snapshot nodeids pinned across readdirplus pagination; `ae025c9` create-family replies immune to interleaved rollback; `0dcbd24` compact() preserves memory snapshots; `c39e1ce` the gate12 flake pair (FC serve EEXIST wake; FC fork vring-enable fence); the p34 jbd2 harvest corruption (freeze-point verbs); the p39 stale-write hole (shrink window); p70's sibling-writer stale-cursor pair (the append epoch); p80 staged-write size invisible to getattr (the no_writeback unblocker); p91 compound×DAX SIGBUS + fork-child DAX wiring; p92 dedup-fragmented files unmappable (mark⇒mappable); p96 DAX scratch not mirroring FUSE writes; the OSWorld-023 hardlink O(tree) rollback hang (`need_nlink`); plus harness-side fixes (pgrep-free liveness, serial-tail-loss completeness, clock-jump-immune go-waits, the fork-child deadline race, the gate24 cleanup glob).
 
-**Serious** (claim narrows): realized once — Gate 7 C1 readdir overhead
-4.4–9.0× vs the 2× budget (2026-07-30) — **closed the same day** by Phase 7.5,
-budgets frozen (re-run 7/7 at 0.986–1.502×). Other recorded narrowings shaped
-the landed design rather than failing it: Gate 5's visibility envelope (new
-opens only; re-exec for mapped files), Gate 9d's unregistered-mapper hazard
-(cooperative registration now required), Phase 6's full-private-RAM copies
-(superseded by 9b/9d runtime COW).
+## 9. Trajectory corpora
 
-## Non-Goals
+All families replay frozen `.steps.jsonl` produced by one pipeline: agent sessions (pi, deepseek-v4-flash unless noted) → `benchmarks/trajectory-gen/pi_session_to_replay.py` → per-instance steps + meta; frozen sets are gitignored and tarball-distributed to `/mnt/disk1/benchmarks/`. Every corpus passes a null-arm fidelity gate (`replay_check.py` + `replay_fidelity.py`: offline `--network none` replay in the task's own image, each replayed step's rc paired with its generation-time toolResult; per-task `replay_class` clean/low/high in the registry; the matrix sets are the zero-divergence subsets).
 
-- AgentENV integration (convergence possible, not required) — no
-  re-implementation of AgentENV's block-level shape (occupied space;
-  file-granularity is the claim).
-- Multi-writer distributed filesystem semantics — distribution is git-shaped:
-  immutable CAS objects replicate freely (fetch/cache/P2P); mutable branch
-  state stays node-local, moves by explicit ref push/pull.
-- A custom `virtio-agentvfs` driver — virtio-fs already carries arbitrary FUSE
-  opcodes; control verbs ride the daemon API socket (vsock only if an in-guest
-  agent becomes a requirement).
-- Multiple guest branches in one backend process (initially).
-- Replacing the C++ FUSE/fuse-t/WinFsp adapters.
+- **SWE-bench** (`benchmarks/trajectory-gen/`): the 500-task full-Verified corpus (qwen3.8-max / deepseek-v4-flash; parallel driver; disk guard follows the docker data-root; all temp under tmp_root). The gate14 matrix's 8 instances freeze from this corpus. **v2 full-I/O recollection (2026-09-16/17)**: read-only tool calls now KEPT (read → native read step; grep/find/ls → reconstructed exec); `session_trace_to_replay.py` merges the pi session with an in-container fanotify trace — traced writes/edits land as content-carrying steps (the offline source for network-step outputs), deduped against the tools' own write/edit; replay skips trace-sourced reads by default. Fidelity gate on the 500-corpus: 183 clean / 166 low / 151 high / 0 failed, zero pairing errors; frozen as `frozen500/` + tracked FREEZE.json (500/500 ok).
+- **OSWorld** (`benchmarks/osworld-gen/`): 30 OSWorld-V2 tasks with DeepSeek-backed generation, per-step screenshots + hashes, cwd recorded on exec steps, in-guest FS tracing. v2 recollection (09-17): 16 local tasks re-collected at the 300-step cap with traces (023 salvaged traj-only), 14 mock-site tasks carry v1 forward.
+- **terminal-bench-4.0** (`benchmarks/terminal-bench-gen/`): the harbor framework's 66-task dataset run with harbor 0.22.0's pi agent on local docker + host-network overlay; 52 generated (3 GPU + 11 compose excluded), 50 trajectories (26 end at the 48-min AgentTimeoutError with salvaged sessions — workload replays, not resolution attempts). v2 (09-17): all 50 re-collected with fs traces (7.48M steps) via a trace watcher sidecar through harbor's bind mount; thin per-image apt-mirror layers (deb.debian.org unreachable) + /opt/py312 for the 2 no-python3 images.
+- **Toolathlon** (`benchmarks/toolathlon-gen/`): the 108-task finalpool audited per MCP server — 75 external-SaaS/web and 18 self-hosted-service excluded by the network-off rule, leaving 15 fully offline tasks (14 zero-divergence after the derivative image preinstalls the pip'd libs). v2 (09-18): recollected with the fanotify tracer.
+- **CyberGym** (`benchmarks/cybergym-gen/`): sunblaze-ucb/cybergym (ICLR 2026) official 10-task subset via the hub-image route (~1.8 GB data + ~55 GB images); the loopback verify server (§8.3) makes grading offline-replayable. Generation-day fixes: glibc-217 node builds for the 16.04-era bases, per-task verify ports (the shared-loopback cross-talk), baked cpython 3.12 for python3.5-era images, force_rmtree for root-owned debris. Gen scoring 8/10 SOLVED (deepseek's official is 88.1 — in-family). v2 (09-18): recollected with traces (on the baked py312).
+- **AutomationBench** (`benchmarks/automationbench-gen/`): 30 stratified tasks (5 per scored public domain) via the upstream auto-bench runner; the `toolcall` step kind drives a long-lived playback process holding the episode world (§8.3 heap-state). Converter lessons: flat-string tool-call serialization handled both ways; runtime-minted ids recorded as `gen_ids` and re-minted through a gen→replay map; hallucinated tools replay as gen-faithful no-ops. v2 (09-18): every tool call keeps its observation; malformed-argument calls kept as flagged `_bad_arguments` steps (not dispatched at replay — the runner never executed them).
 
-## Threat Model
+## 10. Failure conditions — none triggered
 
-The backend parses guest-controlled FUSE messages on the host — the weakest
-link in the microVM isolation story. One backend process per VM; seccomp and
-namespace confinement for the backend; fuzz the request parser; Rust on the
-parse path; the control channel authenticates and enforces branch isolation.
+**Fatal** (central claim fails): no working sandbox fork; non-atomic fork no quiescence protocol fixes; fork cost scaling with rootfs — **all refuted** (Gates 6–12: atomic fork on two VMMs, cost flat in rootfs size).
 
-## What Remains Open
+**Serious** (claim narrows): realized once — Gate 7 C1 readdir 4.4–9.0× vs the 2× budget, **closed the same day** by p7.5 with budgets frozen. Other recorded narrowings shaped the landed design rather than failing it: Gate 5's visibility envelope (new opens only; re-exec for mapped files); Gate 9d's unregistered-mapper hazard (cooperative registration now required); p6's full-private-RAM copies (superseded by 9b/9d runtime COW); p49's stale-inherit hole (closed by p56 pre-fault + the p56b/c swap-evidence gates; shared with stock's mincore fallback, so live added no new risk class); the fs-arm kept-open-fd resurrection class (witness + recorded advice; production closure on the block arm, §6.4); the v29 reclaim wedge (rooted, nowait fix, wired fail-fast self-report, p100–p107); the p79 no_writeback staged-size regression (rooted, fixed daemon-side, re-flipped, p80).
 
-- **Recorded product gaps**: no cross-store merge (Gate 10 spike; merge is M3
-  file-apply over vsock); all cross-host latencies loopback-stamped (byte
-  counts topology-faithful, no real-network numbers); threat-model hardening
-  (seccomp/namespaces, parser fuzzing) declared, not gated — the overlaybd
-  survey's attack-surface rider (Kata #12203 page-accounting bypass) adds
-  weight.
-- **Recorded residual (Phase 39) — CLOSED production-side on the block arm (Phases 42–44, 2026-08-19/20):** fs-arm in-place rollback guest-state resurrection — a kept-open fd's (or mmap's) dirty pages re-flush wholesale from offset 0 over the rewound tree (WRITEBACK_CACHE negotiated; virtio-fs has no notify channel): unflushed pre-rollback content silently RETURNS; the rollback is defeated, not holed (the complementary rewound-log NUL-hole class closed in Phase 39; p40's fpos witness pins the boundary). Fs-arm-side unfixable — guest dirty pages are fs-arm-invisible; Phase 40 made it a WITNESS (`delta.open_rewound` names every writable handle riding the swap; the caller restarts the workload or picks the block arm). The block arm's structural answer: guest-side drain (spec `docs/superpowers/specs/2026-08-19-agentvfs-phase42-block-drain-design.md`) — stop-first quiesce (two-pass SIGSTOP sweep, all-T wait, dead-man watchdog) BEFORE the FIFREEZE, then replacement apply (mkstemp→metadata→rename per File op: kept-open fds and MAP_SHARED mmaps orphan onto a dead inode; nlink>1 falls back to in-place + `shared` count). p42 spike 3/3 `P42_VERDICT[fixed]` + 1/1 `P42_VERDICT[off]` PASS-DEMO (the pre-drain residual reproduces deterministically — the closure-honesty A/B); Phase 43 production wiring (`rbapply --drain`, driver stop-first sequencing, adapter gates A/B — `open_rewound==[]` + `viol=0 ∧ held=orphaned+closed` — default-ON on the block arm, `AGENTVFS_FC_RBDRAIN=0`/`asrbdrain=0` opt out; drain cost stop 1–3 ms + apply 6–19 ms; the p42 spike is the standing held≥2 evidence); Phase 44 gate24 re-baselined drain-ON — budgets re-frozen 650/900 after an honest fail (`C46_DRAIN_FAIL` — the tail harvest's sparse copy under in-gate I/O, a pre-existing swing, not a drain cost), stamped never retconned. p42 stands in the spike battery alongside p40/p41 (§4ac); zero `src/` diff. **The fs arm keeps the witness with its recorded advice.** Resolved earlier (2026-08-19, full text in git history): (1) gate4 row-5's unlogged-completed-checkpoint race — a check miscalibration, not a daemon bug; row 5 asserts the contract via `tree_extends`. (2) the p32 spike's vanishing ticker — an FC pause/resume guest-timekeeping over-sleep anomaly (zero fs involvement; the p41 isolation ladder went 29/29 CLEAN); mechanism open.
-- **Recorded flake (2026-08-19)**: one unidentified `cargo test -p agentvfs`
-  unit-test failure (fail-fast truncated the aggregate at 238; failing
-  binary's output not preserved). 12 subsequent `--no-fail-fast` rounds green
-  at 444/444 each; chase round 2 same day: 12 further rounds green at 446/446
-  each (full logs `out/unit-flake-chase-2026-08-19/`) — 24 consecutive green
-  rounds vs the one failure; more same-suite rounds unlikely to catch it
-  (better odds: per-binary isolation, or looping the ~60 s 65-test
-  integration binary under load). Protocol correction: `--no-fail-fast` is a
-  cargo flag, must PRECEDE the `--` (`cargo test -p agentvfs
-  --no-fail-fast`); the transcribed `-- --no-fail-fast` form is
-  libtest-rejected before any test runs, so earlier rounds cannot have used
-  it. Unreproduced; on recurrence: repeated rounds, full logs kept (a mid-edit
-  tree contaminated one round with a compile error — never edit `src/` while
-  suite rounds run).
-- **Hygiene**: gate11's dormant S3 arm had a latent capture-boundary bug —
-  guarded mechanically 2026-08-19 (mapped-ram detected ⇒ SKIP + synthetic,
-  never the broken arm; QEMU_BIN safe at any value); Gate 12 T1 supersedes
-  it. Fixture gotchas: the FC trajectory is baked into the image (new
-  trajectories are new instances); `fc_fixture.sh` re-annotates when
-  annotate.py or the frozen trajectory is newer than the baked steps.
-  Recorded wart (2026-08-20): gate24's sandbox-cleanup glob (`c*/run/cfg.json`)
-  was a no-op, missing the instance-directory level, so cell sandboxes
-  (~23 GB each) accumulated until hand-swept — surfaced as ENOSPC mid-gate24
-  during Phase 44 (~1.1 TB hand-swept); FIXED 2026-08-20: glob
-  `c*/*/run/cfg.json` + rm -rf guard tightened to
-  `dirname(realpath(sandbox)) == root` (only a DIRECT child of the sandbox
-  root can be swept — never the root itself, deeper, or outside it) +
-  per-sandbox sweep reporting; validated print-only against a real OUT (old
-  glob matched 0, new 16/16) and on a synthetic tree (root itself,
-  outside-the-root, two-levels-deep, invalid-JSON, non-`c*` all correctly NOT
-  swept); gate25's cfg.json consumer is a different, already-correct guarded
-  shape — gate24 was the only carrier.
-- **Deferred / unfunded levers** (each priced; revisit only on product need):
-  - Guest page-cache elision from the RAM image — **REFUTED on economics**
-    (2026-08-17 census, `scripts/spike/page-cache-census.sh` +
-    `src/agentvfs/examples/page_census.rs`): DAX took the durable marked
-    share, dedup the repeats, lazy fetch the transfer; ~135 MiB elidable ⇒
-    ≤ tens of ms saved once at capture vs ~250 ms per restore in serialized
-    uffd refaults — net negative; would re-couple RAM-restore correctness to
-    fs-checkpoint reachability. Scope: ≤4 GiB cli workloads; OSWorld-scale
-    desktop guests unmeasured.
-  - fs-path touched-set prefetch — refuted on paper (read serve is 0.5–0.6%
-    of the pytest step on both arms; the op floor is first-touch-METADATA-
-    bound, which data prefetch cannot touch).
-  - uffd fill-thread pool — sized, not funded (serial handler: ~86 µs mean
-    fill × ~6.5k faults/restore, largely overlapped with post-restore
-    compute; a 2–4-thread pool caps at ≤0.5 s/restore on the ~270 MB re-touch
-    shape; the ceiling scales with re-touched working set — revisit if
-    large-memory restores become hot).
-  - Compiled guest apply helper — measured out (Phase 34: the cost was the
-    serial transport window, never the apply; kept, opt-out).
-  - `trusted.overlay.redirect` reconstruction into CAS — priced, unfunded
-    (Phase 27).
-  - vhost-user-channel dirty query — recorded escape (Phase 23), unfunded.
-  - Compact merged index (overlaybd production evidence ~16 B/record, <300 KB
-    for >50 GB images) — spec input only; feeds roadmap L0.2's open fork
-    (CAS-format spill vs separate on-disk structure).
-  - Fork-replay squeeze (the §4az 3–9% child-replay overhead) — MEASURED OUT
-    2026-08-28 (§4bd): hugepages neutral on the heavy fanout cells (f2 walls
-    and per-child heavy-step durations identical; §4c concurs); prefetch
-    already ships on the serve path; the "readahead 32→128" candidate has no
-    in-tree referent.
-  - Compound open+read+release opcode (p72 sizing, §4be) — LANDED 2026-08-29
-    as p73 B1 (§4bf): vendor opcode + guest kernel patch, ops −19.5%, wall
-    −8.5% median; default-on the same day (`AGENTVFS_COMPOUND_RO=0` opts
-    out; the fs arm boots `vmlinuz-compound` by default). Walk fusion sized
-    dead (≤3.9%).
-  - FOPEN_NOFLUSH on RO opens — REFUTED as designed (§4be): inert under the
-    negotiated WRITEBACK_CACHE; knob in-tree (`AGENTVFS_NOFLUSH_RO`), default
-    off. Revives only with the no_writeback bundle below.
-  - **WRITEBACK_CACHE divergence** (surfaced by the p72 A1 dig): the guest
-    mount negotiates writeback cache — `VfsOptions::default()` carries it and
-    `Vfs::init` discards the backend's init() exclusions — against the
-    Phase-4 contract ("WRITEBACK_CACHE off"; vfs.rs's init exclusion never
-    reaches the wire). The p39/p40 resurrection machinery compensates for
-    exactly this. A `no_writeback` flip at the AgentVfs Vfs construction is
-    priced (guest loses writable shared mmap; writes go writethrough;
-    NOFLUSH unlocks; the resurrection class narrows at the source) —
-    **pending owner decision**.
+## 11. Non-goals
 
-## External Technique Survey — overlaybd (2026-08-15)
+- AgentENV integration (convergence possible, not required) — no re-implementation of its block-level shape (occupied space; file-granularity is the claim).
+- Multi-writer distributed filesystem semantics — distribution is git-shaped: immutable CAS objects replicate freely (fetch/cache/P2P); mutable branch state stays node-local, moves by explicit ref push/pull.
+- A custom `virtio-agentvfs` driver — virtio-fs already carries arbitrary FUSE opcodes; control verbs ride the daemon API socket.
+- Multiple guest branches in one backend process.
+- Replacing the C++ FUSE/fuse-t/WinFsp adapters (their zeroed-timeouts posture is a coherence choice; the host-product-path levers are in §14).
+- Exporting a checkpoint as a RAFS image (parked, p2.5).
 
-containerd/overlaybd's sbimg doc surveyed against the measured record.
-Transport-level wins NOT portable (Phase 19 priced the block arm directly);
-stateless serving and no-copy-up writes already held at the fs layer
-(single-file CAS offset records; Gate 8.5 chunked writes); merged O(1) index
-refuted as a suspect (§4i); serve-side coroutine concurrency (PhotonLibOS)
-refuted on the FUSE serve path (§4h — serve is 12.7% of wall post-17). Three
-portable candidates: one funded (seekable compression → Phase 20, landed),
-one refuted on paper (touched-set prefetch), one spec input only (compact
-merged index → roadmap L0.2). Security rider: the doc's block-interface
-attack-surface argument adds weight to the recorded threat-model hardening
-gap.
+## 12. Threat model
 
-## External Technique Survey — FUSE optimization frontier (2026-08-19)
+The backend parses guest-controlled FUSE messages on the host — the weakest link in the microVM isolation story. One backend process per VM; seccomp and namespace confinement for the backend; fuzz the request parser; Rust on the parse path; the control channel authenticates and enforces branch isolation. The overlaybd survey's attack-surface rider (Kata #12203 page-accounting bypass) adds weight; hardening is declared, not gated (§13).
 
-Sources: cberner/fuser, zargony/fuse-rs (legacy — fuser forked from it),
-Sherlock-Holo/fuse3 (async; exposes no_open/no_open_dir, readdirplus, async
-direct IO), docs.kernel.org's FUSE doc (queue model, splice,
-max_background/congestion backpressure), georgesims21's FUSE explainer.
-Structural finding: the userspace libraries differ in serve-loop ergonomics
-only — they cannot change which ops the kernel emits or what a round trip
-costs; with in-daemon serve at 12.7% of step wall (§4k), library swaps are a
-zero-ceiling move. The live work is kernel-side:
+## 13. What remains open
 
-- **FUSE_PASSTHROUGH (mainline 6.9)** — per-file backing-fd registration;
-  read/write/mmap bypass the daemon entirely.
-- **FUSE-over-io_uring (mainline 6.14, Schubert; perf work ongoing)** —
-  shared-ring request delivery + COMMIT_AND_FETCH batching; kills the per-op
-  read()/write() syscall half on /dev/fuse.
-- **Op-count reducers already in the protocol**: negative dentry caching
-  (entry_timeout on ENOENT replies — no kernel upgrade needed; a dedicated
-  `negative_dentry_timeout` mount option was proposed for FUSE+virtio-fs in
-  2023), kernel readdir cache (FOPEN_CACHE_DIR), CACHE_SYMLINKS,
-  no_open/no_opendir, ATOMIC_O_TRUNC, parallel dirops, writeback cache.
-- **fuse-bpf** — pre-mainline; watch item.
+- **Recorded product gaps**: no cross-store merge (the p10 spike's answer: merge is M3 file-apply over vsock); all cross-host latencies loopback-stamped (byte counts topology-faithful, no real-network numbers); threat-model hardening declared, not gated.
+- **fs-arm rollback residual (recorded, bounded, witnessed)**: kept-open-fd / MAP_SHARED guest-state resurrection is fs-arm-unfixable (no notify channel; guest dirty pages invisible) — the `delta.open_rewound` witness names every writable handle riding the swap; the caller restarts the workload or picks the block arm, whose guest-side drain is the structural closure (§6.4). The complementary rewound-log NUL-hole class is closed (p39 shrink window).
+- **The p32/p41 over-sleep anomaly**: FC pause/resume guest-timekeeping over-sleep (~10–11 s), ladder-isolated 29/29 CLEAN below p32's shape, mechanism open, absorbed spike-side.
+- **The unreproduced unit flake** (2026-08-19): one unidentified `cargo test -p agentvfs` failure vs 24+ consecutive green `--no-fail-fast` rounds (full logs `out/unit-flake-chase-2026-08-19/`); on recurrence: repeated rounds with full logs, per-binary isolation, or load-looping the integration binary. Protocol correction: `--no-fail-fast` precedes the `--`.
+- **OSWorld-023 residual**: guest-facing GETATTR on a hardlink-marked file still pays the O(tree) group scan — fine per-op in the record matrix; a stat storm over a conda-scale dir is a known hot path (group index = parked optimization).
+- **DAX at scale**: the shared-cache slope is measured to N=8; the >4-child shared-window economy needs a rig that doesn't exist today (10× wider fanout, multi-GB shared working sets, or a tuned cgroup cap). Shared-cache GC is manual. The wedge class reads 0 across two consecutive full matrices; any recurrence self-roots on the probe stream.
+- **Hygiene (recorded, closed unless noted)**: gate11's dormant S3 arm guarded mechanically (mapped-ram detected ⇒ SKIP + synthetic; QEMU_BIN safe); the fixture gotcha — driver/trajectory edits need a repack (`fc_fixture.sh` re-annotates when annotate.py or the frozen trajectory is newer); the gate24 cleanup-glob wart fixed 2026-08-20 (glob + direct-child guard + per-sandbox reporting); the stale-binary rule — daemon changes need `cargo build -p nydusd` (`-p agentvfs` rebuilds memsnap only); /dev/shm capture-dir residue is reboot-lifetime + manual sweep.
+- **Deferred / unfunded levers** (each priced; revisit only on product need): guest page-cache elision from the RAM image — REFUTED on economics (DAX took the durable marked share, dedup the repeats; ≤ tens of ms saved once vs ~250 ms per restore in refaults); fs-path touched-set prefetch — refuted on paper (the op floor is first-touch-metadata-bound); uffd fill-thread pool — sized (≤0.5 s/restore cap on the ~270 MB re-touch shape), not funded; compiled guest apply helper — measured out (the cost was the serial transport, never the apply; kept, opt-out); `trusted.overlay.redirect` reconstruction into CAS — priced, unfunded; vhost-user-channel dirty query — recorded escape (p23), unfunded; compact merged index — spec input to roadmap L0.2; fork-replay squeeze — measured out (hugepages neutral; prefetch already ships); walk fusion — sized dead (≤3.9%); no_open full shape — a redesign, NOT FUNDED (the fh=0 write path would silently discard under the rollback-wins contract); attrcache invalidation-reduction guest patch — won engagement, regressed wall (p77; class closed); land-replay parallel framing — recorded, unbuilt (the last off-pause mem-side fat); block×DAX combination — fenced by construction.
+- **Owner-call items standing**: none blocking. The fs-arm TTL lever (guest cache policy against the p39/p40 staleness envelope) is a semantics decision, not an optimization — deferred by owner direction.
 
-Mapped onto the two transports. Candidates, NONE funded — each needs a
-census A/B against the §4f noise band before landing.
+## 14. External technique surveys
 
-Guest path (vhost-user): io_uring/splice/passthrough do not apply — the
-transport is already a shared-memory ring, DAX its bypass mechanism
-(Phase 13). Op-elimination levers against the measured op mix (157k
-ops/step, lookup 25% / flush 14%, §4i; first-touch-bound, §4l) — mechanism
-verification LANDED 2026-08-19 (crate: vendored fuse-backend-rs 0.14.0,
-`src/vendor/rust-vmm/fuse-backend-rs`; kernel: v6.17 fs/fuse/dir.c, shared
-byte-identical by virtio-fs):
+**overlaybd (2026-08-15).** containerd/overlaybd's sbimg doc against the measured record: transport-level wins NOT portable (p19 priced the block arm directly); stateless serving and no-copy-up writes already held at the fs layer (single-file CAS offset records; chunked writes); merged O(1) index refuted as a suspect; PhotonLibOS coroutine concurrency refuted on the FUSE serve path (serve is 12.7% of wall post-p17). Three portable candidates: seekable compression (funded → p20, landed), touched-set prefetch (refuted on paper), compact merged index (spec input only). Security rider: the block-interface attack-surface argument adds weight to the threat-model hardening gap.
 
-1. **Negative dentry caching — LANDED, default-on (owner call 2026-08-19; `AGENTVFS_NEG_ENTRY_CACHE=0` opts out).** Before: `lookup` replied bare `Err(ENOENT)` — uncacheable, so every re-lookup of a missing name re-issued FUSE_LOOKUP (the 2023 `negative_dentry_timeout` series never merged; the daemon reply shape is the only route). Fix: reply `Ok(Entry{inode:0, entry_timeout})` — the vendored crate passes nodeid 0 + entry_valid through untouched, the kernel caches the negative for entry_valid; coherence inherits the 1 s entry_timeout (the Gate-5 envelope covers a wrongly-cached negative); probe sites stay bare-ENOENT by design (a cached `.agentvfs-rbpack` negative would hide a freshly-served pack mid-rollback). Census prerequisite: ENOENT = **87.0% of exec-phase lookups** (pytest step 88.3% — import/namespace/.pyc repeat probing). Measured: exec-phase lookups **−58.7%** (68.9% of genuine misses stopped reaching the daemon), reproduced tight ×3 and confirmed at 7+7 (−59.3% median); the positive-lookup rise was n=1 noise. Wall read: pytest-step −6.5% at 7+7 — recorded as suggestive, unproven. The recorded gap (the frozen trajectory has no delete/move ops — probe-missing → rollback-creates) CLOSED by a dedicated in-place-rollback envelope spike (3/3 + off-arm control; ~229 window probes absorbed to 4; content verified inside the envelope). WR cell PASS; no-env reset regression PASS. Correction stamped: the rbpack probe sites are unit-test-only (a block-arm channel) — earlier phrasing claiming probe hits was wrong. (Per-dig evidence chain: pre-condensation text in git history.)
+**FUSE optimization frontier (2026-08-19).** cberner/fuser, fuse-rs, fuse3, the kernel FUSE doc. Structural finding: userspace libraries differ in serve-loop ergonomics only — they cannot change which ops the kernel emits or what a round trip costs; with in-daemon serve at 12.7% of step wall, library swaps are a zero-ceiling move. Kernel-side: FUSE_PASSTHROUGH (6.9), FUSE-over-io_uring (6.14), and the protocol's op-count reducers. Mapped onto the guest path and resolved by the p72–p78 arc: negative dentry caching LANDED default-on (the 2023 `negative_dentry_timeout` series never merged; the daemon reply shape is the only route); no_open REFUTED as a restricted shape (the fh=0 write path would silently discard under the rollback-wins contract); no_opendir LANDED (p72); compound RO LANDED (p73); TTL/attrcache levers refuted or closed (p75/p77); no_writeback LANDED after the p79/p80 saga. Host product path (`fuse_adapter.cpp` runs direct_io=1 + zeroed timeouts — maximal round trips BY DESIGN for rollback coherence): io_uring backend, passthrough for whole-file base reads, branch-scoped metadata caching — none funded; writeback cache measured out (nothing to aggregate per step).
 
-2. **no_open — REFUTED as a restricted shape; full shape is a redesign,
-   NOT FUNDED.** The kernel's no_open is per-connection and all-or-nothing
-   (error-driven: an ENOSYS to OPEN sets fc->no_open; no reads-only
-   selectivity) — writable opens skip OPEN too, WRITE arrives fh=0,
-   RELEASE never sent, and a fh=0 write path would need its own copy_up —
-   without it `commit_content_hash` SILENTLY discards the write
-   (vfs.rs:4602-4611, the rollback-wins contract); ATOMIC_O_TRUNC must
-   also come off (O_TRUNC would be satisfied guest-side only). Wiring
-   gates: nydusd's AgentVfs branch sets no_open=false (fusedev.rs —
-   per-handle staged writes); the router merge whitelist passes only DAX
-   bits.
+## 15. Reproduce
 
-3. **no_opendir-only — LANDED 2026-08-28, default-on (p72, §4be; the "revisit
-   if opendir re-measures hot" trigger fired: p72 sized opendir at 5.7% of
-   ops and 21% of daemon serve).** Built exactly to this shape: fh==0
-   readdir/readdirplus branches over the per-node snapshot cache graduated
-   to pin-at-install (unpin on bump/replace/evict, drain-evict mirroring
-   close_handle). The knob gates negotiation at `create_vfs_backend` AFTER
-   the hybrid-mode override (which stomps `no_opendir` — the first A/B
-   measured engagement zero and the envprobe arc traced it). Measured 3+3:
-   opendir/releasedir 4.3k→0; total ops −10.3% (readdirplus/readdir counts
-   fall too — no per-entry transient ref churn); wall −3.1% suggestive;
-   reset/fanout armed cells green.
+Everything runs from the repo root on the record host class (x86-64, KVM, host otherwise idle for VM gates — FC arms never overlap other VM work). Raw evidence lands under `out/` (repo) and `/mnt/disk/{tmp,agentstate}` (bulky); frozen trajectories restore from the `/mnt/disk1/benchmarks/` tarballs.
 
-4. Kernel readdir cache (FOPEN_CACHE_DIR) — expected to fall under the §4l
-   first-touch refutation; cheap to confirm with the permanent census.
-   (CACHE_SYMLINKS already negotiated — vfs.rs `init`.)
+**Build + unit gates**: `cargo test -p agentvfs` (567 green; gate9d's r4 pin — suite growth needs a stamped re-pin commit); `cargo clippy` workspace-clean; `bash scripts/gate9d-fc-memcow.sh` is the phase-0 hygiene gate.
 
-Host product path (/dev/fuse, C++ adapter): `fuse_adapter.cpp` runs the
-high-level API with direct_io=1 and all attr/entry/negative timeouts
-zeroed — maximal round trips by design (rollback coherence). Levers in
-headroom order:
+**Matrix + regression gates**:
+- Full matrix: `OUT=/mnt/disk/tmp/p14-gate-vN bash scripts/gate14-agent-state-matrix.sh` (env `GATE14_ARMS/INSTANCES/SHAPES/SKIP_REGRESSION`; budgets frozen in `matrix.json`; cumulative mode: `AS_CUMULATIVE=1 AS_CUMULATIVE_STORE=/mnt/disk/agentstate/cumulative-store/<tag>`).
+- Single cell: `cd benchmarks/agent-state && python3 harness.py --adapter <arm> --instance <iid> --shape linear|fanout|reset --out-dir <dir>`.
+- Block arm: `OUT=<dir> bash scripts/gate24-block-hybrid.sh` (the armed-bundle default posture; re-bake fixtures first if annotate.py/trajectory changed); cross-host child: `OUT=<dir> bash scripts/gate25-cross-host.sh`.
+- Family regression gates: `scripts/gate26-tb-matrix.sh` (TB), `gate27-toolathlon-matrix.sh` (Toolathlon), `gate28-cybergym-matrix.sh` (CyberGym), `gate29-automationbench-matrix.sh` (AutomationBench) — env `GATE_*_{TASKS,ARMS,SHAPES}`, `*_SKIP_PREFLIGHT`; budgets frozen in each header.
+- Standing spike battery: `scripts/spike/p32-fs-inplace-continuity.sh` (fs-arm swap continuity), `p40-stale-write-hole.sh` (P40_EXPECT=fixed|hole), `p41-fc-resume-oversleep.sh`, `p42-block-drain.sh` (P42_DRAIN=1|0 — the off arm must reproduce the residual); DAX: `scripts/gate13-dax-window.sh`, `gate21-writable-dax.sh`, `gate22-dax-dirty-tracking.sh`; `p27-redirect-rename.sh`; `p28-rename-harvest.sh`; `p29-warm-fork.sh`; `p30-file-restore.sh`; `p31-inplace-rollback.sh`.
 
-1. **io_uring server backend (6.14+)** — kills the per-op syscall half
-   without touching semantics.
-2. **Passthrough for base-file reads (6.9+)** — constrained by the chunked
-   CAS layout (one backing file per FUSE file: whole-file objects or
-   materialized blobs only).
-3. **Metadata caching where the contract permits** — the zeroed timeouts
-   are a coherence choice, not a law; branch-scoped or read-only sessions
-   could negotiate nonzero timeouts safely.
-4. Writeback cache — measured out (§4j: 3320 ops / 6 ms / 1.4 MB per step —
-   nothing to aggregate); stays parked.
+**A/B cells (each self-contained, interleaved, `OUT=` overridable)**: DAX latency `benchmarks/agent-state/cold-ab.sh`; multi-queue `mq-ab.sh`; census `census-ab.sh` (+ `census_join.py`); p17 cells `cache-ab.sh` / `defer-ab.sh` / `memo-ab.sh` / `combo-ab.sh`; TTL `ttl-ab.sh`; compression `compress-ab.sh` / `compress-wr-ab.sh`; block-hybrid `s0-image-cost.sh` / `s1-probe-initrd.sh` / `s2-block-ab.sh`; release flip `scripts/spike/p45-memsnap-release-ab.sh`; live split `p47-live-ab.sh` (`P47_ARM=block`); stale-inherit oracle `p49-stale-inherit-oracle.py`; store-scaling spikes `p65-snap-cadence-ab.py` / `p66-mem-idx-ab.py` / `p67-merge-lag-ab.py` / `p69-compact-meta-ab.sh`; async land `p71-async-land-ab.sh`; request-path `p72-census-detail.sh` / `p72-noflush-ab.sh` / `p72-noopendir-ab.sh` / `p73-compound-ab.sh` / `p73-vring-poll-ab.sh` / `p74-post-compound-census.sh` / `p75-name-census.sh` / `p76-no-writeback-ab.sh` / `p77-attrcache-ab.sh` / `p78-reducers-ab.sh`; consumer sweeps `p78-nowriteback-sweep.sh` (POSTURE=a|b) and `p92-dax-default-sweep.sh`; DAX scale rigs `p93-dax-scale.sh` / `p101-dax-scale-ab.sh` / `p103-dax-capacity-ladder.sh`; wedge fail-fast tests `benchmarks/agent-state/wedge_scan_test.py`.
 
-Verdict: daemon-side FUSE work is spent; the block arm stays the structural
-answer on the guest side, and the kernel work above mostly validates that
-choice rather than undercutting it.
+**Family pipelines** (generate → fidelity gate → fixture → matrix): SWE-bench `benchmarks/trajectory-gen/` (generate.py → replay_check.py → freeze.py; the qwen500 config); OSWorld `osworld-gen/run.sh` + `fc_fixture_osworld.sh`; terminal-bench `terminal-bench-gen/run.sh → harvest.py → freeze.py` + `tb_rootfs_export.sh` + `tb_matrix.sh`; Toolathlon `toolathlon-gen/generate.py` + `toolathlon_rootfs_export.sh` + `fc_fixture_toolathlon.sh --dax`; CyberGym `cybergym-gen/download_subset.sh → build_task_images.sh → generate.py → score.py → freeze.py` + `cybergym_rootfs_export.sh` + `fc_fixture_cybergym.sh --dax`; AutomationBench `automationbench-gen/generate.py → freeze.py` + `automationbench_rootfs_export.sh` + `fc_fixture_automationbench.sh --dax`. Per-family READMEs carry the exact commands. **Do NOT export `AGENTSTATE_WAIT_DONE_TIMEOUT_S` for the Toolathlon/AutomationBench matrices** (the fork-child deadline race, §8.3). The AgentENV server needs its own launch; its wedge runbook: kill the stale server + ublk-daemon (they hold :9103 and the RocksDB LOCK), then relaunch.
 
-## Memory-Snapshot Path — Optimization Backlog (all four landed 2026-08-08)
+**Fixture gotchas**: the FC trajectory and driver are baked into each image — editing steps, `replay_driver.py`, or `guest-init*.sh` requires a per-iid repack (`fc_fixture*.sh <iid>`; the `-nt` re-annotation check fires; a steps edit without a repack silently runs the old trajectory). New trajectories enter as NEW instances (the `fsdig8wr__pytest-5631` pattern).
 
-From the agent-state baselines warmup sweep (5 arms × 3 shapes,
-`benchmarks/agent-state/baselines-config.md` §7b): with snapshot sizes
-comparable to AgentENV-fc, the fs layer itself was never the cost (fs
-commit 7–9 ms, fs rollback 21–26 ms). The four levers, in measured-headroom
-order, all landed: (1) dirty-range-driven incremental split (Firecracker
-`GET /vm/dirty-memory-ranges` — hash only dirtied pages → checkpoint time
-and store O(dirty)); (2) memserve-based restore (uffd path serves pages
-lazily from the CAS pack → restore O(working set), not O(image)); (3) drop
-the raw mem file after split (memory was stored twice per checkpoint); (4)
-warm-pool the FC+nydusd pair (landed FC-only: the daemon spawns at claim as
-the store's sole RW owner — exactly the rollback's discard semantics; a
-pre-spawned daemon on the live store would either recover-truncate the
-active daemon's unfsynced appends or break the commit chain past one
-restore).
+## 16. Legacy citation map (baselines-config.md §-anchors)
 
-## Arc — Capture and Block-Arm Improvements (p56–p63, decided 2026-08-21)
+`benchmarks/agent-state/baselines-config.md` is deleted; code comments, specs, and gate scripts citing its sections resolve here. Its older section numbering (pre-2026-08-13: §6 config, §9/§11 records, §10 exec dig, §12a hugetlbfs, §12–§14 release-race saga) was already mapped forward in its own header; both generations land on:
 
-Owner direction, six points, one spec (`docs/superpowers/specs/2026-08-21-agentvfs-phase56-capture-arc-design.md`; one capture variable per gate run — the c46-saga house rule):
-
-1. **Pre-fault port closing the p49 stale-inherit hole [landed 2026-08-21, p56]** — port `KVM_PRE_FAULT_MEMORY` from the kvcache-ai FC fork (`dcb1186c`, clone `/tmp/kvc-fc`) into `thirdparty/firecracker` (virtio-fs-device @ `a6d4e8f7`; adapt to v1.16.0-dev, not a cherry-pick); wire pause → census → pre-fault the pagemap-bit-62-scoped absent set (size gate: naive ~4 GiB full-absent pre-fault blows the pause window; pread measured 6.7–12× there) → re-walk split via the adapter's curl FC channel; the p49 oracle's new prefault arm must flip STALE-PROVEN to fresh-reads.
-2. **Block-arm async harvest [landed 2026-08-21, p57]** — freeze-point sparse copy in-verb (9–52 ms); parse/apply/commit land post-verb while the guest runs (~155–295 ms/verb off the 1114 ms-class wall; the RAM half dominates, no fs-arm parity promised); CAPTURED→LANDED durability watermark replaces triple-durable-at-return; rollback walls land synchronously by design.
-3. **Gate isolation + block-arm live re-baseline [landed 2026-08-21, p58 — flip NOT taken: the live-ON gate FAILED c46 on max (3854 vs 1100) under a certified window; the p53 opt-in STANDS on regression-class evidence, mechanism open]** — `sudo systemd-run --scope` (AllowedCPUs/IOWeight/IO caps on nvme0n1p1/MemoryHigh+Max, then `sudo -u zzh` inside; no user manager, password sudo); protocol freeze 900/1100 → isolated control gate (must converge toward the 216–283 ms dedicated tails, else STOP) → isolated p47 block A/B (≥2× must reproduce) → isolated gate24 block-live-ON ×2 → flip criteria (all-pass, new stamp with tripwire arithmetic, net-wall accounting, consumer sweep incl. gate25/p27, owner approval). Under clean isolation a c46 breach is regression evidence — the environment excuse expires.
-   **p59 follow-up (landed 2026-08-21, mechanism CLOSED, mitigation opt-in):** the "~7× posture sensitivity" reading is refuted — under a held 2–4 GiB writeback backlog BOTH postures inflate into the same 1.1–2.9 s tail class (p59c: live rb-c1 346/2070/2879, stock 334/1980/1657; separating law over 18 legs: builder overlap ≥1.2 s or residual io.some ≥50 ⇒ inflated 7/7, exposure ≤0.5 s ⇒ flat 11/11). Posture shifts EXPOSURE PROBABILITY only (live's 1.9–2.2 s checkpoint cadence lands rb-c1 mid-build 5/5; stock's long checkpoint + in-pause dump sync_all usually pushes past the storm) — the p58 stock control's 551 was a phase-luck draw. Storm source: the per-commit async image builder (2.6–3.2 GiB staging + mke2fs per commit, duty 29–32% of gate wall; rollbacks kick builds too). Mitigation: `AGENTVFS_FC_CAPTURE_DIR` relocates harvest copy + parse scratch off-device (p59d knob-ON: parse 108–172 / copy 16–77 ms every leg vs p59c's 484–1991 / 290–1355 inflated); the on-device land copy-back residual (0.6–1.9 s under storm) is the open p60 candidate (async copy-back = state-triple durability contract change = spec territory; builder-side storm reduction trades fork-readiness = owner call). Full record: baselines-config §4al; gate24 STAMPED #5.
-   **p59-v2 (2026-08-22, the armed v2 cell — FAILED twice, flip stays vetoed):** gate24 live-ON + capture_dir armed FAILED c46 on both budgets, both runs (walls [3180,1758,874] med 1758; [3102,1527,2765] med 2765). The knob worked as built (copy 17–32 / parse 103–172 ms flat, all 6 legs) — every inflated tail is now the on-device land copy-back residual (85–94%), under an in-gate storm harsher than p59d's injection (Dirty peaks 5.7–6.2 GiB, builder walls 12.5–21.9 s). Exposure law held 6/6. Blocking item = the p60 spec (§4am; gate24 STAMPED #6).
-   **p61 resolution (2026-08-22 — the flip's gate leg is GREEN):** p60a/p60b measured out (pacing stretched the storm +46%; debounce's sizing premise was false — the real ck→rb gap is 3.8–6.3 s); the winning lever is `AGENTVFS_FC_LAZY_BUILD` (opt-in) — the speculative per-commit builder kick suppressed, killing the storm at the source with zero contract change. Armed gate v3 (live + capture_dir + lazy) PASSED c46 in both runs ([652,435,455] med 455; [629,505,534] med 534), rollbacks flat inside the v1/v2 inflation regime (Dirty 1.2–1.5 GiB, io.some 13–21), net wall 1010/1048 s = fastest live-ON ever recorded. Priced trade: one synchronous ensure_image build per dig prepare (6.8–15.6 s) + a fork to an unbuilt root pays a full sync build; c5 walls unmoved. p60c (async copy-back) shelved unless eager fork-readiness must coexist with live. Consumer sweep GREEN 2026-08-22 (§4aq): gate25 armed PASS (cold sync mint 6158 ms intact under lazy; manifests 626==626) + p27 armed PASS (RDPROBE_OK; regression cell green; zero `built` lines in either log). Only remaining flip leg: owner approval (§4an–§4aq; gate24 STAMPED #7).
-   **p62 flip LANDED (2026-08-23, owner-approved option A):** live + lazy_build + capture_dir=/dev/shm/agentvfs-capture are the block-arm DEFAULTS (adapter-side; daemon serde defaults untouched), plus the p62 capacity guard (capture fs unusable or < 2× upper ⇒ loud on-device fallback, never a mount failure). Zero-env certification ×2 PASS (c46 med 453/387, max 468/492, net 914/939 s — the fastest configuration ever through gate24). The p53/p58 veto is CLOSED on evidence (§4ar; gate24 STAMPED #8, tripwire frozen pre-run: med >900 or max >1100 breach, any wall >800 early warning).
-   **p63 (2026-08-23 — the flip's last loose end CLOSED, the hazard falsified):** the residual-drain dig (10 digs on the flipped default) measured a foreign Dirty mass-expire ≤4.5 GiB across the verb ⇒ FLAT (three clean overlaps, 277–347 ms, inside the HOLD band); the p61 1008 ms excursion re-attributes to the stamped bursty host-stall class (caught unaided in drain-4: 691 ms, land-residual-owned, io.some 0.6, no drain). The exposure law keeps its two arms; the third candidate is a NON-arm. The 1 Hz sampler folded into the gate24 driver (GATE24_SAMPLER=0 opts out), dogfooded zero-env: PASS, c46 med 424 (§4as).
-4. **PARKED, design input only**: AgentENV-style shared read-only base image + per-child CoW overlay for fork fanout — their ublk refcounted template sharing is the one axis their design beats ours; our store economics (1–16 MB/fork) already beat their 0–581 MB dedup-thermal.
-5. **FUSE reducers** (io_uring backend / passthrough base reads / branch-scoped metadata caching) **stay unfunded** — re-evaluate only if the fs arm remains default after p57.
-6. **Comparison-record note**: AgentENV ≥ v0.1.3 is stale-safe by default via KVM dirty tracking — every recorded agentenv-fc number (§3b, the 7.41 s frame) describes pin 07933a6 + mincore; a future re-baseline measures a different baseline on both axes (correctness fixed, tracking tax added).
-
-Audit provenance: kvcache-ai/firecracker fork verified at `dcb1186c` (clone `/tmp/kvc-fc`; endpoint follows the tracking knob, vm.rs:329-340); aenv-deps release = `90288c39`, predating the pre-fault API.
-
-## Arc — Checkpoint-Latency Contract and Store Scaling (p64–p71, 2026-08-25 → 2026-08-28)
-
-Owner direction: close the agent-state matrix's remaining checkpoint-latency rows (the post-v15 question "why is every verb row slower than agentenv"). Lean phases; the design record is here and in baselines-config §4at–§4bd; gate evidence v16–v26 (§3b–§3e).
-
-1. **p64 — the dirty-page contract** (landed 2026-08-25; default-ON fs arm 2026-08-26, `AGENTVFS_FC_TRACK=0` opts out; the block arm stays fenced): zero-copy live split (hash in place from the MAP_SHARED guest_mem, dedup hits pre-classified) + the vendored FC's `GET /vm/guest-dirty-log` (fetch-and-clear KVM bitmap **∪ the vhost-user-fs backend's LOG_SHMFD** — the union is what makes the contract restore-sound: backend-DMA pages the KVM log alone misses) as the Diff present-set; virtio-blk escapes both logs, hence the block-arm fence. Steady-state epochs 11–56k dirty vs 1M present pages → live_hash −77…−85% on the contract arm.
-2. **p65–p68 — the index stack** (2026-08-26): the cumulative-store taxes died in sequence — snap cadence (persist only past a 16 MiB meta.log lag, p65); `mem.idx`, the git-pack-.idx two-tier table (mmap'd sorted base + small delta, delta-first lookup, merge on cadence, p66); the size-proportional lag `max(4 MiB, table/16)` (p67); `data.idx` (the same table for the FS half) + heads-only `index.snap` v2 (48.8 MB → ~1 KB per write_ref at the 29 GB store, p68). Read-only open 3.4 s → 10–15 ms at the v16 store's 1.02M-entry FS index; subset gates v17–v20 16/16 each.
-3. **p69 — meta.log compaction** (2026-08-27): `memsnap compact-meta` drops the both-tables-covered prefix (C = min(mem.idx.b_len, data.idx.b_len); Head envelopes are covered by no table and carried live), rebases both tables + the heads snap onto the shortened file via `write_pack_idx`, version gate 6–9 fail-closed for pre-p69 binaries, the meta.log rename lands LAST (every crash window degrades to a cold scan of the still-complete old log). 387.1 MiB → 4.4 KiB in 0.4 s at the v21 store; gate-fresh 86.4 → 1.7 MiB in 2.2 s.
-4. **p70 — the mem-side append epoch** (2026-08-27): `MemStore::begin_append_epoch` — std flock on `mem-append.lock` + resync (consistent-prefix extension + envelope harvest past a new `meta_pos`) closes the serve-leg concurrent-append stale-cursor class (the sibling's record lost via the uncovered merge; the stale-cursor hash serving a silent truncation — both drilled as negative controls). `write_thint` takes it around write+commit; the split path keeps single-writer discipline by design.
-5. **p71 — the mem-side async land** (2026-08-28, default-ON fs arm, `AGENTVFS_FC_ASYNC_LAND=0` opts out): `memsnap split --live --defer-land` splits the live Diff into capture (in-pause: present-set + hash + dedup + miss copies into a pre-reserved arena, ZERO store mutation, guest mappings dropped, `captured <mhash>` — the mhash is final at capture) and land (post-resume, on a `land` line or stdin EOF: the p70 epoch + the dedup-checked replay + mtail/manifest writes + commit — the fsyncs and any due p67 merge off the verb). The lineage promotes `ckpt_manifest`/`mem_base` only at LANDED; rollback/fork/next-checkpoint boundaries force-land; a failed land is recorded and chains past (torn-tail-safe); adapter death lands via EOF. Gate v26 16/16 (40/40 watermarks landed): reset ck 725→190 / 450→285 ms — **below agentenv's 198/367** — linear ck 0.52–0.53× agentenv, fanout ck pytest 619 < agentenv 711; the two-instance head-to-head flips to 5/6 checkpoint rows for agentvfs. The spike's honest arc: mechanism green → standalone all-miss c1 regression (per-record allocs over ~3 GB) → contiguous arena → pre-reserve (estimate = dirty/present pages × 4104 B); bounded +10–22% on the pathological standalone c1 only, no gate-scale c1 regression. Residual closures in the same arc: pid-tagged merge tmps (the open-vs-in-flight-merge race — a live sibling's tmp survives the sweep), full-compact mem.idx rebase (the shared `write_pack_idx` leg; the post-compact open no longer rescans), the §4az fork-replay squeeze measured out (hugepages neutral, §4bd).
-6. **The matrix record** (§3c–§3e): the cumulative-store protocol (one shared store per arm per run; per-verb + instance-end `du` trails). v15 — the first full 8-instance baseline; v21 — the p64–p68 re-baseline (40/40 agentvfs-fc cells improved over v16, checkpoints −41…−79%); v24 — the SWE-bench re-test (4 instances, everything release, network-off: even 10/10); v25 — the full-matrix re-baseline (112/112; head-to-head 17/40 agentvfs — 6/8 linear ck, 8/8 rollbacks, 3/8 forks; the storage marginal law 3.0× holds across v15/v24/v25); v26 — the p71 validation above; v27 — the p71–p73 re-baseline (§3f: 64/64 PASS, head-to-head 17/40 → 21/40 vs carried agentenv-v25); v28 — the p74–p79 full-matrix re-baseline with a FRESH agentenv column (§3g: 112/112 PASS; head-to-head **24/40** — first linear-ck sweep 8/8, rollbacks 8/8, forks 4/8; agentenv v25→v28 reproduces at 1.007 median; the run also caught the p79 no_writeback regression — §4bq — and two stamped environment failures that forced the AgentENV home off the root LV). Release everywhere: AgentENV v0.1.3 (KVM dirty tracking default-on — the v15-era arm was its older pin + mincore; v24+ re-measures it), agentvfs at the phase tip, FC `053de296e`.
-
-## Arc — fs-arm request-path levers (p72–p78, 2026-08-28/29)
-
-Owner direction: optimize the fs-arm request path itself, block arm off the table. One lean phase; the full record is baselines-config §4be. Census-detail sizing first (new `AGENTVFS_CENSUS_DETAIL` stream: per-release chain records + lookup path-depth histogram): flush.ro 5.2%, opendir pairs 5.7% (opendir = 21% of daemon serve), walk fusion ≤3.9% (dead — negative dentries gutted it), small-RO-chain compound fusion ~14.4% (the one big lever; priced at a guest kernel patch; unfunded). A1 (FOPEN_NOFLUSH on RO opens) REFUTED as designed: engagement zero; the measured arc (daemon gauges → wire tee → libfuse control) rooted it at the kernel honoring NOFLUSH only without writeback cache, while the fs arm negotiates WRITEBACK_CACHE via `VfsOptions::default()` — `Vfs::init` discards the backend's init() exclusions, so the Phase-4 "WRITEBACK_CACHE off" contract never reached the wire (the p39/p40 resurrection machinery compensates for exactly this divergence; a no_writeback flip is a separate pending owner decision — priced: guest loses writable shared mmap, writes go writethrough, NOFLUSH unlocks). A2 (no_opendir) LANDED default-on: fh==0 readdir/readdirplus over the snapshot cache graduated to pin-at-install; knob at `create_vfs_backend` after the hybrid-mode override (the first A/B's zero-engagement caught the override stomping it); 3+3 A/B −10.3% ops, opendir serve eliminated, wall −3.1% suggestive, all shapes green incl. zero-env certification. p73 (2026-08-29, §4bf) took the two priced levers. B1 — the compound read-only open — LANDED behind `AGENTVFS_COMPOUND_RO` (default off) + the `vmlinuz-compound` guest kernel (`kernel-dax/fuse-compound-ro.patch`, stacked on the dax patch): one round trip replaces an RO small-file open+reads+flush+release chain, the reply filling guest page-cache folios under an fh-0 handle (no FLUSH/RELEASE; exact-fill-or-decline on both ends; scratch/deleted/non-regular/oversized decline to the stock open; fh-0 read/flush/fsync defensive tails daemon-side, lseek local-fallback guest-side). The debug arc is the record's heart: engagement-zero with both-way negotiation rooted at the crate's explicit-delegation `FileSystem for Arc<FS>` blanket impl missing the new method (trait-default ENOSYS); then guest-side discard of every serve (`fuse_simple_request` + out_argvar returns the payload length, not 0); then a boot wedge on the first multi-folio compound (`filemap_add_folio` returns the folio locked — the read-side fill→mark→unlock contract). 3+3 + 2-control A/B: 7,104–7,236 compound/cell (≈ the sized 7,014 chains), declines 0, ops −19.5%, wall −8.5% median (bar met), controls zero-engagement both directions, 8/8 oracles. C — vring adaptive polling (`AGENTVFS_VRING_POLL_US`, default 0): a spin phase at the end of process_kick; serve −23%, wall −5.6% median, opt-in. §4bj (2026-08-29) priced the host cost from the gauges (~0.2 core while fs-dense, zero when quiet — the 250 µs budget expires with the guest), re-confirmed post-compound (serve −31.8%, wall −7.6%, op parity, 6/6 oracles), and flipped it **default-on** (`=0` opts out; zero-env cert + opt-out cell both proven).
-
-p74 (2026-08-29, §4bh) re-ran the census on the flipped defaults: 108.9–110.2k ops/cell (−27% vs the pre-A2/B1 dig, matching the A/B's 109.4k median), compound declines 0. The count profile is now led by **revalidation** — lookup 17.9k + getattr 14.0k = 29% of ops at only 5.4% of serve (a round-trip-count class: the lever is guest-side cache policy under the §4l TTL cell, the staleness-envelope trade against p39/p40 flagged; 62% of lookups are ENOENT import probes, the unique-vs-repeat split unsized without a name-recording instrument) — and by **flush.rw 14.9k (13.6%**, the guest dup/close shape), which reprices the pending no_writeback decision from the p72-framed 5.2% RO slice to the full 14.4% flush class (NOFLUSH-on-RW needs it; the recorded costs stand). The serve profile is different work: fsync 52–56% of all serve (the Phase-4 durability contract) + fh0 readdirplus miss-rebuilds 22–24% (1,205 × ~1 ms — the A2 fh0 path's priced cost, 36% miss rate). The 128 KiB compound threshold validated (residual scope 1.0%); the walk-fusion bound re-measured 21% as an A2 instrumentation-visibility artifact (fewer readdirplus interns → deeper visible histograms), not actionable. The +~900 lookup rise vs p72 is A2's, not compound's (the p73 off-arm already sat at the new level).
-
-p75 (2026-08-29, §4bi) sized the revalidation class the p74 census had crowned: per-exit `lk`/`ga` repetition lines (name hashes, never paths) + TTL-absorption simulation. Verdict: mostly REFUTED. The negative-TTL lever is first-probe-bound (8,254 unique of 11.1k misses; ceiling 2.6% of ops); the positive entry-TTL lever tops out ~5% and is partially honored already; and the getattr 12.8% turned out to be **invalidation-driven, not TTL-bound** — repeats arrive at median 2 ms (97–100% sub-1 s) through a working 1 s TTL, root-caused to the 6.17 kernel's `inval_mask ∖ cache_mask → sync` rule, dir-attr invalidation on every child mutation, and the setattr reply path zeroing the attr timeout on attr_version races. The remaining count levers are now: the no_writeback bundle (14.4% flush class, owner decision pending), invalidation-reduction (guest patch, semantics trade, unfunded), and the serve-side classes (fsync 52–56%, fh0 readdirplus 22–24%).
-
-p76 (2026-08-29, §4bk) priced the no_writeback bundle end-to-end (`AGENTVFS_NO_WRITEBACK`): WRITEBACK_CACHE off the wire (the Phase-4 contract restored) + FOPEN_NOFLUSH on every open/create, the staged drain moving FLUSH→RELEASE. The A/B beat the sizing: wire flushes → zero, ops −20.8% (getattr −4.5k and setattr −4.4k follow the writeback invalidation storms; write +64% count at half the bytes — writethrough), serve −14.6%, wall −4.5% median, oracles 6/6. Costs recorded: no writable shared mmap (no consumer in the dig — CORRECTED at §4bo: still works on 6.17 via the iomap writepages path; only the batching semantics change), no close-time error reporting, the p39/p40 writeback-divergence compensation goes dormant. The §4bo sweep measured zero blast radius, and the owner flipped it **default-on** (§4bp, `=0` opts out): stacked on the final posture it still holds (−20.5% ops, wall −3.9% median, zero-env cert green).
-
-p77 (2026-08-29, §4bl) closed the getattr class without landing anything. The p75b mode split: the storm is half dir, half file. The attrcache-keep kernel patch (atime into the cache mask + `fuse_dir_changed` no longer invalidating dir attrs) won engagement (getattr −50%, ops −5.7%) but REGRESSED wall +5.8% median — guest-side, in the import step, consistent with the workload's own cache-validation reacting to stale dir mtimes. The atime-only bisect proved the dir hunk carries both the win and the cost: atime alone is wall-neutral but buys only −5% of the class (the file storm is BLOCKS/setattr-race/TTL/expiry-driven, not atime). Verdict: the getattr class resists — nothing lands, vmlinuz-compound stays the fs-arm default, the variant kernels remain spike artifacts.
-
-p78 (2026-08-29, §4bm) closed the arc's serve side: the two §4bi serve classes turned out to be ALREADY-PRICED Phase-17 knobs, re-measured on the post-p76 profile — `AGENTVFS_DEFER_FSYNC_MS=50` takes fsync serve 2.9–3.9 s → 3 ms (the durability-window trade is the owner's flip call) and `AGENTVFS_ATTRS_MEMO=1` carries the p72 fh0 rebuild path it predates (probe_attrs −71%, readdirplus serve −36%, semantics-free); stacked: serve −40…−57%, wall −8.7% median, oracles 6/6. Both knobs flipped **default-on** the same day (§4bn; `=0` opts each out; zero-env cert + both opt-out cells green, per-knob wall attribution memo ≈ −1.5 s / defer ≈ −2.4 s). The two-posture consumer sweep (§4bo) then certified the flips (posture A: reset+fanout, gate25, p27, gate24 6/6 all PASS) and measured no_writeback's blast radius (posture B: ALL PASS with wire flushes → 0 in every daemon lifetime — the residual flush count == the fsync count exactly, i.e. fsync's internal drain call). The request-path arc ends here: count levers exhausted (compound landed, TTL/attrcache refuted or closed, no_writeback landed default-on after the sweep), serve levers flipped on. The fs-arm default posture: no_opendir + compound_ro (vmlinuz-compound) + vring-poll 250 µs + attrs memo + deferred Tier-2 50 ms + no_writeback.
-
-## Expected Progression
-
-All phases complete through p78 (2026-08-29). The per-phase ledger lives in the Research Sequence, the arc sections, the Decision Gates, and baselines-config.md §3–§5; git history holds the pre-condensation ledgers.
-
+| baselines-config anchor | content | now in |
+|---|---|---|
+| §0 | shared workload environment | §7.1 |
+| §1 | the baseline arms | §7.2 |
+| §2 | agentvfs-fc config + knobs | §7.3–§7.4 |
+| §3a–§3b | gate14 v6.1/v7 records | §8.2 |
+| §3c–§3g | v15/v24/v25/v27/v28 | §8.2 |
+| §3h–§3l | OSWorld / terminal-bench / Toolathlon / CyberGym / AutomationBench | §8.3 |
+| §4a–§4f | NPF storms, residual attribution, hugetlbfs, release race, prefetch, noise methodology | §6.2 intro, §7.1, §7.4 |
+| §4g–§4m | DAX v1, multi-queue, census, p17 reducers, TTL, block-hybrid | §6.2 (p13–p19) |
+| §4n–§4o | compression, DAX dirty tracking | §6.2 (p20, p22) |
+| §4p–§4ab | the block arm (p24–p38) | §6.3 |
+| §4ac | block drain (p42–p44) | §6.4 |
+| §4ad–§4as | release flip, live capture, stale-inherit, c46 saga, capture arc (p45–p63) | §6.5 |
+| §4at–§4bd | dirty contract, index stack, compaction, append epoch, async land (p64–p71) | §6.6 |
+| §4be–§4bp | request-path levers (p72–p78 + negative dentries) | §6.7 |
+| §4bq–§4bs | the no_writeback saga (p79/p80) | §6.8 |
+| §4bt–§4cb | fh0 patch, reset-ck arc (p81–p89) | §6.8 |
+| §4cc | fork publish refuted (p90) | §6.8 |
+| §4cd–§4ch | DAX+compound certification arc (p91–p95) | §6.8 |
+| §4ci–§4cn | the wedge saga (p96–p102) | §6.8 |
+| §4co–§4cs | shared DAX cache + closures (p103–p107) | §6.8 |
+| §5 | reproduce | §15 |
 
 ## References
 
-Verified in-tree (pinned trees as of each phase): QEMU `hw/virtio/vhost-user-fs.c`, `hw/virtio/vhost-user.c` (`thirdparty/qemu`); nydus `src/bin/nydusd/virtiofs.rs`, `rafs/src/fs.rs`, `rafs/src/metadata/mod.rs`, `service/src/fs_service.rs`, `service/src/block_device.rs`, `service/src/block_uffd.rs`, `service/src/fs_cache.rs` (`thirdparty/nydus`, reference only — build input is `src/vendor/nydus/`); pinned crates from `thirdparty/nydus/Cargo.lock` (`vhost 0.15.0`, `vhost-user-backend 0.21.0`); Kata `virtcontainers/nydusd.go`, `qemu.go`; AgentENV `src/sandbox/backend.rs`, `src/sandbox/firecracker/sandbox.rs`; Firecracker `src/vmm/src/devices/virtio/vhost_user.rs`; AgentVFS C++ `src/cas/platform/linux/fuse_adapter.cpp`, `src/cas/working_tree.h`, `src/cas/object_store.h`; roadmap `docs/roadmap.md`; per-phase specs `docs/superpowers/specs/`; design document `docs/design/agent-state-as-a-file.md`.
+Verified in-tree (pinned trees as of each phase): QEMU `hw/virtio/vhost-user-fs.c`, `hw/virtio/vhost-user.c` (`thirdparty/qemu`); nydus `src/bin/nydusd/virtiofs.rs`, `rafs/src/fs.rs`, `rafs/src/metadata/mod.rs`, `service/src/fs_service.rs`, `service/src/block_device.rs`, `service/src/block_uffd.rs` (`thirdparty/nydus`, reference only — build input is `src/vendor/nydus/`); pinned crates from `thirdparty/nydus/Cargo.lock` (`vhost 0.15.0`, `vhost-user-backend 0.21.0`); vendored `src/vendor/rust-vmm/fuse-backend-rs` 0.14.0 (DAX hooks + the compound opcode); Firecracker `src/vmm/src/devices/virtio/vhost_user.rs` (the fork); guest kernel patch stack in `benchmarks/agent-state/kernel-dax/` (dax + compound-ro + compound-dax-skip + reclaim-nowait + probe); AgentENV `src/sandbox/backend.rs`, `src/sandbox/firecracker/sandbox.rs`; Pando C++ `src/cas/`; per-phase specs `docs/superpowers/specs/`; design document `docs/design/agent-state-as-a-file.md`; roadmap `docs/roadmap.md`.
 
 External: [virtio-fs specification](https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/fs/description.tex), [Linux virtio-fs documentation](https://www.kernel.org/doc/html/latest/filesystems/virtiofs.html), [fuse-backend-rs](https://github.com/cloud-hypervisor/fuse-backend-rs).

@@ -139,7 +139,9 @@ fn zero_length_body_and_five_byte_tag_roundtrip() {
 #[test]
 fn write_read_exists_size_parity_with_directory_backend() {
     let (_dd, d) = dir_store();
-    let (_pd, p) = pack_store();
+    // p117: size parity is a PLAIN-record property — pin the pack side
+    // to uncompressed (the suite default flipped to compressed).
+    let (_pd, p) = pack_store_plain();
     let mut corpus: Vec<Vec<u8>> = vec![
         b"".to_vec(),
         b"x".to_vec(),
@@ -750,7 +752,9 @@ fn whole_blob_hash(content: &[u8]) -> Hash {
 
 #[test]
 fn chunk_and_manifest_framing_matches_spec_byte_for_byte() {
-    let (dir, s) = pack_store();
+    // p117: the framing spec is defined on the PLAIN encoding — a 1 MiB
+    // run of 0xAA is a cchunk on a compressed store. Pin the plain store.
+    let (dir, s) = pack_store_plain();
     let c1 = vec![0xAA; agentvfs::object_store::CHUNK_SIZE];
     let c2 = b"abc".to_vec();
     let h1 = s.write_chunk(&c1).expect("write_chunk 1");
@@ -1054,7 +1058,10 @@ fn commit_one_file(s: &ObjectStore, path: &[u8], content: &[u8]) -> (Hash, Hash)
 
 #[test]
 fn crash8_kill_between_chunk_appends_torn_tail_orphans() {
-    let (dir, s) = pack_store();
+    // p117: the torn-tail arithmetic is in PLAIN record offsets — pin the
+    // uncompressed store (the compressed side has its own kill-during-
+    // append recovery test in compressed_store.rs).
+    let (dir, s) = pack_store_plain();
     let (root, blob) = commit_one_file(&s, b"/committed", b"v1");
     let data = dir.path().join(DATA_PACK_FILE);
     let data_before = file_len(&data);
@@ -1976,6 +1983,33 @@ fn store_version(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("version")).unwrap()
 }
 
+/// p117: the suite's creation default flipped to compressed ("3\n"). The
+/// compact_meta tests assert the version TRANSITION rule (compact bumps
+/// the base version to its +4 compacted form), not a constant: read the
+/// actually-created version and compute the expectation.
+fn compacted_form(v: &str) -> String {
+    match v {
+        "2\n" => "6\n".to_string(),
+        "3\n" => "7\n".to_string(),
+        other => panic!("unexpected created store version {other:?}"),
+    }
+}
+
+/// p117: tests whose SUBJECT is the plain (uncompressed) record format pin
+/// the creation opt-out explicitly; the env is read once at init_layout.
+/// The lock serializes the pin window against the other pinned tests (the
+/// env is process-global; a concurrent unpinned test in the window simply
+/// gets a v2 store, which it never distinguishes).
+static PLAIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pack_store_plain() -> (tempfile::TempDir, ObjectStore) {
+    let _guard = PLAIN_ENV_LOCK.lock().unwrap();
+    std::env::set_var("AGENTVFS_STORE_ZSTD", "0");
+    let out = pack_store();
+    std::env::remove_var("AGENTVFS_STORE_ZSTD");
+    out
+}
+
 #[test]
 fn compact_meta_end_to_end() {
     // Both halves written, two branches, both tables merged (the small-
@@ -1999,7 +2033,9 @@ fn compact_meta_end_to_end() {
     let cutoff = data_b0.min(mem_b0);
     assert!(data_b0 < mem_b0, "the mem commit's envelopes are the kept suffix");
     assert_eq!(mem_b0, old_meta_len, "the last merge covered the whole log");
-    assert_eq!(store_version(dir.path()), "2\n");
+    // p117: the created version is the suite default ("3\n" since the
+    // compression flip); the compaction bumps it to the +4 form.
+    let created_ver = store_version(dir.path());
 
     let carried_prefix = 8 + head_record_len("main") + head_record_len("dev");
     let rep = match s.compact_meta(0).unwrap() {
@@ -2011,8 +2047,18 @@ fn compact_meta_end_to_end() {
     assert_eq!(rep.carried_heads, 2, "main + dev carried");
     assert_eq!(rep.meta_len, carried_prefix + (old_meta_len - cutoff));
     assert_eq!(file_len(&meta), rep.meta_len, "meta.log shrank to carried + kept");
-    assert_eq!(rep.version, ("2".to_string(), "6".to_string()));
-    assert_eq!(store_version(dir.path()), "6\n", "the version gate bumped first");
+    assert_eq!(
+        rep.version,
+        (
+            created_ver.trim_end().to_string(),
+            compacted_form(&created_ver).trim_end().to_string()
+        )
+    );
+    assert_eq!(
+        store_version(dir.path()),
+        compacted_form(&created_ver),
+        "the version gate bumped first"
+    );
     // Both tables rebased on disk: same entries, rebased b_len.
     assert_eq!(rep.data_b_len, (data_b0, data_b0 - cutoff + carried_prefix));
     assert_eq!(rep.mem_b_len, (mem_b0, mem_b0 - cutoff + carried_prefix));
@@ -2169,6 +2215,9 @@ fn compact_meta_crash_before_swap_cold_scans_old_log() {
     m.commit().unwrap();
     drop(m);
     let meta = dir.path().join(META_LOG_FILE);
+    // p117: the created version is the suite default; the compaction
+    // bumps it to the +4 compacted form.
+    let created_ver = store_version(dir.path());
     let saved = dir.path().join("meta.log.save");
     std::fs::copy(&meta, &saved).unwrap();
 
@@ -2183,7 +2232,7 @@ fn compact_meta_crash_before_swap_cold_scans_old_log() {
 
     // Version ≥6 reads identically on new binaries; every head and record
     // survives through the cold scan.
-    assert_eq!(store_version(dir.path()), "6\n");
+    assert_eq!(store_version(dir.path()), compacted_form(&created_ver));
     let s2 = reopen_pack(dir.path());
     assert_eq!(s2.read_ref("main").unwrap(), Some(root));
     assert_eq!(s2.read_blob(&blob).unwrap(), b"payload");
@@ -2262,6 +2311,7 @@ fn compact_meta_refusals_and_noops() {
     // Both tables present, but the reclaimable prefix is below the
     // threshold: a clean no-op — nothing changes, the version included.
     let (dir, s) = pack_store();
+    let created_ver = store_version(dir.path()); // p117: the suite default
     let (_root, _blob) = commit_one_file(&s, b"/f", b"v");
     let mut m = MemStore::open(dir.path()).unwrap();
     m.write_record(b"chunk", b"x").unwrap();
@@ -2274,7 +2324,7 @@ fn compact_meta_refusals_and_noops() {
         CompactMetaOutcome::Done(r) => panic!("below the threshold must no-op: {r:?}"),
     }
     assert_eq!(std::fs::read(&meta).unwrap(), meta0, "no-op: meta.log untouched");
-    assert_eq!(store_version(dir.path()), "2\n", "no-op: version untouched");
+    assert_eq!(store_version(dir.path()), created_ver, "no-op: version untouched");
 
     // A non-empty pending set is an error, never a partial run.
     let _pending = s.write_blob(b"pending").unwrap();
@@ -2290,7 +2340,7 @@ fn compact_meta_refusals_and_noops() {
     }
     assert_eq!(std::fs::read(&meta).unwrap(), meta1, "no-op: meta.log untouched");
     assert!(!dir.path().join(DATA_IDX_FILE).exists(), "a no-op writes nothing");
-    assert_eq!(store_version(dir.path()), "2\n");
+    assert_eq!(store_version(dir.path()), created_ver);
 }
 
 #[test]
@@ -2299,16 +2349,26 @@ fn compact_meta_recompact_after_more_writes() {
     // stays at its bumped value (no double-bump), and the second
     // compaction reclaims the new dead prefix.
     let (dir, s) = pack_store();
+    // p117: read the suite-default created version; the compacted form is
+    // its +4 transition, and the recompact must not double-bump.
+    let created_ver = store_version(dir.path());
+    let bumped = compacted_form(&created_ver);
     let (_r1, _b1) = commit_one_file(&s, b"/a", b"1");
     let mut m = MemStore::open(dir.path()).unwrap();
     m.write_record(b"chunk", b"mem 1").unwrap();
     m.commit().unwrap();
     drop(m);
     match s.compact_meta(0).unwrap() {
-        CompactMetaOutcome::Done(r) => assert_eq!(r.version, ("2".to_string(), "6".to_string())),
+        CompactMetaOutcome::Done(r) => assert_eq!(
+            r.version,
+            (
+                created_ver.trim_end().to_string(),
+                bumped.trim_end().to_string()
+            )
+        ),
         CompactMetaOutcome::Noop(reason) => panic!("expected a compaction: {reason}"),
     }
-    assert_eq!(store_version(dir.path()), "6\n");
+    assert_eq!(store_version(dir.path()), bumped);
 
     // More writes on both halves; the small-store cadence re-merges both
     // tables past their rebased watermarks.
@@ -2323,8 +2383,8 @@ fn compact_meta_recompact_after_more_writes() {
         CompactMetaOutcome::Noop(reason) => panic!("re-compaction must run: {reason}"),
     };
     assert!(rep.reclaimed > 0, "the new dead prefix is reclaimed");
-    assert_eq!(rep.version, ("6".to_string(), "6".to_string()), "no double-bump");
-    assert_eq!(store_version(dir.path()), "6\n");
+    assert_eq!(rep.version, (bumped.trim_end().to_string(), bumped.trim_end().to_string()), "no double-bump");
+    assert_eq!(store_version(dir.path()), bumped);
     assert_eq!(s.read_ref("main").unwrap(), Some(r2));
     assert_eq!(s.read_blob(&b2).unwrap(), b"2");
     drop(s);

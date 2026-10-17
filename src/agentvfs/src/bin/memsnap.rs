@@ -844,10 +844,16 @@ fn fc_resolve(
         }
         // A fresh target needs no preparation: a root that does not exist
         // at all is created as a pack-layout store (an existing root keeps
-        // MemStore::open's layout guard).
+        // MemStore::open's layout guard). p117: the version follows the
+        // creation-time compression default, like the daemon's store.
         if !store.exists() {
             std::fs::create_dir_all(store).map_err(CasError::Io)?;
-            std::fs::write(store.join("version"), b"2\n").map_err(CasError::Io)?;
+            let ver: &[u8; 2] = if agentvfs::pack_store::default_compress() {
+                agentvfs::pack_store::PACK_VERSION_COMPRESSED
+            } else {
+                agentvfs::pack_store::PACK_VERSION
+            };
+            std::fs::write(store.join("version"), ver).map_err(CasError::Io)?;
         }
         let mut store = MemStore::open(store)?;
         let src = CurlSource {
@@ -1461,11 +1467,17 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         }
         // A fresh target needs no preparation: a root that does not exist
         // at all is created as a pack-layout store (an existing root keeps
-        // MemStore::open's layout guard).
+        // MemStore::open's layout guard). p117: the version follows the
+        // creation-time compression default, like the daemon's store.
         let root_path = Path::new(&root);
         if !root_path.exists() {
             std::fs::create_dir_all(root_path).map_err(CasError::Io)?;
-            std::fs::write(root_path.join("version"), b"2\n").map_err(CasError::Io)?;
+            let ver: &[u8; 2] = if agentvfs::pack_store::default_compress() {
+                agentvfs::pack_store::PACK_VERSION_COMPRESSED
+            } else {
+                agentvfs::pack_store::PACK_VERSION
+            };
+            std::fs::write(root_path.join("version"), ver).map_err(CasError::Io)?;
         }
         let mut store = MemStore::open(&root)?;
         let src = CurlSource {
@@ -1725,10 +1737,16 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
             }
             // A fresh target needs no preparation: a root that does not
             // exist at all is created as a pack-layout store (an existing
-            // root keeps MemStore::open's layout guard).
+            // root keeps MemStore::open's layout guard). p117: the version
+            // follows the creation-time compression default.
             if !assign.store.exists() {
                 std::fs::create_dir_all(&assign.store).map_err(CasError::Io)?;
-                std::fs::write(assign.store.join("version"), b"2\n").map_err(CasError::Io)?;
+                let ver: &[u8; 2] = if agentvfs::pack_store::default_compress() {
+                    agentvfs::pack_store::PACK_VERSION_COMPRESSED
+                } else {
+                    agentvfs::pack_store::PACK_VERSION
+                };
+                std::fs::write(assign.store.join("version"), ver).map_err(CasError::Io)?;
             }
             let mut store = MemStore::open(&assign.store)?;
             let src = CurlSource {

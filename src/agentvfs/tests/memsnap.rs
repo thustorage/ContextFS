@@ -155,6 +155,20 @@ fn store() -> (tempfile::TempDir, ObjectStore) {
     (dir, store)
 }
 
+/// p117: tests whose subject is the PLAIN (uncompressed) record/artifact
+/// layout pin the creation opt-out explicitly (the suite's creation
+/// default flipped to compressed). The env is read once at init_layout;
+/// the lock serializes the pin window against the other pinned tests.
+static PLAIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn store_plain() -> (tempfile::TempDir, ObjectStore) {
+    let _guard = PLAIN_ENV_LOCK.lock().unwrap();
+    std::env::set_var("AGENTVFS_STORE_ZSTD", "0");
+    let out = store();
+    std::env::remove_var("AGENTVFS_STORE_ZSTD");
+    out
+}
+
 fn split(dir: &std::path::Path, stream: &[u8]) -> Hash {
     let mut mem = MemStore::open(dir).expect("MemStore::open");
     let mut cursor = std::io::Cursor::new(stream);
@@ -218,7 +232,9 @@ fn dedup_second_identical_split_is_zero_growth() {
 
 #[test]
 fn incremental_snapshot_stores_only_novel_pages() {
-    let (dir, _fs) = store();
+    // p117: the growth arithmetic below is in PLAIN record bytes (the
+    // novel 0xB7 page is a cchunk on a compressed store). Pin plain.
+    let (dir, _fs) = store_plain();
     let root = fs_root();
     let stream1 = sample_stream(&root);
     split(dir.path(), &stream1);
@@ -672,7 +688,10 @@ use std::path::PathBuf;
 /// Origin store with two snapshots AND their exported artifacts:
 /// snap-<m1> and snap-<m2> as real files in the store dir.
 fn origin_store() -> (tempfile::TempDir, Hash, Hash) {
-    let (dir, _fs) = store();
+    // p117: the callers of this fixture assert the v1-artifact layout
+    // (plain records, fixed coalesce arithmetic) — a v3 store exports
+    // artifact-v2 instead, so the origin pins the plain encoding.
+    let (dir, _fs) = store_plain();
     let root = fs_root();
     let s1 = sample_stream(&root);
     let m1 = split(dir.path(), &s1);

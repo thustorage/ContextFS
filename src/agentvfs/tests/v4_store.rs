@@ -86,18 +86,22 @@ fn version_matrix_open_modes() {
 #[test]
 fn version_matrix_create_via_env() {
     let _guard = ENV_LOCK.lock().unwrap();
-    // (zstd, v4, expected version file)
+    // (zstd env, v4 env, expected version file). p117 flipped the creation
+    // default: ZSTD unset == compressed; "0"/"off" are the opt-outs.
     for (zstd, v4, expect) in [
-        (false, false, b"2\n" as &[u8]),
-        (true, false, b"3\n" as &[u8]),
-        (false, true, b"4\n" as &[u8]),
-        (true, true, b"5\n" as &[u8]),
+        (None, false, b"3\n" as &[u8]), // p117 flipped default
+        (Some("0"), false, b"2\n" as &[u8]), // explicit opt-out
+        (Some("off"), false, b"2\n" as &[u8]),
+        (Some("1"), false, b"3\n" as &[u8]),
+        (None, true, b"5\n" as &[u8]), // v4 + flipped default
+        (Some("0"), true, b"4\n" as &[u8]),
+        (Some("1"), true, b"5\n" as &[u8]),
     ] {
         // Fresh process state for each cell: remove first, set per case.
         std::env::remove_var("AGENTVFS_STORE_ZSTD");
         std::env::remove_var("AGENTVFS_STORE_V4");
-        if zstd {
-            std::env::set_var("AGENTVFS_STORE_ZSTD", "1");
+        if let Some(z) = zstd {
+            std::env::set_var("AGENTVFS_STORE_ZSTD", z);
         }
         if v4 {
             std::env::set_var("AGENTVFS_STORE_V4", "1");

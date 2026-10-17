@@ -34,6 +34,20 @@ fn store() -> (tempfile::TempDir, ObjectStore) {
     (dir, store)
 }
 
+/// p117: tests whose subject is the PLAIN (uncompressed) record/artifact
+/// layout pin the creation opt-out explicitly (the suite's creation
+/// default flipped to compressed). The env is read once at init_layout;
+/// the lock serializes the pin window against the other pinned tests.
+static PLAIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn store_plain() -> (tempfile::TempDir, ObjectStore) {
+    let _guard = PLAIN_ENV_LOCK.lock().unwrap();
+    std::env::set_var("AGENTVFS_STORE_ZSTD", "0");
+    let out = store();
+    std::env::remove_var("AGENTVFS_STORE_ZSTD");
+    out
+}
+
 /// A sparse mem file of `pages` 4 KiB slots: holes everywhere except the
 /// (slot, fill) writes. Mirrors a Firecracker mem file (set_len-sized;
 /// holes and written zeros both read as zero).
@@ -148,7 +162,8 @@ fn zero_collapse_growth_is_much_smaller_than_the_file() {
 
 #[test]
 fn incremental_split_stores_only_novel_pages() {
-    let (dir, _fs) = store();
+    // p117: the growth arithmetic below is in PLAIN record bytes. Pin plain.
+    let (dir, _fs) = store_plain();
     let root = fs_root();
     let writes: Vec<(u64, u8)> = (0..8u64).map(|i| (i, 0x10 + i as u8)).collect();
     let path = mem_file(dir.path(), "mem-inc", 64, &writes);
@@ -276,7 +291,8 @@ fn incremental_split_matches_full_split_of_merged_content() {
 /// index and appends nothing.
 #[test]
 fn incremental_split_stores_only_novel_dirty_pages() {
-    let (dir, _fs) = store();
+    // p117: the growth arithmetic below is in PLAIN record bytes. Pin plain.
+    let (dir, _fs) = store_plain();
     let root = fs_root();
     let writes: Vec<(u64, u8)> = (0..8u64).map(|i| (i, 0x10 + i as u8)).collect();
     let base = mem_file(dir.path(), "mem-inc-base", 64, &writes);
@@ -588,7 +604,8 @@ impl RangeSource for FsSource {
 /// RangeSource, and join_firecracker regenerates the original mem file.
 #[test]
 fn export_fetch_join_round_trip_on_an_fc_manifest() {
-    let (origin, _fs) = store();
+    // p117: the artifact arithmetic below is the v1 (plain-record) layout.
+    let (origin, _fs) = store_plain();
     let root = fs_root();
     // 32 pages: 4 distinct non-zero chunks + one written-zero page
     // (collapses) + holes.
@@ -716,7 +733,7 @@ fn artifact_v2_round_trip_on_a_v3_store() {
     // --- v1 is unchanged: the same manifest exported from a plain store
     //     stays today's byte shape (no magic; first record frames "AVD1"),
     //     and the v2 artifact is the smaller one.
-    let (plain_dir, _fs) = store();
+    let (plain_dir, _fs) = store_plain();
     let m1_plain = fc_split(plain_dir.path(), &path, fs_root());
     assert_eq!(m1_plain, m1, "content identity is store-encoding-independent");
     let plain_mem = MemStore::open(plain_dir.path()).expect("plain reopen");

@@ -269,7 +269,8 @@ pub struct PackStore {
     read: RwLock<ReadState>,
     /// Phase 20: this store's records may use the compressed encoding
     /// (version "3\n"); set from the version file at open, from the
-    /// AGENTVFS_STORE_ZSTD env at creation.
+    /// AGENTVFS_STORE_ZSTD env at creation (default ON since p117;
+    /// =0/off/false opts out — see default_compress).
     compress: std::sync::atomic::AtomicBool,
     /// Phase 23: this store names chunked blobs by the manifest-body hash
     /// (version "4\n"/"5\n"); set from the version file at open, from the
@@ -328,6 +329,17 @@ fn version_mode(content: &[u8]) -> Option<PackMode> {
         b"5\n" | b"9\n" => Some(PackMode { compress: true, identity_v4: true }),
         _ => None,
     }
+}
+
+/// p117: whether a NEWLY created store compresses (the creation-time
+/// default; the version file is the store property from then on). On by
+/// default; AGENTVFS_STORE_ZSTD=0/off/false opts out. The memsnap bin's
+/// synthetic fetch-target stores read the same default so a flipped fleet
+/// stays one encoding.
+pub fn default_compress() -> bool {
+    std::env::var_os("AGENTVFS_STORE_ZSTD")
+        .map(|v| v != "0" && v != "off" && v != "false")
+        .unwrap_or(true)
 }
 
 /// p69: the version file's compacted-meta form — the base version + 4
@@ -1394,8 +1406,11 @@ impl PackStore {
                 // Phase 20/23: a NEW store opts into the compressed encoding
                 // and/or the v4 chunk-list identity via env at creation; the
                 // choice is a store property (recorded in the version file),
-                // never a per-open flag.
-                let compress = std::env::var_os("AGENTVFS_STORE_ZSTD").is_some();
+                // never a per-open flag. p117: compression is now the
+                // DEFAULT for new stores — AGENTVFS_STORE_ZSTD=0/off/false
+                // opts out (the p20 opt-in era ended on the S0/S1/20-S2
+                // evidence: fs −57%, mem −92%, serve path inside noise).
+                let compress = default_compress();
                 let v4 = std::env::var_os("AGENTVFS_STORE_V4").is_some();
                 f.write_all(match (compress, v4) {
                     (false, false) => PACK_VERSION,

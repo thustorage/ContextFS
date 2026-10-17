@@ -310,6 +310,12 @@ D3_SERVED_BUDGET=$((192 * 1024 * 1024))
 D3_RESUME_BUDGET_MS=400     # frozen from warmup (median 157-159ms; eager 274-333) — stamp in header
 D5_FORK_BUDGET_MS=4000      # frozen from warmup (3196-3199ms; split+serve starts inside) — stamp in header
 D5_RESUME_BUDGET_MS=400     # frozen from warmup (max 257ms; eager 274-333) — stamp in header
+# 2026-10-16 observation (NOT a re-budget): the per-rep cap flakes under a hot
+# host — 2/2 in-gate14-phase-0 runs right after `cargo test` saw one outlier
+# rep (409/525 ms; child FC-process spawn + first-fault window) while the
+# steady-state reps sat at 196-231 ms = the freeze-era envelope; idle-host
+# standalone passes 43/43. A warmup rep or re-budget is an owner decision;
+# until then prefer running gate9d on a quiet host.
 NCHILD=4
 FORK_STR='FORK-BOUNDARY-G9C-7a31c9e4'
 RAW_MEM_BYTES=536870912
@@ -2352,16 +2358,16 @@ fi
 [[ $r3_ok = 1 ]] && ok r3_gate9a "(gate9a unmodified: 12/12)" \
   || bad r3_gate9a "(see $OUT/r3-gate9a.log: $(grep '^GATE9_FAIL' "$OUT/r3-gate9a.log" | head -3 | tr '\n' '|')"
 
-log "regression r4: cargo test -p agentvfs (567 — 2026-08-31 re-stamp for p96: +1 dax_scratch_reflects_fuse_writes (the v29 pylint orig-98 coherence bug); was 566 — 2026-08-31 re-stamp for p92: +1 dedup-fragmented file stays unmarked (the mark⇒mappable contract, the fsdig8wr LC_COLLATE ENOSYS); was 565 — 2026-08-31 re-stamp for p91: +1 compound_ro declines DAX-marked inodes (the compound+DAX mixed-cache SIGBUS); was 564 — 2026-08-31 re-stamp for p86: +1 batch-append byte-identity equivalence (mem_batch_append_matches_per_record_writes); was 563 — 2026-08-31 re-stamp for p85: +2 pool-batching tests (writer batch-flatten parse-last + batched ref feed across batch tails); was 561 — 2026-08-31 re-stamp for p84: +3 writer-gate tests (permuted-arrival max-seq fill, lost-completion loudness, undeclared-block loudness); was 558 — 2026-08-31 re-stamp for p82: +2 parallel-arena defer-pool tests (fixed-span + variable-span compression); was 556 — 2026-08-31 re-stamp for p81: +2 dir-cache patch-instead-of-drop (inode_table delta/pin unit + vfs fh0 exact-listing integration); was 554 — 2026-08-30 re-stamp for p80: +1 getattr staged-size overlay regression; was 553 — 2026-08-29 re-stamp for p76: +1 no_writeback flag-policy/release-drain; was 552 — p72+p73: +2 fh0 readdir integration, +1 pin-at-install lifecycle, +2 census-detail, +3 compound_ro serve/decline/fh0, +1 compound opt-out init contract; was 543 — p71 follow-ups (arena-backed defer buffer — the standalone-store c1 regression; pid-tagged merge tmp sweeps — the open-vs-in-flight-merge race; full-compact mem.idx rebase unification): +4 drills (arena alloc bound / live-pid tmp survives / compact mem.idx rebase + no-mem case); was 539 — p71 defer-land; was 533 — p70; was 530 — p69; was 522 — p68; was 518 — p67; was 517 — p66; was 507 — p65)"
+log "regression r4: cargo test -p agentvfs (580 — 2026-10-16 re-stamp for p108–p114: +13 = 2 parallel-land byte-identity oracles (memsnap.rs), 2 incremental-commit oracle+bench (tree_serialize.rs), 8 delete_ref/GC sweep (tests/pack_store.rs), 1 read_page_into both-encodings (object_store.rs); no existing check touched; was 567 — 2026-08-31 re-stamp for p96: +1 dax_scratch_reflects_fuse_writes (the v29 pylint orig-98 coherence bug); was 566 — 2026-08-31 re-stamp for p92: +1 dedup-fragmented file stays unmarked (the mark⇒mappable contract, the fsdig8wr LC_COLLATE ENOSYS); was 565 — 2026-08-31 re-stamp for p91: +1 compound_ro declines DAX-marked inodes (the compound+DAX mixed-cache SIGBUS); was 564 — 2026-08-31 re-stamp for p86: +1 batch-append byte-identity equivalence (mem_batch_append_matches_per_record_writes); was 563 — 2026-08-31 re-stamp for p85: +2 pool-batching tests (writer batch-flatten parse-last + batched ref feed across batch tails); was 561 — 2026-08-31 re-stamp for p84: +3 writer-gate tests (permuted-arrival max-seq fill, lost-completion loudness, undeclared-block loudness); was 558 — 2026-08-31 re-stamp for p82: +2 parallel-arena defer-pool tests (fixed-span + variable-span compression); was 556 — 2026-08-31 re-stamp for p81: +2 dir-cache patch-instead-of-drop (inode_table delta/pin unit + vfs fh0 exact-listing integration); was 554 — 2026-08-30 re-stamp for p80: +1 getattr staged-size overlay regression; was 553 — 2026-08-29 re-stamp for p76: +1 no_writeback flag-policy/release-drain; was 552 — p72+p73: +2 fh0 readdir integration, +1 pin-at-install lifecycle, +2 census-detail, +3 compound_ro serve/decline/fh0, +1 compound opt-out init contract; was 543 — p71 follow-ups (arena-backed defer buffer — the standalone-store c1 regression; pid-tagged merge tmp sweeps — the open-vs-in-flight-merge race; full-compact mem.idx rebase unification): +4 drills (arena alloc bound / live-pid tmp survives / compact mem.idx rebase + no-mem case); was 539 — p71 defer-land; was 533 — p70; was 530 — p69; was 522 — p68; was 518 — p67; was 517 — p66; was 507 — p65)"
 r4_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r4-cargo-test.log" 2>&1; then
   r4_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r4-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r4_total:-0} = 567 ]]; then
+if [[ ${r4_total:-0} = 580 ]]; then
   ok r4_cargo_test "($r4_total tests passed across all targets)"
 else
-  bad r4_cargo_test "(got ${r4_total:-0} passed, want 567 — see $OUT/r4-cargo-test.log)"
+  bad r4_cargo_test "(got ${r4_total:-0} passed, want 580 — see $OUT/r4-cargo-test.log)"
 fi
 
 log "regression r5: cargo clippy --workspace --locked -- -D warnings"

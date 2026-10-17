@@ -3648,3 +3648,146 @@ fn compound_ro_fh0_tails() {
     fs.fsync(&c, e.inode, false, 0).unwrap();
     fs.release(&c, e.inode, 0, 0, false, false, None).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// p118 — the notify channel's swap-path consumer
+// ---------------------------------------------------------------------------
+
+/// Fake sink: captures every pushed batch (the daemon-side channel's stand-
+/// in; the wire bytes are asserted through the shared encoder/decoder).
+#[derive(Default)]
+struct NotifyCapture {
+    batches: std::sync::Mutex<Vec<agentvfs::notify::NotifyBatch>>,
+}
+
+impl agentvfs::notify::NotifySink for NotifyCapture {
+    fn push(&self, batch: agentvfs::notify::NotifyBatch) {
+        self.batches.lock().expect("capture mutex").push(batch);
+    }
+}
+
+#[test]
+/// p118: a delta rollback pushes ONE batch — an INVAL_ENTRY per changed
+/// path against the parent's CURRENT nodeid (the root here) plus an
+/// INVAL_INODE per content file on its (swap-stable) nodeid. A disarmed
+/// channel builds nothing; an armed channel without a sink drops quietly.
+fn notify_rollback_emits_invalidation_batch() {
+    use agentvfs::notify::NotifyRecord;
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone());
+
+    write_file(&fs, "/hello.txt", b"v1\n").unwrap();
+    write_file(&fs, "/gone.txt", b"g\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    let g = lp(&fs, "/gone.txt").unwrap();
+    // gen B: modify hello, delete gone — the delta carries both.
+    write_file(&fs, "/hello.txt", b"v2\n").unwrap();
+    fs.unlink(&ctx(), ROOT_ID, &cstr("gone.txt")).unwrap();
+    fs.forget(&ctx(), g.inode, 1);
+    fs.commit().unwrap();
+
+    let ops = fs.rollback_with_delta(&r1).unwrap();
+    assert_eq!(ops.len(), 2, "hello rewinds, gone is restored: {ops:?}");
+
+    let batches = sink.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1, "one batch per swap: {batches:?}");
+    let records = batches[0].records();
+    let mut entries: Vec<(&[u8], u64)> = records
+        .iter()
+        .filter_map(|r| match r {
+            NotifyRecord::InvalEntry { parent, name } => Some((name.as_slice(), *parent)),
+            _ => None,
+        })
+        .collect();
+    entries.sort_unstable();
+    assert_eq!(
+        entries,
+        vec![
+            (b"gone.txt".as_slice(), ROOT_ID),
+            (b"hello.txt".as_slice(), ROOT_ID)
+        ],
+        "one INVAL_ENTRY per changed path, parent = root nodeid"
+    );
+    let inodes: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match r {
+            NotifyRecord::InvalInode { nodeid, .. } => Some(*nodeid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inodes.len(), 1, "content-bearing files only: {records:?}");
+    // The nodeid is the table's CURRENT (== pre-swap: the table survives
+    // the swap) entry for the path.
+    let hello = lp(&fs, "/hello.txt").unwrap();
+    assert_eq!(inodes[0], hello.inode);
+
+    // The batch encodes to the exact §1 wire shape.
+    let wire = agentvfs::notify::encode_reply(1, 4096, &batches[0]);
+    let dec = agentvfs::notify::decode_reply(&wire).unwrap();
+    assert_eq!(dec.batch.records().len(), records.len());
+}
+
+#[test]
+/// p118: a disarmed channel builds nothing (the default — bit-for-bit the
+/// pre-p118 behavior), and an armed channel without an installed sink
+/// drops the batch quietly (the TTL backstop covers it).
+fn notify_disarmed_or_sinkless_swaps_stay_quiet() {
+    let (_t, fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone());
+    write_file(&fs, "/hello.txt", b"v1\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/hello.txt", b"v2\n").unwrap();
+    fs.commit().unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    assert!(sink.batches.lock().unwrap().is_empty(), "not armed");
+
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    write_file(&fs, "/hello.txt", b"v1\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/hello.txt", b"v2\n").unwrap();
+    fs.commit().unwrap();
+    fs.rollback_with_delta(&r1).unwrap(); // no sink: must not panic
+}
+
+#[test]
+/// p118: branch_select's swap pushes the batch too — the ops list is
+/// computed against the pre-swap overlay, best-effort.
+fn notify_branch_select_emits_invalidation_batch() {
+    use agentvfs::notify::NotifyRecord;
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone());
+
+    write_file(&fs, "/hello.txt", b"main\n").unwrap();
+    fs.commit().unwrap();
+    fs.branch_create("exp", None).unwrap();
+    // Switch to exp; its commits diverge from main.
+    fs.branch_select("exp").unwrap();
+    sink.batches.lock().unwrap().clear(); // the select's own batch is not the subject here
+    write_file(&fs, "/hello.txt", b"exp\n").unwrap();
+    write_file(&fs, "/new-on-exp.txt", b"n\n").unwrap();
+    fs.commit().unwrap();
+
+    fs.branch_select("main").unwrap();
+    let batches = sink.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1, "{batches:?}");
+    let names: Vec<&[u8]> = batches[0]
+        .records()
+        .iter()
+        .filter_map(|r| match r {
+            NotifyRecord::InvalEntry { name, .. } => Some(name.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert!(names.contains(&b"hello.txt".as_slice()), "{names:?}");
+    assert!(names.contains(&b"new-on-exp.txt".as_slice()), "{names:?}");
+    assert!(batches[0]
+        .records()
+        .iter()
+        .any(|r| matches!(r, NotifyRecord::InvalInode { .. })));
+}

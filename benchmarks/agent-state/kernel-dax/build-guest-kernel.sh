@@ -25,6 +25,15 @@
 # installs vmlinuz-daxprobe (LOCALVERSION -daxprobe), then REVERTS the probe
 # patch so the shared tree stays at the compound stack.
 #
+# NOTIFY=1 applies fuse-notify-queue.patch (p118: the device-initiated
+# invalidation push channel — the guest parks a 4-LISTEN pool on the
+# hiprio queue; the notify-armed daemon completes one per invalidation
+# batch) ON TOP of the compound stack and installs vmlinuz-notify
+# (LOCALVERSION -notify). Like the compound stack, the notify patch STAYS
+# applied (a top-of-stack patch whose reverse-check misfires otherwise);
+# building any other variant on a notify-patched tree is the guarded
+# error below.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
@@ -35,6 +44,7 @@
 #        ATTRCACHE (default unset; 1 = the p77 attrcache variant)
 #        ATIME_ONLY (default unset; 1 = the p77 bisect variant)
 #        PROBE (default unset; 1 = the p98 reclaim-probe variant)
+#        NOTIFY (default unset; 1 = the p118 notify-channel variant)
 set -euo pipefail
 
 KVER=6.17.13
@@ -49,12 +59,14 @@ SKIP_PATCH=$PATCHDIR/fuse-compound-dax-skip.patch
 ATTRCACHE_PATCH=$PATCHDIR/fuse-attrcache-keep.patch
 ATIME_PATCH=$PATCHDIR/fuse-atime-cache.patch
 PROBE_PATCH=$PATCHDIR/fuse-dax-reclaim-probe.patch
+NOTIFY_PATCH=$PATCHDIR/fuse-notify-queue.patch
 SRC=$KBUILD/linux-$KVER
 VARIANT=dax
 if [ "${COMPOUND_RO:-}" = "1" ]; then VARIANT=compound; fi
 if [ "${ATTRCACHE:-}" = "1" ]; then VARIANT=attrcache; fi
 if [ "${ATIME_ONLY:-}" = "1" ]; then VARIANT=atimeonly; fi
 if [ "${PROBE:-}" = "1" ]; then VARIANT=daxprobe; fi
+if [ "${NOTIFY:-}" = "1" ]; then VARIANT=notify; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -90,7 +102,7 @@ compound_stack_present() {
   patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1 && return 0
   patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1
 }
-if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ]; then
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ]; then
   if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound+dax-skip patches already applied"
   elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
@@ -112,6 +124,24 @@ elif compound_stack_present; then
   # opcode in "vmlinuz-dax".
   echo "[kernel-dax] ERROR: compound stack applied but building dax —" >&2
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
+  exit 1
+fi
+if [ "$VARIANT" = notify ]; then
+  # p118 notify channel: top of the compound stack, STAYS applied (like
+  # compound itself — its hunks sit in fuse_i.h/inode.c/virtio_fs.c next
+  # to the compound ones, so a bare compound reverse-check would misfire
+  # once notify is applied; the guard below keeps the shared tree honest).
+  if patch -p1 -R --dry-run -s < "$NOTIFY_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] notify patch already applied"
+  else
+    patch -p1 < "$NOTIFY_PATCH"
+  fi
+elif patch -p1 -R --dry-run -s < "$NOTIFY_PATCH" >/dev/null 2>&1; then
+  # Same shared-tree guard as the compound stack's: a non-notify build on
+  # a notify-patched tree would silently ship the vendor opcode and the
+  # hiprio LISTEN pool in another variant's image.
+  echo "[kernel-dax] ERROR: notify patch applied but building $VARIANT —" >&2
+  echo "  revert (patch -p1 -R < $NOTIFY_PATCH) first." >&2
   exit 1
 fi
 if [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then

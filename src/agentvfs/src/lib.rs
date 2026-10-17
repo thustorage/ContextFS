@@ -22,6 +22,7 @@ pub mod memsnap_mapped;
 pub mod memsnap_prefault;
 pub mod memserve;
 pub mod memserve_fc;
+pub mod notify;
 pub mod object_store;
 pub mod pack_store;
 pub mod tree_delta;

@@ -1,0 +1,416 @@
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -392,6 +392,58 @@
+ 	__u64 content_size;		/* bytes actually served */
+ };
+ 
++/* === AgentVFS p118: device-initiated invalidation push channel === */
++/*
++ * The guest parks a small pool of long-lived LISTEN requests on the
++ * hiprio queue after a successful INIT; the daemon holds them parked and
++ * completes one when it has invalidation batches to deliver. The wire
++ * shapes below (all little-endian) mirror the daemon's fuse-backend-rs
++ * NotifyListenIn / NotifyBatchHeader / NotifyRecordHeader byte for byte.
++ * Negotiation: INIT flags2 bit FUSE_AGENTVFS_NOTIFY — the patched guest
++ * offers it, the notify-armed daemon advertises it back, and both stock
++ * ends fall back (a stock daemon's reply simply lacks the bit, so no
++ * LISTEN is ever posted and the mount is byte-for-byte stock).
++ */
++#define FUSE_AGENTVFS_NOTIFY		(1ULL << 41)
++#define FUSE_AGENTVFS_NOTIFY_LISTEN	0x41470002
++/* The pool: posted once at init-reply time, one repost per completion,
++ * freed (never reposted) on an -ECONNABORTED completion — the daemon's
++ * teardown resolution. */
++#define FUSE_AGENTVFS_NOTIFY_POOL	4
++/* The LISTEN reply buffer (device-writable). A batch that does not fit
++ * arrives flagged INVALIDATE_ALL instead of silently truncated. */
++#define FUSE_AGENTVFS_NOTIFY_MAX_PAYLOAD	4096
++
++struct fuse_agentvfs_notify_listen_in {
++	__u64 max_payload;	/* capacity of the writable reply buffer */
++};
++
++struct fuse_agentvfs_notify_batch {
++	__u32 proto;		/* 1 */
++	__u32 flags;		/* bit0: INVALIDATE_ALL - drop, revalidate all */
++	__u32 count;
++	__u32 pad;
++};
++
++struct fuse_agentvfs_notify_rec {
++	__u32 kind;		/* 1 = INVAL_ENTRY, 2 = INVAL_INODE */
++	__u32 namelen;		/* kind 1 only */
++	__u64 nodeid;		/* kind 1: parent dir; kind 2: the inode */
++	__u64 off;		/* kind 2 only: range start */
++	__u64 len;		/* kind 2 only: 0 = to EOF */
++	/* __u8 name[namelen] for kind 1: inline, no NUL. */
++};
++
++/* The pool post lives in virtio_fs.c; reachable only when virtiofs is
++ * built in (the agentvfs guest config pins it =y). Any other shape —
++ * virtiofs as a module, CUSE, /dev/fuse mounts — gets the stub: no
++ * channel, byte-for-byte stock behavior. */
++#if IS_BUILTIN(CONFIG_VIRTIO_FS)
++void virtio_fs_notify_pool_post(struct fuse_mount *fm);
++#else
++static inline void virtio_fs_notify_pool_post(struct fuse_mount *fm) {}
++#endif
++
+ #define FUSE_ARGS(args) struct fuse_args args = {}
+ 
+ /** The request IO state (for asynchronous processing) */
+@@ -801,6 +853,11 @@
+ 	/** p73: server speaks FUSE_COMPOUND_RO (negotiated at INIT, flags2) */
+ 	unsigned compound_ro:1;
+ 
++	/** p118: server advertises the notify push channel (INIT flags2);
++	 * the LISTEN pool posts at init-reply time and sustains itself by
++	 * reposting from its own completions. */
++	unsigned agentvfs_notify:1;
++
+ 	/** Is opendir/releasedir not implemented by fs? */
+ 	unsigned no_opendir:1;
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1360,6 +1360,8 @@
+ 				fc->writeback_cache = 1;
+ 			if (flags & FUSE_AGENTVFS_COMPOUND_RO)
+ 				fc->compound_ro = 1;
++			if (flags & FUSE_AGENTVFS_NOTIFY)
++				fc->agentvfs_notify = 1;
+ 			if (flags & FUSE_PARALLEL_DIROPS)
+ 				fc->parallel_dirops = 1;
+ 			if (flags & FUSE_HANDLE_KILLPRIV)
+@@ -1456,6 +1458,11 @@
+ 		fc->max_write = arg->minor < 5 ? 4096 : arg->max_write;
+ 		fc->max_write = max_t(unsigned, 4096, fc->max_write);
+ 		fc->conn_init = 1;
++		/* p118: the daemon advertised the channel back — park the
++		 * LISTEN pool on the hiprio queue. No listens, no channel:
++		 * everything else stays stock. */
++		if (fc->agentvfs_notify)
++			virtio_fs_notify_pool_post(fm);
+ 	}
+ 	kfree(ia);
+ 
+@@ -1496,6 +1503,8 @@
+ 	/* p73: offer the compound-RO vendor bit (flags2) — the server
+ 	 * intersects; a stock server's reply simply lacks it. */
+ 	flags |= FUSE_AGENTVFS_COMPOUND_RO;
++	/* p118: offer the notify-channel bit (flags2) the same way. */
++	flags |= FUSE_AGENTVFS_NOTIFY;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -526,6 +526,11 @@
+ 	return 0;
+ }
+ 
++/* p118: forward decl — the hiprio done-work dispatches completed LISTEN
++ * cookies here; the definition sits with the pool machinery below. */
++static void fuse_agentvfs_notify_done(void *cookie,
++				      struct virtio_fs_vq *fsvq);
++
+ /* Work function for hiprio completion */
+ static void virtio_fs_hiprio_done_work(struct work_struct *work)
+ {
+@@ -532,6 +537,14 @@
+ 	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+ 						 done_work);
+ 	struct virtqueue *vq = fsvq->vq;
++	/* p118: LISTEN cookies completed in this pass, processed after the
++	 * lock drops (the apply path sleeps). The pool is
++	 * FUSE_AGENTVFS_NOTIFY_POOL and a repost only happens after
++	 * processing, so the array cannot overflow; the else is a
++	 * belt-and-suspenders against a runaway daemon. */
++	struct fuse_agentvfs_notify *notifies[2 * FUSE_AGENTVFS_NOTIFY_POOL];
++	unsigned int nnotifies = 0;
++	unsigned int i;
+ 
+ 	/* Free completed FUSE_FORGET requests */
+ 	spin_lock(&fsvq->lock);
+@@ -542,6 +550,17 @@
+ 		virtqueue_disable_cb(vq);
+ 
+ 		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
++			/* p118: a completed notify LISTEN rides this queue;
++			 * both cookie shapes start with fuse_in_header, so
++			 * the opcode at offset 0 tells them apart. */
++			if (((struct fuse_in_header *)req)->opcode ==
++			    FUSE_AGENTVFS_NOTIFY_LISTEN) {
++				if (nnotifies < ARRAY_SIZE(notifies))
++					notifies[nnotifies++] = req;
++				else
++					WARN_ON_ONCE(1);
++				continue;
++			}
+ 			kfree(req);
+ 			dec_in_flight_req(fsvq);
+ 		}
+@@ -551,6 +570,12 @@
+ 		schedule_work(&fsvq->dispatch_work);
+ 
+ 	spin_unlock(&fsvq->lock);
++
++	/* p118: resolve the completed LISTENs with the lock dropped — the
++	 * apply path walks inode state (sleeps) and the repost re-locks
++	 * the queue. */
++	for (i = 0; i < nnotifies; i++)
++		fuse_agentvfs_notify_done(notifies[i], fsvq);
+ }
+ 
+ static void virtio_fs_request_dispatch_work(struct work_struct *work)
+@@ -1234,6 +1259,224 @@
+ #endif
+ };
+ 
++/* === AgentVFS p118: device-initiated invalidation push channel === */
++/*
++ * One cookie per LISTEN, all of it in a single allocation: the
++ * scatterlist points into the cookie and the completion handler owns it.
++ * A cookie holds a connection reference — the daemon may keep the listen
++ * parked until after the mount is gone, and the completion must still be
++ * able to name the connection (by then every reverse-inval resolves to
++ * nothing, which is the correct no-op).
++ */
++struct fuse_agentvfs_notify {
++	struct fuse_in_header ih;
++	struct fuse_agentvfs_notify_listen_in in;
++	/* device-writable reply area */
++	struct fuse_out_header oh;
++	char batch[FUSE_AGENTVFS_NOTIFY_MAX_PAYLOAD];
++
++	struct fuse_conn *fc;
++};
++
++/* Post one LISTEN cookie on the hiprio queue — the FORGET shape (raw
++ * scatterlist under the queue lock; a long-lived listen must not ride
++ * the background-request accounting or the interrupt machinery).
++ * Returns 0 when the buffer is queued; a negative error means the queue
++ * is going down and the cookie has been resolved here (connection
++ * reference dropped, freed) — the caller only releases its in-flight
++ * count in that case (see fuse_agentvfs_notify_done). */
++static int fuse_agentvfs_notify_post(struct virtio_fs_vq *fsvq,
++				     struct fuse_agentvfs_notify *notify)
++{
++	struct scatterlist sg[4];
++	struct scatterlist *sgs[2];
++	bool kick;
++	int ret = 0;
++
++	spin_lock(&fsvq->lock);
++	if (!fsvq->connected) {
++		ret = -ENOTCONN;
++		goto out;
++	}
++
++	/* virtqueue_add_sgs counts CHAINS: sgs[] = {out chain, in chain},
++	 * so out_sgs=1, in_sgs=1 — the two out entries and the two in
++	 * entries are each one sg_init_table'd pair (sg_next-linked). */
++	sg_init_table(&sg[0], 2);
++	sg_set_buf(&sg[0], &notify->ih, sizeof(notify->ih));
++	sg_set_buf(&sg[1], &notify->in, sizeof(notify->in));
++	sg_init_table(&sg[2], 2);
++	sg_set_buf(&sg[2], &notify->oh, sizeof(notify->oh));
++	sg_set_buf(&sg[3], notify->batch, sizeof(notify->batch));
++	sgs[0] = &sg[0];
++	sgs[1] = &sg[2];
++
++	if (virtqueue_add_sgs(fsvq->vq, sgs, 1, 1, notify, GFP_ATOMIC)) {
++		ret = -ENOSPC;
++		goto out;
++	}
++
++	inc_in_flight_req(fsvq);
++	kick = virtqueue_kick_prepare(fsvq->vq);
++	spin_unlock(&fsvq->lock);
++
++	if (kick)
++		virtqueue_notify(fsvq->vq);
++	return 0;
++
++out:
++	spin_unlock(&fsvq->lock);
++	fuse_conn_put(notify->fc);
++	kfree(notify);
++	return ret;
++}
++
++/* p118: post the LISTEN pool — mount context, after a successful INIT
++ * negotiated the channel. Each completion reposts its cookie, so the
++ * pool sustains itself; an -ECONNABORTED completion (the daemon's
++ * teardown resolution) frees the cookie instead of reposting. */
++void virtio_fs_notify_pool_post(struct fuse_mount *fm)
++{
++	struct virtio_fs *fs = fm->fc->iq.priv;
++	struct virtio_fs_vq *fsvq = &fs->vqs[VQ_HIPRIO];
++	int i;
++
++	for (i = 0; i < FUSE_AGENTVFS_NOTIFY_POOL; i++) {
++		struct fuse_agentvfs_notify *notify;
++
++		notify = kzalloc(sizeof(*notify), GFP_KERNEL);
++		if (!notify)
++			break;
++		notify->fc = fuse_conn_get(fm->fc);
++		notify->ih = (struct fuse_in_header){
++			.opcode = FUSE_AGENTVFS_NOTIFY_LISTEN,
++			.nodeid = FUSE_ROOT_ID,
++			.unique = fuse_get_unique(&fm->fc->iq),
++			.len = sizeof(notify->ih) + sizeof(notify->in),
++		};
++		notify->in.max_payload = FUSE_AGENTVFS_NOTIFY_MAX_PAYLOAD;
++
++		fuse_agentvfs_notify_post(fsvq, notify);
++	}
++}
++
++/* Apply one reply: parse the batch and resolve every record through the
++ * same helpers the /dev/fuse FUSE_NOTIFY_INVAL_* path uses —
++ * fuse_reverse_inval_entry for a dropped dentry under its parent,
++ * fuse_reverse_inval_inode for one inode's cached attrs + page range
++ * (off 0 len 0 = the whole file), both under fc->killsb exactly as that
++ * path holds it. INVALIDATE_ALL — the daemon's overflow escape, the one
++ * case where records were dropped host-side — takes the coarse path:
++ * every cached dentry on the mount is dropped and re-looked-up (the
++ * kernel's own "XXX: add call to shrink_dcache_sb()" suggestion for
++ * exactly this shape). The TTL revalidation remains the correctness
++ * backstop either way: no coherence argument rests on a push arriving. */
++static void fuse_agentvfs_notify_apply(struct fuse_agentvfs_notify *notify)
++{
++	struct fuse_agentvfs_notify_batch *bh;
++	struct fuse_conn *fc = notify->fc;
++	struct fuse_mount *fm;
++	u32 batch_len, pos, i;
++
++	if (notify->oh.error ||
++	    notify->oh.len < sizeof(notify->oh) + sizeof(*bh) ||
++	    notify->oh.len > sizeof(notify->oh) + sizeof(notify->batch))
++		return;
++	bh = (struct fuse_agentvfs_notify_batch *)notify->batch;
++	if (bh->proto != 1)
++		return;
++	batch_len = notify->oh.len - sizeof(notify->oh);
++
++	down_read(&fc->killsb);
++	if (bh->flags & 1) {
++		/* INVALIDATE_ALL: the coarse escape. The first (usually
++		 * the only) mount of the connection owns the superblock;
++		 * the list is empty once the last mount is going away,
++		 * and a stale push then correctly resolves to nothing. */
++		fm = list_first_entry_or_null(&fc->mounts, struct fuse_mount,
++					      fc_entry);
++		if (fm && fm->sb)
++			shrink_dcache_sb(fm->sb);
++		up_read(&fc->killsb);
++		return;
++	}
++	pos = sizeof(*bh);
++	for (i = 0; i < bh->count; i++) {
++		struct fuse_agentvfs_notify_rec *rec;
++		struct qstr name;
++		char *buf;
++
++		if (pos + sizeof(*rec) > batch_len)
++			break;
++		/* Records are packed back to back, so the __u64 fields can
++		 * sit unaligned; the targets are x86 guests (same read the
++		 * packed wire shapes get everywhere else here). */
++		rec = (struct fuse_agentvfs_notify_rec *)(notify->batch +
++							  pos);
++		pos += sizeof(*rec);
++		if (rec->kind == 1) {
++			/* INVAL_ENTRY: drop the named dentry under the
++			 * parent (the callee computes the name hash and
++			 * bumps the parent's version itself). */
++			if (!rec->namelen || rec->namelen > fc->name_max ||
++			    pos + rec->namelen > batch_len)
++				break;
++			buf = kzalloc(rec->namelen + 1, GFP_KERNEL);
++			if (!buf)
++				break;
++			memcpy(buf, notify->batch + pos, rec->namelen);
++			pos += rec->namelen;
++			name.name = buf;
++			name.len = rec->namelen;
++			name.hash = 0;
++			fuse_reverse_inval_entry(fc, rec->nodeid, 0, &name,
++						 0);
++			kfree(buf);
++		} else if (rec->kind == 2) {
++			/* INVAL_INODE: drop the inode's cached attrs and
++			 * the page-cache range (off 0, len 0 = to EOF —
++			 * the callee maps len 0 to the whole file). */
++			fuse_reverse_inval_inode(fc, rec->nodeid,
++						 (loff_t)rec->off,
++						 (loff_t)rec->len);
++		} else {
++			break;
++		}
++	}
++	up_read(&fc->killsb);
++}
++
++/* Consume one completed LISTEN cookie: apply the batch, then repost the
++ * cookie (the pool sustains itself) or free it. Runs in the hiprio
++ * done-work, NEVER under fsvq->lock. An error completion — the daemon's
++ * -ECONNABORTED teardown resolution — or a queue going down closes the
++ * cookie for good: freed, never reposted. */
++static void fuse_agentvfs_notify_done(void *cookie, struct virtio_fs_vq *fsvq)
++{
++	struct fuse_agentvfs_notify *notify = cookie;
++
++	if (notify->oh.error == 0) {
++		fuse_agentvfs_notify_apply(notify);
++		/* Balance the completed posting, then repost (the repost
++		 * carries its own in-flight count) — skipping the dec leaks
++		 * one count per batch and the unmount drain never
++		 * completes. A failed post (the queue is going down)
++		 * already resolved the cookie — connection reference
++		 * dropped, freed. */
++		dec_in_flight_req(fsvq);
++		fuse_agentvfs_notify_post(fsvq, notify);
++		return;
++	}
++
++	/* Error completion: the daemon resolved the listen as channel-
++	 * closed (its teardown). Free, never repost, and release the
++	 * in-flight count the buffer carried since it was posted — the
++	 * unmount drain waits on it. */
++	dec_in_flight_req(fsvq);
++	fuse_conn_put(notify->fc);
++	kfree(notify);
++}
++
+ static void virtio_fs_send_forget(struct fuse_iqueue *fiq, struct fuse_forget_link *link)
+ {
+ 	struct virtio_fs_forget *forget;
+@@ -1623,6 +1860,25 @@
+ 	spin_lock(&fsvq->lock);
+ 	fsvq->connected = false;
+ 	spin_unlock(&fsvq->lock);
++
++	/* p118: the daemon resolves the parked LISTENs only when it sees
++	 * FUSE_DESTROY (its teardown path), and the drain below waits for
++	 * every in-flight buffer — so the DESTROY must be in flight
++	 * BEFORE the drain, and the parked listens resolve in time (no
++	 * unmount hang). fc->destroy is cleared so fuse_conn_destroy()
++	 * does not send a second one. Without the notify negotiation
++	 * this is skipped entirely: byte-for-byte the stock path. */
++	if (fm->fc->agentvfs_notify && fm->fc->conn_init &&
++	    fm->fc->destroy) {
++		FUSE_ARGS(args);
++
++		args.opcode = FUSE_DESTROY;
++		args.force = true;
++		args.nocreds = true;
++		fuse_simple_request(fm, &args);
++		fm->fc->destroy = false;
++	}
++
+ 	virtio_fs_drain_all_queues(vfs);
+ 
+ 	fuse_conn_destroy(fm);

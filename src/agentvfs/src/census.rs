@@ -167,9 +167,19 @@ pub enum Stage {
     /// pipeline cannot express (dedup-fragmented across the blob) — counted
     /// at the mark predicate, which leaves it UNMARKED (plain FUSE path).
     DaxUnmappable,
+    /// p118 notify channel: batches pushed by the swap paths (count) and
+    /// the records they carried (bytes = record count). Recorded at the
+    /// vfs push helper, so they count accepted pushes, not daemon drains.
+    NotifyBatches,
+    NotifyRecords,
+    /// p118: pending-queue overflow coalesces to one INVALIDATE_ALL batch
+    /// (daemon-side; count-only).
+    NotifyOverflowCoalesced,
+    /// p118: LISTEN requests parked by the daemon intercept (count-only).
+    NotifyParked,
 }
 
-const STAGE_NAMES: [&str; 26] = [
+const STAGE_NAMES: [&str; 30] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -196,6 +206,10 @@ const STAGE_NAMES: [&str; 26] = [
     "read.overlay_bytes",
     "read.base_bytes",
     "dax.unmappable",
+    "notify.batches",
+    "notify.records",
+    "notify.overflow_coalesced",
+    "notify.parked",
 ];
 
 #[derive(Default)]
@@ -241,7 +255,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 26],
+    stages: [OpEntry; 30],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -619,6 +633,13 @@ mod tests {
         c.record_stage(Stage::LookupEnoentMiss, 0, 0);
         c.record_stage(Stage::LookupEnoentProbe, 0, 0);
         c.record_stage(Stage::GetattrEnoentProbe, 0, 0);
+        // p118 notify-channel gauges: batches/records count at the push
+        // site (records ride the bytes slot), overflow + parked at the
+        // daemon channel.
+        c.record_stage(Stage::NotifyBatches, 0, 0);
+        c.record_stage(Stage::NotifyRecords, 0, 5);
+        c.record_stage(Stage::NotifyOverflowCoalesced, 0, 0);
+        c.record_stage(Stage::NotifyParked, 0, 0);
         let line = c.snapshot_line();
         assert!(line.contains("\"store.tier2_fsync\":[2,8000,5000,0]"), "{line}");
         assert!(line.contains("\"store.persist\":[1,900,900,4096]"), "{line}");
@@ -627,6 +648,10 @@ mod tests {
         assert!(line.contains("\"lookup.enoent_miss\":[1,0,0,0]"), "{line}");
         assert!(line.contains("\"lookup.enoent_probe\":[1,0,0,0]"), "{line}");
         assert!(line.contains("\"getattr.enoent_probe\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"notify.batches\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"notify.records\":[1,0,0,5]"), "{line}");
+        assert!(line.contains("\"notify.overflow_coalesced\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"notify.parked\":[1,0,0,0]"), "{line}");
         assert!(!line.contains("opendir.merged"), "{line}");
         let _ = std::fs::remove_file(&path);
     }

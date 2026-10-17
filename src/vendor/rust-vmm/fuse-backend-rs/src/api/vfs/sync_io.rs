@@ -63,6 +63,9 @@ impl FileSystem for Vfs {
             // INIT_EXT through its own init(); upstream discards the return
             // value, so those bits never reached the wire. Union exactly
             // those bits into the reply opts (other backends return none).
+            // p118: AGENTVFS_NOTIFY joined the mask — the notify channel's
+            // vendor bit was negotiated by the backend but discarded here
+            // (the guest never posted its LISTEN pool until this rode).
             let mut merged = n_opts.out_opts;
             for fs in superblocks.iter().flatten() {
                 let sub = fs.init(n_opts.out_opts)?;
@@ -70,7 +73,8 @@ impl FileSystem for Vfs {
                     & (FsOptions::MAP_ALIGNMENT
                         | FsOptions::PERFILE_DAX
                         | FsOptions::INIT_EXT
-                        | FsOptions::AGENTVFS_COMPOUND_RO);
+                        | FsOptions::AGENTVFS_COMPOUND_RO
+                        | FsOptions::AGENTVFS_NOTIFY);
             }
             n_opts.out_opts = merged;
             // === AGENTVFS LOCAL CHANGE END ===

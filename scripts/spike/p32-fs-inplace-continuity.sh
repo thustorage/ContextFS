@@ -50,7 +50,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="${OUT:-/mnt/disk/agentstate/p32-fs-inplace-continuity}"
-FIX=/mnt/disk/agentstate/fc-fixture
+FIX=${FIX:-/mnt/disk/agentstate/fc-fixture}
 IID=pytest-dev__pytest-5631
 NYDUSD=$ROOT/target/release/nydusd
 FC=$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker

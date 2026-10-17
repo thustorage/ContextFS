@@ -143,3 +143,27 @@ excluded from the wedge count (§4cs).
     PROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
     # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-daxprobe
+
+## p118: notify channel (fuse-notify-queue.patch)
+
+`NOTIFY=1` (→ `vmlinuz-notify`): the device-initiated invalidation push
+channel, top of the compound stack. The guest offers INIT flags2 bit
+`FUSE_AGENTVFS_NOTIFY` (1<<41) and, when the daemon advertises it back,
+posts a 4-LISTEN pool on the hiprio queue (`FUSE_AGENTVFS_NOTIFY_LISTEN`
+0x41470002, raw scatterlist cookies beside the FORGETs — the cookie's
+in-header opcode tells the done-work branches apart). The notify-armed
+daemon (`AGENTVFS_NOTIFY=1`) parks them and completes one per
+invalidation batch (first consumer: the swap paths); a reply is an
+ordinary FUSE reply — `OutHeader ‖ batch header ‖ records`, `kind 1`
+INVAL_ENTRY mapped onto `fuse_reverse_inval_entry`, `kind 2`
+INVAL_INODE onto `fuse_reverse_inval_inode`, `INVALIDATE_ALL` (the
+daemon's overflow escape) onto `shrink_dcache_sb`. `-ECONNABORTED`
+(the daemon's DESTROY teardown) frees the cookie, never reposts.
+Bit-not-negotiated → never posted: byte-for-byte stock. Like the
+compound stack, the patch STAYS applied; building any other variant on
+a notify-patched tree fails loudly (the guard mirrors the compound
+one).
+
+    NOTIFY=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify

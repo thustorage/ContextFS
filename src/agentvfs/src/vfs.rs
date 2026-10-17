@@ -409,6 +409,17 @@ const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
 /// and falls back to the stock open path).
 const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
 
+/// p118 (**default OFF** — the spike is opt-in): advertise the vendor
+/// INIT bit `AGENTVFS_NOTIFY` (flags2 bit 41), arm the daemon-side
+/// park/complete channel, and let the swap paths push invalidation
+/// batches into the guest (`=1` arms). The first consumer is the
+/// rollback/branch-swap visibility envelope: post-swap reads observe new
+/// content at the interrupt, not at the TTL. Inert against stock guests
+/// (they never offer bit 41, so no LISTEN is ever posted); a notify-
+/// armed daemon against a stock guest simply never parks anything.
+/// `=0`/unset = stock.
+const ENV_NOTIFY: &str = "AGENTVFS_NOTIFY";
+
 /// p98 hazard-injection debug knob (the reclaim-wedge spike): when
 /// `AGENTVFS_DEBUG_RM_HOLD_FILE` names a path AND that path exists, the next
 /// REMOVEMAPPING handler deletes the file, sleeps
@@ -2216,6 +2227,16 @@ pub struct AgentVfs {
     /// ENV_COMPOUND_RO). Gates the INIT advertise and the `compound_ro`
     /// serve.
     compound_ro_on: bool,
+    /// p118: armed by `AGENTVFS_NOTIFY=1` (opt-in; see ENV_NOTIFY). Gates
+    /// the INIT advertise and the swap paths' batch build+push.
+    notify_on: bool,
+    /// p118: the daemon-side channel endpoint (installed by the nydusd
+    /// backend when its probe first sees an armed, notify-enabled mount —
+    /// the DAX handler precedent for the vfs→backend direction). The
+    /// swap paths push built batches through it; None = push disabled
+    /// (nothing is built, nothing is sent — the TTL backstop is
+    /// untouched). Leaf lock; never held across a blocking call.
+    notify_sink: Mutex<Option<Arc<dyn crate::notify::NotifySink>>>,
     /// Phase 25 block-hybrid shared state (builder + harvest driver; the
     /// builder retains the mount/RAFS configs and bootstrap its views
     /// need). None on the fs arm (default).
@@ -2632,6 +2653,8 @@ impl AgentVfs {
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
             no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() != Ok("0"), // default ON (§4bs re-flip on the p80 fix; =0 opts out)
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
+            notify_on: std::env::var(ENV_NOTIFY).as_deref() == Ok("1"),
+            notify_sink: Mutex::new(None),
             block,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2746,6 +2769,9 @@ impl AgentVfs {
             noflush_ro: false,
             no_writeback: false,
             compound_ro_on: false,
+            // the view never serves FUSE — the notify channel stays inert.
+            notify_on: false,
+            notify_sink: Mutex::new(None),
             block: None,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2759,6 +2785,129 @@ impl AgentVfs {
     /// Whether virtio-fs DAX is enabled for this mount.
     pub fn dax_enabled(&self) -> bool {
         self.dax_enabled
+    }
+
+    /// p118: whether the notify channel is armed (the `AGENTVFS_NOTIFY=1`
+    /// mount). The nydusd backend probes this to arm its park/complete
+    /// channel and install the sink — the DAX probe's shape.
+    pub fn notify_enabled(&self) -> bool {
+        self.notify_on
+    }
+
+    /// p118: install the daemon-side channel endpoint (the backend's
+    /// adapter; called once from the backend's arming probe). Replaces
+    /// any earlier sink — the backend installs exactly one.
+    pub fn install_notify_sink(&self, sink: Arc<dyn crate::notify::NotifySink>) {
+        *self.notify_sink.lock().expect("notify_sink mutex poisoned") = Some(sink);
+    }
+
+    /// p118: push one batch through the sink. Never called under the
+    /// control or identity locks (the sink may take the vring-0 guard,
+    /// which blocks for at most one in-flight kick section); a missing
+    /// sink (channel never armed — stock guest, or not yet parked) drops
+    /// the batch: the TTL revalidation backstop covers everything the
+    /// push would have covered (spec §3).
+    fn notify_push(&self, batch: crate::notify::NotifyBatch) {
+        let records = batch.records().len() as u64;
+        crate::census::stage_gauge(crate::census::Stage::NotifyBatches, 0);
+        crate::census::stage_gauge(crate::census::Stage::NotifyRecords, records);
+        if let Some(sink) = self
+            .notify_sink
+            .lock()
+            .expect("notify_sink mutex poisoned")
+            .clone()
+        {
+            sink.push(batch);
+        }
+    }
+
+    /// The nodeid the inode table currently holds for an exact path, or
+    /// None — never looked up, or drained. None means the guest cannot
+    /// have that node cached (the table is the daemon's map of every
+    /// nodeid the guest has seen), so the batch skips it. Hardlink
+    /// members resolved under a different path are missed here (the
+    /// table keys identity by the most recent lookup path) — they fall
+    /// back to the TTL like every other under-invalidation.
+    fn notify_nodeid_at(&self, path: &[u8]) -> Option<u64> {
+        self.table
+            .live_ids_matching(&|n: &Node| n.path == path)
+            .into_iter()
+            .next()
+    }
+
+    /// p118: the invalidation batch for a computed tree delta — one
+    /// INVAL_ENTRY per changed path against its parent's CURRENT nodeid
+    /// plus, for content-bearing files, one whole-file INVAL_INODE on
+    /// the file's nodeid (the nodeids are stable across the p38 swap:
+    /// the table survives it, only generations move). None when the
+    /// notify channel is disarmed or the delta names nothing resolvable.
+    pub(crate) fn notify_batch_for_ops(
+        &self,
+        ops: &[crate::tree_delta::DeltaOp],
+    ) -> Option<crate::notify::NotifyBatch> {
+        if !self.notify_on {
+            return None;
+        }
+        let mut batch = crate::notify::NotifyBatch::new();
+        for op in ops {
+            let (path, content_bearing) = match op {
+                crate::tree_delta::DeltaOp::File { path, .. } => (path, true),
+                crate::tree_delta::DeltaOp::Symlink { path, .. }
+                | crate::tree_delta::DeltaOp::Mkdir { path, .. }
+                | crate::tree_delta::DeltaOp::Delete { path } => (path, false),
+            };
+            // The delta's paths are absolute ("/a/b/c"); the root itself
+            // never changes, so there is always a parent + name split.
+            // ('/' cannot appear inside a multi-byte UTF-8 sequence, so
+            // the byte index splits cleanly.)
+            let Some(i) = path.rfind('/') else {
+                continue; // malformed path: skip, never guess
+            };
+            let parent_path: &str = if i == 0 { "/" } else { &path[..i] };
+            let name = &path[i + 1..];
+            let Some(parent) = self.notify_nodeid_at(parent_path.as_bytes()) else {
+                continue;
+            };
+            batch.push_entry(parent, name.as_bytes());
+            if content_bearing {
+                if let Some(nodeid) = self.notify_nodeid_at(path.as_bytes()) {
+                    batch.push_inode(nodeid);
+                }
+            }
+        }
+        if batch.is_empty() {
+            None
+        } else {
+            Some(batch)
+        }
+    }
+
+    /// p118, the branch_select shape: this swap carries no ops list, so
+    /// the delta is computed here against the pre-swap overlay the
+    /// caller took. Best-effort by contract: a delta error (a special
+    /// file in the changed set — the tree_delta module's replay rule)
+    /// degrades the batch to the INVALIDATE_ALL coarse escape instead of
+    /// failing the swap; a disarmed channel computes nothing.
+    fn notify_batch_for_swap(
+        &self,
+        before: &BTreeMap<Vec<u8>, WtEntry>,
+    ) -> Option<crate::notify::NotifyBatch> {
+        if !self.notify_on {
+            return None;
+        }
+        let after = crate::tree_delta::overlay_map(&self.wt);
+        match crate::tree_delta::delta_of(self.store.as_ref(), before, &after, &mut |p| {
+            self.base_probe(p)
+        }) {
+            Ok(ops) => self.notify_batch_for_ops(&ops),
+            Err(e) => {
+                warn!(
+                    "agentvfs: notify: swap delta unusable ({e}); pushing INVALIDATE_ALL \
+                     (the guest revalidates the mount, the TTL-class fallback)"
+                );
+                Some(crate::notify::NotifyBatch::invalidate_all())
+            }
+        }
     }
 
     /// Phase 17 opendir cache: test-only arm/disarm. Production arming is the
@@ -2792,6 +2941,14 @@ impl AgentVfs {
     #[doc(hidden)]
     pub fn set_attrs_memo_for_test(&mut self, on: bool) {
         self.attrs_memo_on = on;
+    }
+
+    /// p118 notify channel: test-only arm (same env-race rationale as
+    /// `set_opendir_cache`; production arming is `AGENTVFS_NOTIFY=1` at
+    /// `new`). The sink itself installs through `install_notify_sink`.
+    #[doc(hidden)]
+    pub fn set_notify_for_test(&mut self, on: bool) {
+        self.notify_on = on;
     }
 
     #[doc(hidden)]
@@ -3203,6 +3360,18 @@ impl AgentVfs {
             }
         };
         *self.rb_pack.lock().expect("rb_pack mutex poisoned") = pack;
+        // p118: the invalidation batch is BUILT while the control lock is
+        // still held (it reads only the inode table) but PUSHED after the
+        // lock drops — the push takes the notify channel's locks and may
+        // block briefly on the vring-0 guard, which must never nest under
+        // the control lock. A disarmed channel (AGENTVFS_NOTIFY unset)
+        // builds nothing and pushes nothing: bit-for-bit the pre-p118
+        // behavior, the TTL backstop untouched.
+        let batch = self.notify_batch_for_ops(&ops);
+        drop(control);
+        if let Some(batch) = batch {
+            self.notify_push(batch);
+        }
         Ok(ops)
     }
 
@@ -3602,12 +3771,24 @@ impl AgentVfs {
         // Phase 57 ordering guard (branch_select site): force-land before
         // the tree swap — the guard's call set (spec p57 hazards 2-3).
         self.force_land_locked(&control.branch)?;
+        // p118: the invalidation batch needs the PRE-swap overlay (the
+        // delta is computed against it after the swap, exactly like the
+        // rollback_with_delta shape — this swap has no ops list of its
+        // own because its invalidation is the conservative bump-all).
+        let before = crate::tree_delta::overlay_map(&self.wt);
         self.swap_tree(&root, None)?;
         *self
             .last_open_rewound
             .lock()
             .expect("open_rewound mutex poisoned") = Vec::new();
         control.branch = name.to_string();
+        // p118: build under the control hold, push after it drops (the
+        // push may block on the vring-0 guard; never under control).
+        let batch = self.notify_batch_for_swap(&before);
+        drop(control);
+        if let Some(batch) = batch {
+            self.notify_push(batch);
+        }
         Ok(root)
     }
 
@@ -7095,6 +7276,12 @@ impl FileSystem for AgentVfs {
             // rides along. A stock guest kernel ignores unknown flags2
             // bits; the patched one compounds RO small-file opens.
             opts |= FsOptions::INIT_EXT | FsOptions::AGENTVFS_COMPOUND_RO;
+        }
+        if self.notify_on {
+            // p118: the notify-channel bit (flags2 bit 41), same shape.
+            // The patched guest posts its LISTEN pool on the hiprio queue
+            // only when it sees this bit back; a stock guest ignores it.
+            opts |= FsOptions::INIT_EXT | FsOptions::AGENTVFS_NOTIFY;
         }
         Ok(opts)
     }

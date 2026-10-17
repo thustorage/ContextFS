@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: (Apache-2.0 AND BSD-3-Clause)
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -14,7 +15,7 @@ use std::thread;
 
 use fuse_backend_rs::abi::virtio_fs;
 use fuse_backend_rs::api::{server::Server, Vfs};
-use fuse_backend_rs::transport::{FsCacheReqHandler, Reader, VirtioFsWriter};
+use fuse_backend_rs::transport::{FsCacheReqHandler, Reader, VirtioFsWriter, Writer};
 use vhost::vhost_user::{message::*, Backend, Listener};
 use vhost_user_backend::bitmap::BitmapReplace;
 // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging for migration (Phase 6) ===
@@ -453,6 +454,278 @@ fn maybe_restore_dax_mappings(
     avfs.restore_dax_mappings(&mut handler).map(|_| ())
 }
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel park/complete ===
+// The device-initiated invalidation push channel (spec:
+// docs/superpowers/specs/2026-10-17-agentvfs-p118-notify-channel-design.md).
+// The guest pre-posts a pool of long-lived LISTEN requests on the hiprio
+// queue; `process_queue`'s intercept parks them here (no handle_message,
+// no add_used — the reply is owed later) and completes one when a batch
+// arrives (first consumer: the AgentVfs swap paths, via the NotifySink
+// adapter the backend installs into the mounted AgentVfs).
+//
+// Locking: `inner` (parked + pending) is short-held and NEVER held across
+// the vring guard; the vring-0 guard is taken only inside the completion
+// gate, so at most one thread ever waits on it. `process_queue`'s park
+// path already holds vring 0's guard (listens only arrive on the hiprio
+// queue) and drains under it; the push path (swap thread) and the DESTROY
+// teardown take the guard from the stashed clone. No path holds `inner`
+// while taking the vring guard, so the order cannot invert against the
+// worker's (guard → inner) order.
+const NOTIFY_PENDING_CAP: usize = 64;
+
+/// A parked LISTEN, minus its chain: everything the completion planner
+/// needs. The chain rides alongside in `ParkedListen`.
+#[derive(Clone, Copy, Debug)]
+struct ListenCore {
+    unique: u64,
+    head_index: u16,
+    max_payload: u64,
+}
+
+/// One parked LISTEN: the hiprio avail slot the daemon consumed without
+/// replying. The chain is parked past the loop iteration SOUNDLY: it owns
+/// its `GuestMemoryLoadGuard` (Arc-backed), so the guest memory it
+/// references outlives the kick section. `None` only under test — the
+/// fake-sink unit tests seed cores without chains and skip the write.
+struct ParkedListen {
+    core: ListenCore,
+    chain: Option<DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>>,
+}
+
+/// The channel state: parked listens (bounded by the guest's pool, 4) and
+/// event batches that arrived with nothing parked (mount ramp, repost
+/// lag), capped at [`NOTIFY_PENDING_CAP`] — overflow coalesces to ONE
+/// INVALIDATE_ALL batch, the spec §3 honesty escape.
+#[derive(Default)]
+struct NotifyInner {
+    parked: VecDeque<ParkedListen>,
+    pending: VecDeque<agentvfs::notify::NotifyBatch>,
+}
+
+/// The completion planner (pure; unit-tested): pair pending batches with
+/// parked listens FIFO and encode each reply — `OutHeader ‖ batch` framed
+/// by `agentvfs::notify::encode_reply` against the parked request's
+/// `max_payload`. Consumes exactly min(parked, pending) of each.
+fn plan_completions(
+    parked: &mut VecDeque<ParkedListen>,
+    pending: &mut VecDeque<agentvfs::notify::NotifyBatch>,
+) -> Vec<(ParkedListen, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let (Some(p), Some(batch)) = (parked.front(), pending.front()) {
+        let core = p.core;
+        let bytes = agentvfs::notify::encode_reply(core.unique, core.max_payload, batch);
+        out.push((parked.pop_front().expect("front just checked"), bytes));
+        pending.pop_front().expect("front just checked");
+    }
+    out
+}
+
+/// The teardown planner: every parked listen resolves with
+/// `error = -ECONNABORTED`, no body — the guest frees it and never
+/// reposts (the "channel closed" shape).
+fn plan_teardown(parked: &mut VecDeque<ParkedListen>) -> Vec<(ParkedListen, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some(p) = parked.pop_front() {
+        let bytes = agentvfs::notify::encode_teardown(p.core.unique);
+        out.push((p, bytes));
+    }
+    out
+}
+
+/// The daemon-side channel: the queues of parked listens and pending
+/// batches, the stashed queue-0 vring completions go through, and the
+/// completion gate. Shared `Arc` between the backend (park/teardown) and
+/// the sink adapter the mounted AgentVfs holds (push).
+struct NotifyChannel {
+    inner: Mutex<NotifyInner>,
+    /// The queue-0 vring, cloned out of the backend's stash at the first
+    /// park (the kick that delivered the listen initialized the stash).
+    /// Completions take its guard; the same guard shape the p12 save
+    /// drain uses.
+    vring0: std::sync::OnceLock<VringMutex<AgentVfsGuestMem>>,
+    /// One completion driver at a time: the push path `try_lock`s it and
+    /// leaves the batch pending on contention (a later push, park, or
+    /// teardown drains it — the guest keeps ≤4 listens parked and reposts
+    /// on completion, so nothing waits forever).
+    gate: Mutex<()>,
+    /// Set across the device-state transfer's quiesce window: pushes keep
+    /// queueing but do not complete (the transfer owns every vring guard;
+    /// writing into guest RAM mid-transfer would race the image).
+    paused: AtomicBool,
+}
+
+impl NotifyChannel {
+    fn new() -> Self {
+        NotifyChannel {
+            inner: Mutex::new(NotifyInner::default()),
+            vring0: std::sync::OnceLock::new(),
+            gate: Mutex::new(()),
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    /// Park one listen (called from the intercept, under vring 0's guard
+    /// — listens only arrive on the hiprio queue). A pending batch that
+    /// was waiting for a parked listen drains immediately: the guest is
+    /// always owed its invalidations at the first opportunity.
+    fn park(
+        &self,
+        core: ListenCore,
+        chain: DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>,
+        vring0: &VringMutex<AgentVfsGuestMem>,
+        vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
+    ) {
+        let _ = self.vring0.set(vring0.clone());
+        let had_pending = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.parked.push_back(ParkedListen {
+                core,
+                chain: Some(chain),
+            });
+            !inner.pending.is_empty()
+        };
+        agentvfs::census::stage_gauge(agentvfs::census::Stage::NotifyParked, 0);
+        if had_pending {
+            self.complete_with_guard(vring_state);
+        }
+    }
+
+    /// Push one batch from the swap path (the sink adapter). Nonblocking
+    /// by contract: the state lock is short-held, completion only happens
+    /// under a `try_lock`ed gate; on contention the batch queues and a
+    /// later drain (next push, next parked listen, teardown) delivers it.
+    /// Overflow of the pending queue coalesces to ONE INVALIDATE_ALL
+    /// batch — never a silent loss (spec §3).
+    fn push(&self, batch: agentvfs::notify::NotifyBatch) {
+        let complete_now = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.pending.push_back(batch);
+            if inner.pending.len() > NOTIFY_PENDING_CAP {
+                inner.pending.clear();
+                inner
+                    .pending
+                    .push_back(agentvfs::notify::NotifyBatch::invalidate_all());
+                agentvfs::census::stage_gauge(
+                    agentvfs::census::Stage::NotifyOverflowCoalesced,
+                    0,
+                );
+            }
+            !inner.parked.is_empty()
+        };
+        if !complete_now || self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        self.try_complete();
+    }
+
+    /// The push-path completion: gate `try_lock` (contended → leave the
+    /// batch pending), then the stashed queue-0 guard (blocking, bounded
+    /// by one in-flight kick section), then drain under it.
+    fn try_complete(&self) {
+        let Ok(_gate) = self.gate.try_lock() else {
+            return;
+        };
+        let Some(vring0) = self.vring0.get() else {
+            return;
+        };
+        let mut vring_state = vring0.get_mut();
+        self.complete_with_guard(&mut vring_state);
+    }
+
+    /// Drain parked × pending (or teardown everything) under a held
+    /// queue-0 guard: build the reply `Writer` from the parked chain —
+    /// byte-identical framing to any ordinary reply, same Writer type
+    /// `handle_message` uses — then `add_used` + `signal_used_queue`,
+    /// the same two calls the loop itself makes.
+    fn complete_with_guard(
+        &self,
+        vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
+    ) {
+        let pairs = {
+            let mut inner = self.inner.lock().unwrap();
+            let NotifyInner { parked, pending } = &mut *inner;
+            plan_completions(parked, pending)
+        };
+        self.write_pairs(pairs, vring_state);
+    }
+
+    /// Resolve every parked listen with -ECONNABORTED (DESTROY / queue
+    /// teardown; spec §2). Takes the stashed queue-0 guard — call paths
+    /// that already hold it (the intercept under hiprio) pass their guard
+    /// to [`Self::complete_with_guard`] / teardown helpers instead.
+    fn teardown(&self) {
+        if self.vring0.get().is_none() {
+            // Nothing was ever parked; also the poison-free no-op when
+            // the queue-0 stash never initialized.
+            let mut inner = self.inner.lock().unwrap();
+            inner.parked.clear();
+            return;
+        }
+        let _gate = self.gate.lock().unwrap();
+        let vring0 = self
+            .vring0
+            .get()
+            .expect("checked Some above");
+        let mut vring_state = vring0.get_mut();
+        let pairs = {
+            let mut inner = self.inner.lock().unwrap();
+            plan_teardown(&mut inner.parked)
+        };
+        self.write_pairs(pairs, &mut vring_state);
+    }
+
+    /// Write the planned replies into the parked chains and return the
+    /// descriptors, mirroring `process_queue`'s tail exactly (including
+    /// the EVENT_IDX notification dance). A chain whose `Writer` cannot
+    /// be built is a broken guest descriptor: log, still release the
+    /// slot (a wedged queue is the one unacceptable outcome).
+    fn write_pairs(
+        &self,
+        pairs: Vec<(ParkedListen, Vec<u8>)>,
+        vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
+    ) {
+        for (parked, bytes) in pairs {
+            if let Some(chain) = parked.chain.as_ref() {
+                let mem = chain.memory();
+                let built = VirtioFsWriter::new(mem, chain.clone()).map(Writer::from);
+                match built {
+                    Ok(mut writer) => {
+                        // Writer here is the transport `Writer` enum —
+                        // the exact type `handle_message` replies
+                        // through; a plain `write_all` lands the whole
+                        // framed reply (the virtio Writer is unbuffered).
+                        let write: std::io::Result<()> =
+                            std::io::Write::write_all(&mut writer, &bytes);
+                        if let Err(e) = write {
+                            warn!("agentvfs: notify: reply write failed: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        warn!("agentvfs: notify: reply writer build failed: {e}");
+                    }
+                }
+            }
+            if vring_state.add_used(parked.core.head_index, 0).is_err() {
+                warn!("Couldn't return used descriptors to the ring");
+            }
+            vring_state.signal_used_queue().unwrap();
+        }
+    }
+}
+
+/// The sink endpoint installed into the mounted AgentVfs: turns the swap
+/// paths' batches into channel pushes (the vfs→backend direction; the
+/// downcast + install follows the DAX handler precedent).
+struct NotifySinkAdapter {
+    channel: Arc<NotifyChannel>,
+}
+
+impl agentvfs::notify::NotifySink for NotifySinkAdapter {
+    fn push(&self, batch: agentvfs::notify::NotifyBatch) {
+        self.channel.push(batch);
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===
 // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
 // Field-level synchronization replaces the outer `Mutex<VhostUserFsBackend>`
 // (upstream shape): N vring worker threads — one per request queue, hiprio
@@ -526,6 +799,18 @@ struct VhostUserFsBackend {
     // the p74 flip (§4bj) makes 250 the default — `=0` opts out.
     poll_us: u64,
     // === AGENTVFS LOCAL CHANGE END ===
+    // === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel park/complete ===
+    // The park/complete channel + its arming state. The channel is created
+    // unconditionally (cheap; inert until a LISTEN is parked); `notify_
+    // enabled` is the probe-ONCE cache of the mounted AgentVfs's
+    // `notify_enabled()` (the mount lands before the first FUSE request,
+    // so the first probe's answer is final). Unlike dax_on it caches BOTH
+    // outcomes: notify is default-OFF, so caching only the positive would
+    // re-probe the Vfs map on every request of the default posture.
+    // Arming also installs the sink the swap paths push through.
+    notify: Arc<NotifyChannel>,
+    notify_enabled: std::sync::OnceLock<bool>,
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
@@ -567,6 +852,48 @@ impl VhostUserFsBackend {
         self.dax_enabled.load(Ordering::Relaxed)
     }
 
+    // === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel park/complete ===
+    /// Probe-ONCE notify arming: true when the mounted root fs is an
+    /// AgentVfs with the notify knob on (`AGENTVFS_NOTIFY=1`). First
+    /// arming also installs the sink — the swap paths' push endpoint —
+    /// into the AgentVfs, completing the vfs↔backend channel wiring.
+    /// The negative outcome is cached too (the default posture is OFF);
+    /// the probe is final because the mount always lands before the
+    /// first FUSE request. Inert for stock guests: without a parked
+    /// listen every push just queues (and an unpushed queue drains at
+    /// teardown).
+    fn notify_on(&self) -> bool {
+        *self.notify_enabled.get_or_init(|| {
+            let fs = self.vfs.first_mounted_backend();
+            let on = fs
+                .as_ref()
+                .and_then(|f| {
+                    f.deref()
+                        .as_any()
+                        .downcast_ref::<agentvfs::AgentVfs>()
+                        .map(|av| av.notify_enabled())
+                })
+                .unwrap_or(false);
+            if on {
+                if let Some(avfs) = fs
+                    .as_ref()
+                    .and_then(|f| {
+                        f.deref()
+                            .as_any()
+                            .downcast_ref::<agentvfs::AgentVfs>()
+                    })
+                {
+                    avfs.install_notify_sink(Arc::new(NotifySinkAdapter {
+                        channel: self.notify.clone(),
+                    }));
+                }
+                info!("agentvfs: vhost-user notify channel armed");
+            }
+            on
+        })
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
+
     // There's no way to recover if error happens during processing a virtq, let the caller
     // to handle it.
     // === AGENTVFS LOCAL CHANGE BEGIN: dirty-page logging bitmap (Phase 6) ===
@@ -574,9 +901,15 @@ impl VhostUserFsBackend {
     // bitmap-carrying guest memory (upstream: `MutexGuard<VringState>`).
     // Phase 15: `&self` — every field touched here is synchronized on its
     // own, and N workers run this concurrently on disjoint vrings.
+    // p118: `queue_index` (0 = hiprio) — the notify intercept parks only
+    // queue-0 LISTENs (its completions go to queue 0's used ring; a LISTEN
+    // on a request queue falls through to the server's ENOSYS, and the
+    // DESTROY drain must never run on queue 0 — its teardown takes the
+    // queue-0 stash guard, which the queue-0 worker already holds).
     fn process_queue(
         &self,
         vring_state: &mut MutexGuard<VringState<AgentVfsGuestMem>>,
+        queue_index: usize,
     ) -> std::io::Result<bool> {
     // === AGENTVFS LOCAL CHANGE END ===
         let mut used_any = false;
@@ -600,8 +933,110 @@ impl VhostUserFsBackend {
             used_any = true;
 
             let head_index = chain.head_index();
-            let mem = chain.memory();
 
+            // === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel intercept ===
+            // Park the guest's long-lived LISTENs BEFORE the Server call:
+            // no handle_message, no add_used — the reply is owed later,
+            // when a batch arrives or the channel tears down. The header
+            // peek reads through a throwaway Reader (consuming the real
+            // one would desync handle_message); the parked chain stays
+            // intact for the reply construction. Disarmed mounts skip the
+            // peek entirely: bit-for-bit the stock loop. A peek that
+            // cannot even read the header falls through to the stock
+            // path — the server owns the proper error reply for a broken
+            // chain.
+            // Queue discipline: LISTENs only park off the HIPRIO queue
+            // (queue 0) — completions write to queue 0's used ring, so a
+            // listen arriving on a request queue is the wrong-ring hazard;
+            // it falls through to the server's ENOSYS and the guest learns
+            // the channel is unusable. The DESTROY drain is the inverse:
+            // it must run on a REQUEST queue (its teardown takes the
+            // queue-0 stash guard, which a queue-0 worker already holds),
+            // and 6.17 maps DESTROY there (fs/fuse virtio_fs_send_req →
+            // mq_map); a DESTROY surfacing on queue 0 gets a warn and the
+            // stock path (the parked listens then resolve at daemon exit).
+            if self.notify_on() {
+                if let Ok(mut peek) =
+                    Reader::from_descriptor_chain(chain.memory(), chain.clone())
+                {
+                    let header: fuse_backend_rs::abi::fuse_abi::InHeader =
+                        peek.read_obj().unwrap_or_default();
+                    if header.opcode
+                        == fuse_backend_rs::abi::fuse_abi::Opcode::AgentvfsNotifyListen as u32
+                    {
+                        if queue_index != 0 {
+                            // Wrong ring: a parked listen is completed
+                            // through queue 0's used ring, so parking a
+                            // request-queue chain would corrupt it. Fall
+                            // through — the server's unknown-opcode ENOSYS
+                            // answers the guest honestly.
+                            warn!("agentvfs: notify: LISTEN on request queue {queue_index} — declining to park");
+                        } else {
+                        // The in-body carries the reply capacity; a body
+                        // that will not read degrades to 0 — every reply
+                        // then truncates to the ENOBUFS escape (16-byte
+                        // header only; the guest sees a failed request and
+                        // reposts). The chain's real writable bound is the
+                        // Writer's regardless.
+                        let max_payload: u64 = peek
+                            .read_obj::<fuse_backend_rs::abi::fuse_abi::NotifyListenIn>()
+                            .map(|l| l.max_payload)
+                            .unwrap_or(0);
+                        let core = ListenCore {
+                            unique: header.unique,
+                            head_index,
+                            max_payload,
+                        };
+                        if self.quiesce.load(Ordering::Acquire) {
+                            // The device-state transfer owns the queues:
+                            // the p12 fence needs every consumed chain
+                            // completed before the commit, so a listen
+                            // surfacing here resolves immediately as
+                            // "channel closed" instead of parking past
+                            // the image.
+                            let mut inner = self.notify.inner.lock().unwrap();
+                            inner.parked.push_back(ParkedListen {
+                                core,
+                                chain: Some(chain),
+                            });
+                            let pairs = plan_teardown(&mut inner.parked);
+                            drop(inner);
+                            self.notify.write_pairs(pairs, vring_state);
+                        } else {
+                            // The stashed queue-0 vring: completions take
+                            // its guard (initialized by the very kick
+                            // that delivered this listen).
+                            let vring0 = self.vrings[0].get().expect("hiprio stash at park");
+                            self.notify.park(core, chain, vring0, vring_state);
+                        }
+                        // The avail slot is consumed; the reply is owed
+                        // later. On to the next chain.
+                        continue;
+                        }
+                    }
+                    if header.opcode == fuse_backend_rs::abi::fuse_abi::Opcode::Destroy as u32 {
+                        if queue_index != 0 {
+                            // Teardown: resolve every parked listen with
+                            // -ECONNABORTED before the DESTROY is served
+                            // (kill condition 4 — the guest's umount drain
+                            // waits on them), then let the DESTROY proceed
+                            // byte-for-byte as stock (this arm falls
+                            // through). The teardown takes the stashed
+                            // queue-0 guard; the save drain releases per
+                            // queue (see set_device_state_fd) so this cannot
+                            // cycle against it. Gated OFF queue 0: the
+                            // queue-0 worker already holds that guard (a
+                            // 6.17 DESTROY maps to a request queue anyway).
+                            self.notify.teardown();
+                        } else {
+                            warn!("agentvfs: notify: DESTROY on the hiprio queue — skipping the listen drain");
+                        }
+                    }
+                }
+            }
+            // === AGENTVFS LOCAL CHANGE END ===
+
+            let mem = chain.memory();
             let reader = Reader::from_descriptor_chain(mem, chain.clone())
                 .map_err(Error::InvalidDescriptorChain)?;
             let writer = VirtioFsWriter::new(mem, chain.clone())
@@ -744,6 +1179,10 @@ impl VhostUserFsBackendHandler {
             // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
             poll_us: vring_poll_us_from_env(),
             // === AGENTVFS LOCAL CHANGE END ===
+            // === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel park/complete ===
+            notify: Arc::new(NotifyChannel::new()),
+            notify_enabled: std::sync::OnceLock::new(),
+            // === AGENTVFS LOCAL CHANGE END ===
         };
 
         Ok(VhostUserFsBackendHandler {
@@ -771,6 +1210,7 @@ impl VhostUserFsBackendHandler {
     fn process_kick(
         &self,
         vring_state: &mut MutexGuard<VringState<AgentVfsGuestMem>>,
+        queue_index: usize,
     ) -> VhostUserBackendResult<()> {
         if self.backend.event_idx.load(Ordering::Acquire) {
             // vm-virtio's Queue implementation only checks avail_index
@@ -779,14 +1219,14 @@ impl VhostUserFsBackendHandler {
             // requests on the queue.
             loop {
                 vring_state.disable_notification().unwrap();
-                self.backend.process_queue(vring_state)?;
+                self.backend.process_queue(vring_state, queue_index)?;
                 if !vring_state.enable_notification().unwrap() {
                     break;
                 }
             }
         } else {
             // Without EVENT_IDX, a single call is enough.
-            self.backend.process_queue(vring_state)?;
+            self.backend.process_queue(vring_state, queue_index)?;
         }
         // === AGENTVFS LOCAL CHANGE BEGIN: vring adaptive poll (p73 C) ===
         // The queue just went quiet; spin-poll it for up to poll_us before
@@ -800,7 +1240,7 @@ impl VhostUserFsBackendHandler {
                 + std::time::Duration::from_micros(budget);
             loop {
                 agentvfs::census::stage_gauge(agentvfs::census::Stage::VringPollSpin, 0);
-                if self.backend.process_queue(vring_state)? {
+                if self.backend.process_queue(vring_state, queue_index)? {
                     agentvfs::census::stage_gauge(agentvfs::census::Stage::VringPollHit, 0);
                     break; // found work; the next kick section continues it
                 }
@@ -1018,7 +1458,7 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
             // process_queue picks them up before the fs commit.
             return Ok(());
         }
-        self.process_kick(&mut vring_state)
+        self.process_kick(&mut vring_state, vring_index)
         // === AGENTVFS LOCAL CHANGE END ===
     }
     // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs device state (Phase 6; Phase 15 drain) ===
@@ -1090,23 +1530,33 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
                         }
                         thread::sleep(std::time::Duration::from_millis(2));
                     }
-                    // Guards in queue-index order (slot order); each worker
-                    // holds at most its own vring's guard, so this cannot
-                    // deadlock — it only waits out live sections.
-                    let mut guards: Vec<_> = backend
-                        .vrings
-                        .iter()
-                        .filter_map(|c| c.get())
-                        .map(|v| v.get_mut())
-                        .collect();
-                    for (i, g) in guards.iter_mut().enumerate() {
-                        if let Err(e) = backend.process_queue(g) {
+                    // Guards in queue-index order (slot order), ONE QUEUE
+                    // AT A TIME (p118): each worker holds at most its own
+                    // vring's guard, so waiting out live sections cannot
+                    // deadlock either way — but the p118 DESTROY teardown
+                    // (a worker inside its queue-K section) takes the
+                    // stashed queue-0 guard to resolve parked listens.
+                    // Holding 0 while waiting for K here would cycle
+                    // against it; draining per queue never holds one
+                    // guard while waiting for another.
+                    for (i, slot) in backend.vrings.iter().enumerate() {
+                        let Some(v) = slot.get() else {
+                            continue;
+                        };
+                        let mut g = v.get_mut();
+                        if let Err(e) = backend.process_queue(&mut g, i) {
                             warn!("agentvfs: device-state save: drain of queue {i} failed: {e}");
                         }
                     }
-                    drop(guards);
                 }
                 // === AGENTVFS LOCAL CHANGE END ===
+                // === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel pause ===
+                // The transfer owns every vring guard across the commit;
+                // the notify channel's push-path completion writes into
+                // guest RAM through the stashed queue-0 guard, so it must
+                // not run mid-transfer — push keeps queueing, completion
+                // resumes (and drains) when the transfer ends.
+                backend.notify.paused.store(true, Ordering::Release);
                 let result = match direction {
                     VhostTransferStateDirection::SAVE => {
                         nydus::agentvfs_device_state_save(&vfs, &mut file)
@@ -1124,6 +1574,7 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
                             if let Err(e) =
                                 maybe_restore_dax_mappings(&backend.vu_req, &vfs)
                             {
+                                backend.notify.paused.store(false, Ordering::Release);
                                 backend.quiesce.store(false, Ordering::Release);
                                 return Err(std::io::Error::other(format!(
                                     "agentvfs: DAX mapping restore failed: {e}"
@@ -1135,7 +1586,11 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
                     }
                 };
                 // Phase 15: transfer done — workers may resume sections.
+                // p118: resume notify completions; anything that queued
+                // while paused drains on the next push/park/teardown.
+                backend.notify.paused.store(false, Ordering::Release);
                 backend.quiesce.store(false, Ordering::Release);
+                // === AGENTVFS LOCAL CHANGE END ===
                 if let Err(e) = &result {
                     eprintln!("agentvfs: device-state {direction:?} transfer failed: {e}");
                 }
@@ -1426,6 +1881,196 @@ mod tests {
                 assert_eq!(queues, expect);
             }
         }
+    }
+}
+// === AGENTVFS LOCAL CHANGE END ===
+
+// === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel unit tests ===
+// Host-only, no VM, no real chains: the channel logic (park/complete
+// pairing, overflow coalescing, teardown drain, payload truncation) over
+// fake-sink state — seeded parked cores with `chain: None` (the write
+// half is skipped; the framing is asserted on the planned bytes) — plus
+// the wire format round-trip against the agentvfs-side encoder/decoder.
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+    use agentvfs::notify::NotifySink;
+
+    fn core(unique: u64, max_payload: u64) -> ListenCore {
+        ListenCore {
+            unique,
+            head_index: 7,
+            max_payload,
+        }
+    }
+
+    fn parked(core: ListenCore) -> ParkedListen {
+        ParkedListen { core, chain: None }
+    }
+
+    fn entries_batch(names: &[&str], parent: u64) -> agentvfs::notify::NotifyBatch {
+        let mut b = agentvfs::notify::NotifyBatch::new();
+        for n in names {
+            b.push_entry(parent, n.as_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn completion_pairs_fifo_and_frames_the_reply() {
+        let mut parked_q: VecDeque<ParkedListen> = VecDeque::new();
+        parked_q.push_back(parked(core(11, 4096)));
+        parked_q.push_back(parked(core(22, 4096)));
+        parked_q.push_back(parked(core(33, 4096))); // no batch for this one
+        let mut pending: VecDeque<agentvfs::notify::NotifyBatch> = VecDeque::new();
+        pending.push_back(entries_batch(&["a", "bb"], 1));
+        pending.push_back(entries_batch(&["c"], 2));
+
+        let pairs = plan_completions(&mut parked_q, &mut pending);
+        assert_eq!(pairs.len(), 2, "min(parked, pending) pairs");
+        assert_eq!(pairs[0].0.core.unique, 11);
+        assert_eq!(pairs[1].0.core.unique, 22);
+        assert_eq!(parked_q.len(), 1, "the unmatched listen stays parked");
+        assert!(pending.is_empty());
+
+        let dec = agentvfs::notify::decode_reply(&pairs[0].1).expect("framed reply");
+        assert_eq!(dec.unique, 11);
+        assert_eq!(dec.error, 0);
+        assert_eq!(dec.batch.records().len(), 2);
+        assert!(!dec.batch.is_invalidate_all());
+    }
+
+    #[test]
+    fn reply_truncated_to_max_payload_flips_to_invalidate_all() {
+        let mut parked_q: VecDeque<ParkedListen> = VecDeque::new();
+        parked_q.push_back(parked(core(5, 64))); // OutHeader+batch hdr + one name
+        let mut pending: VecDeque<agentvfs::notify::NotifyBatch> = VecDeque::new();
+        pending.push_back(entries_batch(&["aaaa", "bbbb"], 1));
+        let pairs = plan_completions(&mut parked_q, &mut pending);
+        let dec = agentvfs::notify::decode_reply(&pairs[0].1).unwrap();
+        assert!(
+            dec.batch.is_invalidate_all(),
+            "a record that cannot fit is never silently dropped"
+        );
+        assert!(pairs[0].1.len() <= 64, "the reply respects max_payload");
+    }
+
+    #[test]
+    fn teardown_drains_every_parked_listen_with_econnaborted() {
+        let mut parked_q: VecDeque<ParkedListen> = VecDeque::new();
+        parked_q.push_back(parked(core(1, 4096)));
+        parked_q.push_back(parked(core(2, 4096)));
+        let pairs = plan_teardown(&mut parked_q);
+        assert_eq!(pairs.len(), 2);
+        assert!(parked_q.is_empty());
+        for (p, bytes) in &pairs {
+            assert_eq!(bytes.len(), 16, "header only");
+            let dec = agentvfs::notify::decode_reply(bytes).unwrap();
+            assert_eq!(dec.unique, p.core.unique);
+            assert_eq!(dec.error, -libc::ECONNABORTED);
+            assert!(dec.batch.is_empty());
+        }
+    }
+
+    #[test]
+    fn push_queues_without_parked_and_coalesces_on_overflow() {
+        let chan = NotifyChannel::new();
+        // Nothing parked: the batch queues (mount ramp / repost lag).
+        chan.push(entries_batch(&["x"], 1));
+        assert_eq!(chan.inner.lock().unwrap().pending.len(), 1);
+        assert!(chan.vring0.get().is_none(), "never parked → no completion");
+
+        // Up to the cap everything queues as-is (one batch is already
+        // queued from above)...
+        for i in 0..NOTIFY_PENDING_CAP - 1 {
+            chan.push(entries_batch(&[&format!("p{i}")], 1));
+        }
+        assert_eq!(chan.inner.lock().unwrap().pending.len(), NOTIFY_PENDING_CAP);
+        // ...the next arrival overflows the cap and coalesces the whole
+        // queue to ONE INVALIDATE_ALL batch (spec §3: never a silent loss).
+        chan.push(entries_batch(&["overflow"], 1));
+        {
+            let inner = chan.inner.lock().unwrap();
+            assert_eq!(inner.pending.len(), 1, "coalesced");
+            let batch = inner.pending.front().unwrap();
+            assert!(batch.is_invalidate_all(), "the escape batch is flagged");
+            assert!(batch.records().is_empty());
+        }
+        // Post-coalesce arrivals queue normally again (the next overflow
+        // would collapse again); the escape stays at the front.
+        for i in 0..5 {
+            chan.push(entries_batch(&[&format!("q{i}")], 1));
+        }
+        {
+            let inner = chan.inner.lock().unwrap();
+            assert_eq!(inner.pending.len(), 6);
+            assert!(inner.pending.front().unwrap().is_invalidate_all());
+        }
+    }
+
+    #[test]
+    fn push_with_parked_but_no_vring_leaves_batch_pending() {
+        let chan = NotifyChannel::new();
+        // Seed a parked listen without a chain (fake-sink mode): the
+        // push sees parked non-empty, attempts completion, but the
+        // vring stash was never set (test shortcut) — the batch must
+        // stay pending, never lost.
+        chan.inner
+            .lock()
+            .unwrap()
+            .parked
+            .push_back(parked(core(9, 4096)));
+        chan.push(entries_batch(&["y"], 1));
+        let inner = chan.inner.lock().unwrap();
+        assert_eq!(inner.pending.len(), 1);
+        assert_eq!(inner.parked.len(), 1);
+    }
+
+    #[test]
+    fn paused_channel_queues_but_does_not_complete() {
+        let chan = NotifyChannel::new();
+        chan.inner
+            .lock()
+            .unwrap()
+            .parked
+            .push_back(parked(core(9, 4096)));
+        chan.paused.store(true, Ordering::Release);
+        chan.push(entries_batch(&["z"], 1));
+        // Still queued; the transfer window's push did not write.
+        assert_eq!(chan.inner.lock().unwrap().pending.len(), 1);
+    }
+
+    #[test]
+    fn sink_adapter_forwards_to_the_channel() {
+        let chan = Arc::new(NotifyChannel::new());
+        let adapter = NotifySinkAdapter {
+            channel: chan.clone(),
+        };
+        adapter.push(entries_batch(&["w"], 1));
+        assert_eq!(chan.inner.lock().unwrap().pending.len(), 1);
+        // The trait object the vfs holds is object-safe + shareable.
+        let sink: std::sync::Arc<dyn agentvfs::notify::NotifySink> = Arc::new(adapter);
+        sink.push(entries_batch(&["w2"], 1));
+        assert_eq!(chan.inner.lock().unwrap().pending.len(), 2);
+    }
+
+    #[test]
+    fn listen_wire_opcode_and_flag_are_the_spec_values() {
+        // The §1 constants, pinned against the guest patch's defines.
+        assert_eq!(
+            fuse_backend_rs::abi::fuse_abi::Opcode::AgentvfsNotifyListen as u32,
+            0x4147_0002
+        );
+        assert_eq!(fuse_backend_rs::abi::fuse_abi::AGENTVFS_NOTIFY, 1_u64 << 41);
+        assert_eq!(
+            fuse_backend_rs::abi::fuse_abi::FsOptions::AGENTVFS_NOTIFY,
+            fuse_backend_rs::abi::fuse_abi::FsOptions::from_bits_truncate(1_u64 << 41)
+        );
+        // Round-trips through the From<u32> clamp arm.
+        let op = fuse_backend_rs::abi::fuse_abi::Opcode::from(0x4147_0002u32);
+        assert!(matches!(op, fuse_backend_rs::abi::fuse_abi::Opcode::AgentvfsNotifyListen));
+        let hdr = fuse_backend_rs::abi::fuse_abi::NotifyListenIn { max_payload: 64 };
+        assert_eq!(hdr.max_payload, 64);
     }
 }
 // === AGENTVFS LOCAL CHANGE END ===

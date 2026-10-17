@@ -212,6 +212,15 @@ const HAS_RESEND: u64 = 1_u64 << 39;
 // knob is armed. Bit 40 is outside every upstream assignment as of 6.17.
 pub const AGENTVFS_COMPOUND_RO: u64 = 1_u64 << 40;
 
+// === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel INIT flag ===
+// Vendor INIT flag (flags2) — the device-initiated invalidation push
+// channel (p118). The guest kernel patch offers it; the daemon advertises
+// it only when the notify knob is armed; both stock ends fall back. Bit 41
+// sits next to the compound-RO bit (40), still outside every upstream
+// assignment as of 6.17.
+pub const AGENTVFS_NOTIFY: u64 = 1_u64 << 41;
+// === AGENTVFS LOCAL CHANGE END ===
+
 // This flag indicates whether to enable fd-passthrough. It was defined in the
 // Anolis kernel but not in the upstream kernel. To avoid collision, we'll set
 // it to the most significant bit.
@@ -480,6 +489,10 @@ bitflags! {
         /// AGENTVFS LOCAL CHANGE (p73 B1): the vendor compound-RO
         /// negotiation bit (guest offer × daemon advertise).
         const AGENTVFS_COMPOUND_RO = AGENTVFS_COMPOUND_RO;
+
+        /// AGENTVFS LOCAL CHANGE (p118): the vendor notify-channel
+        /// negotiation bit (guest offer × daemon advertise).
+        const AGENTVFS_NOTIFY = AGENTVFS_NOTIFY;
     }
 }
 
@@ -756,6 +769,12 @@ pub enum Opcode {
     // upstream's range — both ends (guest kernel patch + this daemon) are
     // ours; a stock peer never speaks it.
     CompoundRo = 0x4147_0001,
+    // === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel opcode ===
+    // The long-lived LISTEN the guest parks on the hiprio queue; the
+    // daemon completes it when an invalidation batch is due (p118).
+    // Same vendor space as CompoundRo, one step up.
+    AgentvfsNotifyListen = 0x4147_0002,
+    // === AGENTVFS LOCAL CHANGE END ===
     MaxOpcode = 50,
 
     /* Reserved opcodes: helpful to detect structure endian-ness in case of e.g. virtiofs */
@@ -765,10 +784,14 @@ pub enum Opcode {
 
 impl From<u32> for Opcode {
     fn from(op: u32) -> Opcode {
-        // AGENTVFS LOCAL CHANGE (p73): the vendor opcode sits above
-        // MaxOpcode — pass it through before the catch-all clamp.
+        // AGENTVFS LOCAL CHANGE (p73): the vendor opcodes sit above
+        // MaxOpcode — pass them through before the catch-all clamp.
         if op == Opcode::CompoundRo as u32 {
             return Opcode::CompoundRo;
+        }
+        // AGENTVFS LOCAL CHANGE (p118): the notify LISTEN opcode.
+        if op == Opcode::AgentvfsNotifyListen as u32 {
+            return Opcode::AgentvfsNotifyListen;
         }
         if op >= Opcode::MaxOpcode as u32 {
             return Opcode::MaxOpcode;
@@ -975,6 +998,57 @@ pub struct CompoundRoOut {
     pub content_size: u64,
 }
 unsafe impl ByteValued for CompoundRoOut {}
+
+// === AGENTVFS LOCAL CHANGE BEGIN: p118 notify-channel wire structs ===
+// The device-initiated invalidation push channel (spec:
+// docs/superpowers/specs/2026-10-17-agentvfs-p118-notify-channel-design.md
+// §1). A LISTEN is an ordinary request the guest parks on the hiprio
+// queue; the daemon completes it later with OutHeader{len,error=0,unique}
+// ‖ batch. All little-endian; the guest kernel patch's structs mirror
+// these byte-for-byte.
+/// LISTEN request body (fuse_agentvfs_notify_listen_in): the capacity of
+/// the device-writable reply buffer, bytes.
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NotifyListenIn {
+    pub max_payload: u64,
+}
+unsafe impl ByteValued for NotifyListenIn {}
+
+/// Batch reply header (fuse_agentvfs_notify_batch): the records follow
+/// inline, count of them.
+pub const NOTIFY_PROTO: u32 = 1;
+/// Batch flags bit 0: drop the batch, treat the mount as fully stale —
+/// the overflow escape (spec §3).
+pub const NOTIFY_FLAG_INVALIDATE_ALL: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NotifyBatchHeader {
+    pub proto: u32,
+    pub flags: u32,
+    pub count: u32,
+    pub pad: u32,
+}
+unsafe impl ByteValued for NotifyBatchHeader {}
+
+/// One invalidation record's fixed header (fuse_agentvfs_notify_rec);
+/// kind 1 (INVAL_ENTRY) carries `namelen` name bytes inline right after
+/// it (no NUL), kind 2 (INVAL_INODE) carries none. Unused fields are 0.
+pub const NOTIFY_KIND_INVAL_ENTRY: u32 = 1;
+pub const NOTIFY_KIND_INVAL_INODE: u32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NotifyRecordHeader {
+    pub kind: u32,
+    pub namelen: u32,
+    pub nodeid: u64,
+    pub off: u64,
+    pub len: u64,
+}
+unsafe impl ByteValued for NotifyRecordHeader {}
+// === AGENTVFS LOCAL CHANGE END ===
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

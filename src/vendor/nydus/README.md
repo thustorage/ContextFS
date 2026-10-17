@@ -218,3 +218,30 @@ see nydus-files.txt in this directory.
   lifecycle and assert zero live mappings at checkpoint time.
 - `storage/src/cache/mod.rs`: re-export `filecache::BLOB_DATA_FILE_SUFFIX`
   so the AgentVfs DAX path can name blobcache data files (marked block).
+
+### virtio-fs notify channel (p118, 2026-10-17)
+
+- `nydusd/src/virtiofs.rs`: the device-initiated invalidation push
+  channel (marked blocks, "p118 notify-channel"). `process_queue`'s
+  intercept parks the guest's long-lived LISTEN requests (vendor opcode
+  `AgentvfsNotifyListen = 0x41470002`, hiprio queue) BEFORE the
+  `Server::handle_message` call — no reply is sent, the chain is parked
+  in the `NotifyChannel` (a `Mutex`'d `VecDeque`, pending batches capped
+  at 64 with the INVALIDATE_ALL coalesce-on-overflow escape) and
+  completed later through the per-queue `OnceLock` vring stash (the p12
+  save-drain mechanism, queue 0): `VirtioFsWriter::new(mem, chain)` +
+  `add_used` + `signal_used_queue` under the vring-0 guard. The DESTROY
+  opcode arm drains every parked listen with `-ECONNABORTED`; the
+  device-state transfer pauses push-driven completions for its window
+  (and the save drain releases each queue's guard before taking the
+  next, so the DESTROY teardown cannot cycle against it). The
+  `NotifySinkAdapter` installs into the mounted AgentVfs (`install_
+  notify_sink`, the DAX-handler layering) so the swap paths can push
+  batches; the `agentvfs::notify` crate owns the batch type and the
+  wire encoder (`NotifyListenIn` / `NotifyBatchHeader` /
+  `NotifyRecordHeader`, marked blocks in
+  `rust-vmm/fuse-backend-rs/src/abi/fuse_abi_linux.rs`, plus
+  `AGENTVFS_NOTIFY = 1<<41` / `FsOptions::AGENTVFS_NOTIFY`). Opt-in via
+  `AGENTVFS_NOTIFY=1` (default OFF; the INIT bit is advertised only
+  then). Unit tests live in the `notify_tests` module (fake-sink park/
+  complete/coalesce/teardown over chain-free cores).

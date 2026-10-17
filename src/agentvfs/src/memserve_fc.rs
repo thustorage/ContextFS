@@ -91,6 +91,35 @@
 //! `AGENTVFS_FC_SERVE_THREADS=0` forces the serial loop (serve_fc_serial —
 //! the p114-and-before body, kept bit-identical for A/B and the
 //! exact-fault-count tests); the default is the threaded path.
+//!
+//! p119: the fork-FAMILY serve. A sandbox fork spawns N children that all
+//! restore the SAME manifest against the SAME parent store by construction,
+//! so one serve process can own the whole family: serve_fc_family takes 2N
+//! listeners (child i contributes a firecracker + a backend handshake
+//! listener, children indexed 0..N internally) over ONE shared chunk source
+//! — the point is sibling locality, the children replaying the same suffix
+//! share every decoded chunk and the readahead-warmed page cache instead of
+//! re-decoding per process. The p116 coordinator generalizes in place (the
+//! single-pair path now runs through it at N=1 — serve_fc_listeners is a
+//! thin wrapper, parity pinned by the dual-mode tests): Pending/LiveStream
+//! carry the child, every per-stream worker is unchanged (per-uffd
+//! ownership, the Gate 12 EEXIST cross-wake, and the OwnedUffd
+//! close-on-every-exit discipline ride across untouched). What changes is
+//! failure scope and termination. Failure: a worker's error poisons ONLY
+//! its child — the child's first error is recorded, that child's other
+//! live streams get their stop flag, siblings of other children keep
+//! serving (their shared chunk source stays healthy); a late handshake for
+//! a poisoned child spawns with the stop pre-set (exits immediately,
+//! zeroed stats, no new error). Termination: N>1 exits when every child's
+//! BOTH roles have handshaked (a per-child pair mask, not a raw stream
+//! count) and all workers reported (live == 0, no pendings), or ALL
+//! children poisoned (a single child's poison never short-circuits the
+//! wait — a healthy sibling may still be about to connect), or the global
+//! bound/coordinator fatal — a child that never connects parks the serve
+//! until its owner kills the process, exactly the single-pair
+//! nobody-connected shape; N=1 keeps today's exact rule (established > 0).
+//! At exit any recorded error returns Err(first error in arrival order)
+//! after every stream is reaped (their end lines merge and log first).
 
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -719,6 +748,11 @@ fn wake_range(uffd: RawFd, start: u64, len: u64) -> Result<()> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamStats {
     pub role: &'static str,
+    /// The owning child of a family serve (p119): 0-based, the listener
+    /// pair's position. Single-pair serves — and the serial reference
+    /// loop — are child 0; the CLI's family SERVED_CHILD rollups
+    /// aggregate on it (printed 1-based).
+    pub child: usize,
     pub faults: u64,
     pub pages_served: u64,
     pub bytes_served: u64,
@@ -1417,9 +1451,11 @@ impl Drop for OwnedUffd {
 /// One worker's terminal report: the stream's final stats plus a fatal
 /// error when the stream died of one. Exactly one report per worker, on
 /// every path (run() also converts a panic into one — the coordinator must
-/// never wait on a worker that can never report).
+/// never wait on a worker that can never report). `child` is the owning
+/// family child (p119): the coordinator scopes a poison to it.
 struct WorkerDone {
     id: usize,
+    child: usize,
     role: &'static str,
     stats: StreamStats,
     error: Option<CasError>,
@@ -1433,6 +1469,9 @@ struct WorkerDone {
 /// the worker's WorkerDone (same numbers the serial Stream carried).
 struct StreamWorker {
     id: usize,
+    /// The owning family child (p119): rides every WorkerDone so the
+    /// coordinator can scope a poison; 0 in the single-pair wrapper.
+    child: usize,
     role: &'static str,
     uffd: OwnedUffd,
     regions: Vec<RegionMapping>,
@@ -1459,9 +1498,11 @@ struct StreamWorker {
 }
 
 /// The coordinator's side of an established stream: the handshake conn
-/// (liveness signal only — HUP ends the stream via the worker's flag) and
-/// that worker's stop flag. The uffd is NOT here; the worker owns it.
+/// (liveness signal only — HUP ends the stream via the worker's flag),
+/// that worker's stop flag, and the owning child (the id→child map is the
+/// streams vec slot itself). The uffd is NOT here; the worker owns it.
 struct LiveStream {
+    child: usize,
     conn: UnixStream,
     stop: Arc<AtomicBool>,
 }
@@ -1483,11 +1524,13 @@ impl StreamWorker {
     /// closes before the report is sent).
     fn run(mut self) {
         let id = self.id;
+        let child = self.child;
         let role = self.role;
         let tx = self.tx.clone();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || self.serve()))
             .unwrap_or_else(|p| WorkerDone {
                 id,
+                child,
                 role,
                 stats: StreamStats::default(),
                 error: Some(err(format!("uffd worker panicked: {p:?}"))),
@@ -1498,6 +1541,7 @@ impl StreamWorker {
     fn done(&self, stats: StreamStats, error: Option<CasError>) -> WorkerDone {
         WorkerDone {
             id: self.id,
+            child: self.child,
             role: self.role,
             stats,
             error,
@@ -1511,6 +1555,7 @@ impl StreamWorker {
     fn serve(&mut self) -> WorkerDone {
         let mut stats = StreamStats {
             role: self.role,
+            child: self.child,
             ..Default::default()
         };
         loop {
@@ -1674,16 +1719,11 @@ impl StreamWorker {
 
 /// The THREADED serve loop on already-bound listeners (bind_fc_listeners —
 /// they must be nonblocking; the accept arm tolerates WouldBlock either
-/// way). The p116 default path (serve_fc_serial above is the reference):
-/// the coordinator keeps the poll loop for the LISTENERS, the pending
-/// handshakes, and the established streams' conn liveness (HUP/ERR only —
-/// the uffds live in their workers now), plus the workers' completion
-/// channel; each completed handshake spawns that stream's StreamWorker.
-/// Termination mirrors serve_fc_serial exactly: at least one stream
-/// established and every stream ended (a peer that never connected must
-/// not end the serve; a dead peer ends only its own), or the shared fault
-/// bound reached, or the first fatal error — the error wins over the
-/// stats, like the serial Err.
+/// way). Since p119 this is the single-pair WRAPPER over the family
+/// coordinator below — one child, its two listeners — so the threaded
+/// default runs exactly the code the family serve runs at N=1 (the
+/// dual-mode tests pin the parity); the p116 semantics it preserves are
+/// the family section's N=1 row.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_fc_listeners(
     manifest: &Manifest,
@@ -1694,40 +1734,166 @@ pub fn serve_fc_listeners(
     opts: &FcServeOpts,
     log: &mut dyn FnMut(&str),
 ) -> Result<FcServeStats> {
+    serve_fc_family(
+        manifest,
+        vec![(0, ROLE_FIRECRACKER, front_listener), (0, ROLE_BACKEND, back_listener)],
+        chunks,
+        max_faults,
+        opts,
+        log,
+    )
+}
+
+// -- p119: the fork-family coordinator -------------------------------------------
+//
+// One serve process, N children, 2N listeners. The p116 section's
+// guarantees carry across verbatim — per-uffd worker ownership (the Gate
+// 12 EEXIST cross-wake never mixes uffds), the shared fetch_add fault
+// bound, the OwnedUffd close on every exit path, the Arc+bounded-poll exit
+// signaling — so this section only documents what a family CHANGES:
+//
+// - Failure scoping: a worker's WorkerDone.error poisons ONLY its child.
+//   The child's first error is recorded; that child's other live streams
+//   get their stop flag (an in-flight fill finishes, nothing new is
+//   dispatched — same mechanics as p116's global stop, narrower scope); a
+//   handshake completing for an already-poisoned child spawns its worker
+//   with the stop flag PRE-SET, so it exits immediately with zeroed stats
+//   and reports no error — the reaping needs no special case. Siblings of
+//   other children keep serving: the poison means THIS child's snapshot
+//   cannot be served, not that the shared chunk source is bad (a chunk-
+//   source error would in fact poison every child as each hits it — the
+//   all-poisoned short-circuit below).
+// - Termination: N = max child idx + 1. N>1 exits when every child has
+//   BOTH roles established (the pair_seen mask — a duplicate connect on
+//   one listener never counts as the sibling stream that never came) and
+//   every worker reported (live == 0, pendings empty), or when EVERY
+//   child is poisoned (a SINGLE child's poison never short-circuits the
+//   wait — a healthy sibling may still be about to connect), or on the
+//   global bound / coordinator fatal. N==1 keeps the p116 rule
+//   exactly (established > 0 && live == 0 && pendings empty, plus the
+//   failing short-circuit) — the wrapper above pins the parity. A child
+//   that never connects parks the serve until its owner kills the
+//   process: the family rule is the single-pair nobody-connected shape
+//   scaled by N (one missing child's streams are someone's restore that
+//   has not happened yet — exiting early would strand it).
+// - Exit: any recorded error (or a coordinator fatal) returns Err — the
+//   FIRST error in arrival order — only after every stream has been
+//   reaped (their `stream ended` stats merge and log first, as in p116).
+// - Locality: the family shares ONE manifest and ONE SharedChunks (the
+//   p114 RwLock'd store already takes concurrent readers): N processes
+//   re-decoding the same suffix collapse into one. The touched set stays
+//   shared (union across children — same manifest, OR semantics) and the
+//   prefault is per-child (each child's firecracker handshake fires THAT
+//   child's prefault thread on a dup of that stream's uffd).
+// - Logging: family mode (N>1) prefixes the per-stream end lines and
+//   handshake lines with `c{child} ` (1-based, the pair order) so a
+//   shared serve log stays attributable; N=1 logs p116's lines exactly.
+//   The final `done faults=...` line is unchanged either way.
+//
+// The poll targets here are family-local (FamilyPending/FamilyTarget)
+// rather than a generalization of Pending/PollTarget: the serial loop
+// constructs those and must stay bit-identical.
+
+/// One accepted family connection that has not handshaked yet: the child
+/// rides with it (its listener pair's position).
+struct FamilyPending {
+    child: usize,
+    role: &'static str,
+    conn: UnixStream,
+}
+
+enum FamilyTarget {
+    /// Index into the listeners vec — (child, role) live there.
+    Listener(usize),
+    Pending(usize),
+    StreamConn(usize),
+}
+
+/// Per-child established-pair bits (the N>1 exit's `enough`): which roles
+/// have handshaked at least once.
+const PAIR_FIRECRACKER: u8 = 0b01;
+const PAIR_BACKEND: u8 = 0b10;
+const PAIR_BOTH: u8 = PAIR_FIRECRACKER | PAIR_BACKEND;
+
+/// p119: the FAMILY serve on already-bound listeners. `listeners` is the
+/// family's handshake sockets as (child, role, listener) — child i
+/// contributes one firecracker + one backend listener (children indexed
+/// 0..N internally, N = max child + 1; single-pair callers pass one child
+/// 0 pair, the serve_fc_listeners wrapper's exact shape). One manifest,
+/// one SharedChunks, one bound counter for the whole family; opts' touched
+/// set is shared and opts.prefault fires per child on its own firecracker
+/// handshake. See the section doc for the failure scoping and the
+/// termination rule.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_fc_family(
+    manifest: &Manifest,
+    listeners: Vec<(usize, &'static str, UnixListener)>,
+    chunks: SharedChunks,
+    max_faults: Option<u64>,
+    opts: &FcServeOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcServeStats> {
     crate::census::init("mm");
+    let family = listeners.iter().map(|(c, _, _)| *c).max().unwrap_or(0) + 1;
+    // 1-based `c{i} ` prefix in family mode; the single-pair wrapper
+    // (family == 1) logs the p116 lines verbatim.
+    let tag = |c: usize| if family > 1 { format!("c{} ", c + 1) } else { String::new() };
     let manifest = Arc::new(manifest.clone());
     let faults = Arc::new(AtomicU64::new(0));
     let (tx, rx) = channel::<WorkerDone>();
-    let mut pendings: Vec<Pending> = Vec::new();
+    let mut pendings: Vec<FamilyPending> = Vec::new();
     // One slot per established stream, keyed by worker id (None once its
     // WorkerDone arrived — ids index the vec, so removals can't shift).
     let mut streams: Vec<Option<LiveStream>> = Vec::new();
     let mut done_stats: Vec<StreamStats> = Vec::new();
     let mut established = 0usize;
-    let mut first_error: Option<CasError> = None;
+    // Per-child first error (the poison) and the child of the globally
+    // first error to arrive — the error itself is kept in child_error (a
+    // child's recorded error IS its first-arrived one, and the globally
+    // first arrival recorded it before anything else could).
+    let mut child_error: Vec<Option<CasError>> = (0..family).map(|_| None).collect();
+    let mut first_error_child: Option<usize> = None;
+    // Per-child established-pair mask (the N>1 exit's `enough`): a bit per
+    // role — a duplicate connect on one listener must not count as the
+    // sibling stream that never came.
+    let mut pair_seen = vec![0u8; family];
     let mut coordinator_error: Option<CasError> = None;
     let mut bound_hit = false;
-    let mut prefault_spawned = false;
+    let mut prefault_spawned = vec![false; family];
 
     loop {
         // Reap worker completions first: their final stats merge here (the
-        // serial break's Stream::end() chain), the slot frees, and a
-        // fatal arms the stop-everything below.
+        // serial break's Stream::end() chain), the slot frees, and an
+        // error poisons ITS child only.
         while let Ok(done) = rx.try_recv() {
             let WorkerDone {
                 id,
+                child,
                 role,
                 stats,
                 error,
             } = done;
             streams[id] = None; // the conn's liveness job is over
             log(&format!(
-                "{} stream ended (faults={} pages={} bytes={})",
-                role, stats.faults, stats.pages_served, stats.bytes_served
+                "{}{} stream ended (faults={} pages={} bytes={})",
+                tag(child),
+                role,
+                stats.faults,
+                stats.pages_served,
+                stats.bytes_served
             ));
             done_stats.push(stats);
-            if error.is_some() && first_error.is_none() {
-                first_error = error;
+            if let Some(e) = error {
+                // p119 failure scoping: this child's first error poisons
+                // it (its other live streams stop below); a same-child
+                // duplicate or a second error after the first keeps the
+                // recorded first. Siblings of other children are untouched.
+                if child_error[child].is_none() {
+                    child_error[child] = Some(e);
+                }
+                if first_error_child.is_none() {
+                    first_error_child = Some(child);
+                }
             }
         }
 
@@ -1740,39 +1906,53 @@ pub fn serve_fc_listeners(
                 }
             }
         }
-        // Bound / first error: every live worker stops (an in-flight fill
-        // finishes; nothing new is dispatched). The serve does not return
-        // until each has reported — their final stats merge above, like
-        // the serial break's inline Stream::end().
-        if bound_hit || first_error.is_some() || coordinator_error.is_some() {
+        // Stops: the bound and a coordinator error remain GLOBAL (every
+        // live worker); a poison stops only the poisoned child's own live
+        // streams — the other children keep serving. A late handshake for
+        // a poisoned child pre-sets its stop at spawn (below), so both
+        // orders of handshake-vs-poison are covered.
+        let global_stop = bound_hit || coordinator_error.is_some();
+        if global_stop || child_error.iter().any(|e| e.is_some()) {
             for s in streams.iter().flatten() {
-                s.stop.store(true, Ordering::Release);
+                if global_stop || child_error[s.child].is_some() {
+                    s.stop.store(true, Ordering::Release);
+                }
             }
         }
 
-        // Exit only when at least one stream was established and every
-        // stream has ended — the serial loop-top rule. A bound/fatal
-        // short-circuits it: pendings die unprocessed, exactly like the
-        // serial break they'd outlive.
+        // Exit: N==1 keeps the p116 rule exactly (established > 0, every
+        // stream ended, no pendings; the failing short-circuit kills the
+        // pendings unprocessed, like the serial break they'd outlive —
+        // at N==1 the one child's error IS all_poisoned, so p116's
+        // error-in-failing rule is preserved exactly). N>1 needs every
+        // child's BOTH roles established (the pair_seen mask — a raw
+        // stream count would let a duplicate connect mask a sibling
+        // stream that never came) — one child's teardown must not end the
+        // family that other children still expect to connect to (the
+        // late-second-child case), and a child that never connects parks
+        // the serve until its owner kills it. A SINGLE child's poison
+        // never short-circuits the wait (a healthy sibling may still be
+        // about to connect); only ALL-children-poisoned does — every
+        // child's snapshot is unservable, nothing left to wait for.
         let live = streams.iter().flatten().count();
-        let failing = bound_hit || first_error.is_some() || coordinator_error.is_some();
-        if live == 0 && (failing || (established > 0 && pendings.is_empty())) {
+        let failing = bound_hit || coordinator_error.is_some();
+        let all_poisoned = child_error.iter().all(|e| e.is_some());
+        let enough = if family > 1 { pair_seen.iter().all(|b| *b == PAIR_BOTH) } else { established > 0 };
+        if live == 0 && (failing || all_poisoned || (pendings.is_empty() && enough)) {
             break;
         }
 
         // (rebuild the poll set every pass: it is ≤ a handful of fds; the
         // timeout is the completion/exit-signal wake — see WORKER_POLL_MS)
         let mut fds: Vec<libc::pollfd> = Vec::new();
-        let mut targets: Vec<PollTarget> = Vec::new();
-        for (listener, role) in
-            [(&front_listener, ROLE_FIRECRACKER), (&back_listener, ROLE_BACKEND)]
-        {
+        let mut targets: Vec<FamilyTarget> = Vec::new();
+        for (i, (_, _, listener)) in listeners.iter().enumerate() {
             fds.push(libc::pollfd {
                 fd: listener.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
-            targets.push(PollTarget::Listener(role));
+            targets.push(FamilyTarget::Listener(i));
         }
         for (i, p) in pendings.iter().enumerate() {
             fds.push(libc::pollfd {
@@ -1780,7 +1960,7 @@ pub fn serve_fc_listeners(
                 events: libc::POLLIN,
                 revents: 0,
             });
-            targets.push(PollTarget::Pending(i));
+            targets.push(FamilyTarget::Pending(i));
         }
         for (i, s) in streams.iter().enumerate() {
             if let Some(s) = s {
@@ -1789,7 +1969,7 @@ pub fn serve_fc_listeners(
                     events: 0, // HUP/ERR only: the protocol has no inbound bytes
                     revents: 0,
                 });
-                targets.push(PollTarget::StreamConn(i));
+                targets.push(FamilyTarget::StreamConn(i));
             }
         }
 
@@ -1815,33 +1995,31 @@ pub fn serve_fc_listeners(
                 continue;
             }
             match target {
-                PollTarget::Listener(role) => accepts.push(*role),
-                PollTarget::Pending(i) => {
+                FamilyTarget::Listener(i) => accepts.push(*i),
+                FamilyTarget::Pending(i) => {
                     if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                         pending_ready.push(*i);
                     }
                 }
-                PollTarget::StreamConn(i) => {
+                FamilyTarget::StreamConn(i) => {
                     if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
                         != 0
                     {
                         conn_dead.push(*i);
                     }
                 }
-                // No StreamUffd here: each uffd is polled by its worker.
-                PollTarget::StreamUffd(_) => {}
             }
         }
 
-        for role in accepts {
-            let listener = if role == ROLE_FIRECRACKER {
-                &front_listener
-            } else {
-                &back_listener
-            };
+        for li in accepts {
+            let (child, role, listener) = (&listeners[li].0, &listeners[li].1, &listeners[li].2);
             match listener.accept() {
                 Ok((conn, _)) => match set_nonblocking(&conn) {
-                    Ok(()) => pendings.push(Pending { role, conn }),
+                    Ok(()) => pendings.push(FamilyPending {
+                        child: *child,
+                        role,
+                        conn,
+                    }),
                     Err(e) => coordinator_error = Some(e),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -1854,22 +2032,24 @@ pub fn serve_fc_listeners(
         pending_ready.dedup();
         for i in pending_ready.into_iter().rev() {
             let pending = pendings.remove(i);
+            let (child, role) = (pending.child, pending.role);
             match recv_handshake(&pending.conn) {
                 Ok((regions, uffd)) => {
                     log(&format!(
-                        "{} handshake: {} region(s), uffd fd {}",
-                        pending.role,
+                        "{}{} handshake: {} region(s), uffd fd {}",
+                        tag(child),
+                        role,
                         regions.len(),
                         uffd
                     ));
-                    // Phase 11 prefault: the handshake is the FC serve's
-                    // ready signal — registration just went live, so the
-                    // hinted slots can be pushed into guest RAM through a
-                    // dup of this uffd (the dup moves to the prefault
-                    // thread and is its own to close; the worker spawned
-                    // below owns the ORIGINAL fd). Firecracker-side only
-                    // (its VMAs are the guest vCPUs' view).
-                    if pending.role == ROLE_FIRECRACKER && !prefault_spawned {
+                    // Phase 11 prefault, per child (p119): child c's
+                    // firecracker handshake is c's ready signal — the
+                    // hinted slots push through a dup of THAT stream's uffd
+                    // (the dup moves to the prefault thread and is its own
+                    // to close; the worker spawned below owns the ORIGINAL
+                    // fd). Firecracker-side only (its VMAs are the guest
+                    // vCPUs' view).
+                    if role == ROLE_FIRECRACKER && !prefault_spawned[child] {
                         if let Some(hinted) = &opts.prefault {
                             let dup = unsafe { libc::dup(uffd) };
                             if dup < 0 {
@@ -1893,20 +2073,30 @@ pub fn serve_fc_listeners(
                                         &mut plog,
                                     );
                                 });
-                                prefault_spawned = true;
+                                prefault_spawned[child] = true;
                             }
                         }
                     }
                     let id = streams.len();
-                    let stop = Arc::new(AtomicBool::new(false));
+                    // An already-poisoned child's late handshake spawns
+                    // with the stop flag pre-set: the worker exits at its
+                    // first loop-top check — zeroed stats, no new error,
+                    // the uffd closed by its OwnedUffd on the way out (a
+                    // leaked registration would wedge the faulting thread
+                    // forever). The reaping stays special-case-free.
+                    let stop = Arc::new(AtomicBool::new(child_error[child].is_some()));
                     streams.push(Some(LiveStream {
+                        child,
                         conn: pending.conn,
                         stop: Arc::clone(&stop),
                     }));
                     established += 1;
+                    pair_seen[child] |=
+                        if role == ROLE_FIRECRACKER { PAIR_FIRECRACKER } else { PAIR_BACKEND };
                     let worker = StreamWorker {
                         id,
-                        role: pending.role,
+                        child,
+                        role,
                         uffd: OwnedUffd(uffd),
                         regions,
                         manifest: Arc::clone(&manifest),
@@ -1923,7 +2113,7 @@ pub fn serve_fc_listeners(
                         // failure: the registration is gone, the stream is
                         // dead — a fatal like any other worker error.
                         streams[id] = None;
-                        log(&format!("{} worker spawn failed: {e}", pending.role));
+                        log(&format!("{}{} worker spawn failed: {e}", tag(child), role));
                         coordinator_error = Some(CasError::Io(e));
                     }
                 }
@@ -1933,8 +2123,9 @@ pub fn serve_fc_listeners(
                     // malformed handshake (bad JSON, no fd) is a protocol
                     // violation between our own components and stays fatal.
                     log(&format!(
-                        "{} peer went away before its handshake ({e}; ignored)",
-                        pending.role
+                        "{}{} peer went away before its handshake ({e}; ignored)",
+                        tag(child),
+                        role
                     ));
                 }
                 Err(e) => {
@@ -1953,8 +2144,16 @@ pub fn serve_fc_listeners(
     }
 
     // A worker or coordinator fatal wins over the stats — the serial Err
-    // path returns none either.
-    if let Some(e) = first_error.or(coordinator_error) {
+    // path returns none either. The first error in ARRIVAL order: the
+    // first child whose WorkerDone.error landed; the error itself is that
+    // child's recorded first (set in the same reap). Every stream has been
+    // reaped by now (their end lines merged and logged at the loop top).
+    if let Some(c) = first_error_child {
+        if let Some(e) = child_error[c].take() {
+            return Err(e);
+        }
+    }
+    if let Some(e) = coordinator_error {
         return Err(e);
     }
     let mut stats = FcServeStats::default();
@@ -1970,6 +2169,42 @@ pub fn serve_fc_listeners(
         stats.faults, stats.pages_served, stats.bytes_served
     ));
     Ok(stats)
+}
+
+/// p119: bind every (front, back) handshake-listener pair, then serve the
+/// family — the CLI's eager family arm. bind_fc_listeners' startup
+/// semantics, generalized: every stale path goes first, then every bind —
+/// ALL 2N sockets exist before the coordinator starts (bind-before-serve:
+/// any child's restore-driven handshake may land the moment its socket
+/// exists, and must queue in the kernel backlog, never be refused). Pair
+/// order is the child index (0-based internally, 1-based in the logs and
+/// the CLI's SERVED_CHILD lines).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_fc_family_socks(
+    manifest: &Manifest,
+    pairs: &[(PathBuf, PathBuf)],
+    chunks: SharedChunks,
+    max_faults: Option<u64>,
+    opts: &FcServeOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcServeStats> {
+    for (front, back) in pairs {
+        for path in [front, back] {
+            if path.exists() {
+                std::fs::remove_file(path).map_err(CasError::Io)?;
+            }
+        }
+    }
+    let mut listeners = Vec::with_capacity(pairs.len() * 2);
+    for (i, (front, back)) in pairs.iter().enumerate() {
+        let front_listener = UnixListener::bind(front).map_err(CasError::Io)?;
+        let back_listener = UnixListener::bind(back).map_err(CasError::Io)?;
+        front_listener.set_nonblocking(true).map_err(CasError::Io)?;
+        back_listener.set_nonblocking(true).map_err(CasError::Io)?;
+        listeners.push((i, ROLE_FIRECRACKER, front_listener));
+        listeners.push((i, ROLE_BACKEND, back_listener));
+    }
+    serve_fc_family(manifest, listeners, chunks, max_faults, opts, log)
 }
 
 
@@ -2400,5 +2635,545 @@ mod tests {
         // thread — nobody is serving. A poll-readiness assert was tried
         // and dropped: hugetlbfs uffds can report spurious readiness
         // (POLLERR) after the prefault COPY closes its dup fd.)
+    }
+
+    // -- p119: the fork-family coordinator -----------------------------------
+    //
+    // The family twin of the p116 topology: N children, each a memfd with
+    // TWO registered VMAs (firecracker + backend) of its own, all 2N uffds
+    // handed to ONE serve_fc_family over 2N listeners. THREADED-path only;
+    // the single-pair parity is pinned by serve_fc_listeners running the
+    // same coordinator at N=1 (the dual-mode integration tests). Same skip
+    // convention: pass with a note when /dev/userfaultfd is unavailable.
+
+    fn uffd_available() -> bool {
+        let fd = unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return false;
+        }
+        let uffd = unsafe { libc::ioctl(fd, USERFAULTFD_IOC_NEW, 0) };
+        let ok = uffd >= 0;
+        if ok {
+            unsafe { libc::close(uffd) };
+        }
+        unsafe { libc::close(fd) };
+        ok
+    }
+
+    /// One family child: its own memfd (guest RAM) with two MAP_SHARED
+    /// VMAs (the firecracker-side and backend-side mappings), each
+    /// MISSING-registered with its own uffd — the production shape, per
+    /// child. Uffd fds the test closes early go to -1 (close(-1) is a
+    /// harmless EINVAL; the Drop tolerates it).
+    struct FamilyMem {
+        memfd: RawFd,
+        vma_fc: u64,
+        vma_be: u64,
+        uffd_fc: RawFd,
+        uffd_be: RawFd,
+        len: u64,
+    }
+
+    fn register_uffd_missing(vma: u64, len: u64) -> RawFd {
+        let devfd =
+            unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        assert!(devfd >= 0, "open(/dev/userfaultfd): {}", std::io::Error::last_os_error());
+        let uffd = unsafe { libc::ioctl(devfd, USERFAULTFD_IOC_NEW, libc::O_CLOEXEC) };
+        unsafe { libc::close(devfd) };
+        assert!(uffd >= 0, "USERFAULTFD_IOC_NEW: {}", std::io::Error::last_os_error());
+        let mut api = UffdioApi { api: 0xAA, features: 0, ioctls: 0 };
+        let r = unsafe { libc::ioctl(uffd, UFFDIO_API, &mut api) };
+        assert_eq!(r, 0, "UFFDIO_API: {}", std::io::Error::last_os_error());
+        let mut reg =
+            UffdioRegister { range_start: vma, range_len: len, mode: UFFDIO_MODE_MISSING, ioctls: 0 };
+        let r = unsafe { libc::ioctl(uffd, UFFDIO_REGISTER, &mut reg) };
+        assert_eq!(r, 0, "UFFDIO_REGISTER: {}", std::io::Error::last_os_error());
+        uffd
+    }
+
+    impl FamilyMem {
+        fn new(pages: u64) -> Self {
+            let len = pages * PAGE_SIZE;
+            let memfd = unsafe {
+                libc::syscall(libc::SYS_memfd_create, c"fam119".as_ptr(), 0u32) as i32
+            };
+            assert!(memfd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+            let r = unsafe { libc::ftruncate(memfd, len as i64) };
+            assert_eq!(r, 0, "ftruncate: {}", std::io::Error::last_os_error());
+            let map = || unsafe {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    memfd,
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+                p as u64
+            };
+            let (vma_fc, vma_be) = (map(), map());
+            let uffd_fc = register_uffd_missing(vma_fc, len);
+            let uffd_be = register_uffd_missing(vma_be, len);
+            FamilyMem { memfd, vma_fc, vma_be, uffd_fc, uffd_be, len }
+        }
+
+        /// Close the TEST-side uffd fds early: once the serve side's copies
+        /// are closed too (worker exit), a parked fault falls through to the
+        /// kernel's normal shmem path — the poison test's un-wedge
+        /// discipline (the torn-artifact scenario's).
+        fn release_uffds(&mut self) {
+            for fd in [&mut self.uffd_fc, &mut self.uffd_be] {
+                if *fd >= 0 {
+                    unsafe { libc::close(*fd) };
+                    *fd = -1;
+                }
+            }
+        }
+    }
+
+    impl Drop for FamilyMem {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.vma_fc as *mut libc::c_void, self.len as usize);
+                libc::munmap(self.vma_be as *mut libc::c_void, self.len as usize);
+                for fd in [self.uffd_fc, self.uffd_be] {
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                }
+                libc::close(self.memfd);
+            }
+        }
+    }
+
+    /// Chunk content keyed on the hash's first byte: distinct planted
+    /// hashes give distinct per-child fill patterns with no store behind
+    /// them (OnePageChunks' trick, parameterized).
+    struct HashFillChunks;
+
+    impl crate::memserve::ChunkSource for HashFillChunks {
+        fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
+            let mut body = Vec::with_capacity(8 + NP);
+            body.extend_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+            body.extend_from_slice(&[h.0[0]; NP]);
+            Ok(body)
+        }
+        fn store_mut(&self) -> StoreMut<'_> {
+            unimplemented!("the family tests never write a store")
+        }
+    }
+
+    /// A chunk source that fails ONLY for the planted poison hash — the
+    /// poison test's gate: child 1's fills (the healthy hash) pass, child
+    /// 2's (the poison) error.
+    struct PoisonChunks {
+        poison: Hash,
+    }
+
+    impl crate::memserve::ChunkSource for PoisonChunks {
+        fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
+            if *h == self.poison {
+                return Err(err("poisoned chunk (family poison test)"));
+            }
+            let mut body = Vec::with_capacity(8 + NP);
+            body.extend_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+            body.extend_from_slice(&[0x11u8; NP]);
+            Ok(body)
+        }
+        fn store_mut(&self) -> StoreMut<'_> {
+            unimplemented!("the family tests never write a store")
+        }
+    }
+
+    /// A single-block manifest carrying `hashes` verbatim (one slot each).
+    fn slots_manifest(hashes: &[Hash]) -> Manifest {
+        Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"ram0".to_vec(),
+                used_length: (hashes.len() as u64) * PAGE_SIZE,
+                page_hashes: hashes.to_vec(),
+            }],
+            tail_hash: zero_chunk_hash(),
+            branch: "main".into(),
+            fs_root: zero_chunk_hash(),
+        }
+    }
+
+    /// The family tests' socket pairs: child i's (front, back) paths.
+    fn family_pairs(dir: &Path, name: &str, n: usize) -> Vec<(PathBuf, PathBuf)> {
+        (1..=n)
+            .map(|i| {
+                (
+                    dir.join(format!("{name}-c{i}.front")),
+                    dir.join(format!("{name}-c{i}.back")),
+                )
+            })
+            .collect()
+    }
+
+    /// Wait for every family socket to exist (the wait_listeners shape).
+    fn wait_family_socks(pairs: &[(PathBuf, PathBuf)]) {
+        for _ in 0..100 {
+            if pairs.iter().all(|(f, b)| f.exists() && b.exists()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("family serve never bound its sockets");
+    }
+
+    /// Handshake one child's two streams: region spans the child's whole
+    /// memfd through each VMA. Returns the two conns (liveness handles).
+    fn handshake_child(
+        pairs: &[(PathBuf, PathBuf)],
+        child: usize,
+        k: &FamilyMem,
+        pages: u64,
+    ) -> (UnixStream, UnixStream) {
+        let region = |base: u64| {
+            vec![RegionMapping { base, size: pages * PAGE_SIZE, offset: 0, granule: PAGE_SIZE }]
+        };
+        let fc = UnixStream::connect(&pairs[child].0).expect("fc connect");
+        send_handshake(&fc, &region(k.vma_fc), k.uffd_fc).expect("fc handshake");
+        let be = UnixStream::connect(&pairs[child].1).expect("be connect");
+        send_handshake(&be, &region(k.vma_be), k.uffd_be).expect("be handshake");
+        (fc, be)
+    }
+
+    /// Read one byte at vma+off (the faulting read).
+    fn fam_rd(vma: u64, off: u64) -> u8 {
+        unsafe { ((vma + off) as *const u8).read_volatile() }
+    }
+
+    /// parallel-fill correctness across the family (test 1): 2 children ×
+    /// 2 streams over ONE family serve, all four readers barrier-started
+    /// together on disjoint page sets, so all four workers fill in
+    /// parallel. Exact per-stream stats (per-page fills, no bound) sum to
+    /// the aggregate; every page of each child's two VMAs holds that
+    /// child's distinct pattern.
+    #[test]
+    fn family_two_children_parallel_fills() {
+        if !uffd_available() {
+            eprintln!("skip: /dev/userfaultfd not accessible");
+            return;
+        }
+        const N: usize = 64; // faulting pages per stream
+        // 4N slots: child 1's quarters (slots [0, 2N)) are 0xAA, child 2's
+        // ([2N, 4N)) are 0xBB.
+        let mut hashes = vec![Hash([0xAAu8; 32]); 2 * N];
+        hashes.resize(4 * N, Hash([0xBBu8; 32]));
+        let m = slots_manifest(&hashes);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairs = family_pairs(dir.path(), "fam", 2);
+        let chunks = crate::memserve::shared_chunks(HashFillChunks);
+        let (m_srv, p_srv) = (m.clone(), pairs.clone());
+        let serve = std::thread::spawn(move || {
+            let mut log = |_: &str| {};
+            serve_fc_family_socks(
+                &m_srv,
+                &p_srv,
+                chunks,
+                None,
+                &FcServeOpts::default(),
+                &mut log,
+            )
+            .expect("family serve")
+        });
+        wait_family_socks(&pairs);
+
+        let kids = [FamilyMem::new(4 * N as u64), FamilyMem::new(4 * N as u64)];
+        let conns: Vec<(UnixStream, UnixStream)> =
+            kids.iter().enumerate().map(|(i, k)| handshake_child(&pairs, i, k, 4 * N as u64)).collect();
+
+        // Four readers start together; each faults its own disjoint page
+        // set through ITS stream (c1-fc [0,N), c1-be [N,2N), c2-fc [2N,3N),
+        // c2-be [3N,4N)) and pins the content (raw pointers cross the
+        // thread boundary as usize — the file's convention).
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let read_range = |vma: u64, lo: usize, hi: usize, want: u8| {
+            let barrier = Arc::clone(&barrier);
+            let addr = vma as usize;
+            std::thread::spawn(move || {
+                let vma = addr as u64;
+                barrier.wait();
+                for i in lo..hi {
+                    let b = unsafe { ((vma + i as u64 * PAGE_SIZE) as *const u8).read_volatile() };
+                    assert_eq!(b, want, "page {i} content");
+                }
+            })
+        };
+        let r1 = read_range(kids[0].vma_fc, 0, N, 0xAA);
+        let r2 = read_range(kids[0].vma_be, N, 2 * N, 0xAA);
+        let r3 = read_range(kids[1].vma_fc, 2 * N, 3 * N, 0xBB);
+        let r4 = read_range(kids[1].vma_be, 3 * N, 4 * N, 0xBB);
+        for r in [r1, r2, r3, r4] {
+            r.join().expect("reader");
+        }
+
+        drop(conns);
+        let stats = serve.join().expect("join");
+        assert_eq!(stats.streams.len(), 4, "one ended stream per family stream");
+        for (child, want) in [(0usize, 0xAAu8), (1, 0xBB)] {
+            for role in [ROLE_FIRECRACKER, ROLE_BACKEND] {
+                let s = stats
+                    .streams
+                    .iter()
+                    .find(|s| s.child == child && s.role == role)
+                    .expect("per-child per-stream stats");
+                assert_eq!(s.faults, N as u64, "c{} {role}: every page faulted once", child + 1);
+                assert_eq!(s.pages_served, N as u64);
+                assert_eq!(s.bytes_served, N as u64 * PAGE_SIZE);
+                assert_eq!(s.extents_served, N as u64, "per-page fills (readahead 0)");
+            }
+            // The child's distinct pattern, re-verified through each VMA's
+            // OWN faulted range (page indexes are per-VMA: child 1's
+            // streams faulted [0,N)/[N,2N), child 2's [2N,3N)/[3N,4N)) —
+            // present PTEs, no faults, no serve. (A read of a page whose
+            // PTE is missing re-faults on THIS uffd MISSING registration,
+            // and with the serve gone it would park forever; the mid-serve
+            // cross-uffd EEXIST wake is the poison test's pin.)
+            let k = &kids[child];
+            let lo_fc = if child == 0 { 0 } else { 2 * N };
+            let lo_be = if child == 0 { N } else { 3 * N };
+            for (vma, lo) in [(k.vma_fc, lo_fc), (k.vma_be, lo_be)] {
+                for i in lo..lo + N {
+                    assert_eq!(fam_rd(vma, i as u64 * PAGE_SIZE), want, "c{} page {i}", child + 1);
+                }
+            }
+        }
+        assert_eq!(stats.faults, 4 * N as u64);
+        assert_eq!(stats.pages_served, 4 * N as u64);
+        assert_eq!(stats.bytes_served, (4 * N) as u64 * PAGE_SIZE);
+    }
+
+    /// poison scoping (test 2): a chunk source that fails only for child
+    /// 2's planted hash. Child 1 completes fully (before AND after child
+    /// 2's poison); the serve returns the first error only after every
+    /// stream is reaped (all four end lines in the log); and child 2's
+    /// never-served faulting thread is not wedged — the erroring worker's
+    /// OwnedUffd closed, and releasing the test-side fds lets the fault
+    /// fall through to the kernel's normal path (the torn-artifact
+    /// discipline), never fabricated content.
+    #[test]
+    fn family_poison_scoped_to_child() {
+        if !uffd_available() {
+            eprintln!("skip: /dev/userfaultfd not accessible");
+            return;
+        }
+        // slot 0 = healthy hash, slot 1 = the poison.
+        let healthy = Hash([0x63u8; 32]);
+        let poison = Hash([0xdeu8; 32]);
+        let m = slots_manifest(&[healthy, poison]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairs = family_pairs(dir.path(), "poi", 2);
+        let chunks = crate::memserve::shared_chunks(PoisonChunks { poison });
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (m_srv, p_srv, logs_srv) = (m, pairs.clone(), Arc::clone(&logs));
+        let serve = std::thread::spawn(move || {
+            let mut log =
+                |line: &str| logs_srv.lock().unwrap().push(line.to_string());
+            serve_fc_family_socks(
+                &m_srv,
+                &p_srv,
+                chunks,
+                None,
+                &FcServeOpts::default(),
+                &mut log,
+            )
+        });
+        wait_family_socks(&pairs);
+
+        let mut kids = [FamilyMem::new(2), FamilyMem::new(2)];
+        let (fc1, be1) = handshake_child(&pairs, 0, &kids[0], 2);
+        // Child 1 serves its healthy slot before any poison exists.
+        assert_eq!(fam_rd(kids[0].vma_fc, 0), 0x11, "child 1 slot 0 via its fc stream");
+
+        // Child 2 faults the poisoned slot: the fill errors, that worker
+        // reports the poison and its uffd closes.
+        let (fc2, be2) = handshake_child(&pairs, 1, &kids[1], 2);
+        let (tx, rx) = mpsc::channel();
+        let r2 = {
+            // slot 1 = the poison hash (slot 0 is healthy).
+            let addr = (kids[1].vma_fc + PAGE_SIZE) as usize;
+            std::thread::spawn(move || {
+                let b = unsafe { (addr as *const u8).read_volatile() };
+                let _ = tx.send(b);
+            })
+        };
+        // Let the error land and the poison propagate (the gate errors on
+        // the first touch; the worker polls at most WORKER_POLL_MS apart).
+        std::thread::sleep(Duration::from_millis(300));
+
+        // The poison is child-2-scoped: child 1's OTHER stream still
+        // serves — sibling locality is the point.
+        assert_eq!(
+            fam_rd(kids[0].vma_be, 0),
+            0x11,
+            "child 1's backend stream served after child 2's poison"
+        );
+
+        // Child 1 hangs up: its streams reap, and once child 2's stopped
+        // sibling reports too, the serve exits with the first error.
+        drop(fc1);
+        drop(be1);
+        let outcome = serve.join().expect("serve thread");
+        let e = outcome.expect_err("the poison must fail the serve");
+        assert!(e.to_string().contains("poisoned chunk"), "the gate error surfaces: {e}");
+        let log = logs.lock().unwrap();
+        let ended: Vec<&String> = log.iter().filter(|l| l.contains("stream ended")).collect();
+        assert_eq!(ended.len(), 4, "every stream reaped before the Err returned: {ended:?}");
+        for c in ["c1", "c2"] {
+            assert!(
+                log.iter().any(|l| l.starts_with(c) && l.contains("firecracker handshake")),
+                "family handshake lines carry the {c} prefix"
+            );
+            assert!(
+                log.iter().any(|l| l.starts_with(c) && l.contains("firecracker stream ended")),
+                "family end lines carry the {c} prefix"
+            );
+        }
+        // Child 2's backend was stopped by the poison (not errored: the
+        // serve's first error is the gate's, and the sibling reported zero
+        // faults without a second error).
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("c2 backend stream ended (faults=0 pages=0 bytes=0)")),
+            "the poisoned child's sibling was stopped cleanly: {ended:?}"
+        );
+        drop(log);
+
+        // Child 2's faulting thread must not be wedged: the erroring
+        // worker's uffd closed on its exit; releasing the test-side fds
+        // ends the registration and the fault falls through (zero fill —
+        // the kernel's unregistered path), bounded.
+        kids[1].release_uffds();
+        drop(fc2);
+        drop(be2);
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("child 2's unserved fault wedged (uffd close missing?)");
+        assert_eq!(got, 0, "kernel zero fill after the registration ended, never fabricated");
+        r2.join().expect("reader");
+    }
+
+    /// late second child (test 3): with N=2, child 1 connects, fills and
+    /// hangs up — the serve must NOT exit (2 < 2*N established); child 2
+    /// then connects late, fills, hangs up, and the serve exits cleanly
+    /// with both children's stats.
+    #[test]
+    fn family_late_second_child() {
+        if !uffd_available() {
+            eprintln!("skip: /dev/userfaultfd not accessible");
+            return;
+        }
+        let m = slots_manifest(&[Hash([0x11u8; 32]), Hash([0x22u8; 32])]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairs = family_pairs(dir.path(), "late", 2);
+        let chunks = crate::memserve::shared_chunks(HashFillChunks);
+        let (m_srv, p_srv) = (m, pairs.clone());
+        let serve = std::thread::spawn(move || {
+            let mut log = |_: &str| {};
+            serve_fc_family_socks(
+                &m_srv,
+                &p_srv,
+                chunks,
+                None,
+                &FcServeOpts::default(),
+                &mut log,
+            )
+            .expect("family serve")
+        });
+        wait_family_socks(&pairs);
+
+        let kids = [FamilyMem::new(2), FamilyMem::new(2)];
+        let (fc1, be1) = handshake_child(&pairs, 0, &kids[0], 2);
+        assert_eq!(fam_rd(kids[0].vma_fc, 0), 0x11, "child 1 fills while alone");
+        drop(fc1);
+        drop(be1);
+        // Child 1 is fully done; the N>1 rule keeps the serve parked for
+        // child 2 (several WORKER_POLL_MS cadences' worth of margin).
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !serve.is_finished(),
+            "child 1's teardown must not end the family (the N=1 rule would)"
+        );
+
+        let (fc2, be2) = handshake_child(&pairs, 1, &kids[1], 2);
+        assert_eq!(fam_rd(kids[1].vma_fc, PAGE_SIZE), 0x22, "the late child fills too");
+        drop(fc2);
+        drop(be2);
+        let stats = serve.join().expect("join");
+        assert_eq!(stats.streams.len(), 4, "all four streams' stats");
+        let c1: u64 = stats.streams.iter().filter(|s| s.child == 0).map(|s| s.faults).sum();
+        let c2: u64 = stats.streams.iter().filter(|s| s.child == 1).map(|s| s.faults).sum();
+        assert_eq!(c1, 1, "child 1's fault count survived the wait");
+        assert_eq!(c2, 1, "the late child's fault count");
+        assert_eq!(stats.faults, 2);
+    }
+
+    /// N=1 parity (test 4): the family coordinator at family size 1
+    /// terminates on today's single-pair rule — its one established stream
+    /// dying ends the serve even though the backend never connected (the
+    /// N>1 rule, established >= 2*N, would park here). Drives
+    /// serve_fc_family directly with pre-bound listeners; the pipe fd
+    /// stands in for the uffd, as in the integration suite's
+    /// dead_peer_scenario.
+    #[test]
+    fn family_n1_parity_single_pair_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let front = dir.path().join("n1.front");
+        let back = dir.path().join("n1.back");
+        let fl = std::os::unix::net::UnixListener::bind(&front).expect("bind");
+        let bl = std::os::unix::net::UnixListener::bind(&back).expect("bind");
+        fl.set_nonblocking(true).expect("nonblock");
+        bl.set_nonblocking(true).expect("nonblock");
+        let m = one_slot_manifest(Hash([7u8; 32]));
+        let chunks = crate::memserve::shared_chunks(HashFillChunks);
+        let serve = std::thread::spawn(move || {
+            let mut log = |_: &str| {};
+            serve_fc_family(
+                &m,
+                vec![(0, ROLE_FIRECRACKER, fl), (0, ROLE_BACKEND, bl)],
+                chunks,
+                None,
+                &FcServeOpts::default(),
+                &mut log,
+            )
+            .expect("n1 family serve")
+        });
+        for _ in 0..100 {
+            if front.exists() && back.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut pipefd = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipefd.as_mut_ptr()) }, 0);
+        let fc = UnixStream::connect(&front).expect("fc connect");
+        send_handshake(
+            &fc,
+            &[RegionMapping { base: 0x1000, size: PAGE_SIZE, offset: 0, granule: PAGE_SIZE }],
+            pipefd[0],
+        )
+        .expect("fc handshake");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!serve.is_finished(), "live stream keeps the serve up");
+        // The one established stream dies: the N=1 rule ends the serve —
+        // it must NOT wait for the never-connecting backend.
+        drop(fc);
+        let stats = serve.join().expect("n1 exits like the single-pair rule");
+        assert_eq!(stats.streams.len(), 1);
+        assert_eq!(stats.streams[0].child, 0, "the wrapper's shape: child 0");
+        assert_eq!(stats.streams[0].role, ROLE_FIRECRACKER);
+        unsafe {
+            libc::close(pipefd[0]);
+            libc::close(pipefd[1]);
+        }
     }
 }

@@ -138,7 +138,7 @@
 //!             prints SERVED/TOUCHED(/FETCHED) as the direct arm — a pool
 //!             that wants no thint write drains slots with SIGTERM (spec
 //!             Design 11/12)
-//!        memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all]
+//!        memsnap serve --firecracker --manifest <hex> --store <dir> (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all]
 //!          -> Phase 9d: the two-uffd handler — accept Firecracker's uffd
 //!             handshake on --sock and the vendored nydusd's cooperative
 //!             registration on --backend-sock, poll both, serve guest-RAM
@@ -155,7 +155,16 @@
 //!             the thint record (TOUCHED <hex>) is written when the serve
 //!             returns. Phase 12: --prefetch-min-run / --prefetch-all as
 //!             above (hinted prefetch default-on; the no-hints
-//!             unconditional warm opt-in)
+//!             unconditional warm opt-in). p119 FAMILY: --sock and
+//!             --backend-sock REPEAT (one pair per child, zipped by
+//!             position; exactly one of each = the single-pair shape) to
+//!             serve a whole fork family from ONE process — one manifest,
+//!             one shared chunk source, 2N listeners (pair order = child
+//!             order); eager --manifest only (a pool slot serves one
+//!             child) and the threaded serve only. Exit prints, per
+//!             stream, SERVED_PEER ... child={i} (family mode only) plus
+//!             one SERVED_CHILD child={i} faults=... rollup per child —
+//!             the fork harness's per-child served_bytes source
 //!        memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]
 //!          -> Phase 12 (Track C, Design 9): a one-shot FC warm-pool slot —
 //!             the Phase 9d serve with the manifest deferred. Binds --sock,
@@ -221,7 +230,7 @@ fn usage() -> ! {
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
          \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
-         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all]\n\
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] (repeat --sock/--backend-sock per child for the p119 family serve)\n\
          \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]\n\
          \x20      memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]"
     );
@@ -958,7 +967,11 @@ fn spawn_fc_prefetch(
 
 /// Both FC manifest modes' exit half, byte-for-byte the Phase 9d/9e/11
 /// output: the per-stream SERVED_PEER lines, the SERVED totals, the thint
-/// record (TOUCHED), FETCHED under --fetch.
+/// record (TOUCHED), FETCHED under --fetch. `family` (p119, more than one
+/// --sock/--backend-sock pair) appends ` child={i}` to every SERVED_PEER
+/// (1-based, the pair order) and adds one SERVED_CHILD rollup line per
+/// child — the fork harness's per-child served_bytes source when one
+/// serve process owns the family; the single-pair lines are unchanged.
 fn fc_serve_tail(
     stats: memserve_fc::FcServeStats,
     touched: &std::sync::Arc<std::sync::Mutex<memserve::TouchedSet>>,
@@ -966,12 +979,48 @@ fn fc_serve_tail(
     m: &Manifest,
     mhash: &Hash,
     fetch_stats: Option<&std::sync::Arc<memserve::ServeFetchStats>>,
+    family: bool,
 ) -> Result<()> {
     for s in &stats.streams {
-        println!(
-            "SERVED_PEER role={} faults={} pages={} bytes={} extents={}",
-            s.role, s.faults, s.pages_served, s.bytes_served, s.extents_served
-        );
+        if family {
+            println!(
+                "SERVED_PEER role={} faults={} pages={} bytes={} extents={} child={}",
+                s.role,
+                s.faults,
+                s.pages_served,
+                s.bytes_served,
+                s.extents_served,
+                s.child + 1
+            );
+        } else {
+            println!(
+                "SERVED_PEER role={} faults={} pages={} bytes={} extents={}",
+                s.role, s.faults, s.pages_served, s.bytes_served, s.extents_served
+            );
+        }
+    }
+    if family {
+        // One rollup per child (1-based, pair order), aggregating that
+        // child's streams. Children with no established stream print
+        // zeros — the absence is the evidence.
+        let n = stats.streams.iter().map(|s| s.child).max().map_or(0, |c| c + 1);
+        for i in 0..n {
+            let (mut f, mut p, mut b, mut e) = (0u64, 0u64, 0u64, 0u64);
+            for s in stats.streams.iter().filter(|s| s.child == i) {
+                f += s.faults;
+                p += s.pages_served;
+                b += s.bytes_served;
+                e += s.extents_served;
+            }
+            println!(
+                "SERVED_CHILD child={} faults={} pages={} bytes={} extents={}",
+                i + 1,
+                f,
+                p,
+                b,
+                e
+            );
+        }
     }
     println!(
         "SERVED faults={} pages={} bytes={} extents={}",
@@ -1000,8 +1049,12 @@ fn fc_serve_tail(
 /// --hints/--hints-file/--prefault move with it (assign fields, not CLI
 /// flags, in that mode).
 fn fc_serve_cmd(args: &[String]) -> Result<()> {
-    let (mut manifest, mut assign_sock, mut store, mut sock, mut backend_sock) =
-        (None, None, None, None, None);
+    let (mut manifest, mut assign_sock, mut store) = (None, None, None);
+    // p119: --sock/--backend-sock REPEAT for a family serve — one pair per
+    // child, zipped by position (one of each = the single-pair shape,
+    // bit-for-bit).
+    let mut socks: Vec<PathBuf> = Vec::new();
+    let mut backend_socks: Vec<PathBuf> = Vec::new();
     let (mut fetch, mut proxy) = (None, None);
     let mut window = 32usize;
     let mut count: Option<u64> = None;
@@ -1031,11 +1084,11 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 i += 2;
             }
             "--sock" => {
-                sock = Some(PathBuf::from(val(i)?));
+                socks.push(PathBuf::from(val(i)?));
                 i += 2;
             }
             "--backend-sock" => {
-                backend_sock = Some(PathBuf::from(val(i)?));
+                backend_socks.push(PathBuf::from(val(i)?));
                 i += 2;
             }
             "--fetch" => {
@@ -1095,11 +1148,38 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
         }
     }
-    let (store, sock, backend_sock) = (
-        store.ok_or_else(|| fc_bad_usage("missing --store"))?,
-        sock.ok_or_else(|| fc_bad_usage("missing --sock"))?,
-        backend_sock.ok_or_else(|| fc_bad_usage("missing --backend-sock"))?,
-    );
+    let store = store.ok_or_else(|| fc_bad_usage("missing --store"))?;
+    if socks.is_empty() {
+        return Err(fc_bad_usage("missing --sock"));
+    }
+    if backend_socks.is_empty() {
+        return Err(fc_bad_usage("missing --backend-sock"));
+    }
+    if socks.len() != backend_socks.len() {
+        return Err(fc_bad_usage(&format!(
+            "--sock/--backend-sock count mismatch ({} vs {}): they zip by position, one \
+             pair per child (repeat both flags for a family serve)",
+            socks.len(),
+            backend_socks.len()
+        )));
+    }
+    // p119 family shape (more than one pair): eager-manifest only (a pool
+    // slot serves ONE child) and threaded-only (the serial loop is the
+    // single-pair A/B reference and stays so).
+    if socks.len() > 1 {
+        if assign_sock.is_some() {
+            return Err(fc_bad_usage(
+                "family serve (repeated --sock/--backend-sock) is an eager --manifest mode; \
+                 --assign-sock pool slots stay single-pair",
+            ));
+        }
+        if memserve_fc::fc_serve_serial() {
+            return Err(fc_bad_usage(
+                "family serve (repeated --sock/--backend-sock) requires the threaded serve; \
+                 unset AGENTVFS_FC_SERVE_THREADS=0",
+            ));
+        }
+    }
     let mut log = |line: &str| eprintln!("memsnap serve: {line}");
     // The two manifest modes: --manifest up front (the Phase 9d behavior —
     // no assign listener) or --assign-sock (Phase 12's deferred pool slot).
@@ -1147,34 +1227,63 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                     None
                 },
             };
-            // p116: AGENTVFS_FC_SERVE_THREADS=0 forces the serial serve
-            // loop (the p114-and-before single poll loop) — the A/B and
-            // exact-fault-count escape hatch; the default is the threaded
-            // path (per-stream workers).
-            let stats = if memserve_fc::fc_serve_serial() {
-                let (front_listener, back_listener) =
-                    memserve_fc::bind_fc_listeners(&sock, &backend_sock)?;
-                memserve_fc::serve_fc_serial(
-                    &m,
-                    front_listener,
-                    back_listener,
-                    std::sync::Arc::clone(&chunks),
-                    count,
-                    &opts,
-                    &mut log,
-                )
+            // p116/p119: one pair runs today's dispatch unchanged —
+            // AGENTVFS_FC_SERVE_THREADS=0 forces the serial serve loop
+            // (the p114-and-before single poll loop, the A/B and
+            // exact-fault-count escape hatch), the default the threaded
+            // path (per-stream workers). More than one pair is the
+            // family serve: resolve once (above), bind ALL pairs before
+            // any accept (bind-before-serve — a restore may connect the
+            // moment its sockets exist), one threaded coordinator.
+            let stats = if socks.len() == 1 {
+                let (sock, backend_sock) = (&socks[0], &backend_socks[0]);
+                if memserve_fc::fc_serve_serial() {
+                    let (front_listener, back_listener) =
+                        memserve_fc::bind_fc_listeners(sock, backend_sock)?;
+                    memserve_fc::serve_fc_serial(
+                        &m,
+                        front_listener,
+                        back_listener,
+                        std::sync::Arc::clone(&chunks),
+                        count,
+                        &opts,
+                        &mut log,
+                    )
+                } else {
+                    memserve_fc::serve_fc_full(
+                        &m,
+                        sock,
+                        backend_sock,
+                        std::sync::Arc::clone(&chunks),
+                        count,
+                        &opts,
+                        &mut log,
+                    )
+                }
             } else {
-                memserve_fc::serve_fc_full(
+                let pairs: Vec<(PathBuf, PathBuf)> = socks
+                    .iter()
+                    .cloned()
+                    .zip(backend_socks.iter().cloned())
+                    .collect();
+                memserve_fc::serve_fc_family_socks(
                     &m,
-                    &sock,
-                    &backend_sock,
+                    &pairs,
                     std::sync::Arc::clone(&chunks),
                     count,
                     &opts,
                     &mut log,
                 )
-            }?;
-            fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref())
+            };
+            fc_serve_tail(
+                stats?,
+                &touched,
+                &chunks,
+                &m,
+                &mhash,
+                fetch_stats.as_ref(),
+                socks.len() > 1,
+            )
         }
         (None, Some(assign_sock)) => {
             // Slot-shape misuse is loud at spawn, before any socket exists:
@@ -1203,8 +1312,8 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             fc_serve_deferred(
                 assign_sock,
                 store,
-                sock,
-                backend_sock,
+                socks[0].clone(),
+                backend_socks[0].clone(),
                 fetch,
                 proxy,
                 window,
@@ -1353,7 +1462,7 @@ fn fc_serve_deferred(
             log,
         )
     }?;
-    fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref())
+    fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref(), false)
 }
 
 /// The Phase 9b/9.7 serve arm: split at `--`, walk the flag pairs in any

@@ -2241,3 +2241,195 @@ fn threaded_cross_uffd_eexist_wake_between_workers() {
         libc::close(memfd);
     }
 }
+
+// ---------------------------------------------------------------------------
+// p119: the family serve's CLI shape. The parse-level rejections (loud,
+// before any socket exists) and one end-to-end family run through the
+// binary pinning the exit-output contract the fork harness parses:
+// SERVED_PEER with ` child={i}` appended (family mode only), one
+// SERVED_CHILD rollup per child, the aggregate SERVED line unchanged.
+// ---------------------------------------------------------------------------
+
+/// p119 family-shape misuse is loud at parse: mismatched
+/// --sock/--backend-sock counts, family + --assign-sock (pool slots stay
+/// single-pair), and family + AGENTVFS_FC_SERVE_THREADS=0 (the serial
+/// reference loop stays single-pair).
+#[test]
+fn fc_family_cli_shape_rejections() {
+    let bin = env!("CARGO_BIN_EXE_memsnap");
+    let (dir, mh, _m) = fixture();
+    let mhex = hash_to_hex(&mh);
+    let sk = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let (st, s1, s2, b1, b2) = (
+        sk(dir.path()),
+        sk(&dir.path().join("fam-c1.front")),
+        sk(&dir.path().join("fam-c2.front")),
+        sk(&dir.path().join("fam-c1.back")),
+        sk(&dir.path().join("fam-c2.back")),
+    );
+    let run = |extra: &[&str]| {
+        Command::new(bin)
+            .args(["serve", "--firecracker", "--manifest", &mhex, "--store", &st])
+            .args(extra)
+            .env("AGENTVFS_FC_SERVE_THREADS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run")
+    };
+    // One --sock, two --backend-sock: the zip by position is broken.
+    let out = run(&["--sock", &s1, "--backend-sock", &b1, "--backend-sock", &b2]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("count mismatch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Two pairs + --assign-sock: a family is eager-manifest only.
+    let out = run(&[
+        "--sock", &s1, "--backend-sock", &b1,
+        "--sock", &s2, "--backend-sock", &b2,
+        "--assign-sock", &sk(&dir.path().join("assign.sock")),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("single-pair"), "{err}");
+    // Two pairs + AGENTVFS_FC_SERVE_THREADS=0: the serial loop stays
+    // single-pair.
+    let out = Command::new(bin)
+        .args([
+            "serve", "--firecracker", "--manifest", &mhex, "--store", &st,
+            "--sock", &s1, "--backend-sock", &b1,
+            "--sock", &s2, "--backend-sock", &b2,
+        ])
+        .env("AGENTVFS_FC_SERVE_THREADS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("threaded"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// End-to-end family serve through the binary: two children (their own
+/// memfds, two uffds each), all four streams against ONE serve process
+/// over repeated --sock/--backend-sock pairs. The exit output carries the
+/// per-stream SERVED_PEER lines with ` child={i}` appended, one
+/// SERVED_CHILD rollup per child, and the aggregate SERVED line — the
+/// shapes the fork harness scrapes. Only the driven streams fault: child
+/// 1's firecracker (slot 0), child 2's backend (slot 2, whose readahead
+/// extent covers slot 3); the undriven streams connect with their uffds
+/// registered but touch nothing (the family exit needs 2*N established).
+#[test]
+fn fc_family_serve_prints_served_child_lines() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let (dir, mh, _m) = fixture();
+    let mhex = hash_to_hex(&mh);
+    let path = |n: &str| dir.path().join(n);
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_memsnap"))
+        .args([
+            "serve", "--firecracker", "--manifest", &mhex,
+            "--store", &dir.path().to_string_lossy(),
+            "--sock", &path("fam-c1.front").to_string_lossy(),
+            "--backend-sock", &path("fam-c1.back").to_string_lossy(),
+            "--sock", &path("fam-c2.front").to_string_lossy(),
+            "--backend-sock", &path("fam-c2.back").to_string_lossy(),
+        ])
+        .env("AGENTVFS_FC_SERVE_THREADS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn family serve");
+    for p in ["fam-c1.front", "fam-c1.back", "fam-c2.front", "fam-c2.back"] {
+        wait_slot_path(&path(p), &mut serve);
+    }
+
+    // Connect the four streams: child 1's firecracker drives slot 0
+    // (extent [0]); child 2's backend drives slot 2 (readahead extent
+    // [2,3] — slot 3 is 0xCC); the other two connect with their uffds
+    // registered but touch nothing. Each child has its own memfd (two
+    // VMAs). The conns drop before the wait (every peer gone → the family
+    // exit rule fires); the mappings/uffds/memfds outlive the serve.
+    let mut conns: Vec<UnixStream> = Vec::new();
+    let mut res: Vec<(RawFd, *mut u8, *mut u8, RawFd, RawFd)> = Vec::new();
+    for (front, back, drive_fc, drive_be) in [
+        (&path("fam-c1.front"), &path("fam-c1.back"), Some(0usize), None),
+        (&path("fam-c1.front"), &path("fam-c1.back"), None, None),
+        (&path("fam-c2.front"), &path("fam-c2.back"), None, Some(2usize)),
+        (&path("fam-c2.front"), &path("fam-c2.back"), None, None),
+    ] {
+        let (memfd, map_fc, map_be) = memfd_shared(4);
+        let uffd_fc = register_uffd(map_fc as u64, 4 * PAGE as u64);
+        let uffd_be = register_uffd(map_be as u64, 4 * PAGE as u64);
+        let conn_fc = UnixStream::connect(front).expect("fc connect");
+        send_handshake(
+            &conn_fc,
+            &[RegionMapping {
+                base: map_fc as u64,
+                size: 4 * PAGE as u64,
+                offset: 0,
+                granule: PAGE_SIZE,
+            }],
+            uffd_fc,
+        )
+        .expect("fc handshake");
+        let conn_be = UnixStream::connect(back).expect("be connect");
+        send_handshake(
+            &conn_be,
+            &[RegionMapping {
+                base: map_be as u64,
+                size: 4 * PAGE as u64,
+                offset: 0,
+                granule: PAGE_SIZE,
+            }],
+            uffd_be,
+        )
+        .expect("be handshake");
+        if let Some(slot) = drive_fc {
+            assert_eq!(rd(map_fc, slot * PAGE), 0xAA, "c1 slot {slot}");
+        }
+        if let Some(slot) = drive_be {
+            assert_eq!(rd(map_be, slot * PAGE), 0xBB, "c2 slot {slot}");
+        }
+        conns.push(conn_fc);
+        conns.push(conn_be);
+        res.push((memfd, map_fc, map_be, uffd_fc, uffd_be));
+    }
+
+    drop(conns);
+    let out = serve.wait_with_output().expect("family serve wait");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for want in [
+        "SERVED_PEER role=firecracker faults=1 pages=1 bytes=4096 extents=1 child=1",
+        "SERVED_PEER role=backend faults=0 pages=0 bytes=0 extents=0 child=1",
+        "SERVED_PEER role=firecracker faults=0 pages=0 bytes=0 extents=0 child=2",
+        "SERVED_PEER role=backend faults=1 pages=2 bytes=8192 extents=1 child=2",
+        "SERVED_CHILD child=1 faults=1 pages=1 bytes=4096 extents=1",
+        "SERVED_CHILD child=2 faults=1 pages=2 bytes=8192 extents=1",
+        "SERVED faults=2 pages=3 bytes=12288 extents=2",
+    ] {
+        assert!(stdout.contains(want), "missing '{want}': {stdout}");
+    }
+    assert!(stdout.contains("TOUCHED "), "{stdout}");
+
+    for (memfd, map_fc, map_be, uffd_fc, uffd_be) in res {
+        unsafe {
+            libc::close(uffd_fc);
+            libc::close(uffd_be);
+            libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+            libc::munmap(map_be as *mut libc::c_void, 4 * PAGE);
+            libc::close(memfd);
+        }
+    }
+}

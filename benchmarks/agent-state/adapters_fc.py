@@ -1789,6 +1789,35 @@ class FcAgentvfsAdapter:
             return v not in ("0", "false", "off")
         return not FcAgentvfsAdapter._block()
 
+    @staticmethod
+    def _land_at_resume():
+        # p109: trigger the pending defer-land the moment the guest RESUMES
+        # instead of waiting for post_verb — the land's store mutation is
+        # guest-independent by construction, so the resume→GO bookkeeping
+        # window is free overlap. The boundary force-lands (rollback/fork/
+        # next-checkpoint) and the adapter-death EOF already cover every
+        # early-trigger failure shape; promotion still happens only at
+        # LANDED in _land_pending_mem. Default ON; =0 restores the
+        # post_verb trigger.
+        v = os.environ.get("AGENTVFS_FC_LAND_AT_RESUME")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return True
+
+    def _trigger_land_mem(self):
+        """p109: idempotent land trigger — write `land` to the blocked
+        split proc's stdin and close it. Safe to call twice (the second
+        write hits a closed pipe and is swallowed; bare EOF lands the
+        capture regardless), safe on a dead proc."""
+        if self.pending_mem_land is None:
+            return
+        proc = self.pending_mem_land[2]
+        try:
+            proc.stdin.write("land\n")
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass  # a dead proc's pipe — EOF landed it either way
+
     def _land_pending(self, note=None):
         """p57: land the pending capture (CAPTURED -> LANDED) via the
         daemon verb — parse/apply/serialize/write_ref/finish under the
@@ -1935,11 +1964,7 @@ class FcAgentvfsAdapter:
         label, mhash, proc = self.pending_mem_land
         t0 = time.perf_counter()
         try:
-            try:
-                proc.stdin.write("land\n")
-                proc.stdin.close()
-            except (BrokenPipeError, OSError, ValueError):
-                pass  # a dead proc's pipe — EOF landed it either way
+            self._trigger_land_mem()  # idempotent; p109 may have fired it at resume
             proc.wait(timeout=600)
             landed = None
             for ln in proc.stdout.read().splitlines():
@@ -2414,6 +2439,14 @@ class FcAgentvfsAdapter:
             finally:
                 os.close(memfd)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
+            if self.pending_mem_land is not None \
+                    and self.pending_mem_land[0] == label \
+                    and self._land_at_resume():
+                # p109: the capture is guest-independent — start the land
+                # the moment the guest resumes; the resume→GO window is
+                # free overlap. _land_pending_mem collects (and promotes)
+                # at post_verb as before.
+                self._trigger_land_mem()
             diff_pages = None if full else present_pages
             if self._live_fadv():
                 # p51: drop the just-appended store bytes from the page

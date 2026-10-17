@@ -3676,7 +3676,7 @@ fn notify_rollback_emits_invalidation_batch() {
     let (_t, mut fs) = mount("main");
     fs.set_notify_for_test(true);
     let sink = Arc::new(NotifyCapture::default());
-    fs.install_notify_sink(sink.clone());
+    fs.install_notify_sink(sink.clone(), dark_flag());
 
     write_file(&fs, "/hello.txt", b"v1\n").unwrap();
     write_file(&fs, "/gone.txt", b"g\n").unwrap();
@@ -3736,7 +3736,7 @@ fn notify_rollback_emits_invalidation_batch() {
 fn notify_disarmed_or_sinkless_swaps_stay_quiet() {
     let (_t, fs) = mount("main");
     let sink = Arc::new(NotifyCapture::default());
-    fs.install_notify_sink(sink.clone());
+    fs.install_notify_sink(sink.clone(), dark_flag());
     write_file(&fs, "/hello.txt", b"v1\n").unwrap();
     let r1 = fs.commit().unwrap();
     write_file(&fs, "/hello.txt", b"v2\n").unwrap();
@@ -3761,7 +3761,7 @@ fn notify_branch_select_emits_invalidation_batch() {
     let (_t, mut fs) = mount("main");
     fs.set_notify_for_test(true);
     let sink = Arc::new(NotifyCapture::default());
-    fs.install_notify_sink(sink.clone());
+    fs.install_notify_sink(sink.clone(), dark_flag());
 
     write_file(&fs, "/hello.txt", b"main\n").unwrap();
     fs.commit().unwrap();
@@ -3790,4 +3790,296 @@ fn notify_branch_select_emits_invalidation_batch() {
         .records()
         .iter()
         .any(|r| matches!(r, NotifyRecord::InvalInode { .. })));
+}
+
+// ---------------------------------------------------------------------------
+// p120 — notify phase 2: the conditional TTL + the ATTR_UPDATE pushes
+// ---------------------------------------------------------------------------
+
+use std::time::Duration;
+use std::sync::atomic::Ordering as AtomicOrdering;
+
+/// p120 test-side glue: a DARK liveness flag (the p118 swap-path tests
+/// ride the knob, not the flag — the pre-p120 posture, and the flag's
+/// false default is exactly what production starts at until the first
+/// parked listen flips it).
+fn dark_flag() -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
+/// p120 test-side glue: install a capture sink with a liveness flag the
+/// test controls directly (production: the daemon-side channel flips it
+/// TRUE at the guest's first parked LISTEN and FALSE at every teardown
+/// drain; the test stands in for both edges).
+fn install_flagged_sink(
+    fs: &AgentVfs,
+    sink: &Arc<NotifyCapture>,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    fs.install_notify_sink(sink.clone(), live.clone());
+    live
+}
+
+/// Bounded wait for the capture sink to hold `want` batches: the p120
+/// flusher fires within a cadence tick or on a kick — poll instead of
+/// sleeping any fixed multiple of the tick (no flake territory).
+fn wait_for_batches(
+    sink: &NotifyCapture,
+    want: usize,
+    deadline_ms: u64,
+) -> Vec<agentvfs::notify::NotifyBatch> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms);
+    loop {
+        let batches = sink.batches.lock().expect("capture mutex").clone();
+        if batches.len() >= want {
+            return batches;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flusher never delivered {want} batch(es)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+/// p120: the DARK envelope — flag never set (no LISTEN ever parked):
+/// every reply shape keeps the CONFIGURED 1 s timeouts byte-identical,
+/// and mutations do zero push work (the offer counter proves the offer
+/// path exits before any attr computation; the sink stays silent).
+fn p120_dark_channel_keeps_stock_ttls_and_pushes_nothing() {
+    let (_t, fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    let _flag = install_flagged_sink(&fs, &sink);
+    let c = ctx();
+
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let (_, attr_timeout) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(attr_timeout, Duration::from_secs(1), "stock attr TTL");
+    let ent = fs.lookup(&c, ROOT_ID, &cstr("p120-no-such-file")).unwrap();
+    assert_eq!(ent.inode, 0);
+    assert_eq!(ent.entry_timeout, Duration::from_secs(1), "stock negative TTL");
+    fs.forget(&c, e.inode, 1);
+
+    // Mutations across the push-site set: zero offers, zero batches.
+    write_file(&fs, "/p120-dark.txt", b"x").unwrap();
+    fs.mkdir(&c, ROOT_ID, &cstr("p120-dark-dir"), 0o755, 0).unwrap();
+    fs.unlink(&c, ROOT_ID, &cstr("p120-dark.txt")).unwrap();
+    fs.rmdir(&c, ROOT_ID, &cstr("p120-dark-dir")).unwrap();
+    assert_eq!(
+        fs.attr_update_offer_count_for_test(),
+        0,
+        "dark offer path computes nothing"
+    );
+    assert!(sink.batches.lock().unwrap().is_empty());
+}
+
+#[test]
+/// p120: the safety case the conditional is FOR — a notify-armed daemon
+/// (knob on, INIT bit advertised) against a stock guest: no LISTEN is
+/// ever parked, the flag stays false, and behavior is byte-identical —
+/// stock TTLs, no pushes.
+fn p120_armed_knob_without_a_park_stays_dark() {
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    let sink = Arc::new(NotifyCapture::default());
+    let _flag = install_flagged_sink(&fs, &sink);
+    write_file(&fs, "/p120-stock.txt", b"x").unwrap();
+    assert_eq!(fs.attr_update_offer_count_for_test(), 0);
+    assert!(sink.batches.lock().unwrap().is_empty());
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let (_, attr_timeout) = fs.getattr(&ctx(), e.inode, None).unwrap();
+    assert_eq!(attr_timeout, Duration::from_secs(1), "stock guest keeps 1.0 s");
+    fs.forget(&ctx(), e.inode, 1);
+}
+
+#[test]
+/// p120: the conditional TTL — armed ONLY by the liveness flag (never
+/// the knob): the live lift rides max(configured, 30 s) on every reply
+/// shape (getattr, lookup entry, negative dentry), and the flag DROPPING
+/// (the teardown backstop) returns every reply to the configured values
+/// immediately.
+fn p120_ttl_lives_and_dies_with_the_flag() {
+    let (_t, fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    let flag = install_flagged_sink(&fs, &sink);
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+
+    let (_, dark) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(dark, Duration::from_secs(1));
+    flag.store(true, AtomicOrdering::Release); // the first parked listen's edge
+    let (_, lifted) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(lifted, Duration::from_secs(30), "live: the 30 s floor");
+    let neg = fs.lookup(&c, ROOT_ID, &cstr("p120-no-such-file")).unwrap();
+    assert_eq!(neg.inode, 0);
+    assert_eq!(neg.entry_timeout, Duration::from_secs(30), "negatives lift too");
+    let ent = fs.lookup(&c, ROOT_ID, &cstr("hello.txt")).unwrap();
+    assert_eq!(ent.entry_timeout, Duration::from_secs(30));
+    assert_eq!(ent.attr_timeout, Duration::from_secs(30));
+    flag.store(false, AtomicOrdering::Release); // the teardown drain's edge
+    let (_, dropped) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(dropped, Duration::from_secs(1), "torn-down channel: stock TTL");
+    fs.forget(&c, e.inode, 1);
+    fs.forget(&c, ent.inode, 1);
+}
+
+#[test]
+/// p120: the lift is max(configured, 30 s) in BOTH directions — a 60 s
+/// entry config keeps its larger value; a 0.5 s attr config lifts to
+/// the floor. Never a lowering, never a knob-decided lift.
+fn p120_ttl_floor_is_a_max_not_an_override() {
+    let (_t, fs) = mount_timeouts("main", 60.0, 0.5);
+    let sink = Arc::new(NotifyCapture::default());
+    let flag = install_flagged_sink(&fs, &sink);
+    let c = ctx();
+    let e = lp(&fs, "/hello.txt").unwrap();
+    flag.store(true, AtomicOrdering::Release);
+    let (_, attr) = fs.getattr(&c, e.inode, None).unwrap();
+    assert_eq!(attr, Duration::from_secs(30), "0.5 s config lifts to the floor");
+    let ent = fs.lookup(&c, ROOT_ID, &cstr("hello.txt")).unwrap();
+    assert_eq!(ent.entry_timeout, Duration::from_secs(60), "60 s config kept");
+    fs.forget(&c, e.inode, 1);
+    fs.forget(&c, ent.inode, 1);
+}
+
+#[test]
+/// p120: on a LIVE channel every child-LIST mutation offers the parent
+/// dir's fresh attr; one kick drains ONE batch with ONE ATTR_UPDATE per
+/// parent (the coalescing window's dedup — two creates in one dir are
+/// one record, carrying the LATEST attr), the record round-trips the
+/// shared wire codec, and its content agrees with a fresh getattr of
+/// the parent.
+fn p120_live_mutations_push_deduped_fresh_parent_attrs() {
+    use agentvfs::notify::NotifyRecord;
+    let (_t, mut fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    let flag = install_flagged_sink(&fs, &sink);
+    flag.store(true, AtomicOrdering::Release);
+    // Pin the cadence beyond the test's timescale: the ONLY flush is the
+    // explicit kick, so the buffer provably holds BOTH offers at drain
+    // time (the dedup under test).
+    fs.set_notify_flush_ms_for_test(3_600_000);
+    let c = ctx();
+
+    write_file(&fs, "/p120-a.txt", b"a").unwrap();
+    write_file(&fs, "/p120-b.txt", b"bb").unwrap();
+    assert_eq!(fs.attr_update_offer_count_for_test(), 2, "both offers counted");
+    fs.notify_attr_flush_kick_for_test();
+    let batches = wait_for_batches(&sink, 1, 2000);
+    assert_eq!(batches.len(), 1, "one batch per drain");
+    let records = batches[0].records();
+    assert_eq!(records.len(), 1, "per-parent dedup inside the window");
+    match &records[0] {
+        NotifyRecord::AttrUpdate { nodeid, attr } => {
+            assert_eq!(*nodeid, ROOT_ID);
+            assert_eq!(attr.ino, ROOT_ID);
+            // Freshness: the pushed attr is the parent's CURRENT reply-
+            // shape attr — exactly what a getattr for the same node
+            // answers right now (mode/nlink/size/times, the fields the
+            // guest's cached fuse_attr stores).
+            let (st, _) = fs.getattr(&c, ROOT_ID, None).unwrap();
+            assert_eq!(attr.mode, st.st_mode);
+            assert_eq!(attr.nlink, st.st_nlink as u32);
+            assert_eq!(attr.size, st.st_size as u64);
+            assert_eq!(attr.mtime, st.st_mtime as u64);
+            assert_eq!(attr.mtimensec, st.st_mtime_nsec as u32);
+            assert_eq!(attr.uid, st.st_uid);
+            assert_eq!(attr.gid, st.st_gid);
+        }
+        other => panic!("expected ATTR_UPDATE, got {other:?}"),
+    }
+    // The batch round-trips the wire codec (kind 3 framing included).
+    let wire = agentvfs::notify::encode_reply(1, 4096, &batches[0]);
+    let dec = agentvfs::notify::decode_reply(&wire).unwrap();
+    assert_eq!(dec.batch.records(), records);
+}
+
+#[test]
+/// p120: rename touches BOTH parents when they differ — the moved-out
+/// side and the moved-in side each land a record (the same-dir rename
+/// dedups to one; the offer loop covers it).
+fn p120_rename_pushes_both_parents() {
+    use agentvfs::notify::NotifyRecord;
+    let (_t, mut fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    let flag = install_flagged_sink(&fs, &sink);
+    flag.store(true, AtomicOrdering::Release);
+    fs.set_notify_flush_ms_for_test(3_600_000);
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("p120-r-a"), 0o755, 0).unwrap();
+    fs.mkdir(&c, ROOT_ID, &cstr("p120-r-b"), 0o755, 0).unwrap();
+    write_file(&fs, "/p120-r-a/f", b"f").unwrap();
+    let ea = lp(&fs, "/p120-r-a").unwrap();
+    let eb = lp(&fs, "/p120-r-b").unwrap();
+    fs.rename(&c, ea.inode, &cstr("f"), eb.inode, &cstr("g"), 0).unwrap();
+    fs.notify_attr_flush_kick_for_test();
+    let batches = wait_for_batches(&sink, 1, 2000);
+    let mut parents: Vec<u64> = batches[0]
+        .records()
+        .iter()
+        .map(|r| match r {
+            NotifyRecord::AttrUpdate { nodeid, .. } => *nodeid,
+            other => panic!("only ATTR_UPDATE records here: {other:?}"),
+        })
+        .collect();
+    parents.sort();
+    let mut want = vec![ROOT_ID, ea.inode, eb.inode];
+    want.sort();
+    assert_eq!(
+        parents, want,
+        // The mkdirs offered the root (deduped), the create offered a,
+        // the rename refreshed a and added b.
+        "both parents when they differ"
+    );
+    fs.forget(&c, ea.inode, 1);
+    fs.forget(&c, eb.inode, 1);
+}
+
+#[test]
+/// p120: the 64-distinct-parent bound flushes EARLY — with the cadence
+/// pinned beyond the test's timescale, the offering mutator itself
+/// drains at the bound (a buffer limit, not a storm valve), and the
+/// kicked drain afterwards clears the remainder.
+fn p120_parent_cap_flushes_early_without_a_tick() {
+    use agentvfs::notify::NotifyRecord;
+    let (_t, mut fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    let flag = install_flagged_sink(&fs, &sink);
+    flag.store(true, AtomicOrdering::Release);
+    fs.set_notify_flush_ms_for_test(3_600_000);
+    let c = ctx();
+    // The mkdirs all offer the root (deduped to one buffer entry); the
+    // creates offer 64 distinct dirs — the 64th distinct insert (create
+    // #63) crosses the bound and flushes in the mutator's own thread.
+    for i in 0..64 {
+        fs.mkdir(&c, ROOT_ID, &cstr(&format!("p120-cap-d{i}")), 0o755, 0)
+            .unwrap();
+    }
+    for i in 0..64 {
+        write_file(&fs, &format!("/p120-cap-d{i}/f{i}"), b"x").unwrap();
+    }
+    let batches = wait_for_batches(&sink, 1, 2000);
+    assert_eq!(batches[0].records().len(), 64, "the bound: one record per parent");
+    assert!(batches[0]
+        .records()
+        .iter()
+        .all(|r| matches!(r, NotifyRecord::AttrUpdate { .. })));
+    fs.notify_attr_flush_kick_for_test();
+    let batches = wait_for_batches(&sink, 2, 2000);
+    assert_eq!(batches[1].records().len(), 1, "the d63 create sat for the kick");
+}
+
+#[test]
+/// p120: the 2 ms cadence flusher — default cadence, NO kick, NO cap:
+/// a lone mutation lands at the sink within a bounded wait, purely on
+/// the flusher thread's tick.
+fn p120_cadence_flusher_flushes_without_help() {
+    let (_t, fs) = mount("main");
+    let sink = Arc::new(NotifyCapture::default());
+    let flag = install_flagged_sink(&fs, &sink);
+    flag.store(true, AtomicOrdering::Release);
+    write_file(&fs, "/p120-tick.txt", b"x").unwrap();
+    let batches = wait_for_batches(&sink, 1, 5000);
+    assert_eq!(batches[0].records().len(), 1);
 }

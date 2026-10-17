@@ -76,7 +76,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuse_backend_rs::abi::fuse_abi::{
-    stat64, statvfs64, CompoundRoOut, CreateIn, FsOptions, OpenOptions, SetattrValid,
+    stat64, statvfs64, Attr, CompoundRoOut, CreateIn, FsOptions, OpenOptions, SetattrValid,
     FUSE_ATTR_DAX,
 };
 use fuse_backend_rs::abi::virtio_fs::{RemovemappingOne, SetupmappingFlags};
@@ -136,10 +136,14 @@ pub struct AgentVfsMountConfig {
     /// tree over the RAFS base (first boot).
     #[serde(default = "default_branch")]
     pub branch: String,
-    /// Kernel entry-cache timeout in seconds (default 1.0).
+    /// Kernel entry-cache timeout in seconds (default 1.0). p120: on a
+    /// LIVE notify channel every reply carries `max(this, 30)` — the
+    /// config is the dark-channel value and the never-lowered floor.
     #[serde(default = "default_timeout_secs")]
     pub entry_timeout_secs: f64,
-    /// Kernel attr-cache timeout in seconds (default 1.0).
+    /// Kernel attr-cache timeout in seconds (default 1.0). p120: on a
+    /// LIVE notify channel every reply carries `max(this, 30)` — the
+    /// config is the dark-channel value and the never-lowered floor.
     #[serde(default = "default_timeout_secs")]
     pub attr_timeout_secs: f64,
     /// Auto-checkpoint interval in seconds (default 0 = off). A tuning knob,
@@ -419,6 +423,30 @@ const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
 /// armed daemon against a stock guest simply never parks anything.
 /// `=0`/unset = stock.
 const ENV_NOTIFY: &str = "AGENTVFS_NOTIFY";
+
+/// p120: the reply-TTL backstop the notify channel buys. When — and
+/// only when — the channel is LIVE (the guest's first parked LISTEN:
+/// negotiation + actual use, the late-but-safe arming signal), every
+/// reply's entry/attr timeout rides `max(configured, NOTIFY_TTL_SECS)` —
+/// the push carries freshness and the TTL degrades to the
+/// never-infinity floor that bounds a broken channel to today's
+/// behavior (p120 spec §2). A stock guest — or an armed daemon the
+/// guest never parks against — keeps the configured timeouts exactly:
+/// the lift is conditioned on the channel, never on the knob.
+const NOTIFY_TTL_SECS: f64 = 30.0;
+
+/// p120: the attr-update coalescer's flush cadence (ms). One
+/// notification per window per parent, not one per mutation — a write
+/// storm into one dir is one update per 2 ms tick (p120 spec §2
+/// coalescing; the p118 pending-queue 64-cap overflow → INVALIDATE_ALL
+/// remains the safety floor behind it).
+const NOTIFY_FLUSH_MS: u64 = 2;
+
+/// p120: the coalescer's lazy-flush bound — at this many distinct
+/// pending parents the offering mutator flushes immediately instead of
+/// waiting for the next tick (a bound, not a storm valve: the buffer
+/// never grows past one record per live parent dir).
+const NOTIFY_ATTR_CAP: usize = 64;
 
 /// p98 hazard-injection debug knob (the reclaim-wedge spike): when
 /// `AGENTVFS_DEBUG_RM_HOLD_FILE` names a path AND that path exists, the next
@@ -2104,6 +2132,114 @@ fn checkpoint_loop(handle: CheckpointHandle, interval: Duration, stop: Arc<Atomi
     }
 }
 
+/// p120: the ATTR_UPDATE coalescer. One buffer entry per parent dir —
+/// the LATEST wire attr wins (a write storm into one dir is one update
+/// per flush window, p120 spec §2 coalescing). Offers are one mutex
+/// insert; the flusher (or the offering mutator at the cap) drains the
+/// whole map into ONE batch through `notify_push`. The condvar is the
+/// stop path's prompt wakeup and the test hook's deterministic flush
+/// trigger — offers never notify it (that would collapse the coalescing
+/// window to zero; the 2 ms tick IS the window).
+struct AttrCoalescer {
+    buf: Mutex<BTreeMap<u64, Attr>>,
+    cv: std::sync::Condvar,
+}
+
+impl Default for AttrCoalescer {
+    fn default() -> Self {
+        AttrCoalescer {
+            buf: Mutex::new(BTreeMap::new()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
+impl AttrCoalescer {
+    /// Insert/refresh one parent's attr (latest wins). Returns whether
+    /// the buffer reached the distinct-parent bound (the caller's lazy
+    /// flush trigger).
+    fn offer(&self, parent: u64, attr: Attr) -> bool {
+        let mut buf = self.buf.lock().expect("attr coalescer mutex poisoned");
+        buf.insert(parent, attr);
+        buf.len() >= NOTIFY_ATTR_CAP
+    }
+
+    /// Drain the buffer into one batch (latest attr per parent, in
+    /// nodeid order). None when nothing is buffered. Records the
+    /// flushed-records gauge, so every flush path counts identically.
+    fn take_batch(&self) -> Option<crate::notify::NotifyBatch> {
+        let mut buf = self.buf.lock().expect("attr coalescer mutex poisoned");
+        if buf.is_empty() {
+            return None;
+        }
+        let mut batch = crate::notify::NotifyBatch::new();
+        for (nodeid, attr) in std::mem::take(&mut *buf) {
+            batch.push_attr_update(nodeid, attr);
+        }
+        crate::census::stage_bytes(
+            crate::census::Stage::NotifyAttrUpdates,
+            batch.records().len() as u64,
+        );
+        Some(batch)
+    }
+
+    /// Wake the flusher immediately (stop path, test hook). Offers never
+    /// call this — see the type doc.
+    fn kick(&self) {
+        self.cv.notify_all();
+    }
+
+    /// The flusher's wait: condvar sleep bounded by the flush cadence.
+    fn wait(&self, cadence: Duration) {
+        let buf = self.buf.lock().expect("attr coalescer mutex poisoned");
+        let _ = self
+            .cv
+            .wait_timeout(buf, cadence)
+            .expect("attr coalescer condvar poisoned");
+    }
+}
+
+/// p120 coalescer flusher loop: every `cadence` (and on any kick), drain
+/// the buffer into one ATTR_UPDATE batch and push it through the sink
+/// captured at spawn (the sink is guaranteed installed while the live
+/// flag arms offers — see `ensure_attr_flusher`). One batch per drain,
+/// never one per offer; the p118 pending-queue machinery behind the sink
+/// absorbs bursts (its 64-cap overflow coalesces to INVALIDATE_ALL — the
+/// safety floor). A post-stop kick exits without flushing: the channel
+/// is tearing down, no guest is left to deliver to.
+fn attr_update_flush_loop(
+    coalescer: Arc<AttrCoalescer>,
+    sink: Arc<dyn crate::notify::NotifySink>,
+    cadence: Duration,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        coalescer.wait(cadence);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(batch) = coalescer.take_batch() {
+            notify_push_to(Some(sink.clone()), batch);
+        }
+    }
+}
+
+/// The shared batch-push tail (census + sink delivery): `AgentVfs::
+/// notify_push` looks the sink up fresh; the p120 attr flusher passes
+/// the sink it captured at spawn. A None sink (channel never armed)
+/// drops the batch — the TTL revalidation backstop covers it (spec §3).
+fn notify_push_to(
+    sink: Option<Arc<dyn crate::notify::NotifySink>>,
+    batch: crate::notify::NotifyBatch,
+) {
+    let records = batch.records().len() as u64;
+    crate::census::stage_gauge(crate::census::Stage::NotifyBatches, 0);
+    crate::census::stage_gauge(crate::census::Stage::NotifyRecords, records);
+    if let Some(sink) = sink {
+        sink.push(batch);
+    }
+}
+
 /// The Phase 3 filesystem: a writable, branchable CAS layer over an
 /// immutable RAFS base. All `FileSystem` methods take `&self`; interior
 /// mutability via `InodeTable` (one mutex), `WorkingTree` (its own mutex),
@@ -2237,6 +2373,36 @@ pub struct AgentVfs {
     /// (nothing is built, nothing is sent — the TTL backstop is
     /// untouched). Leaf lock; never held across a blocking call.
     notify_sink: Mutex<Option<Arc<dyn crate::notify::NotifySink>>>,
+    /// p120: the channel-liveness flag, shared with the daemon-side
+    /// glue. The Arc is REPLACED at `install_notify_sink` with the
+    /// flag the adapter's channel owns — it sets it TRUE at the guest's
+    /// FIRST parked LISTEN (the late-but-safe arming signal:
+    /// negotiation + actual use proven — a stock guest against a
+    /// notify-armed daemon never parks, so never lifts) and FALSE when
+    /// the channel tears down (DESTROY drain / daemon-shutdown drain) —
+    /// the backstop that drops the TTL lift and the ATTR_UPDATE pushes
+    /// the moment the delivery channel is gone. The reply-timeout lift
+    /// is conditioned on THIS, never on the knob. Read through
+    /// `notify_live()` (one short mutex hold; the flag object itself
+    /// must be the caller's, hence the indirection).
+    notify_live: Mutex<Arc<AtomicBool>>,
+    /// p120: the ATTR_UPDATE coalescer — the parent-dir attr refreshes
+    /// offered by the child-LIST mutators, deduped per parent until the
+    /// flusher drains them into one batch.
+    attr_updates: Arc<AttrCoalescer>,
+    /// p120: the coalescer's flusher thread (Some iff spawned — lazily,
+    /// on the first LIVE offer; see `ensure_attr_flusher` for why not
+    /// at mount). Same stop/join shape as the defer flusher; stopped by
+    /// destroy/drop.
+    attr_flusher: Mutex<Option<CheckpointThread>>,
+    /// p120: the flusher cadence in ms (NOTIFY_FLUSH_MS; test-only
+    /// override via `set_notify_flush_ms_for_test`, same env-race
+    /// rationale as every other `_for_test` setter).
+    notify_flush_ms: u64,
+    /// p120: LIVE attr-update offers so far (one per successful offer,
+    /// pre-dedup; zero forever on a dark channel — the counting hook
+    /// the dark-path test asserts through).
+    attr_update_offers: AtomicU64,
     /// Phase 25 block-hybrid shared state (builder + harvest driver; the
     /// builder retains the mount/RAFS configs and bootstrap its views
     /// need). None on the fs arm (default).
@@ -2655,6 +2821,11 @@ impl AgentVfs {
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
             notify_on: std::env::var(ENV_NOTIFY).as_deref() == Ok("1"),
             notify_sink: Mutex::new(None),
+            notify_live: Mutex::new(Arc::new(AtomicBool::new(false))),
+            attr_updates: Arc::new(AttrCoalescer::default()),
+            attr_flusher: Mutex::new(None),
+            notify_flush_ms: NOTIFY_FLUSH_MS,
+            attr_update_offers: AtomicU64::new(0),
             block,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2772,6 +2943,11 @@ impl AgentVfs {
             // the view never serves FUSE — the notify channel stays inert.
             notify_on: false,
             notify_sink: Mutex::new(None),
+            notify_live: Mutex::new(Arc::new(AtomicBool::new(false))),
+            attr_updates: Arc::new(AttrCoalescer::default()),
+            attr_flusher: Mutex::new(None),
+            notify_flush_ms: NOTIFY_FLUSH_MS,
+            attr_update_offers: AtomicU64::new(0),
             block: None,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2795,10 +2971,19 @@ impl AgentVfs {
     }
 
     /// p118: install the daemon-side channel endpoint (the backend's
-    /// adapter; called once from the backend's arming probe). Replaces
-    /// any earlier sink — the backend installs exactly one.
-    pub fn install_notify_sink(&self, sink: Arc<dyn crate::notify::NotifySink>) {
+    /// adapter; called once from the backend's arming probe) plus the
+    /// channel-liveness flag shared with it — the adapter's channel sets
+    /// the flag TRUE at the guest's first parked LISTEN and FALSE at the
+    /// teardown drain, and THIS side reads it for the conditional TTL
+    /// (see `reply_timeouts`) and the attr-update offers. Replaces any
+    /// earlier sink — the backend installs exactly one.
+    pub fn install_notify_sink(
+        &self,
+        sink: Arc<dyn crate::notify::NotifySink>,
+        live: Arc<AtomicBool>,
+    ) {
         *self.notify_sink.lock().expect("notify_sink mutex poisoned") = Some(sink);
+        *self.notify_live.lock().expect("notify_live mutex poisoned") = live;
     }
 
     /// p118: push one batch through the sink. Never called under the
@@ -2808,16 +2993,159 @@ impl AgentVfs {
     /// the batch: the TTL revalidation backstop covers everything the
     /// push would have covered (spec §3).
     fn notify_push(&self, batch: crate::notify::NotifyBatch) {
-        let records = batch.records().len() as u64;
-        crate::census::stage_gauge(crate::census::Stage::NotifyBatches, 0);
-        crate::census::stage_gauge(crate::census::Stage::NotifyRecords, records);
-        if let Some(sink) = self
+        let sink = self
+            .notify_sink
+            .lock()
+            .expect("notify_sink mutex poisoned")
+            .clone();
+        notify_push_to(sink, batch);
+    }
+
+    /// p120: read the shared channel-liveness flag (see the field doc).
+    fn notify_live(&self) -> bool {
+        self.notify_live
+            .lock()
+            .expect("notify_live mutex poisoned")
+            .load(Ordering::Relaxed)
+    }
+
+    /// p120: the reply-path (entry, attr) timeout pair. Dark channel
+    /// (default): the configured values, byte-identical to the pre-p120
+    /// replies. LIVE channel: `max(configured, NOTIFY_TTL_SECS)` each —
+    /// the push carries freshness, the lifted TTL is the never-infinity
+    /// floor (a config asking for MORE than 30 s keeps its larger
+    /// value). Every reply construction routes through this except the
+    /// deliberately-zero rollback-pack replies and the p39 shrink
+    /// window — which derives its deadline from THIS pair too (the
+    /// effective timeouts; see `swap_rebuild`).
+    fn reply_timeouts(&self) -> (Duration, Duration) {
+        if self.notify_live() {
+            (
+                Duration::from_secs_f64(self.entry_timeout.as_secs_f64().max(NOTIFY_TTL_SECS)),
+                Duration::from_secs_f64(self.attr_timeout.as_secs_f64().max(NOTIFY_TTL_SECS)),
+            )
+        } else {
+            (self.entry_timeout, self.attr_timeout)
+        }
+    }
+
+    /// p120: offer the PARENT DIR's fresh attr to the ATTR_UPDATE
+    /// coalescer after a successful child-LIST mutation (the guest's
+    /// stock path would invalidate the parent's cached attrs here and
+    /// revalidate in a storm; the push updates the cache instead — p120
+    /// spec §2). DARK PATH FIRST: one short mutex hold + a relaxed
+    /// atomic load, no attr computation, no coalescer touch — a stock
+    /// guest (or an armed daemon never parked against) pays nothing
+    /// beyond that. Never
+    /// called under the identity or control locks (attr_for takes the
+    /// table/handles locks; see the module lock order). Best-effort by
+    /// contract: a parent that no longer resolves (a concurrent swap) or
+    /// an attr that fails to build just skips the update — the TTL
+    /// backstop covers it.
+    fn notify_attr_update(&self, parent: u64) {
+        if !self.notify_live() {
+            return;
+        }
+        let Some(node) = self.table.get(parent) else {
+            return;
+        };
+        // The exact attr a getattr reply for this dir would carry:
+        // attr_for (the reply path, staged-size overlay included) with
+        // the reply's nlink shape, converted the way the serve layer
+        // converts getattr replies (`Attr::from(stat64)` = flags 0 —
+        // the DAX mark is regular-files-only, so a dir's reply flags
+        // are always 0).
+        let Ok(attr) = self.attr_for(&node, true) else {
+            return;
+        };
+        let cap_full = self.attr_updates.offer(parent, Attr::from(attr));
+        self.attr_update_offers.fetch_add(1, Ordering::Relaxed);
+        crate::census::stage_gauge(crate::census::Stage::NotifyAttrUpdates, 0);
+        self.ensure_attr_flusher();
+        if cap_full {
+            // Lazy flush: the buffer hit the distinct-parent bound —
+            // drain now instead of waiting for the tick. Still one
+            // mutex push on the mutator's thread; the bound is a buffer
+            // limit, not a storm valve (the p118 64-batch pending-queue
+            // overflow → INVALIDATE_ALL stays the safety floor).
+            self.attr_updates_flush();
+        }
+    }
+
+    /// p120: spawn the coalescer flusher on the FIRST LIVE offer (not at
+    /// mount): at-mount spawn would run a 2 ms polling thread for every
+    /// notify-armed mount even against stock guests — a thread whose
+    /// buffer provably never fills violates the dark envelope ("no
+    /// flusher thread work"); first-live-offer spawn means the thread
+    /// exists only once something pushable exists, and the live flag
+    /// already proves the sink is installed. Idempotent (the flag-slot
+    /// check races two first offers; the loser sees Some and returns —
+    /// the extra buffered record flushes on the winner's thread).
+    fn ensure_attr_flusher(&self) {
+        let mut slot = self
+            .attr_flusher
+            .lock()
+            .expect("attr flusher mutex poisoned");
+        if slot.is_some() {
+            return;
+        }
+        let Some(sink) = self
             .notify_sink
             .lock()
             .expect("notify_sink mutex poisoned")
             .clone()
-        {
-            sink.push(batch);
+        else {
+            // Unreachable while live (flag and sink install together);
+            // leave the record buffered — the lazy cap or a later offer
+            // retries.
+            return;
+        };
+        let cadence = Duration::from_millis(self.notify_flush_ms.max(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let join = std::thread::Builder::new()
+            .name("agentvfs-attr-flusher".to_string())
+            .spawn({
+                let coalescer = self.attr_updates.clone();
+                let stop_flag = stop.clone();
+                move || attr_update_flush_loop(coalescer, sink, cadence, stop_flag)
+            })
+            .expect("spawn attr-update flusher");
+        *slot = Some(CheckpointThread {
+            stop,
+            join: Some(join),
+        });
+    }
+
+    /// p120: drain the coalescer through `notify_push` (the lazy flush
+    /// the offering mutator runs at the cap, and the test hook's path).
+    /// Returns whether anything flushed.
+    fn attr_updates_flush(&self) -> bool {
+        match self.attr_updates.take_batch() {
+            Some(batch) => {
+                self.notify_push(batch);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop the p120 coalescer flusher, if any. Idempotent; called by
+    /// `destroy()` and Drop. Records still buffered at stop are dropped
+    /// unpushed: the channel is tearing down (umount/daemon exit), so
+    /// there is no guest left to deliver them to — the TTL backstop's
+    /// own endgame.
+    fn stop_attr_flusher(&self) {
+        let taken = self
+            .attr_flusher
+            .lock()
+            .expect("attr flusher mutex poisoned")
+            .take();
+        if let Some(t) = taken {
+            t.stop.store(true, Ordering::Relaxed);
+            self.attr_updates.kick();
+            if let Some(join) = t.join {
+                let _ = join.join();
+            }
         }
     }
 
@@ -2949,6 +3277,41 @@ impl AgentVfs {
     #[doc(hidden)]
     pub fn set_notify_for_test(&mut self, on: bool) {
         self.notify_on = on;
+    }
+
+    /// p120: test-only flush-cadence override (ms) — a huge value pins
+    /// the flusher to its condvar so a test exercises ONLY the lazy/kick
+    /// flush paths, deterministically.
+    #[doc(hidden)]
+    pub fn set_notify_flush_ms_for_test(&mut self, ms: u64) {
+        self.notify_flush_ms = ms;
+    }
+
+    /// p120: wake the flusher and let it drain (the deterministic flush
+    /// trigger — no sleeps; the kicked thread does the push). Returns
+    /// after a synchronous drain instead when no flusher was ever
+    /// spawned (never-live mounts in tests).
+    #[doc(hidden)]
+    pub fn notify_attr_flush_kick_for_test(&self) {
+        if self
+            .attr_flusher
+            .lock()
+            .expect("attr flusher mutex poisoned")
+            .is_some()
+        {
+            self.attr_updates.kick();
+        } else {
+            self.attr_updates_flush();
+        }
+    }
+
+    /// p120: LIVE attr-update offers so far (the dark-path counting
+    /// hook: zero after any number of mutations on a dark channel —
+    /// the offer path exits at the atomic load, before any attr
+    /// computation).
+    #[doc(hidden)]
+    pub fn attr_update_offer_count_for_test(&self) -> u64 {
+        self.attr_update_offers.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -4173,8 +4536,24 @@ impl AgentVfs {
             // The backstop covers the guest's worst-case revalidation
             // (entry_timeout + one use interval of the measured writers);
             // the evidence hooks close entries far earlier in practice.
+            // p120: the deadline derives from the EFFECTIVE timeouts
+            // (`reply_timeouts`), not the configured ones — deliberate,
+            // owner's call, recorded. If the reply TTLs lift to
+            // NOTIFY_TTL_SECS while this window stayed at the
+            // configured ~2 s, the guest could hold a stale cached
+            // i_size for up to 30 s past the swap while the window (the
+            // only guard against the gapped-write zero-extension, the
+            // rewound-log NUL hole) had closed — the p39 class would
+            // reopen. Stretching the window with the same TTLs preserves
+            // p39's invariant (the window outlives the worst-case cache)
+            // at p39's own recorded price: deliberate real zeros past a
+            // just-shrunk file's prefix get stripped for longer —
+            // bounded by 2×NOTIFY_TTL_SECS + slack, named in p39's
+            // residual set. The window still closes ONLY on its
+            // backstop deadline, never on push evidence (p39's rule).
+            let (entry_timeout, attr_timeout) = self.reply_timeouts();
             let deadline = std::time::Instant::now()
-                + self.attr_timeout.max(self.entry_timeout) * 2
+                + attr_timeout.max(entry_timeout) * 2
                 + SHRINK_WINDOW_SLACK;
             for (id, old_size) in pre_swap_sizes {
                 let Some(node) = self.table.get(id) else {
@@ -5011,13 +5390,14 @@ impl AgentVfs {
         } else {
             0
         };
+        let (entry_timeout, attr_timeout) = self.reply_timeouts();
         Ok(Entry {
             inode: node.id,
             generation: node.generation,
             attr,
             attr_flags,
-            attr_timeout: self.attr_timeout,
-            entry_timeout: self.entry_timeout,
+            attr_timeout,
+            entry_timeout,
         })
     }
 
@@ -5043,13 +5423,14 @@ impl AgentVfs {
         } else {
             0
         };
+        let (entry_timeout, attr_timeout) = self.reply_timeouts();
         Ok(Entry {
             inode: node.id,
             generation: node.generation,
             attr,
             attr_flags,
-            attr_timeout: self.attr_timeout,
-            entry_timeout: self.entry_timeout,
+            attr_timeout,
+            entry_timeout,
         })
     }
 
@@ -7246,6 +7627,10 @@ impl Drop for AgentVfs {
         // Tests (and crashed-daemon restarts) drop without destroy(); the
         // auto-checkpoint thread must not outlive the filesystem.
         self.stop_checkpoint_thread();
+        // p120: same rule for the attr-update flusher — it holds the
+        // coalescer and the sink, nothing that outliving the mount would
+        // corrupt, but a 2 ms poller past the drop is still a leak.
+        self.stop_attr_flusher();
     }
 }
 
@@ -7303,6 +7688,10 @@ impl FileSystem for AgentVfs {
         // final synchronous pack fsync (clean-unmount durability).
         self.stop_defer_flusher();
         let _ = self.tier2_fsync();
+        // p120: the coalescer flusher goes with the mount. The channel's
+        // DESTROY drain (daemon side) has already dropped the live flag,
+        // so no new offers can land past this point.
+        self.stop_attr_flusher();
         let mut handles = self.handles_lock();
         handles.files.clear();
         handles.dirs.clear();
@@ -7360,13 +7749,20 @@ impl FileSystem for AgentVfs {
                 if self.neg_entry_cache {
                     // A negative dentry carries no inode, so rollback/branch
                     // invalidation (generation bumps) cannot reach it — the
-                    // entry_timeout IS its only coherence mechanism, so it
-                    // must follow the configured timeout and never exceed it
-                    // (the Gate-5 staleness envelope; 0 leaves the miss
-                    // cached for no time at all).
+                    // entry_timeout is its coherence mechanism against
+                    // daemon-side changes. DARK channel: the configured
+                    // timeout, never exceeded (the Gate-5 staleness
+                    // envelope; 0 leaves the miss cached for no time at
+                    // all). LIVE channel: the lift rides `reply_timeouts`
+                    // like every reply — out-of-band changes at the name
+                    // now push INVAL_ENTRY (the p118 swap-path batch),
+                    // so the push carries the freshness and the lifted
+                    // TTL is the floor, same inversion as the positive
+                    // entries (p120 §2).
+                    let (entry_timeout, _attr_timeout) = self.reply_timeouts();
                     return Ok(Entry {
                         inode: 0,
-                        entry_timeout: self.entry_timeout,
+                        entry_timeout,
                         ..Default::default()
                     });
                 }
@@ -7434,7 +7830,8 @@ impl FileSystem for AgentVfs {
         // p75b: the mode rides the repetition line (dir-vs-file storm
         // attribution — §4bi follow-up).
         crate::census_detail::getattr_req(inode, st.st_mode);
-        Ok((st, self.attr_timeout))
+        let (_entry_timeout, attr_timeout) = self.reply_timeouts();
+        Ok((st, attr_timeout))
     }
 
     fn setattr(
@@ -7472,7 +7869,8 @@ impl FileSystem for AgentVfs {
                 }
             }
             let st = self.attr_for(&node, true)?;
-            return Ok((st, self.attr_timeout));
+            let (_entry_timeout, attr_timeout) = self.reply_timeouts();
+            return Ok((st, attr_timeout));
         }
 
         // Copy-up triggers on any setattr against a base node. Re-fetch the
@@ -7578,7 +7976,8 @@ impl FileSystem for AgentVfs {
             self.table.bump_generation(node.id);
         }
         let st = self.attr_for(&node, true)?;
-        Ok((st, self.attr_timeout))
+        let (_entry_timeout, attr_timeout) = self.reply_timeouts();
+        Ok((st, attr_timeout))
     }
 
     fn readlink(&self, _ctx: &Context, inode: Self::Inode) -> io::Result<Vec<u8>> {
@@ -7688,6 +8087,10 @@ impl FileSystem for AgentVfs {
             entry = e;
         }
         self.ensure_ancestors(&path)?;
+        // p120: the child-LIST mutation changed the parent dir's attrs —
+        // offer the fresh attr to the coalescer (one atomic load when
+        // dark; same call at every mutator's landed point below).
+        self.notify_attr_update(parent);
         self.reply_entry(&node, &entry)
     }
 
@@ -7790,6 +8193,8 @@ impl FileSystem for AgentVfs {
             entry = e;
         }
         self.ensure_ancestors(&path)?;
+        // p120: parent-dir attr refresh after the mknod landed.
+        self.notify_attr_update(inode);
         self.reply_entry(&node, &entry)
     }
 
@@ -7875,6 +8280,8 @@ impl FileSystem for AgentVfs {
             entry = e;
         }
         self.ensure_ancestors(&path)?;
+        // p120: parent-dir attr refresh after the mkdir landed.
+        self.notify_attr_update(parent);
         self.reply_entry(&node, &entry)
     }
 
@@ -7922,6 +8329,8 @@ impl FileSystem for AgentVfs {
         // Phase 21 §10: if the sever drained the node immediately (no refs),
         // its scratch goes with it; otherwise the last forget/release does.
         self.maybe_drop_scratch(node.id);
+        // p120: parent-dir attr refresh after the unlink landed.
+        self.notify_attr_update(parent);
         Ok(())
     }
 
@@ -7969,6 +8378,8 @@ impl FileSystem for AgentVfs {
         }
         // Same whiteout chain-completeness rule as unlink.
         self.ensure_ancestors(&path)?;
+        // p120: parent-dir attr refresh after the rmdir landed.
+        self.notify_attr_update(parent);
         Ok(())
     }
 
@@ -8046,6 +8457,13 @@ impl FileSystem for AgentVfs {
         } else {
             self.table.bump_and_patch(oparent.id, &[remove]);
             self.table.bump_and_patch(nparent.id, &[insert]);
+        }
+        // p120: BOTH parents' attrs changed (the removal side always; the
+        // insert side too) — offer each; the coalescer dedups when the
+        // rename stayed within one dir.
+        self.notify_attr_update(olddir);
+        if nparent.id != oparent.id {
+            self.notify_attr_update(newdir);
         }
         Ok(())
     }
@@ -8128,6 +8546,10 @@ impl FileSystem for AgentVfs {
             node = n;
         }
         self.ensure_ancestors(&new_path)?;
+        // p120: parent-dir attr refresh after the link landed (the new
+        // member bumps the destination dir's mtime/ctime — and its nlink
+        // accounting rides the group).
+        self.notify_attr_update(newparent);
         // The new member's attrs are identical to the source member's
         // post-update block (same content, same hash), so this stats the
         // same values entry_for would have.
@@ -8428,6 +8850,9 @@ impl FileSystem for AgentVfs {
             self.dax_scratch_truncate(&node, 0)?;
         }
         self.ensure_ancestors(&path)?;
+        // p120: parent-dir attr refresh after the create landed (before
+        // the handle table work — nothing is held here).
+        self.notify_attr_update(parent);
 
         let hid = {
             let mut handles = self.handles_lock();

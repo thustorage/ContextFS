@@ -538,6 +538,17 @@ fn plan_teardown(parked: &mut VecDeque<ParkedListen>) -> Vec<(ParkedListen, Vec<
 /// the sink adapter the mounted AgentVfs holds (push).
 struct NotifyChannel {
     inner: Mutex<NotifyInner>,
+    // p120 channel-liveness flag: the shared flag the mounted AgentVfs
+    // holds a clone of (installed with the sink). TRUE from the guest's
+    // FIRST parked LISTEN — the late-but-safe arming signal: the INIT
+    // bit alone proves only negotiation, a park proves the patched
+    // guest actually uses the channel; a stock guest never parks, so a
+    // notify-armed daemon against it never lifts the reply TTLs. FALSE
+    // again from any teardown drain (DESTROY, daemon-shutdown,
+    // quiesce-window) — a torn-down channel drops the lift and the
+    // ATTR_UPDATE offers immediately; the TTL revalidation backstop is
+    // the floor on both edges.
+    live: Arc<AtomicBool>,
     /// The queue-0 vring, cloned out of the backend's stash at the first
     /// park (the kick that delivered the listen initialized the stash).
     /// Completions take its guard; the same guard shape the p12 save
@@ -558,6 +569,7 @@ impl NotifyChannel {
     fn new() -> Self {
         NotifyChannel {
             inner: Mutex::new(NotifyInner::default()),
+            live: Arc::new(AtomicBool::new(false)),
             vring0: std::sync::OnceLock::new(),
             gate: Mutex::new(()),
             paused: AtomicBool::new(false),
@@ -576,6 +588,10 @@ impl NotifyChannel {
         vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
     ) {
         let _ = self.vring0.set(vring0.clone());
+        // p120 channel-liveness flag: the first parked listen (and every
+        // one after — idempotent) is the TTL lift's arming edge on the
+        // AgentVfs side.
+        self.live.store(true, Ordering::Release);
         let had_pending = {
             let mut inner = self.inner.lock().unwrap();
             inner.parked.push_back(ParkedListen {
@@ -654,6 +670,12 @@ impl NotifyChannel {
     /// that already hold it (the intercept under hiprio) pass their guard
     /// to [`Self::complete_with_guard`] / teardown helpers instead.
     fn teardown(&self) {
+        // p120 channel-liveness flag: a torn-down channel drops the
+        // AgentVfs's TTL lift and ATTR_UPDATE offers immediately — the
+        // backstop on the lift. Both exits clear: the vring-less path
+        // (nothing ever completed through queue 0) and the full drain
+        // below.
+        self.live.store(false, Ordering::Release);
         if self.vring0.get().is_none() {
             // Nothing was ever parked; also the poison-free no-op when
             // the queue-0 stash never initialized.
@@ -856,7 +878,11 @@ impl VhostUserFsBackend {
     /// Probe-ONCE notify arming: true when the mounted root fs is an
     /// AgentVfs with the notify knob on (`AGENTVFS_NOTIFY=1`). First
     /// arming also installs the sink — the swap paths' push endpoint —
-    /// into the AgentVfs, completing the vfs↔backend channel wiring.
+    /// into the AgentVfs, completing the vfs↔backend channel wiring
+    /// (p120: together with the channel's liveness flag, which the AgentVfs
+    /// reads for the conditional reply-TTL lift and the ATTR_UPDATE
+    /// offers; the flag itself only turns true at the first parked
+    /// listen — `park` — and false again at every teardown drain).
     /// The negative outcome is cached too (the default posture is OFF);
     /// the probe is final because the mount always lands before the
     /// first FUSE request. Inert for stock guests: without a parked
@@ -883,9 +909,12 @@ impl VhostUserFsBackend {
                             .downcast_ref::<agentvfs::AgentVfs>()
                     })
                 {
-                    avfs.install_notify_sink(Arc::new(NotifySinkAdapter {
-                        channel: self.notify.clone(),
-                    }));
+                    avfs.install_notify_sink(
+                        Arc::new(NotifySinkAdapter {
+                            channel: self.notify.clone(),
+                        }),
+                        self.notify.live.clone(),
+                    );
                 }
                 info!("agentvfs: vhost-user notify channel armed");
             }
@@ -994,6 +1023,13 @@ impl VhostUserFsBackend {
                             // surfacing here resolves immediately as
                             // "channel closed" instead of parking past
                             // the image.
+                            // p120: this resolves EVERY parked listen as
+                            // closed (the save drain routes the intercept
+                            // here per queue), so it is also a teardown
+                            // drain — the AgentVfs's TTL lift drops with
+                            // the channel, same as `teardown()`'s own
+                            // clear.
+                            self.notify.live.store(false, Ordering::Release);
                             let mut inner = self.notify.inner.lock().unwrap();
                             inner.parked.push_back(ParkedListen {
                                 core,
@@ -1970,6 +2006,23 @@ mod notify_tests {
             assert_eq!(dec.error, -libc::ECONNABORTED);
             assert!(dec.batch.is_empty());
         }
+    }
+
+    #[test]
+    fn p120_live_flag_arms_at_teardown_drops() {
+        // The p120 liveness flag rides the channel: FALSE at creation
+        // (a stock guest against an armed daemon never lifts), TRUE from
+        // a park (proxied here by the store the park writes — the full
+        // park needs a live vring; the flag edge itself is one store at
+        // the same site), FALSE again after any teardown drain — the
+        // backstop that drops the AgentVfs's TTL lift with the channel.
+        let chan = NotifyChannel::new();
+        assert!(!chan.live.load(Ordering::Acquire));
+        chan.live.store(true, Ordering::Release);
+        // The vring-less teardown path (nothing ever completed through
+        // queue 0) clears too.
+        chan.teardown();
+        assert!(!chan.live.load(Ordering::Acquire), "teardown drops the lift");
     }
 
     #[test]

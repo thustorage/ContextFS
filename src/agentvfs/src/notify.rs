@@ -1,5 +1,7 @@
 //! p118 — the virtio-fs notify channel's batch model + wire encoder
-//! (spec: docs/superpowers/specs/2026-10-17-agentvfs-p118-notify-channel-design.md).
+//! (spec: docs/superpowers/specs/2026-10-17-agentvfs-p118-notify-channel-design.md;
+//! the p120 ATTR_UPDATE delta:
+//! docs/superpowers/specs/2026-10-17-agentvfs-p120-notify-phase2-design.md §1).
 //!
 //! The daemon (nydusd) parks the guest's long-lived LISTEN requests and
 //! completes one when it has invalidations to deliver; the swap paths
@@ -12,21 +14,30 @@
 //! (parked listens, pending batches) live daemon-side — they hold
 //! vhost-user chain/vring types this crate does not name.
 //!
+//! p120 adds the kind-3 ATTR_UPDATE record: a cached-attr REFRESH (the
+//! wire attr the guest cache stores, updated in place), pushed after the
+//! parent-dir mutations whose side effect would otherwise trigger the
+//! guest's invalidation-and-revalidate storm. Freshness, not
+//! invalidation: no dentry or page-cache effect.
+//!
 //! Honesty contract (spec §3): the channel is an acceleration, never a
 //! dependency — a record that does not fit is never silently dropped;
 //! truncation flips the batch to INVALIDATE_ALL and the guest's TTL
 //! revalidation remains the backstop for everything the push covered.
 
 pub use fuse_backend_rs::abi::fuse_abi::{
-    NotifyBatchHeader, NotifyRecordHeader, NOTIFY_FLAG_INVALIDATE_ALL as FLAG_INVALIDATE_ALL,
+    Attr, NotifyBatchHeader, NotifyRecordHeader,
+    NOTIFY_FLAG_INVALIDATE_ALL as FLAG_INVALIDATE_ALL,
+    NOTIFY_KIND_ATTR_UPDATE as KIND_ATTR_UPDATE,
     NOTIFY_KIND_INVAL_ENTRY as KIND_INVAL_ENTRY, NOTIFY_KIND_INVAL_INODE as KIND_INVAL_INODE,
     NOTIFY_PROTO as PROTO,
 };
 
 /// One invalidation record: a dropped dentry under a parent directory
-/// (the guest maps it onto the FUSE_NOTIFY_INVAL_ENTRY path) or a
-/// dropped attr+page range on one inode (the INVAL_INODE path).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// (the guest maps it onto the FUSE_NOTIFY_INVAL_ENTRY path), a dropped
+/// attr+page range on one inode (the INVAL_INODE path), or a refreshed
+/// cached attr on one inode (the p120 ATTR_UPDATE path).
+#[derive(Clone, Debug)]
 pub enum NotifyRecord {
     /// Drop the cached dentry `name` under the parent dir `parent`
     /// (the parent's CURRENT nodeid — unchanged by the p38 targeted
@@ -35,16 +46,71 @@ pub enum NotifyRecord {
     /// Drop the cached attrs + page-cache range of `nodeid`. `off`/`len`
     /// are the page-cache range; 0/0 = the whole file (to EOF).
     InvalInode { nodeid: u64, off: u64, len: u64 },
+    /// Refresh the cached attrs of `nodeid` in place (p120): the record
+    /// carries the node's CURRENT wire attr (freshness, not
+    /// invalidation — no dentry, no page-cache effect). The guest
+    /// discards an update older than its cached attr_version (the
+    /// setattr race rule, p120 spec §3).
+    AttrUpdate { nodeid: u64, attr: Attr },
 }
 
+/// Field-by-field equality for the wire attr. Hand-written (not a
+/// derive) because `Attr` is upstream vendored code whose derives must
+/// stay untouched — every local edit in a vendored tree must sit inside
+/// a marked LOCAL CHANGE block, and the type's own PartialEq is not
+/// worth a block.
+fn wire_attr_eq(a: &Attr, b: &Attr) -> bool {
+    a.ino == b.ino
+        && a.size == b.size
+        && a.blocks == b.blocks
+        && a.atime == b.atime
+        && a.mtime == b.mtime
+        && a.ctime == b.ctime
+        && a.atimensec == b.atimensec
+        && a.mtimensec == b.mtimensec
+        && a.ctimensec == b.ctimensec
+        && a.mode == b.mode
+        && a.nlink == b.nlink
+        && a.uid == b.uid
+        && a.gid == b.gid
+        && a.rdev == b.rdev
+        && a.blksize == b.blksize
+        && a.flags == b.flags
+}
+
+impl PartialEq for NotifyRecord {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::InvalEntry { parent, name }, Self::InvalEntry { parent: p, name: n }) => {
+                parent == p && name == n
+            }
+            (
+                Self::InvalInode { nodeid, off, len },
+                Self::InvalInode {
+                    nodeid: n,
+                    off: o,
+                    len: l,
+                },
+            ) => nodeid == n && off == o && len == l,
+            (Self::AttrUpdate { nodeid, attr }, Self::AttrUpdate { nodeid: n, attr: a }) => {
+                nodeid == n && wire_attr_eq(attr, a)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for NotifyRecord {}
+
 impl NotifyRecord {
-    /// The record's wire size: the fixed header plus the inline name
-    /// bytes (kind 1 only, no NUL).
+    /// The record's wire size: the fixed header plus the inline payload
+    /// (kind 1: the name bytes, no NUL; kind 3: the 88-byte wire attr).
     pub fn wire_len(&self) -> usize {
         std::mem::size_of::<NotifyRecordHeader>()
             + match self {
                 NotifyRecord::InvalEntry { name, .. } => name.len(),
                 NotifyRecord::InvalInode { .. } => 0,
+                NotifyRecord::AttrUpdate { .. } => WIRE_ATTR_LEN,
             }
     }
 }
@@ -95,6 +161,12 @@ impl NotifyBatch {
         });
     }
 
+    /// p120: one cached-attr refresh for `nodeid` — the wire attr the
+    /// guest cache stores (the coalescer's per-parent latest shape).
+    pub fn push_attr_update(&mut self, nodeid: u64, attr: Attr) {
+        self.records.push(NotifyRecord::AttrUpdate { nodeid, attr });
+    }
+
     pub fn records(&self) -> &[NotifyRecord] {
         &self.records
     }
@@ -113,6 +185,56 @@ impl NotifyBatch {
 const OUT_HEADER_LEN: usize = std::mem::size_of::<fuse_backend_rs::abi::fuse_abi::OutHeader>();
 const BATCH_HEADER_LEN: usize = std::mem::size_of::<NotifyBatchHeader>();
 const RECORD_HEADER_LEN: usize = std::mem::size_of::<NotifyRecordHeader>();
+/// The kind-3 record's inline payload: one full wire `fuse_attr`.
+const WIRE_ATTR_LEN: usize = std::mem::size_of::<Attr>();
+
+/// Serialize the 88-byte little-endian wire image of one `Attr` (field
+/// order pinned to `fuse_abi::Attr`'s declaration order — the guest
+/// patch's `struct fuse_attr` overlay reads the same layout).
+fn write_wire_attr(out: &mut Vec<u8>, a: &Attr) {
+    out.reserve(WIRE_ATTR_LEN);
+    for v in [a.ino, a.size, a.blocks, a.atime, a.mtime, a.ctime] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [
+        a.atimensec,
+        a.mtimensec,
+        a.ctimensec,
+        a.mode,
+        a.nlink,
+        a.uid,
+        a.gid,
+        a.rdev,
+        a.blksize,
+        a.flags,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Parse one 88-byte wire attr at `pos`. None on any overrun — a short
+/// attr payload is a framing violation (the batch is lost; the TTL
+/// revalidation backstop covers it).
+fn read_wire_attr(buf: &[u8], pos: usize) -> Option<Attr> {
+    Some(Attr {
+        ino: read_u64(buf, pos)?,
+        size: read_u64(buf, pos + 8)?,
+        blocks: read_u64(buf, pos + 16)?,
+        atime: read_u64(buf, pos + 24)?,
+        mtime: read_u64(buf, pos + 32)?,
+        ctime: read_u64(buf, pos + 40)?,
+        atimensec: read_u32(buf, pos + 48)?,
+        mtimensec: read_u32(buf, pos + 52)?,
+        ctimensec: read_u32(buf, pos + 56)?,
+        mode: read_u32(buf, pos + 60)?,
+        nlink: read_u32(buf, pos + 64)?,
+        uid: read_u32(buf, pos + 68)?,
+        gid: read_u32(buf, pos + 72)?,
+        rdev: read_u32(buf, pos + 76)?,
+        blksize: read_u32(buf, pos + 80)?,
+        flags: read_u32(buf, pos + 84)?,
+    })
+}
 
 fn write_header(out: &mut Vec<u8>, len: u32, error: i32, unique: u64) {
     out.extend_from_slice(&len.to_le_bytes());
@@ -168,18 +290,42 @@ pub fn encode_reply(unique: u64, max_payload: u64, batch: &NotifyBatch) -> Vec<u
     .to_le_bytes());
     out.extend_from_slice(&(included.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // pad
+    let mut attr_wire = Vec::new();
     for rec in &included {
-        let (kind, namelen, nodeid, off, len, name) = match rec {
+        let (kind, namelen, nodeid, off, len, payload): (
+            u32,
+            u32,
+            u64,
+            u64,
+            u64,
+            Option<&[u8]>,
+        ) = match rec {
             NotifyRecord::InvalEntry { parent, name } => (
                 KIND_INVAL_ENTRY,
                 name.len() as u32,
                 *parent,
                 0u64,
                 0u64,
-                Some(name),
+                Some(name.as_slice()),
             ),
             NotifyRecord::InvalInode { nodeid, off, len } => {
                 (KIND_INVAL_INODE, 0u32, *nodeid, *off, *len, None)
+            }
+            NotifyRecord::AttrUpdate { nodeid, attr } => {
+                // The scratch is per-RECORD: without the reset the
+                // second ATTR_UPDATE's payload would carry every prior
+                // record's attr bytes too (the coalescer's flush shape —
+                // one batch, one record per parent — desyncs the wire).
+                attr_wire.clear();
+                write_wire_attr(&mut attr_wire, attr);
+                (
+                    KIND_ATTR_UPDATE,
+                    0u32,
+                    *nodeid,
+                    0u64,
+                    0u64,
+                    Some(attr_wire.as_slice()),
+                )
             }
         };
         out.extend_from_slice(&kind.to_le_bytes());
@@ -187,8 +333,8 @@ pub fn encode_reply(unique: u64, max_payload: u64, batch: &NotifyBatch) -> Vec<u
         out.extend_from_slice(&nodeid.to_le_bytes());
         out.extend_from_slice(&off.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
-        if let Some(name) = name {
-            out.extend_from_slice(name);
+        if let Some(payload) = payload {
+            out.extend_from_slice(payload);
         }
     }
     out
@@ -283,6 +429,20 @@ pub fn decode_reply(buf: &[u8]) -> Option<DecodedReply> {
                     off,
                     len: rec_len,
                 });
+            }
+            KIND_ATTR_UPDATE => {
+                // The refresh record carries no name bytes and one full
+                // wire attr; a short payload is a lost batch (None), not
+                // a partial update.
+                if namelen != 0 {
+                    return None;
+                }
+                let attr = read_wire_attr(buf, pos)?;
+                pos += WIRE_ATTR_LEN;
+                decoded
+                    .batch
+                    .records
+                    .push(NotifyRecord::AttrUpdate { nodeid, attr });
             }
             _ => return None,
         }
@@ -439,5 +599,167 @@ mod tests {
         let wire = encode_reply(1, 64, &b);
         let dec = decode_reply(&wire).unwrap();
         assert!(dec.batch.is_invalidate_all());
+    }
+
+    /// p120: a wire attr with distinctive values in every field (the
+    /// layout pin's payload; the sender side builds it the way the
+    /// getattr reply path does — `Attr::from(stat64)`).
+    fn pin_attr() -> Attr {
+        Attr {
+            ino: 0x1122_3344_5566_7788,
+            size: 4242,
+            blocks: 9,
+            atime: 1_000_000_001,
+            mtime: 1_000_000_002,
+            ctime: 1_000_000_003,
+            atimensec: 11,
+            mtimensec: 22,
+            ctimensec: 33,
+            mode: libc::S_IFDIR | 0o755,
+            nlink: 2,
+            uid: 1000,
+            gid: 1000,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn attr_update_round_trips() {
+        let mut b = NotifyBatch::new();
+        b.push_attr_update(7, pin_attr());
+        let wire = encode_reply(0xfeed, 4096, &b);
+        let dec = decode_reply(&wire).expect("framed reply parses");
+        assert_eq!(dec.unique, 0xfeed);
+        assert!(!dec.batch.is_invalidate_all());
+        assert_eq!(
+            dec.batch.records(),
+            &[NotifyRecord::AttrUpdate {
+                nodeid: 7,
+                attr: pin_attr()
+            }]
+        );
+    }
+
+    #[test]
+    fn attr_update_wire_layout_is_header_plus_88_byte_attr() {
+        // The exact p120 §1 shape: the 32-byte record header (kind=3,
+        // namelen=0, nodeid, off=0, len=0) immediately followed by the
+        // 88-byte wire attr, all little-endian.
+        let mut b = NotifyBatch::new();
+        b.push_attr_update(9, pin_attr());
+        let wire = encode_reply(3, 4096, &b);
+        assert_eq!(wire.len(), 16 + 16 + 32 + 88);
+        // record header: kind, namelen, nodeid, off, len
+        assert_eq!(read_u32(&wire, 32), Some(KIND_ATTR_UPDATE));
+        assert_eq!(read_u32(&wire, 36), Some(0));
+        assert_eq!(read_u64(&wire, 40), Some(9));
+        assert_eq!(read_u64(&wire, 48), Some(0));
+        assert_eq!(read_u64(&wire, 56), Some(0));
+        // attr payload at 64: spot the field offsets the guest overlay
+        // reads (ino, size, mode, flags), then the whole image.
+        let a = pin_attr();
+        assert_eq!(read_u64(&wire, 64), Some(a.ino));
+        assert_eq!(read_u64(&wire, 72), Some(a.size));
+        assert_eq!(read_u32(&wire, 64 + 60), Some(a.mode));
+        assert_eq!(read_u32(&wire, 64 + 84), Some(a.flags));
+        let mut want = Vec::new();
+        write_wire_attr(&mut want, &a);
+        assert_eq!(&wire[64..152], &want[..]);
+    }
+
+    #[test]
+    fn mixed_batch_preserves_record_order() {
+        let mut b = NotifyBatch::new();
+        b.push_entry(1, b"child");
+        b.push_inode(8);
+        b.push_attr_update(1, pin_attr());
+        let wire = encode_reply(2, 4096, &b);
+        let dec = decode_reply(&wire).unwrap();
+        assert_eq!(dec.batch.records().len(), 3);
+        assert_eq!(
+            dec.batch.records()[0],
+            NotifyRecord::InvalEntry {
+                parent: 1,
+                name: b"child".to_vec()
+            }
+        );
+        assert_eq!(
+            dec.batch.records()[1],
+            NotifyRecord::InvalInode {
+                nodeid: 8,
+                off: 0,
+                len: 0
+            }
+        );
+        assert_eq!(
+            dec.batch.records()[2],
+            NotifyRecord::AttrUpdate {
+                nodeid: 1,
+                attr: pin_attr()
+            }
+        );
+    }
+
+    #[test]
+    fn attr_update_truncation_accounting() {
+        // A budget that fits header+attr EXACTLY carries the record
+        // unflagged; one byte short must flip the batch to the
+        // INVALIDATE_ALL escape instead of dropping the attr silently.
+        let mut b = NotifyBatch::new();
+        b.push_attr_update(5, pin_attr());
+        let exact = (OUT_HEADER_LEN + BATCH_HEADER_LEN + 32 + 88) as u64;
+        let dec = decode_reply(&encode_reply(1, exact, &b)).unwrap();
+        assert!(!dec.batch.is_invalidate_all());
+        assert_eq!(dec.batch.records().len(), 1);
+        let dec = decode_reply(&encode_reply(1, exact - 1, &b)).unwrap();
+        assert!(dec.batch.is_invalidate_all(), "one byte short → escape");
+    }
+
+    #[test]
+    fn decode_rejects_bad_attr_updates() {
+        let mut b = NotifyBatch::new();
+        b.push_attr_update(5, pin_attr());
+        let wire = encode_reply(1, 4096, &b);
+        // A truncated attr payload (any framing violation) is rejected.
+        assert!(decode_reply(&wire[..wire.len() - 1]).is_none());
+        assert!(decode_reply(&wire[..64 + 87]).is_none());
+        // namelen must be 0 on kind 3.
+        let mut bad = wire.clone();
+        bad[36] = 1; // record header namelen
+        assert!(decode_reply(&bad).is_none());
+    }
+
+    #[test]
+    fn two_attr_updates_one_batch_round_trip() {
+        // The coalescer's flush shape: ONE batch with one ATTR_UPDATE per
+        // parent. Each record's payload must be exactly its own attr — a
+        // scratch buffer shared across records without a reset appends,
+        // and the second record then carries BOTH attrs (the wire
+        // desyncs: the decoder lands mid-payload for everything after).
+        let mut a1 = pin_attr();
+        a1.ino = 11;
+        a1.size = 100;
+        let mut a2 = pin_attr();
+        a2.ino = 22;
+        a2.size = 200;
+        let mut b = NotifyBatch::new();
+        b.push_attr_update(7, a1);
+        b.push_attr_update(9, a2);
+        let wire = encode_reply(1, 4096, &b);
+        assert_eq!(
+            wire.len(),
+            OUT_HEADER_LEN + BATCH_HEADER_LEN + 2 * (RECORD_HEADER_LEN + WIRE_ATTR_LEN),
+            "each record is header + exactly one attr"
+        );
+        let dec = decode_reply(&wire).expect("two-attrupdate batch parses");
+        assert_eq!(
+            dec.batch.records(),
+            &[
+                NotifyRecord::AttrUpdate { nodeid: 7, attr: a1 },
+                NotifyRecord::AttrUpdate { nodeid: 9, attr: a2 },
+            ]
+        );
     }
 }

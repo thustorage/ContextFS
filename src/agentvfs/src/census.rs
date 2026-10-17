@@ -177,9 +177,13 @@ pub enum Stage {
     NotifyOverflowCoalesced,
     /// p118: LISTEN requests parked by the daemon intercept (count-only).
     NotifyParked,
+    /// p120 ATTR_UPDATE coalescer: offered updates ride the count slot
+    /// (one per offer, pre-dedup), the flushed records ride the bytes
+    /// slot (post-dedup — the deltas are the per-window collapse).
+    NotifyAttrUpdates,
 }
 
-const STAGE_NAMES: [&str; 30] = [
+const STAGE_NAMES: [&str; 31] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -210,6 +214,7 @@ const STAGE_NAMES: [&str; 30] = [
     "notify.records",
     "notify.overflow_coalesced",
     "notify.parked",
+    "notify.attr_updates",
 ];
 
 #[derive(Default)]
@@ -255,7 +260,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 30],
+    stages: [OpEntry; 31],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -326,6 +331,17 @@ impl Census {
         e.max_ns.fetch_max(ns, Ordering::Relaxed);
         if bytes > 0 {
             e.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Bytes-slot-only add (no count, no clock): the p120 attr-update
+    /// row's flushed-records side — the offered side rides count via the
+    /// normal gauge path, so count/bytes read as the pre/post-dedup pair.
+    fn record_stage_bytes(&self, stage: Stage, bytes: u64) {
+        if bytes > 0 {
+            self.stages[stage as usize]
+                .bytes
+                .fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -502,6 +518,15 @@ pub fn stage_gauge(stage: Stage, value: u64) {
     }
 }
 
+/// Bytes-slot-only gauge add (no count): pairs with `stage_gauge` when
+/// one row carries an event count AND a post-filter quantity — the p120
+/// `notify.attr_updates` row (count = offers, bytes = flushed records).
+pub fn stage_bytes(stage: Stage, value: u64) {
+    if let Some(c) = get() {
+        c.record_stage_bytes(stage, value);
+    }
+}
+
 impl Drop for StageTimer {
     fn drop(&mut self) {
         if let Some((c, stage, bytes, t0)) = self.0.take() {
@@ -640,6 +665,10 @@ mod tests {
         c.record_stage(Stage::NotifyRecords, 0, 5);
         c.record_stage(Stage::NotifyOverflowCoalesced, 0, 0);
         c.record_stage(Stage::NotifyParked, 0, 0);
+        // p120 attr-update coalescer: offers ride count, flushed records
+        // ride bytes.
+        c.record_stage(Stage::NotifyAttrUpdates, 0, 0);
+        c.record_stage_bytes(Stage::NotifyAttrUpdates, 3);
         let line = c.snapshot_line();
         assert!(line.contains("\"store.tier2_fsync\":[2,8000,5000,0]"), "{line}");
         assert!(line.contains("\"store.persist\":[1,900,900,4096]"), "{line}");
@@ -652,6 +681,7 @@ mod tests {
         assert!(line.contains("\"notify.records\":[1,0,0,5]"), "{line}");
         assert!(line.contains("\"notify.overflow_coalesced\":[1,0,0,0]"), "{line}");
         assert!(line.contains("\"notify.parked\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"notify.attr_updates\":[1,0,0,3]"), "{line}");
         assert!(!line.contains("opendir.merged"), "{line}");
         let _ = std::fs::remove_file(&path);
     }

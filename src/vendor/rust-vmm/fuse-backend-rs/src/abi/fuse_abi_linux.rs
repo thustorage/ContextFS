@@ -1034,9 +1034,12 @@ unsafe impl ByteValued for NotifyBatchHeader {}
 
 /// One invalidation record's fixed header (fuse_agentvfs_notify_rec);
 /// kind 1 (INVAL_ENTRY) carries `namelen` name bytes inline right after
-/// it (no NUL), kind 2 (INVAL_INODE) carries none. Unused fields are 0.
+/// it (no NUL), kind 2 (INVAL_INODE) carries none, kind 3 (ATTR_UPDATE,
+/// p120) carries one 88-byte wire fuse_attr payload right after it
+/// (`namelen` 0). Unused fields are 0.
 pub const NOTIFY_KIND_INVAL_ENTRY: u32 = 1;
 pub const NOTIFY_KIND_INVAL_INODE: u32 = 2;
+pub const NOTIFY_KIND_ATTR_UPDATE: u32 = 3;
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

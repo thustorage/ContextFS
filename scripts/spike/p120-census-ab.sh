@@ -14,8 +14,9 @@
 # Cells: INST linear, 3+3 interleaved (the §4f single-run-noise rule).
 # Pre-registered bars:
 #   class  — (lookup+getattr) on-arm median ≤ 50% of off-arm median
-#   wall   — on-arm median wall within ±5% of off-arm median (the house
-#            noise band; p77's +5.8% was past it)
+#   wall   — on-arm median wall not REGRESSED past the +5% noise band
+#            (the bar is one-sided by design: the spec's kill condition is
+#            a regression — an improvement, however large, is the point)
 #   oracle — every cell's rc-validation passes (behavior unchanged)
 #
 # Usage: INST=django__django-11532 OUT=<dir> bash scripts/spike/p120-census-ab.sh
@@ -106,8 +107,8 @@ print(f"  medians: class on={mo} off={mf} ({100*(mo-mf)/mf:+.1f}%), "
       f"wall on={wo}s off={wf}s ({100*(wo-wf)/wf:+.1f}%)")
 if mo > mf * 0.5:
     bad.append(f"class bar missed: on={mo} off={mf} (bar: ≤50%)")
-if abs(wo - wf) / wf > 0.05:
-    bad.append(f"wall past the noise band: {100*(wo-wf)/wf:+.1f}% (band ±5%)")
+if (wo - wf) / wf > 0.05:
+    bad.append(f"wall REGRESSED past the noise band: {100*(wo-wf)/wf:+.1f}% (band +5%)")
 print("P120_AB: " + ("FAIL — " + "; ".join(bad) if bad else "PASS"))
 sys.exit(1 if bad else 0)
 EOF

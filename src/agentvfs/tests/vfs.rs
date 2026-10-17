@@ -4091,3 +4091,33 @@ fn p120_cadence_flusher_flushes_without_help() {
     let batches = wait_for_batches(&sink, 1, 5000);
     assert_eq!(batches[0].records().len(), 1);
 }
+
+#[test]
+/// p120 phase-2 premise pin (the spike's redesign fact, 2026-10-17): the
+/// daemon's DIR attrs are CONSTANT across child-list mutations — a child
+/// create/unlink restamps nothing on the parent (no mtime/ctime/nlink/size
+/// movement; overlay_stat reports the dir entry's own creation stamp and
+/// the documented nlink=2 narrowing). Consequences the phase-2 record
+/// cites: the guest's invalidate→revalidate storm returns IDENTICAL bytes
+/// (the class is pure overhead, zero information); the ATTR_UPDATE push
+/// likewise carries identical bytes — its kernel-side value is re-arming
+/// validity (inval_mask clear + i_time + attr_version bump), never new
+/// content; and "freshness" is vacuous (the truth is constant).
+fn p120_dir_attrs_constant_across_child_mutations() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+    fs.mkdir(&c, ROOT_ID, &cstr("p120-const"), 0o755, 0).unwrap();
+    let d = lp(&fs, "/p120-const").unwrap();
+    let before = fs.getattr(&c, d.inode, None).unwrap().0;
+    write_file(&fs, "/p120-const/f", b"x").unwrap();
+    fs.mkdir(&c, d.inode, &cstr("sub"), 0o755, 0).unwrap();
+    fs.unlink(&c, d.inode, &cstr("f")).unwrap();
+    fs.rmdir(&c, d.inode, &cstr("sub")).unwrap();
+    let after = fs.getattr(&c, d.inode, None).unwrap().0;
+    assert_eq!(before.st_mtime, after.st_mtime);
+    assert_eq!(before.st_mtime_nsec, after.st_mtime_nsec);
+    assert_eq!(before.st_ctime, after.st_ctime);
+    assert_eq!(before.st_ctime_nsec, after.st_ctime_nsec);
+    assert_eq!(before.st_nlink, after.st_nlink);
+    assert_eq!(before.st_size, after.st_size);
+}

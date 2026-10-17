@@ -2141,7 +2141,12 @@ fn checkpoint_loop(handle: CheckpointHandle, interval: Duration, stop: Arc<Atomi
 /// trigger — offers never notify it (that would collapse the coalescing
 /// window to zero; the 2 ms tick IS the window).
 struct AttrCoalescer {
-    buf: Mutex<BTreeMap<u64, Attr>>,
+    /// parent nodeid → (latest wire attr, the TTL seconds the refreshed
+    /// cache entry should carry). The TTL rides along per entry (it is a
+    /// per-mount constant in practice — offers are live-gated, so every
+    /// offer carries the lifted backstop) so the batch build stays
+    /// transport-free.
+    buf: Mutex<BTreeMap<u64, (Attr, u64)>>,
     cv: std::sync::Condvar,
 }
 
@@ -2158,9 +2163,9 @@ impl AttrCoalescer {
     /// Insert/refresh one parent's attr (latest wins). Returns whether
     /// the buffer reached the distinct-parent bound (the caller's lazy
     /// flush trigger).
-    fn offer(&self, parent: u64, attr: Attr) -> bool {
+    fn offer(&self, parent: u64, attr: Attr, ttl_secs: u64) -> bool {
         let mut buf = self.buf.lock().expect("attr coalescer mutex poisoned");
-        buf.insert(parent, attr);
+        buf.insert(parent, (attr, ttl_secs));
         buf.len() >= NOTIFY_ATTR_CAP
     }
 
@@ -2173,8 +2178,8 @@ impl AttrCoalescer {
             return None;
         }
         let mut batch = crate::notify::NotifyBatch::new();
-        for (nodeid, attr) in std::mem::take(&mut *buf) {
-            batch.push_attr_update(nodeid, attr);
+        for (nodeid, (attr, ttl_secs)) in std::mem::take(&mut *buf) {
+            batch.push_attr_update(nodeid, attr, ttl_secs);
         }
         crate::census::stage_bytes(
             crate::census::Stage::NotifyAttrUpdates,
@@ -3058,7 +3063,14 @@ impl AgentVfs {
         let Ok(attr) = self.attr_for(&node, true) else {
             return;
         };
-        let cap_full = self.attr_updates.offer(parent, Attr::from(attr));
+        // The refreshed cache entry's TTL is the daemon's reply-path
+        // choice: offers are live-gated, so reply_timeouts() returns the
+        // lifted backstop pair here — the push's entry lives exactly as
+        // long as a getattr reply's would.
+        let ttl_secs = self.reply_timeouts().1.as_secs();
+        let cap_full = self
+            .attr_updates
+            .offer(parent, Attr::from(attr), ttl_secs);
         self.attr_update_offers.fetch_add(1, Ordering::Relaxed);
         crate::census::stage_gauge(crate::census::Stage::NotifyAttrUpdates, 0);
         self.ensure_attr_flusher();

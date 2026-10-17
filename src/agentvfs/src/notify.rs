@@ -18,7 +18,10 @@
 //! wire attr the guest cache stores, updated in place), pushed after the
 //! parent-dir mutations whose side effect would otherwise trigger the
 //! guest's invalidation-and-revalidate storm. Freshness, not
-//! invalidation: no dentry or page-cache effect.
+//! invalidation: no dentry or page-cache effect. The record header's
+//! `len` field — dead for every other kind — carries the daemon's TTL
+//! choice (seconds) for the refreshed cache entry, so all TTL policy
+//! stays daemon-side and the guest patch is pure mechanism.
 //!
 //! Honesty contract (spec §3): the channel is an acceleration, never a
 //! dependency — a record that does not fit is never silently dropped;
@@ -48,10 +51,14 @@ pub enum NotifyRecord {
     InvalInode { nodeid: u64, off: u64, len: u64 },
     /// Refresh the cached attrs of `nodeid` in place (p120): the record
     /// carries the node's CURRENT wire attr (freshness, not
-    /// invalidation — no dentry, no page-cache effect). The guest
-    /// discards an update older than its cached attr_version (the
-    /// setattr race rule, p120 spec §3).
-    AttrUpdate { nodeid: u64, attr: Attr },
+    /// invalidation — no dentry, no page-cache effect) and, in the
+    /// header's `len` field, the daemon's TTL choice (seconds) for the
+    /// refreshed cache entry — the lifted backstop value whenever the
+    /// channel is live, which is the only state offers happen in; 0
+    /// degrades to "expire at once" (safe: the TTL revalidation backstop
+    /// owns it). The guest discards an update older than its cached
+    /// ctime (the setattr race rule, p120 spec §3).
+    AttrUpdate { nodeid: u64, attr: Attr, ttl_secs: u64 },
 }
 
 /// Field-by-field equality for the wire attr. Hand-written (not a
@@ -92,9 +99,18 @@ impl PartialEq for NotifyRecord {
                     len: l,
                 },
             ) => nodeid == n && off == o && len == l,
-            (Self::AttrUpdate { nodeid, attr }, Self::AttrUpdate { nodeid: n, attr: a }) => {
-                nodeid == n && wire_attr_eq(attr, a)
-            }
+            (
+                Self::AttrUpdate {
+                    nodeid,
+                    attr,
+                    ttl_secs,
+                },
+                Self::AttrUpdate {
+                    nodeid: n,
+                    attr: a,
+                    ttl_secs: t,
+                },
+            ) => nodeid == n && ttl_secs == t && wire_attr_eq(attr, a),
             _ => false,
         }
     }
@@ -162,9 +178,15 @@ impl NotifyBatch {
     }
 
     /// p120: one cached-attr refresh for `nodeid` — the wire attr the
-    /// guest cache stores (the coalescer's per-parent latest shape).
-    pub fn push_attr_update(&mut self, nodeid: u64, attr: Attr) {
-        self.records.push(NotifyRecord::AttrUpdate { nodeid, attr });
+    /// guest cache stores (the coalescer's per-parent latest shape) and
+    /// the daemon's TTL choice (seconds, the header's `len` field) for
+    /// the refreshed entry.
+    pub fn push_attr_update(&mut self, nodeid: u64, attr: Attr, ttl_secs: u64) {
+        self.records.push(NotifyRecord::AttrUpdate {
+            nodeid,
+            attr,
+            ttl_secs,
+        });
     }
 
     pub fn records(&self) -> &[NotifyRecord] {
@@ -311,7 +333,11 @@ pub fn encode_reply(unique: u64, max_payload: u64, batch: &NotifyBatch) -> Vec<u
             NotifyRecord::InvalInode { nodeid, off, len } => {
                 (KIND_INVAL_INODE, 0u32, *nodeid, *off, *len, None)
             }
-            NotifyRecord::AttrUpdate { nodeid, attr } => {
+            NotifyRecord::AttrUpdate {
+                nodeid,
+                attr,
+                ttl_secs,
+            } => {
                 // The scratch is per-RECORD: without the reset the
                 // second ATTR_UPDATE's payload would carry every prior
                 // record's attr bytes too (the coalescer's flush shape —
@@ -323,7 +349,7 @@ pub fn encode_reply(unique: u64, max_payload: u64, batch: &NotifyBatch) -> Vec<u
                     0u32,
                     *nodeid,
                     0u64,
-                    0u64,
+                    *ttl_secs, // the kind-3 `len`: refreshed entry's TTL seconds
                     Some(attr_wire.as_slice()),
                 )
             }
@@ -431,18 +457,20 @@ pub fn decode_reply(buf: &[u8]) -> Option<DecodedReply> {
                 });
             }
             KIND_ATTR_UPDATE => {
-                // The refresh record carries no name bytes and one full
-                // wire attr; a short payload is a lost batch (None), not
-                // a partial update.
+                // The refresh record carries no name bytes, one full
+                // wire attr, and the refreshed entry's TTL seconds in
+                // `len`; a short payload is a lost batch (None), not a
+                // partial update.
                 if namelen != 0 {
                     return None;
                 }
                 let attr = read_wire_attr(buf, pos)?;
                 pos += WIRE_ATTR_LEN;
-                decoded
-                    .batch
-                    .records
-                    .push(NotifyRecord::AttrUpdate { nodeid, attr });
+                decoded.batch.records.push(NotifyRecord::AttrUpdate {
+                    nodeid,
+                    attr,
+                    ttl_secs: rec_len,
+                });
             }
             _ => return None,
         }
@@ -628,7 +656,7 @@ mod tests {
     #[test]
     fn attr_update_round_trips() {
         let mut b = NotifyBatch::new();
-        b.push_attr_update(7, pin_attr());
+        b.push_attr_update(7, pin_attr(), 30);
         let wire = encode_reply(0xfeed, 4096, &b);
         let dec = decode_reply(&wire).expect("framed reply parses");
         assert_eq!(dec.unique, 0xfeed);
@@ -637,7 +665,8 @@ mod tests {
             dec.batch.records(),
             &[NotifyRecord::AttrUpdate {
                 nodeid: 7,
-                attr: pin_attr()
+                attr: pin_attr(),
+                ttl_secs: 30,
             }]
         );
     }
@@ -645,10 +674,10 @@ mod tests {
     #[test]
     fn attr_update_wire_layout_is_header_plus_88_byte_attr() {
         // The exact p120 §1 shape: the 32-byte record header (kind=3,
-        // namelen=0, nodeid, off=0, len=0) immediately followed by the
-        // 88-byte wire attr, all little-endian.
+        // namelen=0, nodeid, off=0, len=TTL seconds) immediately
+        // followed by the 88-byte wire attr, all little-endian.
         let mut b = NotifyBatch::new();
-        b.push_attr_update(9, pin_attr());
+        b.push_attr_update(9, pin_attr(), 30);
         let wire = encode_reply(3, 4096, &b);
         assert_eq!(wire.len(), 16 + 16 + 32 + 88);
         // record header: kind, namelen, nodeid, off, len
@@ -656,7 +685,7 @@ mod tests {
         assert_eq!(read_u32(&wire, 36), Some(0));
         assert_eq!(read_u64(&wire, 40), Some(9));
         assert_eq!(read_u64(&wire, 48), Some(0));
-        assert_eq!(read_u64(&wire, 56), Some(0));
+        assert_eq!(read_u64(&wire, 56), Some(30), "len carries the TTL seconds");
         // attr payload at 64: spot the field offsets the guest overlay
         // reads (ino, size, mode, flags), then the whole image.
         let a = pin_attr();
@@ -674,7 +703,7 @@ mod tests {
         let mut b = NotifyBatch::new();
         b.push_entry(1, b"child");
         b.push_inode(8);
-        b.push_attr_update(1, pin_attr());
+        b.push_attr_update(1, pin_attr(), 30);
         let wire = encode_reply(2, 4096, &b);
         let dec = decode_reply(&wire).unwrap();
         assert_eq!(dec.batch.records().len(), 3);
@@ -697,7 +726,8 @@ mod tests {
             dec.batch.records()[2],
             NotifyRecord::AttrUpdate {
                 nodeid: 1,
-                attr: pin_attr()
+                attr: pin_attr(),
+                ttl_secs: 30,
             }
         );
     }
@@ -708,7 +738,7 @@ mod tests {
         // unflagged; one byte short must flip the batch to the
         // INVALIDATE_ALL escape instead of dropping the attr silently.
         let mut b = NotifyBatch::new();
-        b.push_attr_update(5, pin_attr());
+        b.push_attr_update(5, pin_attr(), 30);
         let exact = (OUT_HEADER_LEN + BATCH_HEADER_LEN + 32 + 88) as u64;
         let dec = decode_reply(&encode_reply(1, exact, &b)).unwrap();
         assert!(!dec.batch.is_invalidate_all());
@@ -720,7 +750,7 @@ mod tests {
     #[test]
     fn decode_rejects_bad_attr_updates() {
         let mut b = NotifyBatch::new();
-        b.push_attr_update(5, pin_attr());
+        b.push_attr_update(5, pin_attr(), 30);
         let wire = encode_reply(1, 4096, &b);
         // A truncated attr payload (any framing violation) is rejected.
         assert!(decode_reply(&wire[..wire.len() - 1]).is_none());
@@ -745,8 +775,8 @@ mod tests {
         a2.ino = 22;
         a2.size = 200;
         let mut b = NotifyBatch::new();
-        b.push_attr_update(7, a1);
-        b.push_attr_update(9, a2);
+        b.push_attr_update(7, a1, 30);
+        b.push_attr_update(9, a2, 45);
         let wire = encode_reply(1, 4096, &b);
         assert_eq!(
             wire.len(),
@@ -757,8 +787,16 @@ mod tests {
         assert_eq!(
             dec.batch.records(),
             &[
-                NotifyRecord::AttrUpdate { nodeid: 7, attr: a1 },
-                NotifyRecord::AttrUpdate { nodeid: 9, attr: a2 },
+                NotifyRecord::AttrUpdate {
+                    nodeid: 7,
+                    attr: a1,
+                    ttl_secs: 30,
+                },
+                NotifyRecord::AttrUpdate {
+                    nodeid: 9,
+                    attr: a2,
+                    ttl_secs: 45,
+                },
             ]
         );
     }

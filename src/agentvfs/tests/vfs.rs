@@ -3971,9 +3971,17 @@ fn p120_live_mutations_push_deduped_fresh_parent_attrs() {
     let records = batches[0].records();
     assert_eq!(records.len(), 1, "per-parent dedup inside the window");
     match &records[0] {
-        NotifyRecord::AttrUpdate { nodeid, attr } => {
+        NotifyRecord::AttrUpdate {
+            nodeid,
+            attr,
+            ttl_secs,
+        } => {
             assert_eq!(*nodeid, ROOT_ID);
             assert_eq!(attr.ino, ROOT_ID);
+            // The record carries the daemon's TTL choice for the
+            // refreshed cache entry: offers are live-gated, so it is the
+            // lifted backstop (default 1 s config, live → 30 s).
+            assert_eq!(*ttl_secs, 30, "the pushed entry rides the lifted TTL");
             // Freshness: the pushed attr is the parent's CURRENT reply-
             // shape attr — exactly what a getattr for the same node
             // answers right now (mode/nlink/size/times, the fields the

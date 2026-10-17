@@ -36,7 +36,7 @@
  /** The request IO state (for asynchronous processing) */
 --- a/fs/fuse/inode.c
 +++ b/fs/fuse/inode.c
-@@ -408,6 +408,77 @@
+@@ -408,6 +408,78 @@
  	fuse_change_attributes_i(inode, attr, sx, attr_valid, attr_version, 0);
  }
  
@@ -58,7 +58,7 @@
 +{
 +	struct inode *inode;
 +	struct fuse_inode *fi;
-+	struct timespec64 new_ctime;
++	struct timespec64 new_ctime, cur_ctime;
 +	u64 attr_valid;
 +
 +	/* The wire attr's layout is the p118/p120 record contract. */
@@ -101,7 +101,8 @@
 +	 * reply path's existing version check — the p120 spec §3 version
 +	 * rule, both directions.
 +	 */
-+	if (timespec64_compare(&new_ctime, &inode_get_ctime(inode)) >= 0) {
++	cur_ctime = inode_get_ctime(inode);
++	if (timespec64_compare(&new_ctime, &cur_ctime) >= 0) {
 +		fuse_change_attributes_common(inode, attr, NULL, attr_valid,
 +					      0, 0);
 +		i_size_write(inode, attr->size);

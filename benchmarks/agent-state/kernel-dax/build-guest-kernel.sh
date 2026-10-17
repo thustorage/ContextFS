@@ -146,7 +146,23 @@ if [ "$VARIANT" != notify2 ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/d
   echo "  revert (patch -p1 -R < $NOTIFY2_PATCH) first." >&2
   exit 1
 fi
-if [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ]; then
+if [ "$VARIANT" = notify2 ]; then
+  # Probe the stack TOP-FIRST and never the layers under it: the
+  # attrupdate patch's hunks sit INSIDE the notify patch's context, so a
+  # notify-only exact reverse-check misfires on a notify2 tree — and a
+  # misdetected "not applied" forward-apply fuzz-duplicates hunks (the
+  # 2026-10-17 fuse_i.h corruption). notify2 present => the whole notify
+  # stack is under it by construction.
+  if patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] notify+notify2 patches already applied"
+  elif patch -p1 -R --dry-run -s < "$NOTIFY_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] notify patch already applied"
+    patch -p1 < "$NOTIFY2_PATCH"
+  else
+    patch -p1 < "$NOTIFY_PATCH"
+    patch -p1 < "$NOTIFY2_PATCH"
+  fi
+elif [ "$VARIANT" = notify ]; then
   # p118 notify channel: top of the compound stack, STAYS applied (like
   # compound itself — its hunks sit in fuse_i.h/inode.c/virtio_fs.c next
   # to the compound ones, so a bare compound reverse-check would misfire
@@ -163,16 +179,6 @@ elif patch -p1 -R --dry-run -s < "$NOTIFY_PATCH" >/dev/null 2>&1; then
   echo "[kernel-dax] ERROR: notify patch applied but building $VARIANT —" >&2
   echo "  revert (patch -p1 -R < $NOTIFY_PATCH) first." >&2
   exit 1
-fi
-if [ "$VARIANT" = notify2 ]; then
-  # p120 phase 2: top of the notify stack, STAYS applied (its hunks sit
-  # next to the notify ones in fuse_i.h/inode.c/dir.c/virtio_fs.c — same
-  # shared-tree misfire argument; the guard above keeps it honest).
-  if patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
-    echo "[kernel-dax] notify2 patch already applied"
-  else
-    patch -p1 < "$NOTIFY2_PATCH"
-  fi
 fi
 if [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then
   # The atime half of the attrcache patch (the whole file for attrcache,

@@ -30,6 +30,47 @@ fn rsplit_byte(s: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
     Some((before, rest.get(1..).unwrap_or(&[])))
 }
 
+/// p115: the skip rule as a single predicate — never-materialized
+/// Blob/Symlink entries are dropped before encoding; tombstones and the
+/// special kinds (Device/Fifo/Socket, which carry ZERO_HASH legitimately)
+/// pass through. tree_serialize.cpp:73-77. Shared by the full walk's
+/// bucket step and the p115 incremental extraction/encode so the rule
+/// cannot drift between the two paths.
+pub(crate) fn entry_is_skipped(e: &Entry) -> bool {
+    (e.kind == EntryKind::Blob || e.kind == EntryKind::Symlink) && e.hash == ZERO_HASH
+}
+
+/// p115: the vpath of `dir`'s child named `name` — the same join the full
+/// walk's patch/reuse loops inline (`"/" + name` under the root, else
+/// `dir + "/" + name`).
+fn child_vpath(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = if dir == b"/" {
+        b"/".to_vec()
+    } else {
+        let mut p = dir.to_vec();
+        p.push(b'/');
+        p
+    };
+    p.extend_from_slice(name);
+    p
+}
+
+/// p115: whether `path`'s cache entry is dead by this run's prune list —
+/// the patch loop's stand-in for the full walk's bucket-less dir_hashes
+/// miss (`Key` matches exactly; `Prefix` matches the key and anything under
+/// it, mirroring `note_serialized_incremental`'s removal).
+fn prune_contains(prune: &[crate::working_tree::CachePrune], path: &[u8]) -> bool {
+    prune.iter().any(|p| match p {
+        crate::working_tree::CachePrune::Key(k) => k.as_slice() == path,
+        crate::working_tree::CachePrune::Prefix(p) => {
+            path == p.as_slice()
+                || (path.len() > p.len()
+                    && path.starts_with(p.as_slice())
+                    && path.get(p.len()) == Some(&b'/'))
+        }
+    })
+}
+
 pub fn serialize_tree_v1(children: &[(Vec<u8>, Entry)]) -> Vec<u8> {
     let mut sorted: Vec<&(Vec<u8>, Entry)> = children.iter().collect();
     // std::string::operator< = unsigned byte compare; BTreeMap<Vec<u8>> matches.
@@ -372,12 +413,42 @@ fn serialize_working_tree_impl(
     referenced_leaf_hashes: Option<&mut Vec<Hash>>,
     version: Version,
 ) -> Result<Hash> {
+    // p115 (incremental commit stage 2): the primary v2 path — extract only
+    // the dirty dirs and their ancestor chain and re-encode those,
+    // O(dirty) instead of the O(tree) snapshot walk below. Taken when:
+    // version is v2, the caller passed no `referenced_leaf_hashes` (the
+    // incremental extraction never buckets the whole tree, so it cannot
+    // collect leaf hashes; production callers all pass None — vfs.rs
+    // checkpoint/rollback — only tests pass Some), and reuse is available
+    // (cache installed and the AGENTVFS_INCREMENTAL_COMMIT kill switch
+    // off — otherwise `serialize_dirs_context` yields None and we fall
+    // through to the byte-identical full walk).
+    if matches!(version, Version::V2) && referenced_leaf_hashes.is_none() {
+        if let Some(ctx) = wt.serialize_dirs_context() {
+            if ctx.dirty.is_empty() {
+                // No mutations since the last successful serialize: the
+                // no-op commit reuses the cached root and writes NOTHING
+                // (pinned by the p111 oracle: `wnoop.len() == 0`). If the
+                // cache lacks "/" (the empty-tree edge: a non-serializable
+                // root is never recorded), fall through to the full walk,
+                // which writes today's explicit empty root — the swapped
+                // set is empty, so re-taking it loses nothing.
+                if let Some(root) = ctx.cache.get(b"/".as_slice()) {
+                    return Ok(*root);
+                }
+            } else {
+                return serialize_from_dirs(wt, store, ctx, written_hashes, version);
+            }
+        }
+    }
+
     // Single locked snapshot of the merged tree (Phase 4 checkpoint
     // atomicity): both passes below read only this snapshot, never the tree
     // again. p111: the v2 walk takes the snapshot through
     // `serialize_context` — one lock hold that also swaps out the dirty set
     // and clones the last run's dir→hash cache, so a mutation can never
-    // land in the snapshot without its dirty mark riding along.
+    // land in the snapshot without its dirty mark riding along. p115: this
+    // is the fallback (v1, kill switch, no cache, referenced_leaf_hashes).
     let (snapshot, reuse) = match version {
         Version::V2 => wt.serialize_context(),
         Version::V1 => {
@@ -452,9 +523,7 @@ fn serialize_from_snapshot(
         // kinds (Device/Fifo/Socket) legitimately carry ZERO_HASH and are NOT
         // skipped — the skip rule is Blob/Symlink ONLY (v2 roundtrip asserts
         // all 8 entries survive, including the special files).
-        if (entry.kind == EntryKind::Blob || entry.kind == EntryKind::Symlink)
-            && entry.hash == ZERO_HASH
-        {
+        if entry_is_skipped(entry) {
             continue;
         }
 
@@ -600,6 +669,178 @@ fn serialize_from_snapshot(
         written_hashes.push(h);
         Ok((h, dir_hashes))
     }
+}
+
+/// p115: the incremental encode — the lock-free half of the primary v2
+/// path. The extraction happened in `WorkingTree::serialize_dirs_context`
+/// under one lock hold; everything here reads only that context and the
+/// Arc'd reuse cache.
+///
+/// Parity contract with the full walk (`serialize_from_snapshot`): for
+/// identical tree content the ROOT HASH is identical, by construction —
+///   * candidate dirs are processed deepest-first and each body comes from
+///     the same `Version::encode` the full walk uses, with Tree-kind
+///     children patched from this run's fresh results, else the reuse
+///     cache (clean dirs keep their last serialize's hash: unchanged
+///     content encodes to unchanged body bytes), else — a well-formed
+///     child dir that is neither — a freshly written empty tree (by the
+///     dirty-marking invariant such a child is brand-new and empty, which
+///     the full walk encodes as exactly the empty tree); a pruned child or
+///     one whose raw path differs from the walk's patch join (malformed)
+///     has no walk-side hash either, so its entry hash is left untouched,
+///     matching the walk's bucket-less patch miss;
+///   * the skip rule runs through the same `entry_is_skipped` predicate at
+///     the same stage (before encoding), tombstones are encoded, and the
+///     u16 name-length validation error is mirrored verbatim;
+///   * a non-serializable candidate is not encoded (the walk has no bucket
+///     for it) and its stale cache key is pruned;
+///   * a non-serializable ROOT mirrors the walk's empty-root tail: encode
+///     and write an explicit empty root.
+///
+/// `written_hashes` naturally collects fewer objects than the full walk
+/// (clean dirs are neither re-encoded nor re-probed).
+///
+/// Cache/failure contract: on success `note_serialized_incremental` folds
+/// the fresh hashes and the prune list into the reuse cache; on ANY error
+/// the swapped-out dirty set goes back via `note_serialize_failed` — the
+/// same contract as the full walk's tail in `serialize_working_tree_impl`.
+fn serialize_from_dirs(
+    wt: &WorkingTree,
+    store: &ObjectStore,
+    ctx: crate::working_tree::SerializeDirsContext,
+    written_hashes: &mut Vec<Hash>,
+    version: Version,
+) -> Result<Hash> {
+    let out = serialize_dirs_encode(store, &ctx, written_hashes, version);
+    match out {
+        Ok((root, fresh, prune)) => {
+            wt.note_serialized_incremental(fresh, prune);
+            Ok(root)
+        }
+        Err(e) => {
+            wt.note_serialize_failed(ctx.dirty);
+            Err(e)
+        }
+    }
+}
+
+/// The encode outcome: the root hash, this run's fresh dir→hash map (every
+/// encoded candidate) and the prune list (every cache key this run made
+/// unreachable, exact-key or whole-prefix — see `CachePrune`).
+type DirsEncodeOut = (
+    Hash,
+    std::collections::BTreeMap<Vec<u8>, Hash>,
+    Vec<crate::working_tree::CachePrune>,
+);
+
+/// The pure encode half of `serialize_from_dirs` (split so the cache/failure
+/// contract lives in one place). Returns the root hash, this run's fresh
+/// dir→hash map (every encoded candidate) and the prune list (every cache
+/// key this run made unreachable, exact-key or whole-prefix — see
+/// `CachePrune`).
+fn serialize_dirs_encode(
+    store: &ObjectStore,
+    ctx: &crate::working_tree::SerializeDirsContext,
+    written_hashes: &mut Vec<Hash>,
+    version: Version,
+) -> Result<DirsEncodeOut> {
+    // Deepest-first, same ordering argument as the full walk: dirs of equal
+    // byte length can never be in an ancestor relation, so the unstable
+    // sort cannot lift an ancestor above its descendant and every candidate
+    // Tree child is already in `fresh` when its parent is encoded.
+    let mut order: Vec<&Vec<u8>> = ctx.candidates.keys().collect();
+    order.sort_by_key(|p| std::cmp::Reverse(p.len()));
+
+    let mut fresh: std::collections::BTreeMap<Vec<u8>, Hash> = std::collections::BTreeMap::new();
+    let mut prune: Vec<crate::working_tree::CachePrune> = Vec::new();
+
+    for dir in order {
+        let Some(ex) = ctx.candidates.get(dir) else {
+            continue; // unreachable: `order` is built from these very keys
+        };
+        // Child candidate dirs were processed above (deeper-first), so by
+        // the time `dir` is encoded, `prune` already carries every prune
+        // decision its children made — the patch loop below needs that to
+        // mirror the walk's bucket-less patch misses.
+        prune.extend(ex.prune_prefixes.iter().cloned());
+        if !ex.serializable {
+            continue;
+        }
+        // Apply the skip rule exactly where the full walk applies it (at
+        // bucket time): dropped entries never reach the encoder.
+        let mut children: Vec<(Vec<u8>, Entry)> = ex
+            .children
+            .iter()
+            .filter(|(_, e)| !entry_is_skipped(e))
+            .cloned()
+            .collect();
+        // Same validation, same message as the full walk's per-dir pass.
+        for (name, _e) in children.iter() {
+            if name.len() > u16::MAX as usize {
+                return Err(CasError::InvalidInput(format!(
+                    "entry name length {} exceeds u16 maximum in directory {}",
+                    name.len(),
+                    String::from_utf8_lossy(dir)
+                )));
+            }
+        }
+        // Patch each Tree-kind child's hash (the walk's :117-125).
+        for (name, entry) in children.iter_mut() {
+            if entry.kind != EntryKind::Tree {
+                continue;
+            }
+            let child_path = child_vpath(dir, name);
+            if let Some(h) = fresh.get(&child_path) {
+                entry.hash = *h;
+                continue;
+            }
+            if prune_contains(&prune, &child_path) {
+                // The child dir was pruned this run (no bucket on either
+                // path): the full walk's dir_hashes lookup misses and leaves
+                // the entry's hash as the tree carries it — parity means we
+                // leave it untouched too.
+                continue;
+            }
+            if let Some(h) = ctx.cache.get(&child_path) {
+                entry.hash = *h;
+                continue;
+            }
+            if ex.malformed_children.contains(name) {
+                // Malformed raw path (≠ the join): the walk's dir_hashes
+                // lookup at the join can never hit for this child's own
+                // bucket, so it leaves the hash as the tree carries it —
+                // parity means no fallback either. (Should the join path be
+                // an independent dir of its own, it is in `fresh`/`cache`
+                // above and both paths patch identically.)
+                continue;
+            }
+            // Neither fresh nor cached nor pruned: a brand-new empty dir.
+            // By the dirty-marking invariant it has no serializable content
+            // (any child entry would have marked it dirty, making it a
+            // candidate with a fresh hash), so the full walk encodes
+            // exactly the empty tree for it — produce that hash.
+            let body = version.encode(&[]);
+            let h = store.write_tree(&body)?;
+            written_hashes.push(h);
+            entry.hash = h;
+        }
+        let body = version.encode(&children);
+        let h = store.write_tree(&body)?;
+        written_hashes.push(h);
+        fresh.insert(dir.clone(), h);
+    }
+
+    // Root: "/" is in the candidate set whenever the dirty set is
+    // non-empty. Encoded → its fresh hash; non-serializable (the empty-tree
+    // edge: no top-level entries and no Tree entry at "/") → mirror the
+    // full walk's empty-root tail (:145-157).
+    if let Some(root) = fresh.get(b"/".as_slice()) {
+        return Ok((*root, fresh, prune));
+    }
+    let body = version.encode(&[]);
+    let root = store.write_tree(&body)?;
+    written_hashes.push(root);
+    Ok((root, fresh, prune))
 }
 
 /// Rebuilds a `WorkingTree` from a serialized root tree via explicit-stack
@@ -1377,6 +1618,7 @@ mod tests {
         }
     }
 
+
     /// p111 sizing bench (NOT a correctness test — run
     /// `cargo test -p agentvfs --release p111_bench -- --ignored --nocapture`):
     /// a 100k-entry tree, then a 1%-dirty commit; the incremental leg should
@@ -1430,5 +1672,170 @@ mod tests {
         println!("full-walk control: {:.1} ms ({} trees written)",
             t2.elapsed().as_secs_f64() * 1e3, w2.len());
         assert_eq!(r1, r1f);
+    }
+
+    /// p115: renaming a subtree away must drop the vanished dir prefixes
+    /// from the reuse cache (the full walk's wholesale `note_serialized`
+    /// would drop them; the incremental update prunes them explicitly), and
+    /// the incremental root must stay pinned to the full-walk oracle —
+    /// through the rename AND through deleting the moved subtree outright
+    /// (which empties the tree and exercises the explicit-empty-root tail).
+    #[test]
+    fn p115_commit_prunes_vanished_subtree_from_cache() {
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default()); // authoritative, empty: delta-only content erases on remove
+        wt.upsert(b"/a", tree_e());
+        wt.upsert(b"/a/f", blob(0o100644));
+        wt.upsert(b"/a/sub", tree_e());
+        wt.upsert(b"/a/sub/g", blob(0o100644));
+        let mut w = Vec::new();
+        let _root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        assert_eq!(w.len(), 3); // /a/sub, /a, /
+        assert_eq!(
+            wt.reuse_cache_keys(),
+            vec![b"/".to_vec(), b"/a".to_vec(), b"/a/sub".to_vec()]
+        );
+
+        // Rename the whole subtree away: the /a prefix is dead (delta-only
+        // content was erased, not tombstoned) and must leave the cache.
+        wt.rename_dir(b"/a", b"/b");
+        let mut w1 = Vec::new();
+        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let oracle = wt.clone_without_reuse();
+        let mut w2 = Vec::new();
+        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        assert_eq!(root1, root1f, "rename: incremental root diverged from full walk");
+        assert_eq!(w1.len(), 3, "only /b/sub, /b and / are re-encoded");
+        assert_eq!(
+            wt.reuse_cache_keys(),
+            vec![b"/".to_vec(), b"/b".to_vec(), b"/b/sub".to_vec()],
+            "the vanished /a prefix must be pruned, the /b prefix installed"
+        );
+
+        // Delete the moved subtree outright: every dir goes (delta-only
+        // content erases), so "/" is non-serializable and the explicit
+        // empty root is written — on both paths.
+        wt.remove(b"/b");
+        wt.remove(b"/b/f");
+        wt.remove(b"/b/sub");
+        wt.remove(b"/b/sub/g");
+        let mut w3 = Vec::new();
+        let root2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let oracle2 = wt.clone_without_reuse();
+        let mut w4 = Vec::new();
+        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        assert_eq!(root2, root2f, "empty tree: incremental root diverged from full walk");
+        assert_eq!(w3.len(), 1, "only the explicit empty root is written");
+        assert!(
+            wt.reuse_cache_keys().is_empty(),
+            "an emptied tree leaves no cache entries (the walk saw no dirs)"
+        );
+    }
+
+    /// p115: a dir ENTRY deleted while its children stay — the tombstoned
+    /// dir is still a bucket in the full walk (its children serialize under
+    /// it as an orphan), and its cached hash must survive so a later
+    /// re-create of the dir patches from the cache instead of degrading to
+    /// an empty tree.
+    #[test]
+    fn p115_deleted_dir_entry_with_live_children_keeps_parity() {
+        let (_d, s) = tmp();
+        let mut base: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+        base.insert(b"/a".to_vec(), tree_e());
+        base.insert(b"/a/f".to_vec(), blob(0o100644));
+        let wt = WorkingTree::new();
+        wt.set_base(base);
+        let mut w = Vec::new();
+        let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+
+        // Tombstone the dir entry only; /a/f stays in the tree.
+        wt.remove(b"/a");
+        let mut w1 = Vec::new();
+        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let oracle = wt.clone_without_reuse();
+        let mut w2 = Vec::new();
+        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        assert_eq!(root1, root1f, "tombstoned dir with live child: parity");
+        // The root body carries the /a tombstone; the /a bucket (with /a/f)
+        // serialized as an orphan on both paths.
+        let body = s.read_tree(&root1).unwrap();
+        let entries = deserialize_tree_entries(&body).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, b"a");
+        assert_eq!(entries[0].1.kind, EntryKind::Deleted);
+        assert!(
+            wt.reuse_cache_keys().contains(&b"/a".to_vec()),
+            "the /a cache entry has live content below it and must survive"
+        );
+
+        // Re-create the dir over the tombstone: the incremental patch must
+        // resolve /a's hash from the cache (its content never changed),
+        // matching the full walk and restoring the original root.
+        wt.upsert(b"/a", tree_e());
+        let mut w3 = Vec::new();
+        let root2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let oracle2 = wt.clone_without_reuse();
+        let mut w4 = Vec::new();
+        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        assert_eq!(root2, root2f, "re-created dir: parity");
+        assert_eq!(root2, root0, "re-create restores the original root");
+    }
+
+    /// p115: entries deep under paths with no Tree entries (/x/y/z with no
+    /// /x or /x/y). The full walk buckets the orphan chain by parenthood
+    /// alone (/x never appears — nothing lives at /x/y) and, with no
+    /// top-level entries left, falls back to the explicit empty root; the
+    /// incremental path must produce the same roots and the same cache
+    /// shape through an orphan-chain re-serialize.
+    #[test]
+    fn p115_deep_orphan_chain_roots_match_full_walk() {
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        wt.upsert(b"/x/y/z", blob(0o100644));
+        wt.upsert(b"/top", blob(0o100644));
+        let mut w = Vec::new();
+        let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        // First commit = full walk (no cache yet): /x/y/z buckets under
+        // /x/y, /top under /; /x itself is no entry's parent, so no /x key.
+        assert_eq!(
+            wt.reuse_cache_keys(),
+            vec![b"/".to_vec(), b"/x/y".to_vec()]
+        );
+
+        // Remove the only top-level entry (erased: delta-only) — "/" loses
+        // its bucket and the explicit empty root is written on both paths,
+        // while the orphan chain's cache entries survive.
+        wt.remove(b"/top");
+        let mut w1 = Vec::new();
+        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let oracle = wt.clone_without_reuse();
+        let mut w2 = Vec::new();
+        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        assert_eq!(root1, root1f, "empty root over orphan chain: parity");
+        assert_ne!(root0, root1, "the root fell back to the explicit empty root");
+        assert_eq!(
+            wt.reuse_cache_keys(),
+            vec![b"/x/y".to_vec()],
+            "only the orphan chain's bucket survives the emptied root"
+        );
+
+        // Mutate INSIDE the orphan chain: /x/y (and its ancestor chain)
+        // become candidates and re-serialize; the root stays the explicit
+        // empty root on both paths (still nothing at the top level).
+        wt.upsert(b"/x/y/z2", blob(0o100644));
+        let mut w3 = Vec::new();
+        let root2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let oracle2 = wt.clone_without_reuse();
+        let mut w4 = Vec::new();
+        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        assert_eq!(root2, root2f, "orphan-chain re-serialize: parity");
+        assert_eq!(root1, root2, "the root remains the explicit empty root");
+        assert_eq!(
+            wt.reuse_cache_keys(),
+            vec![b"/x/y".to_vec()],
+            "the non-serializable / and /x candidates prune only their own keys"
+        );
     }
 }

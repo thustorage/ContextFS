@@ -93,12 +93,112 @@ fn parent_vpath(path: &[u8]) -> Vec<u8> {
 }
 
 /// p111: the incremental commit's reuse context (see
-/// `WorkingTree::serialize_context`).
+/// `WorkingTree::serialize_context`). p115: only the full-walk fallback
+/// (kill switch off-cache, `referenced_leaf_hashes` callers) still goes
+/// through this shape; the primary v2 path extracts with
+/// `serialize_dirs_context` instead.
 pub(crate) struct SerializeReuse {
     /// Dirs mutated since the last successful v2 serialize.
     pub(crate) dirty: BTreeSet<Vec<u8>>,
     /// dir vpath → tree object hash from that serialize.
     pub(crate) cache: Arc<BTreeMap<Vec<u8>, Hash>>,
+}
+
+/// p115 (incremental commit stage 2): one candidate dir's extraction —
+/// everything the lock-free encode (`serialize_from_dirs`) needs to
+/// re-encode this dir without touching the tree or its lock again.
+pub(crate) struct DirExtract {
+    /// Direct children in the merged (base+delta, delta-wins) view,
+    /// ascending byte order. Tombstones AND never-materialized entries are
+    /// included raw: the encoder applies the skip rule itself, at the same
+    /// stage the full walk applies it (bucket time), so both paths hand the
+    /// encoder identical input.
+    pub(crate) children: Vec<(Vec<u8>, Entry)>,
+    /// Whether this dir can contribute a tree object at all: a live Tree
+    /// entry AT the dir path, or at least one non-skipped child. This
+    /// mirrors the full walk's dir set (parents of non-skipped entries ∪
+    /// live Tree paths): a non-serializable dir has no bucket there, so
+    /// instead of encoding it, its stale cache key is pruned.
+    pub(crate) serializable: bool,
+    /// Names of children whose RAW path differs from the walk's patch join
+    /// (`dir + "/" + name` — malformed paths like b"//rdX" bucket under dir
+    /// as b"rdX" but live in the walk's dir map under their raw key). For
+    /// these the full walk's dir_hashes lookup at the join misses and the
+    /// child's hash is left as the tree carries it; the encode must do the
+    /// same instead of taking the new-empty-dir fallback. Sparse: only
+    /// malformed names are recorded.
+    pub(crate) malformed_children: BTreeSet<Vec<u8>>,
+    /// Cache keys this run makes unreachable, computed here because the
+    /// emptiness scans need the tree lock. Two flavors (see `CachePrune`):
+    /// a non-serializable candidate drops its OWN key (the full walk has no
+    /// bucket for it, while any deeper cached dirs stay — their content is
+    /// untouched, changes would have marked them dirty); an encoded
+    /// candidate drops the prefix of a cached direct-child dir that is gone
+    /// from its child set AND has no merged entries left below (every key
+    /// under such a prefix is bucket-less in the full walk too — the prune
+    /// mirrors the walk's wholesale map replacement key for key).
+    pub(crate) prune_prefixes: Vec<CachePrune>,
+}
+
+/// p115: one cache-entry removal decided by the incremental serialize. The
+/// two flavors differ in scope, mirroring the full walk's map exactly:
+/// a dir the walk cannot bucket loses only its own key, while a dir with
+/// nothing left below it loses its whole (bucket-less) subtree.
+#[derive(Clone, Debug)]
+pub(crate) enum CachePrune {
+    /// Drop exactly this key: a non-serializable candidate dir (no live
+    /// Tree entry, no non-skipped children). Cached dirs BELOW it stay —
+    /// e.g. the orphan bucket /x/y under a bucket-less /x is exactly what
+    /// the full walk keeps.
+    Key(Vec<u8>),
+    /// Drop this key and its whole subtree prefix (K == P or K starts with
+    /// P + "/"): a vanished child dir with NO merged entries below — no
+    /// future full walk can bucket anything under it, so every cached key
+    /// in the prefix is dead.
+    Prefix(Vec<u8>),
+}
+
+/// p115: the incremental commit's extraction (the primary v2 serialize
+/// path) — see `WorkingTree::serialize_dirs_context`.
+pub(crate) struct SerializeDirsContext {
+    /// Candidate dirs (dirty ∪ ancestors ∪ "/") with their extraction.
+    pub(crate) candidates: BTreeMap<Vec<u8>, DirExtract>,
+    /// The swapped-out dirty set — the failure contract hands it back via
+    /// `note_serialize_failed`.
+    pub(crate) dirty: BTreeSet<Vec<u8>>,
+    /// Arc-clone of the reuse cache as of this extraction.
+    pub(crate) cache: Arc<BTreeMap<Vec<u8>, Hash>>,
+}
+
+/// The AGENTVFS_INCREMENTAL_COMMIT kill switch (opt-out while the p111
+/// evidence chain is young). Shared by `serialize_context` and
+/// `serialize_dirs_context` so both paths check one env contract.
+fn incremental_commit_disabled() -> bool {
+    std::env::var_os("AGENTVFS_INCREMENTAL_COMMIT")
+        .map(|v| v == "0" || v == "off" || v == "false")
+        .unwrap_or(false)
+}
+
+/// p115: the child-prefix of a dir vpath — `"/"` for the root (whose
+/// children are the top-level entries), `dir + "/"` otherwise. Shared by
+/// `children_of_locked_with_malformed` and the prune scans.
+fn child_prefix(dir: &[u8]) -> Vec<u8> {
+    if dir == b"/" {
+        b"/".to_vec()
+    } else {
+        let mut p = dir.to_vec();
+        p.push(b'/');
+        p
+    }
+}
+
+/// p115: the patch join the full walk computes for a child name under `dir`
+/// (`"/" + name` under the root, else `dir + "/" + name`) — the key its
+/// dir_hashes lookup uses. Mirrors tree_serialize's `child_vpath`.
+fn child_vpath_bytes(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = child_prefix(dir);
+    p.extend_from_slice(name);
+    p
 }
 
 pub struct WorkingTree {
@@ -399,6 +499,11 @@ impl WorkingTree {
     ///   None = no reuse (never serialized, or invalidated by set_base/fold).
     ///   Callers must serialize under the daemon's control lock (two
     ///   concurrent serializes would race the swap).
+    ///
+    /// p115: this is the full-walk FALLBACK now — the primary v2 path
+    /// extracts with `serialize_dirs_context` (same atomic discipline, no
+    /// O(tree) snapshot). Reachable here only when the kill switch is set,
+    /// the cache is absent, or the caller needs `referenced_leaf_hashes`.
     pub(crate) fn serialize_context(&self) -> (Vec<(Vec<u8>, Entry)>, Option<SerializeReuse>) {
         let mut inner = self.lock();
         let mut snapshot = Vec::new();
@@ -407,9 +512,7 @@ impl WorkingTree {
         // full walk, no reuse, no swap — and the cache stays installed, which
         // is still correct: reuse requires the dirty set, and mutations keep
         // marking while the cache exists.
-        let disabled = std::env::var_os("AGENTVFS_INCREMENTAL_COMMIT")
-            .map(|v| v == "0" || v == "off" || v == "false")
-            .unwrap_or(false);
+        let disabled = incremental_commit_disabled();
         let reuse = if !disabled && inner.last_dir_hashes.is_some() {
             let dirty = std::mem::take(&mut inner.dirty_dirs);
             let cache = Arc::clone(inner.last_dir_hashes.as_ref().unwrap());
@@ -435,6 +538,309 @@ impl WorkingTree {
     pub(crate) fn note_serialize_failed(&self, dirty: BTreeSet<Vec<u8>>) {
         let mut inner = self.lock();
         inner.dirty_dirs.extend(dirty);
+    }
+
+    /// p115 (incremental commit stage 2): the O(dirty dirs + their ancestor
+    /// chain) replacement for `serialize_context`'s O(tree) snapshot walk.
+    /// Same atomic discipline, ONE lock hold: the dirty set is SWAPPED OUT
+    /// and the reuse cache is Arc-cloned up front, so a mutation racing the
+    /// extraction either lands wholly before it (entry visible, mark in the
+    /// swapped-out set) or wholly after it (entry invisible, mark in the
+    /// fresh set) — it can never be half-covered by this run. Callers must
+    /// serialize under the daemon's control lock, as for
+    /// `serialize_context`.
+    ///
+    /// Returns None (no swap, no side effects) when reuse is unavailable:
+    /// the AGENTVFS_INCREMENTAL_COMMIT kill switch is set, or there is no
+    /// cache (never serialized, or invalidated by set_base/fold_into_base).
+    /// The caller then falls back to the full snapshot walk.
+    ///
+    /// Candidates are the dirty dirs plus all their ancestors up to and
+    /// including "/" (a descendant change can reach the root's body through
+    /// its Tree-child hashes). For each candidate the direct-children list
+    /// is range-seeked under one lock hold with the full walk's bucket-step
+    /// semantics (rsplit parent test — see
+    /// `children_of_locked_with_malformed`), and the dir's serializability
+    /// plus its prune list are recorded (see `DirExtract`). An empty dirty
+    /// set yields an empty candidate map; the no-op decision (reuse
+    /// cache["/"], zero writes) belongs to the encoder, which owns the
+    /// cache lookup.
+    pub(crate) fn serialize_dirs_context(&self) -> Option<SerializeDirsContext> {
+        // Kill switch: the full walk, no extraction, no swap — and the
+        // cache stays installed, which is still correct: reuse requires the
+        // dirty set, and mutations keep marking while the cache exists.
+        if incremental_commit_disabled() {
+            return None;
+        }
+        let mut inner = self.lock();
+        let Some(cache) = inner.last_dir_hashes.as_ref() else {
+            // No reuse: never serialized, or invalidated by set_base/fold.
+            return None;
+        };
+        let cache = Arc::clone(cache);
+        // Swap the dirty set BEFORE any content is read (the discipline
+        // that makes the race above impossible).
+        let dirty = std::mem::take(&mut inner.dirty_dirs);
+
+        // Candidate set: dirty dirs plus ancestors, deduped. Walking up
+        // from a dir already seen can stop: an ancestor of a seen dir is
+        // already enqueued (or is a seen dir itself).
+        let mut wanted: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if !dirty.is_empty() {
+            for d in &dirty {
+                let mut cur = d.clone();
+                loop {
+                    if !wanted.insert(cur.clone()) {
+                        break;
+                    }
+                    if cur.as_slice() == b"/" {
+                        break;
+                    }
+                    let parent = parent_vpath(&cur);
+                    if parent == cur {
+                        break; // defensive: parent_vpath("/") == "/"
+                    }
+                    cur = parent;
+                }
+            }
+            wanted.insert(b"/".to_vec());
+        }
+
+        let mut candidates: BTreeMap<Vec<u8>, DirExtract> = BTreeMap::new();
+        for dir in &wanted {
+            let mut malformed_children: BTreeSet<Vec<u8>> = BTreeSet::new();
+            let children = Self::children_of_locked_with_malformed(
+                &inner,
+                dir,
+                &mut malformed_children,
+            );
+            // Live Tree entry AT the dir path itself (raw lookup: a
+            // tombstone at the path is not a live tree).
+            let is_live_tree = Self::lookup_raw_locked(&inner, dir)
+                .map(|e| e.kind == EntryKind::Tree)
+                .unwrap_or(false);
+            // Serializable iff the full walk would have a bucket for this
+            // dir: a live Tree path, or at least one non-skipped child.
+            let serializable = is_live_tree
+                || children
+                    .iter()
+                    .any(|(_, e)| !crate::tree_serialize::entry_is_skipped(e));
+
+            let mut prune_prefixes = Vec::new();
+            if serializable {
+                // Encoded candidate: a cached direct-child dir whose name is
+                // no longer among the Tree-kind children has lost the only
+                // body that referenced it. It is skipped when it is itself a
+                // candidate (re-encoded or pruned by its own rule this run),
+                // and it only dies when NO merged entry remains below it —
+                // entries below (tombstones included) mean the full walk
+                // still buckets the subtree, so the cached hashes must
+                // survive to stay a mirror of that walk's map.
+                let tree_children: BTreeSet<&[u8]> = children
+                    .iter()
+                    .filter(|(_, e)| e.kind == EntryKind::Tree)
+                    .map(|(n, _)| n.as_slice())
+                    .collect();
+                let pfx = child_prefix(dir);
+                for (k, _) in cache.range(pfx.clone()..) {
+                    if !k.starts_with(&pfx) {
+                        break;
+                    }
+                    let rest = &k[pfx.len()..];
+                    if rest.is_empty() || rest.contains(&b'/') {
+                        continue; // not a direct-child dir of `dir`
+                    }
+                    if tree_children.contains(rest) || wanted.contains(k) {
+                        continue; // still referenced, or handled by its own rule
+                    }
+                    if !Self::has_entries_below_locked(&inner, k) {
+                        prune_prefixes.push(CachePrune::Prefix(k.clone()));
+                    }
+                }
+            } else {
+                // Non-serializable: the full walk has no bucket for the dir
+                // itself, so its own stale key goes (exact key only — deeper
+                // cached dirs are the walk's business, see `CachePrune`).
+                prune_prefixes.push(CachePrune::Key(dir.clone()));
+            }
+            candidates.insert(
+                dir.clone(),
+                DirExtract {
+                    children,
+                    malformed_children,
+                    serializable,
+                    prune_prefixes,
+                },
+            );
+        }
+
+        Some(SerializeDirsContext {
+            candidates,
+            dirty,
+            cache,
+        })
+    }
+
+    /// p115: locked, allocating variant of the full walk's BUCKET step —
+    /// returns the DIRECT children of `dir` as (name, entry) pairs, merged
+    /// view (delta wins), tombstones and never-materialized entries
+    /// included, grandchildren iterated past. The caller holds the tree
+    /// lock across its whole extraction; this helper does NOT re-lock.
+    ///
+    /// "Direct child" here is the bucket step's rsplit semantics (split at
+    /// the LAST '/', parent half must equal `dir`, b"/" for top-level names
+    /// and for the slash-less defensive fallback), NOT the prefix-strip
+    /// test of `for_each_child_including_deleted`: on a malformed path like
+    /// b"//f0" the walk buckets it under the root as name b"f0", so the
+    /// incremental extraction must see it too or the two paths diverge (the
+    /// p111 harness grows exactly such paths). The subtree range-seek still
+    /// bounds the scan: every path whose rsplit-parent is `dir` starts with
+    /// `dir + "/"` (with b"/" covering the whole tree).
+    fn children_of_locked_with_malformed(
+        inner: &Inner,
+        dir: &[u8],
+        malformed: &mut BTreeSet<Vec<u8>>,
+    ) -> Vec<(Vec<u8>, Entry)> {
+        let prefix = child_prefix(dir);
+        let mut out: Vec<(Vec<u8>, Entry)> = Vec::new();
+        let bstart = prefix.clone();
+        let dstart = prefix.clone();
+        let pb = prefix.clone();
+        let pd = prefix;
+        let mut direct = |path: &[u8], e: &Entry| {
+            // The bucket step's exact split (tree_serialize
+            // serialize_from_snapshot: rsplit at the last slash, no-slash
+            // falls back to parent b"/", empty names are skipped).
+            let (parent, name): (&[u8], &[u8]) = match path.iter().rposition(|&b| b == b'/') {
+                None => (b"/", path),
+                Some(0) => (b"/", path.get(1..).unwrap_or(&[])),
+                Some(i) => (
+                    path.get(..i).unwrap_or(&[]),
+                    path.get(i + 1..).unwrap_or(&[]),
+                ),
+            };
+            if !name.is_empty() && parent == dir {
+                // The walk's patch join for this child under `dir`; a raw
+                // path that differs from it (malformed) can never be found
+                // by that join — record the name so the encode mirrors the
+                // walk's guaranteed miss instead of its empty-dir fallback.
+                let join = child_vpath_bytes(dir, name);
+                if path != join.as_slice() {
+                    malformed.insert(name.to_vec());
+                }
+                out.push((name.to_vec(), *e));
+            }
+        };
+        Self::merged_walk(
+            inner
+                .base
+                .as_deref()
+                .into_iter()
+                .flat_map(move |m| m.range(bstart.clone()..))
+                .take_while(move |(p, _)| p.starts_with(&pb)),
+            inner
+                .delta
+                .range(dstart..)
+                .take_while(move |(p, _)| p.starts_with(&pd)),
+            &mut direct,
+        );
+        out
+    }
+
+    /// p115: whether ANY merged entry (tombstones included) lives strictly
+    /// below `dir` (prefix `dir + "/"`). Decides whether a vanished cache
+    /// key is truly dead: entries remaining means the full walk still has
+    /// buckets below `dir` and the cached subtree hashes must survive; none
+    /// means the walk's map drops the whole prefix. O(subtree) merged pass.
+    fn has_entries_below_locked(inner: &Inner, dir: &[u8]) -> bool {
+        let prefix = child_prefix(dir);
+        let mut found = false;
+        let bstart = prefix.clone();
+        let dstart = prefix.clone();
+        let pb = prefix.clone();
+        let pd = prefix;
+        let mut probe = |_: &[u8], _: &Entry| {
+            found = true;
+        };
+        Self::merged_walk(
+            inner
+                .base
+                .as_deref()
+                .into_iter()
+                .flat_map(move |m| m.range(bstart.clone()..))
+                .take_while(move |(p, _)| p.starts_with(&pb)),
+            inner
+                .delta
+                .range(dstart..)
+                .take_while(move |(p, _)| p.starts_with(&pd)),
+            &mut probe,
+        );
+        found
+    }
+
+    /// p115: after a SUCCESSFUL incremental v2 serialize, fold this run's
+    /// results into the reuse cache — NOT a wholesale replacement (the full
+    /// walk's `note_serialized` rebuilds the map from every dir it saw; the
+    /// incremental run only re-encoded the candidates). New cache = old
+    /// cache + `delta` (the fresh hash of every encoded candidate dir),
+    /// minus the `prune` list: each `CachePrune::Key` drops its exact key,
+    /// each `CachePrune::Prefix` drops its key AND the whole subtree prefix
+    /// (K == P or K starts with P + "/"). Delta and prune never collide:
+    /// pruned keys are dirs this run did not encode.
+    ///
+    /// The one-time clone of the old map is O(#cached dirs) — the recorded
+    /// residual of this path (a persistent map was considered and rejected
+    /// for now). If the cache was invalidated meanwhile (set_base/fold
+    /// racing the serialize), the delta is dropped: installing
+    /// candidate-only hashes on top of no cache would lose every clean
+    /// dir's entry, and the next serialize safely takes the full walk.
+    pub(crate) fn note_serialized_incremental(
+        &self,
+        delta: BTreeMap<Vec<u8>, Hash>,
+        prune: Vec<CachePrune>,
+    ) {
+        let mut inner = self.lock();
+        let Some(old) = inner.last_dir_hashes.as_ref() else {
+            return;
+        };
+        let mut map: BTreeMap<Vec<u8>, Hash> = (**old).clone();
+        for (k, v) in delta {
+            map.insert(k, v);
+        }
+        for p in prune {
+            match p {
+                CachePrune::Key(k) => {
+                    map.remove(&k);
+                }
+                CachePrune::Prefix(p0) => {
+                    map.remove(&p0);
+                    let mut pfx = p0;
+                    pfx.push(b'/');
+                    let dead: Vec<Vec<u8>> = map
+                        .range(pfx.clone()..)
+                        .take_while(|(k, _)| k.starts_with(&pfx))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in dead {
+                        map.remove(&k);
+                    }
+                }
+            }
+        }
+        inner.last_dir_hashes = Some(Arc::new(map));
+    }
+
+    /// p115 tests: the reuse cache's key set — the prune tests' window into
+    /// which dir prefixes survived a commit (`clone_without_reuse`'s
+    /// sibling).
+    #[cfg(test)]
+    pub(crate) fn reuse_cache_keys(&self) -> Vec<Vec<u8>> {
+        let inner = self.lock();
+        inner
+            .last_dir_hashes
+            .as_ref()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Direct-children variant of `for_each_including_deleted` (Phase 7.5):

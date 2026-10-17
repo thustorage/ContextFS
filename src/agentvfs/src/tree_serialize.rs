@@ -374,12 +374,61 @@ fn serialize_working_tree_impl(
 ) -> Result<Hash> {
     // Single locked snapshot of the merged tree (Phase 4 checkpoint
     // atomicity): both passes below read only this snapshot, never the tree
-    // again. `for_each_including_deleted` holds the WorkingTree lock across
-    // the whole walk, so a mutation lands entirely before or entirely after
-    // this point — the snapshot IS the checkpoint's serialization boundary.
-    let mut snapshot: Vec<(Vec<u8>, Entry)> = Vec::new();
-    wt.for_each_including_deleted(&mut |p, e| snapshot.push((p.to_vec(), *e)));
+    // again. p111: the v2 walk takes the snapshot through
+    // `serialize_context` — one lock hold that also swaps out the dirty set
+    // and clones the last run's dir→hash cache, so a mutation can never
+    // land in the snapshot without its dirty mark riding along.
+    let (snapshot, reuse) = match version {
+        Version::V2 => wt.serialize_context(),
+        Version::V1 => {
+            let mut snapshot: Vec<(Vec<u8>, Entry)> = Vec::new();
+            wt.for_each_including_deleted(&mut |p, e| snapshot.push((p.to_vec(), *e)));
+            (snapshot, None)
+        }
+    };
 
+    // The fallible tail: on v2 success install the new reuse cache; on v2
+    // failure return the taken dirty set (no mark is lost).
+    let out = serialize_from_snapshot(
+        store,
+        &snapshot,
+        written_hashes,
+        referenced_leaf_hashes,
+        version,
+        reuse.as_ref(),
+    );
+
+    match (out, reuse) {
+        (Ok((root, dir_hashes)), _) => {
+            // V2 success always installs the reuse cache — including the
+            // FIRST full walk (reuse=None): without this the cache never
+            // comes into existence.
+            if matches!(version, Version::V2) {
+                wt.note_serialized(dir_hashes);
+            }
+            Ok(root)
+        }
+        (Err(e), Some(r)) => {
+            wt.note_serialize_failed(r.dirty);
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// The serialize tail: everything after the snapshot. Split out for p111 —
+/// the reuse logic reads `reuse` (last run's dirty set + dir→hash cache)
+/// and the Ok value carries this run's dir→hash map for
+/// `note_serialized`. Behavior with `reuse = None` is byte-identical to
+/// the pre-p111 full walk.
+fn serialize_from_snapshot(
+    store: &ObjectStore,
+    snapshot: &[(Vec<u8>, Entry)],
+    written_hashes: &mut Vec<Hash>,
+    referenced_leaf_hashes: Option<&mut Vec<Hash>>,
+    version: Version,
+    reuse: Option<&crate::working_tree::SerializeReuse>,
+) -> Result<(Hash, std::collections::BTreeMap<Vec<u8>, Hash>)> {
     // dirs: parent_vpath → Vec<(name, entry)>. BTreeMap<Vec<u8>> matches the
     // C++ std::map<std::string> unsigned-byte ordering, though ordering here is
     // only used to derive dir_paths; the per-dir sort happens in the encoder.
@@ -391,7 +440,7 @@ fn serialize_working_tree_impl(
 
     // Pass 1: bucket each snapshot entry under its parent vpath
     // (tree_serialize.cpp:73-98).
-    for (path, entry) in &snapshot {
+    for (path, entry) in snapshot {
         if matches!(version, Version::V1) && is_v2_only_kind(entry.kind) {
             if unsupported_v1.is_none() {
                 unsupported_v1 = Some((path.clone(), entry.kind));
@@ -453,7 +502,7 @@ fn serialize_working_tree_impl(
     // it has no children of its own (empty-dir survival). Read from the same
     // snapshot: Deleted entries have kind Deleted, so filtering on kind == Tree
     // matches the old visible-iteration (for_each) walk exactly.
-    for (path, entry) in &snapshot {
+    for (path, entry) in snapshot {
         if entry.kind == EntryKind::Tree && !dirs.contains_key(path) {
             dirs.insert(path.clone(), Vec::new());
             dir_paths.push(path.clone());
@@ -498,6 +547,38 @@ fn serialize_working_tree_impl(
                 }
             }
         }
+        // p111: reuse the last run's tree hash for a clean dir — the dir is
+        // not in the dirty set AND every Tree child's hash equals the cached
+        // run's (its own direct entries are unchanged by the dirty-set
+        // invariant: every child-add/remove/modify marks the dir). Skips the
+        // encode + blake3 + store probe entirely; the object is in the store
+        // from the run that produced the cache. Cheap reject order: dirty
+        // probe → cache probe → Tree-child compare (the path-join allocs only
+        // happen for reuse candidates that have Tree children at all).
+        let reuse_cache = reuse.filter(|r| !r.dirty.contains(dir.as_slice()));
+        let cached = reuse_cache.and_then(|r| r.cache.get(dir).copied());
+        if let (Some(h), Some(r)) = (cached, reuse_cache) {
+            let children_same = children.iter().all(|(name, e)| {
+                if e.kind != EntryKind::Tree {
+                    return true;
+                }
+                let child_path: Vec<u8> = if dir.as_slice() == b"/" {
+                    let mut p = b"/".to_vec();
+                    p.extend_from_slice(name);
+                    p
+                } else {
+                    let mut p = dir.clone();
+                    p.push(b'/');
+                    p.extend_from_slice(name);
+                    p
+                };
+                r.cache.get(&child_path) == dir_hashes.get(&child_path)
+            });
+            if children_same {
+                dir_hashes.insert(dir.clone(), h);
+                continue;
+            }
+        }
         // Encode and write. The C++ uses ZERO_HASH as a write-failure sentinel
         // with a side-channel error string; the Rust ObjectStore returns
         // Result<Hash>, so just propagate the error. The encoder is selected by
@@ -512,12 +593,12 @@ fn serialize_working_tree_impl(
     // Root = the "/" directory's hash if any entry was serialized at all
     // (:143-144); otherwise write an explicit empty root tree (:145-157).
     if let Some(root_hash) = dir_hashes.get(b"/".as_slice()) {
-        Ok(*root_hash)
+        Ok((*root_hash, dir_hashes))
     } else {
         let body = version.encode(&[]);
         let h = store.write_tree(&body)?;
         written_hashes.push(h);
-        Ok(h)
+        Ok((h, dir_hashes))
     }
 }
 
@@ -1144,8 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_reader_untouched_and_v2_magic_dispatch() {
-        // v1 bodies still read (migration: read both, write v2)
+    fn v1_reader_untouched_and_v2_magic_dispatch() {        // v1 bodies still read (migration: read both, write v2)
         let kids = vec![(b"a".to_vec(), blob(0o100644))];
         let v1_body = serialize_tree_v1(&kids);
         let entries = deserialize_tree_entries(&v1_body).unwrap();
@@ -1159,5 +1239,196 @@ mod tests {
         let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
         let body = s.read_tree(&root).unwrap();
         assert_eq!(deserialize_tree_entries(&body).unwrap().len(), 1);
+    }
+
+    /// p111: the incremental commit's root-hash oracle. Random mutation
+    /// rounds over a seeded tree; after each round the incremental v2
+    /// serialize (reuse engaged) must produce the SAME root hash as a full
+    /// walk (a clone_without_reuse arm) — tombstones, renames (file and
+    /// dir), attr churn, and create/modify/delete all included.
+    #[test]
+    fn p111_incremental_commit_matches_full_serialize() {
+        let (_d, s) = tmp();
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let file_entry = |i: u64| Entry {
+            kind: EntryKind::Blob,
+            hash: object_hash(b"blob", &i.to_le_bytes()),
+            mode: 0o100644,
+            uid: (i % 5) as u32,
+            gid: 0,
+            attrs: None,
+        };
+        // Seed: ~40 dirs, ~300 files over 3 depth levels.
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        let mut dirs: Vec<Vec<u8>> = vec![b"/".to_vec()];
+        let mut files: Vec<Vec<u8>> = Vec::new();
+        for i in 0..40u64 {
+            let parent = &dirs[(i as usize) % dirs.len()].clone();
+            let d = if parent == b"/" {
+                format!("/d{i}").into_bytes()
+            } else {
+                [parent.as_slice(), b"/d".as_slice(), i.to_string().as_bytes()].concat()
+            };
+            wt.upsert(&d, tree_e());
+            dirs.push(d);
+        }
+        for i in 0..300u64 {
+            let d = &dirs[(i as usize) % dirs.len()];
+            let f = [d.as_slice(), b"/f".as_slice(), i.to_string().as_bytes()].concat();
+            wt.upsert(&f, file_entry(i));
+            files.push(f);
+        }
+        let mut w = Vec::new();
+        let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+
+        // Reuse engagement check: a no-op commit writes NOTHING.
+        let mut wnoop = Vec::new();
+        let root_noop = serialize_working_tree_v2(&wt, &s, &mut wnoop, None).unwrap();
+        assert_eq!(root_noop, root0, "no-op commit keeps the root");
+        assert_eq!(wnoop.len(), 0, "no-op commit reuses every dir (0 tree writes)");
+
+        for round in 0..200u64 {
+
+            let n = 20 + next() % 30;
+            for _ in 0..n {
+                let pick = |v: &Vec<Vec<u8>>, r: u64| v[(r as usize) % v.len()].clone();
+                match next() % 7 {
+                    0 => {
+                        // create a file in a random dir
+                        let d = pick(&dirs, next());
+                        let i = next();
+                        let f = [d.as_slice(), b"/n".as_slice(), i.to_string().as_bytes()].concat();
+                        wt.upsert(&f, file_entry(i));
+                        files.push(f);
+                    }
+                    1 => {
+                        // modify a random file (new content hash)
+                        let f = pick(&files, next());
+                        wt.upsert(&f, file_entry(next()));
+                    }
+                    2 => {
+                        // delete (tombstone / delta erase)
+                        let f = pick(&files, next());
+                        wt.remove(&f);
+                    }
+                    3 => {
+                        // rename a file
+                        let f = pick(&files, next());
+                        let d = pick(&dirs, next());
+                        let t = [d.as_slice(), b"/r".as_slice(), next().to_string().as_bytes()].concat();
+                        wt.rename_entry(&f, &t);
+                        files.push(t);
+                    }
+                    4 => {
+                        // rename a dir (never onto a descendant of itself)
+                        let from = pick(&dirs, next());
+                        if from == b"/" {
+                            continue;
+                        }
+                        let parent = pick(&dirs, next());
+                        if parent.starts_with(&from[..]) {
+                            continue;
+                        }
+                        let to = [parent.as_slice(), b"/rd".as_slice(), next().to_string().as_bytes()].concat();
+                        wt.rename_dir(&from, &to);
+                        dirs.push(to);
+                    }
+                    5 => {
+                        // mkdir a fresh dir
+                        let d = pick(&dirs, next());
+                        let nd = [d.as_slice(), b"/m".as_slice(), next().to_string().as_bytes()].concat();
+                        wt.upsert(&nd, tree_e());
+                        dirs.push(nd);
+                    }
+                    _ => {
+                        // attr churn on a dir (mode change, same content)
+                        let d = pick(&dirs, next());
+                        let mut e = tree_e();
+                        e.mode = 0o40700 + (next() % 8) as u32;
+                        wt.upsert(&d, e);
+                    }
+                }
+                if next() % 8 == 7 {
+                    // p111 regression pin for the update_link_group direct-
+                    // delta arm (it once bypassed the dirty marking — the
+                    // DAX-ingest path's stale root came from exactly this).
+                    let f = pick(&files, next());
+                    let _ = crate::working_tree::update_link_group(
+                        &wt,
+                        &s,
+                        &f,
+                        object_hash(b"blob", &next().to_le_bytes()),
+                    );
+                }
+            }
+            let mut w1 = Vec::new();
+            let inc = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+            let oracle = wt.clone_without_reuse();
+            let mut w2 = Vec::new();
+            let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+            assert_eq!(inc, full, "round {round}: incremental root diverged from full walk");
+        }
+    }
+
+    /// p111 sizing bench (NOT a correctness test — run
+    /// `cargo test -p agentvfs --release p111_bench -- --ignored --nocapture`):
+    /// a 100k-entry tree, then a 1%-dirty commit; the incremental leg should
+    /// drop the serialize's encode/hash/probe work by ~the clean fraction.
+    #[test]
+    #[ignore]
+    fn p111_bench_incremental_serialize() {
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        let file_entry = |i: u64| Entry {
+            kind: EntryKind::Blob,
+            hash: object_hash(b"blob", &i.to_le_bytes()),
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        };
+        let ndirs = 2000u64;
+        let nfiles = 100_000u64;
+        for i in 0..ndirs {
+            let d = format!("/d{i}").into_bytes();
+            wt.upsert(&d, tree_e());
+        }
+        for i in 0..nfiles {
+            let f = format!("/d{}/f{i}", i % ndirs).into_bytes();
+            wt.upsert(&f, file_entry(i));
+        }
+        let mut w = Vec::new();
+        let t0 = std::time::Instant::now();
+        let r0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        println!("initial serialize ({} dirs + {} files): {:.1} ms ({} trees)",
+            ndirs, nfiles, t0.elapsed().as_secs_f64() * 1e3, w.len());
+
+        // 1% dirty: modify 1000 files concentrated in 50 dirs (1000 of
+        // 100k files; 50 of 2000 dirs — the shape reuse is for).
+        for i in 0..1000u64 {
+            let f = format!("/d{}/f{}", i % 50, i * 97).into_bytes();
+            wt.upsert(&f, file_entry(u64::MAX - i));
+        }
+        let mut w1 = Vec::new();
+        let t1 = std::time::Instant::now();
+        let r1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        println!("incremental (1% dirty): {:.1} ms ({} trees written)",
+            t1.elapsed().as_secs_f64() * 1e3, w1.len());
+        assert_ne!(r0, r1);
+        let oracle = wt.clone_without_reuse();
+        let mut w2 = Vec::new();
+        let t2 = std::time::Instant::now();
+        let r1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        println!("full-walk control: {:.1} ms ({} trees written)",
+            t2.elapsed().as_secs_f64() * 1e3, w2.len());
+        assert_eq!(r1, r1f);
     }
 }

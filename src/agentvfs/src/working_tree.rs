@@ -70,6 +70,35 @@ struct Inner {
     /// base. Markers are folded away once their entries become base content.
     source_origin_paths: BTreeSet<Vec<u8>>,
     base_authoritative: bool,
+    /// p111 (incremental commit): parent dir of every mutation since the
+    /// last successful v2 serialize — the dirty set the serializer's
+    /// clean-dir reuse consults. Over-marking is safe (it only recomputes);
+    /// the invariant is that every dir whose direct child-set changed IS
+    /// marked (ancestors propagate through the child-hash comparison).
+    dirty_dirs: BTreeSet<Vec<u8>>,
+    /// p111: dir vpath → tree object hash from the last successful v2
+    /// serialize (Exactly the dirs that serialize saw, dead paths dropped).
+    /// None = no reuse: never serialized, or invalidated (set_base/fold).
+    last_dir_hashes: Option<Arc<BTreeMap<Vec<u8>, Hash>>>,
+}
+
+/// p111: the parent vpath, matching tree_serialize's rsplit_byte('/')
+/// split exactly (parent of "/a/b" = "/a"; parent of "/a" = "/").
+fn parent_vpath(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(0) => b"/".to_vec(),
+        Some(i) => path[..i].to_vec(),
+        None => b"/".to_vec(),
+    }
+}
+
+/// p111: the incremental commit's reuse context (see
+/// `WorkingTree::serialize_context`).
+pub(crate) struct SerializeReuse {
+    /// Dirs mutated since the last successful v2 serialize.
+    pub(crate) dirty: BTreeSet<Vec<u8>>,
+    /// dir vpath → tree object hash from that serialize.
+    pub(crate) cache: Arc<BTreeMap<Vec<u8>, Hash>>,
 }
 
 pub struct WorkingTree {
@@ -84,7 +113,17 @@ impl WorkingTree {
                 delta: BTreeMap::new(),
                 source_origin_paths: BTreeSet::new(),
                 base_authoritative: false,
+                dirty_dirs: BTreeSet::new(),
+                last_dir_hashes: None,
             }),
+        }
+    }
+
+    /// p111: mark `path`'s parent dir mutated (the incremental commit's
+    /// dirty-set hook). Cheap insurance: over-marking only recomputes.
+    fn mark_dirty_locked(inner: &mut Inner, path: &[u8]) {
+        if inner.last_dir_hashes.is_some() {
+            inner.dirty_dirs.insert(parent_vpath(path));
         }
     }
 
@@ -123,6 +162,7 @@ impl WorkingTree {
     pub fn upsert(&self, path: &[u8], entry: Entry) {
         let mut inner = self.lock();
         inner.delta.insert(path.to_vec(), entry);
+        Self::mark_dirty_locked(&mut inner, path);
     }
 
     /// Records that the live source directory still contains this path. The
@@ -136,6 +176,7 @@ impl WorkingTree {
         if inner.base_authoritative {
             inner.source_origin_paths.insert(path.to_vec());
         }
+        Self::mark_dirty_locked(&mut inner, path);
     }
 
     pub fn remove(&self, path: &[u8]) {
@@ -157,6 +198,7 @@ impl WorkingTree {
                 .unwrap_or(false);
             if !in_base && !inner.source_origin_paths.contains(path) {
                 inner.delta.remove(path);
+                Self::mark_dirty_locked(inner, path);
                 return;
             }
         }
@@ -171,6 +213,7 @@ impl WorkingTree {
                 attrs: None,
             },
         );
+        Self::mark_dirty_locked(inner, path);
     }
 
     fn rename_entry_locked(inner: &mut Inner, from: &[u8], to: &[u8]) {
@@ -186,6 +229,7 @@ impl WorkingTree {
             Self::remove_locked(inner, to);
         } else {
             inner.delta.insert(to.to_vec(), entry);
+            Self::mark_dirty_locked(inner, to);
         }
     }
 
@@ -280,6 +324,7 @@ impl WorkingTree {
                 // same hygiene decision for us.
                 Self::remove_locked(&mut inner, &new_path);
             } else {
+                Self::mark_dirty_locked(&mut inner, &new_path);
                 inner.delta.insert(new_path, entry);
             }
         }
@@ -344,6 +389,52 @@ impl WorkingTree {
     pub fn for_each_including_deleted(&self, f: &mut dyn FnMut(&[u8], &Entry)) {
         let inner = self.lock();
         Self::merged_for_each_locked(&inner, f);
+    }
+
+    /// p111 (incremental commit): one lock hold = the merged-view snapshot
+    /// + the reuse context (the dirty set is SWAPPED OUT — mutations during
+    ///   the serialize land in a fresh set and are never covered by this
+    ///   run; the reuse cache is Arc-cloned). A mutation can therefore never
+    ///   be included in the snapshot without its dirty mark riding along.
+    ///   None = no reuse (never serialized, or invalidated by set_base/fold).
+    ///   Callers must serialize under the daemon's control lock (two
+    ///   concurrent serializes would race the swap).
+    pub(crate) fn serialize_context(&self) -> (Vec<(Vec<u8>, Entry)>, Option<SerializeReuse>) {
+        let mut inner = self.lock();
+        let mut snapshot = Vec::new();
+        Self::merged_for_each_locked(&inner, &mut |p, e| snapshot.push((p.to_vec(), *e)));
+        // Kill switch (opt-out while the p111 evidence chain is young): the
+        // full walk, no reuse, no swap — and the cache stays installed, which
+        // is still correct: reuse requires the dirty set, and mutations keep
+        // marking while the cache exists.
+        let disabled = std::env::var_os("AGENTVFS_INCREMENTAL_COMMIT")
+            .map(|v| v == "0" || v == "off" || v == "false")
+            .unwrap_or(false);
+        let reuse = if !disabled && inner.last_dir_hashes.is_some() {
+            let dirty = std::mem::take(&mut inner.dirty_dirs);
+            let cache = Arc::clone(inner.last_dir_hashes.as_ref().unwrap());
+            Some(SerializeReuse { dirty, cache })
+        } else {
+            None
+        };
+        (snapshot, reuse)
+    }
+
+    /// p111: after a SUCCESSFUL v2 serialize, install this run's dir→hash
+    /// map as the next serialize's reuse cache (dead dirs drop out — the
+    /// map is exactly the dirs this serialize saw). The dirty set is not
+    /// touched: it was swapped out at context time and has since collected
+    /// only mutations this serialize did not cover.
+    pub(crate) fn note_serialized(&self, map: BTreeMap<Vec<u8>, Hash>) {
+        let mut inner = self.lock();
+        inner.last_dir_hashes = Some(Arc::new(map));
+    }
+
+    /// p111: a failed serialize returns the swapped-out dirty set so no
+    /// mutation mark is lost.
+    pub(crate) fn note_serialize_failed(&self, dirty: BTreeSet<Vec<u8>>) {
+        let mut inner = self.lock();
+        inner.dirty_dirs.extend(dirty);
     }
 
     /// Direct-children variant of `for_each_including_deleted` (Phase 7.5):
@@ -451,6 +542,9 @@ impl WorkingTree {
         inner.delta.clear();
         inner.source_origin_paths.clear();
         inner.base_authoritative = true;
+        // p111: the base swap invalidates the incremental commit's reuse.
+        inner.last_dir_hashes = None;
+        inner.dirty_dirs.clear();
     }
 
     /// Folds delta into the base and publishes the result as the new
@@ -476,6 +570,9 @@ impl WorkingTree {
         }
         inner.source_origin_paths.clear();
         inner.base_authoritative = true;
+        // p111: fold republishes the base — no reuse across it.
+        inner.last_dir_hashes = None;
+        inner.dirty_dirs.clear();
     }
 
     /// A source walk makes base misses unsafe until the walk completes and
@@ -483,6 +580,16 @@ impl WorkingTree {
     pub fn begin_source_walk(&self) {
         let mut inner = self.lock();
         inner.base_authoritative = false;
+    }
+
+    /// p111: the incremental-commit oracle's arm — a clone that forgets the
+    /// reuse cache, so serializing it takes the full walk on identical
+    /// content. Tests assert incremental root == this clone's root.
+    #[cfg(test)]
+    pub(crate) fn clone_without_reuse(&self) -> Self {
+        let c = self.clone();
+        c.lock().last_dir_hashes = None;
+        c
     }
 
     /// Raw bytes of a `Path` (deviation 3: vpaths are arbitrary bytes like
@@ -508,6 +615,8 @@ impl Default for WorkingTree {
 impl Clone for WorkingTree {
     /// Shares the immutable base while copying this branch's private overlay
     /// and source-walk lifecycle state, matching C++ `WorkingTree::clone()`.
+    /// p111: the dirty set and the reuse cache describe content, so they
+    /// clone verbatim (a clone's future mutations mark on top).
     fn clone(&self) -> Self {
         let inner = self.lock();
         Self {
@@ -516,6 +625,8 @@ impl Clone for WorkingTree {
                 delta: inner.delta.clone(),
                 source_origin_paths: inner.source_origin_paths.clone(),
                 base_authoritative: inner.base_authoritative,
+                dirty_dirs: inner.dirty_dirs.clone(),
+                last_dir_hashes: inner.last_dir_hashes.clone(),
             }),
         }
     }
@@ -562,6 +673,7 @@ where
                 ..entry
             },
         );
+        WorkingTree::mark_dirty_locked(&mut inner, path);
         return Ok(1);
     };
 
@@ -583,6 +695,7 @@ where
                 ..*member_entry
             },
         );
+        WorkingTree::mark_dirty_locked(&mut inner, member_path);
     }
 
     Ok(members.len())

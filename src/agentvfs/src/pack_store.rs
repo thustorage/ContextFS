@@ -334,6 +334,26 @@ fn compacted_version(content: &[u8]) -> Option<&'static [u8; 2]> {
     }
 }
 
+/// write_all over an IoSlice list, absorbing the short writes
+/// write_vectored is allowed to return. (std's write_all_vectored is
+/// unstable on this toolchain, hence the local loop.)
+fn write_all_vectored(f: &mut std::fs::File, mut iov: &mut [std::io::IoSlice<'_>]) -> std::io::Result<()> {
+    while !iov.is_empty() {
+        match f.write_vectored(iov) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_vectored wrote zero bytes",
+                ))
+            }
+            Ok(n) => std::io::IoSlice::advance_slices(&mut iov, n),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     if tag.len() > u8::MAX as usize {
         return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
@@ -345,14 +365,33 @@ pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
         ));
     }
     let mut rec = Vec::with_capacity(DATA_RECORD_OVERHEAD as usize + payload_len);
-    rec.extend_from_slice(RECORD_MAGIC);
-    rec.extend_from_slice(&(payload_len as u32).to_le_bytes());
-    rec.push(tag.len() as u8);
-    rec.extend_from_slice(tag);
-    rec.extend_from_slice(body);
-    let c = checksum8(&rec);
-    rec.extend_from_slice(&c.to_le_bytes());
+    frame_data_record_into(tag, body, &mut rec)?;
     Ok(rec)
+}
+
+/// Frame one data record onto `out`: magic ‖ le32 payload_len ‖ u8 tag_len
+/// ‖ tag ‖ body ‖ le64 checksum8 — the exact bytes encode_data_record
+/// returns, shared by the batch flush and the p108 parallel land's workers
+/// so all framing sites produce identical bytes by construction.
+pub(crate) fn frame_data_record_into(tag: &[u8], body: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    if tag.len() > u8::MAX as usize {
+        return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
+    }
+    let payload_len = 1 + tag.len() + body.len();
+    if payload_len > u32::MAX as usize {
+        return Err(CasError::InvalidInput(
+            "object too large for a pack record".into(),
+        ));
+    }
+    let rec_start = out.len();
+    out.extend_from_slice(RECORD_MAGIC);
+    out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    out.push(tag.len() as u8);
+    out.extend_from_slice(tag);
+    out.extend_from_slice(body);
+    let c = checksum8(&out[rec_start..]);
+    out.extend_from_slice(&c.to_le_bytes());
+    Ok(())
 }
 
 fn encode_meta_envelope(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -2947,10 +2986,25 @@ fn sweep_idx_tmps(root: &Path, kind: IdxKind) {
 /// probe in that window can see the entry in both; the copies are
 /// content-identical by CAS construction, so either answer is correct —
 /// the delta's is the one returned).
+/// p108: the parallel land's lock-free probe view over the index state at
+/// land start (see TieredIndex::land_probe). A miss here plus the writer's
+/// this-land dedup set is the full append authority.
+pub(crate) struct LandProbe {
+    base: Arc<PackIdx>,
+    delta: HashMap<Hash, IndexEntry>,
+}
+
+impl LandProbe {
+    pub(crate) fn contains(&self, hash: &Hash) -> bool {
+        self.delta.contains_key(hash) || self.base.probe(hash).is_some()
+    }
+}
+
 pub(crate) struct TieredIndex {
     delta: RwLock<HashMap<Hash, IndexEntry>>,
     base: RwLock<Arc<PackIdx>>,
 }
+
 
 impl TieredIndex {
     fn new(base: PackIdx, delta: HashMap<Hash, IndexEntry>) -> TieredIndex {
@@ -2989,6 +3043,27 @@ impl TieredIndex {
         let base = self.base.read().map(|b| b.count as usize).unwrap_or(0);
         let delta = self.delta.read().map(|d| d.len()).unwrap_or(0);
         base + delta
+    }
+
+    /// p108: clone the current index state into a lock-free probe view for
+    /// the parallel land's workers — the base's Arc (the mmap'd table is
+    /// probed in place) plus a plain clone of the small delta map. Exact
+    /// under the p70 append epoch (no sibling inserts while a land holds
+    /// it). Probing this instead of the live TieredIndex keeps the workers
+    /// off the RwLock + per-probe Arc clone that the p88 probe-width bench
+    /// showed not scaling (3.3 → 5.1 Mprobes/s from 1 → 16 threads).
+    fn land_probe(&self) -> Result<LandProbe> {
+        let base = self
+            .base
+            .read()
+            .map_err(|_| lock_poisoned("pack idx base"))
+            .map(|b| Arc::clone(&b))?;
+        let delta = self
+            .delta
+            .read()
+            .map_err(|_| lock_poisoned("pack idx delta"))?
+            .clone();
+        Ok(LandProbe { base, delta })
     }
 
     /// (delta, base) entry counts — the open-timing measurement hook.
@@ -3620,6 +3695,97 @@ impl MemStore {
     pub(crate) fn mem_batch_appender(&mut self) -> MemBatchAppender<'_, '_> {
         MemBatchAppender { store: self, buf: Vec::new(), recs: Vec::new(), pending: std::collections::HashSet::new(), bytes: 0 }
     }
+
+    /// p108: the parallel land's probe view — the index state at call time
+    /// as a lock-free snapshot (see TieredIndex::land_probe). Callers must
+    /// hold the p70 append epoch for the snapshot to stay exact.
+    pub(crate) fn land_probe(&self) -> Result<LandProbe> {
+        self.index.land_probe()
+    }
+
+    /// p108: append fully-framed records (magic..checksum8 complete) read
+    /// straight from the caller's buffers — the parallel land's write path.
+    /// CONTRACT: the caller has already dropped every record present in the
+    /// index at land start (the workers' land_probe snapshot — exact under
+    /// the append epoch); `seen` is the replay-WIDE dedup set (the caller
+    /// threads it across the window calls) dropping duplicates within the
+    /// replay (the cross-chunk duplicate case: two workers frame the same
+    /// new hash, the first in arena order lands). Records surviving both
+    /// filters are appended in the iteration order given.
+    /// The batcher's gather-copy into one buffer becomes writev over the
+    /// record slices in the same ≤1 MiB / ≤256-record groups; the
+    /// per-group sync_file_range kick, the rollback-to-group-start on write
+    /// error, and the per-record bookkeeping (offset from the running
+    /// cursor, index envelope, delta insert) are all the batcher flush's,
+    /// so the landed bytes and the envelope stream are identical by
+    /// construction.
+    pub(crate) fn mem_append_framed<'a, I>(
+        &mut self,
+        seen: &mut std::collections::HashSet<Hash>,
+        records: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (Hash, &'a [u8])>,
+    {
+        let mut iov: Vec<std::io::IoSlice<'a>> = Vec::new();
+        let mut hashes: Vec<Hash> = Vec::new();
+        let mut bytes = 0usize;
+        for (hash, rec) in records {
+            if !seen.insert(hash) {
+                continue;
+            }
+            bytes += rec.len();
+            hashes.push(hash);
+            iov.push(std::io::IoSlice::new(rec));
+            if bytes >= MEM_BATCH_MAX_BYTES || iov.len() >= MEM_BATCH_MAX_RECS {
+                self.mem_flush_framed(&mut iov, &mut hashes, &mut bytes)?;
+            }
+        }
+        self.mem_flush_framed(&mut iov, &mut hashes, &mut bytes)
+    }
+
+    /// One framed group: writev, writeback kick, then the bookkeeping in
+    /// record order (append_record_bytes' exact sequence, vectored).
+    fn mem_flush_framed(
+        &mut self,
+        iov: &mut Vec<std::io::IoSlice<'_>>,
+        hashes: &mut Vec<Hash>,
+        bytes: &mut usize,
+    ) -> Result<()> {
+        if iov.is_empty() {
+            return Ok(());
+        }
+        debug_assert_eq!(iov.len(), hashes.len());
+        let group_start = self.mem_len;
+        if let Err(e) = write_all_vectored(&mut self.mem, iov) {
+            let _ = self.mem.set_len(group_start); // roll back a partial append
+            return Err(CasError::Io(e));
+        }
+        // p87's advisory kick, per group as in the batcher's flush.
+        let rc = unsafe {
+            libc::sync_file_range(
+                self.mem.as_raw_fd(),
+                group_start as libc::off64_t,
+                *bytes as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+        if rc != 0 {
+            log::debug!(
+                "memsnap land: sync_file_range kick: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        for (h, s) in hashes.drain(..).zip(iov.drain(..)) {
+            let record_len = s.len() as u64;
+            let offset = self.mem_len;
+            self.mem_len += record_len;
+            self.pending.push(encode_index_mem_record(&h, offset, record_len));
+            self.index.insert(h, IndexEntry { offset, record_len })?;
+        }
+        *bytes = 0;
+        Ok(())
+    }
 }
 
 /// One pending record in a MemBatchAppender; the tag and body borrow the
@@ -3713,15 +3879,9 @@ impl<'b> MemBatchAppender<'_, 'b> {
         for rec in &self.recs {
             match rec {
                 MemBatchRec::Plain { tag, body, .. } => {
-                    let rec_start = self.buf.len();
-                    self.buf.extend_from_slice(RECORD_MAGIC);
-                    self.buf
-                        .extend_from_slice(&((1 + tag.len() + body.len()) as u32).to_le_bytes());
-                    self.buf.push(tag.len() as u8);
-                    self.buf.extend_from_slice(tag);
-                    self.buf.extend_from_slice(body);
-                    let c = checksum8(&self.buf[rec_start..]);
-                    self.buf.extend_from_slice(&c.to_le_bytes());
+                    // Lengths were checked at push; the shared framer keeps
+                    // the batch bytes byte-identical to encode_data_record.
+                    frame_data_record_into(tag, body, &mut self.buf)?;
                 }
                 MemBatchRec::PreEncoded { record, .. } => {
                     self.buf.extend_from_slice(record);

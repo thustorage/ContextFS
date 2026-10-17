@@ -22,7 +22,7 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
@@ -1774,7 +1774,38 @@ pub(crate) fn hash_pool_live<T>(
 /// holds the p70 append epoch across this AND the zero-chunk prime,
 /// mtail/manifest writes and commit that follow, so the whole land is one
 /// serialized epoch (memsnap_fc::DeferredSplit::land is that caller).
+///
+/// p108: dispatches to the parallel framing replay when the arena is big
+/// enough; see replay_deferred_par. AGENTVFS_LAND_THREADS=0|1 forces the
+/// serial path.
 pub(crate) fn replay_deferred(store: &mut MemStore, deferred: &DeferredArena) -> Result<()> {
+    let threads = land_threads();
+    if threads <= 1 || deferred.index.len() < LAND_PAR_MIN_RECS {
+        return replay_deferred_serial(store, deferred);
+    }
+    replay_deferred_par(store, deferred, threads)
+}
+
+/// p108: land worker count. Unset = min(4, available parallelism); 0 or 1
+/// (or an unparseable value — conservative) forces the serial replay.
+fn land_threads() -> usize {
+    match std::env::var("AGENTVFS_LAND_THREADS") {
+        Ok(v) => v.parse().unwrap_or(1),
+        Err(_) => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4),
+    }
+}
+
+/// Below this many buffered records the serial path wins — the parallel
+/// fixed costs (thread spawn, channel) dominate the probe+frame work.
+const LAND_PAR_MIN_RECS: usize = 1024;
+/// Slots per work chunk; 64 × ~4 KiB records bounds one in-flight chunk at
+/// ~270 KiB and matches the capture side's REF_BATCH granularity.
+const LAND_CHUNK_RECS: usize = 64;
+
+fn replay_deferred_serial(store: &mut MemStore, deferred: &DeferredArena) -> Result<()> {
     let mut batch = store.mem_batch_appender();
     for slot in &deferred.index {
         let bytes = deferred.slice(slot);
@@ -1785,6 +1816,145 @@ pub(crate) fn replay_deferred(store: &mut MemStore, deferred: &DeferredArena) ->
         }
     }
     batch.finish()
+}
+
+/// p108: one worker's output for a LAND_CHUNK_RECS-sized slice of the
+/// arena index — the framed bytes in one buffer plus the per-slot outcome.
+struct LandChunkOut {
+    /// Chunk id = arena index position / LAND_CHUNK_RECS (the writer's
+    /// reorder key — appends must happen in arena order).
+    id: u64,
+    buf: Vec<u8>,
+    items: Vec<LandSlotOut>,
+}
+
+enum LandSlotOut {
+    /// The dedup probe found the record already indexed — nothing to frame.
+    ProbeHit,
+    /// Frame bytes sit at buf[off..off+len] (a verbatim pre-encoded span or
+    /// a freshly framed plaintext record — byte-identical either way, both
+    /// produced by pack_store's shared framer).
+    Framed { off: u32, len: u32 },
+}
+
+/// p108 worker: claim 64-slot chunks off the ticket (bounded by `end`),
+/// dedup-probe each slot against the land-start snapshot (lock-free — the
+/// p88 probe-width bench showed the live TieredIndex not scaling), frame
+/// the misses into one chunk buffer, return the chunks produced. The probe
+/// is advisory only for SAME-land duplicates — the writer's replay-wide
+/// dedup set is the authority there (two workers can frame the same new
+/// hash; the first in arena order lands). The writer joins the workers
+/// before touching their output, so no channel or lock is involved.
+fn land_worker(
+    deferred: &DeferredArena,
+    probe: &crate::pack_store::LandProbe,
+    ticket: &AtomicUsize,
+    end: usize,
+) -> Vec<LandChunkOut> {
+    let mut outs = Vec::new();
+    let mut chunk = ticket.fetch_add(1, Ordering::Relaxed);
+    while chunk < end {
+        let start = chunk * LAND_CHUNK_RECS;
+        let stop = ((chunk + 1) * LAND_CHUNK_RECS).min(deferred.index.len());
+        let slots = &deferred.index[start..stop];
+        let mut out = LandChunkOut {
+            id: chunk as u64,
+            buf: Vec::with_capacity(slots.iter().map(|s| s.len as usize + 16).sum()),
+            items: Vec::with_capacity(slots.len()),
+        };
+        for slot in slots {
+            if probe.contains(&slot.hash) {
+                out.items.push(LandSlotOut::ProbeHit);
+                continue;
+            }
+            let off = out.buf.len() as u32;
+            if slot.pre_encoded {
+                out.buf.extend_from_slice(deferred.slice(slot));
+            } else {
+                // Lengths were bounded at capture; the framer cannot fail.
+                crate::pack_store::frame_data_record_into(CHUNK_TAG, deferred.slice(slot), &mut out.buf)
+                    .expect("deferred slot exceeds the record framing bounds");
+            }
+            let len = out.buf.len() as u32 - off;
+            out.items.push(LandSlotOut::Framed { off, len });
+        }
+        outs.push(out);
+        chunk = ticket.fetch_add(1, Ordering::Relaxed);
+    }
+    outs
+}
+
+/// Chunks per window: in-flight framed bytes stay bounded (~128 × 64 ×
+/// ~4.1 KiB ≈ 33 MiB) instead of doubling the arena — the p71 arena exists
+/// precisely to avoid a second full-size copy. The writer spawns window
+/// k+1's workers BEFORE appending window k, so framing and appending
+/// overlap (the pipeline, not the window, is the unit of parallelism).
+const LAND_PAR_WINDOW_CHUNKS: usize = 128;
+
+/// p108: the parallel land replay. Workers frame chunks of the arena index
+/// concurrently (the serial land's probe+encode half — p86's measured
+/// bulk) against the land-start index snapshot; ONE writer thread (the
+/// caller) appends each window's frames in strict arena order through
+/// MemStore::mem_append_framed, whose replay-wide dedup set stays the
+/// append authority for same-land duplicates. The appended record
+/// sequence, the deterministic framing, and the record bytes are
+/// unchanged, so the landed mem.pack bytes and index envelopes are
+/// byte-identical to the serial replay — the parallelism is invisible to
+/// the store.
+fn replay_deferred_par(store: &mut MemStore, deferred: &DeferredArena, threads: usize) -> Result<()> {
+    let total_chunks = deferred.index.len().div_ceil(LAND_CHUNK_RECS);
+    let probe = store.land_probe()?;
+    let mut seen = std::collections::HashSet::new();
+    std::thread::scope(|s| -> Result<()> {
+        // Spawn the workers of one window; each returns its chunks via the
+        // join handles (no channel). The ticket is shared and window-local.
+        let spawn = |start: usize, end: usize| {
+            let ticket = Arc::new(AtomicUsize::new(start));
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let (ticket, probe) = (Arc::clone(&ticket), &probe);
+                handles.push(s.spawn(move || land_worker(deferred, probe, &ticket, end)));
+            }
+            handles
+        };
+        let mut done_end = LAND_PAR_WINDOW_CHUNKS.min(total_chunks);
+        let mut inflight = spawn(0, done_end);
+        loop {
+            let mut outcomes = Vec::new();
+            let mut panicked = false;
+            for h in inflight.drain(..) {
+                match h.join() {
+                    Ok(chunks) => outcomes.extend(chunks),
+                    Err(_) => panicked = true,
+                }
+            }
+            if panicked {
+                return Err(corrupt("parallel land: a worker thread panicked"));
+            }
+            // Overlap: frame the next window while this one appends.
+            let mut next_inflight = None;
+            if done_end < total_chunks {
+                let nend = (done_end + LAND_PAR_WINDOW_CHUNKS).min(total_chunks);
+                next_inflight = Some(spawn(done_end, nend));
+                done_end = nend;
+            }
+            outcomes.sort_unstable_by_key(|o| o.id);
+            store.mem_append_framed(&mut seen, outcomes.iter().flat_map(|out| {
+                let base = out.id as usize * LAND_CHUNK_RECS;
+                out.items.iter().enumerate().filter_map(move |(i, item)| {
+                    let LandSlotOut::Framed { off, len } = *item else {
+                        return None;
+                    };
+                    let hash = deferred.index[base + i].hash;
+                    Some((hash, &out.buf[off as usize..(off + len) as usize]))
+                })
+            }))?;
+            match next_inflight {
+                Some(handles) => inflight = handles,
+                None => return Ok(()),
+            }
+        }
+    })
 }
 
 /// Lift (branch, root) out of the tail's AVFSST01 blob. The blob is
@@ -3456,5 +3626,154 @@ mod p88_capture_bench {
             std::hint::black_box(&slots);
             println!("pool width {width}: {ms:.1} ms ({per:.2} us/miss)");
         }
+    }
+}
+
+#[cfg(test)]
+mod p108_parallel_land_tests {
+    //! p108: the parallel land replay must land byte-identical mem.pack and
+    //! meta.log bytes to the serial replay — the appended record sequence
+    //! (first-occurrence order over the arena index), the deterministic
+    //! framing, and the dedup authority are all unchanged; only who frames
+    //! (workers) and when (windowed rounds) differs. These tests build one
+    //! arena mixing every slot shape — plaintext, pre-encoded, spilled,
+    //! intra-arena duplicates, already-in-store — and compare whole files.
+    use super::*;
+
+    fn chunk_body(fill: u8, i: usize) -> Vec<u8> {
+        let mut b = PAGE_SIZE.to_le_bytes().to_vec();
+        let mut page = vec![fill; PAGE_SIZE as usize];
+        page[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        page[8..16].copy_from_slice(&(i as u64).rotate_left(17).to_le_bytes());
+        b.extend_from_slice(&page);
+        b
+    }
+
+    fn p108_seed(dir: &std::path::Path) -> MemStore {
+        std::fs::write(dir.join("version"), b"2\n").expect("seed version");
+        MemStore::open(dir).expect("MemStore::open")
+    }
+
+    /// One arena with every shape; returns (arena, pre-landed body) — the
+    /// pre-landed record is written to the store BEFORE the replay, so both
+    /// paths meet it as a dedup HIT.
+    fn build_arena(unique: usize, store: &mut MemStore) -> DeferredArena {
+        let mut arena = DeferredArena::default();
+        for i in 0..unique {
+            let body = chunk_body((i % 250 + 1) as u8, i);
+            let h = object_hash(CHUNK_TAG, &body);
+            if i % 3 == 0 {
+                // pre-encoded arm: the compressed-store capture's shape
+                let rec = crate::pack_store::encode_data_record(CHUNK_TAG, &body).unwrap();
+                arena.push(h, Some(&rec), None);
+            } else {
+                arena.push(h, None, Some(&body));
+            }
+            if i % 7 == 0 {
+                // intra-arena duplicate: first occurrence lands, this skips
+                arena.push(h, None, Some(&body));
+            }
+        }
+        // A hash already in the store: a capture→land-window sibling's
+        // append, replayed here as a dedup HIT.
+        let prior = chunk_body(251, usize::MAX);
+        store.write_record(CHUNK_TAG, &prior).unwrap();
+        store.commit().unwrap();
+        arena.push(object_hash(CHUNK_TAG, &prior), None, Some(&prior));
+        // Two spilled slots (the arena overflow arm).
+        for j in 0..2usize {
+            let body = chunk_body(252, usize::MAX - 1 - j);
+            let h = object_hash(CHUNK_TAG, &body);
+            let off = arena.spill.len() as u64;
+            arena.spill.push(body.clone());
+            arena.index.push(DeferredSlot {
+                hash: h,
+                off,
+                len: body.len() as u32,
+                pre_encoded: false,
+                spilled: true,
+            });
+        }
+        arena
+    }
+
+    /// Land one arena into one store via the given replay, then the
+    /// capture-skipped zero prime + commit (DeferredSplit::land's tail).
+    fn land_with(
+        store: &mut MemStore,
+        arena: &DeferredArena,
+        replay: fn(&mut MemStore, &DeferredArena) -> Result<()>,
+    ) {
+        let _epoch = store.begin_append_epoch().unwrap();
+        replay(store, arena).unwrap();
+        store.write_record(CHUNK_TAG, &zero_chunk_body()).unwrap();
+        store.commit().unwrap();
+    }
+
+    fn assert_stores_identical(a: &std::path::Path, b: &std::path::Path) {
+        for f in ["mem.pack", "meta.log"] {
+            let ba = std::fs::read(a.join(f)).unwrap();
+            let bb = std::fs::read(b.join(f)).unwrap();
+            assert_eq!(ba.len(), bb.len(), "{f} length");
+            assert_eq!(ba, bb, "{f} bytes differ between serial and parallel land");
+        }
+    }
+
+    #[test]
+    fn p108_parallel_land_matches_serial_byte_for_byte() {
+        let unique = 2400; // past LAND_PAR_MIN_RECS, the 256-record batch
+        // flush boundary, and the 64-slot chunk boundary
+        let ta = tempfile::tempdir().unwrap();
+        let mut serial_store = p108_seed(ta.path());
+        let arena = build_arena(unique, &mut serial_store);
+        assert!(arena.index.len() >= LAND_PAR_MIN_RECS);
+        // Clone the pre-land state for the other stores.
+        let pre_len = serial_store.mem_len();
+
+        let tb = tempfile::tempdir().unwrap();
+        let mut par4 = p108_seed(tb.path());
+        let _arena2 = build_arena(unique, &mut par4); // same deterministic bodies
+        assert_eq!(par4.mem_len(), pre_len, "identical pre-land stores");
+
+        land_with(&mut serial_store, &arena, replay_deferred_serial);
+        land_with(&mut par4, &arena, |m, a| {
+            replay_deferred_par(m, a, 4)
+        });
+        assert_stores_identical(ta.path(), tb.path());
+
+        // A wider pool (reorder coverage) and the env-dispatched default.
+        let tc = tempfile::tempdir().unwrap();
+        let mut par8 = p108_seed(tc.path());
+        let _ = build_arena(unique, &mut par8);
+        land_with(&mut par8, &arena, |m, a| {
+            replay_deferred_par(m, a, 8)
+        });
+        assert_stores_identical(ta.path(), tc.path());
+
+        let td = tempfile::tempdir().unwrap();
+        let mut dispatched = p108_seed(td.path());
+        let _ = build_arena(unique, &mut dispatched);
+        land_with(&mut dispatched, &arena, replay_deferred);
+        assert_stores_identical(ta.path(), td.path());
+    }
+
+    #[test]
+    fn p108_parallel_land_across_windows() {
+        // Past LAND_PAR_WINDOW_CHUNKS (128 chunks = 8192 records): the
+        // windowed join/append rounds must still produce identical bytes.
+        let unique = 8300;
+        let ta = tempfile::tempdir().unwrap();
+        let mut serial_store = p108_seed(ta.path());
+        let arena = build_arena(unique, &mut serial_store);
+        let total_chunks = arena.index.len().div_ceil(LAND_CHUNK_RECS);
+        assert!(total_chunks > LAND_PAR_WINDOW_CHUNKS);
+
+        let tb = tempfile::tempdir().unwrap();
+        let mut par = p108_seed(tb.path());
+        let _ = build_arena(unique, &mut par);
+
+        land_with(&mut serial_store, &arena, replay_deferred_serial);
+        land_with(&mut par, &arena, |m, a| replay_deferred_par(m, a, 4));
+        assert_stores_identical(ta.path(), tb.path());
     }
 }

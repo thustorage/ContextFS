@@ -50,7 +50,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
@@ -405,6 +405,18 @@ pub fn inject_register_uffd(pid: i32, vmas: &[Vma]) -> Result<i32> {
 /// the fault path (the split-mutex follow-up — see FetchingChunks).
 pub trait ChunkSource {
     fn chunk(&self, h: &Hash) -> Result<Vec<u8>>;
+    /// p114: fill `buf` with the chunk's PAGE bytes (the 4096 B after the
+    /// 8 B length prefix) — the serve loop's direct-fill form, skipping the
+    /// per-page body Vec + copy. The default rides chunk(); LocalChunks
+    /// preads straight into `buf`. `buf.len()` IS the page-size contract.
+    fn page_into(&self, h: &Hash, buf: &mut [u8]) -> Result<()> {
+        let v = self.chunk(h)?;
+        if v.len() != 8 + buf.len() {
+            return Err(err(format!("chunk {h}: stored length is not one page")));
+        }
+        buf.copy_from_slice(&v[8..]);
+        Ok(())
+    }
     /// A local-only warm read: the record body when the store already
     /// holds it, Ok(None) when it doesn't — never fetches. prefetch_hints'
     /// Phase-11 per-slot fallback rides this so the walk stays near-no-op
@@ -450,27 +462,34 @@ pub fn shared_chunks<C: ChunkSource + Send + Sync + 'static>(c: C) -> SharedChun
     Arc::new(c)
 }
 
-/// Local store only — the Phase 9b behavior bit-for-bit. The store rides
-/// a mutex so the handle is Sync (ChunkSource is `&self`-only).
+/// Local store only — the Phase 9b behavior bit-for-bit. p114: the store
+/// rides a RwLock, not a Mutex — every read path (fill, prefetch,
+/// prefault, clawback) is `&self` on MemStore (pread + the tiered index's
+/// own locking), so they run concurrently; only the exit-time thint write
+/// takes the write side (the one-MemStore-writer rule).
 pub struct LocalChunks {
-    store: Mutex<MemStore>,
+    store: RwLock<MemStore>,
 }
 
 impl LocalChunks {
     pub fn new(store: MemStore) -> Self {
         Self {
-            store: Mutex::new(store),
+            store: RwLock::new(store),
         }
     }
 }
 
 impl ChunkSource for LocalChunks {
     fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
-        self.store.lock().unwrap().read_record(CHUNK_TAG, h)
+        self.store.read().unwrap().read_record(CHUNK_TAG, h)
+    }
+
+    fn page_into(&self, h: &Hash, buf: &mut [u8]) -> Result<()> {
+        self.store.read().unwrap().read_page_into(CHUNK_TAG, h, buf)
     }
 
     fn resolve_local(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
-        let g = self.store.lock().unwrap();
+        let g = self.store.read().unwrap();
         if g.contains(h) {
             return g.read_record(CHUNK_TAG, h).map(Some);
         }
@@ -478,7 +497,7 @@ impl ChunkSource for LocalChunks {
     }
 
     fn store_mut(&self) -> StoreMut<'_> {
-        StoreMut::Local(self.store.lock().unwrap())
+        StoreMut::Local(self.store.write().unwrap())
     }
 }
 
@@ -992,8 +1011,9 @@ impl<S: RangeSource> ChunkSource for FetchingChunks<S> {
 /// one-writer rule is unchanged; the fetching arm holds the resolver's
 /// state lock for the guard's lifetime).
 pub enum StoreMut<'a> {
-    /// LocalChunks: a guard on the store's own mutex.
-    Local(std::sync::MutexGuard<'a, MemStore>),
+    /// LocalChunks: the write side of the store's RwLock (p114; reads are
+    /// shared — fill/prefetch/prefault/clawback no longer serialize).
+    Local(std::sync::RwLockWriteGuard<'a, MemStore>),
     /// FetchingChunks: a guard on the resolver's state lock.
     Fetching(std::sync::MutexGuard<'a, FetchState>),
 }
@@ -1352,13 +1372,12 @@ pub fn serve_loop_ext(
                     t.mark(*bi, s);
                 }
             }
-            let mut payload = Vec::with_capacity(run * PAGE_SIZE as usize);
-            for h in &blk.page_hashes[slot..slot + run] {
-                let chunk = chunks.chunk(h)?;
-                if chunk.len() != 8 + PAGE_SIZE as usize {
-                    return Err(err(format!("chunk {h}: stored length is not one page")));
-                }
-                payload.extend_from_slice(&chunk[8..]);
+            let mut payload = vec![0u8; run * PAGE_SIZE as usize];
+            for (i, h) in blk.page_hashes[slot..slot + run].iter().enumerate() {
+                // p114: the page bytes land directly in the payload slice —
+                // no per-page body Vec, no extra copy.
+                chunks
+                    .page_into(h, &mut payload[i * PAGE_SIZE as usize..(i + 1) * PAGE_SIZE as usize])?;
             }
             // uffdio_copy { dst, src, len, mode: 0, copy: 0 }
             let mut req = [0u8; 40];

@@ -553,23 +553,18 @@ fn fill_granule(
 ) -> Result<Option<(u64, u64)>> {
     let zero = zero_chunk_hash();
     let len = fill.pages * PAGE_SIZE;
-    let mut payload = Vec::with_capacity(len as usize);
-    for s in fill.slot..fill.slot + fill.pages {
+    // p114: page bytes land directly in the payload slices — no per-page
+    // body Vec, no extra copy.
+    let mut payload = vec![0u8; len as usize];
+    for (i, s) in (fill.slot..fill.slot + fill.pages).enumerate() {
         let Some(h) = fc_slot_hash(m, s) else {
             return Err(err(format!("granule slot {s} past the manifest")));
         };
-        if *h == zero {
-            payload.resize(payload.len() + PAGE_SIZE as usize, 0);
-        } else {
-            let body = chunks.chunk(h)?;
-            if body.len() != 8 + PAGE_SIZE as usize
-                || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
-            {
-                return Err(err(format!(
-                    "chunk {h}: stored length is not one page"
-                )));
-            }
-            payload.extend_from_slice(&body[8..]);
+        if *h != zero {
+            chunks.page_into(
+                h,
+                &mut payload[i * PAGE_SIZE as usize..(i + 1) * PAGE_SIZE as usize],
+            )?;
         }
     }
     let mut req = UffdioCopy {
@@ -633,20 +628,17 @@ fn fill_extent(
             .map_err(|e| err(format!("UFFDIO_ZEROPAGE {addr:#x}: {e}")))?
         }
         FillExtent::Copy { slot, .. } => {
-            let mut payload = Vec::with_capacity(pages as usize * PAGE_SIZE as usize);
-            for s in *slot..*slot + pages {
+            // p114: page bytes land directly in the payload slices — no
+            // per-page body Vec, no extra copy.
+            let mut payload = vec![0u8; pages as usize * PAGE_SIZE as usize];
+            for (i, s) in (*slot..*slot + pages).enumerate() {
                 let Some(h) = fc_slot_hash(m, s) else {
                     return Err(err(format!("extent slot {s} past the manifest")));
                 };
-                let body = chunks.chunk(h)?;
-                if body.len() != 8 + PAGE_SIZE as usize
-                    || u64::from_le_bytes(body[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
-                {
-                    return Err(err(format!(
-                        "chunk {h}: stored length is not one page"
-                    )));
-                }
-                payload.extend_from_slice(&body[8..]);
+                chunks.page_into(
+                    h,
+                    &mut payload[i * PAGE_SIZE as usize..(i + 1) * PAGE_SIZE as usize],
+                )?;
             }
             let mut req = UffdioCopy {
                 dst: addr,

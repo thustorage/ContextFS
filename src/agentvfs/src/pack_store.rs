@@ -3914,6 +3914,58 @@ impl MemStore {
         read_object_from(&self.mem, &entry, tag, hash)
     }
 
+    /// p114: read the page bytes of a chunk record straight into `buf`
+    /// (4096 B), skipping the body-Vec alloc + copy the generic path pays
+    /// (the serve loop's per-page chain). Plaintext record: one pread at
+    /// the page offset (the 8 B length prefix is checked via the length
+    /// fields, not re-read — record integrity was established at scan/
+    /// adopt time). c-record: ranged-decode into `buf`, skipping the
+    /// prefix in plaintext space.
+    pub(crate) fn read_page_into(&self, tag: &[u8], hash: &Hash, buf: &mut [u8]) -> Result<()> {
+        let entry = match self.index.get(hash) {
+            Some(e) => e,
+            None => {
+                return Err(CasError::Missing(format!(
+                    "mem record missing: {}",
+                    hash_to_hex(hash)
+                )))
+            }
+        };
+        let (payload_len, stored_tag) = read_record_header(&self.mem, &entry)?;
+        let body_off = entry.offset + 9 + stored_tag.len() as u64;
+        let body_len = payload_len - 1 - stored_tag.len() as u64;
+        if stored_tag == tag {
+            if body_len != 8 + buf.len() as u64 {
+                return Err(CasError::Corrupt(format!(
+                    "chunk {}: stored length is not one page",
+                    hash_to_hex(hash)
+                )));
+            }
+            self.mem
+                .read_exact_at(buf, body_off + 8)
+                .map_err(CasError::Io)?;
+            return Ok(());
+        }
+        if crate::compress::plain_tag(&stored_tag) == Some(tag) {
+            let mut cbody = vec![0u8; body_len as usize];
+            self.mem
+                .read_exact_at(&mut cbody, body_off)
+                .map_err(CasError::Io)?;
+            let plain_len = crate::compress::decode_range(&cbody, 8, buf)?;
+            if plain_len != 8 + buf.len() as u64 {
+                return Err(CasError::Corrupt(format!(
+                    "chunk {}: decoded length is not one page",
+                    hash_to_hex(hash)
+                )));
+            }
+            return Ok(());
+        }
+        Err(CasError::Corrupt(format!(
+            "read object {}: invalid type tag",
+            hash_to_hex(hash)
+        )))
+    }
+
     /// The record's VERBATIM stored bytes (mem.pack `[offset,
     /// offset+record_len)` — framing, tag, and encoding exactly as
     /// appended, a c-record included). Phase 20's artifact-v2 export ships
@@ -4913,5 +4965,46 @@ mod tests {
             assert_eq!(index.get(&test_hash(i)).map(|e| e.offset), Some(test_entry(i).offset));
         }
     }
-}
 
+    /// p114: read_page_into lands exactly the page bytes (no length prefix)
+    /// on both record encodings — plaintext and the compressed store's
+    /// c-record — and rejects a wrong-sized buffer.
+    #[test]
+    fn read_page_into_plaintext_and_compressed() {
+        // plaintext store ("2\n")
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+        let mut mem = MemStore::open(dir.path()).unwrap();
+        let page: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut body = 4096u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&page);
+        let h = mem.write_record(b"chunk", &body).unwrap();
+        mem.commit().unwrap();
+        let mut buf = vec![0u8; 4096];
+        mem.read_page_into(b"chunk", &h, &mut buf).unwrap();
+        assert_eq!(buf, page, "plaintext page bytes land directly");
+        let mut short = vec![0u8; 2048];
+        assert!(mem.read_page_into(b"chunk", &h, &mut short).is_err(), "wrong-sized buffer rejected");
+        assert!(matches!(
+            mem.read_page_into(b"chunk", &test_hash(999), &mut buf),
+            Err(CasError::Missing(_))
+        ));
+
+        // compressed store ("3\n"): a compressible page rides a c-record.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(dir2.path().join("version"), b"3\n").unwrap();
+        let mut mem2 = MemStore::open(dir2.path()).unwrap();
+        let page2 = vec![7u8; 4096];
+        let mut body2 = 4096u64.to_le_bytes().to_vec();
+        body2.extend_from_slice(&page2);
+        let h2 = mem2.write_record(b"chunk", &body2).unwrap();
+        mem2.commit().unwrap();
+        // (sanity: it really is a c-record on disk)
+        let raw = mem2.read_record_raw(&h2).unwrap();
+        let tag_len = raw[8] as usize;
+        assert!(crate::compress::plain_tag(&raw[9..9 + tag_len]) == Some(b"chunk".as_slice()));
+        let mut buf2 = vec![0u8; 4096];
+        mem2.read_page_into(b"chunk", &h2, &mut buf2).unwrap();
+        assert_eq!(buf2, page2, "c-record page decodes into the buffer");
+    }
+}

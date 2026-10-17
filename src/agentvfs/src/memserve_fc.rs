@@ -70,10 +70,33 @@
 //! a manifest. `--manifest` up front keeps the Phase 9d behavior bit-for-bit
 //! (no assign listener). Spec:
 //! docs/superpowers/specs/2026-08-04-agentvfs-phase12-fork-window-design.md
+//!
+//! p116: per-stream serve threads. The coordinator (the caller's thread)
+//! keeps ONE poll loop for the two handshake listeners, the pending
+//! handshakes, and the established streams' handshake conns (HUP/ERR
+//! liveness only); a completed handshake now spawns that stream's WORKER
+//! thread, which owns the uffd and drains it exactly like the serial inner
+//! loop did — the firecracker and backend fills proceed in parallel
+//! instead of serializing behind one loop. Per-uffd ownership keeps the
+//! load-bearing invariants intact: every ioctl for a uffd — the
+//! fill_extent/fill_granule AND its wake_range pair — runs on that uffd's
+//! one worker, so the Gate 12 EEXIST cross-wake discipline above is
+//! unchanged even with the two workers racing on the shared memfd. A
+//! worker's fatal fault (outside every region, past the manifest, a
+//! chunk-source error) still kills the whole serve: the worker reports the
+//! error to the coordinator, which stops the other workers (an in-flight
+//! fill finishes, nothing new is dispatched) and returns the FIRST error —
+//! the threaded equivalent of the serial loop's immediate Err, which left
+//! the other stream dead-on-arrival anyway (the serve process exits).
+//! `AGENTVFS_FC_SERVE_THREADS=0` forces the serial loop (serve_fc_serial —
+//! the p114-and-before body, kept bit-identical for A/B and the
+//! exact-fault-count tests); the default is the threaded path.
 
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
@@ -778,8 +801,11 @@ pub struct FcServeOpts {
 /// The FC prefault worker: build the (guest address, chunk hash) worklist
 /// from the hinted (block, bitmap) pairs — slots map through the firecracker
 /// stream's regions (the same cumulative arithmetic resolve_fault uses) —
-/// then push it through a dup of that stream's uffd. Runs its course and
-/// exits; the fault path stays the correctness owner throughout.
+/// then push it through a dup of that stream's uffd. Ownership is explicit
+/// under the p116 per-stream workers: the stream's serve worker owns the
+/// ORIGINAL uffd fd, this thread owns the dup and closes it when its walk
+/// ends (the close below). Runs its course and exits; the fault path stays
+/// the correctness owner throughout.
 fn fc_prefault(
     uffd: RawFd,
     regions: &[RegionMapping],
@@ -855,11 +881,13 @@ fn fc_prefault(
     unsafe { libc::close(uffd) };
 }
 
-/// Serve both uffds in one poll loop until every established stream is
-/// dead or `max_faults` faults were served (the test bound; None = run
-/// until teardown). `manifest` must be the FC form (load_fc_manifest).
-/// The original one-page-per-fault form; `serve_fc_full` adds the Phase 11
-/// knobs.
+/// Serve both uffds until every established stream is dead or `max_faults`
+/// faults were served (the test bound; None = run until teardown).
+/// `manifest` must be the FC form (load_fc_manifest). The original
+/// one-page-per-fault form; `serve_fc_full` adds the Phase 11 knobs. Since
+/// p116 this is the THREADED serve (per-stream workers — the module doc);
+/// `AGENTVFS_FC_SERVE_THREADS=0` at the CLI dispatch, or a direct call to
+/// `serve_fc_serial`, runs the serial loop instead.
 pub fn serve_fc(
     manifest: &Manifest,
     sock: &Path,
@@ -880,7 +908,9 @@ pub fn serve_fc(
 }
 
 /// `serve_fc` with the Phase 11 knobs: readahead extents (Design item 5)
-/// and the touched-set recorder / prefault (Design item 4).
+/// and the touched-set recorder / prefault (Design item 4). The p116
+/// threaded path since the knobs' plumbing is mode-independent — the
+/// knobs are handed to each stream's worker untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_fc_full(
     manifest: &Manifest,
@@ -969,13 +999,19 @@ pub fn accept_pending(listener: &UnixListener) -> bool {
     unsafe { libc::poll(&mut pfd, 1, 0) > 0 && pfd.revents & libc::POLLIN != 0 }
 }
 
-/// The serve loop on already-bound listeners (bind_fc_listeners — they must
-/// be nonblocking; the accept arm tolerates WouldBlock either way). Split
-/// from serve_fc_full for the Phase 12 deferred arm, which binds long
-/// before its manifest exists and reaches this point only after the assign
-/// resolves.
+/// The SERIAL serve loop on already-bound listeners (bind_fc_listeners —
+/// they must be nonblocking; the accept arm tolerates WouldBlock either
+/// way): the p114-and-before single-poll-loop body, kept bit-identical as
+/// the threaded serve's reference — for A/B and for the tests that pin
+/// exact fault counts against `max_faults` (the threaded bound is
+/// best-effort; in-flight fills may carry the total past it). The CLI
+/// reaches this via AGENTVFS_FC_SERVE_THREADS=0 at its dispatch
+/// (fc_serve_serial); the default path is the p116 threaded
+/// serve_fc_listeners below. Split from serve_fc_full for the Phase 12
+/// deferred arm, which binds long before its manifest exists and reaches
+/// this point only after the assign resolves.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_fc_listeners(
+pub fn serve_fc_serial(
     manifest: &Manifest,
     front_listener: UnixListener,
     back_listener: UnixListener,
@@ -1112,7 +1148,10 @@ pub fn serve_fc_listeners(
                     // Phase 11 prefault: the handshake is the FC serve's
                     // ready signal — registration just went live, so the
                     // hinted slots can be pushed into guest RAM through a
-                    // dup of this uffd. Firecracker-side only (its VMAs are
+                    // dup of this uffd (the dup moves to the prefault
+                    // thread and is its own to close; the original fd
+                    // stays with this stream — its serve worker under the
+                    // p116 threading). Firecracker-side only (its VMAs are
                     // the guest vCPUs' view).
                     if pending.role == ROLE_FIRECRACKER && !prefault_spawned {
                         if let Some(hinted) = &opts.prefault {
@@ -1285,6 +1324,641 @@ pub fn serve_fc_listeners(
 
     let mut stats = FcServeStats::default();
     for s in done.into_iter().chain(streams.into_iter().map(Stream::end)) {
+        stats.faults += s.faults;
+        stats.pages_served += s.pages_served;
+        stats.bytes_served += s.bytes_served;
+        stats.extents_served += s.extents_served;
+        stats.streams.push(s);
+    }
+    log(&format!(
+        "done faults={} pages={} bytes={}",
+        stats.faults, stats.pages_served, stats.bytes_served
+    ));
+    Ok(stats)
+}
+
+// -- p116: per-stream serve threads ----------------------------------------------
+//
+// The threaded serve. The coordinator (the caller's thread) polls the two
+// handshake listeners, the pending handshakes, and the established streams'
+// conns (HUP/ERR only — the protocol has no inbound bytes) plus the
+// workers' completion channel; each completed handshake spawns one
+// StreamWorker that owns that stream's uffd and runs serve_fc_serial's
+// inner drain verbatim. The structures here exist to carry the serial
+// loop's guarantees across the two workers:
+//
+// - Per-uffd ownership: every ioctl for a uffd happens on that uffd's one
+//   worker — fill_extent/fill_granule AND the wake_range pair — so the
+//   Gate 12 EEXIST cross-wake discipline documented on wake_range is
+//   untouched by the workers racing (the serial loop already interleaved
+//   fills on both uffds; the threads only change which thread runs which
+//   uffd's ioctls, never mixing them).
+// - Exit signaling rides an Arc<AtomicBool> plus a bounded poll timeout
+//   rather than an eventfd: the flag doubles as the bound/fatal broadcast
+//   (the coordinator sets every worker's flag at once), and the timeout
+//   bounds the shutdown latency at WORKER_POLL_MS without a second fd to
+//   create, poll, and close on every path. An exiting stream is dead
+//   anyway — the latency is irrelevant.
+// - Fault accounting: the `--count`/max_faults bound counter is SHARED
+//   (Arc<AtomicU64>), fetch_add(1) per dispatched fault; a worker that
+//   observes the bound stops dispatching. Best-effort exactly like the
+//   serial loop's drain (a queued burst can carry the total past the
+//   bound there too) — no test may assert exact totals against the
+//   threaded mode WITH a bound set; the exact-count tests pin
+//   serve_fc_serial.
+// - Termination: the serve ends when at least one stream was established
+//   and every worker has reported (the serial "every established stream
+//   is dead" rule). A dead conn ends only ITS stream: the coordinator
+//   sees the conn HUP and sets that worker's flag; a uffd EOF/HUP is seen
+//   by the worker itself. Either way the worker reports its final stats
+//   (WorkerDone) and the coordinator merges them — the serial break's
+//   Stream::end() chain, reaped over the channel.
+// - Errors: a worker fatal (fault outside every region / past the
+//   manifest, chunk-source failure — never fabricate) rides
+//   WorkerDone.error; the FIRST error wins, the coordinator stops every
+//   worker, and the serve returns Err. The threaded equivalent of the
+//   serial loop's immediate Err: the other stream is stopped cleanly (its
+//   uffd closes on the worker's exit, so a queued fault falls through to
+//   the kernel's unregistered path instead of wedging) instead of being
+//   left dead-on-arrival behind a dying process.
+// - Logging: worker-side lines (EOF, ignored events) go to stderr as
+//   `memsnap serve: ...` — the fc_prefault/prefetch workers' convention,
+//   since the `log` closure is not Send. Coordinator-side events stay on
+//   the closure: handshakes, per-stream end lines with the final stats,
+//   and the final `done faults=...` line (harness log scraping).
+
+/// AGENTVFS_FC_SERVE_THREADS=0 forces serve_fc_serial (the p114-and-before
+/// single loop); unset or any other value runs the p116 per-stream worker
+/// threads. Checked where the CLI's serve entry dispatches
+/// (fc_serve_cmd's eager and deferred arms).
+pub fn fc_serve_serial() -> bool {
+    matches!(std::env::var("AGENTVFS_FC_SERVE_THREADS").as_deref(), Ok("0"))
+}
+
+/// Worker/coordinator poll timeout in ms. Neither side needs it for DATA —
+/// the worker's uffd and the coordinator's sockets all interrupt poll — it
+/// is the EXIT-SIGNAL and COMPLETION wake: a worker parked in poll
+/// re-checks its stop flag at most this long after the coordinator sets
+/// it, and the coordinator reaps the workers' channel (which has no fd)
+/// on the same cadence.
+const WORKER_POLL_MS: i32 = 100;
+
+/// The worker's owning uffd handle: closed on drop, on EVERY path — the
+/// serial Stream::drop discipline (a fatal error must not leak the
+/// registration, or a fault already queued against it wedges forever).
+struct OwnedUffd(RawFd);
+
+impl Drop for OwnedUffd {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// One worker's terminal report: the stream's final stats plus a fatal
+/// error when the stream died of one. Exactly one report per worker, on
+/// every path (run() also converts a panic into one — the coordinator must
+/// never wait on a worker that can never report).
+struct WorkerDone {
+    id: usize,
+    role: &'static str,
+    stats: StreamStats,
+    error: Option<CasError>,
+}
+
+/// One established stream's serve worker (p116). Owns the uffd and drains
+/// it exactly like serve_fc_serial's inner loop — resolve → touched
+/// marking → fill_extent/fill_granule → LOCAL stats — with the shared
+/// bound counter checked per dispatched fault and the coordinator's stop
+/// flag checked between messages. Stats merge into the aggregate only at
+/// the worker's WorkerDone (same numbers the serial Stream carried).
+struct StreamWorker {
+    id: usize,
+    role: &'static str,
+    uffd: OwnedUffd,
+    regions: Vec<RegionMapping>,
+    /// Read-only after load: Arc-shared with the coordinator and the
+    /// prefault thread instead of cloned per worker.
+    manifest: Arc<Manifest>,
+    chunks: SharedChunks,
+    touched: Option<Arc<Mutex<TouchedSet>>>,
+    /// The fill-extent cap (FcServeOpts::readahead) for this stream's
+    /// resolve_fault_extent.
+    readahead: usize,
+    /// The fault bound (max_faults) + its SHARED counter: fetch_add(1) per
+    /// dispatched fault; a fetch_add returning >= the bound stops this
+    /// worker (the coordinator polls the same counter to stop the rest).
+    /// Best-effort past the bound by in-flight fills, as above.
+    max_faults: Option<u64>,
+    faults: Arc<AtomicU64>,
+    /// The coordinator's exit signal for THIS stream (its conn HUP'd) or
+    /// the global stop (another worker's fatal / the bound reached) — an
+    /// Arc<AtomicBool> + bounded poll, per the section doc. Release stores
+    /// pair with the worker's Acquire loads.
+    stop: Arc<AtomicBool>,
+    tx: Sender<WorkerDone>,
+}
+
+/// The coordinator's side of an established stream: the handshake conn
+/// (liveness signal only — HUP ends the stream via the worker's flag) and
+/// that worker's stop flag. The uffd is NOT here; the worker owns it.
+struct LiveStream {
+    conn: UnixStream,
+    stop: Arc<AtomicBool>,
+}
+
+impl StreamWorker {
+    /// Spawn the worker thread. The uffd moves in (the worker owns the
+    /// original fd; the prefault thread's dup, if any, is independent);
+    /// a spawn failure drops the worker — closing the uffd — and is fatal
+    /// to the serve.
+    fn spawn(self) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name(format!("fc-serve-{}", self.role))
+            .spawn(move || self.run())?;
+        Ok(())
+    }
+
+    /// Thread body: run the drain loop and report exactly once, even
+    /// through a panic (unwinding drops the OwnedUffd first — the fd
+    /// closes before the report is sent).
+    fn run(mut self) {
+        let id = self.id;
+        let role = self.role;
+        let tx = self.tx.clone();
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || self.serve()))
+            .unwrap_or_else(|p| WorkerDone {
+                id,
+                role,
+                stats: StreamStats::default(),
+                error: Some(err(format!("uffd worker panicked: {p:?}"))),
+            });
+        let _ = tx.send(done);
+    }
+
+    fn done(&self, stats: StreamStats, error: Option<CasError>) -> WorkerDone {
+        WorkerDone {
+            id: self.id,
+            role: self.role,
+            stats,
+            error,
+        }
+    }
+
+    /// The drain loop — serve_fc_serial's inner loop, verbatim, with the
+    /// stop flag checked between polls and the shared bound counter
+    /// checked per dispatched fault. Errors are fatal to the whole serve
+    /// (they ride WorkerDone.error; the coordinator stops the rest).
+    fn serve(&mut self) -> WorkerDone {
+        let mut stats = StreamStats {
+            role: self.role,
+            ..Default::default()
+        };
+        loop {
+            // A stopped worker dispatches nothing further: its stream was
+            // ended (conn HUP, another worker's fatal, the fault bound).
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.uffd.0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let n = unsafe { libc::poll(&mut pfd, 1, WORKER_POLL_MS) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return self.done(stats, Some(CasError::Io(e)));
+            }
+            if n == 0 {
+                continue; // timeout: re-check the stop flag
+            }
+            if pfd.revents & libc::POLLIN == 0 {
+                if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    break; // the uffd is done (the serial loop's conn_dead arm)
+                }
+                continue;
+            }
+            // Drain this uffd: one 32-byte uffd_msg per read until
+            // WouldBlock. A short/zero read means the fd is done
+            // (spurious on a uffd; treated as end-of-stream, not fatal).
+            loop {
+                let mut msg = [0u8; UFFD_MSG_LEN];
+                let n = unsafe {
+                    libc::read(
+                        self.uffd.0,
+                        msg.as_mut_ptr() as *mut libc::c_void,
+                        msg.len(),
+                    )
+                };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                    return self.done(stats, Some(CasError::Io(e)));
+                }
+                if n == 0 {
+                    eprintln!("memsnap serve: uffd read returned EOF; ending the stream");
+                    return self.done(stats, None);
+                }
+                if n as usize != UFFD_MSG_LEN {
+                    return self.done(stats, Some(err(format!("uffd short read: {n} bytes"))));
+                }
+                if msg[0] != UFFD_EVENT_PAGEFAULT {
+                    eprintln!("memsnap serve: uffd event {:#x} (ignored)", msg[0]);
+                    continue;
+                }
+                let addr = u64::from_ne_bytes(msg[16..24].try_into().expect("8 bytes"));
+                // Hugetlbfs streams fill whole granules (the handshake's
+                // page_size, carried on the region); the 4 KiB extent path
+                // below is unchanged for anon/shmem guest RAM.
+                let granule = self
+                    .regions
+                    .iter()
+                    .find(|r| addr >= r.base && addr < r.base + r.size)
+                    .map(|r| r.granule)
+                    .unwrap_or(PAGE_SIZE);
+                if granule > PAGE_SIZE {
+                    let fill = match resolve_fault_granule(&self.regions, &self.manifest, addr) {
+                        Ok(f) => f,
+                        Err(e) => return self.done(stats, Some(e)),
+                    };
+                    // p116 fault accounting: the SHARED bound counter (the
+                    // serial loop's total_faults). prev >= max means the
+                    // bound was already reached — stop dispatching; the
+                    // coordinator sees the same counter and ends the serve.
+                    if let Some(max) = self.max_faults {
+                        if self.faults.fetch_add(1, Ordering::Relaxed) >= max {
+                            return self.done(stats, None);
+                        }
+                    }
+                    stats.faults += 1;
+                    crate::census::mm_fault();
+                    // Every slot of the granule is populated now — mark
+                    // them all (zero-hash slots included; fc_prefault
+                    // filters those back out).
+                    if let Some(t) = &self.touched {
+                        let mut t = t.lock().unwrap();
+                        for s in fill.slot..fill.slot + fill.pages {
+                            t.mark_linear(s);
+                        }
+                    }
+                    let __fill_t = crate::census::mm_timer();
+                    let __filled = fill_granule(self.uffd.0, &fill, &self.manifest, &self.chunks);
+                    let __filled = match __filled {
+                        Ok(f) => f,
+                        Err(e) => return self.done(stats, Some(e)),
+                    };
+                    __fill_t.done(
+                        __filled.map(|(p, _)| p).unwrap_or(0),
+                        __filled.map(|(_, b)| b).unwrap_or(0),
+                    );
+                    if let Some((pages, bytes)) = __filled {
+                        stats.pages_served += pages;
+                        stats.bytes_served += bytes;
+                        stats.extents_served += 1;
+                    }
+                    continue;
+                }
+                let fill = match resolve_fault_extent(
+                    &self.regions,
+                    &self.manifest,
+                    addr,
+                    self.readahead,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return self.done(stats, Some(e)),
+                };
+                if let Some(max) = self.max_faults {
+                    if self.faults.fetch_add(1, Ordering::Relaxed) >= max {
+                        return self.done(stats, None);
+                    }
+                }
+                stats.faults += 1;
+                crate::census::mm_fault();
+                // Touched bits land at resolution, before the copy attempt
+                // (an EEXIST skip still counts), for every slot of the
+                // extent — a partial copy's tail pages are populated too,
+                // their faults never fire, so this is their only record.
+                if let (Some(t), FillExtent::Copy { slot, pages, .. }) = (&self.touched, &fill) {
+                    let mut t = t.lock().unwrap();
+                    for s in *slot..*slot + *pages {
+                        t.mark_linear(s);
+                    }
+                }
+                let __fill_t = crate::census::mm_timer();
+                let __filled = fill_extent(self.uffd.0, &fill, &self.manifest, &self.chunks);
+                let __filled = match __filled {
+                    Ok(f) => f,
+                    Err(e) => return self.done(stats, Some(e)),
+                };
+                __fill_t.done(
+                    __filled.map(|(p, _)| p).unwrap_or(0),
+                    __filled.map(|(_, b)| b).unwrap_or(0),
+                );
+                if let Some((pages, bytes)) = __filled {
+                    stats.pages_served += pages;
+                    stats.bytes_served += bytes;
+                    stats.extents_served += 1;
+                }
+            }
+        }
+        self.done(stats, None)
+    }
+}
+
+/// The THREADED serve loop on already-bound listeners (bind_fc_listeners —
+/// they must be nonblocking; the accept arm tolerates WouldBlock either
+/// way). The p116 default path (serve_fc_serial above is the reference):
+/// the coordinator keeps the poll loop for the LISTENERS, the pending
+/// handshakes, and the established streams' conn liveness (HUP/ERR only —
+/// the uffds live in their workers now), plus the workers' completion
+/// channel; each completed handshake spawns that stream's StreamWorker.
+/// Termination mirrors serve_fc_serial exactly: at least one stream
+/// established and every stream ended (a peer that never connected must
+/// not end the serve; a dead peer ends only its own), or the shared fault
+/// bound reached, or the first fatal error — the error wins over the
+/// stats, like the serial Err.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_fc_listeners(
+    manifest: &Manifest,
+    front_listener: UnixListener,
+    back_listener: UnixListener,
+    chunks: SharedChunks,
+    max_faults: Option<u64>,
+    opts: &FcServeOpts,
+    log: &mut dyn FnMut(&str),
+) -> Result<FcServeStats> {
+    crate::census::init("mm");
+    let manifest = Arc::new(manifest.clone());
+    let faults = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = channel::<WorkerDone>();
+    let mut pendings: Vec<Pending> = Vec::new();
+    // One slot per established stream, keyed by worker id (None once its
+    // WorkerDone arrived — ids index the vec, so removals can't shift).
+    let mut streams: Vec<Option<LiveStream>> = Vec::new();
+    let mut done_stats: Vec<StreamStats> = Vec::new();
+    let mut established = 0usize;
+    let mut first_error: Option<CasError> = None;
+    let mut coordinator_error: Option<CasError> = None;
+    let mut bound_hit = false;
+    let mut prefault_spawned = false;
+
+    loop {
+        // Reap worker completions first: their final stats merge here (the
+        // serial break's Stream::end() chain), the slot frees, and a
+        // fatal arms the stop-everything below.
+        while let Ok(done) = rx.try_recv() {
+            let WorkerDone {
+                id,
+                role,
+                stats,
+                error,
+            } = done;
+            streams[id] = None; // the conn's liveness job is over
+            log(&format!(
+                "{} stream ended (faults={} pages={} bytes={})",
+                role, stats.faults, stats.pages_served, stats.bytes_served
+            ));
+            done_stats.push(stats);
+            if error.is_some() && first_error.is_none() {
+                first_error = error;
+            }
+        }
+
+        // The shared bound check — the serial loop's total_faults test,
+        // against the counter the workers fetch_add.
+        if !bound_hit {
+            if let Some(max) = max_faults {
+                if faults.load(Ordering::Relaxed) >= max {
+                    bound_hit = true;
+                }
+            }
+        }
+        // Bound / first error: every live worker stops (an in-flight fill
+        // finishes; nothing new is dispatched). The serve does not return
+        // until each has reported — their final stats merge above, like
+        // the serial break's inline Stream::end().
+        if bound_hit || first_error.is_some() || coordinator_error.is_some() {
+            for s in streams.iter().flatten() {
+                s.stop.store(true, Ordering::Release);
+            }
+        }
+
+        // Exit only when at least one stream was established and every
+        // stream has ended — the serial loop-top rule. A bound/fatal
+        // short-circuits it: pendings die unprocessed, exactly like the
+        // serial break they'd outlive.
+        let live = streams.iter().flatten().count();
+        let failing = bound_hit || first_error.is_some() || coordinator_error.is_some();
+        if live == 0 && (failing || (established > 0 && pendings.is_empty())) {
+            break;
+        }
+
+        // (rebuild the poll set every pass: it is ≤ a handful of fds; the
+        // timeout is the completion/exit-signal wake — see WORKER_POLL_MS)
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        let mut targets: Vec<PollTarget> = Vec::new();
+        for (listener, role) in
+            [(&front_listener, ROLE_FIRECRACKER), (&back_listener, ROLE_BACKEND)]
+        {
+            fds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            targets.push(PollTarget::Listener(role));
+        }
+        for (i, p) in pendings.iter().enumerate() {
+            fds.push(libc::pollfd {
+                fd: p.conn.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            targets.push(PollTarget::Pending(i));
+        }
+        for (i, s) in streams.iter().enumerate() {
+            if let Some(s) = s {
+                fds.push(libc::pollfd {
+                    fd: s.conn.as_raw_fd(),
+                    events: 0, // HUP/ERR only: the protocol has no inbound bytes
+                    revents: 0,
+                });
+                targets.push(PollTarget::StreamConn(i));
+            }
+        }
+
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, WORKER_POLL_MS) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // The serial loop returns Err on the spot; the coordinator
+            // first stops + reaps its workers (their uffds close on exit —
+            // the serial Err path's Stream::drop) via the loop top.
+            coordinator_error = Some(CasError::Io(e));
+            continue;
+        }
+
+        // Collect first, mutate after (indices into pendings/streams).
+        let mut accepts = Vec::new();
+        let mut pending_ready = Vec::new();
+        let mut conn_dead = Vec::new();
+        for (pfd, target) in fds.iter().zip(targets.iter()) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            match target {
+                PollTarget::Listener(role) => accepts.push(*role),
+                PollTarget::Pending(i) => {
+                    if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                        pending_ready.push(*i);
+                    }
+                }
+                PollTarget::StreamConn(i) => {
+                    if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0
+                    {
+                        conn_dead.push(*i);
+                    }
+                }
+                // No StreamUffd here: each uffd is polled by its worker.
+                PollTarget::StreamUffd(_) => {}
+            }
+        }
+
+        for role in accepts {
+            let listener = if role == ROLE_FIRECRACKER {
+                &front_listener
+            } else {
+                &back_listener
+            };
+            match listener.accept() {
+                Ok((conn, _)) => match set_nonblocking(&conn) {
+                    Ok(()) => pendings.push(Pending { role, conn }),
+                    Err(e) => coordinator_error = Some(e),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => coordinator_error = Some(CasError::Io(e)),
+            }
+        }
+
+        // Handshakes, highest index first so removals stay valid.
+        pending_ready.sort_unstable();
+        pending_ready.dedup();
+        for i in pending_ready.into_iter().rev() {
+            let pending = pendings.remove(i);
+            match recv_handshake(&pending.conn) {
+                Ok((regions, uffd)) => {
+                    log(&format!(
+                        "{} handshake: {} region(s), uffd fd {}",
+                        pending.role,
+                        regions.len(),
+                        uffd
+                    ));
+                    // Phase 11 prefault: the handshake is the FC serve's
+                    // ready signal — registration just went live, so the
+                    // hinted slots can be pushed into guest RAM through a
+                    // dup of this uffd (the dup moves to the prefault
+                    // thread and is its own to close; the worker spawned
+                    // below owns the ORIGINAL fd). Firecracker-side only
+                    // (its VMAs are the guest vCPUs' view).
+                    if pending.role == ROLE_FIRECRACKER && !prefault_spawned {
+                        if let Some(hinted) = &opts.prefault {
+                            let dup = unsafe { libc::dup(uffd) };
+                            if dup < 0 {
+                                log(&format!(
+                                    "prefault: dup uffd: {}",
+                                    std::io::Error::last_os_error()
+                                ));
+                            } else {
+                                let pf_regions = regions.clone();
+                                let pf_manifest = Arc::clone(&manifest);
+                                let pf_hinted = hinted.clone();
+                                let pf_chunks = Arc::clone(&chunks);
+                                std::thread::spawn(move || {
+                                    let mut plog = |line: &str| eprintln!("memsnap serve: {line}");
+                                    fc_prefault(
+                                        dup,
+                                        &pf_regions,
+                                        &pf_manifest,
+                                        &pf_hinted,
+                                        &pf_chunks,
+                                        &mut plog,
+                                    );
+                                });
+                                prefault_spawned = true;
+                            }
+                        }
+                    }
+                    let id = streams.len();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    streams.push(Some(LiveStream {
+                        conn: pending.conn,
+                        stop: Arc::clone(&stop),
+                    }));
+                    established += 1;
+                    let worker = StreamWorker {
+                        id,
+                        role: pending.role,
+                        uffd: OwnedUffd(uffd),
+                        regions,
+                        manifest: Arc::clone(&manifest),
+                        chunks: Arc::clone(&chunks),
+                        touched: opts.touched.clone(),
+                        readahead: opts.readahead,
+                        max_faults,
+                        faults: Arc::clone(&faults),
+                        stop,
+                        tx: tx.clone(),
+                    };
+                    if let Err(e) = worker.spawn() {
+                        // The worker (and its uffd) dropped with the spawn
+                        // failure: the registration is gone, the stream is
+                        // dead — a fatal like any other worker error.
+                        streams[id] = None;
+                        log(&format!("{} worker spawn failed: {e}", pending.role));
+                        coordinator_error = Some(CasError::Io(e));
+                    }
+                }
+                Err(CasError::Io(e)) => {
+                    // Any transport failure here is a dead peer (EOF,
+                    // reset): its stream ends, the serve carries on. A
+                    // malformed handshake (bad JSON, no fd) is a protocol
+                    // violation between our own components and stays fatal.
+                    log(&format!(
+                        "{} peer went away before its handshake ({e}; ignored)",
+                        pending.role
+                    ));
+                }
+                Err(e) => {
+                    coordinator_error = Some(e);
+                }
+            }
+        }
+
+        // A dead conn ends only ITS stream: wake that worker; the uffd,
+        // the drain, and the final stats are the worker's to finish.
+        for i in conn_dead {
+            if let Some(s) = &streams[i] {
+                s.stop.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    // A worker or coordinator fatal wins over the stats — the serial Err
+    // path returns none either.
+    if let Some(e) = first_error.or(coordinator_error) {
+        return Err(e);
+    }
+    let mut stats = FcServeStats::default();
+    for s in done_stats {
         stats.faults += s.faults;
         stats.pages_served += s.pages_served;
         stats.bytes_served += s.bytes_served;

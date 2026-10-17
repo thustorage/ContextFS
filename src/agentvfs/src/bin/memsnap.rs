@@ -1141,15 +1141,33 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                     None
                 },
             };
-            let stats = memserve_fc::serve_fc_full(
-                &m,
-                &sock,
-                &backend_sock,
-                std::sync::Arc::clone(&chunks),
-                count,
-                &opts,
-                &mut log,
-            )?;
+            // p116: AGENTVFS_FC_SERVE_THREADS=0 forces the serial serve
+            // loop (the p114-and-before single poll loop) — the A/B and
+            // exact-fault-count escape hatch; the default is the threaded
+            // path (per-stream workers).
+            let stats = if memserve_fc::fc_serve_serial() {
+                let (front_listener, back_listener) =
+                    memserve_fc::bind_fc_listeners(&sock, &backend_sock)?;
+                memserve_fc::serve_fc_serial(
+                    &m,
+                    front_listener,
+                    back_listener,
+                    std::sync::Arc::clone(&chunks),
+                    count,
+                    &opts,
+                    &mut log,
+                )
+            } else {
+                memserve_fc::serve_fc_full(
+                    &m,
+                    &sock,
+                    &backend_sock,
+                    std::sync::Arc::clone(&chunks),
+                    count,
+                    &opts,
+                    &mut log,
+                )
+            }?;
             fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref())
         }
         (None, Some(assign_sock)) => {
@@ -1304,15 +1322,31 @@ fn fc_serve_deferred(
             None
         },
     };
-    let stats = memserve_fc::serve_fc_listeners(
-        &m,
-        front_listener,
-        back_listener,
-        std::sync::Arc::clone(&chunks),
-        count,
-        &opts,
-        log,
-    )?;
+    // p116: the same dispatch as the eager arm — AGENTVFS_FC_SERVE_THREADS=0
+    // forces the serial loop; the default is the threaded path (the
+    // listeners here are already bound, so the serial arm skips straight
+    // to serve_fc_serial).
+    let stats = if memserve_fc::fc_serve_serial() {
+        memserve_fc::serve_fc_serial(
+            &m,
+            front_listener,
+            back_listener,
+            std::sync::Arc::clone(&chunks),
+            count,
+            &opts,
+            log,
+        )
+    } else {
+        memserve_fc::serve_fc_listeners(
+            &m,
+            front_listener,
+            back_listener,
+            std::sync::Arc::clone(&chunks),
+            count,
+            &opts,
+            log,
+        )
+    }?;
     fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref())
 }
 

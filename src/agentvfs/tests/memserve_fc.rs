@@ -16,11 +16,11 @@ use agentvfs::memsnap::{
     encode_manifest, export_artifact, fetch_prefix, zero_chunk_hash, BlockManifest, Manifest,
     RangeSource, MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, PAGE_SIZE,
 };
-use agentvfs::memserve::{shared_chunks, FetchingChunks, LocalChunks, ServeFetchStats};
+use agentvfs::memserve::{shared_chunks, ChunkSource, FetchingChunks, LocalChunks, ServeFetchStats, StoreMut};
 use agentvfs::memserve_fc::{
-    fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake, resolve_fault,
-    resolve_fault_granule, send_handshake, serve_fc, FaultFill, GranuleFill, RegionMapping,
-    ROLE_BACKEND, ROLE_FIRECRACKER,
+    bind_fc_listeners, fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake,
+    resolve_fault, resolve_fault_granule, send_handshake, serve_fc, serve_fc_full, serve_fc_serial,
+    FaultFill, FcServeOpts, GranuleFill, RegionMapping, ROLE_BACKEND, ROLE_FIRECRACKER,
 };
 use agentvfs::pack_store::MemStore;
 
@@ -77,6 +77,68 @@ fn uffd_available() -> bool {
     }
     unsafe { libc::close(fd) };
     ok
+}
+
+// -- p116: both serve paths ------------------------------------------------------
+//
+// Every serve-invoking scenario below runs TWICE — against the threaded
+// default (coordinator + per-stream uffd worker threads) and against
+// serve_fc_serial (the p114-and-before single loop, kept bit-identical).
+// The serial runs pin the exact per-fault behavior; the threaded runs
+// prove the scenarios survive the workers. Assertions are untouched
+// between the modes: each scenario drives its faults sequentially or on
+// disjoint pages, so the threaded bound — best-effort only while fills
+// are in flight — never diverges from the serial totals here. (The
+// kernel-backed p116 tests at the bottom run the THREADED path only:
+// each pins a property the workers introduce.)
+
+/// Which serve loop a scenario runs against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServeMode {
+    /// The p116 default: coordinator + per-stream worker threads.
+    Threads,
+    /// serve_fc_serial: the p114-and-before single-loop reference.
+    Serial,
+}
+
+/// The path-based serve entry (serve_fc vs bind + serve_fc_serial),
+/// dispatched per mode.
+fn run_serve_fc(
+    mode: ServeMode,
+    m: &Manifest,
+    front: &std::path::Path,
+    back: &std::path::Path,
+    chunks: agentvfs::memserve::SharedChunks,
+    max_faults: Option<u64>,
+) -> agentvfs::Result<agentvfs::memserve_fc::FcServeStats> {
+    let mut log = |_: &str| {};
+    match mode {
+        ServeMode::Threads => serve_fc(m, front, back, chunks, max_faults, &mut log),
+        ServeMode::Serial => {
+            let (fl, bl) = bind_fc_listeners(front, back)?;
+            serve_fc_serial(m, fl, bl, chunks, max_faults, &FcServeOpts::default(), &mut log)
+        }
+    }
+}
+
+/// serve_fc_full's shape (the Phase 11 opts), dispatched per mode.
+fn run_serve_fc_full(
+    mode: ServeMode,
+    m: &Manifest,
+    front: &std::path::Path,
+    back: &std::path::Path,
+    chunks: agentvfs::memserve::SharedChunks,
+    max_faults: Option<u64>,
+    opts: &FcServeOpts,
+) -> agentvfs::Result<agentvfs::memserve_fc::FcServeStats> {
+    let mut log = |_: &str| {};
+    match mode {
+        ServeMode::Threads => serve_fc_full(m, front, back, chunks, max_faults, opts, &mut log),
+        ServeMode::Serial => {
+            let (fl, bl) = bind_fc_listeners(front, back)?;
+            serve_fc_serial(m, fl, bl, chunks, max_faults, opts, &mut log)
+        }
+    }
 }
 
 /// Create an uffd and MISSING-register [base, base+len): the exact ioctl
@@ -423,16 +485,14 @@ fn load_fc_manifest_rejects_the_qemu_form() {
 /// a pending conn that vanishes pre-handshake is ignored, a dead
 /// firecracker stream does not end the backend stream, and the loop exits
 /// once every established stream is dead.
-#[test]
-fn dead_peer_ends_only_its_stream() {
+fn dead_peer_scenario(mode: ServeMode) {
     let (dir, _mh, m) = fixture();
     let base = dir.path().join("serve");
     let front = base.with_extension("front");
     let back = base.with_extension("back");
     let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
     let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc(&m, &front, &back, chunks, None, &mut log).expect("serve")
+        run_serve_fc(mode, &m, &front, &back, chunks, None).expect("serve")
     });
     // wait for the listeners
     let (front_path, back_path) = (
@@ -502,6 +562,16 @@ fn dead_peer_ends_only_its_stream() {
     }
 }
 
+#[test]
+fn dead_peer_ends_only_its_stream_threads() {
+    dead_peer_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn dead_peer_ends_only_its_stream_serial() {
+    dead_peer_scenario(ServeMode::Serial);
+}
+
 // -- hermetic end-to-end: two uffds, one memfd -------------------------------------
 
 /// The production shape, hermetically: two MAP_SHARED VMAs of one memfd
@@ -509,8 +579,7 @@ fn dead_peer_ends_only_its_stream() {
 /// with its OWN uffd, both fds handed to one serve_fc. Faults through
 /// either uffd are served from the CAS store; a page populated by one
 /// path is visible through the other without a second fault.
-#[test]
-fn two_uffd_serve_from_store() {
+fn two_uffd_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
@@ -526,8 +595,7 @@ fn two_uffd_serve_from_store() {
     let (fp, bp) = (front_path.clone(), back_path.clone());
     let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
     let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc(&m, &fp, &bp, chunks, None, &mut log).expect("serve")
+        run_serve_fc(mode, &m, &fp, &bp, chunks, None).expect("serve")
     });
     for _ in 0..100 {
         if front_path.exists() && back_path.exists() {
@@ -599,10 +667,21 @@ fn two_uffd_serve_from_store() {
     }
 }
 
-/// `--count` bounds the serve: it exits after that many faults even with
-/// both peers alive.
 #[test]
-fn max_faults_bounds_the_serve() {
+fn two_uffd_serve_from_store_threads() {
+    two_uffd_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn two_uffd_serve_from_store_serial() {
+    two_uffd_scenario(ServeMode::Serial);
+}
+
+/// `--count` bounds the serve: it exits after that many faults even with
+/// both peers alive. Both modes: one stream and one fault event — the
+/// threaded bound's best-effort slack (in-flight fills past the bound)
+/// has nothing to race with here, so the exact totals hold either way.
+fn max_faults_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
@@ -616,8 +695,7 @@ fn max_faults_bounds_the_serve() {
     let (fp, bp) = (front_path.clone(), back_path.clone());
     let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
     let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc(&m, &fp, &bp, chunks, Some(1), &mut log).expect("serve")
+        run_serve_fc(mode, &m, &fp, &bp, chunks, Some(1)).expect("serve")
     });
     for _ in 0..100 {
         if front_path.exists() && back_path.exists() {
@@ -644,6 +722,16 @@ fn max_faults_bounds_the_serve() {
         libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
         libc::close(memfd);
     }
+}
+
+#[test]
+fn max_faults_bounds_the_serve_threads() {
+    max_faults_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn max_faults_bounds_the_serve_serial() {
+    max_faults_scenario(ServeMode::Serial);
 }
 
 // ---------------------------------------------------------------------------
@@ -736,8 +824,9 @@ fn wait_listeners(front: &std::path::Path, back: &std::path::Path) {
 /// the backend-side fault drives the fetch (one fetch path shared by both
 /// streams), the firecracker-side fault then resolves locally, zero slots
 /// never fetch, and a second pre-warm on the adopted store is zero-network.
-#[test]
-fn serve_fc_fetches_on_miss_and_adopts() {
+/// The reads are sequential, so the fetch-call accounting is exact in both
+/// serve modes.
+fn fetch_on_miss_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
@@ -774,8 +863,7 @@ fn serve_fc_fetches_on_miss_and_adopts() {
     let back_path = target.path().join("serve.back");
     let (fp, bp) = (front_path.clone(), back_path.clone());
     let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc(&m, &fp, &bp, chunks, None, &mut log).expect("serve")
+        run_serve_fc(mode, &m, &fp, &bp, chunks, None).expect("serve")
     });
     wait_listeners(&front_path, &back_path);
 
@@ -860,14 +948,23 @@ fn serve_fc_fetches_on_miss_and_adopts() {
     }
 }
 
+#[test]
+fn serve_fc_fetches_on_miss_and_adopts_threads() {
+    fetch_on_miss_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn serve_fc_fetches_on_miss_and_adopts_serial() {
+    fetch_on_miss_scenario(ServeMode::Serial);
+}
+
 /// Torn artifact: the prefix is intact (pre-warm succeeds) but a chunk
 /// record's bytes are flipped — the first fetch's re-hash verification
 /// fails, the serve dies LOUD (the whole serve_fc returns the error, the
 /// exact production death), and nothing is adopted. The blocked fault then
 /// resolves through the kernel's normal shmem path (zero fill) once the
 /// registration is gone — never fabricated snapshot content.
-#[test]
-fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
+fn torn_artifact_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
@@ -907,10 +1004,7 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
     let front_path = target.path().join("serve.front");
     let back_path = target.path().join("serve.back");
     let (fp, bp) = (front_path.clone(), back_path.clone());
-    let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc(&m, &fp, &bp, chunks, None, &mut log)
-    });
+    let serve = std::thread::spawn(move || run_serve_fc(mode, &m, &fp, &bp, chunks, None));
     wait_listeners(&front_path, &back_path);
 
     let (memfd, map_fc, _map_be) = memfd_shared(4);
@@ -948,8 +1042,9 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
         }
     }
 
-    // Release the blocked fault: the serve's stream drop closed its uffd
-    // dup; closing our reference ends the registration, and the pending
+    // Release the blocked fault: the serve closed its uffd copy (the
+    // serial loop's Stream::drop, the threaded worker's OwnedUffd);
+    // closing our reference ends the registration, and the pending
     // shmem fault resolves via the kernel's normal path (zero fill — the
     // 9d-documented unregistered behavior), NOT fabricated content.
     unsafe { libc::close(uffd_fc) };
@@ -963,6 +1058,16 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
     }
 }
 
+#[test]
+fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing_threads() {
+    torn_artifact_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing_serial() {
+    torn_artifact_scenario(ServeMode::Serial);
+}
+
 
 // ---------------------------------------------------------------------------
 // Phase 11: FC fault readahead (Design item 5) and the touched-set / thint
@@ -972,7 +1077,7 @@ fn serve_fc_torn_artifact_dies_loud_and_adopts_nothing() {
 
 use agentvfs::memsnap::load_thint;
 use agentvfs::memserve::{prefetch_hints, write_thint, TouchedSet};
-use agentvfs::memserve_fc::{fc_slot_run, serve_fc_full, FcServeOpts};
+use agentvfs::memserve_fc::fc_slot_run;
 
 /// A 6-page FC fixture: slots [0xAA, 0xBB, zero, zero, 0xCC, 0xDD] —
 /// contiguous non-zero runs for the readahead extents.
@@ -1054,9 +1159,9 @@ fn fc_slot_run_bounds_and_breaks() {
 
 /// FC readahead: a fault fills its whole contiguous non-zero extent in ONE
 /// UFFDIO_COPY, zero runs coalesce into ONE UFFDIO_ZEROPAGE, and every
-/// COPY-served slot lands in the touched-set.
-#[test]
-fn serve_fc_readahead_coalesces_extents_and_zero_runs() {
+/// COPY-served slot lands in the touched-set. The reads are sequential, so
+/// the extent accounting is exact in both serve modes.
+fn readahead_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
@@ -1073,8 +1178,8 @@ fn serve_fc_readahead_coalesces_extents_and_zero_runs() {
     let t_srv = std::sync::Arc::clone(&touched);
     let m_srv = m.clone();
     let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc_full(
+        run_serve_fc_full(
+            mode,
             &m_srv,
             &fp,
             &bp,
@@ -1085,7 +1190,6 @@ fn serve_fc_readahead_coalesces_extents_and_zero_runs() {
                 touched: Some(t_srv),
                 prefault: None,
             },
-            &mut log,
         )
         .expect("serve")
     });
@@ -1140,11 +1244,24 @@ fn serve_fc_readahead_coalesces_extents_and_zero_runs() {
     }
 }
 
+#[test]
+fn serve_fc_readahead_coalesces_extents_and_zero_runs_threads() {
+    readahead_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn serve_fc_readahead_coalesces_extents_and_zero_runs_serial() {
+    readahead_scenario(ServeMode::Serial);
+}
+
 /// The thint record on `--count` termination: the serve returns after the
 /// bounded faults with both peers alive, and the CLI-equivalent write
 /// (write_thint) produces a loadable record with the exact served bits.
-#[test]
-fn serve_fc_thint_record_on_count_termination() {
+/// Both modes: one stream, sequential fault events — the threaded bound's
+/// best-effort slack has nothing to race with, and the touched bits land
+/// at resolution before each fill (workers mark the shared set the same
+/// way the serial loop does).
+fn thint_count_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
@@ -1163,8 +1280,8 @@ fn serve_fc_thint_record_on_count_termination() {
     let t_srv = std::sync::Arc::clone(&touched);
     let m_srv = m.clone();
     let serve = std::thread::spawn(move || {
-        let mut log = |_: &str| {};
-        serve_fc_full(
+        run_serve_fc_full(
+            mode,
             &m_srv,
             &fp,
             &bp,
@@ -1175,7 +1292,6 @@ fn serve_fc_thint_record_on_count_termination() {
                 touched: Some(t_srv),
                 prefault: None,
             },
-            &mut log,
         )
         .expect("serve")
     });
@@ -1220,6 +1336,16 @@ fn serve_fc_thint_record_on_count_termination() {
         libc::munmap(_map_be as *mut libc::c_void, 4 * PAGE);
         libc::close(memfd);
     }
+}
+
+#[test]
+fn serve_fc_thint_record_on_count_termination_threads() {
+    thint_count_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn serve_fc_thint_record_on_count_termination_serial() {
+    thint_count_scenario(ServeMode::Serial);
 }
 
 /// FC prefetch under fetch: a hints walk over a FetchingChunks-backed store
@@ -1382,7 +1508,9 @@ fn assign_round_trip(conn: &mut UnixStream, assign: &serde_json::Value) -> serde
 /// copy extent [2,3] via the backend uffd — so slot 3 never faults.
 /// `wait` (the caller's wait_with_output) runs after the peers drop and
 /// BEFORE the uffds/mappings are released — the in-process tests' cleanup
-/// discipline (the serve's stream drop closed its uffd dup by then).
+/// discipline (the serve side's uffd copy is closed by then: Stream::drop
+/// in the serial loop, the worker's OwnedUffd — or plain process exit —
+/// in the threaded one).
 fn drive_two_uffd(
     front: &std::path::Path,
     back: &std::path::Path,
@@ -1538,16 +1666,32 @@ fn deferred_slot_bad_assign_replies_error_and_exits_nonzero() {
     }
 }
 
+/// A slot Command pinned to the scenario's serve path: the env knob is
+/// what the bin's dispatch reads (AGENTVFS_FC_SERVE_THREADS=0 →
+/// serve_fc_serial). Threads pins the default explicitly, so an ambient
+/// value in the test host's environment can't silently flip a run.
+fn slot_command(mode: ServeMode) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_memsnap"));
+    c.env(
+        "AGENTVFS_FC_SERVE_THREADS",
+        match mode {
+            ServeMode::Threads => "1",
+            ServeMode::Serial => "0",
+        },
+    );
+    c
+}
+
 /// End-to-end deferred slot: bind → one assign line → {"ok":true} → the 9d
 /// two-uffd flow → SERVED/TOUCHED at exit, identical to the eager
-/// --manifest arm's output on an identical store.
-#[test]
-fn deferred_slot_serves_like_the_eager_arm() {
+/// --manifest arm's output on an identical store. Both serve modes: the
+/// two slots of a run pin the same mode so the stdout-parity assertion
+/// compares like against like.
+fn deferred_slot_eager_parity_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
     }
-    let bin = env!("CARGO_BIN_EXE_memsnap");
     // Two identical fixture stores: content addressing makes every record
     // hash (manifest, chunks, the exit thint) equal across the two runs.
     let (dir_def, mh, _m) = fixture();
@@ -1557,7 +1701,7 @@ fn deferred_slot_serves_like_the_eager_arm() {
 
     // The deferred slot: no --manifest; the assign carries it.
     let def = dir_def.path();
-    let mut slot = Command::new(bin)
+    let mut slot = slot_command(mode)
         .args(["serve", "--firecracker"])
         .arg("--assign-sock")
         .arg(def.join("assign.sock"))
@@ -1587,7 +1731,7 @@ fn deferred_slot_serves_like_the_eager_arm() {
 
     // The eager arm on its own identical store.
     let eag = dir_eager.path();
-    let mut eager = Command::new(bin)
+    let mut eager = slot_command(mode)
         .args(["serve", "--firecracker"])
         .arg("--manifest")
         .arg(&mhex)
@@ -1634,21 +1778,29 @@ fn deferred_slot_serves_like_the_eager_arm() {
     assert!(d.iter().any(|l| l.starts_with("TOUCHED ")), "{d:?}");
 }
 
+#[test]
+fn deferred_slot_serves_like_the_eager_arm_threads() {
+    deferred_slot_eager_parity_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn deferred_slot_serves_like_the_eager_arm_serial() {
+    deferred_slot_eager_parity_scenario(ServeMode::Serial);
+}
+
 /// The 9d ordering constraint (the manifest must precede the consumer's
 /// PUT /snapshot/load) is enforced by construction: a handshake that beats
 /// the assign parks in the kernel backlog, is logged, and is processed
 /// after the manifest resolves — its faults then resolve normally.
-#[test]
-fn deferred_slot_serves_a_handshake_that_beat_the_assign() {
+fn deferred_slot_pre_assign_handshake_scenario(mode: ServeMode) {
     if !uffd_available() {
         eprintln!("skip: /dev/userfaultfd not accessible");
         return;
     }
-    let bin = env!("CARGO_BIN_EXE_memsnap");
     let (dir, mh, _m) = fixture();
     let mhex = hash_to_hex(&mh);
     let d = dir.path();
-    let mut slot = Command::new(bin)
+    let mut slot = slot_command(mode)
         .args(["serve", "--firecracker"])
         .arg("--assign-sock")
         .arg(d.join("assign.sock"))
@@ -1718,4 +1870,374 @@ fn deferred_slot_serves_a_handshake_that_beat_the_assign() {
         stderr.contains("firecracker handshake arrived before the assign"),
         "the misordering must be logged: {stderr}"
     );
+}
+
+#[test]
+fn deferred_slot_serves_a_handshake_that_beat_the_assign_threads() {
+    deferred_slot_pre_assign_handshake_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn deferred_slot_serves_a_handshake_that_beat_the_assign_serial() {
+    deferred_slot_pre_assign_handshake_scenario(ServeMode::Serial);
+}
+
+// ---------------------------------------------------------------------------
+// p116: the threaded topology's own kernel-backed tests. THREADED-path
+// only — each pins a property the per-stream worker threads introduce
+// (parallel fill progress, no cross-stream starvation, the Gate 12 EEXIST
+// cross-wake between two workers); the dual-mode scenarios above already
+// cover the shared fault semantics on both paths. Same skip convention as
+// the rest of the file: pass with a note when /dev/userfaultfd is
+// unavailable.
+// ---------------------------------------------------------------------------
+
+/// A store + FC manifest with `n` slots: the first `a` slots are chunk
+/// content `fa`, the rest `fb` (two records total — the manifest
+/// references content, the store dedups the repeated hashes).
+fn two_class_fixture(n: usize, a: usize, fa: u8, fb: u8) -> (tempfile::TempDir, Manifest) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let mut store = MemStore::open(dir.path()).expect("open");
+    let ha = store.write_record(b"chunk", &chunk_body(fa)).expect("chunk a");
+    let hb = store.write_record(b"chunk", &chunk_body(fb)).expect("chunk b");
+    let mut page_hashes = vec![ha; a];
+    page_hashes.resize(n, hb);
+    store.commit().expect("commit");
+    let m = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: (n * PAGE) as u64,
+            page_hashes,
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    };
+    (dir, m)
+}
+
+/// The p116 tests' serve spawn: the threaded default, over a store-backed
+/// fixture (the gate test below inlines its own resolver-only spawn).
+fn spawn_threaded_serve(
+    dir: &tempfile::TempDir,
+    m: &Manifest,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::thread::JoinHandle<agentvfs::memserve_fc::FcServeStats>,
+) {
+    let front_path = dir.path().join("serve.front");
+    let back_path = dir.path().join("serve.back");
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
+    let (m_srv, fp, bp) = (m.clone(), front_path.clone(), back_path.clone());
+    let serve = std::thread::spawn(move || {
+        run_serve_fc(ServeMode::Threads, &m_srv, &fp, &bp, chunks, None).expect("serve")
+    });
+    wait_listeners(&front_path, &back_path);
+    (front_path, back_path, serve)
+}
+
+/// Handshake one stream: the region spans the whole memfd (npages pages).
+fn handshake_stream(
+    sock: &std::path::Path,
+    map: *mut u8,
+    npages: usize,
+    uffd: RawFd,
+) -> UnixStream {
+    let conn = UnixStream::connect(sock).expect("connect");
+    send_handshake(
+        &conn,
+        &[RegionMapping {
+            base: map as u64,
+            size: (npages * PAGE) as u64,
+            offset: 0,
+            granule: PAGE_SIZE,
+        }],
+        uffd,
+    )
+    .expect("handshake");
+    conn
+}
+
+/// parallel-fill correctness (threaded): two uffd streams over one memfd,
+/// faults driven on BOTH streams concurrently (a barrier starts the two
+/// readers together, each faults its own disjoint page set), so the two
+/// workers fill in parallel. Both readers complete with the right bytes
+/// and the per-stream stats sum to the exact totals.
+#[test]
+fn threaded_parallel_fills_complete_on_both_streams() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    const N: usize = 64; // faulting pages per stream
+    let (dir, m) = two_class_fixture(2 * N, N, 0xAA, 0xBB);
+    let (memfd, map_fc, map_be) = memfd_shared(2 * N);
+    let uffd_fc = register_uffd(map_fc as u64, (2 * N * PAGE) as u64);
+    let uffd_be = register_uffd(map_be as u64, (2 * N * PAGE) as u64);
+    let (front_path, back_path, serve) = spawn_threaded_serve(&dir, &m);
+    let fc = handshake_stream(&front_path, map_fc, 2 * N, uffd_fc);
+    let be = handshake_stream(&back_path, map_be, 2 * N, uffd_be);
+
+    // Both readers start together and fault their way through disjoint
+    // page sets — the fc worker and the backend worker fill in parallel.
+    // (Raw pointers cross the thread boundary as usize — the file's
+    // existing convention, see the torn-artifact reader.)
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let read_range = |want: u8, base: *const u8, lo: usize, hi: usize| {
+        let barrier = std::sync::Arc::clone(&barrier);
+        let addr = base as usize;
+        std::thread::spawn(move || {
+            let base = addr as *const u8;
+            barrier.wait();
+            for i in lo..hi {
+                assert_eq!(rd(base, i * PAGE), want, "page {i} content");
+            }
+        })
+    };
+    let r_fc = read_range(0xAA, map_fc, 0, N);
+    let r_be = read_range(0xBB, map_be, N, 2 * N);
+    r_fc.join().expect("fc reader");
+    r_be.join().expect("be reader");
+
+    drop(fc);
+    drop(be);
+    let stats = serve.join().expect("join");
+    assert_eq!(stats.streams.len(), 2);
+    let fc_stats = stats.streams.iter().find(|s| s.role == ROLE_FIRECRACKER).expect("fc");
+    let be_stats = stats.streams.iter().find(|s| s.role == ROLE_BACKEND).expect("be");
+    assert_eq!(fc_stats.faults, N as u64, "every fc page faulted exactly once");
+    assert_eq!(fc_stats.pages_served, N as u64);
+    assert_eq!(be_stats.faults, N as u64, "every backend page faulted exactly once");
+    assert_eq!(be_stats.pages_served, N as u64);
+    assert_eq!(stats.faults, 2 * N as u64);
+    assert_eq!(stats.pages_served, 2 * N as u64);
+    assert_eq!(stats.bytes_served, (2 * N) as u64 * PAGE_SIZE);
+
+    unsafe {
+        libc::close(uffd_fc);
+        libc::close(uffd_be);
+        libc::munmap(map_fc as *mut libc::c_void, 2 * N * PAGE);
+        libc::munmap(map_be as *mut libc::c_void, 2 * N * PAGE);
+        libc::close(memfd);
+    }
+}
+
+/// no-starvation (threaded): a sustained fault storm on the firecracker
+/// stream (4 Ki pages read straight through — the fc worker is busy for
+/// the whole storm) while the backend stream's single fault must still
+/// complete within a bounded time. Generous bounds — a progress test, not
+/// a perf test: the per-stream worker is what keeps the backend's event
+/// from queueing behind the storm's.
+#[test]
+fn threaded_no_starvation_backend_fault_during_a_storm() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    const STORM: usize = 4096;
+    let (dir, m) = two_class_fixture(STORM + 1, STORM, 0xAA, 0xBB);
+    let (memfd, map_fc, map_be) = memfd_shared(STORM + 1);
+    let uffd_fc = register_uffd(map_fc as u64, ((STORM + 1) * PAGE) as u64);
+    let uffd_be = register_uffd(map_be as u64, ((STORM + 1) * PAGE) as u64);
+    let (front_path, back_path, serve) = spawn_threaded_serve(&dir, &m);
+    let fc = handshake_stream(&front_path, map_fc, STORM + 1, uffd_fc);
+    let be = handshake_stream(&back_path, map_be, STORM + 1, uffd_be);
+
+    // The storm: one thread faults its way straight through the fc pages
+    // (the raw mapping pointer crosses as usize, as everywhere here).
+    let storm = {
+        let addr = map_fc as usize;
+        std::thread::spawn(move || {
+            let map_fc = addr as *mut u8;
+            for i in 0..STORM {
+                assert_eq!(rd(map_fc, i * PAGE), 0xAA, "storm page {i}");
+            }
+        })
+    };
+    // The backend fault lands mid-storm (both workers are up: the
+    // handshakes completed above).
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let be_reader = {
+        let addr = map_be as usize;
+        std::thread::spawn(move || {
+            let b = rd(addr as *mut u8, STORM * PAGE);
+            let _ = tx.send(b);
+        })
+    };
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the backend fault starved behind the storm");
+    assert_eq!(got, 0xBB, "the backend page got its own chunk content");
+    storm.join().expect("storm reader");
+    be_reader.join().expect("be reader");
+
+    drop(fc);
+    drop(be);
+    let stats = serve.join().expect("join");
+    let fc_stats = stats.streams.iter().find(|s| s.role == ROLE_FIRECRACKER).expect("fc");
+    let be_stats = stats.streams.iter().find(|s| s.role == ROLE_BACKEND).expect("be");
+    assert_eq!(fc_stats.faults, STORM as u64);
+    assert_eq!(fc_stats.pages_served, STORM as u64);
+    assert_eq!(be_stats.faults, 1);
+    assert_eq!(be_stats.pages_served, 1);
+    assert_eq!(stats.faults, STORM as u64 + 1);
+    assert_eq!(stats.pages_served, STORM as u64 + 1);
+    assert_eq!(stats.bytes_served, (STORM as u64 + 1) * PAGE_SIZE);
+
+    unsafe {
+        libc::close(uffd_fc);
+        libc::close(uffd_be);
+        libc::munmap(map_fc as *mut libc::c_void, (STORM + 1) * PAGE);
+        libc::munmap(map_be as *mut libc::c_void, (STORM + 1) * PAGE);
+        libc::close(memfd);
+    }
+}
+
+/// A one-chunk source whose FIRST fill parks until `release` flips (the
+/// second fill passes straight through): it forces the two streams' fills
+/// of the SAME page to overlap — the passing fill lands the page in the
+/// shared memfd page cache while the parked fill is still mid-flight, so
+/// the parked fill's UFFDIO_COPY must EEXIST and its wake_range must
+/// release the waiter. Whichever worker arrives first is the parked one.
+struct GateChunks {
+    first: std::sync::atomic::AtomicBool,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fill: u8,
+}
+
+impl ChunkSource for GateChunks {
+    fn chunk(&self, _h: &Hash) -> agentvfs::Result<Vec<u8>> {
+        if self.first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            while !self.release.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        Ok(chunk_body(self.fill))
+    }
+    fn store_mut(&self) -> StoreMut<'_> {
+        unimplemented!("the gate serve never writes a store")
+    }
+}
+
+/// A one-slot manifest whose slot 0 needs no real store: the gate source
+/// answers every hash (same trick as the unit tests' OnePageChunks).
+fn one_slot_gate_manifest() -> Manifest {
+    Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"ram0".to_vec(),
+            used_length: PAGE as u64,
+            page_hashes: vec![Hash([7u8; 32])],
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    }
+}
+
+/// cross-uffd EEXIST wake in the THREADED topology: the two mappers'
+/// fills of the same page land on DIFFERENT worker threads (the gate
+/// source parks the first-arriving fill until the other has landed), so
+/// the parked fill's UFFDIO_COPY EEXISTs against the page the OTHER
+/// worker populated, and its wake_range must release the waiter — the
+/// Gate 12 discipline across two threads. Exactly one of the two fills
+/// serves (pages_served sums to 1); without the wake_range on the EEXIST
+/// skip the parked reader stays in handle_userfault forever and the
+/// second recv below times out. Serial cannot run this scenario at all —
+/// the parked fill IS the (single) serve loop.
+#[test]
+fn threaded_cross_uffd_eexist_wake_between_workers() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let (memfd, map_fc, map_be) = memfd_shared(1);
+    let uffd_fc = register_uffd(map_fc as u64, PAGE as u64);
+    let uffd_be = register_uffd(map_be as u64, PAGE as u64);
+    let m = one_slot_gate_manifest();
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = GateChunks {
+        first: std::sync::atomic::AtomicBool::new(true),
+        release: std::sync::Arc::clone(&release),
+        fill: 0x5A,
+    };
+    let chunks = shared_chunks(gate);
+    // No store behind this serve: the gate source answers every hash.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let front_path = dir.path().join("serve.front");
+    let back_path = dir.path().join("serve.back");
+    let (m_srv, fp, bp) = (m.clone(), front_path.clone(), back_path.clone());
+    let serve = std::thread::spawn(move || {
+        run_serve_fc(ServeMode::Threads, &m_srv, &fp, &bp, chunks, None).expect("serve")
+    });
+    wait_listeners(&front_path, &back_path);
+    let fc = handshake_stream(&front_path, map_fc, 1, uffd_fc);
+    let be = handshake_stream(&back_path, map_be, 1, uffd_be);
+
+    // Both mappers fault the same page; the first worker's fill parks in
+    // the gate, the second's passes through and serves.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r_fc = {
+        let tx = tx.clone();
+        let addr = map_fc as usize;
+        std::thread::spawn(move || {
+            let b = rd(addr as *mut u8, 0);
+            let _ = tx.send(b);
+        })
+    };
+    let r_be = {
+        let addr = map_be as usize;
+        std::thread::spawn(move || {
+            let b = rd(addr as *mut u8, 0);
+            let _ = tx.send(b);
+        })
+    };
+    // The passing fill completes first (the parked one waits for it).
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("neither fill ever completed");
+    assert_eq!(first, 0x5A);
+    // The page is in the shared cache now: open the gate; the parked
+    // fill's COPY must EEXIST and its wake must release this reader.
+    release.store(true, std::sync::atomic::Ordering::Release);
+    let second = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("EEXIST skip left the cross-worker waiter parked (wake_range missing?)");
+    assert_eq!(second, 0x5A, "the re-woken reader maps the shared-cache page");
+    r_fc.join().expect("fc reader");
+    r_be.join().expect("be reader");
+
+    drop(fc);
+    drop(be);
+    let stats = serve.join().expect("join");
+    assert_eq!(stats.faults, 2, "both mappers faulted the same page");
+    assert_eq!(
+        stats.pages_served, 1,
+        "exactly one fill served; the other EEXISTed against it"
+    );
+    assert_eq!(stats.bytes_served, PAGE_SIZE);
+    let mut per_stream: Vec<u64> = stats.streams.iter().map(|s| s.pages_served).collect();
+    per_stream.sort_unstable();
+    assert_eq!(per_stream, vec![0, 1], "one stream served, one EEXISTed");
+    assert!(stats.streams.iter().all(|s| s.faults == 1));
+
+    unsafe {
+        libc::close(uffd_fc);
+        libc::close(uffd_be);
+        libc::munmap(map_fc as *mut libc::c_void, PAGE);
+        libc::munmap(map_be as *mut libc::c_void, PAGE);
+        libc::close(memfd);
+    }
 }

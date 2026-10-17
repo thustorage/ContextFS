@@ -138,6 +138,19 @@ struct AgentVfsBranchSelectCmd {
     name: String,
 }
 
+/// Request body of `POST /agentvfs/branch/delete` (p112).
+#[derive(Deserialize)]
+struct AgentVfsBranchDeleteCmd {
+    name: String,
+}
+
+/// Request body of `POST /agentvfs/gc` (p112c/d).
+#[derive(Deserialize)]
+struct AgentVfsGcCmd {
+    #[serde(default)]
+    reclaim_mem: bool,
+}
+
 /// Checkpoint the mounted AgentVfs layer (Phase 5 control verb).
 pub struct AgentVfsCheckpointHandlerV2 {}
 impl EndpointHandler for AgentVfsCheckpointHandlerV2 {
@@ -244,6 +257,49 @@ impl EndpointHandler for AgentVfsBranchSelectHandlerV2 {
             (Method::Post, Some(body)) => {
                 let cmd: AgentVfsBranchSelectCmd = parse_body(body)?;
                 let r = kicker(ApiRequest::AgentVfsBranchSelect(cmd.name));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Delete an AgentVfs branch ref (p112; never the mounted branch).
+pub struct AgentVfsBranchDeleteHandlerV2 {}
+impl EndpointHandler for AgentVfsBranchDeleteHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsBranchDeleteCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsBranchDelete(cmd.name));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// GC-sweep the mounted AgentVfs store (p112c/d).
+pub struct AgentVfsGcHandlerV2 {}
+impl EndpointHandler for AgentVfsGcHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsGcCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsGc(cmd.reclaim_mem));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            // An empty body is the default sweep (no mem reclaim).
+            (Method::Post, None) => {
+                let r = kicker(ApiRequest::AgentVfsGc(false));
                 Ok(convert_to_response(r, HttpError::AgentVfsControl))
             }
             _ => Err(HttpError::BadRequest),

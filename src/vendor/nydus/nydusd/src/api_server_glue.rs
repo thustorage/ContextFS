@@ -30,7 +30,8 @@ use crate::DAEMON_CONTROLLER;
 use nydus::{
     agentvfs_api_block_capture, agentvfs_api_block_ensure_image, agentvfs_api_block_gc_images,
     agentvfs_api_block_land, agentvfs_api_block_restore_path, agentvfs_api_branch_create,
-    agentvfs_api_branch_select, agentvfs_api_checkpoint, agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_api_branch_delete, agentvfs_api_branch_select, agentvfs_api_checkpoint,
+    agentvfs_api_gc, agentvfs_api_rollback, agentvfs_api_status,
     agentvfs_api_tree_delta,
 };
 
@@ -88,6 +89,8 @@ impl ApiServer {
                 self.agentvfs_branch_create(&name, from.as_deref())
             }
             ApiRequest::AgentVfsBranchSelect(name) => self.agentvfs_branch_select(&name),
+            ApiRequest::AgentVfsBranchDelete(name) => self.agentvfs_branch_delete(&name),
+            ApiRequest::AgentVfsGc(reclaim_mem) => self.agentvfs_gc(reclaim_mem),
             ApiRequest::AgentVfsStatus => self.agentvfs_status(),
             ApiRequest::AgentVfsBlockEnsureImage(root, fresh_upper) => {
                 self.agentvfs_block_ensure_image(&root, fresh_upper)
@@ -410,6 +413,16 @@ impl ApiServer {
     fn agentvfs_branch_select(&self, name: &str) -> ApiResponse {
         let fs = self.get_default_fs_service()?;
         agentvfs_api_branch_select(&fs, name).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_branch_delete(&self, name: &str) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_branch_delete(&fs, name).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_gc(&self, reclaim_mem: bool) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_gc(&fs, reclaim_mem).map(ApiResponsePayload::AgentVfsInfo)
     }
 
     fn agentvfs_status(&self) -> ApiResponse {

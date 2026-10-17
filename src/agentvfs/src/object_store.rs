@@ -1007,10 +1007,76 @@ impl ObjectStore {
         }
     }
 
+/// p112: pin the parent store for GC-exclusion while this layered child
+/// is alive. Writes pins/<child_id> in the parent with the parent's
+/// live head set (the complete closure this child can reference), and
+/// holds the flock until the store drops. No-op error on a non-layered
+/// store.
+pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
+        let Some(parent) = &self.parent else {
+            return Err(CasError::InvalidInput(
+                "pin_parent on a non-layered store".into(),
+            ));
+        };
+        let roots: Vec<Hash> = parent.list_refs()?.into_iter().map(|(_, h)| h).collect();
+        // The caller owns the File: the pin must die with the MOUNT, not
+        // with this Arc-shared store (the defer flusher can outlive it).
+        crate::pack_store::create_store_pin(&parent.root, child_id, &roots)
+    }
+
+    /// p112c/d: the GC sweep (pack backend). Roots = live heads ∪ this
+    /// store's stale child pins; REFUSES while any child pin is live-locked
+    /// (a running child's reads reach back into this store). A layered
+    /// child sweeps its own segment only: the mark walk reads through the
+    /// parent; parent-resident objects are never copied (the child's index
+    /// names only child-local records). `reclaim_mem` sweeps mem.pack by
+    /// anchor reachability (fail-closed on a pre-anchor store).
+    pub fn gc(&self, reclaim_mem: bool) -> Result<crate::pack_store::GcOutcome> {
+        match &self.backend {
+            Backend::Dir => Err(CasError::InvalidInput(
+                "gc is a pack-backend operation; the directory backend reclaims \
+                 with remove_object_if_older_than"
+                    .into(),
+            )),
+            Backend::Pack(p) => {
+                // Hold the pins dir's lock EXCLUSIVELY for the whole sweep:
+                // a child pinning mid-sweep blocks here and then pins the
+                // current heads (always GC-safe); a child pinned before the
+                // sweep is seen by the scan and refuses the GC.
+                let pins_dir = self.root.join(crate::pack_store::PINS_DIR);
+                let _dir_guard = if pins_dir.exists() {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(pins_dir.join(crate::pack_store::PINS_LOCK_FILE))
+                        .map_err(CasError::Io)?;
+                    f.lock().map_err(CasError::Io)?;
+                    Some(f)
+                } else {
+                    None
+                };
+                let (pin_roots, live) = crate::pack_store::collect_store_pins(&self.root)?;
+                if live > 0 {
+                    return Err(CasError::InvalidInput(format!(
+                        "gc refused: {live} live child pin(s) hold this store"
+                    )));
+                }
+                let lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                let parent_pack = self.parent.as_ref().and_then(|par| match &par.backend {
+                    Backend::Pack(pp) => Some(&**pp),
+                    Backend::Dir => None,
+                });
+                p.compact_ext(&lk, &pin_roots, reclaim_mem, parent_pack)
+            }
+        }
+    }
+
     /// Read a branch ref. Ok(None) = no such ref. Names are validated
     /// identically on both backends (`[A-Za-z0-9._/-]+`, no `..`, max 128).
-    pub fn read_ref(&self, name: &str) -> Result<Option<Hash>> {
-        validate_ref_name(name)?;
+    pub fn read_ref(&self, name: &str) -> Result<Option<Hash>> {        validate_ref_name(name)?;
         match &self.backend {
             Backend::Dir => dir_read_ref(&self.root, name),
             Backend::Pack(p) => p.read_ref(name),
@@ -1042,6 +1108,25 @@ impl ObjectStore {
         match &self.backend {
             Backend::Dir => dir_list_refs(&self.root),
             Backend::Pack(p) => p.list_refs(),
+        }
+    }
+
+    /// p112: delete a branch ref. Pack backend: a zero-root Head tombstone,
+    /// fsynced like a write (replay drops the head — see
+    /// `PackStore::delete_ref`). Directory backend: remove the ref file,
+    /// then fsync its directory (the C++ write's dance, mirrored for
+    /// deletion). Returns true when the ref existed.
+    pub fn delete_ref(&self, name: &str) -> Result<bool> {
+        validate_ref_name(name)?;
+        match &self.backend {
+            Backend::Dir => dir_delete_ref(&self.root, name),
+            Backend::Pack(p) => {
+                let lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.delete_ref(name, &lk)
+            }
         }
     }
 
@@ -1325,6 +1410,24 @@ fn dir_write_ref(root: &Path, name: &str, hash: &Hash) -> Result<()> {
     let dir = std::fs::File::open(&parent)?;
     dir.sync_all()?;
     Ok(())
+}
+
+/// p112: directory-backend ref deletion — unlink + the same containing-dir
+/// fsync write_ref performs. Ok(false) = no such ref.
+fn dir_delete_ref(root: &Path, name: &str) -> Result<bool> {
+    let ref_path = root.join("refs").join(name);
+    match std::fs::remove_file(&ref_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(CasError::Io(e)),
+    }
+    let parent = match ref_path.parent() {
+        Some(p) => p.to_path_buf(),
+        None => root.join("refs"),
+    };
+    let dir = std::fs::File::open(&parent)?;
+    dir.sync_all()?;
+    Ok(true)
 }
 
 /// Directory-backend ref enumeration: regular files under refs/, recursing

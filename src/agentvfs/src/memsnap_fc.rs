@@ -207,6 +207,10 @@ fn commit_split(
     page_hashes: Vec<Hash>,
 ) -> Result<Hash> {
     let recs = assemble_split(mem_size, vmstate, fs_root, page_hashes)?;
+    // p112: the landed manifest's reachability edge, BEFORE the commit —
+    // an anchor without its manifest makes a later mem sweep fail closed
+    // (GC refuses); the reverse order would lose the RAM half silently.
+    store.note_mem_anchor(&fs_root, &recs.mhash)?;
     store.write_record(MTAIL_TAG, &recs.tbody)?;
     store.write_record(MMAN_TAG, &recs.mbody)?;
     store.commit()?;
@@ -308,6 +312,12 @@ impl DeferredSplit {
         replay_deferred(store, &self.deferred)?;
         store.write_record(CHUNK_TAG, &zero_chunk_body())?;
         store.write_record(MTAIL_TAG, &self.recs.tbody)?;
+        // p112: the landed manifest's reachability edge, BEFORE the commit —
+        // an anchor without its manifest makes a later mem sweep fail
+        // closed (GC refuses); the reverse order would lose the RAM half
+        // silently. The manifest decodes by construction (we built it).
+        let fs_root = crate::memsnap::decode_manifest(&self.recs.mbody)?.fs_root;
+        store.note_mem_anchor(&fs_root, &self.recs.mhash)?;
         store.write_record(MMAN_TAG, &self.recs.mbody)?;
         store.commit()?;
         Ok(self.recs.mhash)

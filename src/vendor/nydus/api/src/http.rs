@@ -144,6 +144,10 @@ pub enum ApiRequest {
     AgentVfsBranchCreate(String, Option<String>),
     /// Select the mounted AgentVfs branch by name.
     AgentVfsBranchSelect(String),
+    /// p112: Delete an AgentVfs branch ref by name (never the mounted one).
+    AgentVfsBranchDelete(String),
+    /// p112c/d: GC sweep the mounted store (bool = reclaim_mem).
+    AgentVfsGc(bool),
     /// Get the mounted AgentVfs layer's status.
     AgentVfsStatus,
     /// Phase 25 block mode: synchronously build-or-reuse the base image for

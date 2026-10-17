@@ -2464,3 +2464,316 @@ fn mem_append_epoch_lock_serializes_writers() {
     t.join().unwrap();
     assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+// ---- p112: branch deletion (the zero-root Head tombstone) ----
+
+#[test]
+fn p112_delete_ref_basic_reopen_and_snap() {
+    let (dir, s) = pack_store();
+    let h = s.write_blob(b"hello").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &h).unwrap();
+    s.write_ref("exp/x", &h).unwrap();
+    assert_eq!(s.read_ref("exp/x").unwrap(), Some(h));
+    assert!(s.delete_ref("exp/x").unwrap(), "first delete reports true");
+    assert_eq!(s.read_ref("exp/x").unwrap(), None);
+    assert!(!s.delete_ref("exp/x").unwrap(), "second delete is a no-op");
+    assert_eq!(s.read_ref("main").unwrap(), Some(h), "sibling ref untouched");
+    assert!(s.list_refs().unwrap().iter().all(|(n, _)| n != "exp/x"));
+    // Reopen: the tombstone replays over any adopted snap — still gone.
+    drop(s);
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_ref("exp/x").unwrap(), None);
+    assert_eq!(s2.read_ref("main").unwrap(), Some(h));
+    // A same-named branch recreated after the delete is just a new head.
+    let h2 = s2.write_blob(b"world").unwrap();
+    checkpoint(&s2);
+    s2.write_ref("exp/x", &h2).unwrap();
+    assert_eq!(s2.read_ref("exp/x").unwrap(), Some(h2));
+}
+
+#[test]
+fn p112_delete_ref_torn_tombstone_keeps_the_head() {
+    // crash mid-tombstone: a partial envelope at the meta tail must be
+    // truncated away by recovery, so the head survives (the safe direction).
+    let (dir, s) = pack_store();
+    let h = s.write_blob(b"hello").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &h).unwrap();
+    let meta = dir.path().join(META_LOG_FILE);
+    let before = file_len(&meta);
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&meta).unwrap();
+        // a Head-kind envelope announcing 20 payload bytes, cut after 2
+        f.write_all(&[2u8, 20, 0, 0, 0, 0xAA, 0xBB]).unwrap();
+        f.sync_all().unwrap();
+    }
+    drop(s);
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(
+        s2.read_ref("main").unwrap(),
+        Some(h),
+        "torn tombstone truncated; the head survives"
+    );
+    assert_eq!(file_len(&meta), before, "tail truncated to the valid prefix");
+}
+
+#[test]
+fn p112_delete_ref_dir_backend() {
+    let (dir, s) = dir_store();
+    let h = s.write_blob(b"hello").unwrap();
+    s.write_ref("main", &h).unwrap();
+    assert!(s.delete_ref("main").unwrap());
+    assert_eq!(s.read_ref("main").unwrap(), None);
+    assert!(!dir.path().join("refs/main").exists(), "ref file unlinked");
+    assert!(!s.delete_ref("main").unwrap(), "unknown delete is a no-op");
+}
+
+// ---- p112c/d: the GC sweep (roots ∪ pins ∪ mem anchors) ----
+
+use agentvfs::memsnap::{
+    encode_manifest, BlockManifest, Manifest, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG,
+};
+
+/// Heads must name TREE roots (the GC mark walk reads them as trees).
+fn tree_root_with(s: &ObjectStore, entries: &[(&[u8], Hash)]) -> Hash {
+    let mut wt = WorkingTree::new();
+    wt.set_base(Default::default());
+    for (name, h) in entries {
+        wt.upsert(
+            name,
+            Entry {
+                kind: EntryKind::Blob,
+                hash: *h,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            },
+        );
+    }
+    let mut w = Vec::new();
+    serialize_working_tree_v2(&wt, s, &mut w, None).unwrap()
+}
+
+fn page_body(fill: u8) -> Vec<u8> {
+    let mut b = 4096u64.to_le_bytes().to_vec();
+    b.extend_from_slice(&[fill; 4096]);
+    b
+}
+
+fn write_manifest(
+    mem: &mut MemStore,
+    fs_root: Hash,
+    chunks: &[Hash],
+    tail: Hash,
+) -> Hash {
+    let m = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: chunks.len() as u64 * 4096,
+            page_hashes: chunks.to_vec(),
+        }],
+        tail_hash: tail,
+        branch: "main".into(),
+        fs_root,
+    };
+    mem.write_record(MMAN_TAG, &encode_manifest(&m).unwrap()).unwrap()
+}
+
+#[test]
+fn p112_gc_fs_only_after_branch_delete() {
+    let (dir, s) = pack_store();
+    let h_main = s.write_blob(b"main content").unwrap();
+    let h_dead = s.write_blob(b"dead-branch-only content, sizeable enough to see".repeat(8).as_slice()).unwrap();
+    let r_main = tree_root_with(&s, &[(b"/f", h_main)]);
+    let r_dead = tree_root_with(&s, &[(b"/f", h_dead)]);
+    checkpoint(&s);
+    s.write_ref("main", &r_main).unwrap();
+    s.write_ref("dead", &r_dead).unwrap();
+    let before = std::fs::metadata(dir.path().join(DATA_PACK_FILE)).unwrap().len();
+    s.delete_ref("dead").unwrap();
+    let out = s.gc(false).unwrap();
+    let after = std::fs::metadata(dir.path().join(DATA_PACK_FILE)).unwrap().len();
+    assert!(after < before, "gc shrank the pack ({before} -> {after})");
+    assert!(out.fs_objects_kept >= 2, "live tree + blob survive");
+    assert_eq!(s.read_blob(&h_main).unwrap(), b"main content");
+    assert!(s.read_blob(&h_dead).is_err(), "dead blob reclaimed");
+    // reopen: the swept store stands on its own
+    let s2 = reopen_pack(dir.path());
+    assert_eq!(s2.read_blob(&h_main).unwrap(), b"main content");
+}
+
+#[test]
+fn p112_gc_mem_sweep_by_anchor_reachability() {
+    let (dir, s) = pack_store();
+    // fs side: two branch roots (tree roots — the mark walk reads trees)
+    let b_live = s.write_blob(b"live root content").unwrap();
+    let b_dead = s.write_blob(b"dead root content").unwrap();
+    let r_live = tree_root_with(&s, &[(b"/f", b_live)]);
+    let r_dead = tree_root_with(&s, &[(b"/f", b_dead)]);
+    checkpoint(&s);
+    s.write_ref("main", &r_live).unwrap();
+    s.write_ref("old", &r_dead).unwrap();
+
+    // mem side: two manifests, one per fs root
+    let mut mem = MemStore::open(dir.path()).unwrap();
+    let ca = mem.write_record(CHUNK_TAG, &page_body(1)).unwrap();
+    let cb = mem.write_record(CHUNK_TAG, &page_body(2)).unwrap();
+    let ta = mem.write_record(MTAIL_TAG, b"tail-live").unwrap();
+    let tb = mem.write_record(MTAIL_TAG, b"tail-dead").unwrap();
+    let ma = write_manifest(&mut mem, r_live, &[ca], ta);
+    let mb = write_manifest(&mut mem, r_dead, &[cb], tb);
+    mem.note_mem_anchor(&r_live, &ma).unwrap();
+    mem.note_mem_anchor(&r_dead, &mb).unwrap();
+    mem.commit().unwrap();
+    drop(mem);
+
+    let mem_before = std::fs::metadata(dir.path().join(MEM_PACK_FILE)).unwrap().len();
+    s.delete_ref("old").unwrap();
+    let out = s.gc(true).unwrap();
+    let mem_after = std::fs::metadata(dir.path().join(MEM_PACK_FILE)).unwrap().len();
+    assert!(mem_after < mem_before, "mem.pack swept ({mem_before} -> {mem_after})");
+    assert!(out.mem_bytes_reclaimed > 0);
+
+    // live half intact, dead half gone
+    let mem = MemStore::open(dir.path()).unwrap();
+    assert_eq!(mem.read_record(CHUNK_TAG, &ca).unwrap(), page_body(1));
+    assert!(mem.read_record(MMAN_TAG, &ma).is_ok(), "live manifest intact");
+    assert!(mem.read_record(CHUNK_TAG, &cb).is_err(), "dead manifest's chunk swept");
+    assert!(mem.read_record(MMAN_TAG, &mb).is_err(), "dead manifest swept");
+    assert!(mem.read_record(MTAIL_TAG, &tb).is_err(), "dead tail swept");
+    // the anchors file keeps exactly the live anchor
+    let raw = std::fs::read(dir.path().join("mem-anchors")).unwrap();
+    let mut anchors = Vec::new();
+    for rec in raw[8..].chunks_exact(64) {
+        let mut r = [0u8; 32];
+        let mut m = [0u8; 32];
+        r.copy_from_slice(&rec[..32]);
+        m.copy_from_slice(&rec[32..]);
+        anchors.push((Hash(r), Hash(m)));
+    }
+    assert_eq!(anchors, vec![(r_live, ma)]);
+}
+
+#[test]
+fn p112_gc_mem_sweep_refuses_without_anchors() {
+    // fail-closed: mem content but no anchors file at all (a pre-anchor
+    // store) — the sweep must refuse rather than drop everything.
+    let (dir, s) = pack_store();
+    let b = s.write_blob(b"root").unwrap();
+    let r = tree_root_with(&s, &[(b"/f", b)]);
+    checkpoint(&s);
+    s.write_ref("main", &r).unwrap();
+    let mut mem = MemStore::open(dir.path()).unwrap();
+    mem.write_record(CHUNK_TAG, &page_body(9)).unwrap();
+    mem.commit().unwrap();
+    drop(mem);
+    let e = s.gc(true).unwrap_err();
+    assert!(format!("{e}").contains("no mem-anchors"), "got: {e}");
+}
+
+#[test]
+fn p112_gc_layered_child_sweeps_only_its_own() {
+    // parent: blobA committed as main
+    let (pdir, parent) = pack_store();
+    let ha = parent.write_blob(b"parent-resident content").unwrap();
+    checkpoint(&parent);
+    parent.write_ref("main", &ha).unwrap();
+    let parent_data_before = std::fs::read(pdir.path().join(DATA_PACK_FILE)).unwrap();
+    let parent_meta_before = std::fs::read(pdir.path().join(META_LOG_FILE)).unwrap();
+
+    // child: layered on the parent; its tree names the parent's blob AND a
+    // child-local blob
+    let cdir = tempfile::tempdir().unwrap();
+    let child = ObjectStore::new_pack_layered(cdir.path(), parent);
+    child.init_layout().unwrap();
+    let hb = child.write_blob(b"child-local content, dead branch".repeat(4).as_slice()).unwrap();
+    let hc = child.write_blob(b"child-local live").unwrap();
+    checkpoint(&child);
+    // a child tree naming BOTH the parent blob (through the layer) and the
+    // child blob
+    let mut wt = WorkingTree::new();
+    wt.set_base(Default::default());
+    let entry = |h: Hash| Entry {
+        kind: EntryKind::Blob,
+        hash: h,
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    wt.upsert(b"/from-parent", entry(ha));
+    wt.upsert(b"/from-child", entry(hc));
+    let mut w = Vec::new();
+    let root = serialize_working_tree_v2(&wt, &child, &mut w, None).unwrap();
+    child.write_ref("main", &root).unwrap();
+    child.write_ref("dead", &root).unwrap();
+    // dead branch additionally holds child-local garbage
+    let garbage = child.write_blob(b"child garbage only on the dead branch".repeat(4).as_slice()).unwrap();
+    let mut wt2 = wt.clone();
+    wt2.upsert(b"/garbage", entry(garbage));
+    let mut w2 = Vec::new();
+    let root2 = serialize_working_tree_v2(&wt2, &child, &mut w2, None).unwrap();
+    child.write_ref("dead", &root2).unwrap();
+
+    child.delete_ref("dead").unwrap();
+    checkpoint(&child); // drain the pending set: gc requires it empty
+    let cout = child.gc(false).unwrap();
+    assert!(cout.fs_objects_kept > 0);
+    // parent byte-identical (not a byte swept)
+    assert_eq!(
+        std::fs::read(pdir.path().join(DATA_PACK_FILE)).unwrap(),
+        parent_data_before,
+        "parent data.pack untouched by the child's GC"
+    );
+    assert_eq!(
+        std::fs::read(pdir.path().join(META_LOG_FILE)).unwrap(),
+        parent_meta_before,
+        "parent meta.log untouched"
+    );
+    // child reads still resolve through the layer
+    assert_eq!(child.read_blob(&ha).unwrap(), b"parent-resident content");
+    assert_eq!(child.read_blob(&hc).unwrap(), b"child-local live");
+    assert!(child.read_blob(&garbage).is_err(), "child-local garbage swept");
+    // child store reopens on the swept files
+    let child2 = ObjectStore::new_pack_layered(cdir.path(), reopen_pack(pdir.path()));
+    child2.init_layout().unwrap();
+    assert_eq!(child2.read_blob(&ha).unwrap(), b"parent-resident content");
+    assert_eq!(child2.read_blob(&hc).unwrap(), b"child-local live");
+}
+
+#[test]
+fn p112_gc_pin_refusal_and_stale_pin_protection() {
+    let (pdir, parent) = pack_store();
+    let ha = parent.write_blob(b"shared at the fork point").unwrap();
+    let ra = tree_root_with(&parent, &[(b"/f", ha)]);
+    checkpoint(&parent);
+    parent.write_ref("main", &ra).unwrap();
+
+    // live pin: the GC refuses
+    let cdir = tempfile::tempdir().unwrap();
+    let child = ObjectStore::new_pack_layered(cdir.path(), parent);
+    child.init_layout().unwrap();
+    let _pin = child.pin_parent("child-1").unwrap(); // hold the pin File — dropping it releases the flock
+    // the child's own gc is fine (no pins on the child); the PARENT's gc is
+    // what the live pin blocks — reopen a handle to prove it.
+    let err = child.gc(false);
+    assert!(err.is_ok(), "child gc on its own store works: {err:?}");
+    let parent2 = reopen_pack(pdir.path());
+    let e = parent2.gc(false).unwrap_err();
+    assert!(format!("{e}").contains("live child pin"), "got: {e}");
+
+    // drop the child AND its pin File: the pin goes stale; its recorded
+    // roots stay protected
+    drop(child);
+    drop(_pin);
+    let out = parent2.gc(false).unwrap();
+    assert!(out.fs_objects_kept >= 1, "stale pin's roots still protected");
+    assert_eq!(parent2.read_blob(&ha).unwrap(), b"shared at the fork point");
+}

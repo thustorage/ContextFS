@@ -632,6 +632,27 @@ pub fn agentvfs_api_branch_select(
     })
 }
 
+/// `POST /api/v2/agentvfs/branch/delete` (p112): delete the ref `name` —
+/// never the mounted branch. Responds `{"deleted": bool}`. Objects are
+/// reclaimed by the GC sweep, not by the delete.
+pub fn agentvfs_api_branch_delete(
+    fs: &Arc<dyn FsService>,
+    name: &str,
+) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        let deleted = vfs.branch_delete(name).map_err(agentvfs_io_error)?;
+        Ok(format!("{{\"deleted\":{deleted}}}"))
+    })
+}
+
+/// `POST /api/v2/agentvfs/gc` (p112c/d): run the GC sweep on the mounted
+/// store. Body `{"reclaim_mem": bool}`. Responds with the GcOutcome JSON.
+/// Maintenance semantics: quiesced control lock; a dirty pending set fails
+/// loudly ("checkpoint first"); refuses while a child pin is live.
+pub fn agentvfs_api_gc(fs: &Arc<dyn FsService>, reclaim_mem: bool) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| vfs.gc_store(reclaim_mem).map_err(agentvfs_io_error))
+}
+
 /// `GET /api/v2/agentvfs/status`: the serialized `AgentVfsStatus` (mounted
 /// branch and head, every ref, table/store gauges).
 pub fn agentvfs_api_status(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {

@@ -97,7 +97,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::error::{CasError, Result};
-use crate::hash::{hash_to_hex, object_hash, Hash};
+use crate::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use crate::object_store::{manifest_chunk_count, BlobHandle};
 use crate::tree_serialize::deserialize_tree_entries;
 use crate::working_tree::EntryKind;
@@ -105,6 +105,14 @@ use crate::working_tree::EntryKind;
 pub const DATA_PACK_FILE: &str = "data.pack";
 pub const META_LOG_FILE: &str = "meta.log";
 pub const MEM_PACK_FILE: &str = "mem.pack";
+/// p112: the mem-GC reachability edges — land-appended (fs_root, mman)
+/// pairs; swept to live anchors at GC time.
+pub const MEM_ANCHORS_FILE: &str = "mem-anchors";
+/// p112: fork-child pins live in the parent's store dir under this name.
+pub const PINS_DIR: &str = "pins";
+/// p112: the pin-dir's mutual-exclusion file (shared on pin create,
+/// exclusive across a GC sweep).
+pub const PINS_LOCK_FILE: &str = "pins.lock";
 /// Open-time caches (see the module doc): index.snap is the FS half's tiny
 /// heads cache (v2: d0 + heads; the pre-p68 v1 with the inline index is
 /// migration-only), data.idx / mem.idx the two halves' sorted mmap-probed
@@ -137,6 +145,8 @@ pub const PACK_VERSION_V4_COMPRESSED: &[u8; 2] = b"5\n";
 pub const DATA_FILE_MAGIC: &[u8; 8] = b"avpdata1";
 pub const META_FILE_MAGIC: &[u8; 8] = b"avpmeta1";
 pub const MEM_FILE_MAGIC: &[u8; 8] = b"avpmem1\0";
+/// p112: mem-anchors file magic.
+const MEM_ANCHORS_MAGIC: &[u8; 8] = b"avpanch1";
 /// Every offset in either file is anchored after the immutable 8-byte magic.
 const MAGIC_LEN: u64 = 8;
 const RECORD_MAGIC: &[u8; 4] = b"AVD1";
@@ -352,6 +362,169 @@ fn write_all_vectored(f: &mut std::fs::File, mut iov: &mut [std::io::IoSlice<'_>
         }
     }
     Ok(())
+}
+
+// ---- p112: mem-GC anchors + fork-child pins -------------------------------
+
+/// p112: what a GC sweep moved (reporting; the verb returns it as JSON).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GcOutcome {
+    pub data_bytes_before: u64,
+    pub data_bytes_after: u64,
+    pub mem_bytes_reclaimed: u64,
+    pub fs_objects_kept: usize,
+}
+
+/// p112: append one (fs_root, mman_hash) anchor when a manifest lands — the
+/// mem-GC reachability edge. Append + fsync; swept to live anchors at GC
+/// time. Free function: the writer is the memsnap land side (MemStore),
+/// the reader the GC (PackStore) — both key off the store root.
+pub(crate) fn append_mem_anchor(root: &Path, fs_root: &Hash, mman: &Hash) -> Result<()> {
+    let path = root.join(MEM_ANCHORS_FILE);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(CasError::Io)?;
+    if f.metadata().map_err(CasError::Io)?.len() == 0 {
+        f.write_all(MEM_ANCHORS_MAGIC).map_err(CasError::Io)?;
+    }
+    let mut rec = [0u8; 64];
+    rec[..32].copy_from_slice(&fs_root.0);
+    rec[32..].copy_from_slice(&mman.0);
+    f.write_all(&rec).map_err(CasError::Io)?;
+    f.sync_all().map_err(CasError::Io)?;
+    Ok(())
+}
+
+/// p112: every complete (fs_root, mman_hash) anchor in append order; a torn
+/// tail is dropped (the next land re-writes its anchor). A missing file is
+/// an empty set.
+pub(crate) fn read_mem_anchors(root: &Path) -> Result<Vec<(Hash, Hash)>> {
+    let path = root.join(MEM_ANCHORS_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CasError::Io(e)),
+    };
+    if bytes.len() < MEM_ANCHORS_MAGIC.len()
+        || bytes[..MEM_ANCHORS_MAGIC.len()] != MEM_ANCHORS_MAGIC[..]
+    {
+        return Err(CasError::Corrupt("mem-anchors: bad magic".into()));
+    }
+    let mut out = Vec::new();
+    for rec in bytes[MEM_ANCHORS_MAGIC.len()..].chunks_exact(64) {
+        let mut r = [0u8; 32];
+        let mut m = [0u8; 32];
+        r.copy_from_slice(&rec[..32]);
+        m.copy_from_slice(&rec[32..]);
+        out.push((Hash(r), Hash(m)));
+    }
+    Ok(out)
+}
+
+/// p112: create the child's pin in the parent's store dir and hold its
+/// flock; the returned File keeps the pin alive (dropping it releases the
+/// lock — the pin goes stale, its roots stay protected). Content: every
+/// protected root, 32 B each — the complete closure the child can ever
+/// reference (its fork point's live head set; a child can never name
+/// parent objects appended after its open).
+///
+/// Race closure (with the GC side in ObjectStore::gc): pin creation rides
+/// a SHARED lock on `pins.lock` while the GC holds it EXCLUSIVE across the
+/// sweep — a child arriving mid-sweep blocks until the sweep ends, then
+/// pins the parent's current heads (always GC-safe); a child pinned before
+/// the sweep is seen by the pin scan (its live flock) and the GC refuses.
+pub(crate) fn create_store_pin(
+    parent_root: &Path,
+    child_id: &str,
+    roots: &[Hash],
+) -> Result<std::fs::File> {
+    if child_id.is_empty()
+        || !child_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        return Err(CasError::InvalidInput(format!(
+            "pin id '{child_id}' is not [A-Za-z0-9._-]+"
+        )));
+    }
+    let dir = parent_root.join(PINS_DIR);
+    std::fs::create_dir_all(&dir).map_err(CasError::Io)?;
+    let dirlock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(PINS_LOCK_FILE))
+        .map_err(CasError::Io)?;
+    dirlock.lock_shared().map_err(CasError::Io)?;
+    let path = dir.join(child_id);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(CasError::Io)?;
+    let mut content = Vec::with_capacity(roots.len() * 32);
+    for r in roots {
+        content.extend_from_slice(&r.0);
+    }
+    f.write_all(&content).map_err(CasError::Io)?;
+    f.sync_all().map_err(CasError::Io)?;
+    // Loud, never blocking: a live pin with the same id means another live
+    // mount owns it (a same-process second mount would otherwise deadlock
+    // on the flock, since flock is per open file description).
+    f.try_lock().map_err(|_| {
+        CasError::InvalidInput(format!(
+            "pin id '{child_id}' is already held by a live mount"
+        ))
+    })?;
+    drop(dirlock); // the shared hold ends; the pin's own flock persists
+    Ok(f)
+}
+/// p112: scan a store's pins dir → (protected roots, live-pin count). A
+/// flock-held pin means a live child — the GC refuses to run. A stale pin
+/// (unlocked) contributes its recorded roots and GC proceeds.
+pub(crate) fn collect_store_pins(root: &Path) -> Result<(Vec<Hash>, usize)> {    let dir = root.join(PINS_DIR);
+    let mut roots = Vec::new();
+    let mut live = 0usize;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((roots, 0)),
+        Err(e) => return Err(CasError::Io(e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(CasError::Io)?;
+        if !entry.file_type().map_err(CasError::Io)?.is_file() {
+            continue;
+        }
+        // the pins.lock mutex is not a pin (the GC holds it exclusively
+        // across the sweep — scanning it would always look "live")
+        if entry.file_name() == PINS_LOCK_FILE {
+            continue;
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(entry.path())
+            .map_err(CasError::Io)?;
+        match f.try_lock() {
+            Ok(()) => {
+                // Stale pin: the lock was free. Read its roots, then release.
+                let bytes = std::fs::read(entry.path()).map_err(CasError::Io)?;
+                for rec in bytes.chunks_exact(32) {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(rec);
+                    roots.push(Hash(h));
+                }
+                let _ = f.unlock();
+            }
+            Err(_) => live += 1, // a live child holds it
+        }
+    }
+    Ok((roots, live))
 }
 
 pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
@@ -719,7 +892,14 @@ fn scan_consistent_prefix_from(
             MetaRecord::Head {
                 name, root, seqno, ..
             } => {
-                heads.insert(name, HeadState { root, seqno });
+                // p112: a Head with a ZERO_HASH root is the delete
+                // tombstone — replay drops the head (a zero root is never
+                // a valid tree root, so this is unambiguous).
+                if root == ZERO_HASH {
+                    heads.remove(&name);
+                } else {
+                    heads.insert(name, HeadState { root, seqno });
+                }
             }
             // Phase 9a: IndexMem names a mem.pack extent, not a data.pack
             // one — it must not break the FS prefix (resolution is checked
@@ -897,6 +1077,11 @@ fn load_index_snap(root: &Path, data: &std::fs::File, meta: &std::fs::File) -> O
         let mut root = [0u8; 32];
         root.copy_from_slice(c.take(32)?);
         let seqno = c.u64()?;
+        // p112: a tombstoned head is never in a heads snap (the persist
+        // follows the removal); skip one defensively if it ever appears.
+        if Hash(root) == ZERO_HASH {
+            continue;
+        }
         heads.insert(name, HeadState {
             root: Hash(root),
             seqno,
@@ -970,6 +1155,11 @@ fn load_snap_heads(
         let mut root = [0u8; 32];
         root.copy_from_slice(c.take(32)?);
         let seqno = c.u64()?;
+        // p112: a tombstoned head is never in a heads snap (the persist
+        // follows the removal); skip one defensively if it ever appears.
+        if Hash(root) == ZERO_HASH {
+            continue;
+        }
         heads.insert(name, HeadState {
             root: Hash(root),
             seqno,
@@ -1848,6 +2038,82 @@ impl PackStore {
         Ok(())
     }
 
+    /// p112: delete a branch ref — a Head record whose root is ZERO_HASH
+    /// (never a valid tree root), appended and fsynced with write_ref's
+    /// exact durability discipline (data.pack first when objects pend;
+    /// meta fsync before the in-memory removal). Replay drops the head on
+    /// the zero root, so a crash mid-delete replays to the pre-delete head
+    /// (torn record truncated away) or to the deletion (complete record) —
+    /// never a third state. Returns true when the ref existed.
+    pub(crate) fn delete_ref(&self, name: &str, pending: &BTreeSet<Hash>) -> Result<bool> {
+        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
+        {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            if !rd.heads.contains_key(name) {
+                return Ok(false);
+            }
+        }
+        // Same ordering rule as write_ref: the tombstone's anchor must name
+        // a fsynced data extent.
+        if !pending.is_empty() {
+            ap.data.sync_data().map_err(|e| {
+                CasError::Io(std::io::Error::new(
+                    e.kind(),
+                    "failed to fsync pack data file before ref delete",
+                ))
+            })?;
+        }
+        let data_sync_offset = ap.data_len;
+        let seqno = {
+            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            rd.heads.get(name).map(|h| h.seqno).unwrap_or(0) + 1
+        };
+        let record = encode_head_record(name, &ZERO_HASH, seqno, data_sync_offset);
+        let meta_before = ap.meta_len;
+        if let Err(e) = ap.meta.write_all(&record) {
+            let _ = ap.meta.set_len(meta_before);
+            return Err(CasError::Io(e));
+        }
+        ap.meta_len += record.len() as u64;
+        ap.meta.sync_data().map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                "failed to fsync pack metadata file for ref delete",
+            ))
+        })?;
+        let meta_len = ap.meta.metadata().map_err(CasError::Io)?.len();
+        ap.meta_len = meta_len;
+        drop(ap_lk);
+        let heads = {
+            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.heads.remove(name);
+            wr.heads.clone()
+        };
+        // Same persist point as write_ref: the fsynced prefix advanced with
+        // the tombstone as the anchor; the snap simply lacks the name.
+        let _ = persist_heads_snap(&self.root, data_sync_offset, &heads);
+        Ok(true)
+    }
+
+    /// p112: probe this store's own index (the layered child GC's parent
+    /// fallback).
+    pub(crate) fn probe_entry(&self, hash: &Hash) -> Option<IndexEntry> {
+        self.read.read().ok()?.index.get(hash)
+    }
+
+    /// p112: a dup of this store's data.pack read fd (the layered child
+    /// GC's parent read-through; same try_clone shape as compact's own).
+    pub(crate) fn read_fd_dup(&self) -> Result<std::fs::File> {
+        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        rd.data
+            .as_ref()
+            .ok_or_else(not_initialized)?
+            .try_clone()
+            .map_err(CasError::Io)
+    }
+
+
     /// Mark-and-copy compaction (spec: GC = compaction). Offline and
     /// quiesced: caller holds the pending mutex and the pending set must be
     /// empty (run right after a checkpoint).
@@ -1860,7 +2126,25 @@ impl PackStore {
     /// split never committed IndexMem envelopes for are carried as orphans
     /// (reachability-based reclaim — which snapshots the world still
     /// wants, a liveness policy — is the recorded future memory-aware GC).
+    /// GC 结果度量（p112c/d）。
     pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
+        self.compact_ext(pending, &[], false, None).map(|_| ())
+    }
+
+    /// p112c/d: the parameterized sweep. `extra_roots` extend the mark root
+    /// set beyond live heads (the pins' protected roots); `reclaim_mem`
+    /// sweeps mem.pack by anchor reachability instead of carrying it
+    /// verbatim; `parent` (a layered child's parent pack) lets the mark
+    /// walk read THROUGH the layer — parent-resident objects mark fine and
+    /// are never copied (the child's own index only ever names child-local
+    /// records, so the copy phase is child-local by construction).
+    pub(crate) fn compact_ext(
+        &self,
+        pending: &BTreeSet<Hash>,
+        extra_roots: &[Hash],
+        reclaim_mem: bool,
+        parent: Option<&PackStore>,
+    ) -> Result<GcOutcome> {
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
                 "compact requires an empty pending set (checkpoint first)".into(),
@@ -1883,28 +2167,43 @@ impl PackStore {
                 fd,
             )
         };
+        let data_bytes_before = ap.data_len;
 
         // Mark (same walk semantics as the C++ gc): roots are all Head root
-        // hashes; walk trees following blob/tree/attrs hashes. A missing or
-        // corrupt tree fails closed — nothing is collected.
+        // hashes plus the caller's extra roots; walk trees following
+        // blob/tree/attrs hashes. A missing or corrupt tree fails closed —
+        // nothing is collected. p112: a layered child's walk falls through
+        // to the parent's index+fd for parent-resident trees.
         let mut marked: BTreeSet<Hash> = BTreeSet::new();
         let mut stack: Vec<Hash> = heads_snap.values().map(|h| h.root).collect();
+        stack.extend_from_slice(extra_roots);
         let mut seen_trees: BTreeSet<Hash> = BTreeSet::new();
         while let Some(t) = stack.pop() {
             if !seen_trees.insert(t) {
                 continue;
             }
             marked.insert(t);
-            let entry = match index_snap.get(&t) {
-                Some(e) => e,
-                None => {
-                    return Err(CasError::Missing(format!(
-                        "tree object missing: {}",
-                        hash_to_hex(&t)
-                    )));
-                }
+            // p112: a layered child's walk falls through to the parent's
+            // index+fd for parent-resident trees.
+            let in_child = index_snap.get(&t);
+            let (entry, from_parent) = match in_child {
+                Some(e) => (*e, false),
+                None => match parent.and_then(|p| p.probe_entry(&t)) {
+                    Some(e) => (e, true),
+                    None => {
+                        return Err(CasError::Missing(format!(
+                            "tree object missing: {}",
+                            hash_to_hex(&t)
+                        )));
+                    }
+                },
             };
-            let body = read_object_from(&read_fd, entry, b"tree", &t)?;
+            let body = if from_parent {
+                let pfd = parent.expect("from_parent implies parent").read_fd_dup()?;
+                read_object_from(&pfd, &entry, b"tree", &t)?
+            } else {
+                read_object_from(&read_fd, &entry, b"tree", &t)?
+            };
             let entries = deserialize_tree_entries(&body).map_err(|_| {
                 CasError::Corrupt(format!("mark: corrupt tree object: {}", hash_to_hex(&t)))
             })?;
@@ -1974,6 +2273,7 @@ impl PackStore {
             .map(|(h, e)| (*h, *e))
             .collect();
         reachable.sort_by_key(|(_, e)| e.offset);
+        let reachable_count = reachable.len();
 
         let data_new_path = self.root.join("data.pack.new");
         let meta_new_path = self.root.join("meta.log.new");
@@ -2015,8 +2315,20 @@ impl PackStore {
         // prefix verbatim keeps every harvested IndexMem envelope valid;
         // the envelopes are replayed into meta_new (before the heads, like
         // the object index records).
+        //
+        // p112 (reclaim_mem): instead of the verbatim carry, sweep by
+        // anchor reachability — a manifest is live iff some live fs root
+        // (heads ∪ pin roots) anchors it; its page chunks, its mtail and
+        // the mman record itself ride along; thint hints are regenerable
+        // and drop. Offsets rebase (the IndexMem envelopes are rewritten
+        // with the fresh offsets — manifests name hashes, never offsets).
+        // Fail-closed: a store with mem content but NO anchors file
+        // predates anchor tracking — refuse the sweep rather than drop
+        // everything.
         let mem_new_path = self.root.join("mem.pack.new");
+        let anchors_new_path = self.root.join("mem-anchors.new");
         let mut mem_copied = false;
+        let mut mem_bytes_reclaimed = 0u64;
         // p71 (the §4ba unification): the fresh mem.idx's inputs — copied
         // prefix length, the IndexMem section's end offset in meta_new
         // (the table's b_len coverage watermark), and the harvested
@@ -2056,35 +2368,139 @@ impl PackStore {
                         if beyond {
                             continue;
                         }
-                        let env = encode_index_mem_record(&hash, offset, record_len);
-                        meta_new.write_all(&env)?;
-                        meta_len += env.len() as u64;
+                        // Verbatim carry replays each envelope in meta.log
+                        // order (last-wins on duplicates); the sweep writes
+                        // fresh envelopes at copy time instead.
+                        if !reclaim_mem {
+                            let env = encode_index_mem_record(&hash, offset, record_len);
+                            meta_new.write_all(&env)?;
+                            meta_len += env.len() as u64;
+                        }
                         mem_index.insert(hash, IndexEntry { offset, record_len });
                     }
                 }
-                // The mem table's coverage watermark: meta_new's offset at
-                // the end of the IndexMem section — the heads replay AFTER
-                // this and are not IndexMem, so the next open's harvest
-                // past b_len correctly skips them.
-                let mem_b_len = meta_len;
-                // Copy the consistent prefix verbatim, in bounded reads.
-                let mut mem_new = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&mem_new_path)?;
-                let mut off = 0u64;
-                let mut buf = vec![0u8; SCAN_CHUNK];
-                while off < mem_len {
-                    let n = (mem_len - off).min(SCAN_CHUNK as u64) as usize;
-                    mem_old.read_exact_at(&mut buf[..n], off)?;
-                    mem_new.write_all(&buf[..n])?;
-                    off += n as u64;
+                if reclaim_mem {
+                    let mut roots: BTreeSet<Hash> =
+                        heads_snap.values().map(|h| h.root).collect();
+                    roots.extend(extra_roots.iter().copied());
+                    let anchors = read_mem_anchors(&self.root)?;
+                    if anchors.is_empty() {
+                        return Err(CasError::InvalidInput(
+                            "mem sweep refused: the store has mem content but no \
+                             mem-anchors (it predates anchor tracking) — nothing is \
+                             provably live"
+                                .into(),
+                        ));
+                    }
+                    // Live set: every live anchor's manifest + tail + page
+                    // chunks, plus the zero chunk (every zero slot in every
+                    // manifest names it).
+                    let mut live_mem: BTreeSet<Hash> = BTreeSet::new();
+                    let mut zbody = 4096u64.to_le_bytes().to_vec();
+                    zbody.extend_from_slice(&[0u8; 4096]);
+                    live_mem.insert(object_hash(b"chunk", &zbody));
+                    let mut live_anchors: Vec<(Hash, Hash)> = Vec::new();
+                    for (fs_root, mman) in anchors {
+                        if !roots.contains(&fs_root) {
+                            continue;
+                        }
+                        let Some(entry) = mem_index.get(&mman) else {
+                            return Err(CasError::Missing(format!(
+                                "mem anchor's manifest missing: {}",
+                                hash_to_hex(&mman)
+                            )));
+                        };
+                        let body = read_object_from(&mem_old, entry, b"mman", &mman)?;
+                        let m = crate::memsnap::decode_manifest(&body)?;
+                        live_mem.insert(mman);
+                        live_mem.insert(m.tail_hash);
+                        for b in &m.blocks {
+                            for h in &b.page_hashes {
+                                live_mem.insert(*h);
+                            }
+                        }
+                        live_anchors.push((fs_root, mman));
+                    }
+                    // Copy live records in original offset order, rebasing.
+                    let mut live: Vec<(Hash, IndexEntry)> = mem_index
+                        .iter()
+                        .filter(|(h, _)| live_mem.contains(*h))
+                        .map(|(h, e)| (*h, *e))
+                        .collect();
+                    live.sort_by_key(|(_, e)| e.offset);
+                    let mut mem_new = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&mem_new_path)?;
+                    let mut new_mem_index: HashMap<Hash, IndexEntry> = HashMap::new();
+                    let mut new_mem_len = MAGIC_LEN;
+                    mem_new.write_all(MEM_FILE_MAGIC)?;
+                    for (h, entry) in &live {
+                        let mut buf = vec![0u8; entry.record_len as usize];
+                        mem_old.read_exact_at(&mut buf, entry.offset)?;
+                        mem_new.write_all(&buf)?;
+                        let env = encode_index_mem_record(h, new_mem_len, entry.record_len);
+                        meta_new.write_all(&env)?;
+                        meta_len += env.len() as u64;
+                        new_mem_index.insert(
+                            *h,
+                            IndexEntry {
+                                offset: new_mem_len,
+                                record_len: entry.record_len,
+                            },
+                        );
+                        new_mem_len += entry.record_len;
+                    }
+                    mem_bytes_reclaimed = mem_len.saturating_sub(new_mem_len);
+                    mem_new.sync_data()?;
+                    drop(mem_new);
+                    mem_copied = true;
+                    // The mem table's coverage watermark: meta_new's offset
+                    // at the end of the IndexMem section (heads follow).
+                    let mem_b_len = meta_len;
+                    mem_table = Some((new_mem_len, mem_b_len, new_mem_index));
+                    // Sweep the anchors file to the live anchors.
+                    {
+                        let mut f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&anchors_new_path)?;
+                        f.write_all(MEM_ANCHORS_MAGIC)?;
+                        for (r, m) in &live_anchors {
+                            f.write_all(&r.0)?;
+                            f.write_all(&m.0)?;
+                        }
+                        f.sync_data()?;
+                    }
+                } else {
+                    // Verbatim carry: copy the consistent prefix in bounded
+                    // reads (the envelopes were already replayed above, in
+                    // meta.log order).
+                    // The mem table's coverage watermark: meta_new's offset
+                    // at the end of the IndexMem section — the heads replay
+                    // AFTER this and are not IndexMem, so the next open's
+                    // harvest past b_len correctly skips them.
+                    let mem_b_len = meta_len;
+                    let mut mem_new = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&mem_new_path)?;
+                    let mut off = 0u64;
+                    let mut buf = vec![0u8; SCAN_CHUNK];
+                    while off < mem_len {
+                        let n = (mem_len - off).min(SCAN_CHUNK as u64) as usize;
+                        mem_old.read_exact_at(&mut buf[..n], off)?;
+                        mem_new.write_all(&buf[..n])?;
+                        off += n as u64;
+                    }
+                    mem_new.sync_data()?;
+                    drop(mem_new);
+                    mem_copied = true;
+                    mem_table = Some((mem_len, mem_b_len, mem_index));
                 }
-                mem_new.sync_data()?;
-                drop(mem_new);
-                mem_copied = true;
-                mem_table = Some((mem_len, mem_b_len, mem_index));
             }
         }
 
@@ -2105,6 +2521,11 @@ impl PackStore {
         std::fs::rename(&meta_new_path, self.root.join(META_LOG_FILE))?;
         if mem_copied {
             std::fs::rename(&mem_new_path, self.root.join(MEM_PACK_FILE))?;
+        }
+        // p112: the swept anchors file swaps in with the packs (reclaim_mem
+        // path only — the file was written when the sweep built it).
+        if reclaim_mem && mem_copied {
+            std::fs::rename(&anchors_new_path, self.root.join(MEM_ANCHORS_FILE))?;
         }
         let dir = std::fs::File::open(&self.root)?;
         dir.sync_all()?;
@@ -2208,7 +2629,12 @@ impl PackStore {
             data_len,
             meta_len,
         };
-        Ok(())
+        Ok(GcOutcome {
+            data_bytes_before,
+            data_bytes_after: data_len,
+            mem_bytes_reclaimed,
+            fs_objects_kept: reachable_count,
+        })
     }
 
     /// p69: drop meta.log's dead prefix — the envelopes below C = min(
@@ -3375,6 +3801,13 @@ impl MemStore {
             );
         }
         Ok(store)
+    }
+
+    /// p112: note a landed manifest's reachability edge (fs_root, mman) —
+    /// the mem-GC's liveness input. Written BEFORE the commit it belongs
+    /// to: an anchor without its manifest makes the sweep fail closed.
+    pub fn note_mem_anchor(&self, fs_root: &Hash, mman: &Hash) -> Result<()> {
+        append_mem_anchor(&self.root, fs_root, mman)
     }
 
     pub fn contains(&self, hash: &Hash) -> bool {

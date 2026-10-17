@@ -32,8 +32,8 @@ use crate::http_endpoint_v2::{BlobObjectListHandlerV2, InfoV2Handler, HTTP_ROOT_
 use crate::http_endpoint_v2::{
     AgentVfsBranchCreateHandlerV2, AgentVfsBlockCaptureHandlerV2, AgentVfsBlockEnsureImageHandlerV2,
     AgentVfsBlockGcImagesHandlerV2, AgentVfsBlockLandHandlerV2, AgentVfsBlockRestorePathHandlerV2,
-    AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2, AgentVfsRollbackHandlerV2,
-    AgentVfsStatusHandlerV2, AgentVfsTreeDeltaHandlerV2,
+    AgentVfsBranchDeleteHandlerV2, AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2,
+    AgentVfsGcHandlerV2, AgentVfsRollbackHandlerV2, AgentVfsStatusHandlerV2, AgentVfsTreeDeltaHandlerV2,
 };
 // === AGENTVFS LOCAL CHANGE END ===
 
@@ -197,6 +197,14 @@ lazy_static! {
         r.routes.insert(
             endpoint_v2!("/agentvfs/branch/select"),
             Box::new(AgentVfsBranchSelectHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/branch/delete"),
+            Box::new(AgentVfsBranchDeleteHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/gc"),
+            Box::new(AgentVfsGcHandlerV2{}),
         );
         r.routes.insert(
             endpoint_v2!("/agentvfs/status"),

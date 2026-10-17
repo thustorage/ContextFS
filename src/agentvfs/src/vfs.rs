@@ -2122,6 +2122,12 @@ pub struct AgentVfs {
     i_uid: u32,
     i_gid: u32,
     checkpoint_thread: Mutex<Option<CheckpointThread>>,
+    /// p112: the fork-child's GC-exclusion pin on the parent store. Held on
+    /// the AgentVfs (not the Arc-shared store) so it releases exactly with
+    /// the mount — the defer-fsync flusher's Arc<ObjectStore> must not
+    /// outlive it (the p112 bring-up hang: a same-path remount blocked on
+    /// the still-held pin).
+    _store_pin: Option<std::fs::File>,
     /// True when virtio-fs DAX is enabled for this mount.
     dax_enabled: bool,
     /// Path prefixes that receive the per-inode DAX mark (empty = all base
@@ -2467,6 +2473,7 @@ impl AgentVfs {
             }
         }
 
+        let mut store_pin = None;
         let store = match &cfg.parent_store {
             // Phase 6 sandbox fork: the child appends only to its own pack
             // (single-writer respected); the parent store is opened
@@ -2474,7 +2481,25 @@ impl AgentVfs {
             Some(parent) => {
                 let parent =
                     ObjectStore::new_pack_read_only(Path::new(parent)).map_err(map_cas)?;
-                Arc::new(ObjectStore::new_pack_layered(Path::new(&cfg.store), parent))
+                let child = ObjectStore::new_pack_layered(Path::new(&cfg.store), parent);
+                // p112: pin the parent store against GC for this child's
+                // lifetime (the pin carries the parent's live head set —
+                // the complete closure this child can reference). The id is
+                // the child store path's hash + pid: unique per mount —
+                // two children of one process with the same store-dir
+                // basename would otherwise collide on the pin file. The pin
+                // File rides the AgentVfs (NOT the Arc-shared store) so it
+                // releases exactly with the mount.
+                let child_id = {
+                    let h = blake3::hash(cfg.store.as_bytes());
+                    format!(
+                        "c-{}-{}",
+                        &h.to_hex().as_str()[..16],
+                        std::process::id()
+                    )
+                };
+                store_pin = Some(child.pin_parent(&child_id).map_err(map_cas)?);
+                Arc::new(child)
             }
             None => Arc::new(ObjectStore::new_pack(Path::new(&cfg.store))),
         };
@@ -2584,6 +2609,7 @@ impl AgentVfs {
             i_uid,
             i_gid,
             checkpoint_thread: Mutex::new(None),
+            _store_pin: store_pin,
             last_open_rewound: Mutex::new(Vec::new()),
             dax_enabled: cfg.dax,
             dax_prefixes: cfg.dax_prefixes.clone(),
@@ -2697,6 +2723,7 @@ impl AgentVfs {
             i_uid,
             i_gid,
             checkpoint_thread: Mutex::new(None),
+            _store_pin: None, // a read-only view never pins (p112)
             last_open_rewound: Mutex::new(Vec::new()),
             dax_enabled: false,
             dax_prefixes: Vec::new(),
@@ -3515,6 +3542,40 @@ impl AgentVfs {
         };
         self.store.write_ref(name, &head).map_err(map_cas)?;
         Ok(head)
+    }
+
+    /// p112: delete a branch ref. Refuses the currently mounted branch (the
+    /// daemon serves one branch; deleting it under the mount would strand
+    /// every later commit's write_ref target). Ok(false) for an unknown
+    /// ref (idempotent). The pack backend's zero-root tombstone makes the
+    /// deletion crash-safe; the tree's objects are the p112 GC sweep's
+    /// business, never the delete's.
+    pub fn branch_delete(&self, name: &str) -> io::Result<bool> {
+        let control = self.control_lock();
+        if control.branch == name {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agentvfs: cannot delete the mounted branch '{name}'"),
+            ));
+        }
+        self.store.delete_ref(name).map_err(map_cas)
+    }
+
+    /// p112c/d: the GC verb. Maintenance operation — runs the sweep with the
+    /// control lock held (commits block, reads continue; compact rebuilds
+    /// the store's own read/append state across the swap). Does NOT
+    /// auto-commit: a dirty pending set fails the sweep loudly ("checkpoint
+    /// first"), which on the block arm is also what keeps a live-upper
+    /// harvest from ever running here. Refuses while a fork child's pin is
+    /// live; reclaim_mem additionally fails closed on pre-anchor stores.
+    pub fn gc_store(&self, reclaim_mem: bool) -> io::Result<String> {
+        let _control = self.control_lock();
+        let out = self.store.gc(reclaim_mem).map_err(map_cas)?;
+        Ok(format!(
+            "{{\"data_bytes_before\":{},\"data_bytes_after\":{},\"mem_bytes_reclaimed\":{},\"fs_objects_kept\":{}}}",
+            out.data_bytes_before, out.data_bytes_after, out.mem_bytes_reclaimed,
+            out.fs_objects_kept
+        ))
     }
 
     /// Branch-select: switch the mounted branch to `name` — a
@@ -4646,7 +4707,7 @@ impl AgentVfs {
             if let Some(len) = staged_max {
                 if len > st.st_size as u64 {
                     st.st_size = len as i64;
-                    st.st_blocks = ((len + 511) / 512) as i64;
+                    st.st_blocks = len.div_ceil(512) as i64;
                 }
             }
         }

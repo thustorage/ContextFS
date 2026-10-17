@@ -513,6 +513,20 @@ class FcAgentvfsAdapter:
                              "threads": 8, "batch_size": 1048576}}
 
     @staticmethod
+    def _fc_family_serve():
+        # p119 family serve: ONE memsnap serve for a fork's whole child
+        # family instead of one per child — repeated --sock/
+        # --backend-sock pairs (pair order = child order), one manifest,
+        # one shared chunk source; per-child served_bytes then comes from
+        # the SERVED_CHILD rollup lines. DEFAULT ON since 2026-10-17
+        # (evidence: gate9d 43/43 ×2 on the single-pair path + the
+        # pytest-5631 fanout A/B 2+2 interleaved: engagement proven via
+        # SERVED_CHILD×4 on both forks, fork f1 4.17/4.22 → 3.83/3.83 s,
+        # fork f2 suffix-bound parity, rc validation clean);
+        # AGENTVFS_FC_FAMILY_SERVE=0 opts back out to per-child serves.
+        return os.environ.get("AGENTVFS_FC_FAMILY_SERVE") != "0"
+
+    @staticmethod
     def _hugepages():
         # opt-in for now (the memserve granule path's gate evidence comes
         # first); AGENTVFS_FC_HUGEPAGES=1
@@ -939,6 +953,34 @@ class FcAgentvfsAdapter:
                 return proc
             time.sleep(0.1)
         raise RuntimeError(f"memsnap serve sockets never appeared — see {dir}/serve.log")
+
+    def _start_serve_family(self, manifest, store, cdirs, log_path):
+        """p119 family serve: ONE memsnap serve --firecracker for the whole
+        fork family — repeated --sock/--backend-sock pairs (pair i belongs
+        to child i; each child's nydusd/FC still connect to ITS pair), one
+        manifest, one shared chunk source. Binds every pair before
+        returning (the same 30 s deadline discipline as _start_serve); the
+        single stdout/stderr stream goes to log_path (serve-family.log)."""
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        slog = open(log_path, "ab", buffering=0)
+        argv = [MEMSNAP, "serve", "--firecracker",
+                "--manifest", manifest, "--store", str(store)]
+        for d in cdirs:
+            argv += ["--sock", str(d / "serve.sock"),
+                     "--backend-sock", str(d / "serve-backend.sock")]
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=slog, stderr=subprocess.STDOUT)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"memsnap family serve exited early — see {log_path}")
+            if all((d / "serve.sock").exists() and (d / "serve-backend.sock").exists()
+                   for d in cdirs):
+                return proc
+            time.sleep(0.1)
+        proc.kill()
+        raise RuntimeError(f"memsnap family serve sockets never appeared — see {log_path}")
 
     def _kill_active(self):
         for p in (self.fc_proc, self.nydusd_proc, self.serve_proc):
@@ -3052,6 +3094,13 @@ class FcAgentvfsAdapter:
         vmstate = self.ckpt_snap[parent_ckpt]
         manifest = self.ckpt_manifest[parent_ckpt]
         use_uffd = self.restore_mode != "file"
+        # p119: the fs/uffd arm may collapse the per-child serves into ONE
+        # family serve (opt-in knob, default off; the block arm's fork path
+        # is untouched and stays per-child).
+        family = (use_uffd and not self._block() and n >= 1
+                  and self._fc_family_serve())
+        family_serve = None
+        family_log = self.sandbox / f"{label}-family" / "serve-family.log"
         mem = self.sandbox / f"snap-{parent_ckpt}.mem"  # file fallback only
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
@@ -3144,10 +3193,20 @@ class FcAgentvfsAdapter:
                 os.symlink("uppers/upper-copy.img", cimg / "upper.img")
                 c["block_upper_copy"] = copy
 
+        # p119 family serve: ONE process owns every child's pair. All its
+        # sockets are bound before the children spawn (the children's
+        # nydusd/FC connect to their own pair unchanged); tracked on the
+        # side — c["serve"] stays None so the per-child wait and cleanup
+        # skip it.
+        if family:
+            family_serve = self._start_serve_family(
+                manifest, self._store(), [c["dir"] for c in children],
+                family_log)
+
         def spawn(c):
             cdir = c["dir"]
             c["serve"] = (self._start_serve(manifest, self._store(), cdir)
-                          if use_uffd else None)
+                          if use_uffd and family_serve is None else None)
             c["nydusd"] = self._start_nydusd(cdir, cdir / "serve-backend.sock"
                                              if use_uffd else None)
             c["fc"], c["fifo_fd"] = self._start_fc(cdir, cdir / "guest.log")
@@ -3203,6 +3262,10 @@ class FcAgentvfsAdapter:
         for t in threads:
             t.join()
         if errs:
+            # a spawn error aborts before the run-loop try below: kill the
+            # family serve here so the abort cannot orphan it
+            if family_serve is not None and family_serve.poll() is None:
+                family_serve.kill()
             raise RuntimeError(f"fork child spawn failed ({'; '.join(errs)})")
         if self._block():
             # The parent's live-upper binding is restored before any parent
@@ -3269,7 +3332,32 @@ class FcAgentvfsAdapter:
                     "done": "ASRUN_DONE" in text or "CHILD_DONE" in text,
                     "wedged": bool(c.get("wedged")),
                 })
+            if family_serve is not None:
+                # p119: one wait for the whole family — every child's
+                # fc+nydusd are dead by now, so the family serve's streams
+                # are all gone and it exits on its own; per-child
+                # served_bytes comes from the SERVED_CHILD rollup lines
+                # (1-based child = pair order), None where a child has
+                # none.
+                try:
+                    family_serve.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    family_serve.kill()
+                try:
+                    ftext = family_log.read_text(errors="replace")
+                except OSError:
+                    ftext = ""
+                served_by_child = {
+                    int(m.group(1)): int(m.group(2))
+                    for m in re.finditer(
+                        r"^SERVED_CHILD child=(\d+) faults=\d+ pages=\d+ "
+                        r"bytes=(\d+)", ftext, re.M)
+                }
+                for rec in per_child:
+                    rec["served_bytes"] = served_by_child.get(rec["idx"])
         finally:
+            if family_serve is not None and family_serve.poll() is None:
+                family_serve.kill()
             for c in children:
                 for p in (c["fc"], c["nydusd"], c.get("serve")):
                     if p and p.poll() is None:
@@ -3290,6 +3378,15 @@ class FcAgentvfsAdapter:
                         except OSError:
                             pass
                 _shutil.rmtree(c["dir"], ignore_errors=True)
+            # p119: preserve the family serve log alongside the per-child
+            # ones (it lives outside the removed child dirs)
+            import shutil as _shutil
+            if family_serve is not None and family_log.exists():
+                try:
+                    _shutil.copy2(family_log, self.run_dir / "run"
+                                  / f"serve-family-{label}.log")
+                except OSError:
+                    pass
         return {
             "verb": "fork", "label": label, "n": n,
             "latency_us": int((time.perf_counter() - t0) * 1e6),

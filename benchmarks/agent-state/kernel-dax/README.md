@@ -167,3 +167,26 @@ one).
     NOTIFY=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
     # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify
+
+## p120: notify phase 2 (fuse-notify-attrupdate.patch)
+
+`NOTIFY2=1` (→ `vmlinuz-notify2`): the invalidate→update half of the
+p75 revalidation-class fix, on top of the notify stack. Two pieces:
+kind-3 ATTR_UPDATE records (the daemon's post-mutation parent-dir
+attr pushes, `len` = the TTL seconds for the refreshed entry) apply
+through `fuse_agentvfs_attr_update` — cached attrs refreshed IN PLACE
+under the ctime discard-older rule (a reply-path update that raced
+ahead of the push wins; the helper's attr_version bump also
+snapshot-stales the guest's own pre-push in-flight replies), dirs
+only, no dentry or page-cache effect; and `fuse_dir_changed_local`
+suppresses the stock invalidate-the-parent on the six LOCAL
+child-mutation sites when the channel is armed (the reverse-inval
+path keeps its invalidation — an out-of-band swap has no push
+covering it). Unarmed mounts are byte-for-byte stock. Needs the
+p120-phase-2 daemon (the TTL-carrying ATTR_UPDATE encoder). The
+patch STAYS applied like notify; any other variant on a
+notify2-patched tree fails loudly (guard first in the stack order).
+
+    NOTIFY2=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify2

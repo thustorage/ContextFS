@@ -1,0 +1,215 @@
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -426,12 +426,16 @@
+ };
+ 
+ struct fuse_agentvfs_notify_rec {
+-	__u32 kind;		/* 1 = INVAL_ENTRY, 2 = INVAL_INODE */
++	__u32 kind;		/* 1 = INVAL_ENTRY, 2 = INVAL_INODE, 3 = ATTR_UPDATE */
+ 	__u32 namelen;		/* kind 1 only */
+-	__u64 nodeid;		/* kind 1: parent dir; kind 2: the inode */
++	__u64 nodeid;		/* kind 1: parent dir; kinds 2/3: the inode */
+ 	__u64 off;		/* kind 2 only: range start */
+-	__u64 len;		/* kind 2 only: 0 = to EOF */
+-	/* __u8 name[namelen] for kind 1: inline, no NUL. */
++	__u64 len;		/* kind 2: 0 = to EOF; kind 3: refreshed attr's
++				 * TTL seconds (the daemon's choice; 0 = expire
++				 * at once, the TTL-revalidation backstop) */
++	/* kind 1: __u8 name[namelen] inline, no NUL.
++	 * kind 3 (p120): struct fuse_attr inline (88 bytes) — a cached-attr
++	 * REFRESH, never an invalidation. */
+ };
+ 
+ /* The pool post lives in virtio_fs.c; reachable only when virtiofs is
+@@ -444,6 +448,12 @@
+ static inline void virtio_fs_notify_pool_post(struct fuse_mount *fm) {}
+ #endif
+ 
++/* p120: apply one ATTR_UPDATE record — refresh the inode's cached attrs
++ * in place (freshness, not invalidation). Defined in inode.c; called
++ * from the notify apply path with fc->killsb read-held. */
++void fuse_agentvfs_attr_update(struct fuse_conn *fc, u64 nodeid,
++			       struct fuse_attr *attr, u64 ttl_secs);
++
+ #define FUSE_ARGS(args) struct fuse_args args = {}
+ 
+ /** The request IO state (for asynchronous processing) */
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -408,6 +408,77 @@
+ 	fuse_change_attributes_i(inode, attr, sx, attr_valid, attr_version, 0);
+ }
+ 
++/*
++ * AgentVFS p120: apply one ATTR_UPDATE push — refresh the inode's cached
++ * attrs IN PLACE (freshness, not invalidation: no dentry effect, no
++ * page-cache effect). This is the invalidate->update half of the parent-
++ * dir revalidation-storm fix; fuse_dir_changed_local() in dir.c is the
++ * other. ttl_secs is the daemon's TTL choice for the refreshed entry
++ * (0 = expire at once: degenerate and safe, the TTL revalidation
++ * backstop owns it — never a stall).
++ *
++ * Runs under the notify apply path's down_read(&fc->killsb) (the
++ * fuse_notify_store liveness pattern), in process context, NEVER under
++ * fsvq->lock.
++ */
++void fuse_agentvfs_attr_update(struct fuse_conn *fc, u64 nodeid,
++			       struct fuse_attr *attr, u64 ttl_secs)
++{
++	struct inode *inode;
++	struct fuse_inode *fi;
++	struct timespec64 new_ctime;
++	u64 attr_valid;
++
++	/* The wire attr's layout is the p118/p120 record contract. */
++	BUILD_BUG_ON(sizeof(struct fuse_attr) != 88);
++
++	/* The stock attr-reply validation (dir.c getattr/setattr/lookup all
++	 * gate on it): a garbage push must not write garbage perms or size. */
++	if (fuse_invalid_attr(attr))
++		return;
++
++	inode = fuse_ilookup(fc, nodeid, NULL);
++	if (!inode)
++		return;
++	/*
++	 * The daemon's contract is parent dirs only (pushes ride the
++	 * child-list mutations). A regular file's cache_mask fields
++	 * (writeback mtime/size/ctime) are guest-owned — a pushed
++	 * overwrite there would lie about dirty state; refuse the whole
++	 * class instead of special-casing it.
++	 */
++	if (!S_ISDIR(inode->i_mode))
++		goto out;
++	fi = get_fuse_inode(inode);
++	new_ctime.tv_sec = attr->ctime;
++	/* Sanitize BEFORE the compare so the compared and the stored value
++	 * (common() clamps identically) can never diverge. */
++	new_ctime.tv_nsec = min_t(u32, attr->ctimensec, NSEC_PER_SEC - 1);
++	attr_valid = fuse_time_to_jiffies(ttl_secs, 0);
++	spin_lock(&fi->lock);
++	/*
++	 * Discard-older, atomic with the apply: the daemon stamps ctime at
++	 * the mutation from the host realtime clock — the same source
++	 * every reply's attrs carry — so a reply-path update that raced
++	 * ahead of this push (the guest's own setattr, a fresher lookup or
++	 * getattr reply) holds a strictly newer ctime and the stale push
++	 * drops. A tie is the same mutation seen twice: apply
++	 * idempotently. The common helper's attr_version bump then
++	 * snapshot-stales the guest's own in-flight replies, so a PRE-push
++	 * getattr reply landing after this refresh is discarded by the
++	 * reply path's existing version check — the p120 spec §3 version
++	 * rule, both directions.
++	 */
++	if (timespec64_compare(&new_ctime, &inode_get_ctime(inode)) >= 0) {
++		fuse_change_attributes_common(inode, attr, NULL, attr_valid,
++					      0, 0);
++		i_size_write(inode, attr->size);
++	}
++	spin_unlock(&fi->lock);
++out:
++	iput(inode);
++}
++
+ static void fuse_init_submount_lookup(struct fuse_submount_lookup *sl,
+ 				      u64 nodeid)
+ {
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -136,6 +136,24 @@
+ }
+ 
+ /*
++ * AgentVFS p120: the LOCAL child-mutation shape of fuse_dir_changed. With
++ * the notify channel armed the daemon replaces this invalidation with an
++ * ATTR_UPDATE push carrying the dir's FRESH attrs (invalidate->update —
++ * the p75 revalidation-storm class): suppress the invalidation here and
++ * let the push refresh the cache. Unarmed mounts are byte-for-byte
++ * stock. The iversion half is inert either way (fuse clears SB_I_VERSION
++ * at mount). The reverse-inval path keeps the full invalidation — an
++ * out-of-band swap has no ATTR_UPDATE covering it
++ * (fuse_reverse_inval_entry calls fuse_dir_changed directly).
++ */
++static void fuse_dir_changed_local(struct inode *dir)
++{
++	if (get_fuse_conn(dir)->agentvfs_notify)
++		return;
++	fuse_dir_changed(dir);
++}
++
++/*
+  * Mark the attributes as stale due to an atime change.  Avoid the invalidate if
+  * atime is not used.
+  */
+@@ -705,7 +723,7 @@
+ 	d_instantiate(entry, inode);
+ 	entry->d_time = epoch;
+ 	fuse_change_entry_timeout(entry, &outentry);
+-	fuse_dir_changed(dir);
++	fuse_dir_changed_local(dir);
+ 	err = generic_file_open(inode, file);
+ 	if (!err) {
+ 		file->private_data = ff;
+@@ -846,7 +864,7 @@
+ 		entry->d_time = epoch;
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	}
+-	fuse_dir_changed(dir);
++	fuse_dir_changed_local(dir);
+ 	return d;
+ 
+  out_put_forget_req:
+@@ -1020,7 +1038,7 @@
+ 	args.in_args[1].value = entry->d_name.name;
+ 	err = fuse_simple_request(fm, &args);
+ 	if (!err) {
+-		fuse_dir_changed(dir);
++		fuse_dir_changed_local(dir);
+ 		fuse_entry_unlinked(entry);
+ 	} else if (err == -EINTR || err == -ENOENT)
+ 		fuse_invalidate_entry(entry);
+@@ -1044,7 +1062,7 @@
+ 	args.in_args[1].value = entry->d_name.name;
+ 	err = fuse_simple_request(fm, &args);
+ 	if (!err) {
+-		fuse_dir_changed(dir);
++		fuse_dir_changed_local(dir);
+ 		fuse_entry_unlinked(entry);
+ 	} else if (err == -EINTR || err == -ENOENT)
+ 		fuse_invalidate_entry(entry);
+@@ -1080,9 +1098,9 @@
+ 		if (flags & RENAME_EXCHANGE)
+ 			fuse_update_ctime(d_inode(newent));
+ 
+-		fuse_dir_changed(olddir);
++		fuse_dir_changed_local(olddir);
+ 		if (olddir != newdir)
+-			fuse_dir_changed(newdir);
++			fuse_dir_changed_local(newdir);
+ 
+ 		/* newent will end up negative */
+ 		if (!(flags & RENAME_EXCHANGE) && d_really_is_positive(newent))
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1444,6 +1444,21 @@
+ 			fuse_reverse_inval_inode(fc, rec->nodeid,
+ 						 (loff_t)rec->off,
+ 						 (loff_t)rec->len);
++		} else if (rec->kind == 3) {
++			/* ATTR_UPDATE (p120): refresh the inode's cached
++			 * attrs in place — the discard-older rule and the
++			 * dirs-only contract live in the callee. len
++			 * carries the daemon's TTL choice (seconds) for
++			 * the refreshed entry; the 88-byte wire attr
++			 * follows the header inline. */
++			struct fuse_attr attr;
++
++			if (rec->namelen || pos + sizeof(attr) > batch_len)
++				break;
++			memcpy(&attr, notify->batch + pos, sizeof(attr));
++			pos += sizeof(attr);
++			fuse_agentvfs_attr_update(fc, rec->nodeid, &attr,
++						  rec->len);
+ 		} else {
+ 			break;
+ 		}

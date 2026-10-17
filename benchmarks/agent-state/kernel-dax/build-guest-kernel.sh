@@ -34,6 +34,15 @@
 # building any other variant on a notify-patched tree is the guarded
 # error below.
 #
+# NOTIFY2=1 additionally applies fuse-notify-attrupdate.patch (p120 phase
+# 2: the ATTR_UPDATE handler — kind-3 records refresh cached dir attrs in
+# place under the ctime discard-older rule — plus fuse_dir_changed_local,
+# the armed-only suppression of the local-mutation dir-attr invalidation)
+# ON TOP of the notify stack and installs vmlinuz-notify2
+# (LOCALVERSION -notify2). It STAYS applied too; building any other
+# variant (plain notify included) on a notify2-patched tree is the
+# guarded error below.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
@@ -45,6 +54,7 @@
 #        ATIME_ONLY (default unset; 1 = the p77 bisect variant)
 #        PROBE (default unset; 1 = the p98 reclaim-probe variant)
 #        NOTIFY (default unset; 1 = the p118 notify-channel variant)
+#        NOTIFY2 (default unset; 1 = the p120 notify phase-2 variant)
 set -euo pipefail
 
 KVER=6.17.13
@@ -60,6 +70,7 @@ ATTRCACHE_PATCH=$PATCHDIR/fuse-attrcache-keep.patch
 ATIME_PATCH=$PATCHDIR/fuse-atime-cache.patch
 PROBE_PATCH=$PATCHDIR/fuse-dax-reclaim-probe.patch
 NOTIFY_PATCH=$PATCHDIR/fuse-notify-queue.patch
+NOTIFY2_PATCH=$PATCHDIR/fuse-notify-attrupdate.patch
 SRC=$KBUILD/linux-$KVER
 VARIANT=dax
 if [ "${COMPOUND_RO:-}" = "1" ]; then VARIANT=compound; fi
@@ -67,6 +78,7 @@ if [ "${ATTRCACHE:-}" = "1" ]; then VARIANT=attrcache; fi
 if [ "${ATIME_ONLY:-}" = "1" ]; then VARIANT=atimeonly; fi
 if [ "${PROBE:-}" = "1" ]; then VARIANT=daxprobe; fi
 if [ "${NOTIFY:-}" = "1" ]; then VARIANT=notify; fi
+if [ "${NOTIFY2:-}" = "1" ]; then VARIANT=notify2; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -102,7 +114,7 @@ compound_stack_present() {
   patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1 && return 0
   patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1
 }
-if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ]; then
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ]; then
   if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound+dax-skip patches already applied"
   elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
@@ -126,7 +138,15 @@ elif compound_stack_present; then
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
-if [ "$VARIANT" = notify ]; then
+if [ "$VARIANT" != notify2 ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
+  # Top-of-stack guard, checked FIRST: on a notify2-patched tree every
+  # other variant — plain notify included — would silently ship the
+  # ATTR_UPDATE handler and the armed-only dir-attr suppression.
+  echo "[kernel-dax] ERROR: notify2 patch applied but building $VARIANT —" >&2
+  echo "  revert (patch -p1 -R < $NOTIFY2_PATCH) first." >&2
+  exit 1
+fi
+if [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ]; then
   # p118 notify channel: top of the compound stack, STAYS applied (like
   # compound itself — its hunks sit in fuse_i.h/inode.c/virtio_fs.c next
   # to the compound ones, so a bare compound reverse-check would misfire
@@ -143,6 +163,16 @@ elif patch -p1 -R --dry-run -s < "$NOTIFY_PATCH" >/dev/null 2>&1; then
   echo "[kernel-dax] ERROR: notify patch applied but building $VARIANT —" >&2
   echo "  revert (patch -p1 -R < $NOTIFY_PATCH) first." >&2
   exit 1
+fi
+if [ "$VARIANT" = notify2 ]; then
+  # p120 phase 2: top of the notify stack, STAYS applied (its hunks sit
+  # next to the notify ones in fuse_i.h/inode.c/dir.c/virtio_fs.c — same
+  # shared-tree misfire argument; the guard above keeps it honest).
+  if patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
+    echo "[kernel-dax] notify2 patch already applied"
+  else
+    patch -p1 < "$NOTIFY2_PATCH"
+  fi
 fi
 if [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ]; then
   # The atime half of the attrcache patch (the whole file for attrcache,

@@ -417,6 +417,7 @@ impl EndpointHandler for AgentVfsBlockGcImagesHandlerV2 {
 }
 // === AGENTVFS LOCAL CHANGE END ===
 
+// === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs tree-delta verb ===
 /// Request body of `POST /agentvfs/tree_delta`.
 #[derive(Deserialize)]
 struct AgentVfsTreeDeltaCmd {
@@ -445,7 +446,9 @@ impl EndpointHandler for AgentVfsTreeDeltaHandlerV2 {
     }
 }
 // === AGENTVFS LOCAL CHANGE END ===
+// === AGENTVFS LOCAL CHANGE BEGIN: the vendored manifest trims dev-deps — gate the stock tests module ===
 #[cfg(test)]
+// === AGENTVFS LOCAL CHANGE END ===
 mod tests {
     use super::*;
     use crate::http::{ApiError, ApiResponse, ApiResponsePayload, HttpError};

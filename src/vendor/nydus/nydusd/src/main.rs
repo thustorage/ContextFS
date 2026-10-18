@@ -585,6 +585,10 @@ fn process_fs_service(
                 .into());
             }
             // === AGENTVFS LOCAL CHANGE END ===
+            // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) — the call site ===
+            // Upstream's call is six args on one line; the vendored call
+            // carries the seventh (`request_queues`, computed in the block
+            // above).
             let _ = apisock.as_ref();
             DAEMON_CONTROLLER.set_daemon(virtiofs::create_virtiofs_daemon(
                 daemon_id,
@@ -595,6 +599,7 @@ fn process_fs_service(
                 bti,
                 request_queues,
             )?);
+            // === AGENTVFS LOCAL CHANGE END ===
         }
     }
 

@@ -873,6 +873,9 @@ pub fn create_vfs_backend(
     }
     // === AGENTVFS LOCAL CHANGE END ===
 
+    // === AGENTVFS LOCAL CHANGE BEGIN: the Arc wrap + the done-log ===
+    // Upstream: `let vfs = Vfs::new(opts); Ok(Arc::new(vfs))`. Here the
+    // Arc lands first so the done-log can print the final options.
     let vfs = Arc::new(fuse_backend_rs::api::Vfs::new(opts));
     info!(
         "agentvfs create_vfs_backend done: no_opendir={} vfs={:p}",
@@ -880,6 +883,7 @@ pub fn create_vfs_backend(
         Arc::as_ptr(&vfs)
     );
     Ok(vfs)
+    // === AGENTVFS LOCAL CHANGE END ===
 }
 
 #[cfg(test)]

@@ -43,6 +43,13 @@
 # variant (plain notify included) on a notify2-patched tree is the
 # guarded error below.
 #
+# NOTIFY2PROBE=1 = the notify2 stack PLUS the p98 reclaim probe (the
+# harness's fs-arm default kernel: the p120 default flip loses the
+# standing wedge instrumentation otherwise). The probe is applied for
+# the build and REVERTED at exit (the probe block's trap), so the shared
+# tree returns to the notify2 stack — a notify2probe build leaves the
+# tree exactly where a notify2 build would.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
@@ -55,6 +62,8 @@
 #        PROBE (default unset; 1 = the p98 reclaim-probe variant)
 #        NOTIFY (default unset; 1 = the p118 notify-channel variant)
 #        NOTIFY2 (default unset; 1 = the p120 notify phase-2 variant)
+#        NOTIFY2PROBE (default unset; 1 = notify2 + the p98 probe — the
+#                    harness fs-arm default post-p120-flip)
 set -euo pipefail
 
 KVER=6.17.13
@@ -79,6 +88,7 @@ if [ "${ATIME_ONLY:-}" = "1" ]; then VARIANT=atimeonly; fi
 if [ "${PROBE:-}" = "1" ]; then VARIANT=daxprobe; fi
 if [ "${NOTIFY:-}" = "1" ]; then VARIANT=notify; fi
 if [ "${NOTIFY2:-}" = "1" ]; then VARIANT=notify2; fi
+if [ "${NOTIFY2PROBE:-}" = "1" ]; then VARIANT=notify2probe; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -114,7 +124,7 @@ compound_stack_present() {
   patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1 && return 0
   patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1
 }
-if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ]; then
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ]; then
   if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound+dax-skip patches already applied"
   elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
@@ -138,7 +148,7 @@ elif compound_stack_present; then
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
-if [ "$VARIANT" != notify2 ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
+if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
   # Top-of-stack guard, checked FIRST: on a notify2-patched tree every
   # other variant — plain notify included — would silently ship the
   # ATTR_UPDATE handler and the armed-only dir-attr suppression.
@@ -146,7 +156,7 @@ if [ "$VARIANT" != notify2 ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/d
   echo "  revert (patch -p1 -R < $NOTIFY2_PATCH) first." >&2
   exit 1
 fi
-if [ "$VARIANT" = notify2 ]; then
+if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ]; then
   # Probe the stack TOP-FIRST and never the layers under it: the
   # attrupdate patch's hunks sit INSIDE the notify patch's context, so a
   # notify-only exact reverse-check misfires on a notify2 tree — and a
@@ -197,7 +207,7 @@ elif patch -p1 -R --dry-run -s < "$ATTRCACHE_PATCH" >/dev/null 2>&1 || \
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
-if [ "$VARIANT" = daxprobe ]; then
+if [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify2probe ]; then
   # p98 probe rides the compound stack; revert on any exit so the shared
   # tree stays at the compound stack for the other variants.
   if patch -p1 -R --dry-run -s < "$PROBE_PATCH" >/dev/null 2>&1; then

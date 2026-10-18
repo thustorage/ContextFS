@@ -190,3 +190,15 @@ notify2-patched tree fails loudly (guard first in the stack order).
     NOTIFY2=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
     # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify2
+
+## p120 flip: notify2probe (the harness fs-arm default)
+
+`NOTIFY2PROBE=1` (→ `vmlinuz-notify2probe`): the notify2 stack plus the
+p98 reclaim probe on top (applied for the build, reverted at exit — the
+tree returns to the notify2 stack). This is the harness fs-arm default
+since the p120 phase-2 flip (2026-10-18): the flip loses no wedge
+instrumentation the daxprobe default carried.
+
+    NOTIFY2PROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify2probe

@@ -413,15 +413,18 @@ const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
 /// and falls back to the stock open path).
 const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
 
-/// p118 (**default OFF** — the spike is opt-in): advertise the vendor
-/// INIT bit `AGENTVFS_NOTIFY` (flags2 bit 41), arm the daemon-side
-/// park/complete channel, and let the swap paths push invalidation
-/// batches into the guest (`=1` arms). The first consumer is the
+/// p118 (**default ON since the p120 phase-2 flip, 2026-10-18** — the
+/// spike + the three census A/Bs (class −62.6/−87.0/−92.6%, wall never
+/// regressed) + the gate14 armed column 48/48; `=0` opts out):
+/// advertise the vendor INIT bit `AGENTVFS_NOTIFY` (flags2 bit 41), arm
+/// the daemon-side park/complete channel, and let the swap paths push
+/// invalidation batches into the guest. The first consumer is the
 /// rollback/branch-swap visibility envelope: post-swap reads observe new
-/// content at the interrupt, not at the TTL. Inert against stock guests
-/// (they never offer bit 41, so no LISTEN is ever posted); a notify-
-/// armed daemon against a stock guest simply never parks anything.
-/// `=0`/unset = stock.
+/// content at the interrupt, not at the TTL; p120 phase 2 adds the
+/// parent-dir ATTR_UPDATE refreshes + the live-conditioned 30 s reply
+/// TTL. Inert against stock guests (they never offer bit 41, so no
+/// LISTEN is ever posted); a notify-armed daemon against a stock guest
+/// simply never parks anything. `=0` = stock.
 const ENV_NOTIFY: &str = "AGENTVFS_NOTIFY";
 
 /// p120: the reply-TTL backstop the notify channel buys. When — and
@@ -2368,7 +2371,8 @@ pub struct AgentVfs {
     /// ENV_COMPOUND_RO). Gates the INIT advertise and the `compound_ro`
     /// serve.
     compound_ro_on: bool,
-    /// p118: armed by `AGENTVFS_NOTIFY=1` (opt-in; see ENV_NOTIFY). Gates
+    /// p118: armed unless `AGENTVFS_NOTIFY=0` (default ON since the p120
+    /// phase-2 flip; see ENV_NOTIFY). Gates
     /// the INIT advertise and the swap paths' batch build+push.
     notify_on: bool,
     /// p118: the daemon-side channel endpoint (installed by the nydusd
@@ -2824,7 +2828,7 @@ impl AgentVfs {
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
             no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() != Ok("0"), // default ON (§4bs re-flip on the p80 fix; =0 opts out)
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
-            notify_on: std::env::var(ENV_NOTIFY).as_deref() == Ok("1"),
+            notify_on: std::env::var(ENV_NOTIFY).as_deref() != Ok("0"), // default ON (the p120 phase-2 flip, 2026-10-18; =0 opts out)
             notify_sink: Mutex::new(None),
             notify_live: Mutex::new(Arc::new(AtomicBool::new(false))),
             attr_updates: Arc::new(AttrCoalescer::default()),
@@ -2968,8 +2972,8 @@ impl AgentVfs {
         self.dax_enabled
     }
 
-    /// p118: whether the notify channel is armed (the `AGENTVFS_NOTIFY=1`
-    /// mount). The nydusd backend probes this to arm its park/complete
+    /// p118: whether the notify channel is armed (the `AGENTVFS_NOTIFY`
+    /// mount — default ON since the p120 phase-2 flip; `=0` opts out). The nydusd backend probes this to arm its park/complete
     /// channel and install the sink — the DAX probe's shape.
     pub fn notify_enabled(&self) -> bool {
         self.notify_on

@@ -1516,7 +1516,8 @@ fn statfs_and_init_options() {
     let opts = fs.init(fuse_backend_rs::abi::fuse_abi::FsOptions::all()).unwrap();
     use fuse_backend_rs::abi::fuse_abi::FsOptions;
     // p73 B1: the default-on compound advertise rides INIT_EXT (flags2 bit
-    // 40).
+    // 40); the p120 phase-2 flip (2026-10-18) adds the default-on notify
+    // advertise (bit 41) to the same word.
     let want = FsOptions::ASYNC_READ
         | FsOptions::PARALLEL_DIROPS
         | FsOptions::BIG_WRITES
@@ -1524,7 +1525,8 @@ fn statfs_and_init_options() {
         | FsOptions::HANDLE_KILLPRIV
         | FsOptions::CACHE_SYMLINKS
         | FsOptions::INIT_EXT
-        | FsOptions::AGENTVFS_COMPOUND_RO;
+        | FsOptions::AGENTVFS_COMPOUND_RO
+        | FsOptions::AGENTVFS_NOTIFY;
     assert_eq!(opts, want);
     assert!(!opts.contains(FsOptions::WRITEBACK_CACHE));
     let st = fs.statfs(&ctx(), ROOT_ID).unwrap();
@@ -1532,12 +1534,14 @@ fn statfs_and_init_options() {
     assert!(st.f_blocks > 0);
 }
 
-/// p73 B1: the `=0` opt-out drops the compound advertise (INIT_EXT leaves
-/// with it — nothing else in the default set needs flags2).
+/// p73 B1: the `=0` opt-out drops the compound advertise. (The p120
+/// phase-2 flip added the default-on notify advertise, which also needs
+/// INIT_EXT — pin it off too so this test isolates the compound bit.)
 #[test]
 fn init_options_compound_optout() {
     let (_t, mut fs) = mount("main");
     fs.set_compound_ro_for_test(false);
+    fs.set_notify_for_test(false);
     let opts = fs
         .init(fuse_backend_rs::abi::fuse_abi::FsOptions::all())
         .unwrap();
@@ -3729,12 +3733,27 @@ fn notify_rollback_emits_invalidation_batch() {
     assert_eq!(dec.batch.records().len(), records.len());
 }
 
+/// p120 phase-2 flip: the notify knob reads the process-global env at
+/// mount; tests that pin it one way or the other serialize through this
+/// per-binary lock (the same pattern as the ZSTD pin's PLAIN_ENV_LOCK in
+/// the store binaries).
+static NOTIFY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
-/// p118: a disarmed channel builds nothing (the default — bit-for-bit the
-/// pre-p118 behavior), and an armed channel without an installed sink
-/// drops the batch quietly (the TTL backstop covers it).
+/// p118: a disarmed channel (knob pinned off — default ON since the p120
+/// phase-2 flip, so this test pins `AGENTVFS_NOTIFY=0` explicitly) builds
+/// nothing — bit-for-bit the pre-p118 behavior — and an armed channel
+/// without an installed sink drops the batch quietly (the TTL backstop
+/// covers it).
 fn notify_disarmed_or_sinkless_swaps_stay_quiet() {
-    let (_t, fs) = mount("main");
+    let disarmed = {
+        let _guard = NOTIFY_ENV_LOCK.lock().unwrap();
+        std::env::set_var("AGENTVFS_NOTIFY", "0");
+        let m = mount("main");
+        std::env::remove_var("AGENTVFS_NOTIFY");
+        m
+    };
+    let (_t, fs) = disarmed;
     let sink = Arc::new(NotifyCapture::default());
     fs.install_notify_sink(sink.clone(), dark_flag());
     write_file(&fs, "/hello.txt", b"v1\n").unwrap();
@@ -3751,6 +3770,39 @@ fn notify_disarmed_or_sinkless_swaps_stay_quiet() {
     write_file(&fs, "/hello.txt", b"v2\n").unwrap();
     fs.commit().unwrap();
     fs.rollback_with_delta(&r1).unwrap(); // no sink: must not panic
+}
+
+#[test]
+/// p120 phase-2 flip (2026-10-18): with the knob UNSET the channel is
+/// armed by default — a swap builds + pushes its batch through an
+/// installed sink — while the TTL lift stays gated on the live flag
+/// (dark here, so replies keep the stock 1 s). `=0` opts out.
+fn notify_default_on_arms_and_opts_out() {
+    let _guard = NOTIFY_ENV_LOCK.lock().unwrap();
+    std::env::remove_var("AGENTVFS_NOTIFY");
+    let (_t, fs) = mount("main");
+    assert!(fs.notify_enabled(), "the flip: armed by default");
+    // TTL stays stock while the channel is dark (no parked LISTEN):
+    let e = lp(&fs, "/hello.txt").unwrap();
+    let (_, attr_timeout) = fs.getattr(&ctx(), e.inode, None).unwrap();
+    assert_eq!(attr_timeout, Duration::from_secs(1), "dark channel: stock TTL");
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone(), dark_flag());
+    write_file(&fs, "/flip.txt", b"v1\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/flip.txt", b"v2\n").unwrap();
+    fs.commit().unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    assert!(
+        !sink.batches.lock().unwrap().is_empty(),
+        "armed by default: the swap pushed its batch"
+    );
+    fs.forget(&ctx(), e.inode, 1);
+    // The opt-out:
+    std::env::set_var("AGENTVFS_NOTIFY", "0");
+    let (_t2, fs2) = mount("main");
+    assert!(!fs2.notify_enabled(), "=0 opts out");
+    std::env::remove_var("AGENTVFS_NOTIFY");
 }
 
 #[test]

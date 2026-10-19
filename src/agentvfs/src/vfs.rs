@@ -9184,6 +9184,14 @@ impl FileSystem for AgentVfs {
                         )?;
                     }
                     done = true;
+                    // p122: the drain's leak gauge — a stale VIEW
+                    // reconstructed post-swap means guest-dirty bytes
+                    // crossed the swap point. 0 under a completed drain
+                    // (the spike asserts); nonzero = the drain leaked.
+                    crate::census::stage_gauge(
+                        crate::census::Stage::SwapStaleViewReconstructed,
+                        1,
+                    );
                 } else {
                     // not the rewound lineage — plain positional semantics
                     self.stage_write(stage, &mut &incoming[..], size as u64, start)?;

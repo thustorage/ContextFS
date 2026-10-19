@@ -181,9 +181,17 @@ pub enum Stage {
     /// (one per offer, pre-dedup), the flushed records ride the bytes
     /// slot (post-dedup — the deltas are the per-window collapse).
     NotifyAttrUpdates,
+    /// p122: the p39 stale-view flush reconstruction fired (prefix match
+    /// → resize + suffix re-land). The drained in-place rollback's leak
+    /// gauge: a guest whose dirty pages all flushed at the pre-swap sync
+    /// has no post-swap stale views — under a completed drain this stays
+    /// at 0; a nonzero count means the drain leaked (or was opted out).
+    /// Count-only (the ticker-append collapse is deliberately NOT counted:
+    /// a legit continuation write shaped by the window, not a leak).
+    SwapStaleViewReconstructed,
 }
 
-const STAGE_NAMES: [&str; 31] = [
+const STAGE_NAMES: [&str; 32] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -215,6 +223,7 @@ const STAGE_NAMES: [&str; 31] = [
     "notify.overflow_coalesced",
     "notify.parked",
     "notify.attr_updates",
+    "swap.stale_view_reconstructed",
 ];
 
 #[derive(Default)]
@@ -260,7 +269,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 31],
+    stages: [OpEntry; 32],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -614,6 +623,23 @@ mod tests {
         assert_eq!(markers.len(), 2, "{text}");
         assert!(markers[0].contains("\"seq\":0") && markers[0].contains("begin 17"));
         assert!(markers[1].contains("\"seq\":1") && markers[1].contains("end 17"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn swap_stale_view_reconstructed_stage_serializes() {
+        // p122: the drained in-place rollback's leak gauge rides the census
+        // stages map under its own name (the spike greps the snap lines).
+        let dir = std::env::temp_dir().join(format!("census-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t4.jsonl");
+        let c = Census::create(&path, "fs").unwrap();
+        c.record_stage(Stage::SwapStaleViewReconstructed, 0, 2);
+        let line = c.snapshot_line();
+        assert!(
+            line.contains("\"swap.stale_view_reconstructed\":[1,0,0,2]"),
+            "{line}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

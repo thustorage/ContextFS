@@ -942,6 +942,47 @@ fn dax_rollback_rematerializes_live_scratch() {
     );
 }
 
+/// p122 bring-up: the drained-rollback resurrection spike (scripts/spike/
+/// p122-resurrection-spike.sh) caught the DAX arm resurrecting on BOTH
+/// cells — the in-VM rollback rides `rollback_with_delta` (include_delta),
+/// while every pre-existing scratch-coherence test drove plain `rollback`.
+/// Pin the delta path against the same live-scratch shape.
+#[test]
+fn dax_rollback_with_delta_rematerializes_live_scratch() {
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let inode = copy_up_hello(&fs, &cache);
+    let base: Vec<u8> = (0..0x200000usize).map(|i| (i % 251) as u8).collect();
+    let root1 = fs.commit().expect("commit root1");
+
+    let mut handler = RecordingHandler::default();
+    fs.setupmapping(
+        &ctx,
+        inode,
+        0,
+        0,
+        4096,
+        SetupmappingFlags::WRITE.bits(),
+        0x400000,
+        &mut handler,
+    )
+    .expect("WRITE mapping");
+    std::fs::write(scratch_path(&cache, inode), vec![0xABu8; 0x200000]).expect("window write");
+    let ops = fs.rollback_with_delta(&root1).expect("rollback_with_delta");
+    // the DAX scratch write is NOT a tree-delta op (the delta journals
+    // tree metadata; scratch content rides the window backing, which the
+    // swap re-materializes) — ops can be empty here without a hole: the
+    // fs arm never replays ops (the swap serves the tree), and the block
+    // arm has no DAX scratch to mirror. The pin is the content below.
+    let _ = ops;
+    assert_eq!(
+        std::fs::read(scratch_path(&cache, inode)).expect("scratch after rollback_with_delta"),
+        base,
+        "scratch re-materialized from the rolled-back tree on the delta path"
+    );
+}
+
 #[test]
 fn dax_stateblob_v2_decodes_readonly() {
     let (_tmp, bootstrap, blobs, cache) = build_fixture();

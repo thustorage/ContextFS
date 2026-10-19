@@ -51,6 +51,10 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="${OUT:-/mnt/disk/agentstate/p32-fs-inplace-continuity}"
 FIX=${FIX:-/mnt/disk/agentstate/fc-fixture}
+# p122 era: the stock $FIX/vmlinuz needs virtiofs.ko in the initrd and the
+# current shared irfs no longer carries it — the fs-arm default kernel
+# (virtiofs built in) is the battery's posture now; KERNEL overrides.
+KERNEL=${KERNEL:-$FIX/vmlinuz-notify2probe}
 IID=pytest-dev__pytest-5631
 NYDUSD=$ROOT/target/release/nydusd
 FC=$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker
@@ -284,7 +288,7 @@ print('  rollback verb: head == target; delta ops=%d: %s' % (len(ops), ', '.join
 
 fcapi PUT /machine-config '{"vcpu_count": 2, "mem_size_mib": 2048}'
 fcapi PUT /boot-source "{
-  \"kernel_image_path\": \"$FIX/vmlinuz\",
+  \"kernel_image_path\": \"$KERNEL\",
   \"initrd_path\": \"$OUT/irfs-p32.cpio.gz\",
   \"boot_args\": \"console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3\"
 }"

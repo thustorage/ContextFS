@@ -552,7 +552,17 @@ class FcAgentvfsAdapter:
 
     @staticmethod
     def _dax_window_mib():
-        return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "512"))
+        # p121 flip (2026-10-18): 512 → 2048. The census named the DAX
+        # map/unmap pair the post-p120 top class (16–28% of ops, 42–66% of
+        # serve); the ladder pinned the class capacity-bound (reclaim churn
+        # at 256 ranges), and the window costs no RAM (VA + shared-cache
+        # page cache, §13). Evidence: p121 spikes (sm 9031→2036, ops
+        # −23.7%, wall −7.4% on the pylint storm cell) + reset-shape
+        # restore envelope +3.5% (the fuller-window remap tax, under the
+        # +20% bar) + the gate14 fs-arm column at 2048 (48/48, frozen
+        # budgets). 4096 absorbs more count-side churn with no wall win and
+        # an unmeasured restore tail — recorded, not funded.
+        return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "2048"))
 
     @staticmethod
     def _dax_cache_dir(default):
@@ -1185,7 +1195,12 @@ class FcAgentvfsAdapter:
                          # (the block arm's drained rollback — default ON;
                          # AGENTVFS_FC_RBDRAIN=0 is the continuity-control
                          # arm, reproducing the pre-drain residual)
-                         + (" asrbdrain=0" if os.environ.get("AGENTVFS_FC_RBDRAIN") == "0" else "")})
+                         + (" asrbdrain=0" if os.environ.get("AGENTVFS_FC_RBDRAIN") == "0" else "")
+                         # p122: the fs arm's drained in-place rollback arms
+                         # via asfsdrain=1 (the driver quiesces + syncs,
+                         # then acks; the host swaps on a stopped guest).
+                         # Leg absent = undrained (the pre-p122 posture).
+                         + (" asfsdrain=1" if self._fs_drain_enabled() else "")})
         fs_body = {"fs_id": "agentvfs", "socket": "vhost.sock", "tag": "agentvfs"}
         if self._dax():
             # the FC fork's DAX window: a shared-memory BAR carved into the
@@ -2770,28 +2785,37 @@ class FcAgentvfsAdapter:
         the BLOCK arm's DEFAULT (§4z: in-place 279–407 ms, at/under the
         restore envelope's 271 ms floor before the restore's RAM scaling,
         and process continuity on top) — AGENTVFS_FC_ROLLBACK=restore
-        prices the restore path. The fs arm keeps the restore default
-        (the VM-restore envelope stays the reference semantics there)."""
+        prices the restore path. p122: the FS arm flips too — the drained
+        in-place flow (asfsdrain sweep+sync, no FC pause) runs the reset
+        dig's rollbacks at 71–83 ms vs restore's 275–394 ms, with the p40
+        resurrection class closed by construction; the gate-B red that held
+        the flip traced to the replay driver's EOF-wait envelope (a
+        `nohup srv &` step's live server holds the pipe past the shell's
+        exit), fixed driver-side — not an in-place correctness issue."""
         v = os.environ.get("AGENTVFS_FC_ROLLBACK")
         if v:
             return v == "inplace"
-        return self._block()
+        return True
 
     def _rollback_inplace(self, label, extra):
-        """In-place rollback: the VM keeps running. Pause, CAS rollback
-        (include_delta — the verb computes the replay manifest in memory
-        AND assembles the rollback pack: every changed file's content in
-        one synthetic side-plane file the guest reads as a single streamed
-        read), resume, then GO with the resume_step and, on the block arm,
-        the base64 TSV manifest the driver replays through its own overlay
-        (kernel-coherent; the fs arm needs no replay — its virtiofs root
-        serves the swapped tree directly). The manifest is the op list;
-        the pack is the content side-channel (see _rb_tsv). Probe fds and
-        the driver's process state ride through (the Gate-5 envelope the
-        probe code was written for). The timing endpoint is the driver's
-        RBAPPLIED marker on the block arm, the GO write on the fs arm.
-        The verb's open-fd witness (Phase 40) rides the returned record —
-        open_rewound/open_rewound_n in verbs-detail.jsonl."""
+        """In-place rollback: the VM keeps running. On the fs arm with the
+        p122 drain armed (default): the guest driver quiesces the workload
+        (SIGSTOP sweep + all-T wait + dead-man watchdog) and syncs BEFORE
+        the swap — every guest-dirty byte lands in the old tree, so the
+        p40 resurrection class is closed by construction (the witness
+        stays, as evidence); no FC pause. Undrained (AGENTVFS_FC_RBDRAIN=0):
+        the pre-p122 posture — pause, swap, resume, witness-only. On the
+        block arm: pause, tail pre-capture, swap, resume, then the driver
+        replays the delta pack through its own overlay. CAS rollback
+        carries include_delta (the verb computes the replay manifest in
+        memory AND assembles the rollback pack: every changed file's
+        content in one synthetic side-plane file the guest reads as a
+        single streamed read). Probe fds and the driver's process state
+        ride through (the Gate-5 envelope the probe code was written
+        for). The timing endpoint is the driver's RBAPPLIED marker on the
+        block arm, the GO write on the fs arm. The verb's open-fd witness
+        (Phase 40) rides the returned record — open_rewound/
+        open_rewound_n in verbs-detail.jsonl."""
         seq = extra["seq"]
         forced = None   # p57: the force-land fields, merged into the record
         if self._block() and self.pending_land:
@@ -2827,7 +2851,17 @@ class FcAgentvfsAdapter:
                 "never landed, or its capture vanished in a failed land — "
                 "see the checkpoint record's land_state)")
         t0 = time.perf_counter()
-        self.fc("PATCH", "/vm", {"state": "Paused"})
+        # p122: the fs arm's drained path replaces the VM pause with the
+        # guest-side quiesce (SIGSTOP sweep + sync, acked before the swap).
+        # The pause's p41 anomaly exposure leaves the rollback path with
+        # it; the drain's dead-man watchdog (guest, 30 s) is the
+        # never-strand backstop.
+        fs_drained = self._fs_drain_enabled()
+        fs_drain = None
+        if fs_drained:
+            fs_drain = self._wait_rb_synced(seq)
+        else:
+            self.fc("PATCH", "/vm", {"state": "Paused"})
         root = self.ckpt_root[label]
         tail_us = 0
         tail_harvest = None
@@ -2893,7 +2927,8 @@ class FcAgentvfsAdapter:
         # the next armed checkpoint's pre-flight check expects the target).
         self.landed_root = root
         t_verb = (time.perf_counter() - t0) * 1e6
-        self.fc("PATCH", "/vm", {"state": "Resumed"})
+        if not fs_drained:
+            self.fc("PATCH", "/vm", {"state": "Resumed"})
         rb_ready = False
         if self._block():
             if pack_manifest:
@@ -2918,6 +2953,16 @@ class FcAgentvfsAdapter:
         os.write(self.fifo_fd,
                  f"GO {seq} {resume if resume is not None else '-'}"
                  f" lin:inplace{self._restore_n}{' rb' if rb_ready else ''}\n".encode())
+        if fs_drained:
+            # The drain's guarantee window is ack→GO: the guest's 30 s
+            # watchdog firing inside it CONTs the workload mid-verb — the
+            # swap stays atomic and valid, but the closure proof is void
+            # (the block arm's gate-A stance: fail loudly).
+            glog = (self.sandbox / "guest.log").read_text(errors="replace")
+            if "RBDRAIN_WATCHDOG fired=1" in glog:
+                raise RuntimeError(
+                    "fs drain watchdog fired inside the ack→GO window — "
+                    "the drain's closure proof is void")
         apply_us, drain = self._wait_rb_applied() if self._block() else (0, None)
         return {
             "verb": "rollback", "label": label, "inplace": True,
@@ -2932,6 +2977,11 @@ class FcAgentvfsAdapter:
             **({"drain": drain,
                 "drain_us": int((drain["stop_ms"] + drain["apply_ms"]) * 1000)}
                if drain else {}),
+            # p122: the fs arm's drain rides the same fields (stop + sync;
+            # there is no apply phase — the swap IS the apply)
+            **({"drain": fs_drain,
+                "drain_us": int((fs_drain["stop_ms"] + fs_drain["sync_ms"]) * 1000)}
+               if fs_drain else {}),
             # Phase 34 tail breakdown: the tail checkpoint's harvest stage
             # counters (copy/parse/apply; residual = commit+overhead)
             **({"tail_harvest": tail_harvest} if tail_harvest else {}),
@@ -2949,6 +2999,42 @@ class FcAgentvfsAdapter:
         return (self._block()
                 and os.environ.get("AGENTVFS_FC_RBDRAIN") != "0"
                 and os.environ.get("AGENTVFS_FC_RBAPPLY") != "0")
+
+    def _fs_drain_enabled(self):
+        """p122: the fs arm's drained in-place rollback. Arms when the fs
+        in-place mode is active (post-flip default; AGENTVFS_FC_ROLLBACK=
+        restore opts out of in-place entirely — no drain either) and
+        AGENTVFS_FC_RBDRAIN != 0 (=0 rides asfsdrain=0 — the witness-only
+        pre-p122 posture, the resurrection spike's negative control).
+        Unlike the block arm, no rbapply helper is needed: the fs drain
+        is quiesce+sync only (no apply phase — the swap IS the apply)."""
+        return (not self._block()
+                and self._rollback_inplace_enabled()
+                and os.environ.get("AGENTVFS_FC_RBDRAIN") != "0")
+
+    def _wait_rb_synced(self, seq, timeout_s=45):
+        """p122: the fs drain's ack — the driver's RBDRAIN_SYNCED line for
+        THIS verb. The ack is seq-tagged because the driver arms the drain
+        inside wait_go, so the ack prints BEFORE the verb's ATVERB: a
+        count-based wait races (the line is already in the log when the
+        host sees the ATVERB), the seq tag never does. Returns the parsed
+        drain dict (n/stop_ms/sync_ms). The guest's
+        30 s dead-man watchdog bounds the sweep; an ack that never arrives
+        means the sweep failed loudly guest-side — raise WITHOUT issuing
+        the verb (no swap happened, the watchdog CONTs)."""
+        log = self.sandbox / "guest.log"
+        want = f"RBDRAIN_SYNCED seq={seq} "
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < timeout_s:
+            time.sleep(0.05)
+            text = log.read_text(errors="replace")
+            for line in text.splitlines():
+                if line.startswith(want):
+                    return self._parse_rbdrain(line)
+            if "RBDRAIN_WATCHDOG fired=1" in text:
+                raise RuntimeError(
+                    "the fs drain's dead-man watchdog fired before the ack")
+        raise TimeoutError(f"RBDRAIN_SYNCED seq={seq} never appeared in guest.log")
 
     @staticmethod
     def _parse_rbdrain(line):

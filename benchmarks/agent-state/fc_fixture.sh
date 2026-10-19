@@ -22,7 +22,13 @@ DAX=0
 [ "${2:-}" = "--dax" ] && DAX=1
 [ "${AGENTVFS_FC_DAX:-}" = "1" ] && DAX=1
 
-[ -d "$SRC" ] || { echo "canonical rootfs missing: $SRC" >&2; exit 1; }
+# The canonical tree is required only when (re)injecting — the injected
+# tree persists at $OUT/rootfs and survives the canonical tree being
+# disk-cleaned (the 2026-10 era), so a driver/init refresh + repack works
+# from the injected tree alone.
+if [ ! -f "$OUT/rootfs/opt/agentstate/.injected" ]; then
+  [ -d "$SRC" ] || { echo "canonical rootfs missing: $SRC (and no injected tree at $OUT/rootfs)" >&2; exit 1; }
+fi
 
 # --- 1. injected rootfs (never mutate the canonical copy) -------------------
 if [ ! -f "$OUT/rootfs/opt/agentstate/.injected" ]; then

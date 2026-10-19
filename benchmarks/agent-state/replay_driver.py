@@ -163,6 +163,14 @@ class Driver:
             cmdline = ""
         self._cmdline = cmdline
         self.block_sync = "asblocksync=1" in cmdline
+        # p122 fs-arm drained in-place rollback: the adapter writes
+        # asfsdrain=1 when the fs arm's rollback mode is drained in-place
+        # (the post-flip default; AGENTVFS_FC_RBDRAIN=0 withholds the leg —
+        # the witness-only pre-p122 posture, the spike's negative control).
+        # The drain is quiesce+sync only — no freeze (there is no upper sb
+        # to jbd2-checkpoint; the virtiofs root's dirty mass is MAP_SHARED
+        # pages, which the sync flushes as ordinary writes).
+        self.fs_drain = "asfsdrain=1" in cmdline
         # Phase 34 freeze-point verbs (block arm): the checkpoint/tail
         # harvest reads the paused upper's ext4 HOME BLOCKS host-side
         # (debugfs — no journal replay). A guest sync COMMITS journal
@@ -474,6 +482,8 @@ class Driver:
         # content). The sync point is upgraded to a FREEZE point:
         # FIFREEZE the upper sb (sync implied by freeze_super) and thaw on
         # the GO.
+        self.verb_seq += 1
+        seq = self.verb_seq
         if self.block_sync and verb in ("checkpoint", "fork", "rollback"):
             # Phase 43: a rollback ATVERB arms the DRAIN first — quiesce
             # processes BEFORE freezing the fs, never the reverse. Today's
@@ -496,8 +506,32 @@ class Driver:
             # none blocked) and its role narrows to the jbd2 checkpoint the
             # host harvest needs — plus a tripwire.
             self._upper_frozen_fd = self._freeze_upper()
-        self.verb_seq += 1
-        seq = self.verb_seq
+        elif self.fs_drain and verb == "rollback":
+            # p122 (fs arm): the drained in-place rollback — quiesce the
+            # workload (the p42 sweep: SIGSTOP + all-T wait + watchdog),
+            # then sync so every guest-dirty page lands in the OLD tree
+            # pre-swap, then ack. The host swaps only after the ack; the
+            # GO releases (the finally below CONTs). No freeze: there is
+            # no upper sb, and the virtiofs root has no journal to
+            # checkpoint. checkpoint/fork stay drain-free — they discard
+            # nothing and must not pay a stop (the p43 rule).
+            #
+            # The ack carries the SEQ: the drain arms inside wait_go, so
+            # it prints BEFORE this verb's ATVERB (which _wait_go_serial
+            # emits below) — a count-based host wait races (the ack is
+            # already in guest.log when the host sees the ATVERB), the
+            # seq tag never does. If the sweep raises, the driver dies
+            # before the ATVERB: the host's go-wait times out loudly and
+            # the guest.log names the unstoppable pids.
+            self._drain_arm()
+            _sync_t0 = time.monotonic()
+            os.sync()
+            print(
+                f"RBDRAIN_SYNCED seq={seq} n={len(self._drain_stopped)} "
+                f"stop_ms={self._drain_stop_ms} "
+                f"sync_ms={int((time.monotonic() - _sync_t0) * 1000)}",
+                flush=True,
+            )
         if self.transport == "serial":
             return self._wait_go_serial(verb, extra, seq)
         return self._wait_go_file(verb, extra, seq)
@@ -901,28 +935,125 @@ class Driver:
         return 0
 
     def step_exec(self, s):
+        # Completion is the SHELL's exit, never the stdout pipe's EOF. A
+        # `nohup srv &` step leaves bash's backgrounded subshell holding the
+        # pipe while the server lives; an EOF-waiting reader (the old
+        # subprocess.run/PIPE) then burns the whole timeout AFTER every
+        # foreground byte arrived (p122 gate-B root cause: requests-1921
+        # reset idx-158 printed its curl JSON at ~3 s and still rc=124'd at
+        # 180 s — spike + in-situ procdump both show the reparented
+        # subshell in do_wait on the immortal server, pipe in hand). The
+        # generation envelope (osworld-server's kill) had no EOF wait, so
+        # the recorded reference can't pair with one. wait-for-exit +
+        # drain-while-waiting reproduces generation semantics; the pipe is
+        # drained during the wait so a >64 KiB step can't stall on a full
+        # buffer. start_new_session lets the timeout kill the step's whole
+        # process group — today's shell-only kill leaks a real hang's
+        # foreground children.
+        argv = ["bash", "-c", s["command"]]
         try:
-            r = subprocess.run(
-                ["bash", "-c", s["command"]],
+            p = subprocess.Popen(
+                argv,
                 cwd=s.get("cwd") or self.workspace,
                 env=self.exec_env,
                 # DEVNULL: a command reading stdin would otherwise consume
                 # the serial-mailbox bytes the driver itself listens on
                 stdin=subprocess.DEVNULL,
-                # captured (was DEVNULL) into run/exec.log for rc forensics
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                # generation ran under the osworld-server 60s kill + 3
-                # client retries; 180s bounds a stuck command here
-                timeout=180,
-            )
-            rc, out = r.returncode, r.stdout
+                start_new_session=True)
         except OSError as e:
             # missing cwd/interpreter: a failed step, not a dead driver
             # (023: ~/ROBOX exists only after the task's setup ran)
             rc, out = 127, f"spawn failed: {e}\n".encode()
-        except subprocess.TimeoutExpired as e:
-            rc, out = 124, (e.stdout or b"") + b"\n[driver] timeout 180s\n"
+            self._exec_log(self.pc, s["command"], rc, out)
+            return rc
+        out = bytearray()
+        fd = p.stdout.fileno()
+        # 180s: generation ran under the osworld-server 60s kill + 3 client
+        # retries; the bound here reproduces that ceiling on a stuck command
+        deadline = time.monotonic() + 180
+        timed_out = False
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                chunk = os.read(fd, 65536)
+                if chunk:
+                    out += chunk
+                # empty read = EOF (every writer let go) — noted, but the
+                # contract is the process exit, not the pipe
+            if p.poll() is not None:
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                p.wait()
+                break
+        # post-exit drain: foreground bytes all precede the exit; background
+        # stragglers may hold the pipe open forever — never block on them.
+        # After a killpg the dead group's fds close, so EOF ends this too.
+        drain_end = time.monotonic() + (2.0 if timed_out else 0.5)
+        while time.monotonic() < drain_end:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if not r:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            out += chunk
+        p.stdout.close()
+        rc = p.returncode
+        if timed_out:
+            rc = 124
+            out += b"\n[driver] timeout 180s\n"
+            # p122-diag: a burned timeout means bash's foreground finished
+            # but EOF/exit never came — name the holders. Best-effort, all
+            # to the exec.log entry (rewind-prone but this cell's last
+            # lineage keeps it) and compact: process table (pid/ppid/state/
+            # wchan/cmd) + fd targets of shell/python tasks + the step's
+            # background server log tail when the trajectory leaves one.
+            try:
+                import glob as _glob
+                out += b"\n[driver] timeout-procdump:\n"
+                for _st in sorted(_glob.glob("/proc/[0-9]*/stat"),
+                                  key=lambda p: int(p.split("/")[2])):
+                    try:
+                        _pid = int(_st.split("/")[2])
+                        _s = open(_st).read()
+                        _comm = _s[_s.index("(") + 1:_s.rindex(")")]
+                        if _comm in ("kthreadd",) or _pid == 2:
+                            continue
+                        _rest = _s[_s.rindex(")") + 2:].split()
+                        if _rest[1] == "2":
+                            continue  # kernel threads
+                        _wl = open(f"/proc/{_pid}/wchan").read().strip()
+                        _cl = open(f"/proc/{_pid}/cmdline", "rb").read() \
+                            .replace(b"\0", b" ").decode(errors="replace")[:110]
+                        out += (f"  pid={_pid} ppid={_rest[1]} comm={_comm} "
+                                f"state={_rest[0]} wchan={_wl} cmd={_cl}\n"
+                                ).encode()
+                        if _comm in ("bash", "python", "python3"):
+                            for _fd in sorted(
+                                    _glob.glob(f"/proc/{_pid}/fd/*"),
+                                    key=lambda p: int(p.rsplit("/", 1)[1])):
+                                try:
+                                    out += (f"    fd {os.path.basename(_fd)}"
+                                            f" -> {os.readlink(_fd)}\n"
+                                            ).encode()
+                                except OSError:
+                                    pass
+                    except OSError:
+                        continue
+                try:
+                    out += (b"\n[driver] /tmp/httpbin.log tail:\n"
+                            + Path("/tmp/httpbin.log").read_bytes()[-4096:])
+                except OSError:
+                    pass
+            except Exception as _de:  # noqa: BLE001 — diagnostics never fail the step
+                out += f"\n[driver] procdump failed: {_de}\n".encode()
         self._exec_log(self.pc, s["command"], rc, out)
         return rc
 
@@ -1803,6 +1934,17 @@ def main():
         else:
             print("local httpbin NOT ready; suite steps degrade to fast-fail "
                   "egress (cell will run long)", file=sys.stderr, flush=True)
+            # p122-diag: the server's own log names why it never served
+            # (import crash vs bind vs slow start) — the file rides run_dir,
+            # small by construction (startup output only)
+            try:
+                srvlog = (run_dir / "httpbin-server.log").read_bytes()
+                print("httpbin-server.log (%d bytes):\n%s"
+                      % (len(srvlog), srvlog[:3000].decode(errors="replace")),
+                      file=sys.stderr, flush=True)
+            except OSError as e:
+                print(f"httpbin-server.log unreadable: {e}",
+                      file=sys.stderr, flush=True)
             if httpbin_proc.poll() is None:
                 httpbin_proc.kill()
             httpbin_proc = None

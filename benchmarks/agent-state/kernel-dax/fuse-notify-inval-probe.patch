@@ -1,0 +1,217 @@
+From: p124 spike (agentvfs explore branch)
+Subject: [PATCH] fuse: [P124DEBUG] observation-only printk probe for the
+ reverse-inval apply path
+
+Observation only, no semantics change. Fires only on notify batches
+(a few per cell). Temporary spike artifact for the p124 reset-cell
+probe regression: the swap's INVAL batch is provably delivered AND
+applied (the daemon's apply-ack observes the guest's post-apply
+re-post), yet the /tmp coverage probe still sees the pre-rollback
+file at +6 ms. This patch traces every branch of
+fuse_reverse_inval_entry (ilookup / notdir / no-alias / d_lookup
+misses, the found-dentry facts, d_invalidate's return) and the p118
+apply loop's kind-1 records (parse alignment). Reverts cleanly to
+the notify2 stack top.
+---
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -1410,6 +1410,15 @@
+ 	return fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL, mask, 0);
+ }
+ 
++/* p124 spike: mirror of inode.c's fuse_inode_eq for the miss-probe's
++ * per-mount ilookup5 ground-truth check (fuse_inode_eq is static). */
++static int p124_inode_eq(struct inode *inode, void *_nodeidp)
++{
++	u64 nodeid = *(u64 *) _nodeidp;
++
++	return get_node_id(inode) == nodeid;
++}
++
+ int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
+ 			     u64 child_nodeid, struct qstr *name, u32 flags)
+ {
+@@ -1419,27 +1428,123 @@
+ 	struct dentry *entry;
+ 
+ 	parent = fuse_ilookup(fc, parent_nodeid, NULL);
+-	if (!parent)
++	if (!parent) {
++		/* p124 ground-truth probe: the caller holds fc->killsb
++		 * read. (1) per-mount ilookup5 — is the nodeid in ANY
++		 * mount's inode cache (discriminates a wrong/stale
++		 * duplicate identity from "nowhere cached")? (2) a
++		 * dcache-only walk from the first mounted sb's root:
++		 * s_root -> "tmp" -> name, printing each level's bound
++		 * nodeid — what the guest ACTUALLY has cached, without
++		 * any daemon re-entrancy (d_lookup is dcache-only). */
++		struct fuse_mount *fm_iter;
++		struct super_block *msb = NULL;
++		int mounts = 0, hits = 0;
++		struct dentry *dtmp, *dchild;
++
++		list_for_each_entry(fm_iter, &fc->mounts, fc_entry) {
++			struct inode *ino;
++
++			if (!fm_iter->sb)
++				continue;
++			mounts++;
++			ino = ilookup5(fm_iter->sb, parent_nodeid,
++				       p124_inode_eq, &parent_nodeid);
++			if (ino) {
++				hits++;
++				msb = fm_iter->sb;
++				iput(ino);
++			}
++		}
++		printk(KERN_INFO "[P124DEBUG] miss-probe parent_nodeid=%llu name=%.*s mounts=%d ilookup5_hits=%d\n",
++		       parent_nodeid, (int)name->len, name->name, mounts,
++		       hits);
++		if (msb) {
++			struct qstr qtmp = QSTR_INIT("tmp", 3);
++
++			qtmp.hash = full_name_hash(msb->s_root, qtmp.name,
++						   qtmp.len);
++			dtmp = d_lookup(msb->s_root, &qtmp);
++			if (!dtmp) {
++				printk(KERN_INFO "[P124DEBUG] miss-probe dcache walk: /tmp=MISS\n");
++			} else {
++				u64 tmp_node = 0;
++				struct qstr qchild;
++
++				if (d_really_is_positive(dtmp))
++					tmp_node = (u64)get_node_id(d_inode(dtmp));
++				printk(KERN_INFO "[P124DEBUG] miss-probe dcache /tmp dentry=%s inode_nodeid=%llu\n",
++				       d_really_is_positive(dtmp) ? "positive" : "negative",
++				       tmp_node);
++				qchild.name = name->name;
++				qchild.len = name->len;
++				qchild.hash = full_name_hash(dtmp, qchild.name,
++							     qchild.len);
++				dchild = d_lookup(dtmp, &qchild);
++				if (!dchild) {
++					printk(KERN_INFO "[P124DEBUG] miss-probe dcache child name=%.*s under /tmp=MISS\n",
++					       (int)name->len, name->name);
++				} else {
++					u64 cnode = 0;
++
++					if (d_really_is_positive(dchild))
++						cnode = (u64)get_node_id(d_inode(dchild));
++					printk(KERN_INFO "[P124DEBUG] miss-probe dcache child name=%.*s FOUND positive=%d inode_nodeid=%llu\n",
++					       (int)name->len, name->name,
++					       d_really_is_positive(dchild) ? 1 : 0,
++					       cnode);
++					dput(dchild);
++				}
++				dput(dtmp);
++			}
++		}
++		printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=ilookup-miss\n",
++		       parent_nodeid, (int)name->len, name->name);
+ 		return -ENOENT;
++	}
++	printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=entered\n",
++	       parent_nodeid, (int)name->len, name->name);
+ 
+ 	inode_lock_nested(parent, I_MUTEX_PARENT);
+-	if (!S_ISDIR(parent->i_mode))
++	if (!S_ISDIR(parent->i_mode)) {
++		printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=notdir\n",
++		       parent_nodeid, (int)name->len, name->name);
+ 		goto unlock;
++	}
+ 
+ 	err = -ENOENT;
+ 	dir = d_find_alias(parent);
+-	if (!dir)
++	if (!dir) {
++		printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=no-alias\n",
++		       parent_nodeid, (int)name->len, name->name);
+ 		goto unlock;
++	}
+ 
+ 	name->hash = full_name_hash(dir, name->name, name->len);
+ 	entry = d_lookup(dir, name);
+ 	dput(dir);
+-	if (!entry)
++	if (!entry) {
++		printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=d_lookup-miss\n",
++		       parent_nodeid, (int)name->len, name->name);
+ 		goto unlock;
++	}
++	printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=found dentry_parent_is_lookup_dir=%d positive=%d child_nodeid=%llu unhashed=%d\n",
++	       parent_nodeid, (int)name->len, name->name,
++	       entry->d_parent == dir ? 1 : 0,
++	       d_really_is_positive(entry) ? 1 : 0,
++	       d_really_is_positive(entry) ?
++		   (u64)get_node_id(d_inode(entry)) : 0ULL,
++	       d_unhashed(entry) ? 1 : 0);
+ 
+ 	fuse_dir_changed(parent);
++	/* p124: d_invalidate is VOID in 6.17 (the -EBUSY rc of older
++	 * kernels is gone from this helper) — only the attempt is
++	 * observable here. */
+ 	if (!(flags & FUSE_EXPIRE_ONLY))
+ 		d_invalidate(entry);
++	printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=invalidated d_invalidate=void expire_only=%d\n",
++	       parent_nodeid, (int)name->len, name->name,
++	       (flags & FUSE_EXPIRE_ONLY) ? 1 : 0);
+ 	fuse_invalidate_entry_cache(entry);
+ 
+ 	if (child_nodeid != 0 && d_really_is_positive(entry)) {
+@@ -1475,6 +1580,8 @@
+  unlock:
+ 	inode_unlock(parent);
+ 	iput(parent);
++	printk(KERN_INFO "[P124DEBUG] inval_entry parent_nodeid=%llu name=%.*s branch=exit err=%d\n",
++	       parent_nodeid, (int)name->len, name->name, err);
+ 	return err;
+ }
+ 
+
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1382,6 +1382,7 @@
+ 	struct fuse_conn *fc = notify->fc;
+ 	struct fuse_mount *fm;
+ 	u32 batch_len, pos, i;
++	u32 k1_total = 0, k1_enoent = 0;
+ 
+ 	if (notify->oh.error ||
+ 	    notify->oh.len < sizeof(notify->oh) + sizeof(*bh) ||
+@@ -1406,6 +1407,10 @@
+ 		return;
+ 	}
+ 	pos = sizeof(*bh);
++	printk(KERN_INFO "[P124DEBUG] apply batch count=%u flags=%u batch_len=%u\n",
++	       bh->count, bh->flags, batch_len);
++	k1_total = 0;
++	k1_enoent = 0;
+ 	for (i = 0; i < bh->count; i++) {
+ 		struct fuse_agentvfs_notify_rec *rec;
+ 		struct qstr name;
+@@ -1434,8 +1439,13 @@
+ 			name.name = buf;
+ 			name.len = rec->namelen;
+ 			name.hash = 0;
+-			fuse_reverse_inval_entry(fc, rec->nodeid, 0, &name,
+-						 0);
++			printk(KERN_INFO "[P124DEBUG] apply kind1 rec_index=%u parent=%llu name=%.*s rec_byte_pos=%u\n",
++			       i, rec->nodeid, (int)name.len, name.name,
++			       pos - rec->namelen - (u32)sizeof(*rec));
++			k1_total++;
++			if (fuse_reverse_inval_entry(fc, rec->nodeid, 0,
++						     &name, 0) == -ENOENT)
++				k1_enoent++;
+ 			kfree(buf);
+ 		} else if (rec->kind == 2) {
+ 			/* INVAL_INODE: drop the inode's cached attrs and
+@@ -1463,6 +1473,8 @@
+ 			break;
+ 		}
+ 	}
++	printk(KERN_INFO "[P124DEBUG] apply summary count=%u kind1=%u kind1_enoent=%u\n",
++	       bh->count, k1_total, k1_enoent);
+ 	up_read(&fc->killsb);
+ }
+ 

@@ -50,6 +50,12 @@
 # tree returns to the notify2 stack — a notify2probe build leaves the
 # tree exactly where a notify2 build would.
 #
+# INVALPROBE=1 = the notify2 stack PLUS fuse-notify-inval-probe.patch
+# (p124 spike: observation-only [P124DEBUG] printks across
+# fuse_reverse_inval_entry's branches and the notify apply loop's
+# kind-1 records). Applied for the build, REVERTED at exit (trap), so
+# the shared tree returns to the notify2 stack.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
@@ -80,6 +86,7 @@ ATIME_PATCH=$PATCHDIR/fuse-atime-cache.patch
 PROBE_PATCH=$PATCHDIR/fuse-dax-reclaim-probe.patch
 NOTIFY_PATCH=$PATCHDIR/fuse-notify-queue.patch
 NOTIFY2_PATCH=$PATCHDIR/fuse-notify-attrupdate.patch
+INVALPROBE_PATCH=$PATCHDIR/fuse-notify-inval-probe.patch
 SRC=$KBUILD/linux-$KVER
 VARIANT=dax
 if [ "${COMPOUND_RO:-}" = "1" ]; then VARIANT=compound; fi
@@ -89,6 +96,7 @@ if [ "${PROBE:-}" = "1" ]; then VARIANT=daxprobe; fi
 if [ "${NOTIFY:-}" = "1" ]; then VARIANT=notify; fi
 if [ "${NOTIFY2:-}" = "1" ]; then VARIANT=notify2; fi
 if [ "${NOTIFY2PROBE:-}" = "1" ]; then VARIANT=notify2probe; fi
+if [ "${INVALPROBE:-}" = "1" ]; then VARIANT=notify2invalprobe; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -124,7 +132,7 @@ compound_stack_present() {
   patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1 && return 0
   patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1
 }
-if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ]; then
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2invalprobe ]; then
   if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound+dax-skip patches already applied"
   elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
@@ -148,7 +156,7 @@ elif compound_stack_present; then
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
-if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
+if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && [ "$VARIANT" != notify2invalprobe ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
   # Top-of-stack guard, checked FIRST: on a notify2-patched tree every
   # other variant — plain notify included — would silently ship the
   # ATTR_UPDATE handler and the armed-only dir-attr suppression.
@@ -156,7 +164,7 @@ if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && patch -p1 -R -
   echo "  revert (patch -p1 -R < $NOTIFY2_PATCH) first." >&2
   exit 1
 fi
-if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ]; then
+if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2invalprobe ]; then
   # Probe the stack TOP-FIRST and never the layers under it: the
   # attrupdate patch's hunks sit INSIDE the notify patch's context, so a
   # notify-only exact reverse-check misfires on a notify2 tree — and a
@@ -171,6 +179,17 @@ if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ]; then
   else
     patch -p1 < "$NOTIFY_PATCH"
     patch -p1 < "$NOTIFY2_PATCH"
+  fi
+  if [ "$VARIANT" = notify2invalprobe ]; then
+    # p124 spike: the inval-probe patch rides the notify2 stack for the
+    # build and is REVERTED at exit (trap) — the shared tree returns to
+    # the notify2 stack exactly as a notify2 build would leave it.
+    if patch -p1 -R --dry-run -s < "$INVALPROBE_PATCH" >/dev/null 2>&1; then
+      echo "[kernel-dax] inval-probe patch already applied"
+    else
+      patch -p1 < "$INVALPROBE_PATCH"
+    fi
+    trap 'patch -p1 -R -s < "$INVALPROBE_PATCH" >/dev/null 2>&1 || true' EXIT
   fi
 elif [ "$VARIANT" = notify ]; then
   # p118 notify channel: top of the compound stack, STAYS applied (like

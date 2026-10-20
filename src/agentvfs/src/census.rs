@@ -189,9 +189,54 @@ pub enum Stage {
     /// Count-only (the ticker-append collapse is deliberately NOT counted:
     /// a legit continuation write shaped by the window, not a leak).
     SwapStaleViewReconstructed,
+    /// p123-sig2: reads served from the ONE dirty staged sibling of the
+    /// file (the cross-fd read-your-writes divert; zero-or-many dirty
+    /// siblings fall through to the committed view and do NOT count).
+    /// Count-only. The per-mount test hook is
+    /// `AgentVfs::read_sibling_diverts_for_test`.
+    ReadSiblingStageDivert,
+    /// p124-ack: the swap path's apply-ack wait timed out (250 ms bound) —
+    /// on coarse INVALIDATE_ALL batches the guest's shrink_dcache_sb
+    /// outlives any reasonable bound on heavy cells, so a firing gauge is
+    /// the EXPECTED steady-state marker there (the shrink still running) —
+    /// the TTL backstop owns correctness on a timeout. Count-only.
+    NotifyApplyAckTimeout,
+    /// p124 sizing spike: the setupmapping serve path split into per-leg
+    /// timers (base-path maps only — the scratch shortcut is gauge-only).
+    /// Rows are [count, total_ns, max_ns, 0]; a leg's share of map serve =
+    /// row total over the sum of the leg totals. Leg A = meta_inode +
+    /// meta_chunks; the misc remainder prices offline as the op timer
+    /// minus the leg sum.
+    /// A: metadata walk — `rafs_ext_inode_by_path`.
+    DaxMetaInode,
+    /// A: metadata walk — `dax_chunks_for_range`.
+    DaxMetaChunks,
+    /// B: blobcache materialization (`fetch_range_synchronous`).
+    DaxFetch,
+    /// C: blobcache data-file open (the fd that rides the SHMEM_MAP).
+    DaxFdOpen,
+    /// D: the vhost-user SHMEM_MAP round trip to the Firecracker fork.
+    DaxVuMap,
+    /// E: post-map registry insert + writable-scratch bookkeeping.
+    DaxReg,
+    /// Count-only gauge: setupmappings served by the scratch shortcut
+    /// (`dax_map_scratch_range`) — the leg timers do not cover these.
+    DaxScratchMap,
+    /// p124 T1: the first-touch whole-run blobcache prefetch
+    /// (default OFF — the A/B PARK verdict; `AGENTVFS_DAX_RUN_PREFETCH=1`
+    /// opts in). Count = files whose first map fired the whole-run fetch
+    /// in this daemon lifetime; bytes = the run span. The per-mount twin
+    /// is `dax_run_prefetches_for_test`.
+    DaxPrefetchRun,
+    /// p124 T3: reclaim-churn re-maps — a setupmapping whose (file, range
+    /// start) was removed by removemapping earlier in this daemon
+    /// lifetime (bounded best-effort memo, 64k clear-on-full). The
+    /// guest-side LRU patch's sizing input. Count-only; per-mount twin
+    /// `dax_churn_remaps_for_test`.
+    DaxRemap,
 }
 
-const STAGE_NAMES: [&str; 32] = [
+const STAGE_NAMES: [&str; 43] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -224,6 +269,17 @@ const STAGE_NAMES: [&str; 32] = [
     "notify.parked",
     "notify.attr_updates",
     "swap.stale_view_reconstructed",
+    "read.sibling_stage_divert",
+    "notify.apply_ack_timeout",
+    "dax.meta_inode",
+    "dax.meta_chunks",
+    "dax.fetch",
+    "dax.fd_open",
+    "dax.vu_map",
+    "dax.reg",
+    "dax.scratch_map",
+    "dax.prefetch_run",
+    "dax.remap",
 ];
 
 #[derive(Default)]
@@ -269,7 +325,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 32],
+    stages: [OpEntry; 43],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -281,9 +337,11 @@ impl Census {
     pub fn create(path: &Path, role: &str) -> std::io::Result<Census> {
         let f = std::fs::File::create(path)?;
         let c = Census {
-            // std's Default for arrays stops at 32 elements; Op has 33.
+            // std's Default for arrays stops at 32 elements; Op has 33 and
+            // Stage 43 (p123-sig2 added ReadSiblingStageDivert, p124 the
+            // dax.* leg rows + the ack/gauge rows).
             ops: std::array::from_fn(|_| OpEntry::default()),
-            stages: Default::default(),
+            stages: std::array::from_fn(|_| OpEntry::default()),
             mm: Default::default(),
             marker_seq: AtomicU64::new(0),
             out: Mutex::new(BufWriter::new(f)),
@@ -695,6 +753,18 @@ mod tests {
         // ride bytes.
         c.record_stage(Stage::NotifyAttrUpdates, 0, 0);
         c.record_stage_bytes(Stage::NotifyAttrUpdates, 3);
+        // p124 dax leg rows: the setupmapping serve split (leg A = meta
+        // pair, B–E fetch/fd_open/vu_map/reg) + the scratch-shortcut
+        // count-only gauge.
+        c.record_stage(Stage::DaxMetaInode, 100, 0);
+        c.record_stage(Stage::DaxMetaChunks, 200, 0);
+        c.record_stage(Stage::DaxFetch, 50000, 0);
+        c.record_stage(Stage::DaxFdOpen, 30, 0);
+        c.record_stage(Stage::DaxVuMap, 7000, 0);
+        c.record_stage(Stage::DaxReg, 5, 0);
+        c.record_stage(Stage::DaxScratchMap, 0, 0);
+        c.record_stage(Stage::DaxPrefetchRun, 0, 0x300000);
+        c.record_stage(Stage::DaxRemap, 0, 0);
         let line = c.snapshot_line();
         assert!(line.contains("\"store.tier2_fsync\":[2,8000,5000,0]"), "{line}");
         assert!(line.contains("\"store.persist\":[1,900,900,4096]"), "{line}");
@@ -708,6 +778,15 @@ mod tests {
         assert!(line.contains("\"notify.overflow_coalesced\":[1,0,0,0]"), "{line}");
         assert!(line.contains("\"notify.parked\":[1,0,0,0]"), "{line}");
         assert!(line.contains("\"notify.attr_updates\":[1,0,0,3]"), "{line}");
+        assert!(line.contains("\"dax.meta_inode\":[1,100,100,0]"), "{line}");
+        assert!(line.contains("\"dax.meta_chunks\":[1,200,200,0]"), "{line}");
+        assert!(line.contains("\"dax.fetch\":[1,50000,50000,0]"), "{line}");
+        assert!(line.contains("\"dax.fd_open\":[1,30,30,0]"), "{line}");
+        assert!(line.contains("\"dax.vu_map\":[1,7000,7000,0]"), "{line}");
+        assert!(line.contains("\"dax.reg\":[1,5,5,0]"), "{line}");
+        assert!(line.contains("\"dax.scratch_map\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"dax.prefetch_run\":[1,0,0,3145728]"), "{line}");
+        assert!(line.contains("\"dax.remap\":[1,0,0,0]"), "{line}");
         assert!(!line.contains("opendir.merged"), "{line}");
         let _ = std::fs::remove_file(&path);
     }

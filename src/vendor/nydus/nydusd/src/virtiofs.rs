@@ -483,6 +483,14 @@ fn maybe_restore_dax_mappings(
 // worker's (guard → inner) order.
 const NOTIFY_PENDING_CAP: usize = 64;
 
+/// p124 wire-debug gate (`AGENTVFS_P124DEBUG=1`): tagged logs at the
+/// channel enqueue/delivery points, mirroring the agentvfs-side
+/// `[P124DEBUG]` batch-build lines. Cached once; a miss is free.
+fn p124_debug() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("AGENTVFS_P124DEBUG").as_deref() == Ok("1"))
+}
+
 /// A parked LISTEN, minus its chain: everything the completion planner
 /// needs. The chain rides alongside in `ParkedListen`.
 #[derive(Clone, Copy, Debug)]
@@ -512,6 +520,78 @@ struct NotifyInner {
     pending: VecDeque<agentvfs::notify::NotifyBatch>,
 }
 
+/// p124-ack: the completed-but-unapplied counter and its wakeup. The
+/// counter is incremented per batch written to a parked listen and
+/// decremented per re-post (a park of an already-posted cookie). The
+/// condvar guards the wake against `NotifyInner`'s mutex (the waiter
+/// sleeps holding it; park/teardown notify under it).
+#[derive(Default)]
+struct ApplyAck {
+    in_flight: std::sync::atomic::AtomicUsize,
+    cv: std::sync::Condvar,
+}
+
+impl ApplyAck {
+    fn delivered(&self, n: usize) {
+        self.in_flight.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// One re-post arrived: one delivered batch is applied (the guest's
+    /// `fuse_agentvfs_notify_done` applies the batch, THEN reposts).
+    /// Holds `inner` across the decrement + notify so the waiter's
+    /// predicate check and its condvar sleep cannot lose the wakeup.
+    /// Clamped at zero: the INITIAL pool posts park with no delivered
+    /// debt — an unclamped fetch_sub would wrap the counter and every
+    /// subsequent wait would time out forever.
+    fn ack_one(&self, inner: &Mutex<NotifyInner>) {
+        let _guard = inner.lock().unwrap();
+        if self.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            self.cv.notify_all();
+        }
+    }
+
+    /// The channel is going down (teardown): nothing is applied-owed any
+    /// more — the guest resolves every listen as channel-closed. Zeroes
+    /// the debt and wakes all waiters (same lost-wakeup discipline).
+    fn drain(&self, inner: &Mutex<NotifyInner>) {
+        let _guard = inner.lock().unwrap();
+        self.in_flight
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    /// Block until every delivered batch is applied (the counter reads
+    /// zero) or `deadline` passes. The zero check alone covers every
+    /// short-circuit: nothing was ever delivered (never-live channel),
+    /// and a torn-down channel had its debt drained to zero. Locking:
+    /// the waiter sleeps holding `inner` (released inside wait_timeout);
+    /// the notifiers hold `inner` across their state change + notify.
+    fn wait(&self, inner: &Mutex<NotifyInner>, deadline: std::time::Instant) -> bool {
+        let mut guard = inner.lock().unwrap();
+        loop {
+            if self.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (g, res) = self
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap();
+            guard = g;
+            if res.timed_out()
+                && self.in_flight.load(std::sync::atomic::Ordering::Acquire) != 0
+            {
+                return false;
+            }
+        }
+    }
+}
+
 /// The completion planner (pure; unit-tested): pair pending batches with
 /// parked listens FIFO and encode each reply — `OutHeader ‖ batch` framed
 /// by `agentvfs::notify::encode_reply` against the parked request's
@@ -523,7 +603,23 @@ fn plan_completions(
     let mut out = Vec::new();
     while let (Some(p), Some(batch)) = (parked.front(), pending.front()) {
         let core = p.core;
+        if p124_debug() {
+            warn!(
+                "[P124DEBUG] channel deliver listen_unique={} bytes_budget={} records={} records={:?}",
+                core.unique,
+                core.max_payload,
+                batch.records().len(),
+                batch.records()
+            );
+        }
         let bytes = agentvfs::notify::encode_reply(core.unique, core.max_payload, batch);
+        if p124_debug() {
+            warn!(
+                "[P124DEBUG] channel deliver encoded listen_unique={} wire_bytes={}",
+                core.unique,
+                bytes.len()
+            );
+        }
         out.push((parked.pop_front().expect("front just checked"), bytes));
         pending.pop_front().expect("front just checked");
     }
@@ -548,6 +644,12 @@ fn plan_teardown(parked: &mut VecDeque<ParkedListen>) -> Vec<(ParkedListen, Vec<
 /// the sink adapter the mounted AgentVfs holds (push).
 struct NotifyChannel {
     inner: Mutex<NotifyInner>,
+    /// p124-ack: batches DELIVERED to the guest whose re-post (the guest
+    /// reposts a LISTEN only after `fuse_agentvfs_notify_apply` walked
+    /// the batch) has not arrived yet — completed-but-unapplied. The
+    /// swap path waits on this going to zero so a rollback's reply can
+    /// never outrun its own invalidation.
+    ack: ApplyAck,
     // p120 channel-liveness flag: the shared flag the mounted AgentVfs
     // holds a clone of (installed with the sink). TRUE from the guest's
     // FIRST parked LISTEN — the late-but-safe arming signal: the INIT
@@ -579,6 +681,7 @@ impl NotifyChannel {
     fn new() -> Self {
         NotifyChannel {
             inner: Mutex::new(NotifyInner::default()),
+            ack: ApplyAck::default(),
             live: Arc::new(AtomicBool::new(false)),
             vring0: std::sync::OnceLock::new(),
             gate: Mutex::new(()),
@@ -611,9 +714,49 @@ impl NotifyChannel {
             !inner.pending.is_empty()
         };
         agentvfs::census::stage_gauge(agentvfs::census::Stage::NotifyParked, 0);
+        // p124-ack: a parked listen here is a RE-POST — the guest applied
+        // the batch the completed cookie carried (fuse_agentvfs_notify_
+        // done: apply, then repost). Retire one delivered batch and wake
+        // the swap path's apply-ack waiter. The INITIAL pool posts never
+        // had a delivery, so the saturating floor matters.
+        self.ack.ack_one(&self.inner);
         if had_pending {
             self.complete_with_guard(vring_state);
         }
+    }
+
+    /// p124-ack: block until every batch delivered to the guest has been
+    /// applied (re-posted) or the timeout expires. True = drained (or
+    /// nothing owed: never-live / torn-down). Never takes the vring
+    /// guard; the waiter sleeps on ApplyAck's condvar holding `inner`
+    /// (released while waiting) — park/teardown notify under that same
+    /// mutex, so no wakeup is lost.
+    fn wait_applied(&self, timeout: std::time::Duration) -> bool {
+        self.ack
+            .wait(&self.inner, std::time::Instant::now() + timeout)
+    }
+
+    /// p124: drop every QUEUED-UNDELIVERED attr-only batch (see
+    /// `NotifyBatch::attr_only` / the `NotifySink` trait doc). Called at
+    /// the daemon's swap point: the drained rollback SIGSTOPs the guest's
+    /// notify worker, so the worker finds the swap's INVAL batch first at
+    /// GO instead of replaying stale pre-swap attr refreshes ahead of it.
+    /// INVAL/INVAL_ALL/mixed batches are never dropped; returns the
+    /// dropped batch count. Short `inner` hold; no completion, no vring
+    /// guard.
+    fn drop_pending_attr_updates(&self) -> usize {
+        let dropped = {
+            let mut inner = self.inner.lock().unwrap();
+            let before = inner.pending.len();
+            inner.pending.retain(|b| !b.attr_only());
+            before - inner.pending.len()
+        };
+        if dropped > 0 && p124_debug() {
+            warn!(
+                "[P124DEBUG] dropped {dropped} queued ATTR_UPDATE batch(es) at the swap point"
+            );
+        }
+        dropped
     }
 
     /// Push one batch from the swap path (the sink adapter). Nonblocking
@@ -627,6 +770,9 @@ impl NotifyChannel {
             let mut inner = self.inner.lock().unwrap();
             inner.pending.push_back(batch);
             if inner.pending.len() > NOTIFY_PENDING_CAP {
+                warn!(
+                    "[P124DEBUG] pending-queue OVERFLOW coalesced to INVALIDATE_ALL (cap {NOTIFY_PENDING_CAP})"
+                );
                 inner.pending.clear();
                 inner
                     .pending
@@ -636,9 +782,27 @@ impl NotifyChannel {
                     0,
                 );
             }
+            if p124_debug() {
+                warn!(
+                    "[P124DEBUG] channel enqueue pending={} parked={} head_records={}",
+                    inner.pending.len(),
+                    inner.parked.len(),
+                    inner
+                        .pending
+                        .front()
+                        .map(|b| b.records().len())
+                        .unwrap_or(0)
+                );
+            }
             !inner.parked.is_empty()
         };
         if !complete_now || self.paused.load(Ordering::Acquire) {
+            if p124_debug() {
+                warn!(
+                    "[P124DEBUG] channel enqueue held (complete_now={complete_now} paused={})",
+                    self.paused.load(Ordering::Acquire)
+                );
+            }
             return;
         }
         self.try_complete();
@@ -686,6 +850,10 @@ impl NotifyChannel {
         // (nothing ever completed through queue 0) and the full drain
         // below.
         self.live.store(false, Ordering::Release);
+        // p124-ack: a torn-down channel owes nothing — the guest's parked
+        // listens resolve as channel-closed (never applied, never
+        // reposted). Zero the debt and wake any swap path waiting for it.
+        self.ack.drain(&self.inner);
         if self.vring0.get().is_none() {
             // Nothing was ever parked; also the poison-free no-op when
             // the queue-0 stash never initialized.
@@ -716,6 +884,11 @@ impl NotifyChannel {
         pairs: Vec<(ParkedListen, Vec<u8>)>,
         vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
     ) {
+        if !pairs.is_empty() {
+            // p124-ack: every written reply is a batch the guest has not
+            // applied yet — owed until its re-post parks again.
+            self.ack.delivered(pairs.len());
+        }
         for (parked, bytes) in pairs {
             if let Some(chain) = parked.chain.as_ref() {
                 let mem = chain.memory();
@@ -755,6 +928,14 @@ struct NotifySinkAdapter {
 impl agentvfs::notify::NotifySink for NotifySinkAdapter {
     fn push(&self, batch: agentvfs::notify::NotifyBatch) {
         self.channel.push(batch);
+    }
+
+    fn drop_pending_attr_updates(&self) -> usize {
+        self.channel.drop_pending_attr_updates()
+    }
+
+    fn wait_applied(&self, timeout: std::time::Duration) -> bool {
+        self.channel.wait_applied(timeout)
     }
 }
 // === AGENTVFS LOCAL CHANGE END ===
@@ -1997,6 +2178,100 @@ mod notify_tests {
     }
 
     #[test]
+    fn drop_pending_attr_updates_drops_only_attr_only() {
+        fn attr_batch(nodeid: u64) -> agentvfs::notify::NotifyBatch {
+            let mut b = agentvfs::notify::NotifyBatch::new();
+            b.push_attr_update(nodeid, agentvfs::notify::Attr::default(), 30);
+            b
+        }
+        let ch = NotifyChannel::new();
+        // Nothing parked: every push queues.
+        ch.push(attr_batch(9));
+        ch.push(entries_batch(&["a", "b"], 7));
+        ch.push(agentvfs::notify::NotifyBatch::invalidate_all());
+        let mut mixed = agentvfs::notify::NotifyBatch::new();
+        mixed.push_entry(1, b"y");
+        mixed.push_attr_update(2, agentvfs::notify::Attr::default(), 30);
+        ch.push(mixed);
+        assert_eq!(ch.inner.lock().unwrap().pending.len(), 4);
+
+        let dropped = ch.drop_pending_attr_updates();
+        assert_eq!(dropped, 1, "exactly the attr-only batch is dropped");
+        {
+            let inner = ch.inner.lock().unwrap();
+            assert_eq!(inner.pending.len(), 3);
+            assert_eq!(
+                inner.pending[0].records()[0],
+                agentvfs::notify::NotifyRecord::InvalEntry { parent: 7, name: b"a".to_vec() }
+            );
+            assert!(inner.pending[1].is_invalidate_all(), "the coarse escape stays");
+            assert!(!inner.pending[2].attr_only(), "mixed batches stay");
+        }
+        // A second drop is a no-op.
+        assert_eq!(ch.drop_pending_attr_updates(), 0);
+    }
+
+    /// p124-ack: the wait blocks on a delivered debt, a re-post (ack_one)
+    /// wakes it true, a timeout expires false, the teardown drain wakes
+    /// true, and a nothing-delivered channel short-circuits true.
+    #[test]
+    fn apply_ack_wait_repost_timeout_and_drain() {
+        let ch = NotifyChannel::new();
+        // Nothing delivered: instant true.
+        assert!(ch.wait_applied(std::time::Duration::from_millis(10)));
+
+        // Delivered debt: a 30 ms wait expires false.
+        ch.ack.delivered(1);
+        let t0 = std::time::Instant::now();
+        assert!(!ch.wait_applied(std::time::Duration::from_millis(30)));
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(25));
+
+        // A re-post (ack_one) wakes the waiter true, well under the bound.
+        let ch2 = Arc::new(NotifyChannel::new());
+        ch2.ack.delivered(1);
+        let wch2 = Arc::clone(&ch2);
+        let waiter2 = std::thread::spawn(move || {
+            wch2.wait_applied(std::time::Duration::from_millis(2000))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ch2.ack.ack_one(&ch2.inner);
+        assert!(waiter2.join().unwrap(), "the re-post ack wakes the waiter");
+
+        // The teardown drain wakes the waiter true as well.
+        let ch3 = Arc::new(NotifyChannel::new());
+        ch3.ack.delivered(1);
+        let wch3 = Arc::clone(&ch3);
+        let waiter3 = std::thread::spawn(move || {
+            wch3.wait_applied(std::time::Duration::from_millis(2000))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ch3.ack.drain(&ch3.inner);
+        assert!(waiter3.join().unwrap(), "the teardown drain wakes the waiter");
+    }
+
+    /// p124-ack: the INITIAL pool posts park with zero delivered debt —
+    /// the clamped decrement must not wrap the counter (an unclamped
+    /// fetch_sub wrapped AtomicUsize to usize::MAX and every subsequent
+    /// apply-ack wait timed out forever on real cells).
+    #[test]
+    fn apply_ack_pool_posts_do_not_wrap_the_counter() {
+        let ch = NotifyChannel::new();
+        for _ in 0..4 {
+            ch.ack.ack_one(&ch.inner); // the pool posts: zero debt
+        }
+        assert_eq!(
+            ch.ack.in_flight.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "no wrap"
+        );
+        // And the wait still works after the poisoned-counter shape: a
+        // delivered batch times out, its re-post acks it.
+        ch.ack.delivered(1);
+        assert!(!ch.wait_applied(std::time::Duration::from_millis(20)));
+        ch.ack.ack_one(&ch.inner);
+        assert!(ch.wait_applied(std::time::Duration::from_millis(20)));
+    }
+
     fn completion_pairs_fifo_and_frames_the_reply() {
         let mut parked_q: VecDeque<ParkedListen> = VecDeque::new();
         parked_q.push_back(parked(core(11, 4096)));

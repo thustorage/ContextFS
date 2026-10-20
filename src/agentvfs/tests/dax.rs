@@ -2186,3 +2186,210 @@ fn dax_scratch_reflects_fuse_writes() {
         assert_eq!(read_content(&fs, issue.inode, want.len() as u64), want);
     }
 }
+
+// ---------------------------------------------------------------------------
+// p124 — DAX sizing levers: first-touch whole-run prefetch + churn re-map gauge
+// ---------------------------------------------------------------------------
+
+/// p124 T1 fixture: one 3 MiB file (three 1 MiB chunks = two 2 MiB mapping
+/// units — a tail-unit map's range fetch covers ONE chunk, so the whole-run
+/// fetch is observable as the other chunks appearing in the cache file
+/// un-faulted) plus a 15-byte second file for the per-file latch.
+fn build_run_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Vec<u8>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("mkdir");
+    let big: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    std::fs::write(src.join("big.bin"), &big).expect("write big.bin");
+    std::fs::write(src.join("small.txt"), b"run fixture\n").expect("write small.txt");
+
+    let blobs = root.join("blobs");
+    let cache = root.join("cache");
+    std::fs::create_dir_all(&blobs).expect("mkdir blobs");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let bootstrap = root.join("boot.rafs");
+    let out = Command::new(nydus_image())
+        .arg("create")
+        .arg("-t")
+        .arg("dir-rafs")
+        .arg("-B")
+        .arg(&bootstrap)
+        .arg("-D")
+        .arg(&blobs)
+        .arg("--compressor")
+        .arg("none")
+        .arg(&src)
+        .output()
+        .expect("run nydus-image");
+    assert!(
+        out.status.success(),
+        "nydus-image failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    (tmp, bootstrap, blobs, cache, big)
+}
+
+/// p124: the env-knob lock for the run-prefetch pins (the tests/vfs.rs
+/// NOTIFY_ENV_LOCK pattern — set/remove under a process-global mutex so
+/// parallel tests in this binary never see a half-set knob).
+static RUN_PREFETCH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn dax_run_prefetch_fetches_whole_run_once_per_file() {
+    // p124 T1: the FIRST map of a file materializes the file's WHOLE chunk
+    // run — mapping only big.bin's tail unit must leave chunks 0–1 already
+    // in the cache file (the range fetch it replaces would leave them out)
+    // — and the warmed latch fires once per FILE, not per map. The
+    // per-mount counter is the assertable twin of the `dax.prefetch_run`
+    // census gauge. The knob is default-OFF (the p124 A/B PARK verdict):
+    // this pin opts in explicitly.
+    let _guard = RUN_PREFETCH_ENV_LOCK.lock().unwrap();
+    std::env::set_var("AGENTVFS_DAX_RUN_PREFETCH", "1");
+    let (_tmp, bootstrap, blobs, cache, big) = build_run_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let entry = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"big.bin\0").unwrap())
+        .expect("lookup big.bin");
+    assert_ne!(entry.attr_flags & FUSE_ATTR_DAX, 0, "big.bin must be DAX-marked");
+
+    // First touch: the tail unit only (file [2 MiB, 3 MiB) — chunk 2).
+    let mut handler = RecordingHandler::default();
+    fs.setupmapping(&ctx, entry.inode, 0, 0x200000, 12, 0, 0, &mut handler)
+        .expect("tail-unit mapping");
+    assert_eq!(
+        fs.dax_run_prefetches_for_test(),
+        1,
+        "the first map fires the run fetch"
+    );
+    // The map geometry is unchanged: the tail unit maps at chunk 2's blob
+    // position, and the pre-existing materialized-end clamp shortens it to
+    // the covering chunk — exactly what the range fetch produced before T1.
+    assert_eq!(handler.maps.len(), 1);
+    assert_eq!(handler.maps[0].len, 0x100000, "geometry unchanged (clamp)");
+    let chunk2 = handler.maps[0].fd_offset;
+    assert_eq!(chunk2 % 4096, 0, "fd offset page-aligned");
+    // The run fetch pulled the WHOLE run: chunk 0's bytes sit one mapping
+    // unit below chunk 2 — content the tail-range fetch never touches.
+    let data = std::fs::read(cache_data_file(&cache)).expect("cache data file");
+    let chunk0 = (chunk2 - 0x200000) as usize;
+    assert_eq!(
+        &data[chunk0..chunk0 + 0x100000],
+        &big[..0x100000],
+        "chunk 0 materialized by the first-touch run fetch, not by a fault"
+    );
+
+    // Second map of the same file (head unit): the latch holds — no second
+    // run fetch — and the map serves the run-fetched bytes.
+    fs.setupmapping(&ctx, entry.inode, 0, 0, 12, 0, 0x400000, &mut handler)
+        .expect("head-unit mapping");
+    assert_eq!(
+        fs.dax_run_prefetches_for_test(),
+        1,
+        "a warmed file never re-fetches its run"
+    );
+    let head = handler.maps.last().expect("head map");
+    let data = std::fs::read(cache_data_file(&cache)).expect("cache data file");
+    assert_eq!(
+        &data[head.fd_offset as usize..head.fd_offset as usize + 16],
+        &big[..16],
+        "the head map serves the run-fetched chunk 0"
+    );
+
+    // A different file's first map is its own run: one fetch per file.
+    let small = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"small.txt\0").unwrap())
+        .expect("lookup small.txt");
+    fs.setupmapping(&ctx, small.inode, 0, 0, 12, 0, 0x800000, &mut handler)
+        .expect("small-file mapping");
+    assert_eq!(fs.dax_run_prefetches_for_test(), 2, "one run fetch per file");
+    std::env::remove_var("AGENTVFS_DAX_RUN_PREFETCH");
+}
+
+#[test]
+/// p124 F1 flip: with the knob UNSET the first-touch whole-run prefetch is
+/// OFF — maps ride the plain range fetch and the counter stays at zero
+/// (the default-off pin; `=1` opts in, pinned by
+/// `dax_run_prefetch_fetches_whole_run_once_per_file`).
+fn dax_run_prefetch_default_off() {
+    let _guard = RUN_PREFETCH_ENV_LOCK.lock().unwrap();
+    std::env::remove_var("AGENTVFS_DAX_RUN_PREFETCH");
+    let (_tmp, bootstrap, blobs, cache, _big) = build_run_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let entry = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"big.bin\0").unwrap())
+        .expect("lookup big.bin");
+    let mut handler = RecordingHandler::default();
+    fs.setupmapping(&ctx, entry.inode, 0, 0x200000, 12, 0, 0, &mut handler)
+        .expect("tail-unit mapping");
+    assert_eq!(
+        fs.dax_run_prefetches_for_test(),
+        0,
+        "default-off: no whole-run fetch"
+    );
+}
+
+#[test]
+fn dax_churn_remap_gauge_counts_map_remove_remap() {
+    // p124 T3: the removed-ranges memo turns a map→remove→map cycle into a
+    // counted reclaim-churn re-map (the `dax.remap` census gauge; the
+    // per-mount counter is the assertable twin). A re-map CONSUMES the
+    // memo entry: the same range mapped again without an intervening
+    // remove is not churn, and each remove→map cycle counts exactly once.
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let entry = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"hello.txt\0").unwrap())
+        .expect("lookup hello.txt");
+    let mut handler = RecordingHandler::default();
+
+    fs.setupmapping(&ctx, entry.inode, 0, 0, 12, 0, 0x400000, &mut handler)
+        .expect("map 1");
+    assert_eq!(fs.dax_churn_remaps_for_test(), 0, "a first map is not churn");
+
+    fs.removemapping(
+        &ctx,
+        entry.inode,
+        vec![RemovemappingOne {
+            moffset: 0x400000,
+            len: 0x200000,
+        }],
+        &mut handler,
+    )
+    .expect("remove 1");
+    fs.setupmapping(&ctx, entry.inode, 0, 0, 12, 0, 0x400000, &mut handler)
+        .expect("map 2 (the churn re-map)");
+    assert_eq!(
+        fs.dax_churn_remaps_for_test(),
+        1,
+        "map→remove→map counts one churn re-map"
+    );
+
+    // The re-map consumed the memo entry: no remove in between, no churn.
+    fs.setupmapping(&ctx, entry.inode, 0, 0, 12, 0, 0x400000, &mut handler)
+        .expect("map 3 (same range, no remove)");
+    assert_eq!(fs.dax_churn_remaps_for_test(), 1);
+
+    // The cycle is repeatable.
+    fs.removemapping(
+        &ctx,
+        entry.inode,
+        vec![RemovemappingOne {
+            moffset: 0x400000,
+            len: 0x200000,
+        }],
+        &mut handler,
+    )
+    .expect("remove 2");
+    fs.setupmapping(&ctx, entry.inode, 0, 0, 12, 0, 0x400000, &mut handler)
+        .expect("map 4 (second cycle)");
+    assert_eq!(
+        fs.dax_churn_remaps_for_test(),
+        2,
+        "each remove→map cycle counts once"
+    );
+}

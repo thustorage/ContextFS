@@ -98,9 +98,21 @@ pub fn effective(store: &ObjectStore, root: &Hash) -> io::Result<BTreeMap<Vec<u8
 /// after). This is the CAS overlay over the immutable RAFS base, NOT the
 /// effective tree: effective(P) for P absent here = the base entry at P,
 /// probed per path (`BaseMeta`).
+///
+/// The ROOT vpath is excluded: "/" is the tree itself, not an entry in it —
+/// the serializer skips it by the same rule (tree_serialize.rs pass 1,
+/// `name.is_empty() → continue`) and a committed tree can never carry one.
+/// A live "/" entry exists whenever the root dir's attrs were written
+/// (p123: every child mutation restamps the parent, copy-up included; a
+/// root setattr reached this state before that), and letting it into a
+/// delta fabricated a phantom `Mkdir "/"` replay op that broke every
+/// rollback across it.
 pub fn overlay_map(wt: &WorkingTree) -> BTreeMap<Vec<u8>, Entry> {
     let mut m = BTreeMap::new();
     wt.for_each_including_deleted(&mut |p, e| {
+        if p == b"/" {
+            return;
+        }
         m.insert(p.to_vec(), *e);
     });
     m

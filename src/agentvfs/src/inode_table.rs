@@ -547,6 +547,22 @@ impl InodeTable {
             .collect()
     }
 
+    /// Nodeids for DELETED (swap-drained, not yet forgotten) nodes matching
+    /// `pred` — the notify parent fallback (p124): a swap that collapses an
+    /// overlay dir sweeps its node deleted-and-draining, but the GUEST's id
+    /// namespace is the daemon's historical ids (it holds that very inode
+    /// cached), so a draining node's id is still the correct invalidation
+    /// target; a guest that already forgot it no-ops the record.
+    pub fn deleted_ids_matching(&self, pred: &dyn Fn(&Node) -> bool) -> Vec<u64> {
+        let inner = self.lock();
+        inner
+            .by_id
+            .values()
+            .filter(|n| n.deleted && pred(n))
+            .map(|n| n.id)
+            .collect()
+    }
+
     /// Phase 17 opendir cache: bump a dir's child-set version and drop its
     /// cached snapshot. Called by the create/unlink/rename-class ops on the
     /// resolved parent node (rename: both parents). Content/attr writes never

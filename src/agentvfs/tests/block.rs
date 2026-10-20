@@ -730,6 +730,12 @@ fn battery_fs_arm(fs: &AgentVfs) {
     fs.link(&c, hla.inode, nd.inode, &cstr("hl-b")).expect("link");
     fs.forget(&c, hla.inode, 1);
     fs.forget(&c, nd.inode, 1);
+    // p123: child mutations restamp the parent dir (POSIX create/unlink/
+    // link semantics). The battery's pinned /newdir stamp must survive into
+    // the commit — re-pin after the LAST child op (the block arm's upper
+    // keeps the offline staging pin, so parity needs the fs arm's final
+    // dir stamp to match it).
+    pin_mtime(fs, "/newdir", 1700000001, 7);
     // delete a base file (root level: no synthesized ancestors).
     let h = lp(fs, "/hello.txt").expect("hello");
     fs.unlink(&c, ROOT_ID, &cstr("hello.txt")).expect("unlink hello");
@@ -816,6 +822,10 @@ fn parity_redirect_rename_block_vs_fs() {
         .unlink(&c, moved.inode, &cstr("motd"))
         .expect("unlink moved motd");
     fs_a.forget(&c, moved.inode, 1);
+    // p123: the newfile write + motd unlink restamped the moved dir; the
+    // block arm's upper keeps the pinned pre-rename stamp — re-pin after
+    // the last /etc-moved child op so the committed trees agree.
+    pin_mtime(&fs_a, "/etc-moved", etc_sec, etc_nsec);
     fs_a.checkpoint_handle().commit().expect("fs commit");
     drop(fs_a);
 
@@ -1237,6 +1247,10 @@ fn two_checkpoint_accumulation() {
     fs_a.forget(&ctx(), nd.inode, 1);
     write_file(&fs_a, "/newdir/f3", b"f3 fresh\n").expect("f3");
     pin_mtime(&fs_a, "/newdir/f3", 1700000044, 99);
+    // p123: the f1 rewrite, l1 unlink, and f3 create restamped /newdir;
+    // the block arm's upper keeps the staging pin — re-pin before the k2
+    // commit so both committed trees agree on the dir's stamp.
+    pin_mtime(&fs_a, "/newdir", 1700000001, 7);
     fs_a.checkpoint_handle().commit().expect("fs k2");
 
     let t_fs = committed(&store_fs, "main");

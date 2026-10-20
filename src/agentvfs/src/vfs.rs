@@ -63,7 +63,7 @@
 //! fetches AND the serial manifest (the v1 RBCHUNK channel) into one big
 //! read. Wire format: see `RB_PACK_NAME`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -438,6 +438,25 @@ const ENV_NOTIFY: &str = "AGENTVFS_NOTIFY";
 /// the lift is conditioned on the channel, never on the knob.
 const NOTIFY_TTL_SECS: f64 = 30.0;
 
+/// p124-ack: the swap path's apply-ack bound (ms) — how long
+/// `rollback_with_delta` / `branch_select` wait for the guest's notify
+/// worker to APPLY (re-post) the swap's INVAL batch before the verb
+/// replies. A timeout is counted (`notify.apply_ack_timeout`) and the
+/// verb proceeds: the TTL revalidation backstop owns correctness.
+/// Final measured story (gate14 pylint reset, p124-wire/ack/ack500/
+/// ackfix runs): the bound gives the guest's shrink_dcache_sb a 250 ms
+/// head start before the verb returns — empirically sufficient at the
+/// +6 ms probe margin (bad=0 at BOTH the 250 ms and 500 ms bounds). On
+/// heavy cells (pylint-size dcache) the shrink outlives any reasonable
+/// bound — the counter firing is the EXPECTED steady-state marker that
+/// the shrink is still running, with the backstop armed. The invariant
+/// "returns ⇒ applied" holds exactly for precise batches and softens
+/// to "applied, or still shrinking with the backstop armed" for coarse
+/// ones. The bound is a ceiling, not a sleep — the re-post wakes the
+/// waiter early.
+const NOTIFY_APPLY_ACK_MS: u64 = 250;
+
+
 /// p120: the attr-update coalescer's flush cadence (ms). One
 /// notification per window per parent, not one per mutation — a write
 /// storm into one dir is one update per 2 ms tick (p120 spec §2
@@ -461,6 +480,19 @@ const NOTIFY_ATTR_CAP: usize = 64;
 /// inert.
 const ENV_DEBUG_RM_HOLD_FILE: &str = "AGENTVFS_DEBUG_RM_HOLD_FILE";
 const ENV_DEBUG_RM_HOLD_MS: &str = "AGENTVFS_DEBUG_RM_HOLD_MS";
+
+/// p124 T1: the first-touch whole-run blobcache prefetch. The p124 sizing
+/// census put the cold first-touch map at 1–7 ms (77.7% of pylint's map
+/// serve), serialized on the guest's fault, while the p92 mark⇒mappable
+/// contract guarantees a DAX-marked file's chunks are ONE contiguous run in
+/// one blob — the first map of a file (`=1` opts in) fetches the file's
+/// whole run so later maps run warm. **Default OFF — the p124 A/B PARK
+/// verdict**: engagement proven (1284 files, 118.7 MB of run spans) but
+/// cold leg B ~2.5× WORSE from over-fetch (the whole-run spans vs the ~⅓
+/// the guest actually faults) and 1.6 maps/file = nothing to amortize
+/// onto; walls flat warm and cold. Revisit on a maps-per-file-heavy shape
+/// or as a deferred-fetch variant.
+const ENV_DAX_RUN_PREFETCH: &str = "AGENTVFS_DAX_RUN_PREFETCH";
 
 /// p73 B1: whole-file content cap for a compound reply — mirrors the guest
 /// patch's `FUSE_COMPOUND_RO_MAX` (its folio budget). Larger files decline
@@ -2236,15 +2268,34 @@ fn attr_update_flush_loop(
 /// notify_push` looks the sink up fresh; the p120 attr flusher passes
 /// the sink it captured at spawn. A None sink (channel never armed)
 /// drops the batch — the TTL revalidation backstop covers it (spec §3).
+/// p124 wire-debug gate (`AGENTVFS_P124DEBUG=1`): the tagged
+/// `[P124DEBUG]` logging around the notify surface (batch build/push,
+/// vendored-channel enqueue/delivery) and /tmp lookup replies. Read once;
+/// a cached miss is free. Intentionally tiny and removable.
+pub(crate) fn p124_debug() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("AGENTVFS_P124DEBUG").as_deref() == Ok("1"))
+}
+
 fn notify_push_to(
     sink: Option<Arc<dyn crate::notify::NotifySink>>,
     batch: crate::notify::NotifyBatch,
 ) {
     let records = batch.records().len() as u64;
+    if p124_debug() {
+        warn!(
+            "[P124DEBUG] push batch records={} sink_installed={} records={:?}",
+            records,
+            sink.is_some(),
+            batch.records()
+        );
+    }
     crate::census::stage_gauge(crate::census::Stage::NotifyBatches, 0);
     crate::census::stage_gauge(crate::census::Stage::NotifyRecords, records);
     if let Some(sink) = sink {
         sink.push(batch);
+    } else if p124_debug() {
+        warn!("[P124DEBUG] push batch DROPPED (no sink installed)");
     }
 }
 
@@ -2312,6 +2363,26 @@ pub struct AgentVfs {
     /// reverse; `dax_maps` is never held while taking it. Empty when DAX
     /// is off.
     dax_scratch: Arc<Mutex<BTreeMap<u64, ScratchRec>>>,
+    /// p124 T1: RAFS inos whose whole chunk run was already prefetched in
+    /// this daemon lifetime — the once-per-file whole-run latch. Bounded by
+    /// the marked-file count, never cleared (marked files are the image's
+    /// read-hot set; a daemon generation sees a bounded number).
+    dax_run_warmed: Mutex<HashSet<u64>>,
+    /// p124 T1: whole-run prefetches fired so far (the per-mount twin of
+    /// the `dax.prefetch_run` census gauge — the test hook).
+    dax_run_prefetches: AtomicU64,
+    /// p124 T1: `AGENTVFS_DAX_RUN_PREFETCH=1` enables the whole-run
+    /// first-touch prefetch — default OFF (the p124 A/B PARK verdict).
+    dax_run_prefetch_on: bool,
+    /// p124 T3: (node, foffset) ranges removed by removemapping in this
+    /// daemon lifetime — a setupmapping hit counts a reclaim-churn re-map
+    /// (the `dax.remap` gauge; the guest-side LRU patch's sizing input).
+    /// A gauge input, not state: bounded best-effort, 64k clear-on-full (a
+    /// full clear only under-counts a storm).
+    dax_churn: Mutex<HashSet<(u64, u64)>>,
+    /// p124 T3: churn re-maps counted so far (the per-mount twin of the
+    /// `dax.remap` census gauge — the test hook).
+    dax_churn_remaps: AtomicU64,
     /// Phase 21: base-image context shared with `CheckpointHandle` (the
     /// ingestion entry-creation path). Holds Arc clones of `sb` and
     /// `mount_time`.
@@ -2412,6 +2483,11 @@ pub struct AgentVfs {
     /// pre-dedup; zero forever on a dark channel — the counting hook
     /// the dark-path test asserts through).
     attr_update_offers: AtomicU64,
+    /// p123-sig2: reads served from a dirty staged sibling (the cross-fd
+    /// read-your-writes divert). The census Stage gauge
+    /// (`read.sibling_stage_divert`) is the process-global record; this
+    /// per-mount counter is the test hook (`read_sibling_diverts_for_test`).
+    read_sibling_diverts: AtomicU64,
     /// Phase 25 block-hybrid shared state (builder + harvest driver; the
     /// builder retains the mount/RAFS configs and bootstrap its views
     /// need). None on the fs arm (default).
@@ -2814,6 +2890,11 @@ impl AgentVfs {
             dax_maps: Arc::new(Mutex::new(BTreeMap::new())),
             pending_dax_restore: Mutex::new(Vec::new()),
             dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
+            dax_run_warmed: Mutex::new(HashSet::new()),
+            dax_run_prefetches: AtomicU64::new(0),
+            dax_run_prefetch_on: std::env::var(ENV_DAX_RUN_PREFETCH).as_deref() == Ok("1"), // default OFF (the p124 A/B PARK verdict; =1 opts in)
+            dax_churn: Mutex::new(HashSet::new()),
+            dax_churn_remaps: AtomicU64::new(0),
             ingest_ctx,
             fc_api_sock: cfg.fc_api_sock.as_ref().map(std::path::PathBuf::from),
             identity: Mutex::new(()),
@@ -2835,6 +2916,7 @@ impl AgentVfs {
             attr_flusher: Mutex::new(None),
             notify_flush_ms: NOTIFY_FLUSH_MS,
             attr_update_offers: AtomicU64::new(0),
+            read_sibling_diverts: AtomicU64::new(0),
             block,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -2935,6 +3017,12 @@ impl AgentVfs {
             dax_maps: Arc::new(Mutex::new(BTreeMap::new())),
             pending_dax_restore: Mutex::new(Vec::new()),
             dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
+            dax_run_warmed: Mutex::new(HashSet::new()),
+            dax_run_prefetches: AtomicU64::new(0),
+            // the view never serves a map — the run-prefetch knob stays inert.
+            dax_run_prefetch_on: false,
+            dax_churn: Mutex::new(HashSet::new()),
+            dax_churn_remaps: AtomicU64::new(0),
             ingest_ctx,
             fc_api_sock: None,
             identity: Mutex::new(()),
@@ -2957,6 +3045,7 @@ impl AgentVfs {
             attr_flusher: Mutex::new(None),
             notify_flush_ms: NOTIFY_FLUSH_MS,
             attr_update_offers: AtomicU64::new(0),
+            read_sibling_diverts: AtomicU64::new(0),
             block: None,
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
@@ -3008,6 +3097,25 @@ impl AgentVfs {
             .expect("notify_sink mutex poisoned")
             .clone();
         notify_push_to(sink, batch);
+    }
+
+    /// p124-ack: bounded wait for the guest to APPLY the batches this
+    /// sink already delivered — the patched guest's LISTEN completion
+    /// handler applies the batch synchronously and only then re-posts,
+    /// so a re-post is proof of application. True when everything
+    /// delivered is applied (or no sink/queue exists: nothing owed).
+    fn notify_wait_applied(&self, timeout: std::time::Duration) -> (bool, std::time::Duration) {
+        let sink = self
+            .notify_sink
+            .lock()
+            .expect("notify_sink mutex poisoned")
+            .clone();
+        let t0 = std::time::Instant::now();
+        let applied = match &sink {
+            Some(s) => s.wait_applied(timeout),
+            None => true,
+        };
+        (applied, t0.elapsed())
     }
 
     /// p120: read the shared channel-liveness flag (see the field doc).
@@ -3172,9 +3280,32 @@ impl AgentVfs {
     /// members resolved under a different path are missed here (the
     /// table keys identity by the most recent lookup path) — they fall
     /// back to the TTL like every other under-invalidation.
+    /// Retained p124 (post coarse-invalidation flip): the precise-batch
+    /// parent resolver, including the deleted-and-draining fallback. No
+    /// live caller since the swap paths moved to INVALIDATE_ALL — kept
+    /// as the future precise-batch consumer's resolver.
+    #[allow(dead_code)]
     fn notify_nodeid_at(&self, path: &[u8]) -> Option<u64> {
-        self.table
+        if let Some(id) = self
+            .table
             .live_ids_matching(&|n: &Node| n.path == path)
+            .into_iter()
+            .next()
+        {
+            return Some(id);
+        }
+        // p124: a swap that collapses an overlay dir (uncommitted at the
+        // target checkpoint) sweeps its node deleted-and-draining BEFORE
+        // the batch is built — the live-only lookup then misses, the
+        // INVAL_ENTRYs for that dir's CHILDREN are skipped, and the guest
+        // keeps stale positive dentries for exactly those names (the
+        // gate14 reset-cell probe: /tmp restamped post-cK, collapsed by
+        // the swap, probe dentry survives). The guest's id namespace is
+        // the daemon's historical ids: a draining node's id is still the
+        // right invalidation target, and a guest that already forgot it
+        // no-ops the record.
+        self.table
+            .deleted_ids_matching(&|n: &Node| n.path == path)
             .into_iter()
             .next()
     }
@@ -3185,11 +3316,21 @@ impl AgentVfs {
     /// the file's nodeid (the nodeids are stable across the p38 swap:
     /// the table survives it, only generations move). None when the
     /// notify channel is disarmed or the delta names nothing resolvable.
+    /// Retained p124 (post coarse-invalidation flip): the precise
+    /// per-path INVAL batch builder. Dead on swap paths since the
+    /// INVALIDATE_ALL flip (the guest's apply proved fragile for hot
+    /// parents — the ilookup-miss dig); kept for a future precise-batch
+    /// consumer whose parents the guest provably still caches. The
+    /// notify_nodeid_at draining fallback inside is the piece that stays.
+    #[allow(dead_code)]
     pub(crate) fn notify_batch_for_ops(
         &self,
         ops: &[crate::tree_delta::DeltaOp],
     ) -> Option<crate::notify::NotifyBatch> {
         if !self.notify_on {
+            if p124_debug() {
+                warn!("[P124DEBUG] batch skipped: notify dark");
+            }
             return None;
         }
         let mut batch = crate::notify::NotifyBatch::new();
@@ -3209,14 +3350,37 @@ impl AgentVfs {
             };
             let parent_path: &str = if i == 0 { "/" } else { &path[..i] };
             let name = &path[i + 1..];
-            let Some(parent) = self.notify_nodeid_at(parent_path.as_bytes()) else {
-                continue;
+            let parent = match self.notify_nodeid_at(parent_path.as_bytes()) {
+                Some(p) => p,
+                None => {
+                    if p124_debug() {
+                        warn!(
+                            "[P124DEBUG] batch record DROPPED (parent miss) op_path={} parent_path={}",
+                            path,
+                            parent_path
+                        );
+                    }
+                    continue;
+                }
             };
             batch.push_entry(parent, name.as_bytes());
+            let mut inode_inval = None;
             if content_bearing {
                 if let Some(nodeid) = self.notify_nodeid_at(path.as_bytes()) {
                     batch.push_inode(nodeid);
+                    inode_inval = Some(nodeid);
                 }
+            }
+            if p124_debug() {
+                warn!(
+                    "[P124DEBUG] batch record op_path={} parent_path={} parent_nodeid={} name={} content_bearing={} inode_inval={:?}",
+                    path,
+                    parent_path,
+                    parent,
+                    String::from_utf8_lossy(name.as_bytes()),
+                    content_bearing,
+                    inode_inval
+                );
             }
         }
         if batch.is_empty() {
@@ -3226,33 +3390,6 @@ impl AgentVfs {
         }
     }
 
-    /// p118, the branch_select shape: this swap carries no ops list, so
-    /// the delta is computed here against the pre-swap overlay the
-    /// caller took. Best-effort by contract: a delta error (a special
-    /// file in the changed set — the tree_delta module's replay rule)
-    /// degrades the batch to the INVALIDATE_ALL coarse escape instead of
-    /// failing the swap; a disarmed channel computes nothing.
-    fn notify_batch_for_swap(
-        &self,
-        before: &BTreeMap<Vec<u8>, WtEntry>,
-    ) -> Option<crate::notify::NotifyBatch> {
-        if !self.notify_on {
-            return None;
-        }
-        let after = crate::tree_delta::overlay_map(&self.wt);
-        match crate::tree_delta::delta_of(self.store.as_ref(), before, &after, &mut |p| {
-            self.base_probe(p)
-        }) {
-            Ok(ops) => self.notify_batch_for_ops(&ops),
-            Err(e) => {
-                warn!(
-                    "agentvfs: notify: swap delta unusable ({e}); pushing INVALIDATE_ALL \
-                     (the guest revalidates the mount, the TTL-class fallback)"
-                );
-                Some(crate::notify::NotifyBatch::invalidate_all())
-            }
-        }
-    }
 
     /// Phase 17 opendir cache: test-only arm/disarm. Production arming is the
     /// `AGENTVFS_OPENDIR_CACHE` env read at `new`; integration tests link the
@@ -3328,6 +3465,29 @@ impl AgentVfs {
     #[doc(hidden)]
     pub fn attr_update_offer_count_for_test(&self) -> u64 {
         self.attr_update_offers.load(Ordering::Relaxed)
+    }
+
+    /// p123-sig2: reads served from a dirty staged sibling so far (the
+    /// cross-fd read-your-writes divert counter — the test hook for the
+    /// `read.sibling_stage_divert` census gauge).
+    #[doc(hidden)]
+    pub fn read_sibling_diverts_for_test(&self) -> u64 {
+        self.read_sibling_diverts.load(Ordering::Relaxed)
+    }
+
+    /// p124 T1: whole-run first-touch prefetches fired so far (the test
+    /// hook for the `dax.prefetch_run` census gauge — one per file per
+    /// daemon lifetime).
+    #[doc(hidden)]
+    pub fn dax_run_prefetches_for_test(&self) -> u64 {
+        self.dax_run_prefetches.load(Ordering::Relaxed)
+    }
+
+    /// p124 T3: reclaim-churn re-maps counted so far (the test hook for
+    /// the `dax.remap` census gauge).
+    #[doc(hidden)]
+    pub fn dax_churn_remaps_for_test(&self) -> u64 {
+        self.dax_churn_remaps.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -3746,10 +3906,60 @@ impl AgentVfs {
         // the control lock. A disarmed channel (AGENTVFS_NOTIFY unset)
         // builds nothing and pushes nothing: bit-for-bit the pre-p118
         // behavior, the TTL backstop untouched.
-        let batch = self.notify_batch_for_ops(&ops);
+        // p124: the swap pushes ONE INVALIDATE_ALL batch (the coarse
+        // escape) when the delta is non-empty; an empty delta pushes
+        // nothing (no view change, no dcache thrash). See the trade
+        // comment at the push below.
+        let batch = if !self.notify_on || ops.is_empty() {
+            // Disarmed channel: bit-for-bit the pre-p118 behavior. Empty
+            // delta: no view change — no coarse invalidate, no dcache
+            // thrash.
+            None
+        } else {
+            Some(crate::notify::NotifyBatch::invalidate_all())
+        };
         drop(control);
         if let Some(batch) = batch {
+            // p124-ack: the swap's invalidation must be APPLIED in the
+            // guest before this verb replies — the delivered LISTEN's
+            // re-post is the applied-ack (the patched guest's
+            // fuse_agentvfs_notify_done applies the batch synchronously,
+            // THEN reposts). Bounded 250 ms; on timeout the verb proceeds
+            // anyway (the TTL backstop owns correctness) and the
+            // notify.apply_ack_timeout census gauge counts it. This is
+            // what the gate's +6 ms post-GO probe margin actually races:
+            // without the wait, a delivered-but-not-yet-applied batch
+            // left the probe's stat on a stale positive dentry.
+            // Locking: the wait runs AFTER the control lock dropped (the
+            // reply cannot precede it) and holds only the channel's
+            // locks; ATTR_UPDATE pushes racing on other threads deliver
+            // through the same counter and their re-posts ack the same
+            // way, so they never stall the swap's own accounting past
+            // the bound. The control lock serializes swaps — a second
+            // swap cannot start while this ack is pending.
+            let carries = !batch.is_empty();
+            let live = self.notify_live();
             self.notify_push(batch);
+            if carries && live {
+                let (applied, took) =
+                    self.notify_wait_applied(std::time::Duration::from_millis(
+                        NOTIFY_APPLY_ACK_MS,
+                    ));
+                if !applied {
+                    crate::census::stage_gauge(
+                        crate::census::Stage::NotifyApplyAckTimeout,
+                        1,
+                    );
+                }
+                if p124_debug() {
+                    warn!(
+                        "[P124DEBUG] apply-ack waited_ms={} applied={} timeout={}",
+                        took.as_millis(),
+                        applied,
+                        !applied
+                    );
+                }
+            }
         }
         Ok(ops)
     }
@@ -4150,23 +4360,44 @@ impl AgentVfs {
         // Phase 57 ordering guard (branch_select site): force-land before
         // the tree swap — the guard's call set (spec p57 hazards 2-3).
         self.force_land_locked(&control.branch)?;
-        // p118: the invalidation batch needs the PRE-swap overlay (the
-        // delta is computed against it after the swap, exactly like the
-        // rollback_with_delta shape — this swap has no ops list of its
-        // own because its invalidation is the conservative bump-all).
-        let before = crate::tree_delta::overlay_map(&self.wt);
         self.swap_tree(&root, None)?;
         *self
             .last_open_rewound
             .lock()
             .expect("open_rewound mutex poisoned") = Vec::new();
         control.branch = name.to_string();
-        // p118: build under the control hold, push after it drops (the
-        // push may block on the vring-0 guard; never under control).
-        let batch = self.notify_batch_for_swap(&before);
+        // p118/p124: a branch switch is a wholesale view change — the
+        // same INVALIDATE_ALL coarse escape as the rollback (see the
+        // rollback_with_delta trade comment). Built under the control
+        // hold, pushed after it drops (the push may block briefly on
+        // the vring-0 guard; never under control).
+        let batch = if self.notify_on {
+            Some(crate::notify::NotifyBatch::invalidate_all())
+        } else {
+            None
+        };
         drop(control);
         if let Some(batch) = batch {
+            // p124-ack: the same applied-ack contract as
+            // rollback_with_delta — the verb's reply must not outrun the
+            // guest's application of its own invalidation (bounded 250 ms;
+            // the TTL backstop owns a timeout, the census gauge counts
+            // it).
+            let carries = !batch.is_empty();
+            let live = self.notify_live();
             self.notify_push(batch);
+            if carries && live {
+                let (applied, _took) =
+                    self.notify_wait_applied(std::time::Duration::from_millis(
+                        NOTIFY_APPLY_ACK_MS,
+                    ));
+                if !applied {
+                    crate::census::stage_gauge(
+                        crate::census::Stage::NotifyApplyAckTimeout,
+                        1,
+                    );
+                }
+            }
         }
         Ok(root)
     }
@@ -4534,7 +4765,55 @@ impl AgentVfs {
             })
             .collect();
         let mut handles = self.handles_lock();
+        // p124: drop the ATTR_UPDATE coalescer's buffered offers at the
+        // swap point. They carry PRE-swap attrs (a mutator's restamped dir
+        // offered microseconds before GO); a stale offer flushing after
+        // the swap's INVAL batch re-arms the guest's cached attrs with
+        // pre-swap values — the torn stale-view shape (the sympy
+        // opposite-direction report). Offers made after this point carry
+        // post-swap attrs and flush normally; a dropped offer costs the
+        // guest its regular TTL revalidation.
+        let _ = self.attr_updates.take_batch();
+        // p124-sig4: and drop the channel's QUEUED-UNDELIVERED attr-only
+        // batches. The p122 drained rollback SIGSTOPs the guest's notify
+        // worker, so queued pre-swap attr refreshes apply BEFORE the
+        // swap's INVAL batch at GO — the worker catches up in queue order
+        // and the INVAL lands behind a replay of stale freshness, past
+        // the guest's probe margin (the +6 ms PRESENT / +137 ms heal
+        // signature). Kind-3 payloads are freshness-only; their loss
+        // degrades to the TTL backstop. INVAL/INVAL_ALL/mixed queued
+        // batches survive. Lock note: the sink clone + the channel's
+        // short `inner` hold nest under the control lock, but the drop
+        // never takes the vring-0 guard (no completion), so the
+        // push-path rule (channel locks never under control) is not
+        // inverted.
+        let dropped_pending = {
+            let sink = self
+                .notify_sink
+                .lock()
+                .expect("notify_sink mutex poisoned")
+                .clone();
+            sink.map(|s| s.drop_pending_attr_updates()).unwrap_or(0)
+        };
+        if dropped_pending > 0 && p124_debug() {
+            warn!(
+                "[P124DEBUG] swap dropped {dropped_pending} queued ATTR_UPDATE batch(es)"
+            );
+        }
+        // p123: the ROOT dir's live attrs entry survives the swap. "/" is
+        // the tree itself — no committed tree can carry it (the serializer
+        // skips the root vpath, tree_serialize pass 1 `name.is_empty()`),
+        // so the rebuild always drops it; but the root NODE keeps the
+        // Overlay backing `restamp_dir`'s copy-up gave it, and an Overlay-
+        // backed node with no WT entry answers ESTALE on every attr read
+        // (the swap-time ESTALE storm the p123 fix initially caused).
+        // Re-plant the pre-swap entry: session state, not committed state
+        // (deltas filter "/" — `tree_delta::overlay_map`; commits skip it).
+        let root_entry = self.wt.lookup_raw(b"/");
         rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+        if let Some(e) = root_entry {
+            self.wt.upsert(b"/", e);
+        }
         // The inode table resets with the swap; depth state re-derives from
         // the new lineage's lookups.
         crate::census_detail::clear_depth();
@@ -5452,6 +5731,80 @@ impl AgentVfs {
 
     // -- copy-up -----------------------------------------------------------
 
+    /// p123: restamp a directory's mtime/ctime after a child-LIST mutation
+    /// (create/mkdir/mknod/symlink/link/unlink/rmdir/rename). The guest's
+    /// FUSE readdir cache is mtime-keyed — FOPEN_CACHE_DIR is default-
+    /// granted on no-opendir mounts and `fuse_readdir_cached` re-reads a
+    /// directory only when its cached mtime/iversion changes — so a parent
+    /// dir whose stamp never moves serves a stale listing indefinitely
+    /// (the p123 live-view bug record: pip's rc=0 install stayed invisible
+    /// to `ls site-packages` for minutes while the committed CAS content
+    /// was correct; drop_caches healed it). The one stamp serves mtime,
+    /// atime AND ctime by overlay_stat's existing single-stamp rule
+    /// (vfs.rs:5246-5251), and the attrs-hash change reaches commits via
+    /// the grandparent's dirty mark that wt.upsert hangs automatically
+    /// (working_tree.rs:262-266 + 224-228).
+    ///
+    /// Best-effort in the notify_attr_update style: a parent that no longer
+    /// resolves or whose attrs fail to persist just skips the restamp — the
+    /// mutation itself has already landed, and the TTL backstop eventually
+    /// heals a missed stamp. Monotonic guard: a restamp never moves the
+    /// stamp backwards — a same-second hit (or a clock step behind the
+    /// previous stamp) carries (ps, pn + 1), with 999_999_999 rolling into
+    /// (ps + 1, 0).
+    ///
+    /// Lock discipline: copy_up takes its own identity section, so this
+    /// must NEVER be called while holding `identity_lock()` — call sites
+    /// run it after their identity section has published. The re-fetch of
+    /// the node after copy_up mirrors setattr's (vfs.rs:7892-7896): copy_up
+    /// flips backing and re-keys the node in place.
+    fn restamp_dir(&self, ino: u64) -> io::Result<()> {
+        let Some(node) = self.table.get(ino) else {
+            return Ok(()); // gone with a concurrent swap: nothing to stamp
+        };
+        if node.deleted || !self.is_dir_node(&node)? {
+            return Ok(()); // files/specials carry their own stamps
+        }
+        // The ROOT is skipped, deliberately: "/" is the tree itself, and
+        // its attrs are unrepresentable in EVERY persistence surface — the
+        // serializer drops a "/" entry (tree_serialize pass 1), committed
+        // trees can never carry one, and the state blob (save_state) holds
+        // only the committed root hash plus the verbatim inode table. A
+        // root restamp would therefore be live-only state requiring carry
+        // machinery in every swap/memsnap flow (the initial cut copied-up
+        // the root and dangled it ESTALE across rollback/branch_select/
+        // restore_state). The pre-p123 behavior for "/" (image stamp,
+        // TTL-healed guest cache) is preserved; every REAL subdirectory —
+        // the pip site-packages class — restamps fully.
+        if node.path == b"/" {
+            return Ok(());
+        }
+        self.copy_up(&node)?; // materializes a base-backed dir (idempotent)
+        let node = match self.table.get(ino) {
+            Some(n) => n,
+            None => return Ok(()),
+        };
+        let Some(mut e) = self.wt.lookup(&node.path) else {
+            return Ok(());
+        };
+        let mut block = self.read_attrs_opt(&e)?;
+        let (sec, nsec) = now_secs();
+        let (sec, nsec) = match attrs_mtime(&block) {
+            Some((ps, pn)) if (sec, nsec) <= (ps, pn) => {
+                if pn == 999_999_999 {
+                    (ps + 1, 0)
+                } else {
+                    (ps, pn + 1)
+                }
+            }
+            _ => (sec, nsec),
+        };
+        set_attrs_mtime(&mut block, sec, nsec);
+        e.attrs = self.write_attrs_opt(&block)?;
+        self.wt.upsert(&node.path, e);
+        Ok(())
+    }
+
     /// Whole-file copy-up: read the full base content through `BlobDevice`
     /// (≤ CHUNK_SIZE: one bounded read; larger: streamed in CHUNK_SIZE
     /// slices straight into chunk records — Phase 8.5, no whole-file Vec at
@@ -5605,6 +5958,7 @@ impl AgentVfs {
             }
             _ => crate::attrs::derive_inode_id(&hash, &node.path),
         };
+        let mut prior_id: Option<Hash> = None;
         {
             // Identity critical section (Phase 14): WorkingTree publish +
             // backing flip + re-key under the identity lock, so a racing
@@ -5616,26 +5970,57 @@ impl AgentVfs {
             // recreated/overwritten through a stale nodeid. A virtual dir
             // entry is fair game: replacing it IS the materialization.
             if let Some(existing) = self.wt.lookup_raw(&node.path) {
-                let virtual_dir = existing.kind == EntryKind::Tree
-                    && attrs_virtual(&self.read_attrs_opt(&existing)?);
+                let existing_block = self.read_attrs_opt(&existing)?;
+                let virtual_dir =
+                    existing.kind == EntryKind::Tree && attrs_virtual(&existing_block);
                 if !virtual_dir {
                     return Ok(());
                 }
+                // p123: materializing a VIRTUAL dir must not orphan the
+                // projection state that lives only in its attrs block.
+                //  - agentvfs.base_prefix (rename_dir's anchor): the base
+                //    children of a RENAMED dir keep resolving at the
+                //    source's RAFS location through it — child_identity
+                //    re-derives the node's rafs_path from it on every
+                //    resolve. Dropping it re-projects the moved dir to its
+                //    new path on the next resolve (get_or_alloc refreshes
+                //    rafs_path on a key hit), and the base merge
+                //    (merged_children's rafs_ino_at(node.rafs_path))
+                //    resolves nothing: base-only children — the
+                //    model_proptest tool-link — vanish from listings, and
+                //    child lookups ENOENT.
+                //  - the inode id: the virtual entry's id is already THIS
+                //    node's key (synthesis mints it; rename_dir's anchor
+                //    reuses it) — re-minting a content-derived id here
+                //    retires a live identity and churns the key. Same
+                //    reuse rule as base_entry_for_scratch: "the id is
+                //    already this file's identity".
+                if let Some(bp) = attrs_base_prefix(&existing_block) {
+                    set_reserved(&mut block, XATTR_BASE_PREFIX, &bp);
+                }
+                prior_id = existing_block.inode_id;
             }
             // The node itself may have been severed since the probe.
             if self.table.get(node.id).map(|n| n.deleted).unwrap_or(true) {
                 return Ok(());
             }
-            let id = self.collision_free_id(base_id, &node.path, &|s| match kind {
-                EntryKind::Fifo | EntryKind::Socket | EntryKind::Device => {
-                    crate::attrs::derive_special_inode_id_salted(
-                        attr.mode & libc::S_IFMT,
-                        &node.path,
-                        s,
-                    )
-                }
-                _ => crate::attrs::derive_inode_id_salted(&hash, &node.path, s),
-            });
+            // The materialized entry's identity: a prior virtual entry's id
+            // IS this node's live key — reuse it verbatim (no probe: the id
+            // is held by this very node, so the collision probe would only
+            // salt it). A plain base materialization mints probed.
+            let id = match prior_id {
+                Some(id) => id,
+                None => self.collision_free_id(base_id, &node.path, &|s| match kind {
+                    EntryKind::Fifo | EntryKind::Socket | EntryKind::Device => {
+                        crate::attrs::derive_special_inode_id_salted(
+                            attr.mode & libc::S_IFMT,
+                            &node.path,
+                            s,
+                        )
+                    }
+                    _ => crate::attrs::derive_inode_id_salted(&hash, &node.path, s),
+                }),
+            };
             block.inode_id = Some(id);
             let attrs = self.write_attrs_opt(&block)?;
             let entry = WtEntry {
@@ -6669,6 +7054,69 @@ impl AgentVfs {
     /// evicted under pressure — serve straight from the tree/base exactly
     /// like the staged-less tail of `read` (compound handles are read-only;
     /// there is no staged view and no fallback snapshot — resolve live).
+    /// p123-sig2: the exactly-one dirty staged sibling scan, serving the
+    /// read from that sibling's ChunkedStage. `Ok(None)` = fall through to
+    /// the committed view: ZERO dirty staged siblings (nothing unflushed),
+    /// or MORE THAN ONE — concurrent unsynchronized writers on one file
+    /// have no POSIX read ordering to honor, so no arbitration is invented;
+    /// the reader sees committed bytes until a flush settles the tree.
+    /// A sibling counts only when `dirty && staged.is_some()` (a CLEAN
+    /// staged mirror equals committed content — nothing to divert to).
+    /// Locking: the caller holds `handles_lock()` and `stage_read` runs
+    /// under it — the own-handle staged path's existing precedent.
+    /// The diverted length mirrors the owner-handle view exactly
+    /// (`offset >= stage.len` → EOF; clamp + pre-zeroed buf + stage_read).
+    fn read_via_dirty_sibling(
+        &self,
+        files: &HashMap<u64, FileHandle>,
+        node: u64,
+        exclude: u64,
+        w: &mut dyn ZeroCopyWriter,
+        size: u32,
+        offset: u64,
+    ) -> io::Result<Option<usize>> {
+        let mut sibling: Option<&ChunkedStage> = None;
+        let mut count = 0usize;
+        for (id, o) in files {
+            // The reading handle is excluded explicitly. It is structurally
+            // clean at both call sites (the owner arm runs only under
+            // `staged.is_none()`, and the fh0 path has no handle at all),
+            // but the rule is about DIRTY STAGED SIBLINGS — say so.
+            if *id == exclude || o.node != node || !o.dirty {
+                continue;
+            }
+            let Some(stage) = &o.staged else { continue };
+            count += 1;
+            if count > 1 {
+                return Ok(None);
+            }
+            sibling = Some(stage);
+        }
+        let Some(stage) = sibling else { return Ok(None) };
+        crate::census::stage_gauge(crate::census::Stage::ReadSiblingStageDivert, 1);
+        self.read_sibling_diverts.fetch_add(1, Ordering::Relaxed);
+        if offset >= stage.len {
+            return Ok(Some(0));
+        }
+        let end = std::cmp::min(stage.len, offset + size as u64);
+        let mut buf = vec![0u8; (end - offset) as usize];
+        self.stage_read(stage, offset, &mut buf)?;
+        w.write_all(&buf)?;
+        Ok(Some(buf.len()))
+    }
+
+    /// p123-sig2: whether ANY handle on `node` carries unflushed staged
+    /// bytes — the compound-RO moving-target decline (the compound reply
+    /// would land KEEP_CACHE folios built from a view that is about to be
+    /// stale). Any count declines; the exactly-one question is `read`'s.
+    fn has_dirty_staged_handle(&self, node: u64) -> bool {
+        let handles = self.handles_lock();
+        handles
+            .files
+            .values()
+            .any(|o| o.node == node && o.dirty && o.staged.is_some())
+    }
+
     fn read_fh0(
         &self,
         inode: u64,
@@ -6680,6 +7128,19 @@ impl AgentVfs {
             .table
             .get(inode)
             .ok_or_else(|| io_err(libc::ESTALE))?;
+        // p123-sig2: the compound-evicted re-read diverts to the exactly-one
+        // dirty staged sibling too — the guest's fh-0 handle has no stage of
+        // its own to consult. No reading handle exists here, and handle ids
+        // start at 1 (`HandleTable::alloc`, next seeded 1): `exclude` 0
+        // excludes nothing by construction.
+        {
+            let handles = self.handles_lock();
+            if let Some(n) =
+                self.read_via_dirty_sibling(&handles.files, node.id, 0, w, size, offset)?
+            {
+                return Ok(n);
+            }
+        }
         if let Some(e) = self.wt.lookup(&node.path) {
             if e.kind != EntryKind::Blob {
                 return Err(io_err(libc::EIO));
@@ -7084,6 +7545,7 @@ impl AgentVfs {
         // (flat: fd_offset == map_start), skipping chunk resolution; flags
         // pass through — READ maps RO, WRITE maps RW.
         if node.scratch {
+            crate::census::stage_gauge(crate::census::Stage::DaxScratchMap, 0);
             return self.dax_map_scratch_range(node, foffset, len, flags, moffset, vu_req);
         }
         // Only base-backed regular files are DAX-mappable otherwise. Fresh
@@ -7100,7 +7562,10 @@ impl AgentVfs {
             );
             return Err(io_err(libc::ENOSYS));
         }
-        let rafs_inode = self.rafs_ext_inode_by_path(&node.rafs_path)?;
+        let rafs_inode = {
+            let _st = crate::census::stage(crate::census::Stage::DaxMetaInode);
+            self.rafs_ext_inode_by_path(&node.rafs_path)?
+        };
         if !rafs_inode.is_reg() {
             warn!(
                 "agentvfs: DAX read mapping declined (ENOSYS): not a regular file in the \
@@ -7132,7 +7597,10 @@ impl AgentVfs {
 
         // Resolve the chunks covering the rounded range (file-offset space)
         // and verify they are contiguous in uncompressed-offset space.
-        let chunks = self.dax_chunks_for_range(&*rafs_inode, map_start, map_len)?;
+        let chunks = {
+            let _st = crate::census::stage(crate::census::Stage::DaxMetaChunks);
+            self.dax_chunks_for_range(&*rafs_inode, map_start, map_len)?
+        };
         if chunks.is_empty() {
             return Err(io_err(libc::EINVAL));
         }
@@ -7154,26 +7622,77 @@ impl AgentVfs {
         // DAX. fetch_range_synchronous blocks until the bytes are persisted.
         // The range is clamped to the covering chunks — the rounded map range
         // can run past the file's last chunk.
-        let prefetch = BlobPrefetchRequest {
-            blob_id: blob_id.to_string(),
-            offset: fd_offset,
-            len: fetch_end - fd_offset,
+        //
+        // p124 T1: the FIRST map of a file in this daemon lifetime fetches
+        // the file's WHOLE chunk run instead of just the faulted range. The
+        // p124 sizing census put the cold first-touch at 1–7 ms/map (77.7%
+        // of pylint's map serve), serialized on the guest's fault, and the
+        // p92 mark⇒mappable contract guarantees a DAX-marked file's chunks
+        // are ONE contiguous run in one blob — so the whole run is a single
+        // fetch span and the guest's next faults of the file run warm. The
+        // warmed latch keeps every later map at today's cost (it never
+        // re-checks the run), and the fetch strips already-ready chunks
+        // internally, so a warm-ish first touch only fetches the missing
+        // tail. The map geometry below is untouched (the run only widens
+        // WHAT is materialized, never what is mapped); failure semantics
+        // are the existing ones — the single fetch's failure fails the map
+        // with EIO exactly as the range fetch it replaces, and a whole-run
+        // resolution that declines (a layout the mark contract excludes)
+        // falls back to the range fetch rather than inventing a new error.
+        let first_touch = self.dax_run_prefetch_on
+            && self.dax_run_warmed.lock().unwrap().insert(rafs_inode.ino());
+        let prefetch = if first_touch {
+            match self.dax_chunks_for_range(&*rafs_inode, 0, file_size) {
+                Ok(run) if !run.is_empty() => {
+                    let run_start = run[0].1.uncompressed_offset();
+                    let run_last = run.last().expect("run chunks non-empty");
+                    let run_end =
+                        run_last.1.uncompressed_offset() + run_last.1.uncompressed_size() as u64;
+                    self.dax_run_prefetches.fetch_add(1, Ordering::Relaxed);
+                    crate::census::stage_gauge(
+                        crate::census::Stage::DaxPrefetchRun,
+                        run_end - run_start,
+                    );
+                    BlobPrefetchRequest {
+                        blob_id: blob_id.to_string(),
+                        offset: run_start,
+                        len: run_end - run_start,
+                    }
+                }
+                _ => BlobPrefetchRequest {
+                    blob_id: blob_id.to_string(),
+                    offset: fd_offset,
+                    len: fetch_end - fd_offset,
+                },
+            }
+        } else {
+            BlobPrefetchRequest {
+                blob_id: blob_id.to_string(),
+                offset: fd_offset,
+                len: fetch_end - fd_offset,
+            }
         };
-        self.device
-            .fetch_range_synchronous(&[prefetch])
-            .map_err(|_| io_err(libc::EIO))?;
+        {
+            let _st = crate::census::stage(crate::census::Stage::DaxFetch);
+            self.device
+                .fetch_range_synchronous(&[prefetch])
+                .map_err(|_| io_err(libc::EIO))?;
+        }
 
         // Open the blobcache data file to obtain an fd for the VMM mapping.
         let data_path = self
             .blobcache_work_dir
             .join(format!("{}{}", blob_id, nydus_storage::cache::BLOB_DATA_FILE_SUFFIX));
-        let data_file = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&data_path)
-            .map_err(|e| {
-                warn!("agentvfs: cannot open blobcache data file {:?}: {}", data_path, e);
-                io_err(libc::EIO)
-            })?;
+        let data_file = {
+            let _st = crate::census::stage(crate::census::Stage::DaxFdOpen);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(&data_path)
+                .map_err(|e| {
+                    warn!("agentvfs: cannot open blobcache data file {:?}: {}", data_path, e);
+                    io_err(libc::EIO)
+                })?
+        };
 
         // The blobcache stores raw bytes at their uncompressed blob offsets.
         // The guest memory offset corresponding to map_start is moffset
@@ -7194,7 +7713,10 @@ impl AgentVfs {
         // One SHMEM_MAP covers the whole range (page granularity is the only
         // host-side constraint; the guest's own 2 MiB dmapping units are
         // guest-internal).
-        vu_req.map(fd_offset, mem_offset, map_len, flags, data_file.as_raw_fd())?;
+        {
+            let _st = crate::census::stage(crate::census::Stage::DaxVuMap);
+            vu_req.map(fd_offset, mem_offset, map_len, flags, data_file.as_raw_fd())?;
+        }
         Ok(())
     }
 
@@ -7762,6 +8284,20 @@ impl FileSystem for AgentVfs {
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                 crate::census::stage_gauge(crate::census::Stage::LookupEnoentMiss, 0);
                 crate::census_detail::lookup_name(parent, name_b, true);
+                if p124_debug() {
+                    if let Some(pn) = self.table.get(parent) {
+                        if pn.path == b"/tmp" || pn.path.starts_with(b"/tmp/") {
+                            warn!(
+                                "[P124DEBUG] lookup NEGATIVE parent_path={} parent_nodeid={} name={} gen={} err={}",
+                                String::from_utf8_lossy(&pn.path),
+                                parent,
+                                String::from_utf8_lossy(name_b),
+                                pn.generation,
+                                e
+                            );
+                        }
+                    }
+                }
                 if self.neg_entry_cache {
                     // A negative dentry carries no inode, so rollback/branch
                     // invalidation (generation bumps) cannot reach it — the
@@ -7788,6 +8324,19 @@ impl FileSystem for AgentVfs {
         };
         match self.entry_for(&node) {
             Ok(e) => {
+                if p124_debug()
+                    && (node.path == b"/tmp" || node.path.starts_with(b"/tmp/"))
+                {
+                    warn!(
+                        "[P124DEBUG] lookup OK path={} nodeid={} gen={} ino_reply={} entry_timeout={:?} attr_timeout={:?}",
+                        String::from_utf8_lossy(&node.path),
+                        node.id,
+                        node.generation,
+                        e.inode,
+                        e.entry_timeout,
+                        e.attr_timeout
+                    );
+                }
                 crate::census_detail::lookup_ok(parent, e.inode);
                 crate::census_detail::lookup_name(parent, name_b, false);
                 Ok(e)
@@ -8102,6 +8651,9 @@ impl FileSystem for AgentVfs {
             node = n;
             entry = e;
         }
+        // p123: the child set changed — restamp the parent before the
+        // notify offer (which must carry the moved stamp).
+        let _ = self.restamp_dir(parent);
         self.ensure_ancestors(&path)?;
         // p120: the child-LIST mutation changed the parent dir's attrs —
         // offer the fresh attr to the coalescer (one atomic load when
@@ -8208,6 +8760,8 @@ impl FileSystem for AgentVfs {
             node = n;
             entry = e;
         }
+        // p123: parent restamp (see symlink's call site note).
+        let _ = self.restamp_dir(inode);
         self.ensure_ancestors(&path)?;
         // p120: parent-dir attr refresh after the mknod landed.
         self.notify_attr_update(inode);
@@ -8295,6 +8849,8 @@ impl FileSystem for AgentVfs {
             node = n;
             entry = e;
         }
+        // p123: parent restamp (see symlink's call site note).
+        let _ = self.restamp_dir(parent);
         self.ensure_ancestors(&path)?;
         // p120: parent-dir attr refresh after the mkdir landed.
         self.notify_attr_update(parent);
@@ -8339,6 +8895,10 @@ impl FileSystem for AgentVfs {
             );
             self.sever_node(&node, snapshot)?;
         }
+        // p123: parent restamp (see symlink's call site note) — placed
+        // before the ensure_ancestors early-error return so a published
+        // whiteout never leaves an unrestamped parent.
+        let _ = self.restamp_dir(parent);
         // A whiteout under a base dir must be reachable from the root at
         // commit time, or the unlinked file would reappear on restart.
         self.ensure_ancestors(&path)?;
@@ -8392,6 +8952,9 @@ impl FileSystem for AgentVfs {
             );
             self.sever_node(&node, snapshot)?;
         }
+        // p123: parent restamp (see symlink's call site note; before the
+        // ensure_ancestors early-error return, same as unlink).
+        let _ = self.restamp_dir(parent);
         // Same whiteout chain-completeness rule as unlink.
         self.ensure_ancestors(&path)?;
         // p120: parent-dir attr refresh after the rmdir landed.
@@ -8473,6 +9036,12 @@ impl FileSystem for AgentVfs {
         } else {
             self.table.bump_and_patch(oparent.id, &[remove]);
             self.table.bump_and_patch(nparent.id, &[insert]);
+        }
+        // p123: the child set changed in EVERY parent involved — restamp
+        // both when they differ, once when the move stayed within one dir.
+        let _ = self.restamp_dir(olddir);
+        if nparent.id != oparent.id {
+            let _ = self.restamp_dir(newdir);
         }
         // p120: BOTH parents' attrs changed (the removal side always; the
         // insert side too) — offer each; the coalescer dedups when the
@@ -8561,6 +9130,9 @@ impl FileSystem for AgentVfs {
             entry = e;
             node = n;
         }
+        // p123: restamp the DESTINATION parent (see symlink's call site
+        // note) — placed before the ensure_ancestors early-error return.
+        let _ = self.restamp_dir(newparent);
         self.ensure_ancestors(&new_path)?;
         // p120: parent-dir attr refresh after the link landed (the new
         // member bumps the destination dir's mtime/ctime — and its nlink
@@ -8718,7 +9290,7 @@ impl FileSystem for AgentVfs {
         // construction happen unlocked; the publish runs inside the identity
         // section after revalidating the verdict (a create/unlink/rename
         // landing between probe and lock forces a re-probe).
-        let (node, entry, path) = loop {
+        let (node, entry, path, fresh) = loop {
             let existing = self.resolve_node(parent, name_b, false).ok();
             if args.flags as i32 & libc::O_EXCL != 0 && existing.is_some() {
                 return Err(io_err(libc::EEXIST));
@@ -8750,7 +9322,7 @@ impl FileSystem for AgentVfs {
             }
             let (sec, nsec) = now_secs();
             set_attrs_mtime(&mut block, sec, nsec);
-            let (node, entry, path) = {
+            let (node, entry, path, fresh) = {
                 let _g = self.identity_lock();
                 let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
                 if pnode.deleted {
@@ -8766,6 +9338,12 @@ impl FileSystem for AgentVfs {
                 if diverged {
                     continue;
                 }
+                // p123: the restamp arm — a create over an existing name
+                // (overlay occupant truncated in place, or a base name
+                // replaced under the same listing) does not change the
+                // parent's child set, and POSIX leaves the dir's mtime
+                // alone; only a genuinely NEW child restamps.
+                let fresh = existing.is_none();
                 // A genuinely new file (or a base occupant's replacement —
                 // image content is immutable, so the path now names a
                 // different file) mints a fresh id; a create over an overlay
@@ -8854,10 +9432,16 @@ impl FileSystem for AgentVfs {
                         dtype: libc::DT_REG as u32,
                     }],
                 );
-                (node, entry, path)
+                (node, entry, path, fresh)
             };
-            break (node, entry, path);
+            break (node, entry, path, fresh);
         };
+        // p123: parent restamp for a NEW child only (see the arm note inside
+        // the loop); placed before the scratch/ensure_ancestors early-error
+        // returns so a published child never leaves an unrestamped parent.
+        if fresh {
+            let _ = self.restamp_dir(parent);
+        }
         // Phase 21 §10: create-over truncated a scratch-backed occupant's
         // tree entry (identity preserved) — mirror the truncate into the
         // scratch. A fresh create has no scratch (new node); the flag is
@@ -8937,6 +9521,16 @@ impl FileSystem for AgentVfs {
             .get(inode)
             .ok_or_else(|| io_err(libc::ESTALE))?;
         if node.scratch || node.deleted {
+            return decline();
+        }
+        // p123-sig2: a dirty staged writer is a MOVING TARGET — the
+        // compound reply lands KEEP_CACHE folios the guest will never
+        // re-validate, so filling from a staged view (or from the committed
+        // bytes about to be shadowed by a flush) poisons the cache either
+        // way. Decline: the guest's stock open then reads through `read`,
+        // whose sibling divert serves the staged bytes. ANY dirty staged
+        // handle declines — the compound path has no exactly-one question.
+        if self.has_dirty_staged_handle(node.id) {
             return decline();
         }
         // p91: a DAX-marked inode must never take the compound path — the
@@ -9053,6 +9647,19 @@ impl FileSystem for AgentVfs {
                 self.stage_read(stage, offset, &mut buf)?;
                 w.write_all(&buf)?;
                 return Ok(buf.len());
+            }
+            // p123-sig2: read-your-writes across fds — under the default
+            // no_writeback posture a write(2) lands in the WRITER's
+            // per-handle ChunkedStage only, so a fresh handle's read served
+            // committed (empty) bytes while GETATTR advertised the staged
+            // size (the p80 overlay). Serve from the ONE dirty staged
+            // sibling; zero or many → committed (the helper documents the
+            // no-arbitration rule). stage_read under handles_lock is the
+            // own-handle precedent directly above.
+            if let Some(n) =
+                self.read_via_dirty_sibling(&handles.files, fh.node, handle, w, size, offset)?
+            {
+                return Ok(n);
             }
             (fh.node, fh.fallback_blob)
         };
@@ -9360,6 +9967,7 @@ impl FileSystem for AgentVfs {
 
         self.dax_map_node_range(&node, foffset, len, flags, moffset, vu_req)?;
         if len > 0 {
+            let _st = crate::census::stage(crate::census::Stage::DaxReg);
             // Record for the device-state blob — the window is not part of
             // the RAM image, so a restored daemon must re-establish every
             // live mapping before the guest resumes.
@@ -9373,6 +9981,12 @@ impl FileSystem for AgentVfs {
                     writable,
                 },
             );
+            // p124 T3: a hit in the removed-ranges memo is a reclaim-churn
+            // re-map (the guest dropped the window, the fault came back).
+            if self.dax_churn.lock().unwrap().remove(&(inode, foffset)) {
+                self.dax_churn_remaps.fetch_add(1, Ordering::Relaxed);
+                crate::census::stage_gauge(crate::census::Stage::DaxRemap, 0);
+            }
             if writable {
                 // §4: dirty from the moment a WRITE mapping is granted.
                 let mut reg = self.dax_scratch.lock().unwrap();
@@ -9415,6 +10029,7 @@ impl FileSystem for AgentVfs {
         // success — keep the registry mirroring the guest's table (a stale
         // record would re-map a reused window offset at restore).
         let mut affected: Vec<u64> = Vec::new();
+        let mut churned: Vec<(u64, u64)> = Vec::new();
         {
             let mut maps = self.dax_maps.lock().unwrap();
             for r in &requests {
@@ -9425,8 +10040,22 @@ impl FileSystem for AgentVfs {
                 for k in doomed {
                     if let Some(rec) = maps.remove(&k) {
                         affected.push(rec.node);
+                        churned.push((rec.node, rec.foffset));
                     }
                 }
+            }
+        }
+        // p124 T3: remember the removed (file, range-start) pairs so the
+        // next setupmapping of one counts a reclaim-churn re-map — the
+        // guest-side LRU patch's sizing input. Gauge input, not state: the
+        // 64k clear-on-full bound only under-counts a storm.
+        if !churned.is_empty() {
+            let mut churn = self.dax_churn.lock().unwrap();
+            if churn.len() >= 65_536 {
+                churn.clear();
+            }
+            for key in churned {
+                churn.insert(key);
             }
         }
         // Phase 21 bookkeeping per affected node: recompute live_write, and

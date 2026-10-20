@@ -3671,12 +3671,21 @@ impl agentvfs::notify::NotifySink for NotifyCapture {
 }
 
 #[test]
-/// p118: a delta rollback pushes ONE batch — an INVAL_ENTRY per changed
-/// path against the parent's CURRENT nodeid (the root here) plus an
-/// INVAL_INODE per content file on its (swap-stable) nodeid. A disarmed
-/// channel builds nothing; an armed channel without a sink drops quietly.
+/// p118→p124: a delta rollback pushes ONE batch — since the p124
+/// coarse-invalidation flip it is the INVALIDATE_ALL coarse escape, not
+/// the p118 precise per-path INVAL batch: the precise records proved
+/// guest-side-fragile (the guest's apply resolves parents through
+/// fuse_ilookup — ilookup5 over the connection's live inode caches — and
+/// 103/105 records missed it on the hot /tmp parent: the guest held no
+/// inode with that nodeid at apply time (the dentry-identity drift the
+/// dig isolated); the +6 ms probe's positive dentry then outlived the
+/// no-op). A rollback is a wholesale
+/// view change whose honest price is the guest's whole-mount
+/// shrink_dcache_sb; the TTL backstop is unchanged beneath it. A
+/// disarmed channel builds nothing; an armed channel without a sink
+/// drops the coarse batch quietly. The OPS list (replay/pack) is
+/// unchanged by the flip.
 fn notify_rollback_emits_invalidation_batch() {
-    use agentvfs::notify::NotifyRecord;
     let (_t, mut fs) = mount("main");
     fs.set_notify_for_test(true);
     let sink = Arc::new(NotifyCapture::default());
@@ -3697,40 +3706,26 @@ fn notify_rollback_emits_invalidation_batch() {
 
     let batches = sink.batches.lock().unwrap();
     assert_eq!(batches.len(), 1, "one batch per swap: {batches:?}");
-    let records = batches[0].records();
-    let mut entries: Vec<(&[u8], u64)> = records
-        .iter()
-        .filter_map(|r| match r {
-            NotifyRecord::InvalEntry { parent, name } => Some((name.as_slice(), *parent)),
-            _ => None,
-        })
-        .collect();
-    entries.sort_unstable();
-    assert_eq!(
-        entries,
-        vec![
-            (b"gone.txt".as_slice(), ROOT_ID),
-            (b"hello.txt".as_slice(), ROOT_ID)
-        ],
-        "one INVAL_ENTRY per changed path, parent = root nodeid"
+    assert!(
+        batches[0].is_invalidate_all(),
+        "the swap batch is the INVALIDATE_ALL coarse escape: {batches:?}"
     );
-    let inodes: Vec<u64> = records
-        .iter()
-        .filter_map(|r| match r {
-            NotifyRecord::InvalInode { nodeid, .. } => Some(*nodeid),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(inodes.len(), 1, "content-bearing files only: {records:?}");
-    // The nodeid is the table's CURRENT (== pre-swap: the table survives
-    // the swap) entry for the path.
-    let hello = lp(&fs, "/hello.txt").unwrap();
-    assert_eq!(inodes[0], hello.inode);
+    assert!(
+        batches[0].records().is_empty(),
+        "the coarse batch carries no records: {batches:?}"
+    );
 
-    // The batch encodes to the exact §1 wire shape.
+    // The batch round-trips the §1 wire shape INCLUDING the coarse flag.
     let wire = agentvfs::notify::encode_reply(1, 4096, &batches[0]);
     let dec = agentvfs::notify::decode_reply(&wire).unwrap();
-    assert_eq!(dec.batch.records().len(), records.len());
+    assert!(dec.batch.is_invalidate_all(), "the flag survives the wire");
+    assert!(dec.batch.records().is_empty());
+
+    // The post-swap view is exact regardless of the batch shape: the
+    // rollback went BACK TO r1 — hello rewound, gone RESTORED.
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"v1\n");
+    let gone = lp(&fs, "/gone.txt").unwrap();
+    fs.forget(&ctx(), gone.inode, 1);
 }
 
 /// p120 phase-2 flip: the notify knob reads the process-global env at
@@ -3809,7 +3804,6 @@ fn notify_default_on_arms_and_opts_out() {
 /// p118: branch_select's swap pushes the batch too — the ops list is
 /// computed against the pre-swap overlay, best-effort.
 fn notify_branch_select_emits_invalidation_batch() {
-    use agentvfs::notify::NotifyRecord;
     let (_t, mut fs) = mount("main");
     fs.set_notify_for_test(true);
     let sink = Arc::new(NotifyCapture::default());
@@ -3827,21 +3821,17 @@ fn notify_branch_select_emits_invalidation_batch() {
 
     fs.branch_select("main").unwrap();
     let batches = sink.batches.lock().unwrap();
+    // p124: the select's swap batch is the INVALIDATE_ALL coarse escape
+    // (see notify_rollback_emits_invalidation_batch for the trade).
     assert_eq!(batches.len(), 1, "{batches:?}");
-    let names: Vec<&[u8]> = batches[0]
-        .records()
-        .iter()
-        .filter_map(|r| match r {
-            NotifyRecord::InvalEntry { name, .. } => Some(name.as_slice()),
-            _ => None,
-        })
-        .collect();
-    assert!(names.contains(&b"hello.txt".as_slice()), "{names:?}");
-    assert!(names.contains(&b"new-on-exp.txt".as_slice()), "{names:?}");
-    assert!(batches[0]
-        .records()
-        .iter()
-        .any(|r| matches!(r, NotifyRecord::InvalInode { .. })));
+    assert!(
+        batches[0].is_invalidate_all(),
+        "the select's swap batch is the coarse escape: {batches:?}"
+    );
+    assert!(batches[0].records().is_empty());
+    // The post-swap view is exact regardless of the batch shape.
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"main\n");
+    assert!(lp(&fs, "/new-on-exp.txt").is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -4074,7 +4064,9 @@ fn p120_rename_pushes_both_parents() {
     let eb = lp(&fs, "/p120-r-b").unwrap();
     fs.rename(&c, ea.inode, &cstr("f"), eb.inode, &cstr("g"), 0).unwrap();
     fs.notify_attr_flush_kick_for_test();
-    let batches = wait_for_batches(&sink, 1, 2000);
+    // 5000: the full-binary run grew (p123/p124 notify tests each spawn a
+    // flusher thread); the 2000 ms deadline flaked once under that load.
+    let batches = wait_for_batches(&sink, 1, 5000);
     let mut parents: Vec<u64> = batches[0]
         .records()
         .iter()
@@ -4145,31 +4137,45 @@ fn p120_cadence_flusher_flushes_without_help() {
 }
 
 #[test]
-/// p120 phase-2 premise pin (the spike's redesign fact, 2026-10-17): the
-/// daemon's DIR attrs are CONSTANT across child-list mutations — a child
-/// create/unlink restamps nothing on the parent (no mtime/ctime/nlink/size
-/// movement; overlay_stat reports the dir entry's own creation stamp and
-/// the documented nlink=2 narrowing). Consequences the phase-2 record
-/// cites: the guest's invalidate→revalidate storm returns IDENTICAL bytes
-/// (the class is pure overhead, zero information); the ATTR_UPDATE push
-/// likewise carries identical bytes — its kernel-side value is re-arming
-/// validity (inval_mask clear + i_time + attr_version bump), never new
-/// content; and "freshness" is vacuous (the truth is constant).
-fn p120_dir_attrs_constant_across_child_mutations() {
+/// p123 (2026-10-19): the p120 premise is INTENTIONALLY INVERTED by the
+/// write-visibility fix — a child-LIST mutation RESTAMPS the parent dir's
+/// mtime/ctime (moves forward), and a second mutation restamps strictly
+/// monotonically (>= previous + 1 ns; same-second hits carry +1 ns inside
+/// restamp_dir's guard). Why the inversion: the guest's readdir cache is
+/// mtime-keyed (FOPEN_CACHE_DIR is default-granted on no-opendir mounts
+/// and fuse_readdir_cached re-reads only on an mtime/iversion change), so
+/// the old never-restamped parent served stale listings indefinitely —
+/// the p123 bug record (pip's rc=0 install stayed invisible to
+/// `ls site-packages` while the committed CAS content was correct). The
+/// p120 narrows that remain true are kept: nlink and size don't move with
+/// children, and the single stamp serves mtime/atime/ctime (overlay_stat's
+/// rule).
+fn p123_child_mutation_restamps_parent_dir_mtime() {
     let (_t, fs) = mount("main");
     let c = ctx();
-    fs.mkdir(&c, ROOT_ID, &cstr("p120-const"), 0o755, 0).unwrap();
-    let d = lp(&fs, "/p120-const").unwrap();
+    fs.mkdir(&c, ROOT_ID, &cstr("p123-restamp"), 0o755, 0).unwrap();
+    let d = lp(&fs, "/p123-restamp").unwrap();
     let before = fs.getattr(&c, d.inode, None).unwrap().0;
-    write_file(&fs, "/p120-const/f", b"x").unwrap();
-    fs.mkdir(&c, d.inode, &cstr("sub"), 0o755, 0).unwrap();
-    fs.unlink(&c, d.inode, &cstr("f")).unwrap();
-    fs.rmdir(&c, d.inode, &cstr("sub")).unwrap();
-    let after = fs.getattr(&c, d.inode, None).unwrap().0;
-    assert_eq!(before.st_mtime, after.st_mtime);
-    assert_eq!(before.st_mtime_nsec, after.st_mtime_nsec);
-    assert_eq!(before.st_ctime, after.st_ctime);
-    assert_eq!(before.st_ctime_nsec, after.st_ctime_nsec);
-    assert_eq!(before.st_nlink, after.st_nlink);
-    assert_eq!(before.st_size, after.st_size);
+    write_file(&fs, "/p123-restamp/f", b"x").unwrap();
+    let after1 = fs.getattr(&c, d.inode, None).unwrap().0;
+    let t0 = (before.st_mtime, before.st_mtime_nsec);
+    let t1 = (after1.st_mtime, after1.st_mtime_nsec);
+    assert!(
+        t1 > t0,
+        "a child create must move the parent dir's mtime forward ({t0:?} -> {t1:?})"
+    );
+    write_file(&fs, "/p123-restamp/g", b"yy").unwrap();
+    let after2 = fs.getattr(&c, d.inode, None).unwrap().0;
+    let t2 = (after2.st_mtime, after2.st_mtime_nsec);
+    assert!(
+        t2 >= (t1.0, t1.1 + 1),
+        "the second restamp is strictly monotonic ({t1:?} -> {t2:?})"
+    );
+    // The single stamp serves ctime too (overlay_stat's mtime=ctime rule).
+    assert_eq!(after2.st_ctime, after2.st_mtime);
+    assert_eq!(after2.st_ctime_nsec, after2.st_mtime_nsec);
+    // The p120 narrows still hold: nlink and size don't track children.
+    assert_eq!(before.st_nlink, after2.st_nlink);
+    assert_eq!(before.st_size, after2.st_size);
+    fs.forget(&c, d.inode, 1);
 }

@@ -160,6 +160,20 @@ impl NotifyBatch {
         self.invalidate_all
     }
 
+    /// p124: whether the batch consists solely of kind-3 ATTR_UPDATE
+    /// records — the coalescer's flush shape, and the swap point's
+    /// drop-pending classifier. The INVALIDATE_ALL coarse escape is never
+    /// attr-only (dropping it would lose a real invalidation), and a
+    /// mixed batch (not produced today: swap batches are INVAL-only,
+    /// coalescer flushes are ATTR-only) is never attr-only either.
+    pub fn attr_only(&self) -> bool {
+        !self.invalidate_all
+            && self
+                .records
+                .iter()
+                .all(|r| matches!(r, NotifyRecord::AttrUpdate { .. }))
+    }
+
     pub fn push_entry(&mut self, parent: u64, name: &[u8]) {
         self.records.push(NotifyRecord::InvalEntry {
             parent,
@@ -301,6 +315,32 @@ pub fn encode_reply(unique: u64, max_payload: u64, batch: &NotifyBatch) -> Vec<u
             .iter()
             .map(|r| r.wire_len() as u64)
             .sum::<u64>();
+    if crate::vfs::p124_debug()
+        && (dropped || included.len() != batch.records.len())
+    {
+        eprintln!(
+            "[P124DEBUG] encode_reply unique={unique} max_payload={max_payload} batch_records={} included={} dropped_flag={dropped} DROPPED_NAMES={:?}",
+            batch.records.len(),
+            included.len(),
+            batch
+                .records
+                .iter()
+                .filter(|r| !included.contains(r))
+                .map(|r| match r {
+                    NotifyRecord::InvalEntry { parent, name } => format!(
+                        "entry(parent={parent},name={})",
+                        String::from_utf8_lossy(name)
+                    ),
+                    NotifyRecord::InvalInode { nodeid, .. } => {
+                        format!("inode(nodeid={nodeid})")
+                    }
+                    NotifyRecord::AttrUpdate { nodeid, .. } => {
+                        format!("attr(nodeid={nodeid})")
+                    }
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     let mut out = Vec::with_capacity((out_hdr_len + body_len) as usize);
     write_header(&mut out, (out_hdr_len + body_len) as u32, 0, unique);
     out.extend_from_slice(&PROTO.to_le_bytes());
@@ -488,6 +528,31 @@ pub fn decode_reply(buf: &[u8]) -> Option<DecodedReply> {
 /// daemon-side and a later completion drains it.
 pub trait NotifySink: Send + Sync {
     fn push(&self, batch: NotifyBatch);
+
+    /// p124: drop every QUEUED-UNDELIVERED batch that is attr-only (the
+    /// coalescer's kind-3 flush shape) — called at the daemon's swap
+    /// point. The p122 drained rollback SIGSTOPs the guest's notify
+    /// worker, so batches queued during the drain are applied only at GO,
+    /// in order: queued pre-swap attr refreshes delay the swap's INVAL
+    /// batch past the guest's probe margin. Kind-3 payloads are
+    /// freshness-only — their loss degrades to the TTL backstop — while
+    /// INVAL/INVAL_ALL batches are never dropped. Returns the dropped
+    /// batch count. The default no-op keeps test sinks (and any future
+    /// sink) source-compatible.
+    fn drop_pending_attr_updates(&self) -> usize {
+        0
+    }
+
+    /// p124-ack: block until the guest has APPLIED every batch this sink
+    /// delivered and not yet seen re-posted (the patched guest reposts a
+    /// LISTEN only after `fuse_agentvfs_notify_apply` walked the batch),
+    /// or until `timeout` elapses. Returns true when everything is
+    /// applied (or the channel was never live — nothing owed). The
+    /// default true keeps sinks without a delivery queue source-compatible.
+    fn wait_applied(&self, timeout: std::time::Duration) -> bool {
+        let _ = timeout;
+        true
+    }
 }
 
 #[cfg(test)]

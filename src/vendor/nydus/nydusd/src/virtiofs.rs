@@ -2434,9 +2434,19 @@ mod notify_tests {
             0x4147_0002
         );
         assert_eq!(fuse_backend_rs::abi::fuse_abi::AGENTVFS_NOTIFY, 1_u64 << 41);
+        // p126: the lazy-invalidation negotiation bit (flags2 bit 42),
+        // pinned against fuse-notify-lazy-inval.patch's define.
+        assert_eq!(
+            fuse_backend_rs::abi::fuse_abi::AGENTVFS_NOTIFY_LAZY,
+            1_u64 << 42
+        );
         assert_eq!(
             fuse_backend_rs::abi::fuse_abi::FsOptions::AGENTVFS_NOTIFY,
             fuse_backend_rs::abi::fuse_abi::FsOptions::from_bits_truncate(1_u64 << 41)
+        );
+        assert_eq!(
+            fuse_backend_rs::abi::fuse_abi::FsOptions::AGENTVFS_NOTIFY_LAZY,
+            fuse_backend_rs::abi::fuse_abi::FsOptions::from_bits_truncate(1_u64 << 42)
         );
         // Round-trips through the From<u32> clamp arm.
         let op = fuse_backend_rs::abi::fuse_abi::Opcode::from(0x4147_0002u32);

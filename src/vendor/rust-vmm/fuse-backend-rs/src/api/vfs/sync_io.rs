@@ -66,6 +66,8 @@ impl FileSystem for Vfs {
             // p118: AGENTVFS_NOTIFY joined the mask — the notify channel's
             // vendor bit was negotiated by the backend but discarded here
             // (the guest never posted its LISTEN pool until this rode).
+            // p126: AGENTVFS_NOTIFY_LAZY rides the same mask — the epoch
+            // lazy-invalidation bit (guest offer × daemon advertise).
             let mut merged = n_opts.out_opts;
             for fs in superblocks.iter().flatten() {
                 let sub = fs.init(n_opts.out_opts)?;
@@ -74,7 +76,8 @@ impl FileSystem for Vfs {
                         | FsOptions::PERFILE_DAX
                         | FsOptions::INIT_EXT
                         | FsOptions::AGENTVFS_COMPOUND_RO
-                        | FsOptions::AGENTVFS_NOTIFY);
+                        | FsOptions::AGENTVFS_NOTIFY
+                        | FsOptions::AGENTVFS_NOTIFY_LAZY);
             }
             n_opts.out_opts = merged;
             // === AGENTVFS LOCAL CHANGE END ===

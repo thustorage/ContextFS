@@ -49,6 +49,18 @@ DAX shared-memory mapping protocol used by the vendored nydusd.
       mountpoints table, which never records the root mount; the daemon
       needs direct access to the mounted backend for DAX detection and the
       restore-time re-map.
+  - `src/abi/fuse_abi_linux.rs`:
+    - Added vendor INIT flags2 bits `AGENTVFS_COMPOUND_RO` (bit 40, p73),
+      `AGENTVFS_NOTIFY` (bit 41, p118), and `AGENTVFS_NOTIFY_LAZY`
+      (bit 42, p126 — the epoch lazy-invalidation negotiation), each with
+      its `FsOptions` member; plus the p118 notify wire shapes
+      (`NotifyListenIn`, `NotifyBatchHeader`, `NotifyRecordHeader` and the
+      `NOTIFY_KIND_*` constants) and the `Opcode::AgentvfsNotifyListen`
+      vendor opcode (0x4147_0002).
+  - `src/api/vfs/sync_io.rs` (p118/p126 follow-up):
+    - `Vfs::init()`'s backend-bits union mask additionally carries
+      `AGENTVFS_COMPOUND_RO` / `AGENTVFS_NOTIFY` / `AGENTVFS_NOTIFY_LAZY`
+      so the AgentVfs backend's vendor-bit advertises reach the wire.
 
 The kernel interprets `init_out.map_alignment` as `log2(byte alignment)`; for
 AgentVFS DAX the backend returns `21` (2 MiB).

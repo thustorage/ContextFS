@@ -427,6 +427,32 @@ const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
 /// simply never parks anything. `=0` = stock.
 const ENV_NOTIFY: &str = "AGENTVFS_NOTIFY";
 
+/// p125: at the head of `rollback_with_delta` — BEFORE the control lock —
+/// push one extra INVALIDATE_ALL batch so the guest's eager apply can
+/// start during the verb interior instead of after it. **PARKED at
+/// default-OFF by the p125 A/B** (pylint reset, 2+2 interleaved:
+/// early 331.2 ms vs late 335.2 ms — a 4 ms wash): the apply-ack's
+/// delivered==applied accounting covers ALL delivered batches, so on
+/// pylint-class dcaches (shrink ~330 ms ≫ interior ~70 ms) the verb
+/// still waits out the early batch's shrink, and on the p126 lazy
+/// kernel the apply is an atomic increment (nothing to overlap). The
+/// lever stays opt-in for the eager-fallback posture on small-dcache
+/// shapes (shrink ≤ interior), where the overlap is real. `=1` opts in.
+const ENV_NOTIFY_EARLY: &str = "AGENTVFS_NOTIFY_EARLY";
+
+/// p126: advertise the vendor INIT flags2 bit 42 (`AGENTVFS_NOTIFY_LAZY`)
+/// — the guest's lazy-invalidation capability negotiation. A patched
+/// guest offers the bit; when it comes back, its INVALIDATE_ALL apply
+/// becomes the stock `fc->epoch` bump (fuse_dentry_revalidate's epoch
+/// gate lazily invalidates every pre-bump dentry on next use) instead of
+/// the synchronous `shrink_dcache_sb` — the ~330 ms apply collapses to an
+/// atomic increment and the apply-ack stops outliving its bound. Default
+/// ON: engagement requires BOTH the guest's offer (only the
+/// notify2lazy* kernels make it) and this advertise, so the default is
+/// inert against every pre-p126 kernel. `=0` = decline the offer (the
+/// eager fallback stays one env var away for A/Bs).
+const ENV_NOTIFY_LAZY: &str = "AGENTVFS_NOTIFY_LAZY";
+
 /// p120: the reply-TTL backstop the notify channel buys. When — and
 /// only when — the channel is LIVE (the guest's first parked LISTEN:
 /// negotiation + actual use, the late-but-safe arming signal), every
@@ -2446,6 +2472,14 @@ pub struct AgentVfs {
     /// phase-2 flip; see ENV_NOTIFY). Gates
     /// the INIT advertise and the swap paths' batch build+push.
     notify_on: bool,
+    /// p125: the rollback verb's early coarse invalidation (see
+    /// ENV_NOTIFY_EARLY). Gates only the verb-head push; the post-swap
+    /// push + apply-ack are the unchanged p124 contract.
+    notify_early_on: bool,
+    /// p126: advertise the lazy-invalidation INIT bit (see
+    /// ENV_NOTIFY_LAZY). Engagement needs the guest's offer too, so this
+    /// is inert against every pre-p126 kernel.
+    notify_lazy_on: bool,
     /// p118: the daemon-side channel endpoint (installed by the nydusd
     /// backend when its probe first sees an armed, notify-enabled mount —
     /// the DAX handler precedent for the vfs→backend direction). The
@@ -2910,6 +2944,8 @@ impl AgentVfs {
             no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() != Ok("0"), // default ON (§4bs re-flip on the p80 fix; =0 opts out)
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
             notify_on: std::env::var(ENV_NOTIFY).as_deref() != Ok("0"), // default ON (the p120 phase-2 flip, 2026-10-18; =0 opts out)
+            notify_early_on: std::env::var(ENV_NOTIFY_EARLY).as_deref() == Ok("1"), // default OFF (p125 A/B wash — see ENV_NOTIFY_EARLY); =1 opts in
+            notify_lazy_on: std::env::var(ENV_NOTIFY_LAZY).as_deref() != Ok("0"), // default ON (p126; inert without the guest's offer; =0 declines)
             notify_sink: Mutex::new(None),
             notify_live: Mutex::new(Arc::new(AtomicBool::new(false))),
             attr_updates: Arc::new(AttrCoalescer::default()),
@@ -3039,6 +3075,8 @@ impl AgentVfs {
             compound_ro_on: false,
             // the view never serves FUSE — the notify channel stays inert.
             notify_on: false,
+            notify_early_on: false,
+            notify_lazy_on: false,
             notify_sink: Mutex::new(None),
             notify_live: Mutex::new(Arc::new(AtomicBool::new(false))),
             attr_updates: Arc::new(AttrCoalescer::default()),
@@ -3432,6 +3470,27 @@ impl AgentVfs {
         self.notify_on = on;
     }
 
+    /// p125: test-only toggle for the rollback verb's early coarse
+    /// invalidation (production arming is `AGENTVFS_NOTIFY_EARLY=1` at
+    /// `new`, default OFF since the A/B washed — see ENV_NOTIFY_EARLY).
+    #[doc(hidden)]
+    pub fn set_notify_early_for_test(&mut self, on: bool) {
+        self.notify_early_on = on;
+    }
+
+    /// p125: test-only read of the early-push arm (the env-knob pin).
+    #[doc(hidden)]
+    pub fn notify_early_enabled_for_test(&self) -> bool {
+        self.notify_early_on
+    }
+
+    /// p126: test-only toggle for the lazy-invalidation advertise
+    /// (production arming is `AGENTVFS_NOTIFY_LAZY` at `new`, default ON).
+    #[doc(hidden)]
+    pub fn set_notify_lazy_for_test(&mut self, on: bool) {
+        self.notify_lazy_on = on;
+    }
+
     /// p120: test-only flush-cadence override (ms) — a huge value pins
     /// the flusher to its condvar so a test exercises ONLY the lazy/kick
     /// flush paths, deterministically.
@@ -3815,6 +3874,15 @@ impl AgentVfs {
     /// byte-exactly). Swap-orphaned nodes (deleted by the rollback) are
     /// swept to deleted-and-draining by `swap_rebuild`.
     pub fn rollback_with_delta(&self, root: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        // p125: the early coarse invalidation (spec
+        // docs/superpowers/specs/2026-10-20-agentvfs-p125-early-invalidate-design.md).
+        // Pushed BEFORE the control lock — both because the push never
+        // nests under it and because the point is to start the guest's
+        // eager apply before the verb interior runs. Idempotent against
+        // the post-swap push below; skipped when disarmed or opted out.
+        if self.notify_on && self.notify_early_on {
+            self.notify_push(crate::notify::NotifyBatch::invalidate_all());
+        }
         let control = self.control_lock();
         let branch = control.branch.clone();
         // Phase 57 ordering guard (rollback_with_delta site): the in-place
@@ -3961,6 +4029,10 @@ impl AgentVfs {
                 }
             }
         }
+        // p127: the post-GO storm sizing's anchor — a census marker at the
+        // verb's end (GO follows within ms on the harness path). Dark
+        // census = one atomic load, no write (the census marker contract).
+        let _ = crate::census::marker(crate::census::MARKER_XATTR, b"rb-end");
         Ok(ops)
     }
 
@@ -8205,6 +8277,14 @@ impl FileSystem for AgentVfs {
             // The patched guest posts its LISTEN pool on the hiprio queue
             // only when it sees this bit back; a stock guest ignores it.
             opts |= FsOptions::INIT_EXT | FsOptions::AGENTVFS_NOTIFY;
+            if self.notify_lazy_on {
+                // p126: the lazy-invalidation bit (flags2 bit 42). Only
+                // the notify2lazy* guests ever offer it, so the default-ON
+                // advertise is inert everywhere else; the guest seeing it
+                // back swaps the INVALIDATE_ALL apply from shrink_dcache_sb
+                // to the stock fc->epoch bump.
+                opts |= FsOptions::AGENTVFS_NOTIFY_LAZY;
+            }
         }
         Ok(opts)
     }

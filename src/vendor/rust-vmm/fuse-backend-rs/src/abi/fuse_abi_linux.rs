@@ -219,6 +219,15 @@ pub const AGENTVFS_COMPOUND_RO: u64 = 1_u64 << 40;
 // sits next to the compound-RO bit (40), still outside every upstream
 // assignment as of 6.17.
 pub const AGENTVFS_NOTIFY: u64 = 1_u64 << 41;
+
+// p126: vendor INIT flag (flags2 bit 42) — the guest's notify apply path
+// swaps the INVALIDATE_ALL batch's synchronous `shrink_dcache_sb` for the
+// stock `fc->epoch` bump (lazy dentry invalidation through
+// fuse_dentry_revalidate's epoch gate). The guest offers the bit only
+// when its lazy patch is present; the daemon advertises it when the
+// notify channel is armed and `AGENTVFS_NOTIFY_LAZY` is not `=0`; either
+// side missing the bit = the eager shrink, byte-identical to p124.
+pub const AGENTVFS_NOTIFY_LAZY: u64 = 1_u64 << 42;
 // === AGENTVFS LOCAL CHANGE END ===
 
 // This flag indicates whether to enable fd-passthrough. It was defined in the
@@ -493,6 +502,11 @@ bitflags! {
         /// AGENTVFS LOCAL CHANGE (p118): the vendor notify-channel
         /// negotiation bit (guest offer × daemon advertise).
         const AGENTVFS_NOTIFY = AGENTVFS_NOTIFY;
+
+        /// AGENTVFS LOCAL CHANGE (p126): the vendor lazy-invalidation
+        /// negotiation bit (guest offer × daemon advertise; the INVALIDATE_ALL
+        /// apply becomes the stock epoch bump instead of shrink_dcache_sb).
+        const AGENTVFS_NOTIFY_LAZY = AGENTVFS_NOTIFY_LAZY;
     }
 }
 

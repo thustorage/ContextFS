@@ -1341,6 +1341,10 @@ fn p124_cell(label: &str, delta_tmp: bool, pre_before_c1: bool, open_dirty: bool
     // TTLs (the production post-LISTEN posture). Pin the cadence beyond the
     // test's timescale so the coalescer NEVER tick-flushes: the only pushes
     // are the swap's own INVAL batch (direct) and the explicit kick below.
+    // p125: pin the verb-head early push OFF — this cell's subject is the
+    // p124 post-swap contract (exactly one batch); the early push's own
+    // pins live in tests/vfs.rs's p125 cells.
+    fs.set_notify_early_for_test(false);
     let sink = Arc::new(NotifyCapture::default());
     let flag = install_flagged_sink(&fs, &sink);
     flag.store(true, std::sync::atomic::Ordering::Release);

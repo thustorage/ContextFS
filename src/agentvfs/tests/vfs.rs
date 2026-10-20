@@ -1512,12 +1512,17 @@ fn symlink_create_and_readlink() {
 
 #[test]
 fn statfs_and_init_options() {
+    // The full-word assert reads the env-derived defaults (AGENTVFS_NOTIFY
+    // et al.) at mount — serialize against the env-mutating tests' windows
+    // (NOTIFY_ENV_LOCK) so a concurrent `=0` pin can't race this mount.
+    let _env_guard = NOTIFY_ENV_LOCK.lock().unwrap();
     let (_t, fs) = mount("main");
     let opts = fs.init(fuse_backend_rs::abi::fuse_abi::FsOptions::all()).unwrap();
     use fuse_backend_rs::abi::fuse_abi::FsOptions;
     // p73 B1: the default-on compound advertise rides INIT_EXT (flags2 bit
     // 40); the p120 phase-2 flip (2026-10-18) adds the default-on notify
-    // advertise (bit 41) to the same word.
+    // advertise (bit 41) to the same word; p126 adds the default-on lazy
+    // advertise (bit 42) — inert against every pre-p126 guest kernel.
     let want = FsOptions::ASYNC_READ
         | FsOptions::PARALLEL_DIROPS
         | FsOptions::BIG_WRITES
@@ -1526,12 +1531,44 @@ fn statfs_and_init_options() {
         | FsOptions::CACHE_SYMLINKS
         | FsOptions::INIT_EXT
         | FsOptions::AGENTVFS_COMPOUND_RO
-        | FsOptions::AGENTVFS_NOTIFY;
+        | FsOptions::AGENTVFS_NOTIFY
+        | FsOptions::AGENTVFS_NOTIFY_LAZY;
     assert_eq!(opts, want);
     assert!(!opts.contains(FsOptions::WRITEBACK_CACHE));
     let st = fs.statfs(&ctx(), ROOT_ID).unwrap();
     assert_eq!(st.f_namemax, 255);
     assert!(st.f_blocks > 0);
+}
+
+/// p126: the lazy advertise rides the notify arm and opts out through
+/// `AGENTVFS_NOTIFY_LAZY=0` at mount (the env-read pin; the eager fallback
+/// for A/Bs).
+#[test]
+fn init_options_notify_lazy_optout() {
+    use fuse_backend_rs::abi::fuse_abi::FsOptions;
+
+    // Default: the bit rides along with the notify advertise. The mount
+    // reads the env-derived defaults — serialize against the env-mutating
+    // tests (NOTIFY_ENV_LOCK) so a concurrent AGENTVFS_NOTIFY=0 window
+    // can't strip the bit here (caught red once, pre-lock).
+    let _env_guard = NOTIFY_ENV_LOCK.lock().unwrap();
+    let (_t, fs) = mount("main");
+    let opts = fs.init(FsOptions::all()).unwrap();
+    assert!(opts.contains(FsOptions::AGENTVFS_NOTIFY_LAZY));
+
+    // The notify arm gates it: no notify bit, no lazy bit.
+    let (_t1, mut fs1) = mount("main");
+    fs1.set_notify_for_test(false);
+    let opts1 = fs1.init(FsOptions::all()).unwrap();
+    assert!(!opts1.contains(FsOptions::AGENTVFS_NOTIFY));
+    assert!(!opts1.contains(FsOptions::AGENTVFS_NOTIFY_LAZY));
+
+    // The knob alone declines it (notify still armed).
+    let (_t2, mut fs2) = mount("main");
+    fs2.set_notify_lazy_for_test(false);
+    let opts2 = fs2.init(FsOptions::all()).unwrap();
+    assert!(opts2.contains(FsOptions::AGENTVFS_NOTIFY));
+    assert!(!opts2.contains(FsOptions::AGENTVFS_NOTIFY_LAZY));
 }
 
 /// p73 B1: the `=0` opt-out drops the compound advertise. (The p120
@@ -3671,10 +3708,10 @@ impl agentvfs::notify::NotifySink for NotifyCapture {
 }
 
 #[test]
-/// p118→p124: a delta rollback pushes ONE batch — since the p124
-/// coarse-invalidation flip it is the INVALIDATE_ALL coarse escape, not
-/// the p118 precise per-path INVAL batch: the precise records proved
-/// guest-side-fragile (the guest's apply resolves parents through
+/// p118→p124: a delta rollback pushes ONE batch on the default posture —
+/// since the p124 coarse-invalidation flip it is the INVALIDATE_ALL coarse
+/// escape, not the p118 precise per-path INVAL batch: the precise records
+/// proved guest-side-fragile (the guest's apply resolves parents through
 /// fuse_ilookup — ilookup5 over the connection's live inode caches — and
 /// 103/105 records missed it on the hot /tmp parent: the guest held no
 /// inode with that nodeid at apply time (the dentry-identity drift the
@@ -3684,10 +3721,17 @@ impl agentvfs::notify::NotifySink for NotifyCapture {
 /// shrink_dcache_sb; the TTL backstop is unchanged beneath it. A
 /// disarmed channel builds nothing; an armed channel without a sink
 /// drops the coarse batch quietly. The OPS list (replay/pack) is
-/// unchanged by the flip.
+/// unchanged by the flip. (p125's verb-head early push is opt-in since
+/// its A/B washed — see p125_early_push_opt_in.)
 fn notify_rollback_emits_invalidation_batch() {
     let (_t, mut fs) = mount("main");
     fs.set_notify_for_test(true);
+    // The one-batch assertion is the p124 contract on the DEFAULT posture —
+    // pin the p125 early push off explicitly: `p125_early_push_env_default`
+    // flips the process env under its lock for one mount() window, and this
+    // test does not take that lock (the house pattern's accepted race) —
+    // the setter pin makes the assertion race-immune regardless.
+    fs.set_notify_early_for_test(false);
     let sink = Arc::new(NotifyCapture::default());
     fs.install_notify_sink(sink.clone(), dark_flag());
 
@@ -3726,6 +3770,54 @@ fn notify_rollback_emits_invalidation_batch() {
     assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"v1\n");
     let gone = lp(&fs, "/gone.txt").unwrap();
     fs.forget(&ctx(), gone.inode, 1);
+}
+
+#[test]
+/// p125: the opt-in early push adds a SECOND batch at the verb head —
+/// [early INVALIDATE_ALL, post-swap INVALIDATE_ALL], both coarse, in
+/// order. The A/B washed on pylint-class dcaches (early 331.2 vs late
+/// 335.2 ms — the apply-ack covers all delivered batches, so the verb
+/// waits out the early shrink anyway): default OFF, the lever stays for
+/// the eager-fallback posture where the shrink fits the verb interior.
+fn p125_early_push_opt_in() {
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    fs.set_notify_early_for_test(true);
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone(), dark_flag());
+
+    write_file(&fs, "/hello.txt", b"v1\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/hello.txt", b"v2\n").unwrap();
+    fs.commit().unwrap();
+
+    fs.rollback_with_delta(&r1).unwrap();
+    let batches = sink.batches.lock().unwrap();
+    assert_eq!(
+        batches.len(),
+        2,
+        "early on: the verb-head batch rides ahead of the post-swap one: {batches:?}"
+    );
+    for (i, b) in batches.iter().enumerate() {
+        assert!(b.is_invalidate_all(), "batch {i} is coarse: {batches:?}");
+        assert!(b.records().is_empty());
+    }
+    assert_eq!(read_file(&fs, "/hello.txt").unwrap(), b"v1\n");
+}
+
+#[test]
+/// p125: the early push is env-gated OFF by default at mount (the A/B
+/// verdict) and arms through `AGENTVFS_NOTIFY_EARLY=1`.
+fn p125_early_push_env_default() {
+    let _guard = NOTIFY_ENV_LOCK.lock().unwrap();
+    std::env::remove_var("AGENTVFS_NOTIFY_EARLY");
+    let (_t, fs) = mount("main");
+    assert!(!fs.notify_early_enabled_for_test(), "default OFF (the A/B wash)");
+
+    std::env::set_var("AGENTVFS_NOTIFY_EARLY", "1");
+    let (_t2, fs2) = mount("main");
+    assert!(fs2.notify_early_enabled_for_test(), "=1 opts in");
+    std::env::remove_var("AGENTVFS_NOTIFY_EARLY");
 }
 
 /// p120 phase-2 flip: the notify knob reads the process-global env at

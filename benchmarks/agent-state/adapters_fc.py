@@ -546,7 +546,8 @@ class FcAgentvfsAdapter:
         # vmlinuz-daxprobe — any recurrence self-reports the reclaim state
         # (§4ck). AGENTVFS_FC_DAX=0 opts out (0/1 both honored on both arms;
         # the daemon rejects block+DAX). Window size MiB: AGENTVFS_FC_DAX_WINDOW
-        # (default 512).
+        # (default 4096 since the p124 flip 2026-10-20; _dax_window_mib carries
+        # the flip chain).
         v = os.environ.get("AGENTVFS_FC_DAX")
         return v is None or v not in ("0", "false", "off")
 
@@ -560,9 +561,22 @@ class FcAgentvfsAdapter:
         # −23.7%, wall −7.4% on the pylint storm cell) + reset-shape
         # restore envelope +3.5% (the fuller-window remap tax, under the
         # +20% bar) + the gate14 fs-arm column at 2048 (48/48, frozen
-        # budgets). 4096 absorbs more count-side churn with no wall win and
-        # an unmeasured restore tail — recorded, not funded.
-        return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "2048"))
+        # budgets).
+        # p124 flip (2026-10-20): 2048 → 4096. p124 measured the question
+        # p121 left open (the 4096 restore tail): pylint reset 2+2
+        # interleaved, pre-registered bars all passed — rollback 78.9 vs
+        # 87.05 ms (−9.4%, tail NEGATIVE: fewer live re-map/remove cycles
+        # per reset), checkpoint −24.5%, wall flat, ops −5%, the dax.remap
+        # churn gauge 1993 → 2 (60.4% → 0.2% of setupmappings; sphinx
+        # cross-check rm −76%, churn 82.4% → 49.3% of a smaller set — the
+        # sphinx marked set still exceeds 4096 ranges, the recorded floor).
+        # Certification: the gate14 fs-arm column at 4096 on the full
+        # p123+p124 stack, 48/48 PASS against the frozen budgets
+        # (/mnt/disk/tmp/p14-gate-p124-daxw4096-v3; v2's phase-0 gate9d hit
+        # the recorded d5 hot-host flake class — regression satisfied
+        # out-of-band by the same build's standalone 43/43, v3 ran with
+        # GATE14_SKIP_REGRESSION=1 per the v33 precedent).
+        return int(os.environ.get("AGENTVFS_FC_DAX_WINDOW", "4096"))
 
     @staticmethod
     def _dax_cache_dir(default):

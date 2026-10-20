@@ -1161,17 +1161,21 @@ class FcAgentvfsAdapter:
             # guest rename LOWER dirs (stock answers EXDEV), and the block
             # initrd's overlay.ko is vermagic-paired to it (a stock-kernel
             # block boot fails loudly at the overlay mount). FS-arm runs —
-            # plain AND DAX — default to vmlinuz-notify2probe (2026-10-18,
-            # the p120 phase-2 flip, owner call): the compound stack + the
-            # p118 notify channel + the p120 ATTR_UPDATE/suppression +
-            # the §4ck reclaim probe — the notify2 stack loses nothing
-            # the daxprobe default carried. vmlinuz-daxprobe /
+            # plain AND DAX — default to vmlinuz-notify2lazyprobe
+            # (2026-10-20, the p126 flip, owner call): the notify2 stack +
+            # the p126 epoch lazy invalidation — the INVALIDATE_ALL apply
+            # is the stock fc->epoch bump, not shrink_dcache_sb (rollback
+            # ~330 ms eager -> ~83 ms matrix median; the gate14 fs-arm
+            # certification column PASSED 48/48 on the frozen budgets).
+            # vmlinuz-notify2probe / vmlinuz-daxprobe /
             # vmlinuz-compound / vmlinuz-dax remain the fallbacks.
             # AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
                 "AGENTVFS_FC_KERNEL",
                 str(FIX / "vmlinuz-dax")
                 if self._block() and (FIX / "vmlinuz-dax").exists()
+                else str(FIX / "vmlinuz-notify2lazyprobe")
+                if (FIX / "vmlinuz-notify2lazyprobe").exists()
                 else str(FIX / "vmlinuz-notify2probe")
                 if (FIX / "vmlinuz-notify2probe").exists()
                 else str(FIX / "vmlinuz-daxprobe")

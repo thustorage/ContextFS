@@ -202,3 +202,23 @@ instrumentation the daxprobe default carried.
     NOTIFY2PROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
     # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify2probe
+
+## p126: epoch lazy invalidation (fuse-notify-lazy-inval.patch)
+
+`LAZY=1` (→ `vmlinuz-notify2lazy`) / `LAZYPROBE=1` (→
+`vmlinuz-notify2lazyprobe`, the lazy stack plus the p98 reclaim probe):
+on top of the notify2 stack. The guest offers INIT flags2 bit 42
+(`FUSE_AGENTVFS_NOTIFY_LAZY`); when the daemon advertises it back
+(`AGENTVFS_NOTIFY_LAZY`, default ON), the notify apply path swaps the
+INVALIDATE_ALL batch's synchronous `shrink_dcache_sb` for the stock
+`fc->epoch` bump — `fuse_dentry_revalidate`'s epoch gate lazily
+invalidates every pre-bump dentry on next use, so the ~330 ms eager
+shrink collapses to an atomic increment and the p124 apply-ack wait
+completes instead of outliving its bound. Either side lacking the bit =
+the eager shrink, byte-identical to p124. The patch STAYS applied as the
+new top-of-stack; building any other variant on a lazy-patched tree
+fails loudly (revert `fuse-notify-lazy-inval.patch` first).
+
+    LAZYPROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify2lazyprobe

@@ -408,6 +408,13 @@ class Driver:
                 except OSError:
                     continue   # gone mid-window (OOM-kill wakes stopped tasks to die)
                 state = stat[stat.rfind(")") + 2:].split()[0]
+                if state in ("Z", "X", "x"):
+                    # Dead mid-sweep: SIGSTOP loses to an in-flight exit,
+                    # and a zombie holds neither execution context nor fs
+                    # handles — nothing left to drain. (The p126-era lazy
+                    # kernel exposed this: pid swept in R/S/D, then reaped
+                    # to Z before reaching T -> the wait never resolved.)
+                    continue
                 if state not in ("T", "t"):
                     not_t.append(f"{pid}:{state}")
             if not not_t:

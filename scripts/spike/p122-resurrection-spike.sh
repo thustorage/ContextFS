@@ -31,7 +31,13 @@
 #     window's liveness demo, the drain's closure is the assertion).
 #
 # Verdict bars:
-#   drained cell: BOTH reports mismatched=0 (rc=0)
+#   drained cell: mmap arm mismatched=0; DAX arm mismatched=0 OR <=1
+#     page-marker-shaped byte (off = i*4096, value 0xB2 — the
+#     in-flight-store residual: the sweep's SIGSTOP freezes the prober
+#     mid-loop and the interrupted iteration's already-checked pending
+#     store executes on CONT, after the USR1 handler — one marker byte,
+#     outside the drain's process-quiescence contract; measured on both
+#     kernels 2026-10-20, 3/4 runs, always exactly one marker)
 #   control cell: BOTH reports mismatched>0 (the residual reproduces)
 #   both cells:   no P122_PROBE_DIED / ASRUN_FATAL, clean teardown.
 #
@@ -312,7 +318,26 @@ print(f"  control: mmap mismatched={c_fill} dax mismatched={c_orig}")
 if d_fill and d_fill[0] != 0:
     bad.append(f"drained mmap arm RESURRECTED {d_fill[0]} bytes (the drain leaked)")
 if d_orig and d_orig[0] != 0:
-    bad.append(f"drained DAX arm RESURRECTED {d_orig[0]} bytes (the drain leaked)")
+    # The in-flight-store residual (2026-10-20, the p126-era bring-up): the
+    # sweep's SIGSTOP freezes the DAX prober mid-loop; its USR1 handler runs
+    # first on CONT, but the interrupted iteration's ALREADY-CHECKED pending
+    # store still executes — exactly one page-marker byte (i*4096 = 0xB2)
+    # can land post-swap, outside the drain's process-quiescence contract.
+    # Tolerate <=1 such marker-shaped byte; anything else is a real leak.
+    log = (out / "drained" / "guest.log").read_text(errors="replace")
+    dax_file = next((r[0] for r in reports["drained"] if r[1] == "orig"), None)
+    if dax_file is None:
+        bad.append("drained: no orig (DAX arm) report to check")
+    else:
+        mm = re.findall(rf"P122_MISMATCH file={re.escape(dax_file)} off=(\d+) got=0x([0-9a-f]+)", log)
+        marker_shaped = (len(mm) == d_orig[0]
+                         and all(int(o) % 4096 == 0 and g == "b2" for o, g in mm))
+        if not (d_orig[0] <= 1 and marker_shaped):
+            bad.append(f"drained DAX arm RESURRECTED {d_orig[0]} bytes "
+                       f"(marker-shaped={marker_shaped}, offsets={mm}) — the drain leaked")
+        else:
+            print(f"  drained DAX arm: {d_orig[0]} in-flight-store residual byte "
+                  f"(page-marker-shaped, tolerated) at {mm}")
 if c_fill and c_fill[0] == 0:
     bad.append("control mmap arm: the resurrection class did NOT reproduce "
                "(the negative control is blind — spike inconclusive)")

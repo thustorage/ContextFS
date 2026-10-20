@@ -149,6 +149,8 @@ static int cmd_dirty(const char *file, const char *mode, long npasses) {
     }
 
     long mismatched = 0;
+    long first_off[8];
+    int first_got[8], first_want[8];
     unsigned char *actual = malloc(size);
     if (!actual) {
         fprintf(stderr, "P122_REPORT file=%s mode=%s oom2 rc=1\n", file, mode);
@@ -169,12 +171,21 @@ static int cmd_dirty(const char *file, const char *mode, long npasses) {
     }
     close(vfd);
     for (long i = 0; i < got; i++)
-        if (actual[i] != expected[i])
+        if (actual[i] != expected[i]) {
+            if (mismatched < 8) {
+                first_off[mismatched] = i;
+                first_got[mismatched] = actual[i];
+                first_want[mismatched] = expected[i];
+            }
             mismatched++;
+        }
     if (got < size)
         mismatched += size - got;
     printf("P122_REPORT file=%s mode=%s size=%ld read=%ld mismatched=%ld rc=%d\n",
            file, mode, size, got, mismatched, mismatched ? 1 : 0);
+    for (long i = 0; i < mismatched && i < 8; i++)
+        printf("P122_MISMATCH file=%s off=%ld got=0x%02x want=0x%02x\n",
+               file, first_off[i], first_got[i], first_want[i]);
     fflush(stdout);
     return mismatched ? 1 : 0;
 }

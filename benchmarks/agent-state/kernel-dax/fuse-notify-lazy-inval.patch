@@ -1,0 +1,106 @@
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -405,6 +405,13 @@
+  * LISTEN is ever posted and the mount is byte-for-byte stock).
+  */
+ #define FUSE_AGENTVFS_NOTIFY		(1ULL << 41)
++/* p126: the lazy-invalidation negotiation bit. The patched guest offers
++ * it alongside bit 41; when the daemon advertises it back, the
++ * INVALIDATE_ALL apply becomes the stock fc->epoch bump (lazy dentry
++ * invalidation through fuse_dentry_revalidate's epoch gate) instead of
++ * the synchronous shrink_dcache_sb. Either side lacking the bit = the
++ * eager shrink, byte-identical to the p124 behavior. */
++#define FUSE_AGENTVFS_NOTIFY_LAZY	(1ULL << 42)
+ #define FUSE_AGENTVFS_NOTIFY_LISTEN	0x41470002
+ /* The pool: posted once at init-reply time, one repost per completion,
+  * freed (never reposted) on an -ECONNABORTED completion — the daemon's
+@@ -868,6 +875,11 @@
+ 	 * reposting from its own completions. */
+ 	unsigned agentvfs_notify:1;
+ 
++	/** p126: server advertises lazy invalidation (INIT flags2 bit 42);
++	 * the INVALIDATE_ALL apply bumps fc->epoch instead of shrinking the
++	 * dcache. */
++	unsigned agentvfs_lazy_inval:1;
++
+ 	/** Is opendir/releasedir not implemented by fs? */
+ 	unsigned no_opendir:1;
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1434,6 +1434,8 @@
+ 				fc->compound_ro = 1;
+ 			if (flags & FUSE_AGENTVFS_NOTIFY)
+ 				fc->agentvfs_notify = 1;
++			if (flags & FUSE_AGENTVFS_NOTIFY_LAZY)
++				fc->agentvfs_lazy_inval = 1;
+ 			if (flags & FUSE_PARALLEL_DIROPS)
+ 				fc->parallel_dirops = 1;
+ 			if (flags & FUSE_HANDLE_KILLPRIV)
+@@ -1577,6 +1579,10 @@
+ 	flags |= FUSE_AGENTVFS_COMPOUND_RO;
+ 	/* p118: offer the notify-channel bit (flags2) the same way. */
+ 	flags |= FUSE_AGENTVFS_NOTIFY;
++	/* p126: offer the lazy-invalidation bit the same way; the daemon's
++	 * reply lacks it against a stock/notify-only server and the apply
++	 * path stays on the eager shrink. */
++	flags |= FUSE_AGENTVFS_NOTIFY_LAZY;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1394,14 +1394,27 @@
+ 
+ 	down_read(&fc->killsb);
+ 	if (bh->flags & 1) {
+-		/* INVALIDATE_ALL: the coarse escape. The first (usually
+-		 * the only) mount of the connection owns the superblock;
+-		 * the list is empty once the last mount is going away,
+-		 * and a stale push then correctly resolves to nothing. */
+-		fm = list_first_entry_or_null(&fc->mounts, struct fuse_mount,
+-					      fc_entry);
+-		if (fm && fm->sb)
+-			shrink_dcache_sb(fm->sb);
++		/* INVALIDATE_ALL: the coarse escape. p126: with the lazy
++		 * bit negotiated this is the stock epoch bump — every dentry
++		 * stamped pre-bump fails fuse_dentry_revalidate's epoch gate
++		 * on its next use (negative dentries included), so the
++		 * invalidation is O(1) and lazily spread, and the stale
++		 * bodies age out through the normal LRU shrinker. The
++		 * page-cache posture is unchanged either way (the eager
++		 * shrink never dropped it; open-time invalidation and the
++		 * drain own that class). Eager: the first (usually the
++		 * only) mount of the connection owns the superblock; the
++		 * list is empty once the last mount is going away, and a
++		 * stale push then correctly resolves to nothing. */
++		if (fc->agentvfs_lazy_inval) {
++			atomic_inc(&fc->epoch);
++		} else {
++			fm = list_first_entry_or_null(&fc->mounts,
++						      struct fuse_mount,
++						      fc_entry);
++			if (fm && fm->sb)
++				shrink_dcache_sb(fm->sb);
++		}
+ 		up_read(&fc->killsb);
+ 		return;
+ 	}
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -223,7 +223,14 @@
+ 	int ret;
+ 
+ 	fc = get_fuse_conn_super(dir->i_sb);
+-	if (entry->d_time < atomic_read(&fc->epoch))
++	/* p126: the epoch gate skips MOUNTED dentries — d_invalidate cannot
++	 * drop them (EBUSY), so the walk would re-instantiate a NON-mounted
++	 * duplicate dentry and lose the covering mount (the devtmpfs
++	 * /dev/null class). The eager shrink never dropped them either (it
++	 * prunes unused leaves only), so the skip is eager-parity; their
++	 * parent dirs still revalidate normally. */
++	if (!(entry->d_flags & DCACHE_MOUNTED) &&
++	    entry->d_time < atomic_read(&fc->epoch))
+ 		goto invalid;
+ 
+ 	inode = d_inode_rcu(entry);

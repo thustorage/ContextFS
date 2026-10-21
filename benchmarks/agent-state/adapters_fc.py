@@ -3482,7 +3482,10 @@ class FcAgentvfsAdapter:
                                           / f"{lf[:-4]}-{label}-c{c['idx']}.log")
                         except OSError:
                             pass
-                _shutil.rmtree(c["dir"], ignore_errors=True)
+                # AGENTVFS_FC_KEEP keeps the whole sandbox, child stores
+                # included (offline fork-children analysis needs them).
+                if not os.environ.get("AGENTVFS_FC_KEEP"):
+                    _shutil.rmtree(c["dir"], ignore_errors=True)
             # p119: preserve the family serve log alongside the per-child
             # ones (it lives outside the removed child dirs)
             import shutil as _shutil

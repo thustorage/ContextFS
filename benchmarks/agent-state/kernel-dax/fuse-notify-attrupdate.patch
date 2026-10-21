@@ -21,7 +21,7 @@
  };
  
  /* The pool post lives in virtio_fs.c; reachable only when virtiofs is
-@@ -444,6 +448,12 @@
+@@ -444,6 +448,16 @@
  static inline void virtio_fs_notify_pool_post(struct fuse_mount *fm) {}
  #endif
  
@@ -30,6 +30,10 @@
 + * from the notify apply path with fc->killsb read-held. */
 +void fuse_agentvfs_attr_update(struct fuse_conn *fc, u64 nodeid,
 +			       struct fuse_attr *attr, u64 ttl_secs);
++
++/* p128: the readdir-cache reset (readdir.c) for dir.c's armed
++ * fuse_dir_changed_local. */
++void fuse_rdc_reset(struct inode *inode);
 +
  #define FUSE_ARGS(args) struct fuse_args args = {}
  
@@ -117,7 +121,7 @@
  {
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -136,6 +136,24 @@
+@@ -136,6 +136,39 @@
  }
  
  /*
@@ -133,8 +137,23 @@
 + */
 +static void fuse_dir_changed_local(struct inode *dir)
 +{
-+	if (get_fuse_conn(dir)->agentvfs_notify)
++	if (get_fuse_conn(dir)->agentvfs_notify) {
++		/* p128: the armed suppression keeps the attr invalidation
++		 * off, but it must not freeze the dir's cached readdir
++		 * listing — fuse_readdir_cached keys it on (mtime,
++		 * iversion) sampled from the inode, and with the
++		 * suppression both hold still until the push lands, so a
++		 * getdents consumer (bun's module resolver) can miss a
++		 * just-created sibling file (the p128 "Module not found"
++		 * class). The listing dies synchronously with the
++		 * mutation; the push still owns attr freshness. */
++		struct fuse_inode *fi = get_fuse_inode(dir);
++
++		spin_lock(&fi->rdc.lock);
++		fuse_rdc_reset(dir);
++		spin_unlock(&fi->rdc.lock);
 +		return;
++	}
 +	fuse_dir_changed(dir);
 +}
 +
@@ -190,12 +209,24 @@
  
  		/* newent will end up negative */
  		if (!(flags & RENAME_EXCHANGE) && d_really_is_positive(newent))
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -430,7 +430,8 @@
+ 	return res;
+ }
+ 
+-static void fuse_rdc_reset(struct inode *inode)
++/* p128: no longer static — dir.c's fuse_dir_changed_local calls it. */
++void fuse_rdc_reset(struct inode *inode)
+ {
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+ 
 --- a/fs/fuse/virtio_fs.c
 +++ b/fs/fuse/virtio_fs.c
 @@ -1444,6 +1444,21 @@
  			fuse_reverse_inval_inode(fc, rec->nodeid,
- 						 (loff_t)rec->off,
- 						 (loff_t)rec->len);
+						 (loff_t)rec->off,
+						 (loff_t)rec->len);
 +		} else if (rec->kind == 3) {
 +			/* ATTR_UPDATE (p120): refresh the inode's cached
 +			 * attrs in place — the discard-older rule and the

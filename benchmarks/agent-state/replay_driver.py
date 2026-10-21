@@ -958,11 +958,41 @@ class Driver:
         # process group — today's shell-only kill leaks a real hang's
         # foreground children.
         argv = ["bash", "-c", s["command"]]
+        exec_env = self.exec_env
+        # p128-diag: a heredoc exec runs under strace (%file syscalls only,
+        # -tt -f -y) so the guest-side syscall answer at a "created but
+        # ENOENT" failure is on record. The trace lands in the run dir and
+        # the visibility forensics below append its tail to the exec output.
+        # The first use self-tests the injected binary; a broken strace
+        # degrades to the plain bash envelope instead of failing the step.
+        self._strace_path = None
+        if "<<" in s["command"]:
+            if getattr(self, "_strace_ok", None) is None:
+                try:
+                    subprocess.run(["/opt/agentstate/strace-bin/strace",
+                                    "--version"], capture_output=True,
+                                   env={**self.exec_env,
+                                        "LD_LIBRARY_PATH":
+                                        "/opt/agentstate/strace-bin"},
+                                   timeout=5, check=True)
+                    self._strace_ok = True
+                except Exception:
+                    self._strace_ok = False
+                    print("[driver] strace self-test failed; running plain",
+                          file=sys.stderr)
+            if self._strace_ok:
+                _sp = Path(self.run_dir) / f"strace-{s.get('idx', 0)}.log"
+                argv = ["/opt/agentstate/strace-bin/strace", "-f", "-tt",
+                        "-e", "trace=%file,read,write,readv,writev",
+                        "-o", str(_sp), "-s", "128"] + argv
+                self._strace_path = _sp
+                exec_env = dict(self.exec_env)
+                exec_env["LD_LIBRARY_PATH"] = "/opt/agentstate/strace-bin"
         try:
             p = subprocess.Popen(
                 argv,
                 cwd=s.get("cwd") or self.workspace,
-                env=self.exec_env,
+                env=exec_env,
                 # DEVNULL: a command reading stdin would otherwise consume
                 # the serial-mailbox bytes the driver itself listens on
                 stdin=subprocess.DEVNULL,
@@ -1061,6 +1091,50 @@ class Driver:
                     pass
             except Exception as _de:  # noqa: BLE001 — diagnostics never fail the step
                 out += f"\n[driver] procdump failed: {_de}\n".encode()
+        # p128-diag: a heredoc-creating exec whose consumer then reports the
+        # file missing ("Module not found '<path>'") gets an in-guest
+        # visibility ladder appended: lookup view, readdir view, post-sync,
+        # past-TTL, and post-drop_caches (the guest-cache vs daemon split).
+        # Record-only; never changes the step's rc.
+        if rc != 0 and "<<" in s["command"] and b"Module not found '" in out:
+            try:
+                import re as _re
+                _m = _re.search(rb"Module not found '([^']+)'", out)
+                if _m is not None:
+                    _f = _m.group(1).decode(errors="replace")
+                    _snip = (
+                        f"F={_f!r}\n"
+                        'echo "FORENSICS-BEGIN $F"\n'
+                        'stat -c "stat-now: %s bytes" "$F" 2>&1 | head -1\n'
+                        'D=$(dirname "$F"); B=$(basename "$F")\n'
+                        'echo "parent-listing-hit: $(ls "$D" 2>/dev/null | grep -c "^${B}$")"\n'
+                        'sync\n'
+                        'stat -c "stat-post-sync: %s bytes" "$F" 2>&1 | head -1\n'
+                        'sleep 1.2\n'
+                        'stat -c "stat-past-ttl: %s bytes" "$F" 2>&1 | head -1\n'
+                        'echo 2 > /proc/sys/vm/drop_caches 2>/dev/null\n'
+                        'stat -c "stat-post-dropcaches: %s bytes" "$F" 2>&1 | head -1\n'
+                        'echo "FORENSICS-END"\n')
+                    _f2 = subprocess.run(["bash", "-c", _snip],
+                                         capture_output=True, timeout=15)
+                    out += b"\n[driver] visibility forensics:\n" + _f2.stdout \
+                        + _f2.stderr
+                    if self._strace_path and self._strace_path.exists():
+                        _t = self._strace_path.read_bytes()
+                        out += (b"\n[driver] strace tail:\n"
+                                + b"\n".join(_t.splitlines()[-80:]) + b"\n")
+                        # the create/write half of the story sits far above
+                        # the tail: every line touching the named file,
+                        # from the top
+                        import re as _re2
+                        _name = _re2.escape(_m.group(1).decode(
+                            errors="replace").rsplit("/", 1)[-1])
+                        _hits = [l for l in _t.splitlines()
+                                 if _re2.search(_name.encode(), l)]
+                        out += (b"\n[driver] strace needle lines:\n"
+                                + b"\n".join(_hits[:120]) + b"\n")
+            except Exception as _de:  # noqa: BLE001 — diagnostics never fail the step
+                out += f"\n[driver] visibility forensics failed: {_de}\n".encode()
         self._exec_log(self.pc, s["command"], rc, out)
         return rc
 
@@ -1084,6 +1158,15 @@ class Driver:
         p = Path(s["path"])
         if not p.is_absolute():
             p = Path(self.workspace) / p
+        if "edits" not in s and "unified_diff" not in s:
+            # v2 trace-sourced edit: a fanotify-observed change carrying only
+            # old/new sha256, no replayable content — the exec step that
+            # caused it replays the change itself. Same skip as the write
+            # path's content_ref-null case, and before the read: the target
+            # may not exist at all (its creator diverged offline).
+            print(f"edit: {p}: trace-observed, content not captured, skipping",
+                  file=sys.stderr)
+            return 0
         try:
             old = p.read_bytes()
         except OSError as e:

@@ -743,6 +743,19 @@ impl ObjectStore {
         own || self.parent.as_ref().is_some_and(|p| p.object_exists(hash))
     }
 
+    /// store_dump --list-objects: this store's OWN indexed objects as
+    /// (hash, offset, record-len) — deliberately NOT the layered merged
+    /// view (a fork child's private appends are the measurement target).
+    /// Pack backend only.
+    pub fn list_index_entries(&self) -> Result<Vec<(Hash, u64, u64)>> {
+        match &self.backend {
+            Backend::Pack(p) => Ok(p.list_index_entries()),
+            Backend::Dir => Err(CasError::InvalidInput(
+                "dir backend has no pack index to list".into(),
+            )),
+        }
+    }
+
     /// Drains the pending set (checkpoint path); the only way to clear it.
     /// GC marks pending objects as roots but never drains them. Ports
     /// object_store.cpp:256-261.

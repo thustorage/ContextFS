@@ -33,6 +33,8 @@ fn usage() -> ! {
          \x20 --root <hex>     committed root hash to read directly (overrides --branch)\n\
          \x20 --list           print every tree entry (default when no action is given)\n\
          \x20 --stat <path>    print a single path's entry\n\
+         \x20 --list-objects   print every indexed object of this store's OWN pack\n\
+         \x20                  (never the layered parent): hash<TAB>tag<TAB>record_len\n\
          \x20 --orphans        list objects unreachable from ALL refs (mark-walk\n\
          \x20                  from every ref head, same semantics as compaction)\n\
          \n\
@@ -52,6 +54,37 @@ fn kind_name(kind: EntryKind) -> &'static str {
         EntryKind::Fifo => "fifo",
         EntryKind::Socket => "socket",
     }
+}
+
+/// --list-objects: every indexed object of this store's own pack as
+/// hash<TAB>tag<TAB>record_len. The tag is read out of each record's frame
+/// in data.pack (AVD1 | payload_len u32 | tag_len u8 | tag | body | crc).
+fn list_objects(store: &ObjectStore, root: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+
+    let entries = store.list_index_entries().map_err(|e| e.to_string())?;
+    let pack = std::fs::File::open(root.join("data.pack"))
+        .map_err(|e| format!("open data.pack: {e}"))?;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for (h, off, rlen) in &entries {
+        let mut head = [0u8; 9];
+        pack.read_at(&mut head, *off)
+            .map_err(|e| format!("read record header at {off}: {e}"))?;
+        if &head[..4] != b"AVD1" {
+            return Err(format!("record at {off}: bad frame magic"));
+        }
+        let tag_len = head[8] as usize;
+        let mut tag = vec![0u8; tag_len];
+        pack.read_at(&mut tag, off + 9)
+            .map_err(|e| format!("read record tag at {off}: {e}"))?;
+        let tag = String::from_utf8_lossy(&tag);
+        writeln!(out, "{}\t{}\t{}", hash_to_hex(h), tag, rlen)
+            .map_err(|e| format!("write: {e}"))?;
+    }
+    out.flush().map_err(|e| format!("flush: {e}"))?;
+    Ok(())
 }
 
 /// Rebuild the full path → entry map of the committed tree at `root`
@@ -179,6 +212,7 @@ fn main() -> ExitCode {
     let mut list = false;
     let mut stat_path: Option<String> = None;
     let mut want_orphans = false;
+    let mut want_objects = false;
     let mut root_hex: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -188,6 +222,7 @@ fn main() -> ExitCode {
             "--list" => list = true,
             "--stat" => stat_path = Some(args.next().unwrap_or_else(|| usage())),
             "--orphans" => want_orphans = true,
+            "--list-objects" => want_objects = true,
             // Direct root-hash inspection (a checkpoint's committed root,
             // e.g.) — no ref needed.
             "--root" => root_hex = Some(args.next().unwrap_or_else(|| usage())),
@@ -197,7 +232,7 @@ fn main() -> ExitCode {
     }
     let store_root = store_root.unwrap_or_else(|| usage());
     // No action flag defaults to --list (the tree is the primary view).
-    if !list && stat_path.is_none() && !want_orphans {
+    if !list && stat_path.is_none() && !want_orphans && !want_objects {
         list = true;
     }
 
@@ -211,6 +246,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if want_objects {
+        return match list_objects(&store, Path::new(&store_root)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("store_dump: --list-objects '{}': {e}", store_root);
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if list || stat_path.is_some() {
         let root = match &root_hex {

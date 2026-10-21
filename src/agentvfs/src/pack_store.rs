@@ -2117,6 +2117,15 @@ impl PackStore {
         self.read.read().ok()?.index.get(hash)
     }
 
+    /// store_dump --list-objects: every (hash, offset, record-len) the
+    /// index holds. Offline inspection only; never on a hot path.
+    pub fn list_index_entries(&self) -> Vec<(Hash, u64, u64)> {
+        match self.read.read() {
+            Ok(r) => r.index.collect_entries(),
+            Err(e) => e.into_inner().index.collect_entries(),
+        }
+    }
+
     /// p112: a dup of this store's data.pack read fd (the layered child
     /// GC's parent read-through; same try_clone shape as compact's own).
     pub(crate) fn read_fd_dup(&self) -> Result<std::fs::File> {
@@ -3466,6 +3475,25 @@ impl TieredIndex {
 
     pub(crate) fn contains(&self, hash: &Hash) -> bool {
         self.get(hash).is_some()
+    }
+
+    /// Every (hash, offset, record-len) the index holds: the delta map plus
+    /// a walk of the sorted base table. Offline inspection only (store_dump
+    /// --list-objects); never on a hot path.
+    fn collect_entries(&self) -> Vec<(Hash, u64, u64)> {
+        let mut out: Vec<(Hash, u64, u64)> = Vec::new();
+        if let Ok(base) = self.base.read() {
+            let mut i = 0;
+            while let Some(h) = base.hash_at(i) {
+                let e = base.entry_at(i);
+                out.push((h, e.offset, e.record_len));
+                i += 1;
+            }
+        }
+        if let Ok(delta) = self.delta.read() {
+            out.extend(delta.iter().map(|(h, e)| (*h, e.offset, e.record_len)));
+        }
+        out
     }
 
     /// The writer's append-side insert (delta only; the write lock wraps

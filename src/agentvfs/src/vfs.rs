@@ -2303,6 +2303,31 @@ pub(crate) fn p124_debug() -> bool {
     *G.get_or_init(|| std::env::var("AGENTVFS_P124DEBUG").as_deref() == Ok("1"))
 }
 
+/// p128 wire-debug gate (`AGENTVFS_P128DEBUG=<needle>`): tagged
+/// `[P128DEBUG]` logging of create/unlink outcomes for names containing
+/// <needle> (empty string means the default needle "apitest"), for the
+/// heredoc-visibility dig (scripts/spike/p128-heredoc-visibility.sh).
+/// Off when unset; one OnceLock read per create/unlink.
+pub(crate) fn p128_debug_needle() -> Option<&'static [u8]> {
+    static G: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    G.get_or_init(|| {
+        std::env::var("AGENTVFS_P128DEBUG").ok().map(|v| {
+            if v.is_empty() { b"apitest".to_vec() } else { v.into_bytes() }
+        })
+    })
+    .as_deref()
+}
+
+/// The needle match helper for p128: substring test over a raw name.
+pub(crate) fn p128_matches(name: &[u8]) -> bool {
+    match p128_debug_needle() {
+        Some(n) if !n.is_empty() => {
+            name.windows(n.len()).any(|w| w == n)
+        }
+        _ => false,
+    }
+}
+
 fn notify_push_to(
     sink: Option<Arc<dyn crate::notify::NotifySink>>,
     batch: crate::notify::NotifyBatch,
@@ -8987,6 +9012,14 @@ impl FileSystem for AgentVfs {
         self.maybe_drop_scratch(node.id);
         // p120: parent-dir attr refresh after the unlink landed.
         self.notify_attr_update(parent);
+        if p128_matches(name_b) {
+            warn!(
+                "[P128DEBUG] unlink parent={} name={} -> ok path={}",
+                parent,
+                String::from_utf8_lossy(name_b),
+                String::from_utf8_lossy(&path)
+            );
+        }
         Ok(())
     }
 
@@ -9568,6 +9601,17 @@ impl FileSystem for AgentVfs {
         } else {
             OpenOptions::empty()
         };
+        if p128_matches(name_b) {
+            warn!(
+                "[P128DEBUG] create parent={} name={} -> nodeid={} gen={} fresh={} path={}",
+                parent,
+                String::from_utf8_lossy(name_b),
+                node.id,
+                node.generation,
+                fresh,
+                String::from_utf8_lossy(&path)
+            );
+        }
         Ok((entry_reply, Some(hid), opts, None))
     }
 

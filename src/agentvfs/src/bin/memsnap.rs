@@ -193,11 +193,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use agentvfs::hash::{hex_to_hash_strict, Hash, ZERO_HASH};
+use agentvfs::hash::{hash_to_hex, hex_to_hash_strict, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
     adopt_thint_record, decode_manifest, default_hash_threads, export_artifact, export_thint_record,
     extract_tail, fetch_prefix, fetch_snapshot, join_stream, join_stream_light, load_thint,
-    split_stream_with, CurlSource, Manifest, Thint, MMAN_TAG, PAGE_SIZE,
+    split_stream_with, zero_chunk_hash, CurlSource, Manifest, Thint, MMAN_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{
     join_firecracker, parse_guest_mem_maps, parse_guest_mem_maps_va, split_firecracker_incremental,
@@ -227,6 +227,7 @@ fn usage() -> ! {
          \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
          \x20      memsnap export-thint <thint-hex> <store-root> <out-file>\n\
          \x20      memsnap extract-tail <manifest-hex> <store-root> <out-file>\n\
+         \x20      memsnap dump-manifest <manifest-hex> <store-root>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
          \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
@@ -2306,6 +2307,41 @@ fn main() -> ExitCode {
                         .map_err(CasError::Io)
                         .map(|_| println!("EXTRACTED bytes={}", bytes.len()))
                 })
+        }
+        "dump-manifest" if args.len() == 4 => {
+            // Read-only inspection: decode one mman record and print one
+            // `<global-slot>\t<chunk-hash-hex>` line per page slot, with a
+            // `# zero=<hex> fs_root=<hex> branch=<name> blocks=<n>` header.
+            // The recurrence classifier (scripts/spike/mot-recurrence.py)
+            // diffs these dumps across a checkpoint chain.
+            let mhash = match hex_to_hash_strict(&args[2]) {
+                Some(h) => h,
+                None => {
+                    eprintln!("memsnap: invalid manifest hash hex");
+                    return ExitCode::FAILURE;
+                }
+            };
+            MemStore::open(Path::new(&args[3])).and_then(|store| {
+                let body = store.read_record(MMAN_TAG, &mhash)?;
+                let m = decode_manifest(&body)?;
+                println!(
+                    "# zero={} fs_root={} branch={} blocks={}",
+                    hash_to_hex(&zero_chunk_hash()),
+                    hash_to_hex(&m.fs_root),
+                    m.branch,
+                    m.blocks.len()
+                );
+                let stdout = std::io::stdout();
+                let mut out = BufWriter::new(stdout.lock());
+                let mut slot = 0u64;
+                for blk in &m.blocks {
+                    for h in &blk.page_hashes {
+                        writeln!(out, "{slot}\t{}", hash_to_hex(h)).map_err(CasError::Io)?;
+                        slot += 1;
+                    }
+                }
+                out.flush().map_err(CasError::Io)
+            })
         }
         "fetch" if args.len() == 5 || (args.len() == 7 && args[5] == "--proxy") => {
             let mhash = match hex_to_hash_strict(&args[2]) {

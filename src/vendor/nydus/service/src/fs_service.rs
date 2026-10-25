@@ -569,6 +569,11 @@ pub fn agentvfs_api_tree_delta(
 /// committed tree `root` (git `reset --hard` semantics). `include_delta`
 /// also returns the tree_delta replay ops (pre-swap tree → target,
 /// computed in memory) — the block arm's in-place live rollback manifest.
+/// `include_rb_pack` (default on; meaningless without `include_delta`)
+/// keeps the delta rollback assembling the rb-pack side-channel; false
+/// skips it — a caller with no pack consumer (the fs harness) pays
+/// neither the assembly nor its reads — while `pack_manifest` honestly
+/// reports false and any stale pack is still withdrawn.
 /// `pack_manifest` reports a v2 rollback pack is served (the op-order
 /// section rides the pack — the adapter skips the serial manifest channel).
 /// `open_rewound` is the Phase 40 open-fd witness: every file with a
@@ -581,11 +586,14 @@ pub fn agentvfs_api_rollback(
     fs: &Arc<dyn FsService>,
     root: &str,
     include_delta: bool,
+    include_rb_pack: bool,
 ) -> nydus_api::ApiResult<String> {
     let root = agentvfs_parse_root(root)?;
     with_agentvfs_root(fs, |vfs| {
         if include_delta {
-            let ops = vfs.rollback_with_delta(&root).map_err(agentvfs_io_error)?;
+            let ops = vfs
+                .rollback_with_delta_opts(&root, include_rb_pack)
+                .map_err(agentvfs_io_error)?;
             Ok(serde_json::json!({
                 "branch": vfs.branch(),
                 "head": agentvfs::hash_to_hex(&root),

@@ -234,9 +234,87 @@ pub enum Stage {
     /// guest-side LRU patch's sizing input. Count-only; per-mount twin
     /// `dax_churn_remaps_for_test`.
     DaxRemap,
+    /// Rollback phase pricing: the delta rollback (`rollback_with_delta`)
+    /// split into per-leg timers, same row shape as the dax.* legs —
+    /// [count, total_ns, max_ns, bytes]. Top-level legs tile the verb's
+    /// wall (a leg's share = its total over the sum of the SIBLING leg
+    /// totals); rb.swap is the exception: it is the swap's TOTAL wall and
+    /// the rb.pre_size/rebuild/dax/orphan rows nest INSIDE it — never sum
+    /// those with rb.swap (the surgical-rebuild read is
+    /// rb.rebuild/rb.swap). One row per phase; the name order below is the
+    /// JSONL snap order (stable), not necessarily the execution order.
+    /// This leg: the Phase 57 ordering guard — `force_land_locked` lands a
+    /// pending block capture under the control hold before the before-map.
+    RbForceLand,
+    /// The pre-swap effective-tree snapshot: `overlay_map` of the
+    /// WorkingTree (`delta_of`'s `before` operand).
+    RbBeforeMap,
+    /// The post-swap effective-tree snapshot: the twin `overlay_map` after
+    /// the rebuild (`delta_of`'s `after` operand).
+    RbAfterMap,
+    /// The swap itself: `swap_rebuild`'s TOTAL wall — tree publish, ref
+    /// advance, handle reset, the works (the precise generation bump is
+    /// outside). TOTAL, not a sibling: the rb.pre_size / rb.rebuild /
+    /// rb.dax / rb.orphan rows below nest INSIDE this wall and must never
+    /// be summed with it; the surgical-rebuild read is rb.rebuild/rb.swap.
+    RbSwap,
+    /// The in-memory op list: `tree_delta::delta_of` between the two maps
+    /// (base-path probes included).
+    RbDeltaOf,
+    /// The rollback pack side-channel: `assemble_rb_pack`. The pack leg's
+    /// bytes slot carries the assembled length (recorded afterwards via
+    /// `stage` + `stage_bytes`).
+    RbPack,
+    /// The p124-ack wait at the rollback site: the applied-ack bound on the
+    /// post-swap INVALIDATE_ALL push (same 250 ms bound + TTL backstop as
+    /// the swap path's `notify.apply_ack_timeout`).
+    RbNotifyAck,
+    /// Count-only gauge: rollbacks for which the caller explicitly disabled
+    /// pack assembly (`include_rb_pack=false`).
+    RbPackSkipped,
+    /// Gauge pairing the verb count with its manifest size: count = delta
+    /// rollbacks taken, bytes = the delta's op count (what the guest
+    /// replays).
+    RbOps,
+    /// The rb.swap sub-legs (below): measured on the DELTA-ROLLBACK path
+    /// only — the plain swap (`swap_tree`: plain rollback, branch_select)
+    /// keeps these rows empty. They nest inside the rb.swap wall; never
+    /// sum them with it. This leg: the pre-swap live-size snapshot (the
+    /// Phase 39 shrink-window probe: `live_ids_matching` + per-node
+    /// mode/size attr reads).
+    RbPreSize,
+    /// The WorkingTree rebuild itself (`rebuild_working_tree_locked` —
+    /// the CAS tree → in-memory pass) and nothing around it: the root
+    /// replant, handle reset, and `write_ref` price outside this row.
+    RbRebuild,
+    /// The Phase 21 DAX scratch re-materialization
+    /// (`dax_rollback_scratches`).
+    RbDax,
+    /// The swap-orphan sweep (`drain_swap_orphans` — the
+    /// deleted-and-draining transition).
+    RbOrphan,
+    /// The no-pack live-Merkle diff: `sparse_delta_live` between the
+    /// pre-swap `merkle_snapshot` (base map + pending delta — the base CAS
+    /// is never read) and the committed target root. Timer; ONLY the fast
+    /// arm of the no-pack rollback records it — the legacy full-map arm and
+    /// every pack_rb=true verb keep this row empty.
+    RbMerkleDiff,
+    /// Count-only gauge: no-pack delta rollbacks whose live-Merkle sparse
+    /// diff SUCCEEDED — the ops came from the sparse maps, not the two
+    /// full `overlay_map` passes. Engagement proof; the per-mount twin is
+    /// `AgentVfs::rb_merkle_used_for_test`. pack_rb=true never attempts
+    /// and never counts.
+    RbMerkleUsed,
+    /// Count-only gauge: no-pack delta rollbacks that FELL BACK to the
+    /// legacy full-overlay arm — `merkle_snapshot` answered None (base not
+    /// authoritative, or rebuilt without a root identity) or the walk
+    /// errored (unsupported delta shape included). The verb result is
+    /// byte-identical either way; this row prices how often the fast arm
+    /// was unavailable. pack_rb=true and knob-opted-out verbs never count.
+    RbMerkleFallback,
 }
 
-const STAGE_NAMES: [&str; 43] = [
+const STAGE_NAMES: [&str; 59] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -280,6 +358,22 @@ const STAGE_NAMES: [&str; 43] = [
     "dax.scratch_map",
     "dax.prefetch_run",
     "dax.remap",
+    "rb.force_land",
+    "rb.before_map",
+    "rb.after_map",
+    "rb.swap",
+    "rb.delta_of",
+    "rb.pack",
+    "rb.notify_ack",
+    "rb.pack_skipped",
+    "rb.ops",
+    "rb.pre_size",
+    "rb.rebuild",
+    "rb.dax",
+    "rb.orphan",
+    "rb.merkle_diff",
+    "rb.merkle_used",
+    "rb.merkle_fallback",
 ];
 
 #[derive(Default)]
@@ -325,7 +419,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 43],
+    stages: [OpEntry; 59],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -338,8 +432,10 @@ impl Census {
         let f = std::fs::File::create(path)?;
         let c = Census {
             // std's Default for arrays stops at 32 elements; Op has 33 and
-            // Stage 43 (p123-sig2 added ReadSiblingStageDivert, p124 the
-            // dax.* leg rows + the ack/gauge rows).
+            // Stage 59 (p123-sig2 added ReadSiblingStageDivert, p124 the
+            // dax.* leg rows + the ack/gauge rows, the rollback split the
+            // rb.* rows, the swap its four sub-legs, the no-pack rollback
+            // its live-Merkle diff/used/fallback rows).
             ops: std::array::from_fn(|_| OpEntry::default()),
             stages: std::array::from_fn(|_| OpEntry::default()),
             mm: Default::default(),
@@ -788,6 +884,125 @@ mod tests {
         assert!(line.contains("\"dax.prefetch_run\":[1,0,0,3145728]"), "{line}");
         assert!(line.contains("\"dax.remap\":[1,0,0,0]"), "{line}");
         assert!(!line.contains("opendir.merged"), "{line}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rb_stage_names_align_with_variants() {
+        // The capacity pattern: the enum cast and the name table are both
+        // sized by hand (std's array Default stops at 32), so pin the rb
+        // block — variant order == name order == JSONL snap order. The
+        // first nine are the verb legs; the last four are the rb.swap
+        // sub-legs and the last three the no-pack live-Merkle rows
+        // (append-only — the older indices never move).
+        assert_eq!(STAGE_NAMES.len(), 59);
+        let rb = [
+            (Stage::RbForceLand, "rb.force_land"),
+            (Stage::RbBeforeMap, "rb.before_map"),
+            (Stage::RbAfterMap, "rb.after_map"),
+            (Stage::RbSwap, "rb.swap"),
+            (Stage::RbDeltaOf, "rb.delta_of"),
+            (Stage::RbPack, "rb.pack"),
+            (Stage::RbNotifyAck, "rb.notify_ack"),
+            (Stage::RbPackSkipped, "rb.pack_skipped"),
+            (Stage::RbOps, "rb.ops"),
+            (Stage::RbPreSize, "rb.pre_size"),
+            (Stage::RbRebuild, "rb.rebuild"),
+            (Stage::RbDax, "rb.dax"),
+            (Stage::RbOrphan, "rb.orphan"),
+            (Stage::RbMerkleDiff, "rb.merkle_diff"),
+            (Stage::RbMerkleUsed, "rb.merkle_used"),
+            (Stage::RbMerkleFallback, "rb.merkle_fallback"),
+        ];
+        for (stage, name) in rb {
+            assert_eq!(STAGE_NAMES[stage as usize], name);
+        }
+        // The appended rows must sit exactly past the old 56-wide table —
+        // the offline join reads the rb ladder positionally.
+        assert_eq!(Stage::RbOrphan as usize, 55);
+        assert_eq!(Stage::RbMerkleDiff as usize, 56);
+        assert_eq!(Stage::RbMerkleUsed as usize, 57);
+        assert_eq!(Stage::RbMerkleFallback as usize, 58);
+    }
+
+    #[test]
+    fn rb_stages_serialize_in_stable_order() {
+        // The rollback phase rows: the nine verb-leg rows plus the four
+        // rb.swap sub-legs serialize under their own names, in STAGE_NAMES
+        // order (the offline join reads the rb ladder positionally). ROW
+        // SEMANTICS: rb.swap is the swap's TOTAL wall; rb.pre_size /
+        // rb.rebuild / rb.dax / rb.orphan nest INSIDE it — the offline
+        // analysis must NOT sum them with rb.swap, it reads the
+        // surgical-rebuild share as rb.rebuild/rb.swap. The pack row's
+        // bytes slot carries the assembled pack length; rb.ops pairs the
+        // verb count with the delta's op count.
+        let dir = std::env::temp_dir().join(format!("census-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t5.jsonl");
+        let c = Census::create(&path, "fs").unwrap();
+        c.record_stage(Stage::RbForceLand, 100, 0);
+        c.record_stage(Stage::RbBeforeMap, 200, 0);
+        c.record_stage(Stage::RbAfterMap, 300, 0);
+        c.record_stage(Stage::RbSwap, 7000, 0);
+        c.record_stage(Stage::RbDeltaOf, 400, 0);
+        c.record_stage(Stage::RbPack, 500, 8192);
+        c.record_stage(Stage::RbNotifyAck, 600, 0);
+        c.record_stage(Stage::RbPackSkipped, 0, 0);
+        c.record_stage(Stage::RbOps, 0, 17);
+        // The rb.swap sub-legs (nested — 90+4500+800+50 < the 7000 wall,
+        // the shape the offline sums must respect).
+        c.record_stage(Stage::RbPreSize, 90, 0);
+        c.record_stage(Stage::RbRebuild, 4500, 0);
+        c.record_stage(Stage::RbDax, 800, 0);
+        c.record_stage(Stage::RbOrphan, 50, 0);
+        // The no-pack live-Merkle rows: the walk's timer + the used /
+        // fallback count-only gauges.
+        c.record_stage(Stage::RbMerkleDiff, 700, 0);
+        c.record_stage(Stage::RbMerkleUsed, 0, 0);
+        c.record_stage(Stage::RbMerkleFallback, 0, 0);
+        let line = c.snapshot_line();
+        assert!(line.contains("\"rb.force_land\":[1,100,100,0]"), "{line}");
+        assert!(line.contains("\"rb.before_map\":[1,200,200,0]"), "{line}");
+        assert!(line.contains("\"rb.after_map\":[1,300,300,0]"), "{line}");
+        assert!(line.contains("\"rb.swap\":[1,7000,7000,0]"), "{line}");
+        assert!(line.contains("\"rb.delta_of\":[1,400,400,0]"), "{line}");
+        assert!(line.contains("\"rb.pack\":[1,500,500,8192]"), "{line}");
+        assert!(line.contains("\"rb.notify_ack\":[1,600,600,0]"), "{line}");
+        assert!(line.contains("\"rb.pack_skipped\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"rb.ops\":[1,0,0,17]"), "{line}");
+        assert!(line.contains("\"rb.pre_size\":[1,90,90,0]"), "{line}");
+        assert!(line.contains("\"rb.rebuild\":[1,4500,4500,0]"), "{line}");
+        assert!(line.contains("\"rb.dax\":[1,800,800,0]"), "{line}");
+        assert!(line.contains("\"rb.orphan\":[1,50,50,0]"), "{line}");
+        assert!(line.contains("\"rb.merkle_diff\":[1,700,700,0]"), "{line}");
+        assert!(line.contains("\"rb.merkle_used\":[1,0,0,0]"), "{line}");
+        assert!(line.contains("\"rb.merkle_fallback\":[1,0,0,0]"), "{line}");
+        // Stable order: the rb.* keys appear in STAGE_NAMES order inside
+        // the snap line (the `":` suffix keeps "rb.pack" from matching
+        // inside "rb.pack_skipped").
+        let mut last = 0;
+        for name in [
+            "rb.force_land",
+            "rb.before_map",
+            "rb.after_map",
+            "rb.swap",
+            "rb.delta_of",
+            "rb.pack",
+            "rb.notify_ack",
+            "rb.pack_skipped",
+            "rb.ops",
+            "rb.pre_size",
+            "rb.rebuild",
+            "rb.dax",
+            "rb.orphan",
+            "rb.merkle_diff",
+            "rb.merkle_used",
+            "rb.merkle_fallback",
+        ] {
+            let at = line.find(&format!("\"{name}\":")).unwrap();
+            assert!(at > last, "{line}");
+            last = at;
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

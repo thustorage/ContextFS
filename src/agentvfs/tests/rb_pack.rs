@@ -763,3 +763,135 @@ fn rb_pack_replaced_across_rollbacks() {
     assert_ne!(data1, data2, "the pack follows the current delta");
     assert_eq!(read_pack_via_trait(&fs, 4096).unwrap(), data2);
 }
+
+/// The skip fast path (`rollback_with_delta_opts`, pack=false): the
+/// rollback behaves exactly as the packing one — same ops, same post
+/// state, and the Phase 40 open-fd witness still rides the swap — but NO
+/// pack is assembled: the snapshot stays None, `rb_pack_present` reports
+/// false, and every serving surface of the reserved name resolves ENOENT.
+#[test]
+fn rb_pack_skip_swaps_ops_and_witness_without_pack() {
+    let (_t, fs) = mount();
+    let c = ctx();
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/log.txt", b"seed\ngrown\n").unwrap();
+    fs.commit().unwrap();
+    // Kept-open WRITABLE handles across the swap: one on the rewound file
+    // (in the delta), one on the unchanged file (not in the delta).
+    let e = lp(&fs, "/log.txt").unwrap();
+    let (hw, _, _) = fs.open(&c, e.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let hw = hw.unwrap();
+    let k = lp(&fs, "/keep.txt").unwrap();
+    let (hk, _, _) = fs.open(&c, k.inode, libc::O_WRONLY as u32, 0).unwrap();
+    let hk = hk.unwrap();
+
+    // -- the swap and the delta are the packing path's --------------------
+    let ops = fs.rollback_with_delta_opts(&r1, false).unwrap();
+    let sig: Vec<(&str, &str)> = ops
+        .iter()
+        .map(|o| match o {
+            agentvfs::tree_delta::DeltaOp::File { path, .. } => ("file", path.as_str()),
+            agentvfs::tree_delta::DeltaOp::Delete { path } => ("delete", path.as_str()),
+            agentvfs::tree_delta::DeltaOp::Mkdir { path, .. } => ("mkdir", path.as_str()),
+            agentvfs::tree_delta::DeltaOp::Symlink { path, .. } => ("symlink", path.as_str()),
+        })
+        .collect();
+    assert_eq!(sig, vec![("file", "/log.txt")], "the skip still deltas");
+    assert_eq!(read_file(&fs, "/log.txt").unwrap(), b"seed\n");
+
+    // -- the witness is computed on the skip too --------------------------
+    let witness = fs.open_rewound();
+    assert_eq!(witness.len(), 2, "witness unaffected by the skip: {witness:?}");
+    assert_eq!(witness[0].path, "/keep.txt");
+    assert_eq!(witness[0].fds, vec![hk]);
+    assert!(!witness[0].rewound, "unchanged file: not in the delta");
+    assert_eq!(witness[1].path, "/log.txt");
+    assert_eq!(witness[1].fds, vec![hw]);
+    assert!(witness[1].rewound, "rewound file: in the delta");
+    fs.release(&c, e.inode, 0, hw, false, false, None).unwrap();
+    fs.release(&c, k.inode, 0, hk, false, false, None).unwrap();
+
+    // -- no pack: buffer absent, flag false, serving ENOENT ---------------
+    assert!(fs.rb_pack_snapshot_for_test().is_none(), "skip assembles no pack");
+    assert!(!fs.rb_pack_present(), "pack_manifest reports false");
+    let name = pack_name();
+    assert_eq!(
+        fs.lookup(&c, ROOT_ID, &name).unwrap_err().raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    assert_eq!(
+        fs.getattr(&c, RB_PACK_INO, None).unwrap_err().raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    assert_eq!(
+        fs.open(&c, RB_PACK_INO, libc::O_RDONLY as u32, 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+}
+
+/// A normal (packing) rollback followed by a skip: the skip withdraws the
+/// stale pack — an older manifest's bytes must never survive a newer
+/// skip-rolled delta at the reserved name.
+#[test]
+fn rb_pack_normal_then_skip_withdraws_stale_pack() {
+    let (_t, fs) = mount();
+    let c = ctx();
+    write_file(&fs, "/a.txt", b"a1\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/a.txt", b"a2\n").unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    let (_gen1, data1) = fs.rb_pack_snapshot_for_test().expect("packing path assembles");
+    assert!(fs.rb_pack_present());
+    assert_eq!(read_pack_via_trait(&fs, 4096).unwrap(), data1);
+    // The skip replaces the live pack with NOTHING.
+    write_file(&fs, "/a.txt", b"a3\n").unwrap();
+    let ops = fs.rollback_with_delta_opts(&r1, false).unwrap();
+    assert_eq!(ops.len(), 1, "the delta still applies: {ops:?}");
+    assert_eq!(read_file(&fs, "/a.txt").unwrap(), b"a1\n");
+    assert!(
+        fs.rb_pack_snapshot_for_test().is_none(),
+        "the skip withdrew the stale pack"
+    );
+    assert!(!fs.rb_pack_present());
+    assert_eq!(
+        fs.lookup(&c, ROOT_ID, &pack_name()).unwrap_err().raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    assert_eq!(
+        fs.open(&c, RB_PACK_INO, libc::O_RDONLY as u32, 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+}
+
+/// A skip followed by a normal rollback: the packing behavior resumes —
+/// the pack reassembles (generation restarting from the absent live pack,
+/// the same counter the withdrawal path uses) and serves the new delta.
+#[test]
+fn rb_pack_skip_then_normal_reassembles() {
+    let (_t, fs) = mount();
+    write_file(&fs, "/a.txt", b"a1\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    // Skip first: the swap lands, nothing serves at the reserved name.
+    write_file(&fs, "/a.txt", b"a2\n").unwrap();
+    let ops = fs.rollback_with_delta_opts(&r1, false).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert!(fs.rb_pack_snapshot_for_test().is_none());
+    // Normal again: the pack reassembles and serves the fresh delta.
+    write_file(&fs, "/a.txt", b"a3\n").unwrap();
+    fs.rollback_with_delta(&r1).unwrap();
+    let (gen, data) = fs
+        .rb_pack_snapshot_for_test()
+        .expect("the packing behavior resumes after a skip");
+    assert_eq!(gen, 1, "the generation tracks the live (withdrawn) pack");
+    let (pack_ops, entries) = parse_pack(&data).expect("pack parses");
+    assert_eq!(pack_ops, vec![(0u8, b"a.txt".to_vec())]);
+    assert_eq!(entries.get(&b"a.txt".to_vec()).unwrap().content, b"a1\n");
+    assert_eq!(read_pack_via_trait(&fs, 4096).unwrap(), data);
+    assert!(fs.rb_pack_present());
+}

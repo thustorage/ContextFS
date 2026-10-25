@@ -2826,14 +2826,15 @@ class FcAgentvfsAdapter:
         block arm: pause, tail pre-capture, swap, resume, then the driver
         replays the delta pack through its own overlay. CAS rollback
         carries include_delta (the verb computes the replay manifest in
-        memory AND assembles the rollback pack: every changed file's
-        content in one synthetic side-plane file the guest reads as a
-        single streamed read). Probe fds and the driver's process state
-        ride through (the Gate-5 envelope the probe code was written
-        for). The timing endpoint is the driver's RBAPPLIED marker on the
-        block arm, the GO write on the fs arm. The verb's open-fd witness
-        (Phase 40) rides the returned record — open_rewound/
-        open_rewound_n in verbs-detail.jsonl."""
+        memory AND — block arm only, include_rb_pack — assembles the
+        rollback pack: every changed file's content in one synthetic
+        side-plane file the guest reads as a single streamed read; the fs
+        arm has no pack consumer, so it skips the assembly). Probe fds and
+        the driver's process state ride through (the Gate-5 envelope the
+        probe code was written for). The timing endpoint is the driver's
+        RBAPPLIED marker on the block arm, the GO write on the fs arm. The
+        verb's open-fd witness (Phase 40) rides the returned record —
+        open_rewound/open_rewound_n in verbs-detail.jsonl."""
         seq = extra["seq"]
         forced = None   # p57: the force-land fields, merged into the record
         if self._block() and self.pending_land:
@@ -2916,7 +2917,12 @@ class FcAgentvfsAdapter:
             tail_harvest = rep.get("harvest")
             tail_us = (time.perf_counter() - t0) * 1e6
         rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
-                                  {"root": root, "include_delta": True}) or "{}")
+                                  {"root": root, "include_delta": True,
+                                   # the fs arm has no rb-pack consumer (the
+                                   # drained swap IS the apply) — skip the
+                                   # assembly; the block arm's guest applies
+                                   # from the pack, unchanged.
+                                   "include_rb_pack": self._block()}) or "{}")
         ops = (rep.get("delta") or {}).get("ops")
         # Phase 40: the verb's open-fd witness — every file with a WRITABLE
         # handle riding the swap (path, daemon fds, rewound flag) — the

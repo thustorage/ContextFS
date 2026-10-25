@@ -138,8 +138,10 @@ pub enum ApiRequest {
     /// watermark; the checkpoint's root exists only now).
     AgentVfsBlockLand,
     /// Roll back the mounted AgentVfs layer to a committed root hash (hex);
-    /// the bool asks for the tree_delta replay ops in the response.
-    AgentVfsRollback(String, bool),
+    /// the first bool asks for the tree_delta replay ops in the response,
+    /// the second (default on) whether the delta rollback assembles the
+    /// rb-pack side-channel (false = skip; meaningless without the first).
+    AgentVfsRollback(String, bool, bool),
     /// Create an AgentVfs branch `(name, optional from-root hex)`.
     AgentVfsBranchCreate(String, Option<String>),
     /// Select the mounted AgentVfs branch by name.

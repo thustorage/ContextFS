@@ -65,6 +65,11 @@ pub struct Entry {
 
 struct Inner {
     base: Option<Arc<BTreeMap<Vec<u8>, Entry>>>,
+    /// The explicit CAS root this base was rebuilt from, if any. Set only by
+    /// the rebuild publishes (set_base_with_reuse / set_base_locked_with_reuse);
+    /// set_base/fold_into_base republishes carry no root identity and clear it.
+    /// Serialize never touches it — `merkle_snapshot` gates on it.
+    base_root: Option<Hash>,
     delta: BTreeMap<Vec<u8>, Entry>,
     /// Paths known to remain present in source_root but not necessarily in
     /// base. Markers are folded away once their entries become base content.
@@ -201,6 +206,21 @@ fn child_vpath_bytes(dir: &[u8], name: &[u8]) -> Vec<u8> {
     p
 }
 
+/// The rebuild build-closure's output: the base entries plus the optional
+/// reborn reuse cache (None when any tree body was not v2).
+pub(crate) type RebuiltBase = (
+    BTreeMap<Vec<u8>, Entry>,
+    Option<BTreeMap<Vec<u8>, Hash>>,
+);
+
+/// `merkle_snapshot`'s payload: the base's CAS root, the shared base map and
+/// a private copy of the pending delta.
+pub(crate) type MerkleSnapshot = (
+    Hash,
+    Arc<BTreeMap<Vec<u8>, Entry>>,
+    BTreeMap<Vec<u8>, Entry>,
+);
+
 pub struct WorkingTree {
     inner: Mutex<Inner>,
 }
@@ -210,6 +230,7 @@ impl WorkingTree {
         Self {
             inner: Mutex::new(Inner {
                 base: None,
+                base_root: None,
                 delta: BTreeMap::new(),
                 source_origin_paths: BTreeSet::new(),
                 base_authoritative: false,
@@ -843,6 +864,15 @@ impl WorkingTree {
             .unwrap_or_default()
     }
 
+    /// Tests: a copy of the whole reuse cache (None = not installed) —
+    /// the rebuild-parity tests compare the reborn map against the full
+    /// serializer's key for key and hash for hash.
+    #[cfg(test)]
+    pub(crate) fn reuse_cache_map(&self) -> Option<BTreeMap<Vec<u8>, Hash>> {
+        let inner = self.lock();
+        inner.last_dir_hashes.as_deref().cloned()
+    }
+
     /// Direct-children variant of `for_each_including_deleted` (Phase 7.5):
     /// both maps are range-seeked to `dir`'s subtree prefix instead of being
     /// scanned whole — O(subtree), not O(tree) — and `f` fires only for
@@ -943,14 +973,90 @@ impl WorkingTree {
         Ok(())
     }
 
+    /// Rebuild-only publish: `set_base` plus the dir→hash map installed as
+    /// the reuse cache in the SAME lock hold. The caller must have read the
+    /// hashes from exactly the tree `map` was built from (`build_base_map`'s
+    /// DFS) — the cache claims base content equality, so any other pairing
+    /// would let a clean dir reuse a hash for content it does not carry.
+    /// `dir_hashes = None` degrades to a cache-off rebuild publish (v1 trees
+    /// keep the cache-off first commit); `root` records the base's origin in
+    /// either case (`merkle_snapshot`'s identity half).
+    pub(crate) fn set_base_with_reuse(
+        &self,
+        root: &Hash,
+        map: BTreeMap<Vec<u8>, Entry>,
+        dir_hashes: Option<BTreeMap<Vec<u8>, Hash>>,
+    ) {
+        let mut inner = self.lock();
+        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(Arc::new));
+    }
+
+    /// The locked counterpart: `build` produces the (entries, dir_hashes)
+    /// pair under the tree lock (the rollback contract — a racing mutation
+    /// blocks instead of being discarded) and both publish atomically, with
+    /// `root` recorded as the base's origin.
+    pub(crate) fn set_base_locked_with_reuse<E>(
+        &self,
+        root: &Hash,
+        build: impl FnOnce() -> std::result::Result<RebuiltBase, E>,
+    ) -> std::result::Result<(), E> {
+        let mut inner = self.lock();
+        let (map, dir_hashes) = build()?;
+        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(Arc::new));
+        Ok(())
+    }
+
     fn publish_base_locked(inner: &mut Inner, map: BTreeMap<Vec<u8>, Entry>) {
+        Self::publish_base_with_reuse_locked(inner, None, map, None);
+    }
+
+    /// The shared publish tail. A `None` root is the historical base swap:
+    /// no origin identity, cache invalidated (only a serialize may mint one).
+    /// The rebuild's `Some(root)` rides the same clears — delta, source
+    /// markers, authority flip, dirty set — so the reborn cache and the root
+    /// identity sit on exactly the post-`set_base` state, and the next
+    /// mutation marks dirty again (mark_dirty_locked's `is_some()` gate).
+    fn publish_base_with_reuse_locked(
+        inner: &mut Inner,
+        root: Option<Hash>,
+        map: BTreeMap<Vec<u8>, Entry>,
+        reuse: Option<Arc<BTreeMap<Vec<u8>, Hash>>>,
+    ) {
         inner.base = Some(Arc::new(map));
+        inner.base_root = root;
         inner.delta.clear();
         inner.source_origin_paths.clear();
         inner.base_authoritative = true;
         // p111: the base swap invalidates the incremental commit's reuse.
-        inner.last_dir_hashes = None;
+        inner.last_dir_hashes = reuse;
         inner.dirty_dirs.clear();
+    }
+
+    /// Live-tree Merkle prep: one lock hold yields the rebuilt base's root,
+    /// the shared base map (Arc clone) and a private copy of the pending
+    /// delta (tombstones and session entries included — the caller merges).
+    /// None unless the base is authoritative AND was published from an
+    /// explicit CAS root: set_base/fold_into_base republications and an
+    /// in-progress source walk have no root identity to answer for. The
+    /// snapshot is read-only state for the caller; serialize/commit never
+    /// move the root. Production caller: the no-pack rollback's live-Merkle
+    /// fast path (`AgentVfs::rollback_with_delta_opts`, pack_rb=false).
+    pub(crate) fn merkle_snapshot(&self) -> Option<MerkleSnapshot> {
+        let inner = self.lock();
+        if !inner.base_authoritative {
+            return None;
+        }
+        let root = inner.base_root?;
+        let base = inner.base.as_ref()?.clone();
+        Some((root, base, inner.delta.clone()))
+    }
+
+    /// Tests: the raw base-origin root (merkle_snapshot folds the authority
+    /// gate into None; this distinguishes the two gates).
+    #[cfg(test)]
+    pub(crate) fn base_root_for_test(&self) -> Option<Hash> {
+        let inner = self.lock();
+        inner.base_root
     }
 
     /// Folds delta into the base and publishes the result as the new
@@ -979,6 +1085,8 @@ impl WorkingTree {
         // p111: fold republishes the base — no reuse across it.
         inner.last_dir_hashes = None;
         inner.dirty_dirs.clear();
+        // The folded base is delta-born, not a rebuild product: no root.
+        inner.base_root = None;
     }
 
     /// A source walk makes base misses unsafe until the walk completes and
@@ -1028,6 +1136,7 @@ impl Clone for WorkingTree {
         Self {
             inner: Mutex::new(Inner {
                 base: inner.base.clone(),
+                base_root: inner.base_root,
                 delta: inner.delta.clone(),
                 source_origin_paths: inner.source_origin_paths.clone(),
                 base_authoritative: inner.base_authoritative,
@@ -1515,6 +1624,27 @@ mod tests {
             self.0 = x;
             x
         }
+    }
+
+    // Live-tree Merkle prep: base_root exists only for rebuild publications.
+    // new(), set_base and fold_into_base all leave it None, so
+    // merkle_snapshot answers None even though the base is authoritative.
+    #[test]
+    fn base_root_is_none_without_a_rebuild_publication() {
+        let wt = WorkingTree::new();
+        assert_eq!(wt.base_root_for_test(), None);
+        assert_eq!(wt.merkle_snapshot(), None);
+
+        let mut base = BTreeMap::new();
+        base.insert(b"/d".to_vec(), tree_entry());
+        wt.set_base(base);
+        assert_eq!(wt.base_root_for_test(), None);
+        assert_eq!(wt.merkle_snapshot(), None, "authoritative but rootless");
+
+        wt.upsert(b"/d/f", blob_entry());
+        wt.fold_into_base();
+        assert_eq!(wt.base_root_for_test(), None);
+        assert_eq!(wt.merkle_snapshot(), None, "fold clears the root identity");
     }
 }
 

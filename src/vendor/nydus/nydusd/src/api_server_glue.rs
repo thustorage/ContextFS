@@ -82,8 +82,8 @@ impl ApiServer {
             ApiRequest::AgentVfsCheckpoint => self.agentvfs_checkpoint(),
             ApiRequest::AgentVfsBlockCapture => self.agentvfs_block_capture(),
             ApiRequest::AgentVfsBlockLand => self.agentvfs_block_land(),
-            ApiRequest::AgentVfsRollback(root, include_delta) => {
-                self.agentvfs_rollback(&root, include_delta)
+            ApiRequest::AgentVfsRollback(root, include_delta, include_rb_pack) => {
+                self.agentvfs_rollback(&root, include_delta, include_rb_pack)
             }
             ApiRequest::AgentVfsBranchCreate(name, from) => {
                 self.agentvfs_branch_create(&name, from.as_deref())
@@ -400,9 +400,15 @@ impl ApiServer {
         agentvfs_api_block_land(&fs).map(ApiResponsePayload::AgentVfsInfo)
     }
 
-    fn agentvfs_rollback(&self, root: &str, include_delta: bool) -> ApiResponse {
+    fn agentvfs_rollback(
+        &self,
+        root: &str,
+        include_delta: bool,
+        include_rb_pack: bool,
+    ) -> ApiResponse {
         let fs = self.get_default_fs_service()?;
-        agentvfs_api_rollback(&fs, root, include_delta).map(ApiResponsePayload::AgentVfsInfo)
+        agentvfs_api_rollback(&fs, root, include_delta, include_rb_pack)
+            .map(ApiResponsePayload::AgentVfsInfo)
     }
 
     fn agentvfs_branch_create(&self, name: &str, from: Option<&str>) -> ApiResponse {

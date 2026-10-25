@@ -844,8 +844,10 @@ fn serialize_dirs_encode(
 }
 
 /// Rebuilds a `WorkingTree` from a serialized root tree via explicit-stack
-/// DFS. On success publishes the rebuilt map via `wt.set_base` (authoritative
-/// base, empty delta); on ANY failure returns `Err` with `wt` untouched.
+/// DFS. On success publishes the rebuilt map via `wt.set_base_with_reuse`
+/// (authoritative base, empty delta, and — for an all-v2 tree — the DFS's
+/// dir→hash map reborn as the commit reuse cache); on ANY failure returns
+/// `Err` with `wt` untouched.
 /// Ports `tree_serialize.cpp:160-218`.
 ///
 /// Error mapping (verbatim, matched by `checkpoint.cpp:188`):
@@ -863,10 +865,10 @@ fn serialize_dirs_encode(
 pub fn rebuild_working_tree(root: &Hash, store: &ObjectStore, wt: &WorkingTree) -> Result<()> {
     // Scratch map accumulates every entry (including Deleted tombstones); only
     // published on full success (:166, :216).
-    let scratch = build_base_map(root, store)?;
+    let (scratch, dir_hashes) = build_base_map(root, store)?;
     // Publish only on full success (:216). On any error path above we return
     // without touching `wt`, so a rebuild failure leaves it pristine.
-    wt.set_base(scratch);
+    wt.set_base_with_reuse(root, scratch, dir_hashes);
     Ok(())
 }
 
@@ -880,17 +882,71 @@ pub fn rebuild_working_tree_locked(
     store: &ObjectStore,
     wt: &WorkingTree,
 ) -> Result<()> {
-    wt.set_base_locked(|| build_base_map(root, store))
+    wt.set_base_locked_with_reuse(root, || build_base_map(root, store))
+}
+
+/// One tree object read: the raw body (the v2 reuse gate's magic check reads
+/// it) plus its parsed name-sorted entries.
+pub(crate) type LoadedTree = (Vec<u8>, Vec<(Vec<u8>, Entry)>);
+
+/// One tree object read + parse, with the rebuild's verbatim error mapping:
+/// a pack-backend miss propagates `Missing` directly (its index is the
+/// truth; stat-ing data.pack would misreport "unreadable"), the directory
+/// backend's absence is classified by stat-ing the object path, and a
+/// present-but-unparsable body is `Corrupt`. Returns the raw body alongside
+/// the entries — the rebuild's v2 reuse gate reads the magic off it.
+pub(crate) fn load_tree_entries(store: &ObjectStore, hash: &Hash) -> Result<LoadedTree> {
+    let body = match store.read_tree(hash) {
+        Ok(b) => b,
+        // Pack backend: absence is an index miss, reported directly as
+        // Missing with the verbatim prefix — propagate it (stat-ing
+        // data.pack would misreport it as unreadable).
+        Err(e @ CasError::Missing(_)) => return Err(e),
+        Err(_read_err) => {
+            // tree_serialize.cpp:180-199: distinguish missing (GC
+            // compaction) from unreadable/corrupt by stat-ing the object
+            // path. A present-but-failed read is "unreadable"; a missing
+            // file is "missing"; a stat error is its own diagnostic.
+            let hex = hash_to_hex(hash);
+            let path = store.object_path(hash);
+            return Err(match std::fs::symlink_metadata(&path) {
+                Ok(_meta) => {
+                    // Path exists, but read_tree failed (wrong tag, short
+                    // read, perms, …) → not GC compaction.
+                    CasError::Unreadable(format!("tree object unreadable: {hex}"))
+                }
+                Err(stat_err) if stat_err.kind() == std::io::ErrorKind::NotFound => {
+                    CasError::Missing(format!("tree object missing: {hex}"))
+                }
+                Err(stat_err) => CasError::Unreadable(format!(
+                    "failed to inspect tree object: {hex}: {stat_err}"
+                )),
+            });
+        }
+    };
+    let entries = deserialize_tree_entries(&body).map_err(|_| {
+        let hex = hash_to_hex(hash);
+        CasError::Corrupt(format!("corrupt tree object: {hex}"))
+    })?;
+    Ok((body, entries))
 }
 
 /// The scratch build half of `rebuild_working_tree`: DFS from `root`
 /// accumulating every entry (including Deleted tombstones) into a fresh
 /// base map. Pure store reads; no WorkingTree access.
-fn build_base_map(
-    root: &Hash,
-    store: &ObjectStore,
-) -> Result<std::collections::BTreeMap<Vec<u8>, Entry>> {
+///
+/// The same single DFS also collects dir vpath → tree-object hash for every
+/// directory the descent actually reaches (`"/"` → root included) — the
+/// reborn reuse cache for the next v2 commit. Any tree body without the
+/// `AVT2` magic voids the map (`None`, still walking for the entries): a v1
+/// body re-encodes to different bytes under the v2 serializer, so its hashes
+/// are not serializer-comparable and the next commit must take today's
+/// cache-less full walk. Only descended dirs are recorded — an unreachable
+/// path never becomes a cache key.
+fn build_base_map(root: &Hash, store: &ObjectStore) -> Result<crate::working_tree::RebuiltBase> {
     let mut scratch: std::collections::BTreeMap<Vec<u8>, Entry> = std::collections::BTreeMap::new();
+    let mut dir_hashes: Option<std::collections::BTreeMap<Vec<u8>, Hash>> =
+        Some(std::collections::BTreeMap::new());
 
     struct DirWork {
         hash: Hash,
@@ -902,42 +958,15 @@ fn build_base_map(
     }];
 
     while let Some(work) = stack.pop() {
-        let body = match store.read_tree(&work.hash) {
-            Ok(b) => b,
-            // Pack backend: absence is an index miss, reported directly as
-            // Missing with the verbatim prefix — propagate it (stat-ing
-            // data.pack would misreport it as unreadable).
-            Err(e @ CasError::Missing(_)) => return Err(e),
-            Err(_read_err) => {
-                // tree_serialize.cpp:180-199: distinguish missing (GC
-                // compaction) from unreadable/corrupt by stat-ing the object
-                // path. A present-but-failed read is "unreadable"; a missing
-                // file is "missing"; a stat error is its own diagnostic.
-                let hex = hash_to_hex(&work.hash);
-                let path = store.object_path(&work.hash);
-                return Err(match std::fs::symlink_metadata(&path) {
-                    Ok(_meta) => {
-                        // Path exists, but read_tree failed (wrong tag, short
-                        // read, perms, …) → not GC compaction.
-                        CasError::Unreadable(format!("tree object unreadable: {hex}"))
-                    }
-                    Err(stat_err) if stat_err.kind() == std::io::ErrorKind::NotFound => {
-                        CasError::Missing(format!("tree object missing: {hex}"))
-                    }
-                    Err(stat_err) => CasError::Unreadable(format!(
-                        "failed to inspect tree object: {hex}: {stat_err}"
-                    )),
-                });
-            }
-        };
+        let (body, entries) = load_tree_entries(store, &work.hash)?;
 
-        let entries = match deserialize_tree_entries(&body) {
-            Ok(e) => e,
-            Err(_) => {
-                let hex = hash_to_hex(&work.hash);
-                return Err(CasError::Corrupt(format!("corrupt tree object: {hex}")));
+        if let Some(seen) = dir_hashes.as_mut() {
+            if body.first_chunk::<4>() == Some(b"AVT2") {
+                seen.insert(work.prefix.clone(), work.hash);
+            } else {
+                dir_hashes = None;
             }
-        };
+        }
 
         for (name, entry) in entries {
             // path = (prefix == "/") ? "/" + name : prefix + "/" + name (:208)
@@ -961,7 +990,7 @@ fn build_base_map(
         }
     }
 
-    Ok(scratch)
+    Ok((scratch, dir_hashes))
 }
 
 #[cfg(test)]
@@ -1837,5 +1866,409 @@ mod tests {
             vec![b"/x/y".to_vec()],
             "the non-serializable / and /x candidates prune only their own keys"
         );
+    }
+
+    /// The rebuild's reuse rebirth: the DFS-installed dir→hash map must equal
+    /// the full serializer's cache for the same content, key for key and hash
+    /// for hash — every dir the descent reached (tombstone buckets, empty-dir
+    /// pass-2 buckets included), and only those.
+    #[test]
+    fn rebuild_reinstalls_reuse_cache_matching_full_serializer() {
+        let (_d, s) = tmp();
+        let ah = write_attrs_block(
+            &s,
+            &crate::attrs::AttrsBlock {
+                xattrs: vec![(b"user.k".to_vec(), b"v".to_vec())],
+                device: None,
+                inode_id: None,
+            },
+        )
+        .unwrap();
+        let mut base: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+        base.insert(b"/d".to_vec(), tree_e());
+        base.insert(b"/d/gone".to_vec(), blob(0o100644));
+        let wt = WorkingTree::new();
+        wt.set_base(base);
+        wt.remove(b"/d/gone"); // in base -> tombstone rides the tree
+        wt.upsert(b"/d/deep", tree_e());
+        wt.upsert(b"/d/deep/f", blob2(Some(ah)));
+        wt.upsert(b"/empty", tree_e()); // childless Tree: the pass-2 bucket
+        wt.upsert(b"/top", blob(0o100644));
+
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let full_cache = wt.reuse_cache_map().expect("full walk installs the cache");
+        assert_eq!(
+            full_cache.keys().map(Vec::as_slice).collect::<Vec<_>>(),
+            vec![b"/".as_slice(), b"/d".as_slice(), b"/d/deep".as_slice(), b"/empty".as_slice()]
+        );
+
+        let rebuilt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
+        assert_eq!(
+            rebuilt.reuse_cache_map(),
+            Some(full_cache),
+            "reborn keys/hashes must equal the full serializer's cache"
+        );
+
+        // and the reborn cache carries the no-op commit: same root, 0 writes
+        let mut w2 = Vec::new();
+        let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None).unwrap();
+        assert_eq!(root2, root);
+        assert!(w2.is_empty(), "no-op commit on the reborn cache writes nothing");
+    }
+
+    /// The empty-tree edge: the full walk's own cache never carries "/" (the
+    /// explicit-empty-root tail records no dirs), but the rebuild read a real
+    /// v2 body for the root, so its reborn cache does — and a zero-change
+    /// commit after a rollback to an empty tree reuses that root instead of
+    /// rewriting it.
+    #[test]
+    fn rebuild_empty_root_reborn_cache_reuses_root_on_noop_commit() {
+        let (_d, s) = tmp();
+        let wt = WorkingTree::new();
+        wt.set_base(Default::default());
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        assert!(
+            wt.reuse_cache_map().unwrap().is_empty(),
+            "the full walk's empty-tree edge records no dirs"
+        );
+
+        let rebuilt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
+        assert_eq!(
+            rebuilt.reuse_cache_map().unwrap().get(b"/".as_slice()),
+            Some(&root),
+            "the reborn cache carries / -> root for the empty tree"
+        );
+        let mut w2 = Vec::new();
+        let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None).unwrap();
+        assert_eq!(root2, root);
+        assert!(w2.is_empty());
+    }
+
+    /// The reborn cache under the p111 oracle: after a rebuild (what
+    /// rollback/branch_select pay) the incremental commit must match the
+    /// full-walk oracle — through the swap's re-planted "/" entry, a small
+    /// change, a rename over the authoritative base (tombstone buckets
+    /// survive below the moved-away dir), and the delta-only dir whose
+    /// removal prunes its fresh key via the root candidate.
+    #[test]
+    fn rebuild_reuse_commits_match_full_walk_oracle() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/a", tree_e());
+        src.upsert(b"/a/f", blob(0o100644));
+        src.upsert(b"/a/sub", tree_e());
+        src.upsert(b"/a/sub/g", blob(0o100644));
+        src.upsert(b"/top", blob2(None));
+        let mut w0 = Vec::new();
+        let root0 = serialize_working_tree_v2(&src, &s, &mut w0, None).unwrap();
+
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root0, &s, &wt).unwrap();
+
+        // The swap tail's re-planted "/" entry rides the delta on the new
+        // base; then the small change.
+        wt.upsert(b"/", tree_e());
+        wt.upsert(
+            b"/a/f",
+            Entry {
+                hash: object_hash(b"blob", b"v2"),
+                ..blob(0o100644)
+            },
+        );
+        wt.upsert(b"/a/sub/new", blob(0o100644));
+        wt.upsert(b"/top2", blob(0o100644));
+        let mut w1 = Vec::new();
+        let inc = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let oracle = wt.clone_without_reuse();
+        let mut w2 = Vec::new();
+        let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        assert_eq!(inc, full, "reborn-cache commit diverged from the full walk");
+
+        // Rename a subtree away: the moved dir re-encodes at its new prefix
+        // and the abandoned path survives as a tombstone bucket on both
+        // paths (its entries are base content — removals keep whiteouts).
+        wt.rename_dir(b"/a/sub", b"/moved");
+        let mut w3 = Vec::new();
+        let inc2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let oracle2 = wt.clone_without_reuse();
+        let mut w4 = Vec::new();
+        let full2 = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        assert_eq!(inc2, full2, "rename over the rebuilt base diverged");
+        let keys = wt.reuse_cache_keys();
+        assert!(keys.contains(&b"/moved".to_vec()));
+        assert!(
+            keys.contains(&b"/a/sub".to_vec()),
+            "the abandoned dir keeps its bucket: tombstones below it are content"
+        );
+
+        // A delta-only dir that commits as a candidate (its child-set
+        // marked it) folds into the cache, and its later removal prunes
+        // the key: nothing delta-only remains below it on either path.
+        wt.upsert(b"/fresh", tree_e());
+        wt.upsert(b"/fresh/g", blob(0o100644));
+        let mut w5 = Vec::new();
+        let _root_fresh = serialize_working_tree_v2(&wt, &s, &mut w5, None).unwrap();
+        assert!(wt.reuse_cache_keys().contains(&b"/fresh".to_vec()));
+        wt.remove(b"/fresh/g");
+        wt.remove(b"/fresh"); // delta-only -> erased, no tombstone
+        let mut w6 = Vec::new();
+        let inc4 = serialize_working_tree_v2(&wt, &s, &mut w6, None).unwrap();
+        let oracle4 = wt.clone_without_reuse();
+        let mut w7 = Vec::new();
+        let full4 = serialize_working_tree_v2(&oracle4, &s, &mut w7, None).unwrap();
+        assert_eq!(inc4, full4, "post-prune commit diverged");
+        assert!(
+            !wt.reuse_cache_keys().contains(&b"/fresh".to_vec()),
+            "the vanished delta-only dir must leave the cache"
+        );
+    }
+
+    /// A tree with any non-v2 body (v1 root, or a v2 root over a v1 child)
+    /// rebuilds its entries but installs NO reuse cache — v1 bodies re-encode
+    /// to different bytes under the v2 serializer, so the next commit must
+    /// take today's cache-less full rewrite to v2 (which mints the cache).
+    #[test]
+    fn rebuild_of_v1_bodies_installs_no_reuse() {
+        let (_d, s) = tmp();
+        let child_body = serialize_tree_v1(&[(b"f".to_vec(), blob(0o100644))]);
+        let child = s.write_tree(&child_body).unwrap();
+        let kid = Entry {
+            hash: child,
+            ..tree_e()
+        };
+
+        let v1_root = s.write_tree(&serialize_tree_v1(&[(b"d".to_vec(), kid)])).unwrap();
+        let rebuilt = WorkingTree::new();
+        rebuild_working_tree(&v1_root, &s, &rebuilt).unwrap();
+        assert!(rebuilt.lookup(b"/d/f").is_some(), "entries rebuild read-only fine");
+        assert!(
+            rebuilt.reuse_cache_map().is_none(),
+            "a v1 tree must not install the reuse cache"
+        );
+        // The next commit is the full rewrite to v2 (both dirs), and it
+        // mints the cache for the commits after it.
+        let mut w = Vec::new();
+        let v2_root = serialize_working_tree_v2(&rebuilt, &s, &mut w, None).unwrap();
+        assert_eq!(w.len(), 2, "/ and /d rewritten in v2");
+        assert_ne!(v2_root, v1_root, "v2 encoding differs from the v1 body");
+        assert_eq!(rebuilt.reuse_cache_map().map(|m| m.len()), Some(2));
+
+        // Mixed: a v2 root over a v1 child voids the cache the same way.
+        let mixed_root = s
+            .write_tree(&serialize_tree_v2(&[(b"d".to_vec(), kid)]))
+            .unwrap();
+        let rebuilt2 = WorkingTree::new();
+        rebuild_working_tree(&mixed_root, &s, &rebuilt2).unwrap();
+        assert!(rebuilt2.reuse_cache_map().is_none());
+    }
+
+    // ---- base_root / merkle_snapshot (live-tree Merkle prep) ----
+
+    /// The rebuild publishes the base's origin root atomically with the base
+    /// and the reuse cache. merkle_snapshot hands out that root, the shared
+    /// base Arc and a private delta copy under one lock; later mutations ride
+    /// the delta while the root and the base Arc stand still.
+    #[test]
+    fn rebuild_publishes_base_root_and_merkle_snapshot_tracks_delta() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/a", tree_e());
+        src.upsert(b"/a/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &wt).unwrap();
+        let (snap_root, base, delta) = wt.merkle_snapshot().expect("rebuild sets the root");
+        assert_eq!(snap_root, root);
+        assert_eq!(base.len(), 2); // /a, /a/f
+        assert!(delta.is_empty(), "the rebuild publishes an empty delta");
+
+        wt.upsert(b"/a/g", blob(0o100644));
+        wt.remove(b"/a/f");
+        use std::sync::Arc;
+        let (root2, base2, delta2) = wt.merkle_snapshot().unwrap();
+        assert_eq!(root2, root, "mutations never move the root identity");
+        assert!(Arc::ptr_eq(&base, &base2), "the base Arc is stable");
+        assert_eq!(delta2.len(), 2, "the upsert and the tombstone ride the delta");
+        assert_eq!(delta2.get(b"/a/g".as_slice()).unwrap().kind, EntryKind::Blob);
+        assert_eq!(
+            delta2.get(b"/a/f".as_slice()).unwrap().kind,
+            EntryKind::Deleted
+        );
+    }
+
+    /// The locked rebuild publishes the same triple under the tree lock.
+    #[test]
+    fn locked_rebuild_publishes_base_root() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+
+        let wt = WorkingTree::new();
+        rebuild_working_tree_locked(&root, &s, &wt).unwrap();
+        assert_eq!(wt.base_root_for_test(), Some(root));
+        let (snap_root, base, delta) = wt.merkle_snapshot().unwrap();
+        assert_eq!(snap_root, root);
+        assert_eq!(base.len(), 1);
+        assert!(delta.is_empty());
+    }
+
+    /// set_base and fold_into_base republish without a root identity: both
+    /// clear base_root, so merkle_snapshot answers None afterwards — and a
+    /// later rebuild re-arms it.
+    #[test]
+    fn set_base_and_fold_clear_base_root() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &wt).unwrap();
+        assert!(wt.merkle_snapshot().is_some());
+
+        wt.set_base(BTreeMap::new());
+        assert_eq!(wt.base_root_for_test(), None);
+        assert_eq!(wt.merkle_snapshot(), None, "set_base is rootless");
+
+        rebuild_working_tree(&root, &s, &wt).unwrap();
+        assert_eq!(wt.base_root_for_test(), Some(root));
+        wt.fold_into_base();
+        assert_eq!(wt.base_root_for_test(), None);
+        assert_eq!(wt.merkle_snapshot(), None, "fold is rootless");
+    }
+
+    /// Clone copies the base origin; the clone's mutations ride its own
+    /// delta copy while the original still snapshots an empty delta on the
+    /// shared base.
+    #[test]
+    fn clone_copies_base_root_and_keeps_deltas_private() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &wt).unwrap();
+
+        let c = wt.clone();
+        assert_eq!(c.base_root_for_test(), Some(root));
+        c.upsert(b"/g", blob(0o100644));
+        let (_, _, wt_delta) = wt.merkle_snapshot().unwrap();
+        let (c_root, c_base, c_delta) = c.merkle_snapshot().unwrap();
+        assert_eq!(c_root, root);
+        assert_eq!(wt_delta.len(), 0, "the clone's delta stays private");
+        assert_eq!(c_delta.len(), 1);
+        assert_eq!(c_base.len(), 1);
+    }
+
+    /// A source walk suspends the snapshot (the authority gate) without
+    /// dropping the root identity; fold_into_base — the walk's landing —
+    /// clears both the reuse cache and the root.
+    #[test]
+    fn source_walk_hides_merkle_snapshot_until_fold_clears_the_root() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &wt).unwrap();
+
+        wt.begin_source_walk();
+        assert_eq!(wt.base_root_for_test(), Some(root), "walk keeps the identity");
+        assert_eq!(wt.merkle_snapshot(), None, "an open walk has no snapshot");
+
+        wt.upsert(b"/walked", blob(0o100644));
+        wt.fold_into_base();
+        assert_eq!(wt.base_root_for_test(), None);
+        assert_eq!(wt.merkle_snapshot(), None);
+    }
+
+    /// v1 bodies void only the reuse cache: the base still came from the
+    /// explicit root, so base_root — and the snapshot with it — is set.
+    #[test]
+    fn v1_rebuild_sets_base_root_without_reuse() {
+        let (_d, s) = tmp();
+        let v1_root = s
+            .write_tree(&serialize_tree_v1(&[(b"f".to_vec(), blob(0o100644))]))
+            .unwrap();
+        let rebuilt = WorkingTree::new();
+        rebuild_working_tree(&v1_root, &s, &rebuilt).unwrap();
+        assert!(rebuilt.reuse_cache_map().is_none(), "v1 keeps the cache off");
+        let (snap_root, base, delta) = rebuilt.merkle_snapshot().unwrap();
+        assert_eq!(snap_root, v1_root);
+        assert_eq!(base.len(), 1);
+        assert!(delta.is_empty());
+    }
+
+    /// A failed rebuild leaves the previous publication — root identity
+    /// included — untouched.
+    #[test]
+    fn failed_rebuild_leaves_base_root_untouched() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root, &s, &wt).unwrap();
+
+        let gone = object_hash(b"tree", b"never-written");
+        rebuild_working_tree(&gone, &s, &wt).expect_err("missing root fails");
+        let (snap_root, base, delta) = wt.merkle_snapshot().unwrap();
+        assert_eq!(snap_root, root, "the failed rebuild changed nothing");
+        assert_eq!(base.len(), 1);
+        assert!(delta.is_empty());
+    }
+
+    /// Serialize never moves the base origin: a mutation committed on top of
+    /// a rebuilt base leaves base_root at the REBUILT root while the changed
+    /// entries ride the delta.
+    #[test]
+    fn serialize_leaves_base_root_untouched() {
+        let (_d, s) = tmp();
+        let src = WorkingTree::new();
+        src.set_base(Default::default());
+        src.upsert(b"/f", blob(0o100644));
+        let mut w = Vec::new();
+        let root0 = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let wt = WorkingTree::new();
+        rebuild_working_tree(&root0, &s, &wt).unwrap();
+
+        wt.upsert(
+            b"/f",
+            Entry {
+                hash: object_hash(b"blob", b"v2"),
+                ..blob(0o100644)
+            },
+        );
+        let mut w1 = Vec::new();
+        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        assert_ne!(root1, root0);
+        // No-op commit on top: still zero writes, root unchanged.
+        let mut w2 = Vec::new();
+        let root2 = serialize_working_tree_v2(&wt, &s, &mut w2, None).unwrap();
+        assert_eq!(root2, root1);
+        assert!(w2.is_empty());
+
+        assert_eq!(wt.base_root_for_test(), Some(root0), "commits do not rebase");
+        let (snap_root, _, delta) = wt.merkle_snapshot().unwrap();
+        assert_eq!(snap_root, root0);
+        assert_eq!(delta.len(), 1, "the committed mutation still rides the delta");
     }
 }

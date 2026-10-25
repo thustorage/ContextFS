@@ -123,6 +123,19 @@ struct AgentVfsRollbackCmd {
     /// the block arm's in-place live rollback manifest.
     #[serde(default)]
     include_delta: bool,
+    /// Assemble the rb-pack side-channel for the delta rollback (default
+    /// on — old clients keep the packed behavior). Meaningless without
+    /// `include_delta` (the no-delta rollback never packs). A caller with
+    /// no pack consumer (the fs harness) passes false: the pack is not
+    /// assembled, `pack_manifest` reports false, and any stale pack is
+    /// still withdrawn.
+    #[serde(default = "agentvfs_default_true")]
+    include_rb_pack: bool,
+}
+
+/// `serde(default = ...)` helper: `true` for opt-out flags.
+fn agentvfs_default_true() -> bool {
+    true
 }
 
 /// Request body of `POST /agentvfs/branch/create`.
@@ -218,7 +231,11 @@ impl EndpointHandler for AgentVfsRollbackHandlerV2 {
         match (req.method(), req.body.as_ref()) {
             (Method::Post, Some(body)) => {
                 let cmd: AgentVfsRollbackCmd = parse_body(body)?;
-                let r = kicker(ApiRequest::AgentVfsRollback(cmd.root, cmd.include_delta));
+                let r = kicker(ApiRequest::AgentVfsRollback(
+                    cmd.root,
+                    cmd.include_delta,
+                    cmd.include_rb_pack,
+                ));
                 Ok(convert_to_response(r, HttpError::AgentVfsControl))
             }
             _ => Err(HttpError::BadRequest),
@@ -683,7 +700,54 @@ mod agentvfs_tests {
         let req = post_req_body("http://localhost/api/v2/agentvfs/rollback", &body);
         let (result, captured) = kick_capturing(&handler, &req);
         match captured {
-            Some(ApiRequest::AgentVfsRollback(root)) => assert_eq!(root, ROOT_HEX),
+            // Both flags default: no delta ops requested, the pack still
+            // assembles (the pre-include_rb_pack wire behavior — old
+            // clients are byte-identical).
+            Some(ApiRequest::AgentVfsRollback(root, include_delta, include_rb_pack)) => {
+                assert_eq!(root, ROOT_HEX);
+                assert!(!include_delta);
+                assert!(include_rb_pack);
+            }
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_rollback_handler_include_delta_defaults_pack_on() {
+        let handler = AgentVfsRollbackHandlerV2 {};
+        let body = format!(r#"{{"root":"{}","include_delta":true}}"#, ROOT_HEX);
+        let req = post_req_body("http://localhost/api/v2/agentvfs/rollback", &body);
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            // include_delta=true without the new field: the pack rides as
+            // before (serde default on).
+            Some(ApiRequest::AgentVfsRollback(root, include_delta, include_rb_pack)) => {
+                assert_eq!(root, ROOT_HEX);
+                assert!(include_delta);
+                assert!(include_rb_pack);
+            }
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_rollback_handler_include_rb_pack_explicit_false() {
+        let handler = AgentVfsRollbackHandlerV2 {};
+        let body = format!(
+            r#"{{"root":"{}","include_delta":true,"include_rb_pack":false}}"#,
+            ROOT_HEX
+        );
+        let req = post_req_body("http://localhost/api/v2/agentvfs/rollback", &body);
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            // The no-consumer fast path: delta ops without the pack.
+            Some(ApiRequest::AgentVfsRollback(root, include_delta, include_rb_pack)) => {
+                assert_eq!(root, ROOT_HEX);
+                assert!(include_delta);
+                assert!(!include_rb_pack);
+            }
             other => panic!("unexpected request: {:?}", other),
         }
         assert_eq!(result.unwrap().status(), StatusCode::OK);

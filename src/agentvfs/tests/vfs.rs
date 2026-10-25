@@ -4271,3 +4271,313 @@ fn p123_child_mutation_restamps_parent_dir_mtime() {
     assert_eq!(before.st_size, after2.st_size);
     fs.forget(&c, d.inode, 1);
 }
+
+#[test]
+/// The narrowed pre-swap probe (live-Merkle arm): a STAGED-ONLY writer —
+/// open + write, never flushed, so the WT delta stays empty and the sparse
+/// diff comes back empty — must STILL be probed (the swap drops its staged
+/// state and attr_for overlays the staged length): the shrink window arms
+/// and the stale-offset write collapses, exactly as the committed-change
+/// class. The unchanged sibling file is never probed (the initial probe
+/// count is 1, not the full live-node scan).
+fn rollback_merkle_staged_only_writer_still_collapses() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    fs.rollback(&r1).expect("head swap roots the base");
+
+    // Staged-only growth: open + write past EOF, NO flush/release — the
+    // staged view is 35 bytes; the tree (and the sparse diff) still say 5.
+    let c = ctx();
+    let (h, _, _) = fs
+        .open(&c, ino, libc::O_WRONLY as u32, 0)
+        .expect("open log");
+    let h = h.expect("handle");
+    let mut r = SliceReader::new(b"012345678901234567890123456789".as_slice());
+    fs.write(&c, ino, h, &mut r, 30, 5, None, false, 0, 0)
+        .expect("staged write");
+
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs.rollback_with_delta_opts(&r1, false).expect("no-pack rollback");
+    assert!(
+        ops.is_empty(),
+        "the staged write never reached the tree: {ops:?}"
+    );
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        1,
+        "only the staged-only writer probed; /keep.txt not"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 1, "the empty-delta walk still used");
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+
+    // The stale-offset write (the guest's stale i_size 35) collapses to
+    // the rewound end (5) — the window armed from the staged overlay even
+    // though the sparse diff never named the file.
+    write_at_ino(&fs, ino, 35, b"t10\n");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\nt10\n");
+    fs.release(&c, ino, 0, h, false, false, None).unwrap();
+    fs.forget(&c, ino, 1);
+}
+
+#[test]
+/// The narrowed pre-swap probe's MID-SWAP race, closed by the final check:
+/// keep.txt is UNCHANGED and UNSTAGED when the initial probe runs (the
+/// sparse diff never names it), then the injectable hook lands its FIRST
+/// staged write in the probe→check gap — exactly the writer the initial
+/// candidates cannot have seen. The final check (inside the handles hold)
+/// must supplement the probe so the shrink window ARMS, and the racer's
+/// stale offset must collapse — not merely a probe count.
+fn rollback_merkle_final_check_catches_mid_swap_first_write() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    write_file(&fs, "/a.txt", b"seed\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    let keep_ino = lp(&fs, "/keep.txt").unwrap().inode;
+    fs.forget(&ctx(), keep_ino, 1);
+    let r1 = fs.commit().unwrap();
+    fs.rollback(&r1).expect("head swap roots the base");
+    // The sparse diff's one changed path (flushed, committed-pending).
+    write_file(&fs, "/a.txt", b"changed\n").unwrap();
+
+    // The mid-swap racer: first staged write on keep.txt (view grows to
+    // 25), no flush — nothing in the delta, nothing staged at probe time.
+    fs.set_final_probe_hook_for_test(Some(Box::new(move |fs: &AgentVfs| {
+        let c = ctx();
+        let (h, _, _) = fs
+            .open(&c, keep_ino, libc::O_WRONLY as u32, 0)
+            .expect("hook open");
+        let h = h.expect("hook handle");
+        let mut r = SliceReader::new(b"012345678901234567890".as_slice());
+        fs.write(&c, keep_ino, h, &mut r, 21, 4, None, false, 0, 0)
+            .expect("hook staged write");
+    })));
+
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("no-pack rollback");
+    fs.set_final_probe_hook_for_test(None);
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        2,
+        "initial (a.txt) + final-check supplementary (keep.txt)"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 1);
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert_eq!(ops.len(), 1, "the mid-swap staged write is not in the delta");
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/a.txt")));
+
+    // The final check ARMED the window: the racer's stale offset (guest
+    // i_size 25) collapses to the rewound end (5) instead of zero-extending.
+    write_at_ino(&fs, keep_ino, 25, b"t10\n");
+    assert_eq!(read_file_ino(&fs, keep_ino).unwrap(), b"keep\nt10\n");
+}
+
+#[test]
+/// The final check's delta-diff arm: a NO-HANDLE setattr SIZE on an
+/// originally-unchanged path lands in the probe→check gap — no staged
+/// trace to scan, so only the current-vs-snapshot delta comparison can
+/// name it. The rebuild discards the setattr's uncommitted growth; the
+/// window must still arm and collapse the stale offset.
+fn rollback_merkle_final_check_catches_mid_swap_setattr_size() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    write_file(&fs, "/a.txt", b"seed\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    let keep_ino = lp(&fs, "/keep.txt").unwrap().inode;
+    fs.forget(&ctx(), keep_ino, 1);
+    let r1 = fs.commit().unwrap();
+    fs.rollback(&r1).expect("head swap roots the base");
+    write_file(&fs, "/a.txt", b"changed\n").unwrap();
+
+    // The racer: no-handle truncate-grow to 100 — the delta changes with
+    // no handle anywhere.
+    fs.set_final_probe_hook_for_test(Some(Box::new(move |fs: &AgentVfs| {
+        let c = ctx();
+        let mut st = zeroed_stat();
+        st.st_size = 100;
+        fs.setattr(&c, keep_ino, st, None, SetattrValid::SIZE)
+            .expect("hook setattr SIZE");
+    })));
+
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("no-pack rollback");
+    fs.set_final_probe_hook_for_test(None);
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        2,
+        "initial (a.txt) + final-check supplementary (keep.txt)"
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(fs.rb_merkle_used_for_test(), 1);
+
+    // The setattr's growth rode the swap into the discard: the stale
+    // offset (guest i_size 100) collapses to the rewound end (5).
+    write_at_ino(&fs, keep_ino, 100, b"t10\n");
+    assert_eq!(read_file_ino(&fs, keep_ino).unwrap(), b"keep\nt10\n");
+}
+
+#[test]
+/// Narrowed no-pack committed-shrink regression: uncommitted overlay
+/// growth that went through flush→release (in the WT delta, named by the
+/// sparse diff, covered by the INITIAL probe) still arms the shrink
+/// window — the stale-offset write collapses, ops non-empty, exactly one
+/// initial probe.
+fn rollback_merkle_narrowed_shrinks_flushed_growth() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    let r1 = fs.commit().unwrap();
+    fs.rollback(&r1).expect("head swap roots the base");
+    // Uncommitted growth via flush→release: the delta carries log.txt at
+    // 35 bytes; the tree swap rewinds it to 5.
+    write_at_ino(&fs, ino, 5, b"012345678901234567890123456789");
+
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("no-pack rollback");
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        1,
+        "the flushed growth is a sparse-changed path: initial probe only"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 1);
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\n");
+
+    // The committed-shrink window: the stale offset (i_size 35) collapses.
+    write_at_ino(&fs, ino, 35, b"t10\n");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\nt10\n");
+}
+
+#[test]
+/// R1: the narrowed arm's identity barrier. rename_file/rename_dir
+/// serialize on the IDENTITY lock (not handles), so the final
+/// check→rebuild window must hold identity — otherwise a rename planting
+/// a delta entry in that gap would be discarded by the rebuild, unseen by
+/// the final check. The pre-rebuild hook fires between p124 and
+/// `rebuild_working_tree_locked` and proves BOTH ends of that window:
+/// identity is still HELD there, and the final check has ALREADY run (the
+/// mid-swap racer's supplementary probe is already counted at hook time —
+/// impossible if the hook fired at identity acquisition, before the
+/// check). The same run pins rollback + shrink-window behavior.
+fn rollback_merkle_identity_barrier_spans_final_check_to_rebuild() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    write_file(&fs, "/a.txt", b"seed\n").unwrap();
+    write_file(&fs, "/keep.txt", b"keep\n").unwrap();
+    write_file(&fs, "/log.txt", b"seed\n").unwrap();
+    let keep_ino = lp(&fs, "/keep.txt").unwrap().inode;
+    fs.forget(&ctx(), keep_ino, 1);
+    let r1 = fs.commit().unwrap();
+    fs.rollback(&r1).expect("head swap roots the base");
+    // Flushed uncommitted growth on /log.txt: the sparse diff's one
+    // changed path.
+    let ino = lp(&fs, "/log.txt").unwrap().inode;
+    fs.forget(&ctx(), ino, 1);
+    write_at_ino(&fs, ino, 5, b"012345678901234567890123456789");
+
+    // The mid-swap racer (final_probe_hook): keep.txt is UNCHANGED and
+    // UNSTAGED at probe time; the hook lands its FIRST staged write in
+    // the probe→check gap. The pre-rebuild hook then fires between p124
+    // and the rebuild and asserts: identity HELD, and the final check's
+    // supplement ALREADY counted (2 = a.txt initial + keep.txt final
+    // check) — the hook cannot sit at identity acquisition and see that.
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let before_hook = before;
+    fs.set_final_probe_hook_for_test(Some(Box::new(move |fs: &AgentVfs| {
+        let c = ctx();
+        let (h, _, _) = fs
+            .open(&c, keep_ino, libc::O_WRONLY as u32, 0)
+            .expect("racer open");
+        let h = h.expect("racer handle");
+        let mut r = SliceReader::new(b"012345678901234567890".as_slice());
+        fs.write(&c, keep_ino, h, &mut r, 21, 4, None, false, 0, 0)
+            .expect("racer staged write");
+    })));
+    let fires = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let fires_h = fires.clone();
+    fs.set_pre_rebuild_hook_for_test(Some(Box::new(move |fs: &AgentVfs| {
+        fires_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !fs.identity_try_lock_for_test(),
+            "identity must be held between the final check and the rebuild"
+        );
+        assert_eq!(
+            fs.pre_swap_size_probe_count_for_test() - before_hook,
+            2,
+            "the final check ran BEFORE the pre-rebuild hook: its \
+             supplementary probe is already counted"
+        );
+    })));
+
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("no-pack rollback");
+    fs.set_final_probe_hook_for_test(None);
+    fs.set_pre_rebuild_hook_for_test(None);
+    assert_eq!(
+        fires.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the barrier probe fired exactly once (the narrowed swap)"
+    );
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        2,
+        "initial (log.txt) + final-check supplement (keep.txt), no more"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 1);
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert_eq!(ops.len(), 1, "the racer's staged write is not in the delta");
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/log.txt")));
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\n");
+    // the shrink window still arms and collapses under the barrier
+    write_at_ino(&fs, ino, 35, b"t10\n");
+    assert_eq!(read_file_ino(&fs, ino).unwrap(), b"seed\nt10\n");
+}
+
+#[test]
+/// The identity barrier (and its hook) is NARROWED-ONLY: the legacy arm
+/// probes the full scan and takes no identity lock — the hook never
+/// fires there.
+fn rollback_legacy_arm_fires_no_identity_barrier_hook() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(false);
+    write_file(&fs, "/a.txt", b"seed\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    write_file(&fs, "/a.txt", b"changed\n").unwrap();
+
+    let fires = std::sync::atomic::AtomicU64::new(0);
+    let fires = std::sync::Arc::new(fires);
+    let fires_h = fires.clone();
+    fs.set_pre_rebuild_hook_for_test(Some(Box::new(move |_fs: &AgentVfs| {
+        fires_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })));
+
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("legacy rollback");
+    fs.set_pre_rebuild_hook_for_test(None);
+    assert_eq!(
+        fires.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "legacy never enters the narrowed barrier"
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(read_file(&fs, "/a.txt").unwrap(), b"seed\n");
+}

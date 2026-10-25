@@ -97,7 +97,9 @@ see nydus-files.txt in this directory.
 ### AgentVfs control verbs (Phase 5, 2026-07-30)
 
 - `api/src/http.rs`: `ApiRequest` variants `AgentVfsCheckpoint`,
-  `AgentVfsRollback(String)` (root hex), `AgentVfsBranchCreate(String,
+  `AgentVfsRollback(String, bool, bool)` (root hex, include_delta,
+  include_rb_pack — the current shape, see the rb-pack opt-out section
+  below), `AgentVfsBranchCreate(String,
   Option<String>)` (name, optional from-root hex), `AgentVfsBranchSelect(String)`,
   `AgentVfsStatus`; `ApiResponsePayload::AgentVfsInfo(String)` (the JSON
   response body of all five verbs); `HttpError::AgentVfsControl(ApiError)`.
@@ -245,3 +247,28 @@ see nydus-files.txt in this directory.
   `AGENTVFS_NOTIFY=1` (default OFF; the INIT bit is advertised only
   then). Unit tests live in the `notify_tests` module (fake-sink park/
   complete/coalesce/teardown over chain-free cores).
+
+### Rollback rb-pack opt-out (2026-10-24)
+
+- `api/src/http.rs`: `ApiRequest::AgentVfsRollback` grew a third field —
+  `(root hex, include_delta, include_rb_pack)`. The request body gains
+  `include_rb_pack`, serde-defaulted ON, so old clients (no field, or the
+  old two-arm payloads) are byte-identical; it is meaningless without
+  `include_delta` (the no-delta rollback never packs).
+- `api/src/http_endpoint_v2.rs`: `AgentVfsRollbackCmd.include_rb_pack`
+  (`#[serde(default = "agentvfs_default_true")]`) and the handler
+  pass-through; the rollback capture tests pin the default shape,
+  include_delta-defaults-pack-on, and the explicit-false fast path (the
+  pre-existing unary capture pattern also mismatched the variant arity —
+  fixed in the same marked block).
+- `nydusd/src/api_server_glue.rs`: the dispatch arm and
+  `ApiServer::agentvfs_rollback` carry the third bool.
+- `service/src/fs_service.rs`: `agentvfs_api_rollback(fs, root,
+  include_delta, include_rb_pack)` calls the new
+  `AgentVfs::rollback_with_delta_opts(root, include_rb_pack)`; false skips
+  the rb-pack assembly (no pack consumer on the fs harness) while the
+  skip still withdraws a stale pack and `pack_manifest` reports the
+  honest `rb_pack_present()` (false). Delta ops, open_rewound, the
+  generation bump, and notify/ack are untouched. The verb-side core (the
+  new method and the withdrawal semantics) lives in the agentvfs crate
+  per rule 3; no other vendored surface changes.

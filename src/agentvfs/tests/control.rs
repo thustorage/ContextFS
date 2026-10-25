@@ -838,3 +838,428 @@ fn status_tracks_mutation() {
     assert!(st.allocated_nodes >= st.live_nodes as _);
     fs.forget(&ctx(), e.inode, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Rebuild reuse rebirth: rollback/commit no longer pays a full walk
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rollback_to_head_zero_change_commit_writes_zero_trees() {
+    let (_t, fs) = mount("main");
+    let (_r1, r2) = two_revisions(&fs);
+
+    // Rollback to the CURRENT head: the swap rebuilds r2's tree and the
+    // rebuild reinstalls the dir->hash reuse cache from it.
+    fs.rollback(&r2).expect("rollback to head");
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"BBBBBB");
+    assert_eq!(read_ref(&fs, "main"), Some(r2));
+
+    // The zero-change commit must ride the reborn cache: same root, zero
+    // tree writes (pre-rebirth the cache-less swap forced the full walk).
+    let out = fs.checkpoint_handle().commit().expect("zero-change commit");
+    assert_eq!(out.root, r2, "zero-change commit keeps the root");
+    assert_eq!(out.objects, 0, "reborn cache: zero tree writes");
+    assert_eq!(read_ref(&fs, "main"), Some(r2));
+}
+
+#[test]
+fn commit_after_rollback_lands_consistent_tree_and_restart_reuses() {
+    let (tmp, fs) = mount("main");
+    let (_r1, r2) = two_revisions(&fs);
+
+    // Rollback to head, then a small change: the commit rides the reborn
+    // cache (only the touched dirs re-encode) and lands a consistent tree.
+    fs.rollback(&r2).expect("rollback to head");
+    write_file(&fs, "/etc/motd", b"after the rollback\n").unwrap();
+    let r3 = fs.commit().expect("commit after rollback");
+    assert_eq!(read_file(&fs, "/etc/motd").unwrap(), b"after the rollback\n");
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"BBBBBB");
+    assert_eq!(read_ref(&fs, "main"), Some(r3));
+
+    // The rebirth cycle closes: the restart rebuilds r3 (mount-time reborn
+    // cache) and the next zero-change commit writes nothing.
+    let store = tmp.path().join("store");
+    let cache2 = tmp.path().join("cache2");
+    drop(fs);
+    let fs2 = mount_at(&store, &cache2, "main");
+    assert_eq!(read_file(&fs2, "/etc/motd").unwrap(), b"after the rollback\n");
+    let out = fs2
+        .checkpoint_handle()
+        .commit()
+        .expect("zero-change commit after restart");
+    assert_eq!(out.root, r3, "restart keeps the root");
+    assert_eq!(out.objects, 0, "mount-time rebirth: zero tree writes");
+}
+
+// ---------------------------------------------------------------------------
+// Live-Merkle no-pack rollback (AGENTVFS_ROLLBACK_MERKLE)
+// ---------------------------------------------------------------------------
+
+/// The no-pack rollback's live-Merkle fast path against the legacy arm,
+/// twin-mount byte-for-byte: the identical scenario run with the knob ON
+/// and OFF yields identical ops and identical terminal state, and the fast
+/// mount PROVES engagement (used advances, fallback stays zero — a "passed
+/// but everything fell back" run fails here).
+#[test]
+fn rollback_merkle_no_pack_matches_legacy_and_engages() {
+    // The scenario mirrors the production shape: a plain head-swap first
+    // (a fresh branch mounts ROOTLESS — set_base publishes no root
+    // identity — and the swap's rebuild is what roots the base), then a
+    // pending edit, then the no-pack delta rollback.
+    let scenario = |fs: &AgentVfs| {
+        let (r1, r2) = two_revisions(fs);
+        fs.rollback(&r2).expect("head swap roots the base");
+        write_file(fs, "/late.txt", b"after v2\n").unwrap();
+        let ops = fs.rollback_with_delta_opts(&r1, false).expect("no-pack rollback");
+        (r1, ops)
+    };
+
+    let (_t, mut fast) = mount("main");
+    fast.set_rollback_merkle_for_test(true);
+    let (r1_fast, fast_ops) = scenario(&fast);
+    assert_eq!(
+        fast.rb_merkle_used_for_test(),
+        1,
+        "the sparse diff served the ops"
+    );
+    assert_eq!(
+        fast.rb_merkle_fallback_for_test(),
+        0,
+        "no fallback on the happy path"
+    );
+
+    let (_t2, mut legacy) = mount("main");
+    legacy.set_rollback_merkle_for_test(false);
+    let (r1_legacy, legacy_ops) = scenario(&legacy);
+    assert_eq!(legacy.rb_merkle_used_for_test(), 0, "knob off never attempts");
+    assert_eq!(
+        legacy.rb_merkle_fallback_for_test(),
+        0,
+        "knob off is a decline, not a fallback"
+    );
+
+    // Ops carry no timestamps, so the twin runs compare directly. Both
+    // deltas: the /etc/issue rewind plus the uncommitted late file's
+    // delete.
+    assert_eq!(
+        fast_ops, legacy_ops,
+        "sparse and full-map pipelines agree op-for-op"
+    );
+    assert!(fast_ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/etc/issue"
+    )));
+    assert!(fast_ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::Delete { path } if path == "/late.txt"
+    )));
+
+    // Terminal state identical on both arms.
+    for (fs, r1) in [(&fast, r1_fast), (&legacy, r1_legacy)] {
+        assert_eq!(read_file(fs, "/etc/issue").unwrap(), b"AAAA");
+        assert_eq!(errno(&lp(fs, "/late.txt").unwrap_err()), libc::ENOENT);
+        assert_eq!(read_ref(fs, "main"), Some(r1));
+    }
+}
+
+/// pack_rb=true never attempts the Merkle walk: the packing arm keeps the
+/// full-map pipeline (both counters stay zero) and still assembles the
+/// pack.
+#[test]
+fn rollback_merkle_pack_path_never_attempts() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    let (r1, _r2) = two_revisions(&fs);
+
+    let ops = fs.rollback_with_delta(&r1).expect("packing rollback");
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/etc/issue")));
+    assert_eq!(fs.rb_merkle_used_for_test(), 0, "pack_rb=true never walks");
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert!(
+        fs.rb_pack_snapshot_for_test().is_some(),
+        "the pack still assembles on the packing arm"
+    );
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"AAAA");
+}
+
+/// Opt-out (`AGENTVFS_ROLLBACK_MERKLE=0` shape, via the per-mount test
+/// override): the verb is the legacy full-map pipeline and the engagement
+/// counters never move — a decline is not a fallback.
+#[test]
+fn rollback_merkle_opt_out_runs_legacy() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(false);
+    let (r1, _r2) = two_revisions(&fs);
+
+    let ops = fs.rollback_with_delta_opts(&r1, false).expect("rollback");
+    assert_eq!(fs.rb_merkle_used_for_test(), 0);
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/etc/issue")));
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"AAAA");
+    assert_eq!(read_ref(&fs, "main"), Some(r1));
+}
+
+/// An unsupported (malformed) overlay key — the p111 harness shape `//f0`,
+/// planted straight into the WorkingTree delta — makes `sparse_delta_live`
+/// refuse the walk outright. The verb must count the fallback AND produce
+/// the legacy arm's exact ops: never a silently-reduced or failed delta.
+#[test]
+fn rollback_merkle_unsupported_delta_falls_back_and_stays_correct() {
+    let malformed = agentvfs::working_tree::Entry {
+        kind: agentvfs::working_tree::EntryKind::Blob,
+        hash: Hash([0xab; 32]),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    let scenario = |fs: &AgentVfs| {
+        let (r1, r2) = two_revisions(fs);
+        fs.rollback(&r2).expect("head swap roots the base");
+        fs.working_tree().upsert(b"//f0", malformed);
+        let ops = fs.rollback_with_delta_opts(&r1, false).expect("rollback");
+        (r1, ops)
+    };
+
+    let (_t, mut fast) = mount("main");
+    fast.set_rollback_merkle_for_test(true);
+    let (r1_fast, fast_ops) = scenario(&fast);
+    assert_eq!(
+        fast.rb_merkle_fallback_for_test(),
+        1,
+        "the malformed key refused the walk"
+    );
+    assert_eq!(
+        fast.rb_merkle_used_for_test(),
+        0,
+        "a refused walk is never a success"
+    );
+
+    let (_t2, mut legacy) = mount("main");
+    legacy.set_rollback_merkle_for_test(false);
+    let (r1_legacy, legacy_ops) = scenario(&legacy);
+    assert_eq!(legacy.rb_merkle_used_for_test(), 0);
+    assert_eq!(legacy.rb_merkle_fallback_for_test(), 0);
+
+    assert_eq!(
+        fast_ops, legacy_ops,
+        "the fallback produced the full-map ops verbatim"
+    );
+    assert!(fast_ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::Delete { path } if path == "//f0"
+    )));
+    // Terminal state: the swap discarded the malformed key with the rest
+    // of the pending delta and landed r1.
+    assert_eq!(read_file(&fast, "/etc/issue").unwrap(), b"AAAA");
+    assert_eq!(read_ref(&fast, "main"), Some(r1_fast));
+    assert_eq!(read_ref(&legacy, "main"), Some(r1_legacy));
+}
+
+/// A base published WITHOUT a root identity (`fold_into_base` — the
+/// set_base/fold republish shape) makes `merkle_snapshot` answer None: the
+/// verb falls back and lands the same result.
+#[test]
+fn rollback_merkle_rootless_base_falls_back() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    let (r1, r2) = two_revisions(&fs);
+    // Root the base first (a plain swap's rebuild publishes the root
+    // identity), then fold it away: fold_into_base republishes WITHOUT a
+    // root identity, which is exactly the shape merkle_snapshot must
+    // refuse — the verb falls back, never fails.
+    fs.rollback(&r2).expect("head swap roots the base");
+    fs.working_tree().fold_into_base();
+    let ops = fs.rollback_with_delta_opts(&r1, false).expect("rollback");
+    assert_eq!(
+        fs.rb_merkle_fallback_for_test(),
+        1,
+        "no root identity: fallback"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 0);
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/etc/issue")));
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"AAAA");
+    assert_eq!(read_ref(&fs, "main"), Some(r1));
+}
+
+// ---------------------------------------------------------------------------
+// Narrowed pre-swap size probe (live-Merkle arm only)
+// ---------------------------------------------------------------------------
+
+/// The narrowed pre-swap size probe (live-Merkle arm only): several live
+/// files, exactly ONE pending committed change — the initial probe touches
+/// just that one node; an empty delta with no staged handles touches
+/// nothing. Deltas are taken across a full-probe baseline head-swap so the
+/// assertion measures exactly the one no-pack rollback.
+#[test]
+fn rollback_merkle_pre_swap_probe_narrowed_to_changed_paths() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        write_file(&fs, &format!("/{name}"), b"seed\n").unwrap();
+    }
+    let r1 = fs.commit().unwrap();
+    // The plain head-swap roots the base for the Merkle snapshot AND sets
+    // the full-scan baseline (the plain swap never narrows).
+    fs.rollback(&r1).expect("head swap");
+    assert_eq!(
+        fs.rb_merkle_used_for_test(),
+        0,
+        "the plain swap is not the Merkle arm"
+    );
+    let full_probe = fs.pre_swap_size_probe_count_for_test();
+    assert!(
+        full_probe >= 5,
+        "the full scan probes the root + every live file: {full_probe}"
+    );
+
+    // One pending committed change among four live files: exactly one
+    // initial probe (the sparse diff names /b.txt and nothing else — the
+    // unchanged siblings and the pruned dirs never reach attr_for).
+    write_file(&fs, "/b.txt", b"changed\n").unwrap();
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("no-pack rollback");
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        1,
+        "only the changed file probed"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 1);
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/b.txt"
+    )));
+    assert_eq!(read_file(&fs, "/b.txt").unwrap(), b"seed\n");
+
+    // Empty delta, no staged handles: the sparse diff is the same-root
+    // shortcut — zero initial probes, correct (empty) ops.
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("empty-delta rollback");
+    assert!(ops.is_empty());
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        0,
+        "an empty delta with no staged writers probes nothing"
+    );
+    assert_eq!(fs.rb_merkle_used_for_test(), 2);
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+}
+
+/// A committed change AND a staged-only writer (open + write, never
+/// flushed — the WT delta never sees it): both reach the initial probe
+/// (the swap drops the staged state, and attr_for overlays the staged
+/// length, so the staged file can shrink even though the sparse diff
+/// never named it), while the other live files stay unprobed. The staged
+/// writer's stale offset then collapses to the rewound end — the shrink
+/// window survives the narrowing.
+#[test]
+fn rollback_merkle_probe_includes_staged_only_writer() {
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    let c = ctx();
+    write_file(&fs, "/a.txt", b"seed\n").unwrap();
+    write_file(&fs, "/b.txt", b"seed\n").unwrap();
+    write_file(&fs, "/c.txt", b"seed\n").unwrap();
+    let r1 = fs.commit().unwrap();
+    fs.rollback(&r1).expect("head swap");
+
+    // The committed change (flushed — in the WT delta)...
+    write_file(&fs, "/a.txt", b"changed\n").unwrap();
+    // ...and the staged-only writer: open + write past EOF, NO flush —
+    // the staged view grows to 5 + 14 = 19 bytes; the tree still says 5.
+    let e = lp(&fs, "/b.txt").unwrap();
+    let (h, _, _) = fs
+        .open(&c, e.inode, libc::O_WRONLY as u32, 0)
+        .expect("open b");
+    let h = h.expect("handle");
+    let mut r = SliceReader::new(b"staged-grown\n\n".as_slice());
+    fs.write(&c, e.inode, h, &mut r, 14, 5, None, false, 0, 0)
+        .expect("staged write");
+
+    let before = fs.pre_swap_size_probe_count_for_test();
+    let ops = fs
+        .rollback_with_delta_opts(&r1, false)
+        .expect("no-pack rollback");
+    assert_eq!(
+        fs.pre_swap_size_probe_count_for_test() - before,
+        2,
+        "the changed path AND the staged-only writer probed; /c.txt not"
+    );
+    // The staged bytes never reached the tree: only /a.txt is in the delta.
+    assert_eq!(ops.len(), 1, "staged-only writes are not delta ops: {ops:?}");
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        agentvfs::tree_delta::DeltaOp::File { path, .. } if path == "/a.txt"
+    )));
+
+    // The staged state rode the swap: a fresh read shows the committed
+    // content, and the kept-open handle's stale offset (guest i_size 19)
+    // collapses to the rewound end (5) instead of zero-extending.
+    assert_eq!(read_file(&fs, "/a.txt").unwrap(), b"seed\n");
+    let mut r = SliceReader::new(b"t10\n".as_slice());
+    fs.write(&c, e.inode, h, &mut r, 4, 19, None, false, 0, 0)
+        .expect("stale-offset write");
+    fs.flush(&c, e.inode, h, 0).expect("flush");
+    fs.release(&c, e.inode, 0, h, false, false, None).expect("release");
+    fs.forget(&c, e.inode, 1);
+    assert_eq!(
+        read_file(&fs, "/b.txt").unwrap(),
+        b"seed\nt10\n",
+        "the stale offset collapsed to the rewound end"
+    );
+}
+
+/// The legacy and pack arms keep the FULL pre-swap probe (behavior
+/// unchanged): with the same shape as the narrowed test, both probe every
+/// live node — measured as exactly the baseline head-swap's count (same
+/// table, same full scan).
+#[test]
+fn rollback_pre_swap_probe_full_on_pack_and_legacy_arms() {
+    let run = |fs: &mut AgentVfs, pack: bool| -> (Hash, u64) {
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            write_file(fs, &format!("/{name}"), b"seed\n").unwrap();
+        }
+        let r1 = fs.commit().unwrap();
+        fs.rollback(&r1).expect("head swap");
+        let baseline = fs.pre_swap_size_probe_count_for_test();
+        assert!(
+            baseline >= 5,
+            "the full scan probes the root + every live file: {baseline}"
+        );
+        write_file(fs, "/b.txt", b"changed\n").unwrap();
+        let before = fs.pre_swap_size_probe_count_for_test();
+        if pack {
+            fs.rollback_with_delta(&r1).expect("pack rollback");
+        } else {
+            fs.rollback_with_delta_opts(&r1, false).expect("legacy rollback");
+        }
+        (r1, fs.pre_swap_size_probe_count_for_test() - before)
+    };
+
+    // pack_rb=true with the knob ON: the packing arm never narrows.
+    let (_t, mut fs) = mount("main");
+    fs.set_rollback_merkle_for_test(true);
+    let (r1, pack_probes) = run(&mut fs, true);
+    assert_eq!(fs.rb_merkle_used_for_test(), 0, "pack never attempts");
+    assert_eq!(fs.rb_merkle_fallback_for_test(), 0);
+    assert!(fs.rb_pack_snapshot_for_test().is_some());
+    assert_eq!(read_file(&fs, "/b.txt").unwrap(), b"seed\n", "{r1:?}");
+
+    // knob OFF (legacy arm): full scan too.
+    let (_t2, mut legacy) = mount("main");
+    legacy.set_rollback_merkle_for_test(false);
+    let (_r1, legacy_probes) = run(&mut legacy, false);
+    assert_eq!(legacy.rb_merkle_used_for_test(), 0);
+    assert_eq!(pack_probes, legacy_probes, "both arms scan everything");
+}

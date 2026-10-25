@@ -61,7 +61,14 @@
 //! the committed CAS tree. The guest reads it as one streamed read and
 //! writes all files locally, collapsing the per-file control-plane
 //! fetches AND the serial manifest (the v1 RBCHUNK channel) into one big
-//! read. Wire format: see `RB_PACK_NAME`.
+//! read. Wire format: see `RB_PACK_NAME`. The assembly is opt-out per verb
+//! call (`rollback_with_delta_opts`, `pack_rb=false`) — a caller with no
+//! pack consumer skips it; the skip still withdraws a stale pack. The
+//! no-pack arm also carries the live-Merkle fast path
+//! (`AGENTVFS_ROLLBACK_MERKLE`, default ON): the delta ops come from one
+//! `merkle_snapshot` + `sparse_delta_live` walk instead of the two full
+//! `overlay_map` passes, falling back to that legacy arm on any
+//! unsupported shape.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -453,6 +460,24 @@ const ENV_NOTIFY_EARLY: &str = "AGENTVFS_NOTIFY_EARLY";
 /// eager fallback stays one env var away for A/Bs).
 const ENV_NOTIFY_LAZY: &str = "AGENTVFS_NOTIFY_LAZY";
 
+/// The fs-arm no-pack rollback's live-Merkle fast path (**default ON**;
+/// `=0` / `=off` / `=false` opts out): when `rollback_with_delta_opts`
+/// runs with `pack_rb=false`, the verb snapshots the live WorkingTree
+/// (`WorkingTree::merkle_snapshot` — the rebuilt base's CAS root, the
+/// shared base map, the pending delta) and diffs it against the target
+/// root with `tree_delta::sparse_delta_live`, feeding `delta_of` the
+/// sparse before/after maps instead of the two full `overlay_map` passes.
+/// The swap itself is unchanged (the same full rebuild; the surgical
+/// merge is a separate lever). A snapshot that cannot answer (base not
+/// authoritative, or published without a root identity) or ANY walk error
+/// (unsupported delta shape included) falls back to the legacy full-map
+/// arm — the verb result is byte-identical either way, only the census
+/// rows differ: the walk times `rb.merkle_diff`, successes count
+/// `rb.merkle_used`, fallbacks count `rb.merkle_fallback` (per-mount
+/// twins: `rb_merkle_used_for_test` / `rb_merkle_fallback_for_test`).
+/// pack_rb=true never attempts the walk.
+const ENV_ROLLBACK_MERKLE: &str = "AGENTVFS_ROLLBACK_MERKLE";
+
 /// p120: the reply-TTL backstop the notify channel buys. When — and
 /// only when — the channel is LIVE (the guest's first parked LISTEN:
 /// negotiation + actual use, the late-but-safe arming signal), every
@@ -801,6 +826,15 @@ fn flags_are_sync(flags: u32) -> bool {
 /// serialize as absent and restore as `None`/`false` (a `Some(clean)` buffer
 /// equals tree content anyway). `fallback_blob` is kept: it keeps a
 /// deleted-but-open overlay file readable.
+/// The test-only mid-swap racer hook (see `AgentVfs::final_probe_hook`).
+#[doc(hidden)]
+type FinalProbeHook = Box<dyn Fn(&AgentVfs) + Send>;
+
+/// The test-only pre-rebuild barrier probe (see
+/// `AgentVfs::pre_rebuild_hook`).
+#[doc(hidden)]
+type PreRebuildHook = Box<dyn Fn(&AgentVfs) + Send>;
+
 #[derive(Serialize, Deserialize)]
 struct FileHandle {
     node: u64,
@@ -2555,8 +2589,10 @@ pub struct AgentVfs {
     /// `rollback_with_delta`, served synthetically at `RB_PACK_NAME` (the
     /// serving intercepts bypass the inode table and handle map — the pack
     /// is NEVER part of the WorkingTree or any commit/serialize path).
-    /// None outside a delta rollback or when the delta carries no
-    /// content-carrying ops. Leaf lock (see the module-docs lock order).
+    /// None outside a delta rollback, when the delta carries no
+    /// content-carrying ops, or when the verb skipped the assembly
+    /// (`rollback_with_delta_opts`, `pack_rb=false` — a stale pack is
+    /// withdrawn all the same). Leaf lock (see the module-docs lock order).
     rb_pack: Mutex<Option<RbPack>>,
     /// The last delta rollback's open-fd witness (see `OpenRewound`):
     /// every WRITABLE handle that rode the swap, flagged by whether its
@@ -2590,6 +2626,44 @@ pub struct AgentVfs {
     /// map is empty, so the window check costs one relaxed atomic load per
     /// write outside swap windows.
     shrink_window_active: std::sync::atomic::AtomicBool,
+    /// The no-pack rollback's live-Merkle fast path (see
+    /// ENV_ROLLBACK_MERKLE — default ON, `=0`/`off`/`false` opts out;
+    /// test-only override `set_rollback_merkle_for_test`). Consulted by
+    /// `rollback_with_delta_opts` only when `pack_rb=false`.
+    rollback_merkle_on: bool,
+    /// Successful no-pack live-Merkle diffs so far — the per-mount twin of
+    /// the `rb.merkle_used` census gauge, the test hook that proves the
+    /// fast arm actually engaged (a census gauge is disarmed under
+    /// `cargo test`).
+    rb_merkle_used: AtomicU64,
+    /// No-pack rollbacks that fell back to the legacy full-map arm (no
+    /// snapshot, or any `sparse_delta_live` error) — the per-mount twin of
+    /// the `rb.merkle_fallback` census gauge. Every fallback runs the full
+    /// legacy arm; nothing is silently dropped.
+    rb_merkle_fallback: AtomicU64,
+    /// The INITIAL pre-swap size probe's attr_for count (the narrowed
+    /// probe's engagement proof): incremented exactly where the
+    /// `pre_swap_sizes` collection calls `attr_for` — never by the
+    /// post-swap shrink loop or any other attr site. The live-Merkle arm
+    /// probes only the sparse-changed paths ∪ staged/dirty-handle nodes;
+    /// the legacy arms probe every live node (the count reads ~ the live
+    /// node count there). Read through
+    /// `pre_swap_size_probe_count_for_test`.
+    pre_swap_size_probes: AtomicU64,
+    /// Test-only injection for the narrowed probe's mid-swap race: fired
+    /// by `swap_rebuild_impl` AFTER the initial pre-swap probe and BEFORE
+    /// the final check (no locks held), so a test can land a FIRST write
+    /// or no-handle SIZE change on an originally-unchanged path — exactly
+    /// the writer the initial candidates cannot have seen. Production
+    /// never installs one (one mutex-nil check per swap).
+    final_probe_hook: Mutex<Option<FinalProbeHook>>,
+    /// Test-only probe of the narrowed arm's identity barrier (R1): fired
+    /// by `swap_rebuild_impl` INSIDE the narrowed critical section —
+    /// identity acquired, rebuild imminent. rename_file/rename_dir
+    /// serialize on identity (not handles), and this is exactly the window
+    /// the barrier exists to close. Legacy/pack/fallback never fire it
+    /// (no barrier exists there). Production never installs one.
+    pre_rebuild_hook: Mutex<Option<PreRebuildHook>>,
     /// p98 hazard-injection debug knob — see ENV_DEBUG_RM_HOLD_FILE. None =
     /// inert (the per-removemapping cost is one branch).
     debug_rm_hold_file: Option<std::path::PathBuf>,
@@ -2982,6 +3056,15 @@ impl AgentVfs {
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
             shrink_window_active: std::sync::atomic::AtomicBool::new(false),
+            rollback_merkle_on: !matches!(
+                std::env::var(ENV_ROLLBACK_MERKLE).as_deref(),
+                Ok("0") | Ok("off") | Ok("false")
+            ), // default ON (the no-pack rollback's live-Merkle fast path; =0/off/false opts out)
+            rb_merkle_used: AtomicU64::new(0),
+            rb_merkle_fallback: AtomicU64::new(0),
+            pre_swap_size_probes: AtomicU64::new(0),
+            final_probe_hook: Mutex::new(None),
+            pre_rebuild_hook: Mutex::new(None),
             debug_rm_hold_file: std::env::var(ENV_DEBUG_RM_HOLD_FILE)
                 .ok()
                 .map(std::path::PathBuf::from),
@@ -3113,6 +3196,13 @@ impl AgentVfs {
             rb_pack: Mutex::new(None),
             shrink_window: Mutex::new(std::collections::HashMap::new()),
             shrink_window_active: std::sync::atomic::AtomicBool::new(false),
+            // the view never rolls back — the live-Merkle knob stays inert.
+            rollback_merkle_on: false,
+            rb_merkle_used: AtomicU64::new(0),
+            rb_merkle_fallback: AtomicU64::new(0),
+            pre_swap_size_probes: AtomicU64::new(0),
+            final_probe_hook: Mutex::new(None),
+            pre_rebuild_hook: Mutex::new(None),
             // the view never serves DAX — the p98 debug knob stays inert.
             debug_rm_hold_file: None,
             debug_rm_hold_ms: 0,
@@ -3620,6 +3710,72 @@ impl AgentVfs {
         self.compound_ro_on = on;
     }
 
+    /// The no-pack rollback's live-Merkle fast path: test-only override
+    /// (same env-race rationale; production arming is
+    /// `AGENTVFS_ROLLBACK_MERKLE` at `new`, default ON, `=0`/`off`/`false`
+    /// opts out).
+    #[doc(hidden)]
+    pub fn set_rollback_merkle_for_test(&mut self, on: bool) {
+        self.rollback_merkle_on = on;
+    }
+
+    /// The no-pack rollback's live-Merkle engagement counters (the
+    /// per-mount twins of the `rb.merkle_used` / `rb.merkle_fallback`
+    /// census gauges): successes of the sparse diff, and no-pack verbs
+    /// that fell back to the legacy full-map arm.
+    #[doc(hidden)]
+    pub fn rb_merkle_used_for_test(&self) -> u64 {
+        self.rb_merkle_used.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn rb_merkle_fallback_for_test(&self) -> u64 {
+        self.rb_merkle_fallback.load(Ordering::Relaxed)
+    }
+
+    /// The INITIAL pre-swap size probe's `attr_for` count — the narrowing
+    /// proof for the live-Merkle arm: only the sparse-changed paths ∪
+    /// staged/dirty-handle nodes are probed there (unchanged nodes never
+    /// reach `attr_for`), while the legacy/pack arms probe every live node.
+    /// The final supplementary pass under the handles hold counts too. The
+    /// post-swap shrink loop's attr reads never count.
+    #[doc(hidden)]
+    pub fn pre_swap_size_probe_count_for_test(&self) -> u64 {
+        self.pre_swap_size_probes.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: install/clear the narrowed probe's mid-swap racer hook
+    /// (see the field doc). Fires on EVERY swap while installed — tests
+    /// must clear it after the measured swap.
+    #[doc(hidden)]
+    pub fn set_final_probe_hook_for_test(&mut self, hook: Option<FinalProbeHook>) {
+        *self
+            .final_probe_hook
+            .lock()
+            .expect("final probe hook mutex poisoned") = hook;
+    }
+
+    /// Test-only: install/clear the narrowed barrier's pre-rebuild probe
+    /// (see the field doc). Fires on EVERY narrowed swap while installed —
+    /// tests must clear it after the measured swap.
+    #[doc(hidden)]
+    pub fn set_pre_rebuild_hook_for_test(&mut self, hook: Option<PreRebuildHook>) {
+        *self
+            .pre_rebuild_hook
+            .lock()
+            .expect("pre-rebuild hook mutex poisoned") = hook;
+    }
+
+    /// Test-only: `try_lock` the identity mutex — `true` = it was FREE
+    /// (acquired here, released on return), `false` = WouldBlock (held by
+    /// someone — inside the narrowed barrier, by this very swap). The
+    /// pre-rebuild hook asserts the NEGATIVE; never BLOCK on identity from
+    /// a hook (the barrier's own holder is this thread).
+    #[doc(hidden)]
+    pub fn identity_try_lock_for_test(&self) -> bool {
+        self.identity.try_lock().is_ok()
+    }
+
     /// Phase 21: test-only probes of the DAX scratch registry.
     #[doc(hidden)]
     pub fn dax_scratch_len_for_test(&self) -> usize {
@@ -3899,6 +4055,36 @@ impl AgentVfs {
     /// byte-exactly). Swap-orphaned nodes (deleted by the rollback) are
     /// swept to deleted-and-draining by `swap_rebuild`.
     pub fn rollback_with_delta(&self, root: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        self.rollback_with_delta_opts(root, true)
+    }
+
+    /// `rollback_with_delta` with the rb-pack assembly optional: `pack_rb`
+    /// false skips the synthetic side-channel entirely (a caller with no
+    /// pack consumer pays neither the assembly nor its reads) while the
+    /// delta computation, precise generation bump, witness, and notify
+    /// behave byte-for-byte as the packing path. A skip still WITHDRAWS a
+    /// stale pack — a withdrawn-then-skipped surface must never serve an
+    /// older manifest — so `rb_pack_present()` reports false and the
+    /// reserved name resolves ENOENT. `include_delta=false` callers use
+    /// the plain `rollback` and never reach here.
+    ///
+    /// The no-pack arm additionally carries the live-Merkle fast path
+    /// (`AGENTVFS_ROLLBACK_MERKLE`, default ON — see ENV_ROLLBACK_MERKLE):
+    /// instead of the two full `overlay_map` passes the verb snapshots the
+    /// live tree once (`merkle_snapshot`) and diffs it against the target
+    /// with `sparse_delta_live`; `delta_of` then runs over the SPARSE
+    /// maps. The swap is the same full rebuild on both arms — the diff
+    /// only replaces the map work, never the swap — and `delta_of` still
+    /// runs AFTER the swap on both. A missing snapshot or any walk error
+    /// falls back to the legacy arm inside the same verb (fallback rows
+    /// counted; the result never differs). pack_rb=true never attempts
+    /// the walk: the packing arm's `assemble_rb_pack` reads the full
+    /// after-map, and the legacy pipeline there is untouched.
+    pub fn rollback_with_delta_opts(
+        &self,
+        root: &Hash,
+        pack_rb: bool,
+    ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
         // p125: the early coarse invalidation (spec
         // docs/superpowers/specs/2026-10-20-agentvfs-p125-early-invalidate-design.md).
         // Pushed BEFORE the control lock — both because the push never
@@ -3914,13 +4100,140 @@ impl AgentVfs {
         // rollback's before-map MUST see the LANDED tree — the adapter's
         // tail pre-checkpoint normally lands the capture itself, but the
         // ordering is the daemon's to guarantee, not the caller's.
-        self.force_land_locked(&branch)?;
-        let before = crate::tree_delta::overlay_map(&self.wt);
-        self.swap_rebuild(root, Some(&branch))?;
-        let after = crate::tree_delta::overlay_map(&self.wt);
-        let ops = crate::tree_delta::delta_of(self.store.as_ref(), &before, &after, &mut |p| {
-            self.base_probe(p)
-        })?;
+        // rb.force_land leg: a pending capture lands here (block arm), so
+        // its cost is part of this verb's wall.
+        {
+            let _leg = crate::census::stage(crate::census::Stage::RbForceLand);
+            self.force_land_locked(&branch)?;
+        }
+        // The no-pack live-Merkle fast path (fs arm): snapshot + sparse
+        // diff BEFORE the swap (the snapshot is the pre-swap tree; the
+        // swap replaces it). pack_rb=true and the opted-out knob never
+        // construct a timer here. rb.before_map prices the before side's
+        // map work on BOTH arms — the legacy `overlay_map` or the fast
+        // `merkle_snapshot`; rb.merkle_diff prices ONLY the
+        // `sparse_delta_live` walk. used/fallback count on the per-mount
+        // atomics AND the census gauges (disarmed under test — the
+        // atomics are the engagement proof there). The RAW snapshot tuple
+        // rides along: the swap's final probe check diffs the CURRENT
+        // delta against it.
+        let mut merkle: Option<crate::tree_delta::SparseDelta> = None;
+        let mut snap_hold: Option<crate::working_tree::MerkleSnapshot> = None;
+        if !pack_rb && self.rollback_merkle_on {
+            let snap = {
+                let _leg = crate::census::stage(crate::census::Stage::RbBeforeMap);
+                self.wt.merkle_snapshot()
+            };
+            match snap {
+                None => {
+                    self.rb_merkle_fallback.fetch_add(1, Ordering::Relaxed);
+                    crate::census::stage_gauge(crate::census::Stage::RbMerkleFallback, 0);
+                }
+                Some((base_root, base, delta)) => {
+                    let snapshot = crate::tree_delta::LiveTreeSnapshot {
+                        base_root,
+                        base,
+                        delta,
+                    };
+                    let diff = {
+                        let _leg = crate::census::stage(crate::census::Stage::RbMerkleDiff);
+                        crate::tree_delta::sparse_delta_live(&snapshot, root, self.store.as_ref())
+                    };
+                    match diff {
+                        Ok(sparse) => {
+                            self.rb_merkle_used.fetch_add(1, Ordering::Relaxed);
+                            crate::census::stage_gauge(crate::census::Stage::RbMerkleUsed, 0);
+                            // Recover the snapshot tuple for the swap's
+                            // final check (sparse only borrowed it).
+                            let crate::tree_delta::LiveTreeSnapshot {
+                                base_root,
+                                base,
+                                delta,
+                            } = snapshot;
+                            snap_hold = Some((base_root, base, delta));
+                            merkle = Some(sparse);
+                        }
+                        Err(_) => {
+                            // Unsupported delta shape / walk error: the
+                            // legacy arm below produces the identical
+                            // verb result — never a silent success.
+                            self.rb_merkle_fallback.fetch_add(1, Ordering::Relaxed);
+                            crate::census::stage_gauge(crate::census::Stage::RbMerkleFallback, 0);
+                        }
+                    }
+                }
+            }
+        };
+        // The two swap arms. BOTH swap EXACTLY once (the same full
+        // rebuild — the diff changes only where the before/after maps come
+        // from) and BOTH run delta_of AFTER the swap. Fast arm: the sparse
+        // diff's maps stand in for both overlay passes (the tree_delta
+        // oracle pins sparse→delta_of op-for-op equal to the full-map
+        // pipeline); rb.after_map stays legacy-only — the fast arm has no
+        // post-swap map work to price. Legacy arm: byte-for-byte the
+        // pre-Merkle pipeline (before-map → swap → after-map → delta_of,
+        // same error order).
+        let ops;
+        let after_full;
+        match merkle.as_ref() {
+            Some(sparse) => {
+                // The narrowed pre-swap probe's changed set: every path the
+                // sparse diff named (before ∪ after — tombstones included).
+                // Paths outside it (and outside the staged/dirty handles,
+                // named inside the swap) survive entry-identical and skip
+                // the attr probe entirely.
+                let changed: std::collections::BTreeSet<Vec<u8>> = sparse
+                    .before
+                    .keys()
+                    .chain(sparse.after.keys())
+                    .cloned()
+                    .collect();
+                {
+                    let _leg = crate::census::stage(crate::census::Stage::RbSwap);
+                    self.swap_rebuild_legs_changed(
+                        root,
+                        Some(&branch),
+                        Some(&changed),
+                        snap_hold.as_ref(),
+                    )?;
+                }
+                ops = {
+                    let _leg = crate::census::stage(crate::census::Stage::RbDeltaOf);
+                    crate::tree_delta::delta_of(
+                        self.store.as_ref(),
+                        &sparse.before,
+                        &sparse.after,
+                        &mut |p| self.base_probe(p),
+                    )?
+                };
+                after_full = None;
+            }
+            None => {
+                let before = {
+                    let _leg = crate::census::stage(crate::census::Stage::RbBeforeMap);
+                    crate::tree_delta::overlay_map(&self.wt)
+                };
+                {
+                    // rb.swap: the swap's TOTAL wall — the instrumented variant's
+                    // rb.pre_size/rb.rebuild/rb.dax/rb.orphan rows nest inside it
+                    // (never summed with it; the surgical read is
+                    // rb.rebuild/rb.swap). The plain swaps keep those rows empty.
+                    let _leg = crate::census::stage(crate::census::Stage::RbSwap);
+                    self.swap_rebuild_legs(root, Some(&branch))?;
+                }
+                let after = {
+                    let _leg = crate::census::stage(crate::census::Stage::RbAfterMap);
+                    crate::tree_delta::overlay_map(&self.wt)
+                };
+                ops = {
+                    let _leg = crate::census::stage(crate::census::Stage::RbDeltaOf);
+                    crate::tree_delta::delta_of(self.store.as_ref(), &before, &after, &mut |p| {
+                        self.base_probe(p)
+                    })?
+                };
+                after_full = Some(after);
+            }
+        }
         {
             use std::collections::HashSet;
             let changed: HashSet<&[u8]> = ops
@@ -3983,13 +4296,39 @@ impl AgentVfs {
         // fetches). Assemble fully BEFORE installing — a failed assembly
         // withdraws any older pack (a stale one must never serve a newer
         // manifest) and propagates like a delta_of failure (the swap
-        // already landed; the verb reports the error).
-        let pack = match self.assemble_rb_pack(&ops, &after) {
-            Ok(p) => p,
-            Err(e) => {
-                *self.rb_pack.lock().expect("rb_pack mutex poisoned") = None;
-                return Err(e);
+        // already landed; the verb reports the error). pack_rb=false
+        // skips the assembly (no consumer on this path) but takes the
+        // same withdraw step — the installed None clears any stale pack.
+        // rb.pack leg: the timer covers the assembly (count+latency); the
+        // bytes slot is a post-hoc stage_bytes add (the length exists only
+        // after the assembly — stage_sized pins its bytes up front) and
+        // stays 0 for an empty delta (Ok(None), nothing assembled). A
+        // failed assembly still records its spent time. rb.pack_skipped:
+        // every EXPLICIT pack_rb=false verb counts once, empty delta
+        // included (the disabled-pack request rate is the pricing signal).
+        let pack = if pack_rb {
+            // pack_rb=true never arms the Merkle arm (the walk is checked
+            // off above), so the full after-map is always present here.
+            let after = after_full
+                .as_ref()
+                .expect("pack_rb rides the legacy arm: full after map present");
+            let assembled = {
+                let _leg = crate::census::stage(crate::census::Stage::RbPack);
+                match self.assemble_rb_pack(&ops, after) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        *self.rb_pack.lock().expect("rb_pack mutex poisoned") = None;
+                        return Err(e);
+                    }
+                }
+            };
+            if let Some(p) = assembled.as_ref() {
+                crate::census::stage_bytes(crate::census::Stage::RbPack, p.data.len() as u64);
             }
+            assembled
+        } else {
+            crate::census::stage_gauge(crate::census::Stage::RbPackSkipped, 0);
+            None
         };
         *self.rb_pack.lock().expect("rb_pack mutex poisoned") = pack;
         // p118: the invalidation batch is BUILT while the control lock is
@@ -4034,10 +4373,16 @@ impl AgentVfs {
             let live = self.notify_live();
             self.notify_push(batch);
             if carries && live {
-                let (applied, took) =
+                // rb.notify_ack leg: ONLY the applied-ack wait — the push,
+                // liveness probe, timeout gauge, and debug print price
+                // elsewhere. No batch (empty delta) or dark channel never
+                // constructs the timer (no clock read, no row).
+                let (applied, took) = {
+                    let _leg = crate::census::stage(crate::census::Stage::RbNotifyAck);
                     self.notify_wait_applied(std::time::Duration::from_millis(
                         NOTIFY_APPLY_ACK_MS,
-                    ));
+                    ))
+                };
                 if !applied {
                     crate::census::stage_gauge(
                         crate::census::Stage::NotifyApplyAckTimeout,
@@ -4058,6 +4403,11 @@ impl AgentVfs {
         // verb's end (GO follows within ms on the harness path). Dark
         // census = one atomic load, no write (the census marker contract).
         let _ = crate::census::marker(crate::census::MARKER_XATTR, b"rb-end");
+        // rb.ops gauge: this completed delta rollback and the manifest it
+        // hands the guest (count=1, bytes=ops). Only the success tail
+        // reaches here — a failed verb (bad target, failed delta_of or
+        // assembly) counted its legs but not this pairing.
+        crate::census::stage_gauge(crate::census::Stage::RbOps, ops.len() as u64);
         Ok(ops)
     }
 
@@ -4835,8 +5185,59 @@ impl AgentVfs {
     /// The swap's shared body: WorkingTree rebuild + handle reset + branch
     /// advance + DAX scratches + the orphan sweep + the tree epoch. The
     /// invalidation policy rides on top (`swap_tree` bumps everything;
-    /// `rollback_with_delta` bumps exactly the delta's paths).
+    /// `rollback_with_delta` bumps exactly the delta's paths). Uninstrumented
+    /// — the plain-swap callers (plain rollback, branch_select, ...) keep
+    /// the rb.* sub-leg rows empty.
     fn swap_rebuild(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+        self.swap_rebuild_impl(root, advance_branch, false, None, None)
+    }
+
+    /// `swap_rebuild` with the rb.* sub-leg timers on — the delta-rollback
+    /// path ONLY, so the sub-leg rows price the in-place rollback's swap
+    /// and nothing else. rb.swap (the caller's leg) is the TOTAL wall;
+    /// rb.pre_size / rb.rebuild / rb.dax / rb.orphan nest inside it.
+    fn swap_rebuild_legs(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+        self.swap_rebuild_impl(root, advance_branch, true, None, None)
+    }
+
+    /// `swap_rebuild_legs` with the pre-swap size probe NARROWED to
+    /// `changed` (∪ staged/dirty handles) — the live-Merkle arm ONLY: the
+    /// sparse diff proves every path outside the set survives the swap
+    /// entry-identical, so its size cannot shrink and probing it is pure
+    /// waste. `changed` is the sparse before∪after KEY set (tombstones
+    /// included); `snapshot` is the ORIGINAL `merkle_snapshot` the diff
+    /// ran against — the final check's identity and delta-diff input.
+    /// `changed = None` degrades to the legacy full scan and ignores
+    /// `snapshot`.
+    fn swap_rebuild_legs_changed(
+        &self,
+        root: &Hash,
+        advance_branch: Option<&str>,
+        changed: Option<&std::collections::BTreeSet<Vec<u8>>>,
+        snapshot: Option<&crate::working_tree::MerkleSnapshot>,
+    ) -> io::Result<()> {
+        debug_assert_eq!(changed.is_some(), snapshot.is_some());
+        self.swap_rebuild_impl(root, advance_branch, true, changed, snapshot)
+    }
+
+    /// The shared impl behind the wrappers. `legs=false` never
+    /// constructs a `StageTimer` and never reads the census (`then` skips
+    /// the closure); `legs=true` starts each timer at its own leg and drops
+    /// it at the leg's end — the `?` early returns record the failed leg
+    /// and propagate unchanged. The legs hold no locks; the lock schedule
+    /// and the error order are byte-for-byte the uninstrumented swap's.
+    /// `changed` (the live-Merkle arm) narrows the pre-swap size probe to
+    /// the sparse-changed paths plus the staged/dirty-handle nodes, then
+    /// re-checks ONCE under the handles hold (see below); None (every
+    /// other caller) keeps the full per-node scan with no final pass.
+    fn swap_rebuild_impl(
+        &self,
+        root: &Hash,
+        advance_branch: Option<&str>,
+        legs: bool,
+        changed: Option<&std::collections::BTreeSet<Vec<u8>>>,
+        snapshot: Option<&crate::working_tree::MerkleSnapshot>,
+    ) -> io::Result<()> {
         // Phase 39 stale-write shrink window: snapshot every live regular
         // file's size BEFORE the rebuild so the post-rebuild pass can name
         // the files the swap SHRANK. A write offset computed from pre-swap
@@ -4851,17 +5252,171 @@ impl AgentVfs {
         // store read per entry, and H marked nodes x T entries per swap
         // made a conda-scale rollback an hour-class 100%-CPU spin (the
         // OSWorld 023 reset hang).
-        let pre_swap_sizes: Vec<(u64, u64)> = self
-            .table
-            .live_ids_matching(&|n: &Node| !n.scratch)
-            .into_iter()
-            .filter_map(|id| {
-                let node = self.table.get(id)?;
-                let st = self.attr_for(&node, false).ok()?;
-                ((st.st_mode & libc::S_IFMT) == libc::S_IFREG).then_some((id, st.st_size as u64))
-            })
-            .collect();
-        let mut handles = self.handles_lock();
+        // The narrowed arm (changed=Some, live-Merkle only): one SHORT
+        // handles hold names the nodes carrying STAGED or DIRTY write
+        // state — the swap drops both, and attr_for overlays the staged
+        // length, so such a file's pre-swap size can exceed its post-swap
+        // size even at a path the sparse diff never named (an empty
+        // changed set with a staged writer must still probe). The hold
+        // releases before the per-node probes.
+        //
+        // rb.pre_size leg: the WHOLE pre-rebuild probe prices into ONE
+        // timer — the initial collection, the mid-swap racer hook, the
+        // handles/identity guard acquisition, and the narrowed final
+        // check. The rebuild itself prices into rb.rebuild, never here:
+        // the timer drops at this block's close while the guards ESCAPE
+        // it and live on into p124 / the rebuild.
+        let (pre_swap_sizes, mut handles, _identity) = {
+            let _leg = legs.then(|| crate::census::stage(crate::census::Stage::RbPreSize));
+            let mut pre_swap_sizes: Vec<(u64, u64)> = Vec::new();
+            let mut initially_probed: std::collections::BTreeSet<u64> =
+                std::collections::BTreeSet::new();
+            let staged_dirty: std::collections::BTreeSet<u64> = match changed {
+                None => std::collections::BTreeSet::new(),
+                Some(_) => self
+                    .handles_lock()
+                    .files
+                    .values()
+                    .filter(|fh| fh.staged.is_some() || fh.dirty)
+                    .map(|fh| fh.node)
+                    .collect(),
+            };
+            for id in self.table.live_ids_matching(&|n: &Node| !n.scratch) {
+                let Some(node) = self.table.get(id) else {
+                    continue;
+                };
+                // Narrowed arm: only the sparse-changed paths and the
+                // staged/dirty writers reach attr_for — every other path
+                // survives the swap entry-identical (the sparse oracle), so
+                // its size cannot shrink. Legacy arms (changed=None):
+                // today's full scan, byte-for-byte.
+                if let Some(changed) = changed {
+                    if !changed.contains(node.path.as_slice()) && !staged_dirty.contains(&id) {
+                        continue;
+                    }
+                    initially_probed.insert(id);
+                }
+                self.pre_swap_size_probes.fetch_add(1, Ordering::Relaxed);
+                let Ok(st) = self.attr_for(&node, false) else {
+                    continue;
+                };
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                    pre_swap_sizes.push((id, st.st_size as u64));
+                }
+            }
+            // Test-only mid-swap racer: fired after the initial probe and
+            // before the final check — precisely the gap where a FIRST write
+            // / no-handle SIZE change on an originally-unchanged path lands.
+            // The hook is a leaf mutex; the closure may take handles/table/wt
+            // (none of which touch it).
+            {
+                let hook = self
+                    .final_probe_hook
+                    .lock()
+                    .expect("final probe hook mutex poisoned");
+                if let Some(hook) = hook.as_deref() {
+                    hook(self);
+                }
+            }
+            let handles = self.handles_lock();
+            // R1: the narrowed arm's identity barrier. rename_file/rename_dir
+            // serialize on the IDENTITY lock (not handles), so a rename could
+            // otherwise interleave between the final check below and the
+            // rebuild — planting a delta entry the check cannot see and the
+            // rebuild then discards. Take identity here and hold through the
+            // p124 drops and the rebuild. Lock order: handles → identity (the
+            // established direction — every identity section in this file
+            // takes table/wt/store under it, never handles, so no cycle), and
+            // identity → wt for the check's merkle_snapshot and the rebuild's
+            // publish (the documented order). Released right after the
+            // rebuild, BEFORE the root replant / shrink loop / DAX legs — the
+            // post-rebuild path can reach copy_up, which takes identity
+            // itself. Legacy/pack/fallback (changed/snapshot None) take no
+            // identity: their full-scan probe is unchanged. (The pre-rebuild
+            // hook fires LATER — immediately before the rebuild, after p124 —
+            // see below.)
+            let _identity = match (changed, snapshot) {
+                (Some(_), Some(_)) => Some(self.identity_lock()),
+                _ => None,
+            };
+            // The narrowed arm's FINAL check (live-Merkle only), under the
+            // same handles hold the rebuild runs under: every handle-carrying
+            // writer (write / flush / release / O_TRUNC, the staged and delta
+            // mutators) blocks on this guard until after the tree swap, so
+            // what this check sees is exactly what the rebuild will discard —
+            // no new writer window between check and rebuild. Two candidate
+            // sources the initial probe cannot have covered:
+            //   - the WorkingTree delta GROWN or CHANGED since the snapshot
+            //     (a first write that already flushed, or a no-handle SIZE
+            //     setattr — neither leaves a staged trace to scan);
+            //   - the CURRENT staged/dirty nodes (a first write still staged
+            //     at check time).
+            // The snapshot identity must still hold — same base root AND the
+            // same base map allocation (the diff is meaningless against a
+            // republished base) — else the arm conservatively falls back to
+            // the FULL probe under this same guard. ONE pass, no rescan loop:
+            // the hold makes the check point-in-time complete, and nodes the
+            // initial pass already probed are never re-probed.
+            if let (Some(_changed), Some(snap)) = (changed, snapshot) {
+                match self.wt.merkle_snapshot() {
+                    Some((root2, base2, delta2))
+                        if root2 == snap.0 && Arc::ptr_eq(&base2, &snap.1) =>
+                    {
+                        let mut fresh: std::collections::BTreeSet<Vec<u8>> =
+                            std::collections::BTreeSet::new();
+                        for (p, e2) in &delta2 {
+                            if snap.2.get(p) != Some(e2) {
+                                fresh.insert(p.clone());
+                            }
+                        }
+                        let mut candidates: std::collections::BTreeSet<u64> = self
+                            .table
+                            .live_ids_matching(&|n: &Node| {
+                                !n.scratch && fresh.contains(n.path.as_slice())
+                            })
+                            .into_iter()
+                            .collect();
+                        for fh in handles.files.values() {
+                            if fh.staged.is_some() || fh.dirty {
+                                candidates.insert(fh.node);
+                            }
+                        }
+                        for id in candidates {
+                            if initially_probed.contains(&id) {
+                                continue;
+                            }
+                            let Some(node) = self.table.get(id) else {
+                                continue;
+                            };
+                            self.pre_swap_size_probes.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(st) = self.attr_for_with_handles(&node, false, &handles) {
+                                if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                                    pre_swap_sizes.push((id, st.st_size as u64));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Snapshot identity lost mid-swap (base republished):
+                        // the sparse diff no longer describes the live tree,
+                        // so re-probe EVERYTHING under this guard.
+                        pre_swap_sizes.clear();
+                        for id in self.table.live_ids_matching(&|n: &Node| !n.scratch) {
+                            let Some(node) = self.table.get(id) else {
+                                continue;
+                            };
+                            self.pre_swap_size_probes.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(st) = self.attr_for_with_handles(&node, false, &handles) {
+                                if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                                    pre_swap_sizes.push((id, st.st_size as u64));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (pre_swap_sizes, handles, _identity)
+        };
         // p124: drop the ATTR_UPDATE coalescer's buffered offers at the
         // swap point. They carry PRE-swap attrs (a mutator's restamped dir
         // offered microseconds before GO); a stale offer flushing after
@@ -4907,7 +5462,34 @@ impl AgentVfs {
         // Re-plant the pre-swap entry: session state, not committed state
         // (deltas filter "/" — `tree_delta::overlay_map`; commits skip it).
         let root_entry = self.wt.lookup_raw(b"/");
-        rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+        // Test-only R1 probe: fired INSIDE the narrowed barrier — p124
+        // done, root_entry taken, identity + handles still held, and the
+        // rebuild is the very next statement. THIS position is what proves
+        // the final-check→rebuild window fully barriered (a hook at
+        // identity-acquisition time could not). Narrowed only —
+        // legacy/pack/fallback have no barrier and never fire it.
+        if matches!((changed, snapshot), (Some(_), Some(_))) {
+            let hook = self
+                .pre_rebuild_hook
+                .lock()
+                .expect("pre-rebuild hook mutex poisoned");
+            if let Some(hook) = hook.as_deref() {
+                hook(self);
+            }
+        }
+        // rb.rebuild leg: the CAS-tree → in-memory pass ONLY — the root
+        // replant above/below, the handle reset, and the ref write price
+        // elsewhere (the surgical-rebuild read is rb.rebuild/rb.swap).
+        {
+            let _leg = legs.then(|| crate::census::stage(crate::census::Stage::RbRebuild));
+            rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+        }
+        // R1: the identity barrier's job is done — the tree is published.
+        // Release BEFORE the root replant / shrink loop / DAX legs: the
+        // post-rebuild path can reach copy_up, which takes identity itself
+        // (holding it here would self-deadlock). On the rebuild's `?`
+        // error path the guard drops with the scope, as normal.
+        drop(_identity);
         if let Some(e) = root_entry {
             self.wt.upsert(b"/", e);
         }
@@ -4975,8 +5557,16 @@ impl AgentVfs {
         // zeroed when its node is absent) before the generation bump makes
         // the guest revalidate. Window pages are MAP_SHARED — the swap is
         // immediately guest-visible, no page cache between.
-        self.dax_rollback_scratches()?;
-        self.drain_swap_orphans();
+        // rb.dax / rb.orphan legs: the scratch re-materialization and the
+        // orphan sweep, the tail legs of the swap wall.
+        {
+            let _leg = legs.then(|| crate::census::stage(crate::census::Stage::RbDax));
+            self.dax_rollback_scratches()?;
+        }
+        {
+            let _leg = legs.then(|| crate::census::stage(crate::census::Stage::RbOrphan));
+            self.drain_swap_orphans();
+        }
         // Phase 17: the tree swap invalidates every opendir snapshot cache
         // (per-node dir_versions are untouched; the epoch mismatch forces
         // rebuild on next opendir).
@@ -5645,17 +6235,29 @@ impl AgentVfs {
     /// flush class, which is exactly the content the guest re-flushes after
     /// a restore. Takes handles_lock — callers must not hold it.
     fn attr_for(&self, node: &Node, need_nlink: bool) -> io::Result<stat64> {
+        let handles = self.handles_lock();
+        self.attr_for_with_handles(node, need_nlink, &handles)
+    }
+
+    /// `attr_for` with the handle table ALREADY held — the swap's final
+    /// supplementary probe calls this inside its handles hold (taking the
+    /// guard again would self-deadlock). The staged-size overlay is
+    /// byte-identical to `attr_for`'s; `handles` must be the guard the
+    /// caller holds.
+    fn attr_for_with_handles(
+        &self,
+        node: &Node,
+        need_nlink: bool,
+        handles: &HandleTable,
+    ) -> io::Result<stat64> {
         let mut st = self.attr_for_committed(node, need_nlink)?;
         if node.open_handles > 0 {
-            let staged_max = {
-                let handles = self.handles_lock();
-                handles
-                    .files
-                    .values()
-                    .filter(|fh| fh.node == node.id)
-                    .filter_map(|fh| fh.staged.as_ref().map(|s| s.len))
-                    .max()
-            };
+            let staged_max = handles
+                .files
+                .values()
+                .filter(|fh| fh.node == node.id)
+                .filter_map(|fh| fh.staged.as_ref().map(|s| s.len))
+                .max();
             if let Some(len) = staged_max {
                 if len > st.st_size as u64 {
                     st.st_size = len as i64;

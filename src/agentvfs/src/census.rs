@@ -312,9 +312,13 @@ pub enum Stage {
     /// byte-identical either way; this row prices how often the fast arm
     /// was unavailable. pack_rb=true and knob-opted-out verbs never count.
     RbMerkleFallback,
+    /// DAX read-only release-less opens (engaged fh=0 replies) and the
+    /// mappable-base candidates that had to take the stock handle path.
+    OpenRelless,
+    OpenRellessDecline,
 }
 
-const STAGE_NAMES: [&str; 59] = [
+const STAGE_NAMES: [&str; 61] = [
     "store.persist",
     "store.tier2_fsync",
     "store.tier2_pending_objs",
@@ -374,6 +378,8 @@ const STAGE_NAMES: [&str; 59] = [
     "rb.merkle_diff",
     "rb.merkle_used",
     "rb.merkle_fallback",
+    "open.relless",
+    "open.relless_decline",
 ];
 
 #[derive(Default)]
@@ -419,7 +425,7 @@ fn json_escape(s: &str) -> String {
 /// process-global, env-armed path).
 pub struct Census {
     ops: [OpEntry; 33],
-    stages: [OpEntry; 59],
+    stages: [OpEntry; 61],
     mm: MmEntry,
     marker_seq: AtomicU64,
     out: Mutex<BufWriter<std::fs::File>>,
@@ -432,10 +438,8 @@ impl Census {
         let f = std::fs::File::create(path)?;
         let c = Census {
             // std's Default for arrays stops at 32 elements; Op has 33 and
-            // Stage 59 (p123-sig2 added ReadSiblingStageDivert, p124 the
-            // dax.* leg rows + the ack/gauge rows, the rollback split the
-            // rb.* rows, the swap its four sub-legs, the no-pack rollback
-            // its live-Merkle diff/used/fallback rows).
+            // Stage 61 (through the release-less open gauges), so both
+            // arrays are constructed element-wise.
             ops: std::array::from_fn(|_| OpEntry::default()),
             stages: std::array::from_fn(|_| OpEntry::default()),
             mm: Default::default(),
@@ -895,7 +899,7 @@ mod tests {
         // first nine are the verb legs; the last four are the rb.swap
         // sub-legs and the last three the no-pack live-Merkle rows
         // (append-only — the older indices never move).
-        assert_eq!(STAGE_NAMES.len(), 59);
+        assert_eq!(STAGE_NAMES.len(), 61);
         let rb = [
             (Stage::RbForceLand, "rb.force_land"),
             (Stage::RbBeforeMap, "rb.before_map"),

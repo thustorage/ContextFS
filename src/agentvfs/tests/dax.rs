@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use fuse_backend_rs::abi::fuse_abi::{stat64, SetattrValid, FUSE_ATTR_DAX};
+use fuse_backend_rs::abi::fuse_abi::{stat64, FsOptions, OpenOptions, SetattrValid, FUSE_ATTR_DAX};
 use fuse_backend_rs::abi::virtio_fs::{RemovemappingOne, SetupmappingFlags};
 use fuse_backend_rs::api::filesystem::{Context, FileSystem, ZeroCopyReader, ZeroCopyWriter};
 use fuse_backend_rs::transport::FsCacheReqHandler;
@@ -1914,6 +1914,47 @@ fn compound_ro_declines_dax_marked_inodes() {
     assert_eq!(content, b"agentvfs smoke\n");
 }
 
+#[test]
+fn dax_relless_open_scopes_and_fallbacks() {
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let entry = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"hello.txt\0").unwrap())
+        .expect("lookup hello");
+
+    // Even when the daemon advertises, a guest that did not offer the bit
+    // gets a real handle and no vendor FOPEN flag.
+    let _ = fs.init(FsOptions::empty()).unwrap();
+    let (handle, opts, _) = fs.open(&ctx, entry.inode, libc::O_RDONLY as u32, 0).unwrap();
+    assert!(handle.is_some());
+    assert!(!opts.contains(OpenOptions::AGENTVFS_RELLESS));
+    fs.release(&ctx, entry.inode, 0, handle.unwrap(), false, false, None)
+        .expect("stock release");
+
+    let init = fs.init(FsOptions::all()).unwrap();
+    assert!(init.contains(FsOptions::AGENTVFS_RELLESS));
+    let (handle, opts, _) = fs.open(&ctx, entry.inode, libc::O_RDONLY as u32, 0).unwrap();
+    assert_eq!(handle, None);
+    assert!(opts.contains(OpenOptions::AGENTVFS_RELLESS));
+    assert!(opts.contains(OpenOptions::NOFLUSH));
+    assert!(opts.contains(OpenOptions::KEEP_CACHE));
+    fs.release(&ctx, entry.inode, 0, 0, false, false, None)
+        .expect("fh0 is a defensive no-op");
+
+    // Writable opens and the post-copy-up node always take the real handle.
+    let (handle, opts, _) = fs.open(&ctx, entry.inode, libc::O_WRONLY as u32, 0).unwrap();
+    assert!(handle.is_some());
+    assert!(!opts.contains(OpenOptions::AGENTVFS_RELLESS));
+    fs.release(&ctx, entry.inode, 0, handle.unwrap(), false, false, None)
+        .expect("writable release");
+    let (handle, opts, _) = fs.open(&ctx, entry.inode, libc::O_RDONLY as u32, 0).unwrap();
+    assert!(handle.is_some());
+    assert!(!opts.contains(OpenOptions::AGENTVFS_RELLESS));
+    fs.release(&ctx, entry.inode, 0, handle.unwrap(), false, false, None)
+        .expect("post-copy-up release");
+}
+
 /// p92 regression: pack-build chunk dedup can make a file's chunk list
 /// non-contiguous in the blob (a duplicated chunk points backward). The
 /// DAX map pipeline expresses a range as ONE fd+offset run, so such a file
@@ -1977,6 +2018,13 @@ fn dax_dedup_fragmented_file_stays_unmarked() {
         "exactly one of the two mirror files is dedup-fragmented"
     );
     let (frag_entry, frag_bytes) = if a_marked { (eb, &b) } else { (ea, &a) };
+
+    let _ = fs.init(FsOptions::all()).unwrap();
+    let (handle, opts, _) = fs.open(&ctx, frag_entry.inode, libc::O_RDONLY as u32, 0).unwrap();
+    assert!(handle.is_some(), "an unmappable file must keep a real handle");
+    assert!(!opts.contains(OpenOptions::AGENTVFS_RELLESS));
+    fs.release(&ctx, frag_entry.inode, 0, handle.unwrap(), false, false, None)
+        .expect("unmappable stock release");
 
     // The unmarked file still serves correct bytes through the plain FUSE
     // path — the guest-visible contract the p92 fix restores.

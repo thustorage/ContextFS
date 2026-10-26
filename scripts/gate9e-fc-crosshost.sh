@@ -50,7 +50,7 @@
 #            intact): c4's first fetch-on-miss dies loud on verification;
 #            no VERIFY_OK; VMM alive.
 #   Regression block: scripts/gate9d-fc-memcow.sh (43/43),
-#     scripts/gate9c-firecracker.sh (44/44), cargo test -p agentvfs (225),
+#     scripts/gate9c-firecracker.sh (44/44), cargo test -p agentvfs (744),
 #     clippy --workspace --locked -- -D warnings, Firecracker vmm unit
 #     tests (fs / vhost_user / transport / persist scopes).
 #
@@ -749,13 +749,21 @@ MHASH=$("$memsnap" split --firecracker \
   || abort_run "memsnap split --firecracker failed"
 SPLIT_MS=$(( $(now_ms) - t0 ))
 MPACK_PRE=$(stat -c %s "$OUT/store-parent/mem.pack" 2>/dev/null || echo 0)
-"$memsnap" export "$MHASH" "$OUT/store-parent" "$OUT/store-parent/snap-$MHASH" \
+# Manifest v4 contract (this parent Full is dense v3 today, so ART_MHASH
+# == MHASH — but the threading stays explicit): the exported artifact
+# carries its OWN manifest hash. A v4 source resolves to a dense v3
+# artifact under a new hash; artifact filename / fetch URLs / serve
+# adoption use ART_MHASH, while the source-side vmstate keeps $MHASH.
+EXP_OUT=$("$memsnap" export "$MHASH" "$OUT/store-parent" "$OUT/store-parent/snap-export.tmp") \
   || abort_run "memsnap export failed"
-ART_BYTES=$(stat -c %s "$OUT/store-parent/snap-$MHASH" 2>/dev/null || echo 0)
+ART_MHASH=$(echo "$EXP_OUT" | sed -n 's/^EXPORTED bytes=[0-9]* artifact_mhash=//p')
+[[ -n $ART_MHASH ]] || abort_run "memsnap export printed no artifact_mhash: $EXP_OUT"
+mv "$OUT/store-parent/snap-export.tmp" "$OUT/store-parent/snap-$ART_MHASH"
+ART_BYTES=$(stat -c %s "$OUT/store-parent/snap-$ART_MHASH" 2>/dev/null || echo 0)
 # nydusd runs under umask 077; the nginx origin's workers (uid 101) must
 # traverse+read (gate9.5 run-7 finding)
-chmod o+rX "$OUT/store-parent"; chmod o+r "$OUT/store-parent/snap-$MHASH"
-echo "G9E_SPLIT_MS=$SPLIT_MS manifest=$MHASH artifact=${ART_BYTES}B mem.pack=${MPACK_PRE}B"
+chmod o+rX "$OUT/store-parent"; chmod o+r "$OUT/store-parent/snap-$ART_MHASH"
+echo "G9E_SPLIT_MS=$SPLIT_MS manifest=$MHASH artifact=${ART_BYTES}B artifact_mhash=$ART_MHASH mem.pack=${MPACK_PRE}B"
 if [[ $SPLIT_MS -le $SPLIT_BUDGET_MS && $ART_BYTES -gt 0 ]]; then
   ok split_export "(split ${SPLIT_MS}ms <= ${SPLIT_BUDGET_MS}ms; artifact ${ART_BYTES}B exported)"
 else
@@ -777,7 +785,7 @@ run_fc_child() {
   local k=$1 mstore=$2 proxy=$3 url=$4
   local idir=$OUT/inst/c$k
   mkdir -p "$idir"
-  start_serve_fetch "$MHASH" "$mstore" \
+  start_serve_fetch "$ART_MHASH" "$mstore" \
     "$idir/serve.sock" "$idir/serve-backend.sock" "$OUT/serve-c$k.log" "$proxy" "$url"
   C_SRV[$k]=$LAST_PID
   write_cfg "$OUT/nydusd-c$k.json" "$OUT/store-c$k" "$OUT/cache-c$k" "$OUT/bundle/pack"
@@ -823,7 +831,7 @@ run_fc_child() {
 declare -a C_SRV C_NY C_FC
 log "COLD: child c1 on an empty memory store through peer A's proxy"
 O0=$(origin_snap_lines)
-run_fc_child 1 "$OUT/memstore-c1" "$PROXY_A" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH"
+run_fc_child 1 "$OUT/memstore-c1" "$PROXY_A" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH"
 COLD_MS=${CK_MS:-999999}
 [[ -n $CK_MS ]] || { tail -20 "$OUT/guest-c1.log" >&2 || true; tail -10 "$OUT/serve-c1.log" >&2 || true; \
   abort_run "c1 never printed G9E_MARKER_OK"; }
@@ -931,7 +939,7 @@ serve_collect "${C_SRV[1]:-}"; PIDS=("${PIDS[@]/${C_SRV[1]:-}}")
 COLD_FR_EXIT=$(fetched_line "$OUT/serve-c1.log" records); COLD_FR_EXIT=${COLD_FR_EXIT:-$COLD_FR}
 COLD_FB_EXIT=$(fetched_line "$OUT/serve-c1.log" bytes); COLD_FB_EXIT=${COLD_FB_EXIT:-$COLD_FB}
 echo "G9E_COLD_FETCHED_AT_EXIT records=$COLD_FR_EXIT bytes=$COLD_FB_EXIT (c1 serve drained)"
-run_fc_child 2 "$OUT/memstore-c1" "$PROXY_A" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH"
+run_fc_child 2 "$OUT/memstore-c1" "$PROXY_A" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH"
 [[ -n $CK_MS ]] || { tail -20 "$OUT/guest-c2.log" >&2 || true; tail -20 "$OUT/serve-c2.log" >&2 || true; \
   abort_run "c2 (warm) never printed G9E_MARKER_OK"; }
 WARM_MS=$CK_MS
@@ -967,7 +975,7 @@ fi
 # =================================================================================
 log "XPEER: child c3 on a fresh memory store through peer B's proxy"
 sleep 12
-run_fc_child 3 "$OUT/memstore-c3" "$PROXY_B" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH"
+run_fc_child 3 "$OUT/memstore-c3" "$PROXY_B" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH"
 [[ -n $CK_MS ]] || { tail -20 "$OUT/guest-c3.log" >&2 || true; tail -20 "$OUT/serve-c3.log" >&2 || true; \
   abort_run "c3 (xpeer) never printed G9E_MARKER_OK"; }
 XP_MS=$CK_MS
@@ -1076,7 +1084,7 @@ fi
 # artifact-layout-aware (v1 fixed-stride / v2 lengths table, Phase 20 F2).
 # =================================================================================
 log "F3: torn artifact — child c4's first fetch-on-miss must die loud"
-python3 - "$OUT/store-parent/snap-$MHASH" "$OUT/store-parent/torn-snap-$MHASH" <<'PYEOF'
+python3 - "$OUT/store-parent/snap-$ART_MHASH" "$OUT/store-parent/torn-snap-$ART_MHASH" <<'PYEOF'
 import sys, struct
 src, dst = sys.argv[1], sys.argv[2]
 data = bytearray(open(src, 'rb').read())
@@ -1116,8 +1124,8 @@ else:
 open(dst, 'wb').write(bytes(data))
 print(f'TORN_RECORDS={n}')
 PYEOF
-chmod o+r "$OUT/store-parent/torn-snap-$MHASH"
-run_fc_child 4 "$OUT/memstore-c4" "$PROXY_A" "http://$ORIGIN_IP:$ORIGIN_PORT/torn-snap-$MHASH"
+chmod o+r "$OUT/store-parent/torn-snap-$ART_MHASH"
+run_fc_child 4 "$OUT/memstore-c4" "$PROXY_A" "http://$ORIGIN_IP:$ORIGIN_PORT/torn-snap-$ART_MHASH"
 tn_serve_dead=0; tn_rc=""
 for _ in $(seq 300); do   # up to 30 s
   if ! kill -0 "${C_SRV[4]:-}" 2>/dev/null; then
@@ -1183,7 +1191,8 @@ done
 if [[ $REGRESS = 1 ]]; then
 log "regression r1: scripts/gate9d-fc-memcow.sh (43 checks)"
 r1_ok=0
-if bash "$ROOT/scripts/gate9d-fc-memcow.sh" > "$OUT/r1-gate9d.log" 2>&1; then
+# Child gates own and recreate their OUT; isolate it from this gate's logs.
+if OUT="$OUT/r1-gate9d" P0="$P0" bash "$ROOT/scripts/gate9d-fc-memcow.sh" > "$OUT/r1-gate9d.log" 2>&1; then
   grep -q 'GATE9D_PASS (43 checks' "$OUT/r1-gate9d.log" && r1_ok=1
 fi
 if [[ $r1_ok = 1 && -z $(grep '^GATE9D_FAIL' "$OUT/r1-gate9d.log") ]]; then
@@ -1194,7 +1203,7 @@ fi
 
 log "regression r2: scripts/gate9c-firecracker.sh (44 checks)"
 r2_ok=0
-if bash "$ROOT/scripts/gate9c-firecracker.sh" > "$OUT/r2-gate9c.log" 2>&1; then
+if OUT="$OUT/r2-gate9c" P0="$P0" bash "$ROOT/scripts/gate9c-firecracker.sh" > "$OUT/r2-gate9c.log" 2>&1; then
   grep -q 'GATE9C_PASS (44 checks' "$OUT/r2-gate9c.log" && r2_ok=1
 fi
 if [[ $r2_ok = 1 && -z $(grep '^GATE9C_FAIL' "$OUT/r2-gate9c.log") ]]; then
@@ -1203,16 +1212,16 @@ else
   bad r2_gate9c "(see $OUT/r2-gate9c.log: $(grep '^GATE9C_FAIL' "$OUT/r2-gate9c.log" | head -3 | tr '\n' '|')"
 fi
 
-log "regression r3: cargo test -p agentvfs (225)"
+log "regression r3: cargo test -p agentvfs (744)"
 r3_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r3-cargo-test.log" 2>&1; then
   r3_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r3-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r3_total:-0} = 225 ]]; then
+if [[ ${r3_total:-0} = 744 ]]; then
   ok r3_cargo_test "($r3_total tests passed across all targets)"
 else
-  bad r3_cargo_test "(got ${r3_total:-0} passed, want 225 — see $OUT/r3-cargo-test.log)"
+  bad r3_cargo_test "(got ${r3_total:-0} passed, want 744 — see $OUT/r3-cargo-test.log)"
 fi
 
 log "regression r4: cargo clippy --workspace --locked -- -D warnings"

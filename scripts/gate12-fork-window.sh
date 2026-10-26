@@ -1357,11 +1357,19 @@ ev T2_SPLIT_MS "$T2_SPLIT_MS"
 ev MHASH "$MHASH"
 "$memsnap" join --light mem "$MHASH" "$STORE" "$STORE/light-$MHASH" || abort_run "join --light failed (rc=$?)"
 cp "$STORE/light-$MHASH" "$LIGHT"
-"$memsnap" export "$MHASH" "$STORE" "$STORE/snap-$MHASH" || abort_run "memsnap export failed (rc=$?)"
-ART_BYTES=$(stat -c %s "$STORE/snap-$MHASH" 2>/dev/null || echo 0)
+# Manifest v4 contract: the artifact carries its OWN manifest hash
+# (ART_MHASH == MHASH for the v1/v2 pass-through; a v4 source resolves to
+# a dense v3 artifact under a new hash). Artifact filename / fetch URLs /
+# serve adoption use ART_MHASH; the light stream and the local serves
+# keep $MHASH.
+EXP_OUT=$("$memsnap" export "$MHASH" "$STORE" "$STORE/snap-export.tmp") || abort_run "memsnap export failed (rc=$?)"
+ART_MHASH=$(echo "$EXP_OUT" | sed -n 's/^EXPORTED bytes=[0-9]* artifact_mhash=//p')
+[[ -n $ART_MHASH ]] || abort_run "memsnap export printed no artifact_mhash: $EXP_OUT"
+mv "$STORE/snap-export.tmp" "$STORE/snap-$ART_MHASH"
+ART_BYTES=$(stat -c %s "$STORE/snap-$ART_MHASH" 2>/dev/null || echo 0)
 ev T2_ARTIFACT_BYTES "$ART_BYTES"
-chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$MHASH" "$STORE/light-$MHASH"
-echo "G12_T2 split=${T2_SPLIT_MS}ms manifest=$MHASH artifact=${ART_BYTES}B" >&2
+chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$ART_MHASH" "$STORE/light-$MHASH"
+echo "G12_T2 split=${T2_SPLIT_MS}ms manifest=$MHASH artifact=${ART_BYTES}B artifact_mhash=$ART_MHASH" >&2
 
 origin_start
 judge t2_fabric_up 1 1 "(scheduler + peers healthy; nginx origin answers /version through peer A's proxy; artifact ${ART_BYTES}B)"
@@ -1493,9 +1501,9 @@ t2_child() { # <tag> <proxy> <target-store> [extra serve flags...]
     "http://$ORIGIN_IP:$ORIGIN_PORT/light-$MHASH" \
     || abort_run "light stream fetch via $proxy failed"
   local tq; tq=$(now_ms)
-  "$memsnap" serve mem "$MHASH" "$tstore" \
+  "$memsnap" serve mem "$ART_MHASH" "$tstore" \
     --qmp "$OUT/qmp12-$tag.sock" --ready "$OUT/ready12-$tag" --stream "$OUT/light12-$tag.vmstate" \
-    --fetch "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH" --proxy "http://$proxy" "$@" -- \
+    --fetch "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH" --proxy "http://$proxy" "$@" -- \
     "$QEMU_BIN" "${QEMU_BASE[@]}" \
       -chardev socket,id=vfs,path="$OUT/vhost12-$tag.sock" \
       -serial "file:$OUT/gate12-guest-$tag.log" \

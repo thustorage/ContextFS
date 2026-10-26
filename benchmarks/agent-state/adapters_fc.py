@@ -163,11 +163,10 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 + full splits + raw mem kept + File restore) — a Diff mem
                 file cannot be File-loaded, so the fallback must pick the
                 chain at the checkpoint already.
-  fork N:       per child — store layered on parent_store, own memsnap
-                serve on the checkpoint manifest + parent store, own
-                daemon (AGENTVFS_MEMSERVE_SOCK) + FC, snapshot/load Uffd
-                (the gate9d D5 shape), GO with fork:len; the verb blocks
-                to last-child-done.
+  fork N:       per child — store layered on parent_store, own daemon
+                (AGENTVFS_MEMSERVE_SOCK) + FC, snapshot/load Uffd; one
+                family memsnap serve by default (per-child serves on opt-out),
+                GO with fork:len; the verb blocks to last-child-done.
 """
 import json
 import os
@@ -375,6 +374,7 @@ class FcAgentvfsAdapter:
         self._pool_seq = 0
         self._serve_seq = 0
         self.pooled_serve = None      # {"manifest","dir","proc"} for the latest checkpoint
+        self.active_serve = None      # claimed {"manifest","dir"}; proc is serve_proc
         self.restore_mode = os.environ.get("AGENTVFS_FC_RESTORE", "uffd")
         self.pool_size = (int(os.environ.get("AGENTVFS_FC_POOL", "1"))
                           if self.restore_mode != "file" else 0)
@@ -384,6 +384,15 @@ class FcAgentvfsAdapter:
         # → first checkpoint is Full; Diff checkpoints inherit against
         # it. Updated at every checkpoint and at every rollback claim.
         self.mem_base = None
+        # Manifest v4: the parent-chain DEPTH of mem_base (a dense full is 0,
+        # each sparse Diff +1). Drives the dense-flatten cadence (default 16),
+        # which keeps the resolver's chain walk bounded without a parentless
+        # live capture; updated from the landed manifest's real head at every
+        # land/restore/fork. A failed land leaves it and mem_base unchanged.
+        self.mem_depth = 0
+        # Touched-set hints keyed by the exact manifest being served. A hint
+        # is reused only for the same snapshot; load_thint checks the pin again.
+        self.serve_thint = {}
         # Phase 32: AGENTVFS_FC_CKPT=fs — RAM-free checkpoints for a
         # pure-inplace lineage. The state triple collapses to the CAS root
         # (no RAM snapshot/split per checkpoint); the lineage only ever
@@ -412,8 +421,8 @@ class FcAgentvfsAdapter:
         self.landed_root = None
         # --defer-land async land (fs-arm mem side, DISTINCT from the p57
         # block trackers above): the CAPTURED-unlanded live Diff as
-        # (label, mhash, proc), set only when _async_land() armed and the
-        # split was a live Diff. ckpt_manifest[label]/mem_base promote
+        # (label, mhash, proc, capture_depth), set only when _async_land()
+        # armed and the split was a live Diff. ckpt_manifest[label]/mem_base promote
         # ONLY at LANDED (post_verb's _land_pending_mem) — a lost land
         # leaves the lineage at the previous manifest and the next Diff
         # chains past it (sound, torn-tail-safe). Adapter death lands the
@@ -525,6 +534,37 @@ class FcAgentvfsAdapter:
         # fork f2 suffix-bound parity, rc validation clean);
         # AGENTVFS_FC_FAMILY_SERVE=0 opts back out to per-child serves.
         return os.environ.get("AGENTVFS_FC_FAMILY_SERVE") != "0"
+
+    @staticmethod
+    def _fc_serve_hints():
+        # Reuse a prior serve's touched set only after its A/B. Default OFF.
+        return os.environ.get("AGENTVFS_FC_SERVE_HINTS") == "1"
+
+    @staticmethod
+    def _fc_serve_prefault():
+        # Fill hinted pages into each child instead of only warming the store.
+        return os.environ.get("AGENTVFS_FC_SERVE_PREFAULT") == "1"
+
+    @staticmethod
+    def _fc_sibling_echo():
+        # Best-effort cross-child fault echo; independent of hint prefetch.
+        return os.environ.get("AGENTVFS_FC_SIBLING_ECHO") == "1"
+
+    def _serve_hint_flags(self, manifest):
+        if not self._fc_serve_hints():
+            return []
+        hints = self.serve_thint.get(manifest)
+        if not hints:
+            return []
+        flags = ["--hints", hints]
+        if self._fc_serve_prefault():
+            flags.append("--prefault")
+        return flags
+
+    def _record_serve_thint(self, manifest, text):
+        found = list(re.finditer(r"^TOUCHED ([0-9a-f]{64})$", text, re.M))
+        if found:
+            self.serve_thint[manifest] = found[-1].group(1)
 
     @staticmethod
     def _hugepages():
@@ -703,6 +743,19 @@ class FcAgentvfsAdapter:
         # change when off. Default OFF; AGENTVFS_FC_CENSUS=1.
         v = os.environ.get("AGENTVFS_FC_CENSUS")
         return v is not None and v not in ("0", "false", "off")
+
+    @staticmethod
+    def _proc_pss_bytes(proc):
+        if proc is None:
+            return None
+        try:
+            with open(f"/proc/{proc.pid}/smaps_rollup") as f:
+                for line in f:
+                    if line.startswith("Pss:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError):
+            return None
+        return None
 
     def _fixture_bootstrap(self):
         return self.fixture / ("boot-dax.rafs" if self._dax() else "boot.rafs")
@@ -965,12 +1018,16 @@ class FcAgentvfsAdapter:
         and --backend-sock (nydusd's SET_MEM_TABLE registration) before
         either peer connects (gate9d start_serve order)."""
         slog = open(dir / "serve.log", "ab", buffering=0)
+        argv = [MEMSNAP, "serve", "--firecracker",
+                "--manifest", manifest, "--store", str(store),
+                "--sock", str(dir / "serve.sock"),
+                "--backend-sock", str(dir / "serve-backend.sock")]
+        hint_flags = self._serve_hint_flags(manifest)
+        argv += hint_flags
+        if hint_flags:
+            slog.write(f"SERVE_HINTS manifest={manifest} flags={' '.join(hint_flags)}\n".encode())
         proc = subprocess.Popen(
-            [MEMSNAP, "serve", "--firecracker",
-             "--manifest", manifest, "--store", str(store),
-             "--sock", str(dir / "serve.sock"),
-             "--backend-sock", str(dir / "serve-backend.sock")],
-            stdin=subprocess.DEVNULL, stdout=slog, stderr=subprocess.STDOUT)
+            argv, stdin=subprocess.DEVNULL, stdout=slog, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
         while time.time() < deadline:
             if (dir / "serve.sock").exists() and (dir / "serve-backend.sock").exists():
@@ -989,6 +1046,12 @@ class FcAgentvfsAdapter:
         slog = open(log_path, "ab", buffering=0)
         argv = [MEMSNAP, "serve", "--firecracker",
                 "--manifest", manifest, "--store", str(store)]
+        hint_flags = self._serve_hint_flags(manifest)
+        argv += hint_flags
+        if hint_flags:
+            slog.write(f"SERVE_HINTS manifest={manifest} flags={' '.join(hint_flags)}\n".encode())
+        if self._fc_sibling_echo() and len(cdirs) > 1:
+            argv.append("--echo")
         for d in cdirs:
             argv += ["--sock", str(d / "serve.sock"),
                      "--backend-sock", str(d / "serve-backend.sock")]
@@ -1007,9 +1070,26 @@ class FcAgentvfsAdapter:
         raise RuntimeError(f"memsnap family serve sockets never appeared — see {log_path}")
 
     def _kill_active(self):
-        for p in (self.fc_proc, self.nydusd_proc, self.serve_proc):
+        for p in (self.fc_proc, self.nydusd_proc):
             if p and p.poll() is None:
                 p.kill()
+        if self.serve_proc:
+            if self._fc_serve_hints():
+                try:
+                    rc = self.serve_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.serve_proc.kill()
+                    rc = None
+                if rc == 0 and self.active_serve:
+                    try:
+                        text = (self.active_serve["dir"] / "serve.log").read_text(
+                            errors="replace")
+                        self._record_serve_thint(self.active_serve["manifest"], text)
+                    except OSError:
+                        pass
+            elif self.serve_proc.poll() is None:
+                self.serve_proc.kill()
+        self.active_serve = None
         self.fc_proc = self.nydusd_proc = self.serve_proc = None
         for f in ("vhost.sock", "api.sock", "fc.sock",
                   "serve.sock", "serve-backend.sock"):
@@ -1059,10 +1139,12 @@ class FcAgentvfsAdapter:
         ps = self.pooled_serve
         self.pooled_serve = None
         if ps and ps["manifest"] == manifest and ps["proc"].poll() is None:
+            self.active_serve = {"manifest": manifest, "dir": ps["dir"]}
             return ps["dir"], ps["proc"], True
         if ps and ps["proc"].poll() is None:
             ps["proc"].kill()
         proc = self._start_serve(manifest, self._store(), self.act)
+        self.active_serve = {"manifest": manifest, "dir": self.act}
         return self.act, proc, False
 
     def _glog_tail(self, marker, timeout=600):
@@ -1161,19 +1243,19 @@ class FcAgentvfsAdapter:
             # guest rename LOWER dirs (stock answers EXDEV), and the block
             # initrd's overlay.ko is vermagic-paired to it (a stock-kernel
             # block boot fails loudly at the overlay mount). FS-arm runs —
-            # plain AND DAX — default to vmlinuz-notify2lazyprobe
-            # (2026-10-20, the p126 flip, owner call): the notify2 stack +
-            # the p126 epoch lazy invalidation — the INVALIDATE_ALL apply
-            # is the stock fc->epoch bump, not shrink_dcache_sb (rollback
-            # ~330 ms eager -> ~83 ms matrix median; the gate14 fs-arm
-            # certification column PASSED 48/48 on the frozen budgets).
-            # vmlinuz-notify2probe / vmlinuz-daxprobe /
-            # vmlinuz-compound / vmlinuz-dax remain the fallbacks.
-            # AGENTVFS_FC_KERNEL wins.
+            # plain AND DAX — default to vmlinuz-rellessprobe
+            # (2026-10-25, the p130 flip): the p126 notify/lazy stack plus
+            # release-less read-only opens. Evidence: 2+2 A/Bs on two
+            # instances, old-kernel fallback, and the gate14 fs-arm column
+            # PASS 48/48 on v4 + children-index opt-in + this kernel.
+            # notify2lazyprobe / notify2probe / daxprobe / compound / dax
+            # remain the fallbacks. AGENTVFS_FC_KERNEL wins.
             "kernel_image_path": os.environ.get(
                 "AGENTVFS_FC_KERNEL",
                 str(FIX / "vmlinuz-dax")
                 if self._block() and (FIX / "vmlinuz-dax").exists()
+                else str(FIX / "vmlinuz-rellessprobe")
+                if (FIX / "vmlinuz-rellessprobe").exists()
                 else str(FIX / "vmlinuz-notify2lazyprobe")
                 if (FIX / "vmlinuz-notify2lazyprobe").exists()
                 else str(FIX / "vmlinuz-notify2probe")
@@ -1315,6 +1397,10 @@ class FcAgentvfsAdapter:
             raise RuntimeError("baseline memsnap split produced no manifest")
         (self.sandbox / "snap-baseline.mem").unlink()   # opt 3, as on the verb path
         self.mem_base = manifest.strip()
+        # manifest v4: the baseline is a parentless Full — depth 0 (the
+        # first Diff of the chain is depth 1; the every-N full cadence
+        # counts from here).
+        self.mem_depth = 0
         rec = {"snap_us": int(t_snap), "split_us": int(t_split),
                "manifest": self.mem_base, "fs_root": fs_root,
                "store_bytes": int(sh_out(
@@ -2037,7 +2123,10 @@ class FcAgentvfsAdapter:
         checkpoint (sound)."""
         if self.pending_mem_land is None:
             return None
-        label, mhash, proc = self.pending_mem_land
+        # the 4th slot is the CAPTURE-time depth (full/flatten/knob-off 0,
+        # sparse Diff parent+1) — the land promotes it directly, no
+        # manifest-head spawn on this path
+        label, mhash, proc, capture_depth = self.pending_mem_land
         t0 = time.perf_counter()
         try:
             self._trigger_land_mem()  # idempotent; p109 may have fired it at resume
@@ -2073,6 +2162,15 @@ class FcAgentvfsAdapter:
             return out
         self.ckpt_manifest[label] = mhash
         self.mem_base = mhash
+        # manifest v4: the landed Diff's depth is the capture-time one —
+        # the mhash the land just made durable is exactly the capture's
+        # final mhash (the `landed` line matched it above), so the depth
+        # the capture computed for that body is its real depth. A failed
+        # land never reaches this line: depth stays at the previous
+        # manifest exactly as mem_base does. (No manifest-head spawn on
+        # this hot path; the head query is for history manifests — see
+        # _mem_depth_promote.)
+        self.mem_depth = capture_depth
         self.pending_mem_land = None
         out = {
             "mem_land_us": int((time.perf_counter() - t0) * 1e6),
@@ -2148,6 +2246,63 @@ class FcAgentvfsAdapter:
             f"async checkpoint: store ref {ref} is neither the last landed "
             f"root {self.landed_root} nor any recorded checkpoint root "
             "(a land was lost)")
+
+    def _manifest_head_info(self, manifest, store=None):
+        """Manifest v4 (the sparse firecracker Diff form): read a landed
+        manifest's REAL head (version/depth/parent) via the memsnap CLI's
+        manifest-head probe — a body-head read, no page-map expansion and
+        no parent-chain walk. The depth consumer at every land/restore/
+        fork boundary: restore targets are history labels, so a checkpoint
+        count would guess wrong; the manifest itself cannot."""
+        head = sh_out([MEMSNAP, "manifest-head", str(manifest),
+                       str(store or self._store())])
+        info = json.loads(head)
+        if info["version"] not in (3, 4):
+            raise RuntimeError(
+                f"manifest-head: {manifest} is version {info['version']} — "
+                "not a firecracker snapshot")
+        return info
+
+    def _full_every(self):
+        """AGENTVFS_FC_FULL_EVERY: a DENSE FULL MANIFEST FLATTEN every N
+        generations of sparse-Diff depth — the adapter-side bound on the
+        v4 parent chain. NOT a parentless Full: the checkpoint still
+        chains against mem_base (same inheritance, same dirty bitmap);
+        only the split's format flips to self-contained dense v3
+        (AGENTVFS_MEM_SPARSE=0 in the split process), which cuts the
+        chain and resets the depth to 0. The Rust resolver enforces its
+        own hard cap at 64 regardless. Default 16; 0 disables the
+        cadence (chains then end at the resolver cap, loudly)."""
+        raw = os.environ.get("AGENTVFS_FC_FULL_EVERY")
+        if raw is None:
+            return 16
+        n = int(raw)
+        if n < 0:
+            raise RuntimeError(f"AGENTVFS_FC_FULL_EVERY={raw} must be >= 0")
+        return n
+
+    @staticmethod
+    def _sparse_enabled():
+        """AGENTVFS_MEM_SPARSE as the Rust split reads it: 0/off/false
+        (case-insensitive) disable the sparse form; unset or any other
+        value keeps it on. Used for the capture-time depth bookkeeping —
+        a globally-disabled knob makes every Diff a dense v3 (depth 0),
+        so no chain can grow even without the cadence."""
+        v = os.environ.get("AGENTVFS_MEM_SPARSE")
+        if v is None:
+            return True
+        return v.lower() not in ("0", "off", "false")
+
+    def _mem_depth_promote(self, manifest):
+        """Refresh `mem_depth` from the manifest's REAL head (manifest v4
+        carries the parent-chain depth in-band; a v3 full is 0). Called at
+        every LANDED promotion — sync checkpoint land, defer-land success,
+        restore/rollback claim, fork — so the full cadence and the
+        next Diff's expected depth track the actual lineage, never a
+        checkpoint count. A FAILED land never reaches here: mem_base and
+        mem_depth stay at the previous manifest together."""
+        self.mem_depth = int(self._manifest_head_info(manifest)["depth"])
+        return self.mem_depth
 
     def _live_memfd(self):
         """Broker the active FC process's guest_mem memfd (Leg 2, p46):
@@ -2248,7 +2403,20 @@ class FcAgentvfsAdapter:
         # parent's chunk hash; guest-written pages are dirty-tracked and
         # present in the Diff. FC's dirty tracking (KVM log / mincore) is
         # a superset of truly-dirty, so inheritance is content-correct.
+        # Manifest v4 — the chain bound is a DENSE FLATTEN cadence, not a
+        # parentless capture: a parentless live Full would read the lazy-
+        # restored VM's mincore-absent pages as zero even where the parent
+        # holds content. When the LANDED chain's depth reaches the cadence
+        # (AGENTVFS_FC_FULL_EVERY, default 16) the next Diff still chains
+        # against mem_base (same dirty bitmap, same inheritance) but the
+        # split runs with AGENTVFS_MEM_SPARSE=0 in THAT process only,
+        # emitting a self-contained dense v3 (absent pages inherit through
+        # the resolved parent chain) — depth resets to 0 without ever
+        # re-walking resident memory.
         full = self.mem_base is None or not uffd
+        flatten = (not full and self.mem_base is not None
+                   and self._full_every() > 0
+                   and self.mem_depth >= self._full_every())
         live = self._live() and uffd
         pf = None   # p57: the pre-pause pairing preflight (knob-armed only)
         if self._block() and self._async_harvest():
@@ -2435,6 +2603,23 @@ class FcAgentvfsAdapter:
         if block_root is not None and block_root != fs_root:
             raise RuntimeError(
                 f"block checkpoint: verb root {block_root} != store ref {fs_root}")
+        # capture_depth: the depth this split's manifest carries. full /
+        # flatten and a globally-disabled sparse knob all emit self-
+        # contained dense v3 (depth 0); a sparse Diff is its parent's depth
+        # + 1. Computed at CAPTURE so a successful land promotes WITHOUT
+        # spawning a manifest-head probe (only restore/rollback/fork —
+        # history manifests — pay that query, see _mem_depth_promote).
+        capture_depth = 0 if (full or flatten
+                              or not self._sparse_enabled()) \
+            else self.mem_depth + 1
+        # The flatten cadence's knob: a dense flatten runs THIS split with
+        # AGENTVFS_MEM_SPARSE=0 in the SPLIT PROCESS ONLY (per-invocation
+        # env — never the adapter's global environment; memsnap reads the
+        # knob at each split entry).
+        split_env = None
+        if flatten:
+            split_env = dict(os.environ)
+            split_env["AGENTVFS_MEM_SPARSE"] = "0"
         if live:
             # the split runs while Paused: mem_base inheritance, the
             # manifest commit, and the present-page census all see the
@@ -2469,7 +2654,9 @@ class FcAgentvfsAdapter:
                 if defer:
                     # --defer-land: the capture mutates the store NOT AT
                     # ALL (memsnap rejects --defer-land without --live
-                    # --incremental, hence the not-full gate).
+                    # --incremental, hence the not-full gate). A flatten
+                    # Diff defers like any other (it still chains against
+                    # mem_base; only the emitted format is dense).
                     split_cmd += ["--defer-land"]
                 # loud on failure (sh_out would return "" silently): a
                 # failed live split must abort the checkpoint, never hand
@@ -2486,7 +2673,7 @@ class FcAgentvfsAdapter:
                     proc = subprocess.Popen(
                         split_cmd, stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        text=True, pass_fds=(memfd,))
+                        text=True, pass_fds=(memfd,), env=split_env)
                     line = proc.stdout.readline()
                     t_split = (time.perf_counter() - t2) * 1e6
                     if not line.startswith("captured "):
@@ -2498,12 +2685,14 @@ class FcAgentvfsAdapter:
                             f"(rc={proc.returncode}): {err.strip()[:500]}")
                     manifest = line[len("captured "):].strip()
                     # the mhash is final at capture, but the lineage
-                    # promotes ONLY at LANDED (see _land_pending_mem)
-                    self.pending_mem_land = (label, manifest, proc)
+                    # promotes ONLY at LANDED (see _land_pending_mem); the
+                    # capture-time depth rides the tracker so the land
+                    # promotes without a manifest-head spawn
+                    self.pending_mem_land = (label, manifest, proc, capture_depth)
                 else:
                     r = subprocess.run(split_cmd, pass_fds=(memfd,),
                                        capture_output=True, text=True,
-                                       check=False)
+                                       check=False, env=split_env)
                     if r.returncode != 0 or not r.stdout.strip():
                         raise RuntimeError(
                             f"live memsnap split failed (rc={r.returncode}): "
@@ -2544,7 +2733,7 @@ class FcAgentvfsAdapter:
                          "--fs-root", fs_root]
             if not full:
                 split_cmd += ["--incremental", "--parent-manifest", self.mem_base]
-            manifest = sh_out(split_cmd)
+            manifest = sh_out(split_cmd, env=split_env)
             t_split = (time.perf_counter() - t2) * 1e6
             self.fc("PATCH", "/vm", {"state": "Resumed"})
         if self.pending_mem_land is not None \
@@ -2554,7 +2743,7 @@ class FcAgentvfsAdapter:
             # ckpt_manifest/mem_base promote ONLY at LANDED (post_verb's
             # _land_pending_mem): the mhash is final at capture, but the
             # store objects exist only after the land — a failed land
-            # leaves the lineage at the previous manifest.
+            # leaves the lineage at the previous manifest (and its depth).
             self.ckpt_root[label] = fs_root
             self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
         elif self.pending_land == label:
@@ -2562,15 +2751,19 @@ class FcAgentvfsAdapter:
             # rollback target) stays at the PRIOR landed checkpoint's value
             # until the land completes (post_verb promotes it). The RAM
             # half (ckpt_snap/ckpt_manifest/mem_base) lands now: it is
-            # durable and immutable the moment the split commits.
+            # durable and immutable the moment the split commits. The
+            # depth rides capture_depth — full/flatten/knob-off are 0, a
+            # sparse Diff is parent+1, exactly what the split encoded.
             self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
             self.ckpt_manifest[label] = manifest.strip()
             self.mem_base = manifest.strip()   # newest memory state on this VM
+            self.mem_depth = capture_depth
         else:
             self.ckpt_root[label] = fs_root
             self.ckpt_snap[label] = self.sandbox / f"snap-{label}.vmstate"
             self.ckpt_manifest[label] = manifest.strip()
             self.mem_base = manifest.strip()   # newest memory state on this VM
+            self.mem_depth = capture_depth
         if uffd and not live:
             # opt 3: the raw mem file is redundant once the split lands
             # (rollback/fork ride the memserve path); kept in file mode.
@@ -2599,6 +2792,16 @@ class FcAgentvfsAdapter:
             "fs_us": int((t1 - t0) * 1e6),
             "snap_type": "Full" if full else "Diff",
             "live": live,
+            # manifest v4: the standing lineage depth at record time (a
+            # --defer-land capture promotes at LANDED, post_verb), and the
+            # depth the capture itself carries (full/flatten/knob-off 0,
+            # sparse Diff parent+1) — the land applies it as mem_depth.
+            # mem_flatten marks a dense-full-manifest flatten: a Diff
+            # against mem_base, split knob-off in-process, whose
+            # self-contained v3 cuts the chain and resets the depth.
+            "mem_depth": self.mem_depth,
+            "mem_capture_depth": capture_depth,
+            "mem_flatten": flatten,
             "fadv_dropped": m_fadv,
             "rewarm_us": m_rewarm,
             "diff_pages": diff_pages,
@@ -2781,8 +2984,11 @@ class FcAgentvfsAdapter:
                  f"GO {seq_k} {resume if resume is not None else '-'}"
                  f" lin:restore{self._restore_n}\n".encode())
         # the claimed VM process started from this manifest — the next
-        # checkpoint's incremental split inherits against it
+        # checkpoint's incremental split inherits against it (and its
+        # depth: the restored label may sit anywhere in the chain, so the
+        # real manifest head decides, never a checkpoint count)
         self.mem_base = manifest
+        self._mem_depth_promote(manifest)
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -3150,8 +3356,10 @@ class FcAgentvfsAdapter:
                  f"GO {seq_k} {resume if resume is not None else '-'}"
                  f" lin:restore{self._restore_n}\n".encode())
         # the restored VM's memory == this manifest's content (file mode
-        # always Full-splits, but keep the tracker truthful)
+        # always Full-splits, but keep the tracker truthful — depth from
+        # the real head, as on the uffd path)
         self.mem_base = self.ckpt_manifest[label]
+        self._mem_depth_promote(self.mem_base)
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -3164,12 +3372,13 @@ class FcAgentvfsAdapter:
 
     # ---------------------------------------------------------- fork
     def _fork(self, extra):
-        """Lazy children from the last checkpoint (gate9d D5 shape): per
-        child — own store layered on parent_store, own memsnap serve on
-        the checkpoint manifest + parent store, own daemon + FC,
-        snapshot/load with the uffd backend (File backend + raw mem file
-        under AGENTVFS_FC_RESTORE=file), GO with fork:len. Children replay
-        the suffix in fork-mode and are discarded after measurement.
+        """Lazy children from the last checkpoint (gate9d D5 shape): each
+        child gets a layered store, daemon and FC; the default family serve
+        shares one memsnap process on the checkpoint manifest + parent store.
+        Restore uses the uffd backend (File + raw mem under FC_RESTORE=file),
+        then GO with fork:len. Children replay the suffix and are discarded.
+        AGENTVFS_FC_FORK_PSS=1 adds each child's final FC+nydusd PSS, or null
+        if either process already exited.
 
         Latency note: BLOCKS until all children finish the suffix (the
         parent's GO goes out after) — the reference semantics the other
@@ -3204,10 +3413,14 @@ class FcAgentvfsAdapter:
                 "checkpoint record's mem_land_error)")
         vmstate = self.ckpt_snap[parent_ckpt]
         manifest = self.ckpt_manifest[parent_ckpt]
+        # manifest v4: the fork point's real depth — the children's serves
+        # and (on the parent's continuation) the next Diff's inheritance
+        # all chain from this manifest, so the tracker reads its head.
+        self._mem_depth_promote(manifest)
         use_uffd = self.restore_mode != "file"
-        # p119: the fs/uffd arm may collapse the per-child serves into ONE
-        # family serve (opt-in knob, default off; the block arm's fork path
-        # is untouched and stays per-child).
+        # p119: the fs/uffd arm collapses the per-child serves into ONE
+        # family serve by default (=0 restores per-child serves; the block
+        # arm's fork path is untouched and stays per-child).
         family = (use_uffd and not self._block() and n >= 1
                   and self._fc_family_serve())
         family_serve = None
@@ -3417,6 +3630,11 @@ class FcAgentvfsAdapter:
                 done_at = time.perf_counter()
                 store_bytes = int(sh_out(["du", "-sb", str(c["dir"] / "store")]).split()[0]) \
                     if (c["dir"] / "store").exists() else 0
+                pss = None
+                if os.environ.get("AGENTVFS_FC_FORK_PSS") == "1":
+                    parts = [self._proc_pss_bytes(c["fc"]),
+                             self._proc_pss_bytes(c["nydusd"])]
+                    pss = sum(parts) if all(part is not None for part in parts) else None
                 # the serve prints SERVED when its streams are gone:
                 # kill the VMM+daemon, then let the serve exit on its own
                 for p in (c["fc"], c["nydusd"]):
@@ -3429,20 +3647,24 @@ class FcAgentvfsAdapter:
                     except subprocess.TimeoutExpired:
                         c["serve"].kill()
                     try:
+                        serve_text = (c["dir"] / "serve.log").read_text(errors="replace")
+                        self._record_serve_thint(manifest, serve_text)
                         sm = re.search(r"^SERVED faults=\d+ pages=\d+ bytes=(\d+)",
-                                       (c["dir"] / "serve.log").read_text(errors="replace"),
-                                       re.M)
+                                       serve_text, re.M)
                         served = int(sm.group(1)) if sm else None
                     except OSError:
                         pass
-                per_child.append({
+                rec = {
                     "idx": c["idx"], "load_us": c["load_us"],
                     "done_us": int((done_at - t0) * 1e6),
                     "store_bytes": store_bytes,
                     "served_bytes": served,
                     "done": "ASRUN_DONE" in text or "CHILD_DONE" in text,
                     "wedged": bool(c.get("wedged")),
-                })
+                }
+                if os.environ.get("AGENTVFS_FC_FORK_PSS") == "1":
+                    rec["pss_bytes"] = pss
+                per_child.append(rec)
             if family_serve is not None:
                 # p119: one wait for the whole family — every child's
                 # fc+nydusd are dead by now, so the family serve's streams
@@ -3458,6 +3680,7 @@ class FcAgentvfsAdapter:
                     ftext = family_log.read_text(errors="replace")
                 except OSError:
                     ftext = ""
+                self._record_serve_thint(manifest, ftext)
                 served_by_child = {
                     int(m.group(1)): int(m.group(2))
                     for m in re.finditer(

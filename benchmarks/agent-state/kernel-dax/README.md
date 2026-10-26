@@ -222,3 +222,28 @@ fails loudly (revert `fuse-notify-lazy-inval.patch` first).
     LAZYPROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
       bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
     # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-notify2lazyprobe
+
+## DAX read-only release-less open (fuse-relless-open.patch)
+
+`RELLESS=1` (→ `vmlinuz-relless`) / `RELLESSPROBE=1` (→
+`vmlinuz-rellessprobe`, plus the p98 reclaim probe, reverted at exit):
+on top of the lazy stack. The guest offers INIT flags2 bit 43
+(`FUSE_AGENTVFS_RELLESS`). When the daemon advertises it back and returns
+FOPEN bit 8 on a read-only open, `fuse_file_open` drops `ff->args`, putting
+the file on the stock no_open lifecycle: no daemon handle, no close-time
+FLUSH or RELEASE. DAX setupmapping remains inode-keyed and does not consume
+the handle.
+
+The daemon grants this only for `O_RDONLY`, sealed base, non-scratch,
+non-deleted files whose DAX layout is actually mappable. Writable opens,
+copied-up files and dedup-fragmented/unmappable files keep the normal
+handle path. No page-cache folios are attached, so the p91 compound/DAX
+conflict does not apply. `llseek` keeps the existing daemon `ENOSYS`
+fallback rather than adding a sparse-semantic approximation.
+
+    RELLESS=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-relless
+    RELLESSPROBE=1 BASE_CONFIG=/mnt/disk/agentstate/kbuild/config-6.17.13-dax-base \
+      bash benchmarks/agent-state/kernel-dax/build-guest-kernel.sh
+    # installs /mnt/disk/agentstate/fc-fixture/vmlinuz-rellessprobe

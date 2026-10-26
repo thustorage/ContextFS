@@ -9,6 +9,7 @@
 pub mod attrs;
 pub mod census;
 pub mod census_detail;
+mod children_index;
 pub mod compress;
 pub mod dax_dirty;
 pub mod error;
@@ -25,6 +26,7 @@ pub mod memserve_fc;
 pub mod notify;
 pub mod object_store;
 pub mod pack_store;
+mod reuse_cache;
 pub mod tree_delta;
 pub mod tree_serialize;
 pub mod upper_harvest;

@@ -660,9 +660,12 @@ start_fetch_child() { # <k> <target-store> <light-stream> <proxy>
   : > "$slog"
   rm -f "$OUT/ready97-c$k"
   TQ[$k]=$(now_ms)
-  "$memsnap" serve mem "$MHASH" "$tstore" \
+  # the fetching serve adopts the ARTIFACT's manifest hash (ART_MHASH;
+  # == MHASH for a v1/v2 pass-through export, the dense-v3 artifact hash
+  # for a v4 source)
+  "$memsnap" serve mem "$ART_MHASH" "$tstore" \
     --qmp "$OUT/qmp97-c$k.sock" --ready "$OUT/ready97-c$k" --stream "$light" \
-    --fetch "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH" --proxy "http://$proxy" -- \
+    --fetch "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH" --proxy "http://$proxy" -- \
     qemu-system-x86_64 "${QEMU_BASE[@]}" \
       -chardev socket,id=vfs,path="$OUT/vhost97-c$k.sock" \
       -serial "file:$OUT/gate97-guest-c$k.log" \
@@ -770,17 +773,25 @@ SPLIT_MS=$(( $(now_ms) - t0 ))
 MPACK_PRE=$(stat -c %s "$STORE/mem.pack" 2>/dev/null || echo 0)
 echo "G97_SPLIT_MS=$SPLIT_MS"
 echo "G97_SPLIT_MANIFEST=$MHASH"
+# Manifest v4 contract: the artifact carries its OWN manifest hash
+# (ART_MHASH == MHASH for the v1/v2 pass-through; a v4 source resolves to
+# a dense v3 artifact under a new hash). Artifact filename / fetch URLs /
+# adoption use ART_MHASH; the light stream is a source join and keeps the
+# source hash in its name.
 t0=$(now_ms)
-"$memsnap" export "$MHASH" "$STORE" "$STORE/snap-$MHASH" || abort_run "memsnap export failed (rc=$?)"
+EXP_OUT=$("$memsnap" export "$MHASH" "$STORE" "$STORE/snap-export.tmp") || abort_run "memsnap export failed (rc=$?)"
+ART_MHASH=$(echo "$EXP_OUT" | sed -n 's/^EXPORTED bytes=[0-9]* artifact_mhash=//p')
+[[ -n $ART_MHASH ]] || abort_run "memsnap export printed no artifact_mhash: $EXP_OUT"
+mv "$STORE/snap-export.tmp" "$STORE/snap-$ART_MHASH"
 EXPORT_MS=$(( $(now_ms) - t0 ))
-ART_BYTES=$(stat -c %s "$STORE/snap-$MHASH" 2>/dev/null || echo 0)
+ART_BYTES=$(stat -c %s "$STORE/snap-$ART_MHASH" 2>/dev/null || echo 0)
 "$memsnap" join --light mem "$MHASH" "$STORE" "$STORE/light-$MHASH" \
   || abort_run "memsnap join --light failed (rc=$?)"
 LIGHT_BYTES=$(stat -c %s "$STORE/light-$MHASH" 2>/dev/null || echo 0)
 # nydusd runs under umask 077; the nginx origin's workers (uid 101) must
 # traverse+read (gate9.5 run-7 finding)
-chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$MHASH" "$STORE/light-$MHASH"
-echo "G97_EXPORT_MS=$EXPORT_MS artifact=${ART_BYTES}B light=${LIGHT_BYTES}B"
+chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$ART_MHASH" "$STORE/light-$MHASH"
+echo "G97_EXPORT_MS=$EXPORT_MS artifact=${ART_BYTES}B light=${LIGHT_BYTES}B source_mhash=$MHASH artifact_mhash=$ART_MHASH"
 
 if [[ $SPLIT_MS -le 2000 && $ART_BYTES -gt 0 && $LIGHT_BYTES -gt 0 ]]; then
   ok split_export "(M1: split ${SPLIT_MS}ms <= 2000ms; artifact ${ART_BYTES}B + light stream ${LIGHT_BYTES}B exported in ${EXPORT_MS}ms)"

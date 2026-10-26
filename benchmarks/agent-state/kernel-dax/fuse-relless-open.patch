@@ -1,0 +1,65 @@
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -147,8 +147,19 @@
+ 		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp);
+ 		if (!err) {
+ 			ff->fh = outargp->fh;
+ 			ff->open_flags = outargp->open_flags;
++			/* A negotiated DAX read-only release-less open has no
++			 * daemon handle. DAX setupmapping is inode-keyed and never
++			 * consumes this fh, so the stock no_open lifecycle applies:
++			 * no FLUSH/RELEASE is owed on close. */
++			if (fm->fc->relless &&
++			    (ff->open_flags & FOPEN_AGENTVFS_RELLESS)) {
++				ff->open_flags &= ~FOPEN_AGENTVFS_RELLESS;
++				kfree(ff->args);
++				ff->args = NULL;
++				ff->fh = 0;
++			}
+ 		} else if (err != -ENOSYS) {
+ 			fuse_file_free(ff);
+ 			return ERR_PTR(err);
+ 		} else {
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -412,6 +412,10 @@
+  * the synchronous shrink_dcache_sb. Either side lacking the bit = the
+  * eager shrink, byte-identical to the p124 behavior. */
+ #define FUSE_AGENTVFS_NOTIFY_LAZY	(1ULL << 42)
++/* DAX read-only release-less open: INIT flags2 bit 43, FOPEN bit 8.
++ * The daemon uses it only on actually mappable sealed base files. */
++#define FUSE_AGENTVFS_RELLESS		(1ULL << 43)
++#define FOPEN_AGENTVFS_RELLESS		(1U << 8)
+ #define FUSE_AGENTVFS_NOTIFY_LISTEN	0x41470002
+ /* The pool: posted once at init-reply time, one repost per completion,
+  * freed (never reposted) on an -ECONNABORTED completion — the daemon's
+@@ -882,6 +886,9 @@
+ 	 * the INVALIDATE_ALL apply bumps fc->epoch instead of shrinking the
+ 	 * dcache. */
+ 	unsigned agentvfs_lazy_inval:1;
++
++	/** DAX read-only release-less opens (INIT flags2 bit 43). */
++	unsigned relless:1;
+ 
+ 	/** Is opendir/releasedir not implemented by fs? */
+ 	unsigned no_opendir:1;
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1436,6 +1436,8 @@
+ 				fc->agentvfs_notify = 1;
+ 			if (flags & FUSE_AGENTVFS_NOTIFY_LAZY)
+ 				fc->agentvfs_lazy_inval = 1;
++			if (flags & FUSE_AGENTVFS_RELLESS)
++				fc->relless = 1;
+ 			if (flags & FUSE_PARALLEL_DIROPS)
+ 				fc->parallel_dirops = 1;
+ 			if (flags & FUSE_HANDLE_KILLPRIV)
+@@ -1583,6 +1585,8 @@
+ 	 * reply lacks it against a stock/notify-only server and the apply
+ 	 * path stays on the eager shrink. */
+ 	flags |= FUSE_AGENTVFS_NOTIFY_LAZY;
++	/* Offer the DAX read-only release-less vendor bit as well. */
++	flags |= FUSE_AGENTVFS_RELLESS;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;

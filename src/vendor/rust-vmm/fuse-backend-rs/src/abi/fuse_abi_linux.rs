@@ -89,6 +89,10 @@ const FOPEN_STREAM: u32 = 16;
 // the close-time FLUSH round trip for handles that can never be dirty.
 const FOPEN_NOFLUSH: u32 = 32;
 
+// AGENTVFS LOCAL CHANGE: vendor FOPEN bit (1<<8) for a DAX read-only
+// release-less file. Upstream bits 0–7 are assigned through PASSTHROUGH.
+const FOPEN_RELLESS: u32 = 1 << 8;
+
 bitflags! {
     /// Options controlling the behavior of files opened by the server in response
     /// to an open or create request.
@@ -105,6 +109,8 @@ bitflags! {
         const STREAM = FOPEN_STREAM;
         /// don't flush data cache on close (unless FUSE_WRITEBACK_CACHE)
         const NOFLUSH = FOPEN_NOFLUSH;
+        /// DAX read-only release-less open (no daemon handle or RELEASE).
+        const AGENTVFS_RELLESS = FOPEN_RELLESS;
     }
 }
 
@@ -228,6 +234,11 @@ pub const AGENTVFS_NOTIFY: u64 = 1_u64 << 41;
 // notify channel is armed and `AGENTVFS_NOTIFY_LAZY` is not `=0`; either
 // side missing the bit = the eager shrink, byte-identical to p124.
 pub const AGENTVFS_NOTIFY_LAZY: u64 = 1_u64 << 42;
+
+// AGENTVFS LOCAL CHANGE: vendor INIT flag (flags2 bit 43) for DAX
+// read-only release-less opens. A patched guest offers it; the daemon
+// advertises only when DAX and the knob are enabled.
+pub const AGENTVFS_RELLESS: u64 = 1_u64 << 43;
 // === AGENTVFS LOCAL CHANGE END ===
 
 // This flag indicates whether to enable fd-passthrough. It was defined in the
@@ -507,6 +518,9 @@ bitflags! {
         /// negotiation bit (guest offer × daemon advertise; the INVALIDATE_ALL
         /// apply becomes the stock epoch bump instead of shrink_dcache_sb).
         const AGENTVFS_NOTIFY_LAZY = AGENTVFS_NOTIFY_LAZY;
+
+        /// AGENTVFS LOCAL CHANGE: DAX read-only release-less open negotiation.
+        const AGENTVFS_RELLESS = AGENTVFS_RELLESS;
     }
 }
 

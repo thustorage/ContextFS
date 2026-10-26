@@ -79,10 +79,25 @@ fn err(what: impl Into<String>) -> CasError {
 }
 
 /// Load just the manifest (serve needs no tail — the page-less stream
-/// already carried the device state).
+/// already carried the device state). The QEMU consumption gate: only the
+/// dense v1/v2 migration-stream forms may serve a QEMU stream. A
+/// firecracker manifest (dense v3) has a different page space, and a v4
+/// sparse manifest is not even decodable dense (its page map lives on the
+/// parent chain) — either here would mis-serve every fault, so reject both
+/// at startup rather than at the first fault.
 pub fn load_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
     let mbody = store.read_record(MMAN_TAG, manifest)?;
-    decode_manifest(&mbody)
+    let m = decode_manifest(&mbody)?;
+    if m.version != crate::memsnap::MANIFEST_VERSION
+        && m.version != crate::memsnap::MANIFEST_VERSION_BITMAP
+    {
+        return Err(err(format!(
+            "manifest version {} is not a QEMU migration-stream snapshot \
+             (firecracker snapshots serve through memsnap serve --firecracker)",
+            m.version
+        )));
+    }
+    Ok(m)
 }
 
 // -- VMA discovery -------------------------------------------------------------

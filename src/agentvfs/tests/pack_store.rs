@@ -2592,7 +2592,8 @@ fn p112_delete_ref_dir_backend() {
 // ---- p112c/d: the GC sweep (roots ∪ pins ∪ mem anchors) ----
 
 use agentvfs::memsnap::{
-    encode_manifest, BlockManifest, Manifest, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG,
+    encode_manifest, encode_sparse_manifest, BlockManifest, Manifest, SparseBlock, SparseManifest,
+    SparseRun, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG,
 };
 
 /// Heads must name TREE roots (the GC mark walk reads them as trees).
@@ -2738,6 +2739,170 @@ fn p112_gc_mem_sweep_refuses_without_anchors() {
     assert!(format!("{e}").contains("no mem-anchors"), "got: {e}");
 }
 
+/// A v4 anchor keeps its WHOLE parent chain: the sweep walks each layer's
+/// own runs (grandchild → child → dense v3 root) and keeps every layer's
+/// mman, mtail and named chunks — never just the newest anchor — while the
+/// unanchored manifest's records still sweep.
+#[test]
+fn p112_gc_mem_sweep_keeps_the_v4_parent_chain() {
+    let (dir, s) = pack_store();
+    let b_live = s.write_blob(b"live root content").unwrap();
+    let b_dead = s.write_blob(b"dead root content").unwrap();
+    let r_live = tree_root_with(&s, &[(b"/f", b_live)]);
+    let r_dead = tree_root_with(&s, &[(b"/f", b_dead)]);
+    checkpoint(&s);
+    s.write_ref("main", &r_live).unwrap();
+    s.write_ref("old", &r_dead).unwrap();
+
+    let mut mem = MemStore::open(dir.path()).unwrap();
+    let zero = agentvfs::memsnap::zero_chunk_hash();
+    // Chain chunks: c0/c1 live in the v3 root, c2 in the child, c3 in the
+    // grandchild.
+    let chunks: Vec<Hash> = (0..4u8)
+        .map(|i| mem.write_record(CHUNK_TAG, &page_body(10 + i)).unwrap())
+        .collect();
+    let [c0, c1, c2, c3] = chunks[..] else { unreachable!() };
+    let t0 = mem.write_record(MTAIL_TAG, b"tail-full").unwrap();
+    let t1 = mem.write_record(MTAIL_TAG, b"tail-diff1").unwrap();
+    let t2 = mem.write_record(MTAIL_TAG, b"tail-diff2").unwrap();
+    // Every capture primes the zero chunk (the zero slots name it):
+    // le64(4096) ‖ 4096 zero bytes.
+    let mut zbody = 4096u64.to_le_bytes().to_vec();
+    zbody.extend_from_slice(&[0u8; 4096]);
+    mem.write_record(CHUNK_TAG, &zbody).unwrap();
+
+    // The v3 full root: [c0, c1].
+    let m0 = write_manifest(&mut mem, r_live, &[c0, c1], t0);
+    // Child v4: slot 0 zero-overridden, slot 1 → c2 (depth 1, parent m0).
+    let m1 = {
+        let sp = SparseManifest {
+            depth: 1,
+            parent: m0,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 2 * 4096,
+                nonzero_runs: vec![SparseRun { start: 1, len: 1 }],
+                hashes: vec![c2],
+                zero_runs: vec![SparseRun { start: 0, len: 1 }],
+            },
+            tail_hash: t1,
+            branch: String::new(),
+            fs_root: r_live,
+        };
+        mem.write_record(MMAN_TAG, &encode_sparse_manifest(&sp).unwrap())
+            .unwrap()
+    };
+    // Grandchild v4: slot 0 → c3 (depth 2, parent m1).
+    let m2 = {
+        let sp = SparseManifest {
+            depth: 2,
+            parent: m1,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 2 * 4096,
+                nonzero_runs: vec![SparseRun { start: 0, len: 1 }],
+                hashes: vec![c3],
+                zero_runs: vec![],
+            },
+            tail_hash: t2,
+            branch: String::new(),
+            fs_root: r_live,
+        };
+        mem.write_record(MMAN_TAG, &encode_sparse_manifest(&sp).unwrap())
+            .unwrap()
+    };
+    // An unanchored v3 manifest with private records — swept.
+    let cdead = mem.write_record(CHUNK_TAG, &page_body(99)).unwrap();
+    let tdead = mem.write_record(MTAIL_TAG, b"tail-dead").unwrap();
+    let mdead = write_manifest(&mut mem, r_dead, &[cdead], tdead);
+    mem.note_mem_anchor(&r_live, &m2).unwrap();
+    mem.note_mem_anchor(&r_dead, &mdead).unwrap();
+    mem.commit().unwrap();
+    drop(mem);
+
+    let mem_before = std::fs::metadata(dir.path().join(MEM_PACK_FILE)).unwrap().len();
+    s.delete_ref("old").unwrap();
+    let out = s.gc(true).unwrap();
+    let mem_after = std::fs::metadata(dir.path().join(MEM_PACK_FILE)).unwrap().len();
+    assert!(mem_after < mem_before, "mem.pack swept ({mem_before} -> {mem_after})");
+    assert!(out.mem_bytes_reclaimed > 0);
+
+    let mem = MemStore::open(dir.path()).unwrap();
+    // The whole chain survives on the grandchild's anchor alone.
+    for (h, want) in [
+        (m2, None),
+        (m1, None),
+        (m0, None),
+        (c0, Some(page_body(10).as_slice())),
+        (c1, Some(page_body(11).as_slice())),
+        (c2, Some(page_body(12).as_slice())),
+        (c3, Some(page_body(13).as_slice())),
+    ] {
+        assert!(mem.read_record(MMAN_TAG, &h).is_ok() || mem.read_record(CHUNK_TAG, &h).is_ok(),
+            "chain record {h} must survive the sweep");
+        if let Some(body) = want {
+            assert_eq!(mem.read_record(CHUNK_TAG, &h).unwrap(), body);
+        }
+    }
+    for t in [t0, t1, t2] {
+        assert!(mem.read_record(MTAIL_TAG, &t).is_ok(), "every layer's tail survives ({t})");
+    }
+    assert!(mem.contains(&zero), "the zero chunk stays alive");
+    // The dead manifest and its private records are gone.
+    assert!(mem.read_record(MMAN_TAG, &mdead).is_err(), "dead manifest swept");
+    assert!(mem.read_record(CHUNK_TAG, &cdead).is_err(), "dead chunk swept");
+    assert!(mem.read_record(MTAIL_TAG, &tdead).is_err(), "dead tail swept");
+}
+
+/// A v4 anchor whose parent record is missing fails the sweep closed — the
+/// chain can never be silently truncated to the newest layer.
+#[test]
+fn p112_gc_mem_sweep_refuses_a_v4_missing_parent() {
+    let (dir, s) = pack_store();
+    let b = s.write_blob(b"root").unwrap();
+    let r = tree_root_with(&s, &[(b"/f", b)]);
+    checkpoint(&s);
+    s.write_ref("main", &r).unwrap();
+    let mut mem = MemStore::open(dir.path()).unwrap();
+    let c0 = mem.write_record(CHUNK_TAG, &page_body(20)).unwrap();
+    let t0 = mem.write_record(MTAIL_TAG, b"tail").unwrap();
+    let sp = SparseManifest {
+        depth: 1,
+        parent: object_hash(b"mman", b"never-landed-parent"),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        block: SparseBlock {
+            name: b"fc-mem".to_vec(),
+            used_length: 4096,
+            nonzero_runs: vec![SparseRun { start: 0, len: 1 }],
+            hashes: vec![c0],
+            zero_runs: vec![],
+        },
+        tail_hash: t0,
+        branch: String::new(),
+        fs_root: r,
+    };
+    let m1 = mem
+        .write_record(MMAN_TAG, &encode_sparse_manifest(&sp).unwrap())
+        .unwrap();
+    mem.note_mem_anchor(&r, &m1).unwrap();
+    mem.commit().unwrap();
+    drop(mem);
+    let e = s.gc(true).unwrap_err();
+    let msg = format!("{e}");
+    assert!(
+        msg.contains("parent manifest missing") || msg.contains("manifest missing"),
+        "got: {msg}"
+    );
+}
+
 #[test]
 fn p112_gc_layered_child_sweeps_only_its_own() {
     // parent: blobA committed as main
@@ -2753,7 +2918,7 @@ fn p112_gc_layered_child_sweeps_only_its_own() {
     let cdir = tempfile::tempdir().unwrap();
     let child = ObjectStore::new_pack_layered(cdir.path(), parent);
     child.init_layout().unwrap();
-    let hb = child.write_blob(b"child-local content, dead branch".repeat(4).as_slice()).unwrap();
+    let _hb = child.write_blob(b"child-local content, dead branch".repeat(4).as_slice()).unwrap();
     let hc = child.write_blob(b"child-local live").unwrap();
     checkpoint(&child);
     // a child tree naming BOTH the parent blob (through the layer) and the
@@ -2776,7 +2941,7 @@ fn p112_gc_layered_child_sweeps_only_its_own() {
     child.write_ref("dead", &root).unwrap();
     // dead branch additionally holds child-local garbage
     let garbage = child.write_blob(b"child garbage only on the dead branch".repeat(4).as_slice()).unwrap();
-    let mut wt2 = wt.clone();
+    let wt2 = wt.clone();
     wt2.upsert(b"/garbage", entry(garbage));
     let mut w2 = Vec::new();
     let root2 = serialize_working_tree_v2(&wt2, &child, &mut w2, None).unwrap();

@@ -68,16 +68,22 @@ impl FileSystem for Vfs {
             // (the guest never posted its LISTEN pool until this rode).
             // p126: AGENTVFS_NOTIFY_LAZY rides the same mask — the epoch
             // lazy-invalidation bit (guest offer × daemon advertise).
+            // DAX read-only release-less open uses the same vendor union.
+            // Its engagement check also needs the guest's offer, so forward
+            // these bits to the backend instead of filtering them through
+            // the outer filesystem's smaller out_opts set. The reply still
+            // contains only bits the backend actually returns.
+            let backend_bits = FsOptions::MAP_ALIGNMENT
+                | FsOptions::PERFILE_DAX
+                | FsOptions::INIT_EXT
+                | FsOptions::AGENTVFS_COMPOUND_RO
+                | FsOptions::AGENTVFS_NOTIFY
+                | FsOptions::AGENTVFS_NOTIFY_LAZY
+                | FsOptions::AGENTVFS_RELLESS;
             let mut merged = n_opts.out_opts;
             for fs in superblocks.iter().flatten() {
-                let sub = fs.init(n_opts.out_opts)?;
-                merged |= sub
-                    & (FsOptions::MAP_ALIGNMENT
-                        | FsOptions::PERFILE_DAX
-                        | FsOptions::INIT_EXT
-                        | FsOptions::AGENTVFS_COMPOUND_RO
-                        | FsOptions::AGENTVFS_NOTIFY
-                        | FsOptions::AGENTVFS_NOTIFY_LAZY);
+                let sub = fs.init(n_opts.out_opts | (opts & backend_bits))?;
+                merged |= sub & backend_bits;
             }
             n_opts.out_opts = merged;
             // === AGENTVFS LOCAL CHANGE END ===

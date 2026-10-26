@@ -2416,9 +2416,14 @@ impl PackStore {
                                 .into(),
                         ));
                     }
-                    // Live set: every live anchor's manifest + tail + page
-                    // chunks, plus the zero chunk (every zero slot in every
-                    // manifest names it).
+                    // Live set: every live anchor's manifest chain + tails +
+                    // page chunks, plus the zero chunk (every zero slot in
+                    // every manifest names it). A v4 anchor keeps its whole
+                    // parent chain — each layer's mman, mtail and its own
+                    // named chunks — through manifest_gc_live's per-layer
+                    // run walk (no dense page map is ever built). Fail-
+                    // closed: a missing parent, a cycle, a broken depth or
+                    // an over-deep chain refuses the sweep.
                     let mut live_mem: BTreeSet<Hash> = BTreeSet::new();
                     let mut zbody = 4096u64.to_le_bytes().to_vec();
                     zbody.extend_from_slice(&[0u8; 4096]);
@@ -2428,21 +2433,25 @@ impl PackStore {
                         if !roots.contains(&fs_root) {
                             continue;
                         }
-                        let Some(entry) = mem_index.get(&mman) else {
+                        if !mem_index.contains_key(&mman) {
                             return Err(CasError::Missing(format!(
                                 "mem anchor's manifest missing: {}",
                                 hash_to_hex(&mman)
                             )));
-                        };
-                        let body = read_object_from(&mem_old, entry, b"mman", &mman)?;
-                        let m = crate::memsnap::decode_manifest(&body)?;
-                        live_mem.insert(mman);
-                        live_mem.insert(m.tail_hash);
-                        for b in &m.blocks {
-                            for h in &b.page_hashes {
-                                live_mem.insert(*h);
-                            }
                         }
+                        let live = crate::memsnap::manifest_gc_live(
+                            &mut |h: &Hash| {
+                                let entry = mem_index.get(h).ok_or_else(|| {
+                                    CasError::Missing(format!(
+                                        "mem anchor's parent manifest missing: {}",
+                                        hash_to_hex(h)
+                                    ))
+                                })?;
+                                read_object_from(&mem_old, entry, b"mman", h)
+                            },
+                            &mman,
+                        )?;
+                        live_mem.extend(live);
                         live_anchors.push((fs_root, mman));
                     }
                     // Copy live records in original offset order, rebasing.

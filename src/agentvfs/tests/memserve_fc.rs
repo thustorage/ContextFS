@@ -12,11 +12,12 @@ use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 
 use agentvfs::hash::{hash_to_hex, Hash, ZERO_HASH};
-use agentvfs::memsnap::{
-    encode_manifest, export_artifact, fetch_prefix, zero_chunk_hash, BlockManifest, Manifest,
-    RangeSource, MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, PAGE_SIZE,
-};
 use agentvfs::memserve::{shared_chunks, ChunkSource, FetchingChunks, LocalChunks, ServeFetchStats, StoreMut};
+use agentvfs::memsnap::{
+    encode_manifest, encode_sparse_manifest, export_artifact, fetch_prefix, zero_chunk_hash,
+    BlockManifest, Manifest, RangeSource, SparseBlock, SparseManifest, SparseRun,
+    MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, PAGE_SIZE,
+};
 use agentvfs::memserve_fc::{
     bind_fc_listeners, fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake,
     resolve_fault, resolve_fault_granule, send_handshake, serve_fc, serve_fc_full, serve_fc_serial,
@@ -677,6 +678,131 @@ fn two_uffd_serve_from_store_serial() {
     two_uffd_scenario(ServeMode::Serial);
 }
 
+/// A v4 (sparse) Diff chain served for real: `load_fc_manifest` resolves
+/// the chain into the dense form and the serve maps every page class
+/// correctly — a PARENT-ONLY page (absent in the child: inherited chunk),
+/// a CHILD-NEW page (the Diff's own non-zero run) and a CHILD-ZEROED page
+/// (the zero override over the parent's non-zero chunk) all serve their
+/// right bytes through a real uffd.
+fn v4_chain_serve_scenario(mode: ServeMode) {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("version"), b"2\n").expect("version");
+    let child_mh = {
+        let mut store = MemStore::open(dir.path()).expect("open");
+        // Root full [0xAA, zero, 0xBB, 0xCC].
+        let ha = store.write_record(b"chunk", &chunk_body(0xAA)).expect("chunk A");
+        let hb = store.write_record(b"chunk", &chunk_body(0xBB)).expect("chunk B");
+        let hc = store.write_record(b"chunk", &chunk_body(0xCC)).expect("chunk C");
+        let root = Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"fc-mem".to_vec(),
+                used_length: (4 * PAGE) as u64,
+                page_hashes: vec![ha, zero_chunk_hash(), hb, hc],
+            }],
+            tail_hash: ZERO_HASH,
+            branch: String::new(),
+            fs_root: ZERO_HASH,
+        };
+        let root_mh = store.write_record(b"mman", &encode_manifest(&root).expect("encode")).expect("mman");
+        // Child v4: slot 0 zero-overridden (parent 0xAA), slot 1 novel 0xDD.
+        let hd = store.write_record(b"chunk", &chunk_body(0xDD)).expect("chunk D");
+        let sp = SparseManifest {
+            depth: 1,
+            parent: root_mh,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: (4 * PAGE) as u64,
+                nonzero_runs: vec![SparseRun { start: 1, len: 1 }],
+                hashes: vec![hd],
+                zero_runs: vec![SparseRun { start: 0, len: 1 }],
+            },
+            tail_hash: ZERO_HASH,
+            branch: String::new(),
+            fs_root: ZERO_HASH,
+        };
+        let child_mh = store
+            .write_record(
+                b"mman",
+                &encode_sparse_manifest(&sp).expect("encode sparse"),
+            )
+            .expect("child mman");
+        store.commit().expect("commit");
+        child_mh
+    };
+
+    // The resolver turns the chain into the dense serve form.
+    let store = MemStore::open(dir.path()).expect("reopen");
+    let m = load_fc_manifest(&store, &child_mh).expect("resolve chain");
+    assert_eq!(m.version, MANIFEST_VERSION_FC, "the resolved form is the dense v3 shape");
+    // (the direct slot assertions)
+    assert_eq!(m.blocks[0].page_hashes[0], zero_chunk_hash(), "child-zeroed slot");
+    assert_eq!(m.blocks[0].page_hashes[1], {
+        // the novel chunk's hash: 0xDD-filled page body
+        agentvfs::hash::object_hash(b"chunk", &chunk_body(0xDD))
+    }, "child-new slot");
+    assert_ne!(m.blocks[0].page_hashes[2], zero_chunk_hash(), "parent-only slot stays copy-class");
+
+    // Real uffd serve over the resolved manifest.
+    let npages = 4usize;
+    let (memfd, map_fc, _map_be) = memfd_shared(npages);
+    let uffd_fc = register_uffd(map_fc as u64, (npages * PAGE) as u64);
+    let front_path = dir.path().join("serve.front");
+    let back_path = dir.path().join("serve.back");
+    let (fp, bp) = (front_path.clone(), back_path.clone());
+    let chunks = shared_chunks(LocalChunks::new(MemStore::open(dir.path()).expect("open")));
+    let serve = std::thread::spawn(move || {
+        run_serve_fc(mode, &m, &fp, &bp, chunks, Some(3)).expect("serve")
+    });
+    for _ in 0..100 {
+        if front_path.exists() && back_path.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let fc = UnixStream::connect(&front_path).expect("connect");
+    send_handshake(
+        &fc,
+        &[RegionMapping { base: map_fc as u64, size: (npages * PAGE) as u64, offset: 0, granule: PAGE_SIZE }],
+        uffd_fc,
+    )
+    .expect("handshake");
+
+    assert_eq!(rd(map_fc, 0), 0x00, "child-zeroed page serves zeros (the override)");
+    assert_eq!(rd(map_fc, PAGE), 0xDD, "child-new page serves the Diff's chunk");
+    assert_eq!(rd(map_fc, 2 * PAGE), 0xBB, "parent-only page inherits through the chain");
+    let stats = serve.join().expect("serve exits after three faults");
+    assert_eq!(stats.faults, 3);
+
+    drop(fc);
+    unsafe {
+        libc::close(uffd_fc);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+}
+
+#[test]
+fn v4_chain_serves_parent_only_new_and_zeroed_pages_threads() {
+    v4_chain_serve_scenario(ServeMode::Threads);
+}
+
+#[test]
+fn v4_chain_serves_parent_only_new_and_zeroed_pages_serial() {
+    v4_chain_serve_scenario(ServeMode::Serial);
+}
+
 /// `--count` bounds the serve: it exits after that many faults even with
 /// both peers alive. Both modes: one stream and one fault event — the
 /// threaded bound's best-effort slack (in-flight fills past the bound)
@@ -1189,6 +1315,7 @@ fn readahead_scenario(mode: ServeMode) {
                 readahead: 32,
                 touched: Some(t_srv),
                 prefault: None,
+                ..Default::default()
             },
         )
         .expect("serve")
@@ -1291,6 +1418,7 @@ fn thint_count_scenario(mode: ServeMode) {
                 readahead: 32,
                 touched: Some(t_srv),
                 prefault: None,
+                ..Default::default()
             },
         )
         .expect("serve")
@@ -2312,6 +2440,14 @@ fn fc_family_cli_shape_rejections() {
     assert!(!out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("threaded"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // One pair + --echo: sibling echo only exists inside a family.
+    let out = run(&["--sock", &s1, "--backend-sock", &b1, "--echo"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("family serve"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

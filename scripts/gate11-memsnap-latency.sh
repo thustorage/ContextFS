@@ -1063,12 +1063,20 @@ LIGHT_BYTES=$(stat -c %s "$LIGHT" 2>/dev/null || echo 0)
 ev S1_LIGHT_BYTES "$LIGHT_BYTES"
 mkdir -p "$ORIGIN"
 t0=$(now_ms)
-"$memsnap" export "$S1_MHASH" "$S1_STORE" "$ORIGIN/snap-$S1_MHASH" || abort_run "memsnap export failed (rc=$?)"
+# Manifest v4 contract: the artifact carries its OWN manifest hash
+# (S1_ART_MHASH == S1_MHASH for the v1/v2 pass-through; a v4 source
+# resolves to a dense v3 artifact under a new hash). Artifact filename /
+# fetch URL / serve adoption use S1_ART_MHASH; the source-side light
+# stream and the local serves keep $S1_MHASH.
+S1_EXP_OUT=$("$memsnap" export "$S1_MHASH" "$S1_STORE" "$ORIGIN/snap-export.tmp") || abort_run "memsnap export failed (rc=$?)"
+S1_ART_MHASH=$(echo "$S1_EXP_OUT" | sed -n 's/^EXPORTED bytes=[0-9]* artifact_mhash=//p')
+[[ -n $S1_ART_MHASH ]] || abort_run "memsnap export printed no artifact_mhash: $S1_EXP_OUT"
+mv "$ORIGIN/snap-export.tmp" "$ORIGIN/snap-$S1_ART_MHASH"
 EXPORT_MS=$(( $(now_ms) - t0 ))
-ART_BYTES=$(stat -c %s "$ORIGIN/snap-$S1_MHASH" 2>/dev/null || echo 0)
+ART_BYTES=$(stat -c %s "$ORIGIN/snap-$S1_ART_MHASH" 2>/dev/null || echo 0)
 ev R2_EXPORT_MS "$EXPORT_MS"
 ev R2_ARTIFACT_BYTES "$ART_BYTES"
-echo "G11_S1 join=${S1_JOIN_MS}ms regen=${S1_REGEN_BYTES}B light=${LIGHT_BYTES}B export=${EXPORT_MS}ms artifact=${ART_BYTES}B" >&2
+echo "G11_S1 join=${S1_JOIN_MS}ms regen=${S1_REGEN_BYTES}B light=${LIGHT_BYTES}B export=${EXPORT_MS}ms artifact=${ART_BYTES}B artifact_mhash=$S1_ART_MHASH" >&2
 
 declare -a S1_RMS
 for k in 1 2; do
@@ -1331,7 +1339,7 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [[ -n $RPORT ]] || { tail -5 "$OUT/gate11-origin.log" >&2 || true; abort_run "range-server never bound"; }
-ART_URL="http://127.0.0.1:$RPORT/snap-$S1_MHASH"
+ART_URL="http://127.0.0.1:$RPORT/snap-$S1_ART_MHASH"
 curl -sf --max-time 5 -r 0-7 "$ART_URL" -o /dev/null || abort_run "origin does not answer ranged GETs at $ART_URL"
 echo "G11_R2 origin=http://127.0.0.1:$RPORT (range-server.py, direct fetch, no proxy) artifact=${ART_BYTES}B" >&2
 ev R2_ORIGIN_PORT "$RPORT"
@@ -1340,7 +1348,7 @@ r2_child() { # <tag> <go-inst> <fresh-target-store> <extra serve flags...> -> B2
   local tag=$1 inst=$2; shift 2
   start_daemon "$tag" "$OUT/store11-child-$tag" "$STORE"; C_NY+=($LAST_DAEMON_PID)
   TQ_NOW=$(now_ms)
-  "$memsnap" serve mem "$S1_MHASH" "$1" \
+  "$memsnap" serve mem "$S1_ART_MHASH" "$1" \
     --qmp "$OUT/qmp11-$tag.sock" --ready "$OUT/ready11-$tag" --stream "$LIGHT" \
     --fetch "$ART_URL" "${@:2}" -- \
     "$QEMU_BIN" "${QEMU_BASE[@]}" \

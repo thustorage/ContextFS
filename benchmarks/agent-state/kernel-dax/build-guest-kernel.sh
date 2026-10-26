@@ -71,6 +71,13 @@
 # the p126 spike/certification kernel (the harness's wedge self-report
 # scans ride the probe).
 #
+# RELLESS=1 applies fuse-relless-open.patch (DAX read-only release-less
+# open: INIT flags2 bit 43 + FOPEN bit 8, the guest turns a negotiated fh0
+# open into the no_open lifecycle) ON TOP of the lazy stack and installs
+# vmlinuz-relless. It STAYS applied as the new top-of-stack.
+# RELLESSPROBE=1 is the relless stack PLUS the p98 reclaim probe, reverted
+# at exit — installs vmlinuz-rellessprobe.
+#
 # Usage: build-guest-kernel.sh
 # Env:   KBUILD (default /mnt/disk/agentstate/kbuild)
 #        FIX    (default /mnt/disk/agentstate/fc-fixture)
@@ -87,6 +94,8 @@
 #                    harness fs-arm default post-p120-flip)
 #        LAZY (default unset; 1 = the p126 epoch-lazy-invalidation variant)
 #        LAZYPROBE (default unset; 1 = notify2lazy + the p98 probe)
+#        RELLESS (default unset; 1 = lazy + DAX release-less open)
+#        RELLESSPROBE (default unset; 1 = relless + the p98 probe)
 set -euo pipefail
 
 KVER=6.17.13
@@ -105,6 +114,7 @@ NOTIFY_PATCH=$PATCHDIR/fuse-notify-queue.patch
 NOTIFY2_PATCH=$PATCHDIR/fuse-notify-attrupdate.patch
 INVALPROBE_PATCH=$PATCHDIR/fuse-notify-inval-probe.patch
 LAZY_PATCH=$PATCHDIR/fuse-notify-lazy-inval.patch
+RELLESS_PATCH=$PATCHDIR/fuse-relless-open.patch
 SRC=$KBUILD/linux-$KVER
 VARIANT=dax
 if [ "${COMPOUND_RO:-}" = "1" ]; then VARIANT=compound; fi
@@ -117,6 +127,8 @@ if [ "${NOTIFY2PROBE:-}" = "1" ]; then VARIANT=notify2probe; fi
 if [ "${INVALPROBE:-}" = "1" ]; then VARIANT=notify2invalprobe; fi
 if [ "${LAZY:-}" = "1" ]; then VARIANT=notify2lazy; fi
 if [ "${LAZYPROBE:-}" = "1" ]; then VARIANT=notify2lazyprobe; fi
+if [ "${RELLESS:-}" = "1" ]; then VARIANT=relless; fi
+if [ "${RELLESSPROBE:-}" = "1" ]; then VARIANT=rellessprobe; fi
 
 mkdir -p "$KBUILD" "$FIX"
 if [ ! -d "$SRC" ]; then
@@ -152,7 +164,7 @@ compound_stack_present() {
   patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1 && return 0
   patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1
 }
-if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2invalprobe ] || [ "$VARIANT" = notify2lazy ] || [ "$VARIANT" = notify2lazyprobe ]; then
+if [ "$VARIANT" = compound ] || [ "$VARIANT" = attrcache ] || [ "$VARIANT" = atimeonly ] || [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify ] || [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2invalprobe ] || [ "$VARIANT" = notify2lazy ] || [ "$VARIANT" = notify2lazyprobe ] || [ "$VARIANT" = relless ] || [ "$VARIANT" = rellessprobe ]; then
   if patch -p1 -R --dry-run -s < "$SKIP_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] compound+dax-skip patches already applied"
   elif patch -p1 -R --dry-run -s < "$COMPOUND_PATCH" >/dev/null 2>&1; then
@@ -176,7 +188,14 @@ elif compound_stack_present; then
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
-if [ "$VARIANT" != notify2lazy ] && [ "$VARIANT" != notify2lazyprobe ] && patch -p1 -R --dry-run -s < "$LAZY_PATCH" >/dev/null 2>&1; then
+if [ "$VARIANT" != relless ] && [ "$VARIANT" != rellessprobe ] && patch -p1 -R --dry-run -s < "$RELLESS_PATCH" >/dev/null 2>&1; then
+  # The release-less patch is the top of the lazy stack. Check it before
+  # every lower guard so another variant cannot silently ship the fh0 path.
+  echo "[kernel-dax] ERROR: relless patch applied but building $VARIANT —" >&2
+  echo "  revert (patch -p1 -R < $RELLESS_PATCH) first." >&2
+  exit 1
+fi
+if [ "$VARIANT" != notify2lazy ] && [ "$VARIANT" != notify2lazyprobe ] && [ "$VARIANT" != relless ] && [ "$VARIANT" != rellessprobe ] && patch -p1 -R --dry-run -s < "$LAZY_PATCH" >/dev/null 2>&1; then
   # The p126 lazy patch is the top of the notify stack (it rewrites the
   # notify apply loop's INVALIDATE_ALL branch): checked FIRST — on a
   # lazy-patched tree every other variant, the notify2 family included,
@@ -186,7 +205,7 @@ if [ "$VARIANT" != notify2lazy ] && [ "$VARIANT" != notify2lazyprobe ] && patch 
   echo "  revert (patch -p1 -R < $LAZY_PATCH) first." >&2
   exit 1
 fi
-if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && [ "$VARIANT" != notify2invalprobe ] && [ "$VARIANT" != notify2lazy ] && [ "$VARIANT" != notify2lazyprobe ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
+if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && [ "$VARIANT" != notify2invalprobe ] && [ "$VARIANT" != notify2lazy ] && [ "$VARIANT" != notify2lazyprobe ] && [ "$VARIANT" != relless ] && [ "$VARIANT" != rellessprobe ] && patch -p1 -R --dry-run -s < "$NOTIFY2_PATCH" >/dev/null 2>&1; then
   # Top-of-stack guard, checked FIRST: on a notify2-patched tree every
   # other variant — plain notify included — would silently ship the
   # ATTR_UPDATE handler and the armed-only dir-attr suppression.
@@ -194,7 +213,7 @@ if [ "$VARIANT" != notify2 ] && [ "$VARIANT" != notify2probe ] && [ "$VARIANT" !
   echo "  revert (patch -p1 -R < $NOTIFY2_PATCH) first." >&2
   exit 1
 fi
-if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2invalprobe ] || [ "$VARIANT" = notify2lazy ] || [ "$VARIANT" = notify2lazyprobe ]; then
+if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2invalprobe ] || [ "$VARIANT" = notify2lazy ] || [ "$VARIANT" = notify2lazyprobe ] || [ "$VARIANT" = relless ] || [ "$VARIANT" = rellessprobe ]; then
   # Probe the stack TOP-FIRST and never the layers under it: the
   # attrupdate patch's hunks sit INSIDE the notify patch's context, so a
   # notify-only exact reverse-check misfires on a notify2 tree — and a
@@ -210,13 +229,22 @@ if [ "$VARIANT" = notify2 ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = n
     patch -p1 < "$NOTIFY_PATCH"
     patch -p1 < "$NOTIFY2_PATCH"
   fi
-  if [ "$VARIANT" = notify2lazy ] || [ "$VARIANT" = notify2lazyprobe ]; then
+  if [ "$VARIANT" = notify2lazy ] || [ "$VARIANT" = notify2lazyprobe ] || [ "$VARIANT" = relless ] || [ "$VARIANT" = rellessprobe ]; then
     # p126: the lazy-invalidation patch rides the notify2 stack and STAYS
     # applied (the new top — the guards above keep the shared tree honest).
     if patch -p1 -R --dry-run -s < "$LAZY_PATCH" >/dev/null 2>&1; then
       echo "[kernel-dax] lazy-inval patch already applied"
     else
       patch -p1 < "$LAZY_PATCH"
+    fi
+  fi
+  if [ "$VARIANT" = relless ] || [ "$VARIANT" = rellessprobe ]; then
+    # The release-less patch rides the lazy stack and STAYS applied as the
+    # new top; the top-first guard above keeps other variants honest.
+    if patch -p1 -R --dry-run -s < "$RELLESS_PATCH" >/dev/null 2>&1; then
+      echo "[kernel-dax] relless patch already applied"
+    else
+      patch -p1 < "$RELLESS_PATCH"
     fi
   fi
   if [ "$VARIANT" = notify2invalprobe ]; then
@@ -265,9 +293,9 @@ elif patch -p1 -R --dry-run -s < "$ATTRCACHE_PATCH" >/dev/null 2>&1 || \
   echo "  revert (patch -p1 -R) or extract a fresh tree." >&2
   exit 1
 fi
-if [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2lazyprobe ]; then
-  # p98 probe rides the compound stack; revert on any exit so the shared
-  # tree stays at the compound stack for the other variants.
+if [ "$VARIANT" = daxprobe ] || [ "$VARIANT" = notify2probe ] || [ "$VARIANT" = notify2lazyprobe ] || [ "$VARIANT" = rellessprobe ]; then
+  # p98 probe rides the selected stack; revert on any exit so the shared
+  # tree stays at that variant's non-probe stack for the next build.
   if patch -p1 -R --dry-run -s < "$PROBE_PATCH" >/dev/null 2>&1; then
     echo "[kernel-dax] probe patch already applied"
   else

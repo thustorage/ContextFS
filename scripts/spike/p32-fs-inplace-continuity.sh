@@ -45,6 +45,7 @@
 # see the rewound content.
 #
 # Usage: OUT=<dir> bash scripts/spike/p32-fs-inplace-continuity.sh
+# P32_DAX=1 selects the DAX fixture and requires open.relless engagement.
 # Host must be otherwise idle; no leftover firecracker/nydusd.
 set -euo pipefail
 
@@ -54,8 +55,16 @@ FIX=${FIX:-/mnt/disk/agentstate/fc-fixture}
 # p122 era: the stock $FIX/vmlinuz needs virtiofs.ko in the initrd and the
 # current shared irfs no longer carries it — the fs-arm default kernel
 # (virtiofs built in) is the battery's posture now; KERNEL overrides.
-KERNEL=${KERNEL:-$FIX/vmlinuz-notify2probe}
 IID=pytest-dev__pytest-5631
+DAX=${P32_DAX:-0}
+if [[ $DAX = 1 ]]; then
+  KERNEL=${KERNEL:-$FIX/vmlinuz-rellessprobe}
+else
+  KERNEL=${KERNEL:-$FIX/vmlinuz-notify2probe}
+fi
+BOOT=boot.rafs
+BLOBS=blobs
+if [[ $DAX = 1 ]]; then BOOT=boot-dax.rafs; BLOBS=blobs-dax; fi
 NYDUSD=$ROOT/target/release/nydusd
 FC=$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker
 
@@ -63,9 +72,13 @@ if pgrep -x firecracker >/dev/null || pgrep -x nydusd >/dev/null; then
   echo "leftover firecracker/nydusd processes — kill them first" >&2; exit 1
 fi
 for b in "$NYDUSD" "$FC"; do [ -x "$b" ] || { echo "missing $b" >&2; exit 1; }; done
-[ -f "$FIX/$IID/boot.rafs" ] || { echo "fixture $IID missing (run fc_fixture.sh)" >&2; exit 1; }
+[ -f "$FIX/$IID/$BOOT" ] || { echo "fixture $IID missing (run fc_fixture.sh)" >&2; exit 1; }
 
 rm -rf "$OUT"; mkdir -p "$OUT"
+if [[ $DAX = 1 ]]; then
+  mkdir -p "$OUT/census"
+  export AGENTVFS_CENSUS_DIR="$OUT/census"
+fi
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do [[ -n $p ]] && kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
@@ -74,16 +87,17 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 gcc -static -O2 -Wall -Wextra -o "$OUT/p32probe" "$ROOT/scripts/spike/p32probe.c"
 
 # --- mini fs-arm prepare (NO block key: the guest root IS the served fs) --
-python3 - "$OUT" "$FIX/$IID" <<'PYEOF'
+python3 - "$OUT" "$FIX/$IID" "$BLOBS" <<'PYEOF'
 import json, sys
-out, fix = sys.argv[1], sys.argv[2]
+out, fix, blobs = sys.argv[1:4]
 cfg = {
     "version": 2,
-    "backend": {"type": "localfs", "localfs": {"dir": fix + "/blobs"}},
+    "backend": {"type": "localfs", "localfs": {"dir": fix + "/" + blobs}},
     "cache": {"type": "blobcache", "compressed": False, "validate": False,
               "filecache": {"work_dir": out + "/cache"}},
     "rafs": {"mode": "direct", "validate": False, "enable_xattr": True},
-    "agentvfs": {"store": out + "/store", "branch": "main", "dax": False,
+    "agentvfs": {"store": out + "/store", "branch": "main",
+                 "dax": blobs == "blobs-dax",
                  "dax_prefixes": ["/opt/miniconda3", "/usr"],
                  "dax_exclude_prefixes": ["/opt/miniconda3/conda-meta"],
                  "entry_timeout_secs": 1.0, "attr_timeout_secs": 1.0},
@@ -92,7 +106,7 @@ open(out + "/cfg.json", "w").write(json.dumps(cfg))
 PYEOF
 "$NYDUSD" virtiofs --sock "$OUT/vhost.sock" --rlimit-nofile 0 \
   --apisock "$OUT/api.sock" --log-file "$OUT/nydusd.log" --log-level debug \
-  --config "$OUT/cfg.json" --bootstrap "$FIX/$IID/boot.rafs" &
+  --config "$OUT/cfg.json" --bootstrap "$FIX/$IID/$BOOT" &
 PIDS+=($!)
 for _ in $(seq 150); do [ -S "$OUT/api.sock" ] && break; sleep 0.2; done
 [ -S "$OUT/api.sock" ] || { tail -n 30 "$OUT/nydusd.log" >&2; echo "nydusd never came up" >&2; exit 1; }
@@ -105,6 +119,7 @@ api() {
 PROBE=$OUT/irfs-p32
 rm -rf "$PROBE"; cp -a "$FIX/irfs" "$PROBE"
 cp "$OUT/p32probe" "$PROBE/bin/p32probe"
+if [[ $DAX = 1 ]]; then touch "$PROBE/p32-dax"; fi
 cat > "$PROBE/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -115,7 +130,11 @@ mount -t devtmpfs devtmpfs /dev || echo "ASRUN_FATAL: initrd devtmpfs mount fail
 ip link set lo up 2>/dev/null || true
 [ -e /lib/modules/virtiofs.ko ] && insmod /lib/modules/virtiofs.ko || true
 mkdir -p /newroot
-mount -t virtiofs agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+if [ -e /p32-dax ]; then
+  mount -t virtiofs -o dax=inode agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+else
+  mount -t virtiofs agentvfs /newroot || echo "ASRUN_FATAL: virtiofs mount failed"
+fi
 # probe control tmpfs: UNSERVED, so probe state rides through the root swap
 # untouched; the probe BINARY is copied into the served tree in phase A and
 # exec'd from there — the probes' own text pages ride the swap.
@@ -292,7 +311,9 @@ fcapi PUT /boot-source "{
   \"initrd_path\": \"$OUT/irfs-p32.cpio.gz\",
   \"boot_args\": \"console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3\"
 }"
-fcapi PUT /fs/agentvfs "{\"fs_id\": \"agentvfs\", \"socket\": \"$OUT/vhost.sock\", \"tag\": \"agentvfs\"}"
+DAX_WINDOW=
+if [[ $DAX = 1 ]]; then DAX_WINDOW=', "dax_window_size_mib": 512'; fi
+fcapi PUT /fs/agentvfs "{\"fs_id\": \"agentvfs\", \"socket\": \"$OUT/vhost.sock\", \"tag\": \"agentvfs\"${DAX_WINDOW}}"
 fcapi PUT /actions '{"action_type": "InstanceStart"}'
 
 # --- cycle 1: gen A → R1 → gen B → arm → R2 → ROLLBACK 1 -------------------
@@ -387,3 +408,11 @@ print("P32_VERDICT: " + ("FAIL — " + "; ".join(bad) if bad
       else "PASS (no SIGBUS across two swaps, deleted-mmap served from fallback, cwd stable, execs clean, ticker alive)"))
 sys.exit(1 if bad else 0)
 PYEOF
+
+if [[ $DAX = 1 ]]; then
+  if ! grep -q '"open.relless":\[[1-9][0-9]*,' "$OUT"/census/census-fs-*.jsonl; then
+    echo "P32_RELLESS: FAIL — DAX armed but no release-less open was counted" >&2
+    exit 1
+  fi
+  echo "P32_RELLESS_ENGAGED" | tee -a "$OUT/summary.txt"
+fi

@@ -66,7 +66,9 @@ const RAM_SAVE_FLAG_CONTINUE: u64 = 0x20;
 /// Flags live in the low page-offset bits of the be64 record header.
 pub(crate) const FLAG_MASK: u64 = PAGE_SIZE - 1;
 
-const MANIFEST_VERSION: u32 = 1;
+/// v1: the original flat form (page_count × 32B hashes, in slot order).
+/// Read-only on decode — encode writes v2.
+pub const MANIFEST_VERSION: u32 = 1;
 /// v2: per-block slot bitmap + non-zero hashes in slot order (replaces the
 /// flat page_count × 32B array). Chosen over literal RLE (hash‖run): a
 /// bitmap encoding is bounded at page_count/8 + nonzero×32 bytes — never
@@ -80,6 +82,22 @@ pub const MANIFEST_VERSION_BITMAP: u32 = 2;
 /// same cumulative-offset arithmetic Firecracker's uffd handshake region
 /// descriptors use), and the tail slot carrying the vmstate bytes verbatim.
 pub const MANIFEST_VERSION_FC: u32 = 3;
+/// v4: the sparse Firecracker Diff form. A v4 body names only the slots the
+/// capture PRESENT (non-zero runs + zero-override runs); every other slot
+/// inherits its parent manifest's chunk, so the body never grows with the
+/// snapshot's size — only with the Diff. Parent chain: `parent_mhash` names
+/// the manifest this Diff derives from (a v3 full at the chain root, v4
+/// above it); `depth` counts v4 links (a v3 full is depth 0, its first Diff
+/// 1). Only the FC Diff capture writes v4 — fulls stay v3 — and the dense
+/// decoder refuses v4 loudly: the page map lives on the parent chain and is
+/// materialized only through `load_manifest`'s resolver.
+pub const MANIFEST_VERSION_FC_SPARSE: u32 = 4;
+/// The parent-chain hard cap (`load_manifest`/`manifest_gc_live`/capture
+/// all enforce it): a longer v4 chain fails closed instead of walking (or
+/// materializing) without bound. The adapter's full cadence
+/// (AGENTVFS_FC_FULL_EVERY, default 16) keeps real chains far below this;
+/// the cap is the backstop for other callers.
+pub const MANIFEST_MAX_DEPTH: u32 = 64;
 const STATE_BLOB_MAGIC: &[u8] = b"AVFSST01";
 
 pub(crate) fn corrupt(what: impl Into<String>) -> CasError {
@@ -104,7 +122,7 @@ pub(crate) fn zero_chunk_body() -> Vec<u8> {
 
 /// One ramblock's contribution to a snapshot: geometry plus one chunk hash
 /// per page slot (zero slots name `zero_chunk_hash()`).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockManifest {
     pub name: Vec<u8>,
     pub used_length: u64,
@@ -117,8 +135,10 @@ pub struct BlockManifest {
 /// structural pairing (fs_root, branch) as first-class fields. `version` is
 /// the manifest format: 1/2 name QEMU migration-stream snapshots (v1 flat
 /// is read-only; encode always writes v2), 3 the Phase 9d Firecracker
-/// raw-mem-file form (memsnap_fc.rs).
-#[derive(Clone)]
+/// raw-mem-file form (memsnap_fc.rs), 4 the sparse Firecracker Diff form —
+/// which decode_manifest refuses (the dense page map only exists after the
+/// parent-chain resolve) and `load_manifest` materializes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub version: u32,
     pub prefix: Vec<u8>,
@@ -242,6 +262,13 @@ pub fn encode_manifest(m: &Manifest) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Content identity used by FC touched-set hints and expanded export artifacts.
+/// A sparse v4 manifest resolves to this dense v3 body, so a local serve and a
+/// cross-host serve pin the same pages to the same hint record.
+pub fn manifest_content_hash(m: &Manifest) -> Result<Hash> {
+    Ok(object_hash(MMAN_TAG, &encode_manifest(m)?))
+}
+
 /// Strict decode; every length is checked before it is trusted.
 pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
     let mut pos = 0usize;
@@ -265,6 +292,16 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
     };
     let version = le32(&mut pos, "version")?;
     if version != MANIFEST_VERSION && version != MANIFEST_VERSION_BITMAP && version != MANIFEST_VERSION_FC {
+        if version == MANIFEST_VERSION_FC_SPARSE {
+            // Never a silent empty page map: a v4 body names only its Diff
+            // slots — the dense form exists solely through the parent-chain
+            // resolve (load_manifest).
+            return Err(corrupt(format!(
+                "manifest: version {version} is the sparse firecracker form; \
+                 resolve it through the parent chain (memsnap::load_manifest), \
+                 never decode it dense"
+            )));
+        }
         return Err(corrupt(format!("manifest: version {version}")));
     }
     let page_bits = le32(&mut pos, "page_bits")?;
@@ -366,6 +403,760 @@ pub(crate) fn be32_at(b: &[u8], off: usize) -> Result<u32> {
         b[off + 3],
     ]))
 }
+
+// -- manifest v4: the sparse firecracker Diff codec ---------------------------
+//
+// A v4 body records only the slots its capture PRESENTED. `absent` slots
+// inherit the parent manifest's chunk; `present && dedup-hit` slots are
+// recorded like any other non-zero slot (they must never masquerade as
+// absent — the parent's chunk may be GC-reachable only through them); a
+// present slot that hashed to the zero chunk rides a ZERO-OVERRIDE run: the
+// parent's slot there may be non-zero, and "absent" would inherit stale
+// bytes. Body layout (all integers little-endian, hashes 32B):
+//
+//   le32 version=4 ‖ le32 page_bits ‖ le32 prefix_len ‖ (empty prefix) ‖
+//   be32 section_id ‖ be32 instance_id ‖ be32 version_id ‖
+//   le32 depth ‖ 32B parent_mhash ‖
+//   u8 block_name_len ‖ name ‖ le64 used_length ‖ le64 page_count ‖
+//   le32 nonzero_run_count ‖ runs { le64 start ‖ le64 len } ‖
+//     (Σ run len) × 32B hashes in run order ‖
+//   le32 zero_run_count ‖ runs { le64 start ‖ le64 len } ‖
+//   32B tail_hash ‖ u8 branch_len ‖ branch ‖ 32B fs_root
+//
+// Run discipline (decode AND encode enforce it): strictly ascending, non-
+// overlapping, within [0, page_count), and the zero runs must not collide
+// with the non-zero runs — the two lists' union is itself strictly
+// ascending and disjoint.
+
+/// One inclusive-exclusive `(start, start + len)` run of page slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseRun {
+    pub start: u64,
+    pub len: u64,
+}
+
+/// The single FC block's sparse map: geometry, the non-zero runs with their
+/// per-slot hashes, and the zero-override runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseBlock {
+    pub name: Vec<u8>,
+    pub used_length: u64,
+    pub nonzero_runs: Vec<SparseRun>,
+    /// Exactly Σ(nonzero run len) hashes, in run order.
+    pub hashes: Vec<Hash>,
+    pub zero_runs: Vec<SparseRun>,
+}
+
+impl SparseBlock {
+    /// The block's page-space size in slots.
+    pub fn page_count(&self) -> u64 {
+        self.used_length / PAGE_SIZE
+    }
+}
+
+/// A decoded v4 body: the Diff's own records plus the parent linkage
+/// (`parent`, `depth`) the resolver walks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseManifest {
+    pub depth: u32,
+    pub parent: Hash,
+    pub section_id: u32,
+    pub instance_id: u32,
+    pub version_id: u32,
+    pub block: SparseBlock,
+    pub tail_hash: Hash,
+    pub branch: String,
+    pub fs_root: Hash,
+}
+
+/// What `manifest_head` reports for any manifest version — the fields
+/// capture validation, GC and the adapter's depth tracking need, without
+/// expanding any PARENT dense page map (v1–v3 hash regions are
+/// seek-skipped; a v4 body is strictly decoded, materializing its OWN
+/// layer's run+hash Vecs — O(that layer's present slots), never the parent
+/// chain's dense map).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestHead {
+    pub version: u32,
+    /// v4 only: the parent-chain depth (a v1–v3 manifest is a full: 0).
+    pub depth: u32,
+    /// v4 only.
+    pub parent: Option<Hash>,
+    pub tail_hash: Hash,
+    pub fs_root: Hash,
+    pub branch: String,
+    /// Total page slots across blocks.
+    pub page_count: u64,
+    pub block_count: u32,
+}
+
+impl ManifestHead {
+    /// The manifest names a firecracker page space (the dense v3 form or
+    /// the sparse v4 form).
+    pub fn is_fc(&self) -> bool {
+        self.version == MANIFEST_VERSION_FC || self.version == MANIFEST_VERSION_FC_SPARSE
+    }
+}
+
+/// Validate one run list: strictly ascending, non-overlapping, inside
+/// [0, page_count). Returns the runs and their total slot count.
+fn parse_sparse_runs(
+    body: &[u8],
+    pos: &mut usize,
+    count: usize,
+    page_count: u64,
+) -> Result<(Vec<SparseRun>, u64)> {
+    if count > (body.len() - *pos) / 16 {
+        return Err(corrupt("manifest v4: run count exceeds the remaining body"));
+    }
+    let mut runs = Vec::with_capacity(count);
+    let mut total = 0u64;
+    let mut next_free = 0u64;
+    for _ in 0..count {
+        if body.len() - *pos < 16 {
+            return Err(corrupt("manifest v4: short sparse run"));
+        }
+        let raw = &body[*pos..*pos + 16];
+        *pos += 16;
+        let start = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(raw[8..].try_into().unwrap());
+        if len == 0 {
+            return Err(corrupt("manifest v4: empty run"));
+        }
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| corrupt("manifest v4: run overflows"))?;
+        if start < next_free {
+            return Err(corrupt(format!(
+                "manifest v4: run [{start}, {end}) overlaps or precedes its predecessor"
+            )));
+        }
+        if end > page_count {
+            return Err(corrupt(format!(
+                "manifest v4: run [{start}, {end}) outside the {}-slot page space",
+                page_count
+            )));
+        }
+        next_free = end;
+        total += len;
+        runs.push(SparseRun { start, len });
+    }
+    Ok((runs, total))
+}
+
+/// Strict v4 decode: every length, run and count is checked before it is
+/// trusted; trailing bytes are an error.
+pub fn decode_sparse_manifest(body: &[u8]) -> Result<SparseManifest> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize, what: &str| -> Result<&[u8]> {
+        if body.len() - *pos < n {
+            return Err(corrupt(format!("manifest v4: short {what}")));
+        }
+        let s = &body[*pos..*pos + n];
+        *pos += n;
+        Ok(s)
+    };
+    let le32 = |pos: &mut usize, what: &str| -> Result<u32> {
+        Ok(u32::from_le_bytes(take(pos, 4, what)?.try_into().unwrap()))
+    };
+    let le64 = |pos: &mut usize, what: &str| -> Result<u64> {
+        Ok(u64::from_le_bytes(take(pos, 8, what)?.try_into().unwrap()))
+    };
+    let version = le32(&mut pos, "version")?;
+    if version != MANIFEST_VERSION_FC_SPARSE {
+        return Err(corrupt(format!("manifest v4: version {version}")));
+    }
+    let page_bits = le32(&mut pos, "page_bits")?;
+    if page_bits != 12 {
+        return Err(corrupt(format!("manifest v4: page_bits {page_bits}")));
+    }
+    let prefix_len = le32(&mut pos, "prefix_len")? as usize;
+    // Firecracker mem files are headerless: no stream prefix exists.
+    if prefix_len != 0 {
+        return Err(corrupt("manifest v4: sparse form with a stream prefix"));
+    }
+    let section_id = be32_at(take(&mut pos, 4, "section_id")?, 0)?;
+    let instance_id = be32_at(take(&mut pos, 4, "instance_id")?, 0)?;
+    let version_id = be32_at(take(&mut pos, 4, "version_id")?, 0)?;
+    let depth = le32(&mut pos, "depth")?;
+    if depth == 0 {
+        return Err(corrupt(
+            "manifest v4: depth 0 (a parentless capture is a dense v3 full, never sparse)",
+        ));
+    }
+    if depth > MANIFEST_MAX_DEPTH {
+        return Err(corrupt(format!(
+            "manifest v4: depth {depth} past the {MANIFEST_MAX_DEPTH} hard cap"
+        )));
+    }
+    let parent = Hash(take(&mut pos, 32, "parent_mhash")?.try_into().unwrap());
+    if parent == ZERO_HASH {
+        return Err(corrupt(
+            "manifest v4: parent_mhash is ZERO (a v4 manifest always has a parent)",
+        ));
+    }
+    let name_len = take(&mut pos, 1, "name_len")?[0] as usize;
+    let name = take(&mut pos, name_len, "name")?.to_vec();
+    if name.is_empty() {
+        return Err(corrupt("manifest v4: empty ramblock name"));
+    }
+    let used_length = le64(&mut pos, "used_length")?;
+    let page_count = le64(&mut pos, "page_count")?;
+    if used_length == 0 || used_length % PAGE_SIZE != 0 || page_count != used_length / PAGE_SIZE {
+        return Err(corrupt(format!(
+            "manifest v4: ramblock geometry {used_length}/{page_count}"
+        )));
+    }
+    let nz_count = le32(&mut pos, "nonzero_run_count")? as usize;
+    let (nonzero_runs, nz_slots) = parse_sparse_runs(body, &mut pos, nz_count, page_count)?;
+    if nz_slots > ((body.len() - pos) / 32) as u64 {
+        return Err(corrupt("manifest v4: hash count exceeds the remaining body"));
+    }
+    let mut hashes = Vec::with_capacity(nz_slots as usize);
+    for _ in 0..nz_slots {
+        hashes.push(Hash(take(&mut pos, 32, "page hash")?.try_into().unwrap()));
+    }
+    let z_count = le32(&mut pos, "zero_run_count")? as usize;
+    let (zero_runs, _z_slots) = parse_sparse_runs(body, &mut pos, z_count, page_count)?;
+    // Zero runs must not collide with the non-zero runs: both lists are
+    // internally ascending, so a merge-walk decides disjointness in one pass.
+    {
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut zfree = 0u64;
+        while j < zero_runs.len() {
+            let z = &zero_runs[j];
+            if z.start < zfree {
+                return Err(corrupt("manifest v4: zero runs overlap"));
+            }
+            while i < nonzero_runs.len() && nonzero_runs[i].start + nonzero_runs[i].len <= z.start {
+                i += 1;
+            }
+            if i < nonzero_runs.len() && nonzero_runs[i].start < z.start + z.len {
+                return Err(corrupt(format!(
+                    "manifest v4: zero run [{}, {}) collides with a non-zero run",
+                    z.start,
+                    z.start + z.len
+                )));
+            }
+            zfree = z.start + z.len;
+            j += 1;
+        }
+    }
+    let tail_hash = Hash(take(&mut pos, 32, "tail_hash")?.try_into().unwrap());
+    let branch_len = take(&mut pos, 1, "branch_len")?[0] as usize;
+    let branch = String::from_utf8(take(&mut pos, branch_len, "branch")?.to_vec())
+        .map_err(|_| corrupt("manifest v4: branch is not utf-8"))?;
+    let fs_root = Hash(take(&mut pos, 32, "fs_root")?.try_into().unwrap());
+    if pos != body.len() {
+        return Err(corrupt("manifest v4: trailing bytes"));
+    }
+    Ok(SparseManifest {
+        depth,
+        parent,
+        section_id,
+        instance_id,
+        version_id,
+        block: SparseBlock {
+            name,
+            used_length,
+            nonzero_runs,
+            hashes,
+            zero_runs,
+        },
+        tail_hash,
+        branch,
+        fs_root,
+    })
+}
+
+/// Encode the sparse v4 form, enforcing the same run discipline decode
+/// checks (the capture assembles runs in ascending slot order, so this is
+/// belt-and-braces — but the encoder is public and stands alone).
+pub fn encode_sparse_manifest(sp: &SparseManifest) -> Result<Vec<u8>> {
+    if sp.depth == 0 {
+        return Err(CasError::InvalidInput(
+            "manifest v4: depth 0 (a parentless capture is a dense v3 full, never sparse)".into(),
+        ));
+    }
+    if sp.depth > MANIFEST_MAX_DEPTH {
+        return Err(CasError::InvalidInput(format!(
+            "manifest v4: depth {} past the {MANIFEST_MAX_DEPTH} hard cap",
+            sp.depth
+        )));
+    }
+    if sp.parent == ZERO_HASH {
+        return Err(CasError::InvalidInput(
+            "manifest v4: parent_mhash is ZERO (a v4 manifest always has a parent)".into(),
+        ));
+    }
+    let blk = &sp.block;
+    if blk.name.is_empty() || blk.name.len() > u8::MAX as usize {
+        return Err(CasError::InvalidInput(
+            "manifest v4: ramblock name length".into(),
+        ));
+    }
+    let page_count = blk.page_count();
+    if blk.used_length == 0 || !blk.used_length.is_multiple_of(PAGE_SIZE) || page_count == 0 {
+        return Err(CasError::InvalidInput(format!(
+            "manifest v4: ramblock geometry {}/{}",
+            blk.used_length, page_count
+        )));
+    }
+    let validate = |runs: &[SparseRun], what: &str| -> Result<u64> {
+        let mut total = 0u64;
+        let mut next_free = 0u64;
+        for r in runs {
+            if r.len == 0 {
+                return Err(CasError::InvalidInput(format!(
+                    "manifest v4: empty {what} run"
+                )));
+            }
+            let end = r
+                .start
+                .checked_add(r.len)
+                .ok_or_else(|| CasError::InvalidInput("manifest v4: run overflows".into()))?;
+            if r.start < next_free {
+                return Err(CasError::InvalidInput(format!(
+                    "manifest v4: {what} run [{}, {}) overlaps or precedes its predecessor",
+                    r.start, end
+                )));
+            }
+            if end > page_count {
+                return Err(CasError::InvalidInput(format!(
+                    "manifest v4: {what} run [{}, {}) outside the {page_count}-slot page space",
+                    r.start, end
+                )));
+            }
+            next_free = end;
+            total += r.len;
+        }
+        Ok(total)
+    };
+    let nz_slots = validate(&blk.nonzero_runs, "nonzero")?;
+    validate(&blk.zero_runs, "zero")?;
+    // Cross-list disjointness (zero must not overwrite a recorded non-zero
+    // slot) by merge-walk, exactly as decode checks it.
+    {
+        let (mut i, mut j) = (0usize, 0usize);
+        while j < blk.zero_runs.len() {
+            let z = &blk.zero_runs[j];
+            while i < blk.nonzero_runs.len()
+                && blk.nonzero_runs[i].start + blk.nonzero_runs[i].len <= z.start
+            {
+                i += 1;
+            }
+            if i < blk.nonzero_runs.len() && blk.nonzero_runs[i].start < z.start + z.len {
+                return Err(CasError::InvalidInput(
+                    "manifest v4: zero run collides with a non-zero run".into(),
+                ));
+            }
+            j += 1;
+        }
+    }
+    if nz_slots != blk.hashes.len() as u64 {
+        return Err(CasError::InvalidInput(format!(
+            "manifest v4: {} hashes for {} non-zero slots",
+            blk.hashes.len(),
+            nz_slots
+        )));
+    }
+    if sp.branch.len() > u8::MAX as usize {
+        return Err(CasError::InvalidInput(
+            "manifest v4: branch name too long".into(),
+        ));
+    }
+    let mut b = Vec::new();
+    b.extend_from_slice(&MANIFEST_VERSION_FC_SPARSE.to_le_bytes());
+    b.extend_from_slice(&12u32.to_le_bytes()); // page_bits
+    b.extend_from_slice(&0u32.to_le_bytes()); // prefix_len: FC form is headerless
+    b.extend_from_slice(&sp.section_id.to_be_bytes());
+    b.extend_from_slice(&sp.instance_id.to_be_bytes());
+    b.extend_from_slice(&sp.version_id.to_be_bytes());
+    b.extend_from_slice(&sp.depth.to_le_bytes());
+    b.extend_from_slice(&sp.parent.0);
+    b.push(blk.name.len() as u8);
+    b.extend_from_slice(&blk.name);
+    b.extend_from_slice(&blk.used_length.to_le_bytes());
+    b.extend_from_slice(&page_count.to_le_bytes());
+    b.extend_from_slice(&(blk.nonzero_runs.len() as u32).to_le_bytes());
+    for r in &blk.nonzero_runs {
+        b.extend_from_slice(&r.start.to_le_bytes());
+        b.extend_from_slice(&r.len.to_le_bytes());
+    }
+    for h in &blk.hashes {
+        b.extend_from_slice(&h.0);
+    }
+    b.extend_from_slice(&(blk.zero_runs.len() as u32).to_le_bytes());
+    for r in &blk.zero_runs {
+        b.extend_from_slice(&r.start.to_le_bytes());
+        b.extend_from_slice(&r.len.to_le_bytes());
+    }
+    b.extend_from_slice(&sp.tail_hash.0);
+    b.push(sp.branch.len() as u8);
+    b.extend_from_slice(sp.branch.as_bytes());
+    b.extend_from_slice(&sp.fs_root.0);
+    Ok(b)
+}
+
+/// Read a manifest's head fields from its body — version, depth, parent,
+/// tail, fs_root, branch and page geometry — for ANY of v1–v4, without
+/// expanding a parent dense page map: v1–v3 hash regions are seek-skipped;
+/// a v4 body is strictly decoded (validating runs and counts), which
+/// materializes that layer's own hash Vec — O(its present slots), never
+/// the parent chain's map. Malformed bodies fail loudly at exactly the
+/// field that is wrong.
+pub fn manifest_head_body(body: &[u8]) -> Result<ManifestHead> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize, what: &str| -> Result<&[u8]> {
+        if body.len() - *pos < n {
+            return Err(corrupt(format!("manifest head: short {what}")));
+        }
+        let s = &body[*pos..*pos + n];
+        *pos += n;
+        Ok(s)
+    };
+    let le32 = |pos: &mut usize, what: &str| -> Result<u32> {
+        Ok(u32::from_le_bytes(take(pos, 4, what)?.try_into().unwrap()))
+    };
+    let le64 = |pos: &mut usize, what: &str| -> Result<u64> {
+        Ok(u64::from_le_bytes(take(pos, 8, what)?.try_into().unwrap()))
+    };
+    let version = le32(&mut pos, "version")?;
+    if version == MANIFEST_VERSION_FC_SPARSE {
+        // The sparse form: the head IS the body's leading fields — parse it
+        // through the strict codec (which validates runs and counts) and
+        // project the head. The codec materializes this layer's own
+        // run+hash Vecs (O(this layer's present slots)); what the head
+        // never touches is the PARENT chain's dense page map.
+        let sp = decode_sparse_manifest(body)?;
+        return Ok(ManifestHead {
+            version,
+            depth: sp.depth,
+            parent: Some(sp.parent),
+            tail_hash: sp.tail_hash,
+            fs_root: sp.fs_root,
+            branch: sp.branch,
+            page_count: sp.block.page_count(),
+            block_count: 1,
+        });
+    }
+    if version != MANIFEST_VERSION
+        && version != MANIFEST_VERSION_BITMAP
+        && version != MANIFEST_VERSION_FC
+    {
+        return Err(corrupt(format!("manifest head: version {version}")));
+    }
+    let page_bits = le32(&mut pos, "page_bits")?;
+    if page_bits != 12 {
+        return Err(corrupt(format!("manifest head: page_bits {page_bits}")));
+    }
+    let prefix_len = le32(&mut pos, "prefix_len")? as usize;
+    take(&mut pos, prefix_len, "prefix")?;
+    take(&mut pos, 4, "section_id")?;
+    take(&mut pos, 4, "instance_id")?;
+    take(&mut pos, 4, "version_id")?;
+    let block_count = le32(&mut pos, "block_count")? as usize;
+    if block_count == 0 {
+        return Err(corrupt("manifest head: no ramblocks"));
+    }
+    let mut page_count = 0u64;
+    for _ in 0..block_count {
+        let name_len = take(&mut pos, 1, "name_len")?[0] as usize;
+        take(&mut pos, name_len, "name")?;
+        let used_length = le64(&mut pos, "used_length")?;
+        let pages = le64(&mut pos, "page_count")?;
+        if used_length % PAGE_SIZE != 0 || pages != used_length / PAGE_SIZE {
+            return Err(corrupt(format!(
+                "manifest head: ramblock geometry {used_length}/{pages}"
+            )));
+        }
+        if version == MANIFEST_VERSION {
+            // v1 flat: every slot's hash in order.
+            take(&mut pos, pages as usize * 32, "page hashes")?;
+        } else {
+            // v2/v3 bitmap: ceil(pages/8) bitmap bytes, then one hash per
+            // set bit.
+            let bitmap = take(&mut pos, (pages as usize).div_ceil(8), "slot bitmap")?;
+            let nonzero = bitmap.iter().map(|b| b.count_ones() as u64).sum::<u64>();
+            take(&mut pos, nonzero as usize * 32, "page hashes")?;
+        }
+        page_count += pages;
+    }
+    let tail_hash = Hash(take(&mut pos, 32, "tail_hash")?.try_into().unwrap());
+    let branch_len = take(&mut pos, 1, "branch_len")?[0] as usize;
+    let branch = String::from_utf8(take(&mut pos, branch_len, "branch")?.to_vec())
+        .map_err(|_| corrupt("manifest head: branch is not utf-8"))?;
+    let fs_root = Hash(take(&mut pos, 32, "fs_root")?.try_into().unwrap());
+    if pos != body.len() {
+        return Err(corrupt("manifest head: trailing bytes"));
+    }
+    Ok(ManifestHead {
+        version,
+        depth: 0,
+        parent: None,
+        tail_hash,
+        fs_root,
+        branch,
+        page_count,
+        block_count: block_count as u32,
+    })
+}
+
+/// `manifest_head_body` over the store's mman record.
+pub fn manifest_head(store: &MemStore, hash: &Hash) -> Result<ManifestHead> {
+    manifest_head_body(&store.read_record(MMAN_TAG, hash)?)
+}
+
+/// Build the dense page map one sparse layer contributes over its parent's:
+/// the parent's slots with the layer's non-zero runs and zero overrides
+/// applied. The geometry (page space and block name) must match the parent
+/// exactly — a Diff names pages in the space of the snapshot it derives
+/// from.
+fn apply_sparse_layer(parent: &mut Manifest, sp: &SparseManifest) -> Result<()> {
+    if parent.blocks.len() != 1 {
+        return Err(corrupt(
+            "manifest v4: parent of a sparse manifest is not the single-block firecracker shape",
+        ));
+    }
+    let blk = &mut parent.blocks[0];
+    if blk.name != sp.block.name || blk.page_hashes.len() as u64 != sp.block.page_count() {
+        return Err(corrupt(format!(
+            "manifest v4: parent page space ({} slots, block '{}') does not match the child's ({} slots, block '{}')",
+            blk.page_hashes.len(),
+            String::from_utf8_lossy(&blk.name),
+            sp.block.page_count(),
+            String::from_utf8_lossy(&sp.block.name),
+        )));
+    }
+    let zero = zero_chunk_hash();
+    let mut hiter = sp.block.hashes.iter();
+    for r in &sp.block.nonzero_runs {
+        for slot in r.start..r.start + r.len {
+            blk.page_hashes[slot as usize] = *hiter
+                .next()
+                .ok_or_else(|| corrupt("manifest v4: hash region exhausted"))?;
+        }
+    }
+    for r in &sp.block.zero_runs {
+        for slot in r.start..r.start + r.len {
+            blk.page_hashes[slot as usize] = zero;
+        }
+    }
+    // The leaf's identity fields win: each Diff carries its own vmstate
+    // tail and pairing.
+    parent.tail_hash = sp.tail_hash;
+    parent.branch = sp.branch.clone();
+    parent.fs_root = sp.fs_root;
+    parent.section_id = sp.section_id;
+    parent.instance_id = sp.instance_id;
+    parent.version_id = sp.version_id;
+    Ok(())
+}
+
+/// Resolve a manifest hash to the dense form: v1–v3 decode directly; a v4
+/// body walks its parent chain (v4 layers on a dense v3 full root) and
+/// composes the complete page map. Chain discipline, all fail-closed:
+/// a missing parent record, a revisited manifest (cycle), a depth field
+/// that does not decrease by exactly one per link, a chain deeper than
+/// MANIFEST_MAX_DEPTH, a parent/child geometry mismatch, or — only when a
+/// v4 chain was actually walked — a non-firecracker dense root, is a loud
+/// error — never a partial or empty page map. A dense anchor with no v4
+/// above it (any of v1/v2/v3, QEMU or Firecracker) resolves to itself.
+/// `read` fetches one mman body by hash (the store for production callers;
+/// tests substitute their own mapping).
+pub(crate) fn resolve_manifest(
+    read: &mut dyn FnMut(&Hash) -> Result<Vec<u8>>,
+    anchor: &Hash,
+) -> Result<Manifest> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut chain: Vec<(Hash, SparseManifest)> = Vec::new();
+    let mut cur = *anchor;
+    // The depth the next link must carry: None at the anchor (any valid
+    // depth), then parent depth − 1 per link down.
+    let mut expect_depth: Option<u32> = None;
+    let root = loop {
+        if !visited.insert(cur) {
+            return Err(corrupt(format!(
+                "manifest: parent chain revisits {} — a cycle, not a lineage",
+                crate::hash::hash_to_hex(&cur)
+            )));
+        }
+        let body = read(&cur)?;
+        let head = manifest_head_body(&body)?;
+        if let Some(d) = expect_depth {
+            if head.depth != d {
+                return Err(corrupt(format!(
+                    "manifest: parent chain depth breaks at {} (want {d}, got {})",
+                    crate::hash::hash_to_hex(&cur),
+                    head.depth
+                )));
+            }
+        }
+        if head.version == MANIFEST_VERSION_FC_SPARSE {
+            if head.depth > MANIFEST_MAX_DEPTH {
+                return Err(corrupt(format!(
+                    "manifest: parent chain deeper than the {MANIFEST_MAX_DEPTH} hard cap at {}",
+                    crate::hash::hash_to_hex(&cur)
+                )));
+            }
+            let sp = decode_sparse_manifest(&body)?;
+            let this = cur;
+            cur = sp.parent;
+            chain.push((this, sp));
+            expect_depth = Some(head.depth - 1);
+            continue;
+        }
+        break decode_manifest(&body)?;
+    };
+    // Only a walked v4 chain roots at a firecracker full — the FC capture
+    // refuses any other parent. A dense anchor reached directly (a QEMU
+    // v1/v2 snapshot, a dense v3 full) is a complete answer on its own.
+    if !chain.is_empty() && root.version != MANIFEST_VERSION_FC {
+        return Err(corrupt(
+            "sparse manifest chain root is not a firecracker manifest",
+        ));
+    }
+    // chain is leaf-first (the walk pushed parent-ward); apply root-ward
+    // layers first so each layer overrides exactly its parent.
+    let mut m = root;
+    for (_, sp) in chain.iter().rev() {
+        apply_sparse_layer(&mut m, sp)?;
+    }
+    Ok(m)
+}
+
+/// Load a manifest by hash, resolving a v4 sparse chain to the dense form.
+/// v1–v3 decode directly; v4 resolves through the parent chain with the
+/// fail-closed discipline of `resolve_manifest`. The result is read-only
+/// material for consumers — it is never re-encoded or written back.
+pub fn load_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
+    let mut read = |h: &Hash| -> Result<Vec<u8>> {
+        store.read_record(MMAN_TAG, h).map_err(|e| match e {
+            CasError::Missing(_) => CasError::Missing(format!(
+                "manifest: parent manifest missing: {}",
+                crate::hash::hash_to_hex(h)
+            )),
+            other => other,
+        })
+    };
+    resolve_manifest(&mut read, manifest)
+}
+
+/// The mem-GC liveness walk for one anchor manifest: the anchor mman, its
+/// mtail, its page chunks, and — through the v4 parent chain — every
+/// ancestor's mman/mtail/chunks as well. The chain walk resolves only each
+/// layer's own runs (no dense page map is ever built); the same fail-closed
+/// discipline as `resolve_manifest` applies (missing parent, cycle, broken
+/// depth, over-deep chain: loud error — the sweep refuses, nothing is
+/// partially collected), and a walked v4 chain must root at a firecracker
+/// full exactly as the resolver requires. A dense anchor with no v4 above
+/// it stays usable on v1/v2/v3 as before. The zero chunk is the caller's
+/// pre-inserted live entry, as before.
+pub fn manifest_gc_live(
+    read: &mut dyn FnMut(&Hash) -> Result<Vec<u8>>,
+    anchor: &Hash,
+) -> Result<Vec<Hash>> {
+    let mut live = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut cur = *anchor;
+    let mut expect_depth: Option<u32> = None;
+    let mut sparse_seen = false;
+    loop {
+        if !visited.insert(cur) {
+            return Err(corrupt(format!(
+                "mem gc: manifest parent chain revisits {} — a cycle, not a lineage",
+                crate::hash::hash_to_hex(&cur)
+            )));
+        }
+        let body = read(&cur)?;
+        let head = manifest_head_body(&body)?;
+        if let Some(d) = expect_depth {
+            if head.depth != d {
+                return Err(corrupt(format!(
+                    "mem gc: parent chain depth breaks at {} (want {d}, got {})",
+                    crate::hash::hash_to_hex(&cur),
+                    head.depth
+                )));
+            }
+        }
+        live.push(cur);
+        live.push(head.tail_hash);
+        if head.version == MANIFEST_VERSION_FC_SPARSE {
+            if head.depth > MANIFEST_MAX_DEPTH {
+                return Err(corrupt(format!(
+                    "mem gc: parent chain deeper than the {MANIFEST_MAX_DEPTH} hard cap at {}",
+                    crate::hash::hash_to_hex(&cur)
+                )));
+            }
+            sparse_seen = true;
+            // This layer's own records only: the named (non-zero) chunk
+            // hashes. Zero-run slots name the zero chunk (pre-inserted).
+            let sp = decode_sparse_manifest(&body)?;
+            live.extend(sp.block.hashes.iter().copied());
+            cur = sp.parent;
+            expect_depth = Some(head.depth - 1);
+            continue;
+        }
+        // The dense chain end (v1–v3): every slot's chunk rides along. A
+        // walked v4 chain must root at a firecracker full — the capture
+        // refuses any other parent — while a directly anchored dense
+        // manifest (QEMU v1/v2 included) is fine on its own.
+        let m = decode_manifest(&body)?;
+        if sparse_seen && m.version != MANIFEST_VERSION_FC {
+            return Err(corrupt(
+                "mem gc: sparse manifest chain root is not a firecracker manifest",
+            ));
+        }
+        for b in &m.blocks {
+            live.extend(b.page_hashes.iter().copied());
+        }
+        return Ok(live);
+    }
+}
+
+/// The sparse capture's run builder: fold `(present, walked)` — the walk's
+/// per-slot present bits and chunk hashes — into merged ascending runs.
+/// A present slot whose hash is the zero chunk rides a ZERO-OVERRIDE run
+/// (the parent's slot there may be non-zero; absent would inherit stale
+/// bytes); a present dedup-HIT slot records its hash like any other
+/// non-zero slot; an absent slot produces no record at all. The two lists
+/// come out globally ascending and disjoint.
+pub(crate) fn runs_from_present_walked(
+    present: &[bool],
+    walked: &[Hash],
+    zero: Hash,
+) -> (Vec<SparseRun>, Vec<Hash>, Vec<SparseRun>) {
+    debug_assert_eq!(present.len(), walked.len());
+    let mut nz_runs: Vec<SparseRun> = Vec::new();
+    let mut hashes: Vec<Hash> = Vec::new();
+    let mut z_runs: Vec<SparseRun> = Vec::new();
+    for (slot, (&is_present, &h)) in present.iter().zip(walked.iter()).enumerate() {
+        if !is_present {
+            continue;
+        }
+        let slot = slot as u64;
+        if h == zero {
+            match z_runs.last_mut() {
+                Some(r) if r.start + r.len == slot => r.len += 1,
+                _ => z_runs.push(SparseRun {
+                    start: slot,
+                    len: 1,
+                }),
+            }
+        } else {
+            match nz_runs.last_mut() {
+                Some(r) if r.start + r.len == slot => r.len += 1,
+                _ => nz_runs.push(SparseRun {
+                    start: slot,
+                    len: 1,
+                }),
+            }
+            hashes.push(h);
+        }
+    }
+    (nz_runs, hashes, z_runs)
+}
+
 
 // -- thint codec (Phase 11 Design item 4) --------------------------------------
 //
@@ -1030,6 +1821,7 @@ const DEFER_RESERVE_MAX_PAGES: usize = ((8u64 << 30) / (8 + PAGE_SIZE)) as usize
 /// does inline). Fixed-size: the index Vec is the only per-record
 /// metadata. `spilled`: the bytes live in `DeferredArena::spill` (the p82
 /// overflow fallback) and `off` is the spill index.
+#[derive(Debug)]
 struct DeferredSlot {
     hash: Hash,
     off: u64,
@@ -1071,6 +1863,7 @@ struct ArenaSpan {
 /// afterwards), so no arena byte is ever read unwritten or after the
 /// mappings die. A reservation that would overflow the capacity spills to
 /// the mutex-guarded `spill` list — never past the capacity.
+#[derive(Debug)]
 pub(crate) struct DeferredArena {
     bytes: Vec<u8>,
     index: Vec<DeferredSlot>,
@@ -2044,8 +2837,9 @@ pub(crate) fn read_page_chunk(store: &MemStore, h: &Hash) -> Result<Vec<u8>> {
 /// cross-host consumer regenerates the vmstate from its fetched store
 /// alone — no out-of-band file copy next to the mem.pack chunks.
 pub fn extract_tail(store: &MemStore, manifest: &Hash) -> Result<Vec<u8>> {
-    let mbody = store.read_record(MMAN_TAG, manifest)?;
-    let m = decode_manifest(&mbody)?;
+    // The resolver, not the dense decoder: a v4 Diff's tail is its own (the
+    // vmstate it captured), and the chain resolve is how a v4 body is read.
+    let m = load_manifest(store, manifest)?;
     read_tail(store, &m.tail_hash)
 }
 
@@ -2222,6 +3016,20 @@ impl ChunkArea {
     }
 }
 
+/// What an export produced: the artifact's byte length and the manifest
+/// hash the artifact's mman record actually carries. For a v1/v2/v3 source
+/// these are pass-throughs and the hash IS the source's; a v4 source is
+/// resolved to its dense v3 form first, so the artifact's mman hash is the
+/// DENSE body's — deliberately different from the source mhash (the
+/// explicit cross-host contract: source-side identities keep the source
+/// hash, artifact filenames / fetch URLs / fetch adoption use the exported
+/// one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportedArtifact {
+    pub bytes: u64,
+    pub manifest: Hash,
+}
+
 /// Export a snapshot's record set as the immutable fetch artifact, in the
 /// layout the store's version selects. v1 (an uncompressed store; spec:
 /// `snap-<manifest-hex> = mman ‖ mtail ‖ non-zero chunk records,
@@ -2230,14 +3038,30 @@ impl ChunkArea {
 /// mman ‖ mtail ‖ le32 count ‖ count × le32 record_len ‖ chunk records` —
 /// the VERBATIM stored records (c-records ride the wire compressed — the
 /// wire saving) plus the lengths table the fetch side needs, since
-/// records are variable-length. Exported at fork time, served statically,
-/// cached piece-wise by the fabric. Returns bytes written.
-pub fn export_artifact<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Result<u64> {
+/// records are variable-length. A v4 (sparse firecracker) source is
+/// resolved through its parent chain and exported as the existing
+/// self-contained dense-v3 artifact — the remote side learns no new
+/// format. Exported at fork time, served statically, cached piece-wise by
+/// the fabric. Returns the byte length and the artifact's manifest hash.
+pub fn export_artifact(
+    store: &MemStore,
+    manifest: &Hash,
+    w: &mut dyn Write,
+) -> Result<ExportedArtifact> {
     if store.compressed() {
         return export_artifact_v2(store, manifest, w);
     }
     let mbody = store.read_record(MMAN_TAG, manifest)?;
-    let m = decode_manifest(&mbody)?;
+    let head = manifest_head_body(&mbody)?;
+    let (m, mbody, art_manifest) = if head.version == MANIFEST_VERSION_FC_SPARSE {
+        let dense = load_manifest(store, manifest)?;
+        let body = encode_manifest(&dense)?;
+        let h = object_hash(MMAN_TAG, &body);
+        (dense, body, h)
+    } else {
+        let m = decode_manifest(&mbody)?;
+        (m, mbody, *manifest)
+    };
     let mut total = 0u64;
     let mut put = |tag: &[u8], body: &[u8]| -> Result<()> {
         let rec = crate::pack_store::encode_mem_record(tag, body)?;
@@ -2252,18 +3076,43 @@ pub fn export_artifact<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -
         put(CHUNK_TAG, &cbody)?;
     }
     w.flush().map_err(CasError::Io)?;
-    Ok(total)
+    Ok(ExportedArtifact {
+        bytes: total,
+        manifest: art_manifest,
+    })
 }
 
 /// The v2 writer: verbatim stored records + lengths table (see
 /// `export_artifact`). mman/mtail are never compressed, so their verbatim
 /// bytes ARE the plain records; chunk records may carry c-records — the
-/// fetch side verifies identity by plaintext re-hash (`adopt`).
-fn export_artifact_v2<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) -> Result<u64> {
+/// fetch side verifies identity by plaintext re-hash (`adopt`). A v4
+/// source resolves to its dense v3 form first (the artifact stays
+/// self-contained v3).
+fn export_artifact_v2(
+    store: &MemStore,
+    manifest: &Hash,
+    w: &mut dyn Write,
+) -> Result<ExportedArtifact> {
     let mbody = store.read_record(MMAN_TAG, manifest)?;
-    let m = decode_manifest(&mbody)?;
-    store.read_record(MTAIL_TAG, &m.tail_hash)?; // tag check; bytes ship verbatim
-    let order = distinct_chunk_order(&m);
+    let head = manifest_head_body(&mbody)?;
+    let (mman_rec, tail_hash, order, art_manifest) = if head.version == MANIFEST_VERSION_FC_SPARSE {
+        let dense = load_manifest(store, manifest)?;
+        let body = encode_manifest(&dense)?;
+        let h = object_hash(MMAN_TAG, &body);
+        // mman records are never compressed, so the re-encoded record
+        // IS the verbatim stored form the v2 artifact carries.
+        let rec = crate::pack_store::encode_mem_record(MMAN_TAG, &body)?;
+        let order = distinct_chunk_order(&dense);
+        let tail = dense.tail_hash;
+        (rec, tail, order, h)
+    } else {
+        let m = decode_manifest(&mbody)?;
+        store.read_record(MTAIL_TAG, &m.tail_hash)?; // tag check; bytes ship verbatim
+        let order = distinct_chunk_order(&m);
+        let rec = store.read_record_raw(manifest)?;
+        let tail = m.tail_hash;
+        (rec, tail, order, *manifest)
+    };
     let chunk_recs: Vec<Vec<u8>> = order
         .iter()
         .map(|h| store.read_record_raw(h))
@@ -2274,8 +3123,8 @@ fn export_artifact_v2<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) ->
         w.write_all(bytes).map_err(CasError::Io)
     };
     put(ARTIFACT_V2_MAGIC)?;
-    put(&store.read_record_raw(manifest)?)?;
-    put(&store.read_record_raw(&m.tail_hash)?)?;
+    put(&mman_rec)?;
+    put(&store.read_record_raw(&tail_hash)?)?;
     put(&(order.len() as u32).to_le_bytes())?;
     for rec in &chunk_recs {
         put(&(rec.len() as u32).to_le_bytes())?;
@@ -2284,7 +3133,10 @@ fn export_artifact_v2<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W) ->
         put(rec)?;
     }
     w.flush().map_err(CasError::Io)?;
-    Ok(total)
+    Ok(ExportedArtifact {
+        bytes: total,
+        manifest: art_manifest,
+    })
 }
 
 /// Distinct non-zero chunk hashes in first-appearance order — the
@@ -3322,7 +4174,7 @@ mod pool_writer_gate_tests {
             flat.extend(std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8).into_iter().flatten());
         }
         let src = Arc::new(VecPages(flat));
-        let mut blocks = || {
+        let blocks = || {
             vec![BlockManifest {
                 name: b"pc.ram".to_vec(),
                 used_length: fills.len() as u64 * PAGE_SIZE,
@@ -3775,5 +4627,625 @@ mod p108_parallel_land_tests {
         land_with(&mut serial_store, &arena, replay_deferred_serial);
         land_with(&mut par, &arena, |m, a| replay_deferred_par(m, a, 4));
         assert_stores_identical(ta.path(), tb.path());
+    }
+}
+
+
+#[cfg(test)]
+mod sparse_tests {
+    //! Manifest v4 (the sparse firecracker Diff form): the strict codec,
+    //! the parent-chain resolver's fail-closed matrix, and the head probe.
+    //! The chain tests drive the resolver through a fake mman reader so
+    //! cycles and depth runs are constructible without hash fixed points.
+    use super::*;
+
+    fn run(start: u64, len: u64) -> SparseRun {
+        SparseRun { start, len }
+    }
+
+    /// A well-formed 8-slot v4 body: non-zero at [2,5), zero override at
+    /// [5,7), parent = hash "p", depth 3.
+    fn good_sparse() -> SparseManifest {
+        SparseManifest {
+            depth: 3,
+            parent: object_hash(b"mman", b"p"),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 8 * PAGE_SIZE,
+                nonzero_runs: vec![run(2, 3)],
+                hashes: vec![
+                    object_hash(b"chunk", b"h2"),
+                    object_hash(b"chunk", b"h3"),
+                    object_hash(b"chunk", b"h4"),
+                ],
+                zero_runs: vec![run(5, 2)],
+            },
+            tail_hash: object_hash(b"mtail", b"t"),
+            branch: String::new(),
+            fs_root: object_hash(b"blob", b"r"),
+        }
+    }
+
+    fn flip(mut body: Vec<u8>, off: usize, v: u8) -> Vec<u8> {
+        body[off] = v;
+        body
+    }
+
+    #[test]
+    fn sparse_round_trip_and_head() {
+        let sp = good_sparse();
+        let body = encode_sparse_manifest(&sp).expect("encode");
+        let back = decode_sparse_manifest(&body).expect("decode");
+        assert_eq!(back, sp, "round trip is byte-exact");
+        // the head projects the same facts; block_count pins the
+        // single-block FC shape
+        let head = manifest_head_body(&body).expect("head");
+        assert_eq!(head.version, MANIFEST_VERSION_FC_SPARSE);
+        assert_eq!(head.depth, 3);
+        assert_eq!(head.parent, Some(sp.parent));
+        assert_eq!(head.tail_hash, sp.tail_hash);
+        assert_eq!(head.fs_root, sp.fs_root);
+        assert_eq!(head.page_count, 8);
+        assert_eq!(head.block_count, 1);
+        assert!(head.is_fc());
+    }
+
+    #[test]
+    fn dense_decoder_loudly_refuses_v4() {
+        let body = encode_sparse_manifest(&good_sparse()).expect("encode");
+        let e = decode_manifest(&body).expect_err("v4 must not decode dense");
+        let msg = format!("{e}");
+        assert!(
+            msg.contains("version 4") && msg.contains("sparse"),
+            "the refusal must say what and why: {msg}"
+        );
+    }
+
+    /// Encode a mutated SparseManifest; a mutation the encoder refuses
+    /// surfaces as an empty body, which the decoder must also refuse —
+    /// either way the caller's `assert!(round(...))` holds exactly when
+    /// the mutated shape is malformed.
+    fn encode_manual(mutate: impl FnOnce(&mut SparseManifest)) -> Vec<u8> {
+        let mut sp = good_sparse();
+        mutate(&mut sp);
+        encode_sparse_manifest(&sp).unwrap_or_default()
+    }
+
+    #[test]
+    fn sparse_rejects_every_malformed_body() {
+        let sp = good_sparse();
+        let body = encode_sparse_manifest(&sp).expect("encode");
+        let round = |b: &[u8]| decode_sparse_manifest(b).is_err();
+
+        // Structural framing.
+        assert!(round(&body[..body.len() - 1]), "truncated");
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(round(&trailing), "trailing bytes");
+        assert!(round(&flip(body.clone(), 0, 5)), "wrong version");
+        assert!(round(&flip(body.clone(), 4, 11)), "wrong page_bits");
+        assert!(round(&flip(body.clone(), 8, 1)), "non-empty prefix");
+        assert!(round(&flip(body.clone(), 24, 0)), "depth 0");
+        assert!(
+            round(&flip(body.clone(), 24, u32::MAX as u8)),
+            "over-deep depth byte"
+        );
+        let mut no_parent = body.clone();
+        no_parent[28..60].copy_from_slice(&[0u8; 32]);
+        assert!(round(&no_parent), "ZERO parent");
+
+        // Byte-level run mutations (single-run list): out of bounds and
+        // the empty run. Layout: depth@24, parent@28..60, name_len@60,
+        // name@61..67, used@67, pages@75, nz_count@83, runs@87.
+        let runs_off = 87;
+        let mut oob = body.clone();
+        oob[runs_off..runs_off + 8].copy_from_slice(&8u64.to_le_bytes()); // start == page_count
+        assert!(round(&oob), "run past the page space");
+        let mut empty = body.clone();
+        empty[runs_off + 8..runs_off + 16].copy_from_slice(&0u64.to_le_bytes());
+        assert!(round(&empty), "empty run");
+        // Claim a longer run than the hash region holds (the byte flip
+        // misaligns every later field, so decode must fail somewhere).
+        let mut b = body.clone();
+        b[runs_off + 8..runs_off + 16].copy_from_slice(&4u64.to_le_bytes());
+        assert!(round(&b), "hash count must match the runs");
+
+        // Multi-run discipline through the encoder (which the decoder
+        // mirrors): overlap, order, cross-list collision, counts, identity.
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.nonzero_runs = vec![run(0, 4), run(3, 2)];
+            })),
+            "overlapping non-zero runs"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.nonzero_runs = vec![run(4, 1), run(0, 1)];
+            })),
+            "non-ascending non-zero runs"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.zero_runs = vec![run(0, 1), run(0, 1)];
+            })),
+            "overlapping zero runs"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.zero_runs = vec![run(4, 2)];
+            })),
+            "zero run colliding with a non-zero run"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.hashes.push(object_hash(b"chunk", b"extra"));
+            })),
+            "hash count mismatch"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.hashes.pop();
+            })),
+            "hash count short"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.depth = 0;
+            })),
+            "depth 0"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.depth = MANIFEST_MAX_DEPTH + 1;
+            })),
+            "depth past the cap"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.parent = ZERO_HASH;
+            })),
+            "ZERO parent"
+        );
+        // Geometry: a used_length the runs exceed (encoder refuses — the
+        // empty fallback body then refuses at decode), and a byte-patched
+        // page_count that disagrees with used_length (the decoder's own
+        // geometry check).
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.used_length = 3 * PAGE_SIZE;
+            })),
+            "runs past a shrunken page space"
+        );
+        {
+            let mut b = body.clone();
+            // used@67, page_count@75: claim 7 pages over an 8-page geometry.
+            b[75..83].copy_from_slice(&7u64.to_le_bytes());
+            assert!(round(&b), "page_count disagreeing with used_length");
+        }
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.used_length = 0;
+            })),
+            "zero-length page space"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.name.clear();
+            })),
+            "empty name"
+        );
+        assert!(
+            round(&encode_manual(|s| {
+                s.block.zero_runs = vec![run(2, 1), run(0, 1)];
+                s.block.nonzero_runs = vec![];
+                s.block.hashes.clear();
+            })),
+            "unsorted zero runs"
+        );
+    }
+
+    /// A fake mman store: hash → body, for resolver tests. `read` returns
+    /// Err(Missing) for unknown hashes.
+    struct FakeStore {
+        bodies: std::collections::BTreeMap<Hash, Vec<u8>>,
+    }
+
+    impl FakeStore {
+        fn read(&self, h: &Hash) -> Result<Vec<u8>> {
+            self.bodies.get(h).cloned().ok_or_else(|| {
+                CasError::Missing(format!("missing mman {}", crate::hash::hash_to_hex(h)))
+            })
+        }
+    }
+
+    /// A dense v3 FC full manifest body over `page_hashes`.
+    fn dense_body(page_hashes: Vec<Hash>) -> Vec<u8> {
+        encode_manifest(&Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"fc-mem".to_vec(),
+                used_length: page_hashes.len() as u64 * PAGE_SIZE,
+                page_hashes,
+            }],
+            tail_hash: object_hash(b"mtail", b"root-tail"),
+            branch: String::new(),
+            fs_root: object_hash(b"blob", b"root-fs"),
+        })
+        .expect("encode dense")
+    }
+
+    fn sparse_body(sp: &SparseManifest) -> Vec<u8> {
+        encode_sparse_manifest(sp).expect("encode sparse")
+    }
+
+    /// An empty-runs sparse layer (pure inheritance) over `parent`.
+    fn link(depth: u32, parent: Hash) -> SparseManifest {
+        SparseManifest {
+            depth,
+            parent,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 4 * PAGE_SIZE,
+                nonzero_runs: vec![],
+                hashes: vec![],
+                zero_runs: vec![],
+            },
+            tail_hash: ZERO_HASH,
+            branch: String::new(),
+            fs_root: ZERO_HASH,
+        }
+    }
+
+    #[test]
+    fn chain_resolves_to_the_dense_oracle() {
+        let zero = zero_chunk_hash();
+        let pages: Vec<Hash> = (0..8u8)
+            .map(|i| object_hash(b"chunk", format!("page-{i}").as_bytes()))
+            .collect();
+
+        // Root: dense v3 full = [p0..p7]. Child: zero-override [0,1),
+        // novel [6,8) with a dedup-hit of p0 at slot 7; the rest absent.
+        // Grandchild: re-dirty slot 0 to a real chunk, plus a dedup-hit of
+        // p3 — recorded, never absent.
+        let root = object_hash(b"mman", b"root");
+        let child = object_hash(b"mman", b"child");
+        let gc = object_hash(b"mman", b"gc");
+        let child_body = sparse_body(&SparseManifest {
+            depth: 1,
+            parent: root,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 8 * PAGE_SIZE,
+                nonzero_runs: vec![run(6, 2)],
+                hashes: vec![object_hash(b"chunk", b"new6"), pages[0]],
+                zero_runs: vec![run(0, 1)],
+            },
+            tail_hash: object_hash(b"mtail", b"child-tail"),
+            branch: String::new(),
+            fs_root: object_hash(b"blob", b"child-fs"),
+        });
+        let gc_body = sparse_body(&SparseManifest {
+            depth: 2,
+            parent: child,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 8 * PAGE_SIZE,
+                nonzero_runs: vec![run(0, 1), run(3, 1)],
+                hashes: vec![object_hash(b"chunk", b"redirty0"), pages[3]],
+                zero_runs: vec![],
+            },
+            tail_hash: object_hash(b"mtail", b"gc-tail"),
+            branch: String::new(),
+            fs_root: object_hash(b"blob", b"gc-fs"),
+        });
+        let store = FakeStore {
+            bodies: [
+                (root, dense_body(pages.clone())),
+                (child, child_body),
+                (gc, gc_body),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        // The root decodes dense; the chain composes slot by slot.
+        let expect_root = Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"fc-mem".to_vec(),
+                used_length: 8 * PAGE_SIZE,
+                page_hashes: pages.clone(),
+            }],
+            tail_hash: object_hash(b"mtail", b"root-tail"),
+            branch: String::new(),
+            fs_root: object_hash(b"blob", b"root-fs"),
+        };
+        assert_eq!(
+            resolve_manifest(&mut |h| store.read(h), &root).expect("root"),
+            expect_root,
+            "a dense root resolves to itself"
+        );
+
+        let mut expect_child = expect_root.clone();
+        expect_child.blocks[0].page_hashes[0] = zero; // the zero override
+        expect_child.blocks[0].page_hashes[6] = object_hash(b"chunk", b"new6");
+        expect_child.blocks[0].page_hashes[7] = pages[0]; // the dedup-hit slot
+        expect_child.tail_hash = object_hash(b"mtail", b"child-tail");
+        expect_child.fs_root = object_hash(b"blob", b"child-fs");
+        assert_eq!(
+            resolve_manifest(&mut |h| store.read(h), &child).expect("child"),
+            expect_child,
+            "one link: overrides + novels, parent slots elsewhere"
+        );
+
+        expect_child.blocks[0].page_hashes[0] = object_hash(b"chunk", b"redirty0");
+        expect_child.blocks[0].page_hashes[3] = pages[3]; // the dedup-hit slot
+        expect_child.tail_hash = object_hash(b"mtail", b"gc-tail");
+        expect_child.fs_root = object_hash(b"blob", b"gc-fs");
+        assert_eq!(
+            resolve_manifest(&mut |h| store.read(h), &gc).expect("grandchild"),
+            expect_child,
+            "two links compose in root-to-leaf order"
+        );
+    }
+
+    #[test]
+    fn resolver_fails_closed_on_missing_parent_and_cycle() {
+        let pages: Vec<Hash> = (0..4u8)
+            .map(|i| object_hash(b"chunk", format!("q{i}").as_bytes()))
+            .collect();
+        let root = object_hash(b"mman", b"root");
+        let a = object_hash(b"mman", b"a");
+        let b = object_hash(b"mman", b"b");
+
+        // a → b → a: the cycle.
+        let mk = |depth: u32, parent: Hash, slot: u64| SparseManifest {
+            depth,
+            parent,
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: 4 * PAGE_SIZE,
+                nonzero_runs: vec![run(slot, 1)],
+                hashes: vec![pages[slot as usize]],
+                zero_runs: vec![],
+            },
+            tail_hash: ZERO_HASH,
+            branch: String::new(),
+            fs_root: ZERO_HASH,
+        };
+        let store = FakeStore {
+            bodies: [
+                (root, dense_body(pages.clone())),
+                (a, sparse_body(&mk(2, b, 0))),
+                (b, sparse_body(&mk(1, a, 1))),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let e = resolve_manifest(&mut |h| store.read(h), &a).expect_err("cycle");
+        assert!(format!("{e}").contains("cycle"), "got: {e}");
+
+        // Missing parent: a lone sparse body naming an absent hash.
+        let orphan = sparse_body(&mk(1, object_hash(b"mman", b"never-landed"), 0));
+        let store2 = FakeStore {
+            bodies: [(root, dense_body(pages.clone())), (a, orphan)]
+                .into_iter()
+                .collect(),
+        };
+        let e = resolve_manifest(&mut |h| store2.read(h), &a).expect_err("orphan");
+        assert!(format!("{e}").contains("missing"), "got: {e}");
+
+        // Broken depth: the child claims 5 over a depth-1 parent (must be 2).
+        let store3 = FakeStore {
+            bodies: [
+                (root, dense_body(pages.clone())),
+                (a, sparse_body(&mk(1, a, 1))),
+                (b, sparse_body(&mk(5, a, 2))),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let e = resolve_manifest(&mut |h| store3.read(h), &b).expect_err("depth break");
+        assert!(format!("{e}").contains("depth"), "got: {e}");
+
+        // Over-deep: MAX legal links resolve; a hand-patched MAX+1 depth
+        // body is refused (the codec first, the walk's cap always).
+        let mut bodies = std::collections::BTreeMap::new();
+        bodies.insert(root, dense_body(pages.clone()));
+        let mut parent = root;
+        for d in 1..=MANIFEST_MAX_DEPTH {
+            let h = object_hash(b"mman", format!("link-{d}").as_bytes());
+            bodies.insert(h, sparse_body(&link(d, parent)));
+            parent = h;
+        }
+        let full_chain = FakeStore { bodies };
+        let resolved =
+            resolve_manifest(&mut |h| full_chain.read(h), &parent).expect("MAX depth is legal");
+        assert_eq!(resolved.blocks[0].page_hashes, pages);
+        let mut over = sparse_body(&link(MANIFEST_MAX_DEPTH, parent));
+        over[24..28].copy_from_slice(&(MANIFEST_MAX_DEPTH + 1).to_le_bytes());
+        let mut bodies = full_chain.bodies.clone();
+        bodies.insert(object_hash(b"mman", b"over"), over);
+        let store4 = FakeStore { bodies };
+        let e = resolve_manifest(&mut |h| store4.read(h), &object_hash(b"mman", b"over"))
+            .expect_err("over-deep");
+        assert!(format!("{e}").contains("depth"), "got: {e}");
+
+        // A QEMU (dense v2) root under a sparse child: fail closed — a
+        // sparse chain roots at a firecracker full, nothing else.
+        let qemu = encode_manifest(&Manifest {
+            version: MANIFEST_VERSION_BITMAP,
+            prefix: b"QEVM\x00\x00\x00\x03-fake-prefix-padding".to_vec(),
+            section_id: 1,
+            instance_id: 2,
+            version_id: 3,
+            blocks: vec![BlockManifest {
+                name: b"pc.ram".to_vec(),
+                used_length: 4 * PAGE_SIZE,
+                page_hashes: pages.clone(),
+            }],
+            tail_hash: ZERO_HASH,
+            branch: "main".into(),
+            fs_root: ZERO_HASH,
+        })
+        .expect("encode qemu");
+        let store5 = FakeStore {
+            bodies: [(root, qemu), (a, sparse_body(&mk(1, root, 1)))]
+                .into_iter()
+                .collect(),
+        };
+        let e = resolve_manifest(&mut |h| store5.read(h), &a).expect_err("qemu root");
+        assert!(format!("{e}").contains("not a firecracker"), "got: {e}");
+
+        // Geometry mismatch: the child's page space differs from its
+        // parent's.
+        let mut wide = mk(1, root, 0);
+        wide.block.used_length = 8 * PAGE_SIZE;
+        let store6 = FakeStore {
+            bodies: [(root, dense_body(pages.clone())), (a, sparse_body(&wide))]
+                .into_iter()
+                .collect(),
+        };
+        let e = resolve_manifest(&mut |h| store6.read(h), &a).expect_err("geometry");
+        assert!(format!("{e}").contains("page space"), "got: {e}");
+    }
+
+    #[test]
+    fn head_reads_the_dense_versions() {
+        let pages: Vec<Hash> = (0..4u8)
+            .map(|i| object_hash(b"chunk", format!("h{i}").as_bytes()))
+            .collect();
+        let head = manifest_head_body(&dense_body(pages.clone())).expect("head");
+        assert_eq!(head.version, MANIFEST_VERSION_FC);
+        assert_eq!(head.depth, 0);
+        assert_eq!(head.parent, None);
+        assert_eq!(head.page_count, 4);
+        assert_eq!(head.block_count, 1);
+        assert_eq!(head.tail_hash, object_hash(b"mtail", b"root-tail"));
+        assert_eq!(head.fs_root, object_hash(b"blob", b"root-fs"));
+        assert!(head.is_fc());
+
+        // A truncated dense body fails somewhere in the walked region —
+        // the head probe reads every byte it claims.
+        let full = dense_body(pages);
+        let e = manifest_head_body(&full[..full.len() - 1]).expect_err("truncated");
+        assert!(format!("{e}").contains("short") || format!("{e}").contains("trailing"));
+    }
+
+    /// A QEMU dense anchor (v1 flat or v2 bitmap) resolves to ITSELF —
+    /// `load_manifest` is the dense consumers' path, not FC-only — while a
+    /// sparse chain over the same QEMU body still refuses loudly (only a
+    /// walked chain demands the firecracker root).
+    #[test]
+    fn dense_qemu_anchors_resolve_and_sparse_over_them_refuses() {
+        let pages: Vec<Hash> = (0..4u8)
+            .map(|i| object_hash(b"chunk", format!("q{i}").as_bytes()))
+            .collect();
+        let a = object_hash(b"mman", b"a");
+        // v2 comes from the encoder; v1 (flat) is read-only on decode, so
+        // its body is framed by hand — same layout, every slot's 32B hash.
+        let qemu = |version: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&version.to_le_bytes());
+            b.extend_from_slice(&12u32.to_le_bytes());
+            let prefix = b"QEVM\x00\x00\x00\x03-fake-prefix-padding";
+            b.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+            b.extend_from_slice(prefix);
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            b.extend_from_slice(&3u32.to_be_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes()); // block_count
+            b.push(b"pc.ram".len() as u8);
+            b.extend_from_slice(b"pc.ram");
+            b.extend_from_slice(&(4 * PAGE_SIZE).to_le_bytes()); // used
+            b.extend_from_slice(&(pages.len() as u64).to_le_bytes());
+            if version == MANIFEST_VERSION {
+                for pg in &pages {
+                    b.extend_from_slice(&pg.0);
+                }
+            } else {
+                let mut bitmap = vec![0u8; pages.len().div_ceil(8)];
+                let mut nonzero: Vec<&Hash> = Vec::new();
+                for (i, pg) in pages.iter().enumerate() {
+                    if *pg != zero_chunk_hash() {
+                        bitmap[i / 8] |= 1 << (i % 8);
+                        nonzero.push(pg);
+                    }
+                }
+                b.extend_from_slice(&bitmap);
+                for pg in nonzero {
+                    b.extend_from_slice(&pg.0);
+                }
+            }
+            b.extend_from_slice(&object_hash(b"mtail", b"qemu-tail").0);
+            b.push(4u8);
+            b.extend_from_slice(b"main");
+            b.extend_from_slice(&object_hash(b"blob", b"qemu-fs").0);
+            b
+        };
+        for version in [MANIFEST_VERSION, MANIFEST_VERSION_BITMAP] {
+            let body = qemu(version);
+            let h = object_hash(b"mman", format!("qemu-v{version}").as_bytes());
+            let store = FakeStore { bodies: [(h, body.clone())].into_iter().collect() };
+            let m = resolve_manifest(&mut |hh| store.read(hh), &h)
+                .unwrap_or_else(|e| panic!("v{version} dense anchor must load: {e}"));
+            assert_eq!(m.version, version);
+            if version == MANIFEST_VERSION_BITMAP {
+                // v1 is write-only-2/3 on encode, so the identity check is
+                // v2's; v1 is checked by decode equality on the slot map.
+                assert_eq!(encode_manifest(&m).expect("re-encode"), body, "identity round trip");
+            }
+            assert_eq!(m.blocks[0].page_hashes, pages, "v{version} slots decode as written");
+            // The GC walk keeps the whole record set for a dense anchor.
+            let live = manifest_gc_live(&mut |hh| store.read(hh), &h).expect("gc walk");
+            assert!(live.contains(&h));
+            assert!(live.contains(&object_hash(b"mtail", b"qemu-tail")));
+            for pg in &pages {
+                assert!(live.contains(pg), "chunk {pg} kept");
+            }
+        }
+
+        // A sparse layer over a QEMU dense root: refused by BOTH walkers.
+        let qemu_root = object_hash(b"mman", b"qemu-root");
+        let orphan = sparse_body(&{
+            let mut sp = link(1, qemu_root);
+            sp.tail_hash = object_hash(b"mtail", b"sparse-tail");
+            sp
+        });
+        let store = FakeStore {
+            bodies: [(qemu_root, qemu(MANIFEST_VERSION_BITMAP)), (a, orphan)]
+                .into_iter()
+                .collect(),
+        };
+        let e = resolve_manifest(&mut |hh| store.read(hh), &a).expect_err("resolver");
+        assert!(format!("{e}").contains("not a firecracker"), "got: {e}");
+        let e = manifest_gc_live(&mut |hh| store.read(hh), &a).expect_err("gc");
+        assert!(format!("{e}").contains("not a firecracker"), "got: {e}");
+        // ... and the plain QEMU anchor through the same store stays fine.
+        manifest_gc_live(&mut |hh| store.read(hh), &qemu_root).expect("dense gc");
+        resolve_manifest(&mut |hh| store.read(hh), &qemu_root).expect("dense resolve");
     }
 }

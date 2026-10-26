@@ -80,10 +80,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::{object_hash, Hash};
+#[cfg(test)]
+use crate::memsnap::MANIFEST_VERSION_FC_SPARSE;
 use crate::memsnap::{
-    corrupt, decode_manifest, encode_manifest, hash_pool, replay_deferred, zero_chunk_body,
-    zero_chunk_hash, BlockManifest, DeferredArena, Manifest, PageSink, CHUNK_TAG,
-    MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    corrupt, encode_manifest, encode_sparse_manifest, hash_pool, load_manifest, manifest_head,
+    replay_deferred, runs_from_present_walked, zero_chunk_body, zero_chunk_hash,
+    BlockManifest, DeferredArena, Manifest, PageSink, SparseManifest, CHUNK_TAG,
+    MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use crate::pack_store::MemStore;
 
@@ -91,6 +94,70 @@ use crate::pack_store::MemStore;
 /// (the vmstate's region layout is carried verbatim, not parsed), so there
 /// is nothing per-region to name.
 pub const FC_BLOCK_NAME: &[u8] = b"fc-mem";
+
+/// The Diff capture's format knob (AGENTVFS_MEM_SPARSE): `0`/`off`/`false`
+/// keep the legacy dense v3 Diff; UNSET or any other value is the default —
+/// a live/file Diff with a parent encodes as the sparse v4 form (fulls and
+/// parentless captures stay dense v3 either way). Read at each split entry;
+/// the tests drive both arms through the internal `sparse` flag instead of
+/// the process env (no env races under cargo's parallel harness).
+pub fn fc_sparse_enabled() -> bool {
+    match std::env::var("AGENTVFS_MEM_SPARSE") {
+        Ok(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false"),
+        Err(_) => true,
+    }
+}
+
+/// The parent's identity a Diff capture needs: its hash (the v4 `parent`
+/// field) and the depth THIS manifest carries (the parent's + 1). Read from
+/// the parent's head only — the capture never decodes (let alone clones) a
+/// parent page map.
+struct ParentRef {
+    hash: Hash,
+    depth: u32,
+}
+
+/// Validate a Diff's parent from its manifest head alone: FC form, the
+/// single-block shape, and exactly this mem file's page space. Loud on
+/// anything else. `cap_depth` is the SPARSE arm's depth gate: a v4 child
+/// that would cross the resolver's MANIFEST_MAX_DEPTH hard cap fails at
+/// capture, not at first resolve. The DENSE arm (knob off — or a dense
+/// flatten over a v4 parent) carries no parent linkage at all: a
+/// self-contained v3 is valid at any chain depth, so it passes
+/// `cap_depth=false` and keeps working as the chain's opt-out/flatten.
+fn validate_parent_head(
+    store: &MemStore,
+    ph: &Hash,
+    mem_size: u64,
+    cap_depth: bool,
+) -> Result<ParentRef> {
+    let head = manifest_head(store, ph)?;
+    if !head.is_fc() {
+        return Err(CasError::InvalidInput(
+            "parent manifest is not a firecracker snapshot".into(),
+        ));
+    }
+    if head.block_count != 1 {
+        return Err(CasError::InvalidInput(
+            "parent manifest is not the firecracker single-block shape".into(),
+        ));
+    }
+    if head.page_count != mem_size / PAGE_SIZE {
+        return Err(CasError::InvalidInput(format!(
+            "parent manifest page space ({} pages) does not match this mem file's ({} pages)",
+            head.page_count,
+            mem_size / PAGE_SIZE
+        )));
+    }
+    let depth = head.depth + 1;
+    if cap_depth && depth > MANIFEST_MAX_DEPTH {
+        return Err(CasError::InvalidInput(format!(
+            "Diff depth {depth} would pass the {MANIFEST_MAX_DEPTH} manifest cap — \
+             checkpoint a full first"
+        )));
+    }
+    Ok(ParentRef { hash: *ph, depth })
+}
 
 /// Split a Firecracker mem file: walk all `mem_size / 4096` pages, dedup
 /// each through the chunk index into mem.pack (all-zero pages — physically
@@ -207,10 +274,17 @@ fn commit_split(
     page_hashes: Vec<Hash>,
 ) -> Result<Hash> {
     let recs = assemble_split(mem_size, vmstate, fs_root, page_hashes)?;
-    // p112: the landed manifest's reachability edge, BEFORE the commit —
-    // an anchor without its manifest makes a later mem sweep fail closed
-    // (GC refuses); the reverse order would lose the RAM half silently.
-    store.note_mem_anchor(&fs_root, &recs.mhash)?;
+    commit_records(store, &recs)
+}
+
+/// The store-mutating half of every landed capture, dense and sparse
+/// alike. p112: the landed manifest's reachability edge goes in BEFORE the
+/// commit — an anchor without its manifest makes a later mem sweep fail
+/// closed (GC refuses); the reverse order would lose the RAM half silently.
+/// The manifest names no store offsets, so its hash was already final at
+/// assemble time.
+fn commit_records(store: &mut MemStore, recs: &SplitRecords) -> Result<Hash> {
+    store.note_mem_anchor(&recs.fs_root, &recs.mhash)?;
     store.write_record(MTAIL_TAG, &recs.tbody)?;
     store.write_record(MMAN_TAG, &recs.mbody)?;
     store.commit()?;
@@ -223,11 +297,15 @@ fn commit_split(
 /// the mhash is final before a single record lands: the --defer-land
 /// capture reports it at `captured` and DeferredSplit::land writes these
 /// exact bodies later (write_record's identity is object_hash(tag, body),
-/// so the landed records name the same hashes).
+/// so the landed records name the same hashes). `fs_root` rides the
+/// struct so land never has to decode the body back — a v4 body is not
+/// dense-decodable by design.
+#[derive(Debug)]
 struct SplitRecords {
     tbody: Vec<u8>,
     mbody: Vec<u8>,
     mhash: Hash,
+    fs_root: Hash,
 }
 
 fn assemble_split(
@@ -256,7 +334,56 @@ fn assemble_split(
     };
     let mbody = encode_manifest(&manifest)?;
     let mhash = object_hash(MMAN_TAG, &mbody);
-    Ok(SplitRecords { tbody, mbody, mhash })
+    Ok(SplitRecords {
+        tbody,
+        mbody,
+        mhash,
+        fs_root,
+    })
+}
+
+/// The sparse (v4) twin of assemble_split: the Diff's own records only —
+/// the non-zero runs, the zero overrides, and the parent linkage. Same
+/// contract: pure, mhash final at capture, fs_root carried for the
+/// store-side land. The dense v3 assemblers stay the full/parentless
+/// path byte-for-byte.
+fn assemble_split_sparse(
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    parent: &ParentRef,
+    nonzero_runs: Vec<crate::memsnap::SparseRun>,
+    hashes: Vec<Hash>,
+    zero_runs: Vec<crate::memsnap::SparseRun>,
+) -> Result<SplitRecords> {
+    let mut tbody = (vmstate.len() as u64).to_le_bytes().to_vec();
+    tbody.extend_from_slice(vmstate);
+    let tail_hash = object_hash(MTAIL_TAG, &tbody);
+    let sparse = SparseManifest {
+        depth: parent.depth,
+        parent: parent.hash,
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        block: crate::memsnap::SparseBlock {
+            name: FC_BLOCK_NAME.to_vec(),
+            used_length: mem_size,
+            nonzero_runs,
+            hashes,
+            zero_runs,
+        },
+        tail_hash,
+        branch: String::new(),
+        fs_root,
+    };
+    let mbody = encode_sparse_manifest(&sparse)?;
+    let mhash = object_hash(MMAN_TAG, &mbody);
+    Ok(SplitRecords {
+        tbody,
+        mbody,
+        mhash,
+        fs_root,
+    })
 }
 
 /// The live split's outcome. `Landed` is today's synchronous form: every
@@ -264,6 +391,7 @@ fn assemble_split(
 /// `Captured` is the --defer-land two-phase form: the capture left the
 /// store UNTOUCHED (no appends, no envelopes — the dedup-miss chunk
 /// records are buffered in memory) and the manifest hash is already final.
+#[derive(Debug)]
 pub enum LiveSplit {
     Landed(Hash),
     Captured(DeferredSplit),
@@ -287,6 +415,7 @@ impl LiveSplit {
 /// dropped before this value reaches the caller. `land` finishes the
 /// checkpoint against the SAME open store (its cursor, pending envelopes
 /// and index are the ones the capture saw).
+#[derive(Debug)]
 pub struct DeferredSplit {
     recs: SplitRecords,
     deferred: DeferredArena,
@@ -315,9 +444,9 @@ impl DeferredSplit {
         // p112: the landed manifest's reachability edge, BEFORE the commit —
         // an anchor without its manifest makes a later mem sweep fail
         // closed (GC refuses); the reverse order would lose the RAM half
-        // silently. The manifest decodes by construction (we built it).
-        let fs_root = crate::memsnap::decode_manifest(&self.recs.mbody)?.fs_root;
-        store.note_mem_anchor(&fs_root, &self.recs.mhash)?;
+        // silently. fs_root rides SplitRecords: a v4 body is not dense-
+        // decodable, and land never needs to read it back.
+        store.note_mem_anchor(&self.recs.fs_root, &self.recs.mhash)?;
         store.write_record(MMAN_TAG, &self.recs.mbody)?;
         store.commit()?;
         Ok(self.recs.mhash)
@@ -401,15 +530,18 @@ fn walk_present_pages(
 /// from `parent`'s manifest. A present all-zero page maps to the shared
 /// zero chunk (overriding the inherited slot); a present page whose content
 /// is unchanged dedups through the chunk index, so no new chunk bytes are
-/// written. The result is a COMPLETE v3 manifest — the same record a full
-/// split of the merged memory contents produces. With `parent` None this
+/// written. The result is a COMPLETE manifest — with the sparse knob on
+/// (default) a v4 Diff whose body names only the present slots; the dense
+/// v3 form (the same record a full split of the merged memory contents
+/// produces) under AGENTVFS_MEM_SPARSE=0/off/false. With `parent` None this
 /// degenerates to a full split (holes are zero pages) with the hole reads
-/// skipped.
+/// skipped — always dense v3.
 ///
 /// `parent` must name a Firecracker manifest whose page space is exactly
 /// this mem file's (a Diff names pages in the space of the snapshot it
 /// derives from, so inheritance is a per-slot copy); anything else fails
-/// loudly, as does a mem file shorter than its declared size.
+/// loudly, as does a mem file shorter than its declared size. The parent is
+/// read at HEAD level only — never decoded or cloned page-map-first.
 pub fn split_firecracker_incremental(
     f: &std::fs::File,
     mem_size: u64,
@@ -429,20 +561,25 @@ pub fn split_firecracker_incremental(
         store,
         hash_threads,
         parent,
+        fc_sparse_enabled(),
         |visit| walk_present_pages(f, mem_size, visit),
     )
 }
 
 /// The shared body of the file-backed present-page splits (the full
 /// `--mem-file` walk and the incremental one): everything but the page
-/// source — validation, parent-manifest inheritance, zero-chunk priming,
-/// the sequential/hash-pool hashing arms, the present-over-parent assembly,
-/// and commit_split. `walk` reports every present page as (slot, bytes)
-/// in slot order and returns the present-slot set; absent slots inherit
-/// `parent`'s chunk (or the zero chunk with no parent — the full split's
-/// hole read). The live (memfd) split has its own sibling of this body,
-/// split_present_pages_live, whose pool arm feeds slot references instead
-/// of page bytes (the p64 zero-copy feed).
+/// source — validation, parent-HEAD validation (never a parent page-map
+/// decode/clone), zero-chunk priming, the sequential/hash-pool hashing
+/// arms, the assembly (sparse v4 Diff over the parent; the dense
+/// present-over-parent v3 map otherwise) and commit. `walk` reports every
+/// present page as (slot, bytes) in slot order and returns the
+/// present-slot set; absent slots inherit `parent`'s chunk (sparse) or the
+/// zero chunk with no parent (the full split's hole read). The live (memfd)
+/// split has its own sibling of this body, split_present_pages_live, whose
+/// pool arm feeds slot references instead of page bytes (the p64 zero-copy
+/// feed). `sparse` (the AGENTVFS_MEM_SPARSE knob) applies only when a
+/// parent exists — a parentless capture is always the dense v3 full.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
 fn split_present_pages(
     mem_size: u64,
     vmstate: &[u8],
@@ -450,6 +587,7 @@ fn split_present_pages(
     store: &mut MemStore,
     hash_threads: usize,
     parent: Option<&Hash>,
+    sparse: bool,
     mut walk: impl FnMut(&mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<Vec<bool>>,
 ) -> Result<Hash> {
     if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
@@ -461,24 +599,16 @@ fn split_present_pages(
         return Err(CasError::InvalidInput("empty vmstate file".into()));
     }
 
-    let parent_slots: Option<Vec<Hash>> = match parent {
+    // The sparse arm only runs with a parent; its depth cap gates exactly
+    // that arm. The dense arm (knob off, or a dense flatten over a v4
+    // parent) is depth-free.
+    let sparse_arm = sparse && parent.is_some();
+    // Parent validation reads the head only: FC form, single block, page
+    // space (+ the sparse arm's depth cap). The parent's page map is never
+    // touched on this path.
+    let parent_ref = match parent {
         None => None,
-        Some(ph) => {
-            let pm = decode_manifest(&store.read_record(MMAN_TAG, ph)?)?;
-            if pm.version != MANIFEST_VERSION_FC {
-                return Err(CasError::InvalidInput(
-                    "parent manifest is not a firecracker snapshot".into(),
-                ));
-            }
-            let parent_pages: u64 = pm.blocks.iter().map(|b| b.used_length / PAGE_SIZE).sum();
-            if pm.blocks.len() != 1 || parent_pages != mem_size / PAGE_SIZE {
-                return Err(CasError::InvalidInput(format!(
-                    "parent manifest page space ({parent_pages} pages) does not match this mem file's ({} pages)",
-                    mem_size / PAGE_SIZE
-                )));
-            }
-            Some(pm.blocks.into_iter().next().expect("len checked").page_hashes)
-        }
+        Some(ph) => Some(validate_parent_head(store, ph, mem_size, sparse_arm)?),
     };
 
     let zero = zero_chunk_hash();
@@ -527,13 +657,48 @@ fn split_present_pages(
         if block_hashes.len() != 1 {
             return Err(corrupt("hash pool: expected exactly one firecracker block"));
         }
-        (present, block_hashes.into_iter().next().expect("len checked"))
+        (
+            present,
+            block_hashes.into_iter().next().expect("len checked"),
+        )
     };
 
-    // Assemble the complete page map: present slots take the fresh chunk
-    // (an all-zero present page the zero chunk — never the parent entry);
-    // hole slots inherit the parent's chunk (or the zero chunk when there
-    // is no parent, matching the full split's hole read).
+    // The assembly. Sparse (knob on, parent present): record ONLY the
+    // present slots — non-zero runs (dedup-hit slots included, their hash
+    // rides) plus zero overrides for present zero pages; absent slots
+    // inherit through the parent chain. Dense: the complete page map —
+    // present slots take the fresh chunk (an all-zero present page the
+    // zero chunk — never the parent entry); hole slots inherit the
+    // parent's chunk (or the zero chunk when there is no parent, matching
+    // the full split's hole read).
+    if let Some(pr) = parent_ref.as_ref().filter(|_| sparse) {
+        let (nz_runs, hashes, z_runs) = runs_from_present_walked(&present, &walked, zero);
+        let recs = assemble_split_sparse(mem_size, vmstate, fs_root, pr, nz_runs, hashes, z_runs)?;
+        return commit_records(store, &recs);
+    }
+    let parent_slots: Option<Vec<Hash>> = match parent {
+        None => None,
+        Some(ph) => {
+            // The dense arm needs the full parent map. The resolver (not
+            // the dense decoder, which refuses v4) supplies it: a v3 parent
+            // decodes exactly as before, a v4 parent flattens its chain —
+            // the knob-off capture stays usable on a running lineage, and
+            // the dense v3 Diff it emits is self-contained by construction.
+            let pm = load_manifest(store, ph)?;
+            if pm.version != MANIFEST_VERSION_FC {
+                return Err(CasError::InvalidInput(
+                    "parent manifest is not a firecracker snapshot".into(),
+                ));
+            }
+            Some(
+                pm.blocks
+                    .into_iter()
+                    .next()
+                    .expect("len checked")
+                    .page_hashes,
+            )
+        }
+    };
     let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
     for (slot, is_present) in present.iter().enumerate() {
         if *is_present {
@@ -555,14 +720,15 @@ fn split_leg_log(tag: &str, t0: std::time::Instant) {
 }
 
 /// The live (memfd) sibling of split_present_pages (p64): same validation,
-/// parent inheritance, zero-chunk priming, present-over-parent assembly and
-/// commit, but the page source is `pages` — the split's own RO mappings of
-/// the paused VM's guest RAM — and on the pool path NOTHING is copied per
-/// page: the feed sends one slot reference per present page, the hashers
-/// read and hash the bytes in place through the PageSource, and only dedup
-/// MISSES build a chunk body. The serial arm (hash_threads <= 1) stays the
-/// copy-per-page shape — it is the equivalence oracle the pool arm is
-/// measured against, and its per-page store round-trip is not the hot path.
+/// parent-head validation (never a parent page-map decode/clone), zero-
+/// chunk priming, sparse/dense assembly and commit, but the page source is
+/// `pages` — the split's own RO mappings of the paused VM's guest RAM — and
+/// on the pool path NOTHING is copied per page: the feed sends one slot
+/// reference per present page, the hashers read and hash the bytes in place
+/// through the PageSource, and only dedup MISSES build a chunk body. The
+/// serial arm (hash_threads <= 1) stays the copy-per-page shape — it is the
+/// equivalence oracle the pool arm is measured against, and its per-page
+/// store round-trip is not the hot path.
 ///
 /// `defer_land` (the --defer-land capture) splits the checkpoint in two:
 /// the store is mutated NOT AT ALL — the zero-chunk prime is skipped, the
@@ -570,7 +736,8 @@ fn split_leg_log(tag: &str, t0: std::time::Instant) {
 /// serial arm classifies hit/miss with the read-only index probe, exactly
 /// the pool's hasher-side rule), and the mtail/manifest bodies are built
 /// pure — so the returned Captured's mhash is final and the guest can
-/// resume; DeferredSplit::land does every store write later.
+/// resume; DeferredSplit::land does every store write later. The sparse
+/// knob (`sparse`) applies only when a parent exists, defer-land or not.
 #[allow(clippy::too_many_arguments)] // the split-family signature shape
 fn split_present_pages_live(
     mem_size: u64,
@@ -582,6 +749,7 @@ fn split_present_pages_live(
     pages: &Arc<LivePages>,
     dirty: Option<Vec<bool>>,
     defer_land: bool,
+    sparse: bool,
 ) -> Result<LiveSplit> {
     if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
         return Err(CasError::InvalidInput(format!(
@@ -593,26 +761,17 @@ fn split_present_pages_live(
     }
     let mut leg_t = std::time::Instant::now();
 
-    let parent_slots: Option<Vec<Hash>> = match parent {
+    // The sparse arm's depth cap gates exactly that arm; the dense arm
+    // (knob off, or a dense flatten over a v4 parent) is depth-free.
+    let sparse_arm = sparse && parent.is_some();
+    // Parent validation at HEAD level only: FC form, single block, page
+    // space (+ the sparse arm's depth cap). The parent's page map is never
+    // read on this path.
+    let parent_ref = match parent {
         None => None,
-        Some(ph) => {
-            let pm = decode_manifest(&store.read_record(MMAN_TAG, ph)?)?;
-            if pm.version != MANIFEST_VERSION_FC {
-                return Err(CasError::InvalidInput(
-                    "parent manifest is not a firecracker snapshot".into(),
-                ));
-            }
-            let parent_pages: u64 = pm.blocks.iter().map(|b| b.used_length / PAGE_SIZE).sum();
-            if pm.blocks.len() != 1 || parent_pages != mem_size / PAGE_SIZE {
-                return Err(CasError::InvalidInput(format!(
-                    "parent manifest page space ({parent_pages} pages) does not match this mem file's ({} pages)",
-                    mem_size / PAGE_SIZE
-                )));
-            }
-            Some(pm.blocks.into_iter().next().expect("len checked").page_hashes)
-        }
+        Some(ph) => Some(validate_parent_head(store, ph, mem_size, sparse_arm)?),
     };
-    split_leg_log("parent_decode", leg_t);
+    split_leg_log("parent_head", leg_t);
     leg_t = std::time::Instant::now();
 
     let zero = zero_chunk_hash();
@@ -641,7 +800,11 @@ fn split_present_pages_live(
     };
     split_leg_log("present_set", leg_t);
     split_leg_log(
-        &format!("meta present={} defer={}", present.iter().filter(|p| **p).count(), defer_land),
+        &format!(
+            "meta present={} defer={}",
+            present.iter().filter(|p| **p).count(),
+            defer_land
+        ),
         std::time::Instant::now(),
     );
     leg_t = std::time::Instant::now();
@@ -679,8 +842,8 @@ fn split_present_pages_live(
         }
         (deferred, walked)
     } else {
-        let buf = defer_land
-            .then(|| Arc::new(Mutex::new(DeferredArena::with_page_estimate(miss_est))));
+        let buf =
+            defer_land.then(|| Arc::new(Mutex::new(DeferredArena::with_page_estimate(miss_est))));
         let source = Arc::clone(pages) as Arc<dyn crate::memsnap::PageSource>;
         let ((), block_hashes) = crate::memsnap::hash_pool_live(
             hash_threads,
@@ -718,7 +881,10 @@ fn split_present_pages_live(
             ),
             None => DeferredArena::default(),
         };
-        (deferred, block_hashes.into_iter().next().expect("len checked"))
+        (
+            deferred,
+            block_hashes.into_iter().next().expect("len checked"),
+        )
     };
     split_leg_log("hash_walk", leg_t);
     split_leg_log(
@@ -731,20 +897,51 @@ fn split_present_pages_live(
     );
     leg_t = std::time::Instant::now();
 
-    let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
-    for (slot, is_present) in present.iter().enumerate() {
-        if *is_present {
-            page_hashes[slot] = walked[slot];
+    // The assembly, sparse or dense (see split_present_pages): sparse
+    // records only the present slots (non-zero runs + zero overrides);
+    // dense starts from the parent's full map (which the knob-off arm
+    // decodes below) and overlays the present slots.
+    let recs = if let Some(pr) = parent_ref.as_ref().filter(|_| sparse) {
+        let (nz_runs, hashes, z_runs) = runs_from_present_walked(&present, &walked, zero);
+        assemble_split_sparse(mem_size, vmstate, fs_root, pr, nz_runs, hashes, z_runs)?
+    } else {
+        let parent_slots: Option<Vec<Hash>> = match parent {
+            None => None,
+            Some(ph) => {
+                // The knob-off dense arm's full parent map, via the
+                // resolver: a v3 parent decodes exactly as before, a v4
+                // parent flattens its chain — the opt-out keeps working on
+                // a running lineage and emits a self-contained dense v3.
+                let pm = load_manifest(store, ph)?;
+                if pm.version != MANIFEST_VERSION_FC {
+                    return Err(CasError::InvalidInput(
+                        "parent manifest is not a firecracker snapshot".into(),
+                    ));
+                }
+                Some(
+                    pm.blocks
+                        .into_iter()
+                        .next()
+                        .expect("len checked")
+                        .page_hashes,
+                )
+            }
+        };
+        let mut page_hashes = parent_slots.unwrap_or_else(|| vec![zero; page_count]);
+        for (slot, is_present) in present.iter().enumerate() {
+            if *is_present {
+                page_hashes[slot] = walked[slot];
+            }
         }
-    }
+        assemble_split(mem_size, vmstate, fs_root, page_hashes)?
+    };
     split_leg_log("assemble_hashes", leg_t);
     leg_t = std::time::Instant::now();
     if defer_land {
-        let recs = assemble_split(mem_size, vmstate, fs_root, page_hashes)?;
         split_leg_log("assemble_recs", leg_t);
         Ok(LiveSplit::Captured(DeferredSplit { recs, deferred }))
     } else {
-        let landed = commit_split(store, mem_size, vmstate, fs_root, page_hashes)?;
+        let landed = commit_records(store, &recs)?;
         split_leg_log("commit", leg_t);
         Ok(LiveSplit::Landed(landed))
     }
@@ -1183,6 +1380,7 @@ pub fn split_firecracker_live(
     split_leg_log("map_guest_mem", map_t);
     let out = split_present_pages_live(
         mem_size, vmstate, fs_root, store, hash_threads, parent, &pages, None, defer_land,
+        fc_sparse_enabled(),
     )?;
     // The guest mappings end with the capture: everything a Captured holds
     // is an owned copy, so the VM is free to resume here.
@@ -1245,6 +1443,7 @@ pub fn split_firecracker_live_dirty(
         &pages,
         Some(present),
         defer_land,
+        fc_sparse_enabled(),
     )?;
     // As in split_firecracker_live: the guest mappings end with the
     // capture; a Captured holds only owned copies.
@@ -1256,10 +1455,11 @@ pub fn split_firecracker_live_dirty(
 /// recorded size (fresh pages are zero, matching the zero slots and the
 /// original file's holes/zeros) and write every non-zero chunk's payload
 /// at its page offset — zero slots stay holes. Byte-equivalence: reading
-/// the regenerated file yields the original's bytes.
+/// the regenerated file yields the original's bytes. A v4 sparse manifest
+/// resolves through its parent chain first (a dense decoder would refuse
+/// it, and must).
 pub fn join_firecracker(store: &MemStore, manifest: &Hash, out: &std::fs::File) -> Result<()> {
-    let mbody = store.read_record(MMAN_TAG, manifest)?;
-    let m = decode_manifest(&mbody)?;
+    let m = load_manifest(store, manifest)?;
     if m.version != MANIFEST_VERSION_FC {
         return Err(corrupt(
             "not a firecracker manifest (use plain memsnap join for QEMU snapshots)",
@@ -1422,12 +1622,23 @@ mod live_split_tests {
     /// given (slot, fill) pages written and the given slots punched back
     /// out; sealed like FC's create_memfd.
     fn fc_memfd(pages: u64, writes: &[(u64, u8)], punched: &[u64]) -> File {
+        fc_memfd_named(c"guest_mem", pages, writes, punched)
+    }
+
+    /// `fc_memfd` under another memfd name: tests that hold their mappings
+    /// for longer than the p56 census test's 500 ms sibling-retry window
+    /// (its parse matches the exact `/memfd:guest_mem (deleted)` pathname)
+    /// must not present a second guest_mem inode to it.
+    fn fc_memfd_named(
+        name: &std::ffi::CStr,
+        pages: u64,
+        writes: &[(u64, u8)],
+        punched: &[u64],
+    ) -> File {
         // MFD_ALLOW_SEALING (0x2) — without it F_ADD_SEALS is EPERM; FC's
         // MemfdOptions::allow_sealing sets the same flag.
         const MFD_ALLOW_SEALING: u32 = 0x2;
-        let fd = unsafe {
-            libc::syscall(libc::SYS_memfd_create, c"guest_mem".as_ptr(), MFD_ALLOW_SEALING)
-        };
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), MFD_ALLOW_SEALING) };
         assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
         // SAFETY: fresh fd from the syscall above, owned from here on.
         let f = unsafe { File::from_raw_fd(fd as i32) };
@@ -1503,8 +1714,11 @@ mod live_split_tests {
 
     /// The headline equivalence: the live (memfd) split and the file split
     /// of the same content produce the IDENTICAL manifest — full form,
-    /// incremental-unchanged (must equal full), and incremental-with-dirt
-    /// (holes present in the parent, novel/dedup/zero pages present now).
+    /// incremental-unchanged (its RESOLVED dense form equals the full), and
+    /// incremental-with-dirt (holes present in the parent, novel/dedup/zero
+    /// pages present now). With the sparse knob on (the default) the Diff
+    /// manifests are v4: byte-comparisons hold between same-shape captures
+    /// (live vs file), while a Diff vs its full compares RESOLVED-dense.
     #[test]
     fn live_split_matches_the_file_split() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1518,7 +1732,7 @@ mod live_split_tests {
         let path = mem_file(dir.path(), pages, &[(0, 0x11), (5, 0x55), (63, 0xEE)]);
 
         // full: no parent — the live split's absent slots are zeros, the
-        // file's holes are zeros, one manifest.
+        // file's holes are zeros, one manifest (fulls stay dense v3).
         let m_file_full = {
             let f = std::fs::File::open(&path).expect("open mem file");
             let mut r = std::io::BufReader::new(f);
@@ -1538,18 +1752,33 @@ mod live_split_tests {
             "live split: same manifest at any hash-pool width"
         );
 
-        // incremental-unchanged: the same content against its own parent —
-        // must equal the full split byte-for-byte (every chunk dedups).
-        assert_eq!(
-            split_live(dir.path(), &memfd, pages, Some(&m_file_full), 1),
-            m_file_full,
-            "live incremental (unchanged) == full"
+        // incremental-unchanged (sparse on): a v4 Diff over the full — its
+        // body is NOT the full's bytes (it names only its present slots),
+        // but the resolved dense form must equal the full exactly.
+        let m_inc_unchanged = split_live(dir.path(), &memfd, pages, Some(&m_file_full), 1);
+        assert_ne!(
+            m_inc_unchanged, m_file_full,
+            "sparse Diff v4 bytes differ from the dense v3 full by construction"
         );
+        {
+            let mem = MemStore::open(dir.path()).expect("open");
+            let resolved = crate::memsnap::load_manifest(&mem, &m_inc_unchanged).expect("resolve");
+            let full = crate::memsnap::load_manifest(&mem, &m_file_full).expect("decode full");
+            assert_eq!(
+                resolved, full,
+                "incremental-unchanged resolves to the full's exact dense page map"
+            );
+            // the head says what it is: v4, depth 1, parent = the full
+            let head = crate::memsnap::manifest_head(&mem, &m_inc_unchanged).expect("head");
+            assert_eq!(head.version, MANIFEST_VERSION_FC_SPARSE);
+            assert_eq!(head.depth, 1);
+            assert_eq!(head.parent, Some(m_file_full));
+        }
 
         // incremental-with-dirt: a fresh memfd with the same base content
         // plus novel/zero-dirtied pages — the Diff file's dirty set is the
         // memfd's still-resident set; the two paths see the same present
-        // pages, so one manifest.
+        // pages, so one manifest (byte-for-byte: same parent, same depth).
         let dirty_writes: Vec<(u64, u8)> = vec![
             (0, 0x11),
             (5, 0x55),
@@ -1576,19 +1805,148 @@ mod live_split_tests {
             )
             .expect("file incremental split")
         };
-        assert_eq!(
-            m_live_inc, m_file_inc,
-            "live incremental (with dirt) == file incremental split"
-        );
+        // The sparse form exposes a present-set difference the dense form
+        // used to collapse: the zero-dirtied page is RESIDENT in the memfd
+        // (mincore → present → a zero-OVERRIDE run) but reads as a
+        // SEEK_DATA hole in the written-zero file (absent → inherit). The
+        // bodies may therefore differ; the resolved CONTENT may not.
+        {
+            let mem = MemStore::open(dir.path()).expect("open");
+            let live = crate::memsnap::load_manifest(&mem, &m_live_inc).expect("resolve live");
+            let file = crate::memsnap::load_manifest(&mem, &m_file_inc).expect("resolve file");
+            assert_eq!(live, file, "live and file Diff resolves agree slot for slot");
+            let lhead = crate::memsnap::manifest_head(&mem, &m_live_inc).expect("head");
+            let fhead = crate::memsnap::manifest_head(&mem, &m_file_inc).expect("head");
+            assert_eq!(lhead.version, MANIFEST_VERSION_FC_SPARSE);
+            assert_eq!(fhead.version, MANIFEST_VERSION_FC_SPARSE);
+            assert_eq!(
+                (lhead.depth, lhead.parent.as_ref()),
+                (fhead.depth, fhead.parent.as_ref()),
+                "same parent, same depth"
+            );
+        }
 
-        // Slot-level sanity on the dirt arm: novel page over a hole is not
-        // its parent's (zero) entry; the zero-dirtied page IS the zero chunk.
+        // Slot-level sanity through the RESOLVER (a v4 body is not dense-
+        // decodable): the novel page over a hole is not its parent's (zero)
+        // entry; the zero-dirtied page IS the zero chunk; the punched hole
+        // inherits zero as before. And the DEDUP-HIT slot (0: present in
+        // the memfd with its parent content, absent in the Diff FILE) is
+        // RECORDED in the live body — never masquerading as absent — while
+        // both bodies resolve to the same map.
         let mem = MemStore::open(dir.path()).expect("reopen");
-        let im = decode_manifest(&mem.read_record(MMAN_TAG, &m_live_inc).expect("mman")).unwrap();
-        let pm = decode_manifest(&mem.read_record(MMAN_TAG, &m_file_full).expect("parent")).unwrap();
-        assert_ne!(im.blocks[0].page_hashes[20], pm.blocks[0].page_hashes[20]);
-        assert_eq!(im.blocks[0].page_hashes[2], zero_chunk_hash());
-        assert_eq!(im.blocks[0].page_hashes[31], zero_chunk_hash(), "hole stays zero");
+        let child = crate::memsnap::load_manifest(&mem, &m_live_inc).expect("resolve child");
+        let parent = crate::memsnap::load_manifest(&mem, &m_file_full).expect("resolve parent");
+        assert_ne!(
+            child.blocks[0].page_hashes[20], parent.blocks[0].page_hashes[20],
+            "novel page over a hole"
+        );
+        assert_eq!(
+            child.blocks[0].page_hashes[2],
+            zero_chunk_hash(),
+            "zero-dirtied page is the zero chunk"
+        );
+        assert_eq!(
+            child.blocks[0].page_hashes[31],
+            zero_chunk_hash(),
+            "absent hole inherits the parent's zero"
+        );
+        assert_eq!(
+            child.blocks[0].page_hashes[0], parent.blocks[0].page_hashes[0],
+            "the dedup-hit slot resolves to the parent's chunk"
+        );
+        {
+            let body = mem.read_record(MMAN_TAG, &m_live_inc).expect("v4 body");
+            let sp = crate::memsnap::decode_sparse_manifest(&body).expect("decode v4");
+            let covered = |slot: u64, runs: &[crate::memsnap::SparseRun]| {
+                runs.iter().any(|r| slot >= r.start && slot < r.start + r.len)
+            };
+            assert!(
+                covered(0, &sp.block.nonzero_runs),
+                "the dedup-hit slot must be RECORDED, not absent"
+            );
+            assert!(
+                !covered(31, &sp.block.nonzero_runs) && !covered(31, &sp.block.zero_runs),
+                "the punched hole stays absent (inherits)"
+            );
+            assert!(
+                !covered(20, &sp.block.zero_runs) && covered(20, &sp.block.nonzero_runs),
+                "the novel slot is non-zero, not a zero override"
+            );
+        }
+
+        // The knob-off arm (AGENTVFS_MEM_SPARSE=0/off/false): the legacy
+        // dense Diff path. incremental-UNCHANGED stays byte-identical to
+        // the full (the pre-v4 byte-oracle), and incremental-with-dirt is
+        // still live==file. Driven through the internal `sparse` flag — no
+        // env mutation under the parallel harness.
+        let dense_unchanged = {
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_present_pages_live(
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&m_file_full),
+                &Arc::new(LivePages::map(&memfd, &regions(pages)).expect("map")),
+                None,
+                false,
+                false, // sparse OFF: the legacy dense Diff
+            )
+            .expect("dense live split")
+            .unwrap_landed()
+        };
+        assert_eq!(
+            dense_unchanged, m_file_full,
+            "knob-off: incremental-unchanged is byte-identical to the full (the legacy oracle)"
+        );
+        let dense_live = {
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_present_pages_live(
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&m_file_full),
+                &Arc::new(
+                    LivePages::map(&fc_memfd(pages, &dirty_writes, &[]), &regions(pages))
+                        .expect("map"),
+                ),
+                None,
+                false,
+                false, // sparse OFF
+            )
+            .expect("dense live split")
+            .unwrap_landed()
+        };
+        let dense_file = {
+            let f = std::fs::File::open(&path2).expect("open diff file");
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_present_pages(
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&m_file_full),
+                false, // sparse OFF
+                |visit| walk_present_pages(&f, pages * PAGE_SIZE, visit),
+            )
+            .expect("dense file split")
+        };
+        assert_eq!(dense_live, dense_file, "knob-off: live == file, dense");
+        // ...and the dense Diff's bytes equal the sparse Diff's RESOLVED
+        // form re-encoded — one memory content, one dense map.
+        {
+            let mem = MemStore::open(dir.path()).expect("open");
+            let resolved = crate::memsnap::load_manifest(&mem, &m_live_inc).expect("resolve");
+            assert_eq!(
+                crate::memsnap::encode_manifest(&resolved).unwrap(),
+                mem.read_record(MMAN_TAG, &dense_live).expect("dense mman"),
+                "sparse Diff resolves to exactly the dense Diff's map"
+            );
+        }
     }
 
     /// A live split whose regions do not tile mem_size is a loud error,
@@ -1871,6 +2229,291 @@ mod live_split_tests {
             expect[(slot * PAGE_SIZE) as usize..][..PAGE_SIZE as usize].fill(*fill);
         }
         assert_eq!(joined, expect, "joined file must equal the memfd's bytes");
+    }
+
+    /// The sparse v4 chain under --defer-land: a Diff capture whose parent
+    /// is a v4 Diff. The capture's mhash is final before land (sync and
+    /// defer agree byte-for-byte), land promotes only at LANDED (the store
+    /// stays untouched before it), and the landed chain resolves + joins
+    /// byte-intact across BOTH links.
+    #[test]
+    fn sparse_v4_defer_land_chain_matches_the_sync_split() {
+        let pages = 64u64;
+        let base: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE)];
+        let dirt1: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE), (20, 0xD4)];
+        let dirt2: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE), (30, 0x77), (20, 0x00)];
+        let nm = c"v4-defer-chain";
+        let memfd0 = fc_memfd_named(nm, pages, &base, &[]);
+        let memfd1 = fc_memfd_named(nm, pages, &dirt1, &[]);
+        let memfd2 = fc_memfd_named(nm, pages, &dirt2, &[]);
+
+        let dir_s = tempfile::tempdir().expect("tempdir");
+        init_store(dir_s.path());
+        let h0 = split_live(dir_s.path(), &memfd0, pages, None, 4);
+        let h1 = split_live(dir_s.path(), &memfd1, pages, Some(&h0), 4);
+        let h2_sync = split_live(dir_s.path(), &memfd2, pages, Some(&h1), 4);
+
+        // The defer arm over the SAME two-link chain: capture c2 without
+        // touching the store, land it, hashes identical to sync. Every
+        // step opens its OWN handle (a stale outer index would not see the
+        // previous step's commit).
+        let dir_d = tempfile::tempdir().expect("tempdir");
+        init_store(dir_d.path());
+        let h0d = split_live(dir_d.path(), &memfd0, pages, None, 4);
+        let h1d = split_live(dir_d.path(), &memfd1, pages, Some(&h0d), 4);
+        assert_eq!(h0d, h0);
+        assert_eq!(h1d, h1);
+        let before = MemStore::open(dir_d.path()).expect("open").mem_len();
+        let mut mem = MemStore::open(dir_d.path()).expect("open");
+        let capture = match split_firecracker_live(
+            &memfd2,
+            &regions(pages),
+            pages * PAGE_SIZE,
+            VMSTATE,
+            fs_root(),
+            &mut mem,
+            4,
+            Some(&h1d),
+            true, // defer
+        )
+        .expect("deferred capture")
+        {
+            LiveSplit::Captured(c) => c,
+            LiveSplit::Landed(_) => panic!("defer_land = true must capture"),
+        };
+        assert_eq!(
+            capture.mhash(),
+            h2_sync,
+            "the v4 capture's mhash is final before land"
+        );
+        assert_eq!(
+            MemStore::open(dir_d.path()).expect("open").mem_len(),
+            before,
+            "the capture must not grow mem.pack"
+        );
+        let h2d = capture.land(&mut mem).expect("land");
+        assert_eq!(h2d, h2_sync);
+
+        // The landed two-link chain resolves and joins byte-intact.
+        let mem = MemStore::open(dir_d.path()).expect("reopen");
+        let m = crate::memsnap::load_manifest(&mem, &h2d).expect("resolve chain");
+        let expected30 = crate::hash::object_hash_parts(
+            CHUNK_TAG,
+            &PAGE_SIZE.to_le_bytes(),
+            &[0x77; PAGE_SIZE as usize],
+        );
+        assert_eq!(
+            m.blocks[0].page_hashes[30], expected30,
+            "the grandchild's novel slot carries its own nonzero page, not an inherited slot"
+        );
+        let out = std::fs::File::create(dir_d.path().join("joined.mem")).expect("create");
+        join_firecracker(&mem, &h2d, &out).expect("join");
+        let joined = std::fs::read(dir_d.path().join("joined.mem")).expect("read");
+        let mut expect = vec![0u8; (pages * PAGE_SIZE) as usize];
+        for (slot, fill) in &dirt2 {
+            expect[(slot * PAGE_SIZE) as usize..][..PAGE_SIZE as usize].fill(*fill);
+        }
+        assert_eq!(joined, expect, "the landed chain joins to the newest content");
+    }
+
+    /// The knob-off arm (AGENTVFS_MEM_SPARSE=0) stays usable on a RUNNING
+    /// v4 lineage: a dense Diff over a v4 parent resolves the chain and
+    /// emits a SELF-CONTAINED dense v3 — content equal to the merged full,
+    /// depth reset to 0, no parent linkage. Both the file and the live
+    /// (memfd) split arms.
+    #[test]
+    fn knob_off_dense_diff_flattens_a_v4_parent() {
+        let pages = 64u64;
+        let base: Vec<(u64, u8)> = vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE)];
+        let dirt1: Vec<(u64, u8)> =
+            vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE), (20, 0xD4)];
+        let dirt2: Vec<(u64, u8)> =
+            vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE), (30, 0x77), (20, 0x00)];
+        let merged: Vec<(u64, u8)> =
+            vec![(0, 0x11), (5, 0x55), (48, 0x88), (63, 0xEE), (30, 0x77), (20, 0x00)];
+        let memfd0 = fc_memfd(pages, &base, &[]);
+        let memfd1 = fc_memfd(pages, &dirt1, &[]);
+        let memfd2 = fc_memfd(pages, &dirt2, &[]);
+        let memfd_merged = fc_memfd(pages, &merged, &[]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        let h0 = split_live(dir.path(), &memfd0, pages, None, 4);
+        // Sparse v4 child (the default public path).
+        let h1 = split_live(dir.path(), &memfd1, pages, Some(&h0), 4);
+        {
+            let mem = MemStore::open(dir.path()).expect("open");
+            let head = crate::memsnap::manifest_head(&mem, &h1).expect("head");
+            assert_eq!(head.version, MANIFEST_VERSION_FC_SPARSE);
+            assert_eq!(head.depth, 1);
+        }
+
+        // Knob-off dense grandchild over the v4 parent — FILE arm.
+        let h2_file = {
+            // A sparse mem FILE with exactly the dirt2 extents (slot 20's
+            // written zeros may present as data or hole — the dense form
+            // collapses either way, see the knob-off oracle below).
+            let f = std::fs::File::create(dir.path().join("mem-knoboff-d2"))
+                .expect("create diff");
+            f.set_len(pages * PAGE_SIZE).expect("set_len");
+            for (slot, fill) in &dirt2 {
+                use std::os::unix::fs::FileExt;
+                f.write_all_at(&[*fill; PAGE_SIZE as usize], slot * PAGE_SIZE)
+                    .expect("write");
+            }
+            let f = std::fs::File::open(dir.path().join("mem-knoboff-d2")).expect("open diff");
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_present_pages(
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&h1),
+                false, // sparse OFF: the dense flatten
+                |visit| walk_present_pages(&f, pages * PAGE_SIZE, visit),
+            )
+            .expect("dense file Diff over v4")
+        };
+        // ... and the LIVE arm, same shape.
+        let h2_live = {
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_present_pages_live(
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                4,
+                Some(&h1),
+                &Arc::new(LivePages::map(&memfd2, &regions(pages)).expect("map")),
+                None,
+                false,
+                false, // sparse OFF
+            )
+            .expect("dense live Diff over v4")
+            .unwrap_landed()
+        };
+
+        // Both are self-contained dense v3: depth 0, no parent — the chain
+        // is CUT, and a load needs no resolver walk.
+        for (name, h) in [("file", h2_file), ("live", h2_live)] {
+            let mem = MemStore::open(dir.path()).expect("open");
+            let head = crate::memsnap::manifest_head(&mem, &h).expect("head");
+            assert_eq!(head.version, MANIFEST_VERSION_FC, "{name}: dense v3");
+            assert_eq!(head.depth, 0, "{name}: depth reset");
+            assert_eq!(head.parent, None, "{name}: no parent linkage");
+            let m = crate::memsnap::load_manifest(&mem, &h).expect("load");
+            assert_eq!(
+                m.blocks[0].page_hashes[20],
+                zero_chunk_hash(),
+                "{name}: the zero-dirtied slot is the zero chunk"
+            );
+            assert_ne!(
+                m.blocks[0].page_hashes[30],
+                zero_chunk_hash(),
+                "{name}: the novel slot carries its chunk"
+            );
+        }
+        assert_eq!(h2_file, h2_live, "the two arms flatten identically");
+
+        // Content: the dense flatten equals the FULL split of the merged
+        // contents (a self-contained manifest of the same memory).
+        let h_merged = split_live(dir.path(), &memfd_merged, pages, None, 4);
+        {
+            let mem = MemStore::open(dir.path()).expect("open");
+            let m_flat = crate::memsnap::load_manifest(&mem, &h2_file).expect("load flatten");
+            let m_full = crate::memsnap::load_manifest(&mem, &h_merged).expect("load merged full");
+            assert_eq!(
+                m_flat.blocks[0].page_hashes, m_full.blocks[0].page_hashes,
+                "dense flatten == full(merged contents)"
+            );
+        }
+        // And the flattened manifest joins byte-intact on its own.
+        let out = std::fs::File::create(dir.path().join("joined.mem")).expect("create");
+        let mem = MemStore::open(dir.path()).expect("open");
+        join_firecracker(&mem, &h2_file, &out).expect("join");
+        let joined = std::fs::read(dir.path().join("joined.mem")).expect("read");
+        let mut expect = vec![0u8; (pages * PAGE_SIZE) as usize];
+        for (slot, fill) in &merged {
+            expect[(slot * PAGE_SIZE) as usize..][..PAGE_SIZE as usize].fill(*fill);
+        }
+        assert_eq!(joined, expect, "the flattened Diff joins to the merged content");
+    }
+
+    /// The depth cap bites at CAPTURE: a 64-deep v4 chain is the last
+    /// legal Diff; the 65th fails loudly at parent validation instead of
+    /// producing a manifest no resolver will ever expand.
+    #[test]
+    fn capture_refuses_a_diff_past_the_depth_cap() {
+        let pages = 16u64;
+        let writes: Vec<(u64, u8)> = vec![(1, 0x11), (9, 0x99)];
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_store(dir.path());
+        // Held mapped across 65 splits — well past the census test's
+        // sibling-retry window — so it rides a non-guest_mem name.
+        let memfd = fc_memfd_named(c"v4-depth-cap", pages, &writes, &[]);
+        let h0 = split_live(dir.path(), &memfd, pages, None, 1);
+        let mut parent = h0;
+        for depth in 1..=MANIFEST_MAX_DEPTH {
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            parent = split_firecracker_live(
+                &memfd,
+                &regions(pages),
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&parent),
+                false,
+            )
+            .expect("chain link")
+            .unwrap_landed();
+            let head = {
+                let mem = MemStore::open(dir.path()).expect("open");
+                crate::memsnap::manifest_head(&mem, &parent).expect("head")
+            };
+            assert_eq!(head.depth, depth);
+        }
+        // The next sparse Diff would be depth MAX+1: loud refusal at capture.
+        let mut mem = MemStore::open(dir.path()).expect("open");
+        let e = split_firecracker_live(
+            &memfd,
+            &regions(pages),
+            pages * PAGE_SIZE,
+            VMSTATE,
+            fs_root(),
+            &mut mem,
+            1,
+            Some(&parent),
+            false,
+        )
+        .expect_err("must refuse");
+        assert!(format!("{e}").contains("manifest cap"), "got: {e}");
+        // The DENSE arm carries no chain linkage: a knob-off Diff at depth
+        // MAX+1 is a self-contained v3 and must be allowed (the opt-out
+        // works on a chain at the cap).
+        let flattened = {
+            let mut mem = MemStore::open(dir.path()).expect("open");
+            split_present_pages_live(
+                pages * PAGE_SIZE,
+                VMSTATE,
+                fs_root(),
+                &mut mem,
+                1,
+                Some(&parent),
+                &Arc::new(LivePages::map(&memfd, &regions(pages)).expect("map")),
+                None,
+                false,
+                false, // sparse OFF: dense flatten
+            )
+            .expect("dense flatten at the cap")
+            .unwrap_landed()
+        };
+        let mem = MemStore::open(dir.path()).expect("open");
+        let head = crate::memsnap::manifest_head(&mem, &flattened).expect("head");
+        assert_eq!(head.version, MANIFEST_VERSION_FC, "dense v3 at the cap");
+        assert_eq!(head.depth, 0, "the flatten resets the depth");
     }
 }
 

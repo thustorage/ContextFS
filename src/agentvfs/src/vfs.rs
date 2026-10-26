@@ -420,6 +420,12 @@ const ENV_NO_WRITEBACK: &str = "AGENTVFS_NO_WRITEBACK";
 /// and falls back to the stock open path).
 const ENV_COMPOUND_RO: &str = "AGENTVFS_COMPOUND_RO";
 
+/// DAX read-only release-less opens (INIT flags2 bit 43 + FOPEN bit 8).
+/// Default ON: engagement also requires the patched guest's offer, DAX, and
+/// an actually mappable sealed base file, so stock guests and non-DAX files
+/// stay on the stock handle path. `=0` disables advertise and engagement.
+const ENV_RELLESS_RO: &str = "AGENTVFS_RELLESS_RO";
+
 /// p118 (**default ON since the p120 phase-2 flip, 2026-10-18** — the
 /// spike + the three census A/Bs (class −62.6/−87.0/−92.6%, wall never
 /// regressed) + the gate14 armed column 48/48; `=0` opts out):
@@ -2527,6 +2533,9 @@ pub struct AgentVfs {
     /// ENV_COMPOUND_RO). Gates the INIT advertise and the `compound_ro`
     /// serve.
     compound_ro_on: bool,
+    /// DAX release-less open: knob and the guest's actual INIT offer.
+    relless_ro_on: bool,
+    relless_negotiated: AtomicBool,
     /// p118: armed unless `AGENTVFS_NOTIFY=0` (default ON since the p120
     /// phase-2 flip; see ENV_NOTIFY). Gates
     /// the INIT advertise and the swap paths' batch build+push.
@@ -3042,6 +3051,8 @@ impl AgentVfs {
             noflush_ro: std::env::var(ENV_NOFLUSH_RO).as_deref() == Ok("1"),
             no_writeback: std::env::var(ENV_NO_WRITEBACK).as_deref() != Ok("0"), // default ON (§4bs re-flip on the p80 fix; =0 opts out)
             compound_ro_on: std::env::var(ENV_COMPOUND_RO).as_deref() != Ok("0"),
+            relless_ro_on: std::env::var(ENV_RELLESS_RO).as_deref() != Ok("0"),
+            relless_negotiated: AtomicBool::new(false),
             notify_on: std::env::var(ENV_NOTIFY).as_deref() != Ok("0"), // default ON (the p120 phase-2 flip, 2026-10-18; =0 opts out)
             notify_early_on: std::env::var(ENV_NOTIFY_EARLY).as_deref() == Ok("1"), // default OFF (p125 A/B wash — see ENV_NOTIFY_EARLY); =1 opts in
             notify_lazy_on: std::env::var(ENV_NOTIFY_LAZY).as_deref() != Ok("0"), // default ON (p126; inert without the guest's offer; =0 declines)
@@ -3181,6 +3192,8 @@ impl AgentVfs {
             noflush_ro: false,
             no_writeback: false,
             compound_ro_on: false,
+            relless_ro_on: false,
+            relless_negotiated: AtomicBool::new(false),
             // the view never serves FUSE — the notify channel stays inert.
             notify_on: false,
             notify_early_on: false,
@@ -7804,6 +7817,28 @@ impl AgentVfs {
         Ok(Some(buf.len()))
     }
 
+    fn relless_verdict(&self, node: &Node, flags: u32) -> bool {
+        if flags as i32 & libc::O_ACCMODE != libc::O_RDONLY
+            || flags as i32 & libc::O_TRUNC != 0
+            || !self.relless_ro_on
+            || !self.dax_enabled
+            || !self.relless_negotiated.load(Ordering::Relaxed)
+            || node.scratch
+            || node.deleted
+            || !matches!(node.backing, Backing::Base(_))
+            || self.has_dirty_staged_handle(node.id)
+            || !self.dax_marks_node(&node.rafs_path)
+        {
+            return false;
+        }
+        if self.dax_layout_mappable(&node.rafs_path) {
+            true
+        } else {
+            crate::census::stage_gauge(crate::census::Stage::OpenRellessDecline, 1);
+            false
+        }
+    }
+
     /// p123-sig2: whether ANY handle on `node` carries unflushed staged
     /// bytes — the compound-RO moving-target decline (the compound reply
     /// would land KEEP_CACHE folios built from a view that is about to be
@@ -8875,7 +8910,7 @@ impl FileSystem for AgentVfs {
     type Inode = u64;
     type Handle = u64;
 
-    fn init(&self, _capable: FsOptions) -> io::Result<FsOptions> {
+    fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         // Advertised per spec; explicitly NOT: WRITEBACK_CACHE (Phase 4),
         // ZERO_MESSAGE_OPEN/OPENDIR (optimization), EXPORT_SUPPORT (no NFS).
         let mut opts = FsOptions::ASYNC_READ
@@ -8899,6 +8934,15 @@ impl FileSystem for AgentVfs {
             // bits; the patched one compounds RO small-file opens.
             opts |= FsOptions::INIT_EXT | FsOptions::AGENTVFS_COMPOUND_RO;
         }
+        if self.dax_enabled && self.relless_ro_on {
+            opts |= FsOptions::INIT_EXT | FsOptions::AGENTVFS_RELLESS;
+        }
+        self.relless_negotiated.store(
+            self.dax_enabled
+                && self.relless_ro_on
+                && capable.contains(FsOptions::AGENTVFS_RELLESS),
+            Ordering::Relaxed,
+        );
         if self.notify_on {
             // p118: the notify-channel bit (flags2 bit 41), same shape.
             // The patched guest posts its LISTEN pool on the hiprio queue
@@ -9916,6 +9960,15 @@ impl FileSystem for AgentVfs {
         }
         let accmode = flags as i32 & libc::O_ACCMODE;
         let writable = accmode != libc::O_RDONLY;
+        if self.relless_verdict(&node, flags) {
+            crate::census::stage_gauge(crate::census::Stage::OpenRelless, 1);
+            crate::census::stage_gauge(crate::census::Stage::OpenNoflush, 1);
+            return Ok((
+                None,
+                OpenOptions::KEEP_CACHE | OpenOptions::NOFLUSH | OpenOptions::AGENTVFS_RELLESS,
+                None,
+            ));
+        }
         let mut staged = None;
         if writable {
             self.copy_up(&node)?;

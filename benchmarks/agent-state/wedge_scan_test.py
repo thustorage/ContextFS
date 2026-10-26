@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from adapters_fc import (FcAgentvfsAdapter, _wedge_lines,  # noqa: E402
@@ -192,6 +193,88 @@ def test_clean_done(tmp):
     print("clean done: ok")
 
 
+def test_serve_hint_collection_binds_actual_manifest(tmp):
+    for pooled in (False, True):
+        root = Path(tmp) / f"pooled-{pooled}"
+        run_dir = root / "cell"
+        run_dir.mkdir(parents=True)
+        a = FcAgentvfsAdapter({"instance": "i", "shape": "reset",
+                               "run_dir": run_dir, "think_cap": 0,
+                               "mirror": root, "driver": root})
+        a.sandbox = root / "sandbox"
+        a.sandbox.mkdir()
+        a.act = a.sandbox
+        a._fc_serve_hints = lambda: True
+        manifest = "1" * 64
+        a.mem_base = "2" * 64
+        thint = "a" * 64
+        proc = subprocess.Popen([
+            sys.executable, "-c", "import time; time.sleep(0.1)"])
+        try:
+            if pooled:
+                sdir = a.sandbox / "servepool-7"
+                sdir.mkdir()
+                a.pooled_serve = {"manifest": manifest, "dir": sdir, "proc": proc}
+            else:
+                sdir = a.sandbox
+                a._start_serve = lambda *_args: proc
+            (sdir / "serve.log").write_text(f"TOUCHED {thint}\n")
+            claimed_dir, claimed, hit = a._serve_claim(manifest)
+            assert claimed_dir == sdir and hit == pooled
+            a.serve_proc = claimed
+            a._kill_active()
+            assert a.serve_thint.get(manifest) == thint
+            assert a.mem_base not in a.serve_thint
+            assert a._serve_hint_flags(manifest) == ["--hints", thint]
+            assert a._serve_hint_flags(a.mem_base) == []
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+    print("serve hint collection: ok")
+
+
+def test_family_echo_requires_siblings(tmp):
+    root = Path(tmp)
+    run_dir = root / "cell"
+    run_dir.mkdir()
+    a = FcAgentvfsAdapter({"instance": "i", "shape": "fanout",
+                           "run_dir": run_dir, "think_cap": 0,
+                           "mirror": root, "driver": root})
+    a._serve_hint_flags = lambda _manifest: []
+    a._fc_sibling_echo = lambda: True
+    calls = []
+
+    def fake_popen(argv, **_kwargs):
+        calls.append(list(argv))
+        for i, arg in enumerate(argv[:-1]):
+            if arg in ("--sock", "--backend-sock"):
+                sock = Path(argv[i + 1])
+                sock.parent.mkdir(parents=True, exist_ok=True)
+                sock.touch()
+        return mock.Mock(poll=mock.Mock(return_value=None))
+
+    with mock.patch("adapters_fc.subprocess.Popen", side_effect=fake_popen):
+        for count in (1, 2):
+            children = [root / f"c{count}-{i}" for i in range(count)]
+            a._start_serve_family("1" * 64, root / "store", children,
+                                  root / f"family-{count}.log")
+    assert "--echo" not in calls[0], "a single child has no sibling to echo to"
+    assert calls[1].count("--echo") == 1
+    print("family echo fanout guard: ok")
+
+
+def test_proc_pss():
+    assert FcAgentvfsAdapter._proc_pss_bytes(None) is None
+    proc = subprocess.Popen(["sleep", "10"])
+    try:
+        assert FcAgentvfsAdapter._proc_pss_bytes(proc) > 0
+    finally:
+        proc.kill()
+        proc.wait()
+    print("proc PSS: ok")
+
+
 if __name__ == "__main__":
     test_scanner()
     with tempfile.TemporaryDirectory() as tmp:
@@ -204,4 +287,9 @@ if __name__ == "__main__":
         test_below_threshold_then_done(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         test_clean_done(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_serve_hint_collection_binds_actual_manifest(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_family_echo_requires_siblings(tmp)
+    test_proc_pss()
     print("wedge_scan_test: ALL PASS")

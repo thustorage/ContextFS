@@ -776,15 +776,23 @@ fi
 
 # --- export the immutable fetch artifact (in $STORE, so the origin
 # container serves it as a plain static file) -------------------------------
+# Manifest v4 contract: the exported artifact carries its OWN manifest hash
+# (a v4 source resolves to a dense v3 artifact; a v1/v2/v3 source is a
+# pass-through and ART_MHASH == MHASH). Artifact filename, fetch URLs and
+# fetch adoption use ART_MHASH; the source-side identities (the vmstate,
+# the lineage) keep $MHASH.
 t0=$(now_ms)
-"$memsnap" export "$MHASH" "$STORE" "$STORE/snap-$MHASH" || abort_run "memsnap export failed (rc=$?)"
+EXP_OUT=$("$memsnap" export "$MHASH" "$STORE" "$STORE/snap-export.tmp") || abort_run "memsnap export failed (rc=$?)"
+ART_MHASH=$(echo "$EXP_OUT" | sed -n 's/^EXPORTED bytes=[0-9]* artifact_mhash=//p')
+[[ -n $ART_MHASH ]] || abort_run "memsnap export printed no artifact_mhash: $EXP_OUT"
+mv "$STORE/snap-export.tmp" "$STORE/snap-$ART_MHASH"
 EXPORT_MS=$(( $(now_ms) - t0 ))
-ART_BYTES=$(stat -c %s "$STORE/snap-$MHASH" 2>/dev/null || echo 0)
-[[ $ART_BYTES -gt 0 ]] || abort_run "export artifact $STORE/snap-$MHASH empty"
+ART_BYTES=$(stat -c %s "$STORE/snap-$ART_MHASH" 2>/dev/null || echo 0)
+[[ $ART_BYTES -gt 0 ]] || abort_run "export artifact $STORE/snap-$ART_MHASH empty"
 # nydusd runs under umask 077 ($STORE is 700, files 600); the nginx origin's
 # workers run as uid 101 and must traverse+read (run 7: 403 EACCES)
-chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$MHASH"
-echo "G95_EXPORT_MS=$EXPORT_MS artifact=${ART_BYTES}B"
+chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$ART_MHASH"
+echo "G95_EXPORT_MS=$EXPORT_MS artifact=${ART_BYTES}B source_mhash=$MHASH artifact_mhash=$ART_MHASH"
 
 # --- the origin serves the parent store from the fetch network -----------------
 origin_start
@@ -793,7 +801,7 @@ origin_start
 mkdir -p "$TARGET1" && printf '2\n' > "$TARGET1/version"
 O0=$(origin_lines)
 t0=$(now_ms)
-FOUT=$("$memsnap" fetch "$MHASH" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH" "$TARGET1" --proxy "http://$PROXY_A") || abort_run "memsnap fetch (cold) failed (rc=$?)"
+FOUT=$("$memsnap" fetch "$ART_MHASH" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH" "$TARGET1" --proxy "http://$PROXY_A") || abort_run "memsnap fetch (cold) failed (rc=$?)"
 FETCH_MS=$(( $(now_ms) - t0 ))
 O1=$(origin_lines)
 F_ORIGIN=$((O1 - O0))
@@ -816,7 +824,7 @@ fi
 
 # --- M3 (host half): join ON THE FETCHED TARGET — children boot from it -------
 t0=$(now_ms)
-"$memsnap" join "$MHASH" "$TARGET1" "$REGEN" || abort_run "memsnap join failed (rc=$?)"
+"$memsnap" join "$ART_MHASH" "$TARGET1" "$REGEN" || abort_run "memsnap join failed (rc=$?)"
 JOIN_MS=$(( $(now_ms) - t0 ))
 REGEN_BYTES=$(stat -c %s "$REGEN" 2>/dev/null || echo 0)
 echo "G95_JOIN_MS=$JOIN_MS regen=${REGEN_BYTES}B (original=${SNAP_BYTES}B)"
@@ -974,7 +982,7 @@ fi
 sleep 12
 mkdir -p "$TARGET2" && printf '2\n' > "$TARGET2/version"
 t0=$(now_ms)
-FOUT=$("$memsnap" fetch "$MHASH" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH" "$TARGET2" --proxy "http://$PROXY_B") || abort_run "memsnap fetch (cross-peer) failed (rc=$?)"
+FOUT=$("$memsnap" fetch "$ART_MHASH" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART_MHASH" "$TARGET2" --proxy "http://$PROXY_B") || abort_run "memsnap fetch (cross-peer) failed (rc=$?)"
 F2_MS=$(( $(now_ms) - t0 ))
 O2=$(origin_lines)
 F2_ORIGIN=$((O2 - O1))
@@ -1071,15 +1079,18 @@ echo "G95_SPLIT2_MS=$SPLIT2_MS manifest2=$MHASH2 (stream2=${SNAP2_BYTES}B)"
 
 # export snapshot 2's immutable artifact (full record set; the warm fetch
 # below still only pulls the pieces the target lacks)
-"$memsnap" export "$MHASH2" "$STORE" "$STORE/snap-$MHASH2" || abort_run "memsnap export 2 failed (rc=$?)"
-ART2_BYTES=$(stat -c %s "$STORE/snap-$MHASH2" 2>/dev/null || echo 0)
-chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$MHASH2"
-echo "G95_EXPORT2_BYTES=$ART2_BYTES"
+EXP2_OUT=$("$memsnap" export "$MHASH2" "$STORE" "$STORE/snap-export2.tmp") || abort_run "memsnap export 2 failed (rc=$?)"
+ART2_MHASH=$(echo "$EXP2_OUT" | sed -n 's/^EXPORTED bytes=[0-9]* artifact_mhash=//p')
+[[ -n $ART2_MHASH ]] || abort_run "memsnap export 2 printed no artifact_mhash: $EXP2_OUT"
+mv "$STORE/snap-export2.tmp" "$STORE/snap-$ART2_MHASH"
+ART2_BYTES=$(stat -c %s "$STORE/snap-$ART2_MHASH" 2>/dev/null || echo 0)
+chmod o+rX "$STORE"; chmod o+r "$STORE/snap-$ART2_MHASH"
+echo "G95_EXPORT2_BYTES=$ART2_BYTES artifact_mhash=$ART2_MHASH"
 
 # F3: warm fetch onto the SAME target — only novel records travel.
 O0=$(origin_lines)
 t0=$(now_ms)
-FOUT=$("$memsnap" fetch "$MHASH2" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$MHASH2" "$TARGET1" --proxy "http://$PROXY_A") || abort_run "memsnap fetch (warm) failed (rc=$?)"
+FOUT=$("$memsnap" fetch "$ART2_MHASH" "http://$ORIGIN_IP:$ORIGIN_PORT/snap-$ART2_MHASH" "$TARGET1" --proxy "http://$PROXY_A") || abort_run "memsnap fetch (warm) failed (rc=$?)"
 W_MS=$(( $(now_ms) - t0 ))
 O1=$(origin_lines)
 W_ORIGIN=$((O1 - O0))
@@ -1101,7 +1112,7 @@ fi
 
 # join the warm snapshot + a second FS pack copy, then 2 more children
 t0=$(now_ms)
-"$memsnap" join "$MHASH2" "$TARGET1" "$REGEN2" || abort_run "memsnap join 2 failed (rc=$?)"
+"$memsnap" join "$ART2_MHASH" "$TARGET1" "$REGEN2" || abort_run "memsnap join 2 failed (rc=$?)"
 JOIN2_MS=$(( $(now_ms) - t0 ))
 echo "G95_JOIN2_MS=$JOIN2_MS"
 HOSTB_PACK2=$OUT/hostb95-pack2

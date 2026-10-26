@@ -7,8 +7,9 @@ use std::io::Write;
 
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    decode_manifest, encode_manifest, join_stream, split_stream, zero_chunk_hash, Manifest,
-    BlockManifest, CHUNK_TAG, MMAN_TAG, MTAIL_TAG, PAGE_SIZE, MANIFEST_VERSION_BITMAP,
+    decode_manifest, encode_manifest, extract_tail, join_stream, load_manifest, manifest_head,
+    split_stream, zero_chunk_hash, Manifest, BlockManifest, CHUNK_TAG, MMAN_TAG, MTAIL_TAG,
+    PAGE_SIZE, MANIFEST_VERSION_BITMAP,
 };
 use agentvfs::object_store::ObjectStore;
 use agentvfs::pack_store::MemStore;
@@ -1362,4 +1363,41 @@ fn adopt_thint_record_is_strict() {
     let mut flipped = wire.clone();
     flipped[20] ^= 0xFF;
     assert!(adopt_thint_record(&mut store, &flipped).is_err());
+}
+
+// -- manifest v4 resolver: QEMU dense anchors stay first-class ---------------
+
+/// A plain QEMU v2 snapshot loads through the v4 resolver as itself —
+/// `load_manifest`/`extract_tail` are dense-anchor paths, not FC-only —
+/// and `extract_tail` returns the stream's device tail verbatim.
+#[test]
+fn dense_qemu_anchor_loads_and_extracts_through_the_resolver() {
+    let (dir, _fs) = store();
+    let root = fs_root();
+    let stream = sample_stream(&root);
+    let m1 = split(dir.path(), &stream);
+
+    let mem = MemStore::open(dir.path()).expect("reopen");
+    let loaded = load_manifest(&mem, &m1).expect("dense anchor loads");
+    assert_eq!(loaded.version, MANIFEST_VERSION_BITMAP, "the v2 form is returned as-is");
+    assert_eq!(loaded.blocks[0].name, BLOCK);
+    assert_eq!(loaded.branch, "main");
+    assert_eq!(loaded.fs_root, root);
+    // Head probe agrees (the manifest-head verb's library half).
+    let head = manifest_head(&mem, &m1).expect("head");
+    assert_eq!(head.version, MANIFEST_VERSION_BITMAP);
+    assert_eq!(head.depth, 0);
+    assert_eq!(head.parent, None);
+    assert_eq!(head.page_count, NPAGES);
+    // extract_tail rides load_manifest: the tail payload (the device tail
+    // past the stream prefix) must match the raw stream's tail bytes.
+    let tail = extract_tail(&mem, &m1).expect("extract tail");
+    let want = &stream[stream.len() - tail.len()..];
+    assert_eq!(tail, want, "the device tail is verbatim");
+    // And the loaded manifest re-encodes to the stored body (identity).
+    assert_eq!(
+        encode_manifest(&loaded).expect("re-encode"),
+        mem.read_record(MMAN_TAG, &m1).expect("stored body"),
+        "a dense anchor round-trips byte-identically"
+    );
 }

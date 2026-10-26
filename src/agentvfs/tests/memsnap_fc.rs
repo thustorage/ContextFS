@@ -8,9 +8,11 @@ use std::os::unix::fs::FileExt;
 
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    decode_manifest, encode_manifest, export_artifact, extract_tail, fetch_snapshot, join_stream,
-    split_stream, zero_chunk_hash, BlockManifest, Manifest, RangeSource, CHUNK_RECORD_LEN,
-    MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    decode_manifest, decode_sparse_manifest, encode_manifest, encode_thint, export_artifact,
+    extract_tail, fetch_snapshot, join_stream, load_manifest, load_thint, manifest_content_hash,
+    manifest_head, split_stream, zero_chunk_hash, BlockManifest, Manifest, RangeSource,
+    CHUNK_RECORD_LEN, MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MANIFEST_VERSION_FC_SPARSE,
+    MMAN_TAG, MTAIL_TAG, PAGE_SIZE, THINT_TAG,
 };
 use agentvfs::memsnap_fc::{join_firecracker, split_firecracker, split_firecracker_incremental, FC_BLOCK_NAME};
 use agentvfs::ingest::ingest_v2;
@@ -246,7 +248,10 @@ fn incremental_split_matches_full_split_of_merged_content() {
 
     // The merged contents = the base with the diff applied (slot 6's zeros
     // may be a written page or a hole — both collapse); a full split of it
-    // is the reference manifest.
+    // is the reference manifest. The sparse Diff's body is v4 — byte-
+    // different from the full by construction — so the equality claim is
+    // the RESOLVED dense form: it must re-encode to the full's exact v3
+    // body.
     let merged = mem_file(
         dir.path(),
         "mem-merged",
@@ -254,14 +259,27 @@ fn incremental_split_matches_full_split_of_merged_content() {
         &[(0, 0x10), (3, 0xD3), (9, 0x13), (12, 0x14), (15, 0x15), (20, 0xD4)],
     );
     let m_expect = fc_split(dir.path(), &merged, root);
-    assert_eq!(m_inc, m_expect, "incremental(diff, parent) == full(merged contents)");
+    {
+        let mem = MemStore::open(dir.path()).expect("reopen");
+        assert_ne!(m_inc, m_expect, "v4 Diff bytes differ from the dense full");
+        let resolved = load_manifest(&mem, &m_inc).expect("resolve");
+        assert_eq!(
+            encode_manifest(&resolved).expect("re-encode"),
+            mem.read_record(MMAN_TAG, &m_expect).expect("full mman"),
+            "incremental(diff, parent) resolves to full(merged contents)"
+        );
+        let head = manifest_head(&mem, &m_inc).expect("head");
+        assert_eq!(head.version, MANIFEST_VERSION_FC_SPARSE);
+        assert_eq!(head.depth, 1);
+        assert_eq!(head.parent, Some(m1));
+    }
 
     // Slot-level: the zero-dirtied page overrides its non-zero parent entry
     // with the zero chunk; the unchanged-but-present page keeps the parent's
     // chunk hash; holes inherit both ways.
     let mem = MemStore::open(dir.path()).expect("reopen");
-    let pm = decode_manifest(&mem.read_record(MMAN_TAG, &m1).expect("parent mman")).expect("decode parent");
-    let im = decode_manifest(&mem.read_record(MMAN_TAG, &m_inc).expect("inc mman")).expect("decode inc");
+    let pm = load_manifest(&mem, &m1).expect("parent");
+    let im = load_manifest(&mem, &m_inc).expect("inc resolved");
     assert_ne!(pm.blocks[0].page_hashes[6], zero_chunk_hash());
     assert_eq!(im.blocks[0].page_hashes[6], zero_chunk_hash(), "zero-dirtied slot");
     assert_eq!(
@@ -275,6 +293,19 @@ fn incremental_split_matches_full_split_of_merged_content() {
         "hole inherits a non-zero chunk"
     );
     assert_eq!(im.blocks[0].page_hashes[1], zero_chunk_hash(), "hole over a hole stays zero");
+    // and the unchanged-but-PRESENT slot 9 is RECORDED in the v4 body, not
+    // silently absent
+    {
+        let body = mem.read_record(MMAN_TAG, &m_inc).expect("v4 body");
+        let sp = decode_sparse_manifest(&body).expect("decode v4");
+        assert!(
+            sp.block
+                .nonzero_runs
+                .iter()
+                .any(|r| r.start <= 9 && 9 < r.start + r.len),
+            "the dedup-hit present slot must be recorded"
+        );
+    }
 
     // The hash-pool path (--hash-threads >= 2) produces the identical
     // manifest.
@@ -327,8 +358,8 @@ fn incremental_split_stores_only_novel_dirty_pages() {
     assert_eq!(len2 - len1, 2 * chunk_rec + mman_rec);
     assert_eq!(meta2 - meta1, 3 * (13 + 48));
 
-    let im = decode_manifest(&mman_body).expect("decode");
-    let pm = decode_manifest(&mem.read_record(MMAN_TAG, &m1).expect("parent mman")).expect("decode parent");
+    let im = load_manifest(&mem, &m2).expect("resolve inc");
+    let pm = load_manifest(&mem, &m1).expect("parent");
     assert_eq!(im.blocks[0].page_hashes[2], zero_chunk_hash(), "zero-dirtied slot");
     assert_eq!(
         im.blocks[0].page_hashes[3],
@@ -623,13 +654,16 @@ fn export_fetch_join_round_trip_on_an_fc_manifest() {
     );
     let exported = export_artifact(&mem, &m1, &mut f).expect("export");
     drop(f);
+    // A v3 source is a pass-through: the artifact's manifest hash IS the
+    // source's (the explicit contract the v4 expansion deviates from).
+    assert_eq!(exported.manifest, m1);
     // mman + mtail + 4 distinct chunk records (the artifact's arithmetic).
     let mbody = mem.read_record(MMAN_TAG, &m1).expect("mman");
     let m = decode_manifest(&mbody).expect("decode");
     let tbody = mem.read_record(MTAIL_TAG, &m.tail_hash).expect("mtail");
     let expect_len = (16 + 1 + 4 + mbody.len()) + (16 + 1 + 5 + tbody.len())
         + 4 * CHUNK_RECORD_LEN as usize;
-    assert_eq!(exported as usize, expect_len);
+    assert_eq!(exported.bytes as usize, expect_len);
 
     // Cold fetch into an empty target store.
     let target = target_store();
@@ -658,6 +692,110 @@ fn export_fetch_join_round_trip_on_an_fc_manifest() {
     let stats2 = fetch_snapshot(&m1, &artifact_name(&m1), &src, &mut tmem).expect("warm fetch");
     assert_eq!(stats2.records_fetched, 0);
     assert_eq!(stats2.already_present, 6);
+}
+
+/// The v4 (sparse firecracker Diff) cross-host contract: export resolves
+/// the chain into the existing self-contained dense-v3 artifact whose
+/// manifest hash DIFFERS from the source mhash (the explicit deviation the
+/// calling scripts must thread); fetch adopts under the ARTIFACT hash; and
+/// join from the fetched store regenerates the merged mem file
+/// byte-equivalently. A source-side identity (the vmstate's pairing, the
+/// lineage) keeps the source hash; artifact filenames, fetch URLs and
+/// adoption use the exported one.
+#[test]
+fn export_v4_resolves_to_a_dense_v3_artifact_and_fetch_adopts_the_artifact_hash() {
+    let (origin, _fs) = store_plain();
+    let root = fs_root();
+    // Base full: pattern pages, holes elsewhere.
+    let base = mem_file(
+        origin.path(),
+        "mem-v4-base",
+        64,
+        &[(0, 0x10), (3, 0x11), (6, 0x12), (9, 0x13)],
+    );
+    let m_full = fc_split(origin.path(), &base, root);
+    // One sparse Diff over it: novel slot 20, zero-dirtied slot 3, dedup-
+    // hit slot 0 (re-written unchanged).
+    let diff = mem_file(
+        origin.path(),
+        "mem-v4-diff",
+        64,
+        &[(0, 0x10), (3, 0x00), (20, 0xD4)],
+    );
+    let m_diff = fc_split_inc(origin.path(), &diff, root, 1, Some(&m_full));
+
+    // Export the v4 Diff: the artifact is the dense v3 form under a NEW
+    // hash.
+    let mut mem = MemStore::open(origin.path()).expect("origin reopen");
+    let art_name = format!("snap-{m_diff}");
+    let mut f = std::io::BufWriter::new(
+        std::fs::File::create(origin.path().join(&art_name)).expect("create artifact"),
+    );
+    let exported = export_artifact(&mem, &m_diff, &mut f).expect("export v4");
+    drop(f);
+    assert_ne!(
+        exported.manifest, m_diff,
+        "the artifact's manifest hash must differ from the source v4 mhash"
+    );
+    assert_eq!(
+        exported.manifest,
+        object_hash(
+            b"mman",
+            &encode_manifest(&load_manifest(&mem, &m_diff).expect("resolve")).expect("encode")
+        ),
+        "the artifact hash is the dense v3 body's identity"
+    );
+    // The same canonical identity carries touched-set hints across the v4
+    // source and its expanded artifact.
+    let resolved = load_manifest(&mem, &m_diff).expect("resolve for thint");
+    assert_eq!(manifest_content_hash(&resolved).expect("canonical"), exported.manifest);
+    let hint_body = encode_thint(&exported.manifest, &resolved, &[vec![0u8; 8]]).expect("thint");
+    let hint = mem.write_record(THINT_TAG, &hint_body).expect("write thint");
+    load_thint(&mem, &hint, &exported.manifest, &resolved).expect("canonical thint");
+    // The dense body resolves to the same page map the source's chain does.
+    {
+        let art_body = std::fs::read(origin.path().join(&art_name)).expect("artifact bytes");
+        // v1 artifact: AVD1 frame, then the mman record body.
+        assert_eq!(&art_body[..4], b"AVD1", "v1 artifact frame");
+    }
+
+    // Cold fetch under the ARTIFACT hash (what a calling script must
+    // thread into the fetch URL and adoption); fetching under the SOURCE
+    // hash would fail the mman identity check loudly.
+    let target = target_store();
+    let mut tmem = MemStore::open(target.path()).expect("target open");
+    let src = FsSource {
+        root: origin.path().to_path_buf(),
+        range_calls: std::cell::Cell::new(0),
+    };
+    let stats =
+        fetch_snapshot(&exported.manifest, &art_name, &src, &mut tmem).expect("cold fetch");
+    assert_eq!(stats.records_fetched, 6, "mman + mtail + 4 chunks (5,6,9,20)");
+    assert!(tmem.read_record(MMAN_TAG, &exported.manifest).is_ok());
+    assert!(
+        tmem.read_record(MMAN_TAG, &m_diff).is_err(),
+        "the target never learns the source-side v4 body"
+    );
+    let wrong = fetch_snapshot(&m_diff, &art_name, &src, &mut tmem);
+    assert!(
+        wrong.is_err(),
+        "fetching the same artifact under the SOURCE hash must fail the identity check"
+    );
+
+    // join from the fetched store reproduces the merged contents.
+    let merged = mem_file(
+        target.path(),
+        "mem-v4-merged",
+        64,
+        &[(0, 0x10), (3, 0x00), (6, 0x12), (9, 0x13), (20, 0xD4)],
+    );
+    let out = target.path().join("mem-v4.regen");
+    fc_join(target.path(), &exported.manifest, &out);
+    assert_eq!(
+        std::fs::read(&out).expect("regen bytes"),
+        std::fs::read(&merged).expect("merged bytes"),
+        "the fetched dense artifact joins byte-equivalently"
+    );
 }
 
 // -- Phase 20 §20-S2: artifact-v2 (verbatim c-records + lengths table) --------

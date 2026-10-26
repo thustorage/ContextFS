@@ -714,7 +714,7 @@ fn serialize_from_dirs(
     let out = serialize_dirs_encode(store, &ctx, written_hashes, version);
     match out {
         Ok((root, fresh, prune)) => {
-            wt.note_serialized_incremental(fresh, prune);
+            wt.note_serialized_incremental(&ctx.cache, fresh, prune);
             Ok(root)
         }
         Err(e) => {
@@ -1694,13 +1694,25 @@ mod tests {
         println!("incremental (1% dirty): {:.1} ms ({} trees written)",
             t1.elapsed().as_secs_f64() * 1e3, w1.len());
         assert_ne!(r0, r1);
+        let mut last = r1;
+        for round in 0..4u64 {
+            for i in 0..1000u64 {
+                let f = format!("/d{}/f{}", i % 50, i * 97).into_bytes();
+                wt.upsert(&f, file_entry(u64::MAX - (round + 1) * 10_000 - i));
+            }
+            let mut wr = Vec::new();
+            let tr = std::time::Instant::now();
+            last = serialize_working_tree_v2(&wt, &s, &mut wr, None).unwrap();
+            println!("incremental warm {}: {:.1} ms ({} trees written)",
+                round + 1, tr.elapsed().as_secs_f64() * 1e3, wr.len());
+        }
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
         let t2 = std::time::Instant::now();
         let r1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
         println!("full-walk control: {:.1} ms ({} trees written)",
             t2.elapsed().as_secs_f64() * 1e3, w2.len());
-        assert_eq!(r1, r1f);
+        assert_eq!(last, r1f);
     }
 
     /// p115: renaming a subtree away must drop the vanished dir prefixes

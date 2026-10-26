@@ -224,14 +224,15 @@ fn usage() -> ! {
          \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
-         \x20      memsnap export <manifest-hex> <store-root> <out-file>\n\
+         \x20      memsnap export <manifest-hex> <store-root> <out-file> (a v4 source exports as the resolved dense-v3 artifact; prints its artifact_mhash)\n\
          \x20      memsnap export-thint <thint-hex> <store-root> <out-file>\n\
          \x20      memsnap extract-tail <manifest-hex> <store-root> <out-file>\n\
+         \x20      memsnap manifest-head <manifest-hex> <store-root> (one JSON head line: version/depth/parent/tail/fs_root/pages — no page-map expansion)\n\
          \x20      memsnap dump-manifest <manifest-hex> <store-root>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
          \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
-         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] (repeat --sock/--backend-sock per child for the p119 family serve)\n\
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] [--echo [--echo-queue N]] (repeat --sock/--backend-sock per child for the p119 family serve; --echo needs >=2 children)\n\
          \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]\n\
          \x20      memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]"
     );
@@ -710,14 +711,16 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
         return Ok(());
     }
     // The parent union: read the parent manifest's one block of per-slot
-    // chunk hashes (read-only; MemStore::open's layout guard applies).
+    // chunk hashes (read-only; MemStore::open's layout guard applies). A v4
+    // sparse parent resolves through its chain — the census needs the full
+    // per-slot map.
     let parent = match (&parent_hex, &store_dir) {
         (None, None) => None,
         (Some(hex), Some(dir)) => {
             let ph = hex_to_hash_strict(hex)
                 .ok_or_else(|| fc_bad_usage("--parent-manifest: invalid hash hex"))?;
             let store = MemStore::open(dir)?;
-            let pm = decode_manifest(&store.read_record(MMAN_TAG, &ph)?)
+            let pm = agentvfs::memsnap::load_manifest(&store, &ph)
                 .map_err(|e| fc_bad_usage(&format!("--parent-manifest: {e}")))?;
             if pm.blocks.len() != 1 {
                 return Err(fc_bad_usage(
@@ -878,7 +881,13 @@ fn fc_resolve(
                 "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
             ));
         }
-        let hints = load_serve_hints(&mut store, hints_hex, hints_file, mhash, &m)?;
+        let hints = load_serve_hints(
+            &mut store,
+            hints_hex,
+            hints_file,
+            &agentvfs::memsnap::manifest_content_hash(&m)?,
+            &m,
+        )?;
         log(&format!(
             "pre-warm: manifest+tail (fetched {} present {} bytes {})",
             pre.records_fetched, pre.already_present, pre.bytes_fetched
@@ -906,7 +915,13 @@ fn fc_resolve(
         }
         let mut store = MemStore::open(store)?;
         let m = memserve_fc::load_fc_manifest(&store, mhash)?;
-        let hints = load_serve_hints(&mut store, hints_hex, hints_file, mhash, &m)?;
+        let hints = load_serve_hints(
+            &mut store,
+            hints_hex,
+            hints_file,
+            &agentvfs::memsnap::manifest_content_hash(&m)?,
+            &m,
+        )?;
         Ok(FcResolved {
             m,
             chunks: memserve::shared_chunks(memserve::LocalChunks::new(store)),
@@ -978,7 +993,6 @@ fn fc_serve_tail(
     touched: &std::sync::Arc<std::sync::Mutex<memserve::TouchedSet>>,
     chunks: &memserve::SharedChunks,
     m: &Manifest,
-    mhash: &Hash,
     fetch_stats: Option<&std::sync::Arc<memserve::ServeFetchStats>>,
     family: bool,
 ) -> Result<()> {
@@ -1023,13 +1037,26 @@ fn fc_serve_tail(
             );
         }
     }
+    for e in &stats.echo {
+        println!(
+            "ECHO_CHILD child={} sent_pages={} filled_pages={} eexist_pages={} dropped_pages={} no_target_pages={} errors={}",
+            e.child + 1,
+            e.sent_pages,
+            e.filled_pages,
+            e.eexist_pages,
+            e.dropped_pages,
+            e.no_target_pages,
+            e.errors,
+        );
+    }
     println!(
         "SERVED faults={} pages={} bytes={} extents={}",
         stats.faults, stats.pages_served, stats.bytes_served, stats.extents_served
     );
     let th = {
+        let canonical = agentvfs::memsnap::manifest_content_hash(m)?;
         let t = touched.lock().unwrap();
-        memserve::write_thint(chunks, m, mhash, &t)?
+        memserve::write_thint(chunks, m, &canonical, &t)?
     };
     println!("TOUCHED {th}");
     if let Some(fs) = fetch_stats {
@@ -1065,6 +1092,8 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
     let mut prefault = false;
     let mut prefetch_min_run = memserve::PREFETCH_MIN_RUN_DEFAULT;
     let mut prefetch_all = false;
+    let mut echo = false;
+    let mut echo_queue = 64usize;
     let mut i = 3; // args[1] = "serve", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -1134,6 +1163,19 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 prefetch_all = true;
                 i += 1;
             }
+            "--echo" => {
+                echo = true;
+                i += 1;
+            }
+            "--echo-queue" => {
+                echo_queue = val(i)?
+                    .parse()
+                    .map_err(|_| fc_bad_usage("--echo-queue: not a number"))?;
+                if echo_queue == 0 {
+                    return Err(fc_bad_usage("--echo-queue must be positive"));
+                }
+                i += 2;
+            }
             "--count" => {
                 count = Some(
                     val(i)?
@@ -1181,6 +1223,9 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             ));
         }
     }
+    if echo && socks.len() == 1 {
+        return Err(fc_bad_usage("--echo requires a family serve (repeat --sock/--backend-sock)"));
+    }
     let mut log = |line: &str| eprintln!("memsnap serve: {line}");
     // The two manifest modes: --manifest up front (the Phase 9d behavior —
     // no assign listener) or --assign-sock (Phase 12's deferred pool slot).
@@ -1227,6 +1272,8 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 } else {
                     None
                 },
+                echo,
+                echo_queue,
             };
             // p116/p119: one pair runs today's dispatch unchanged —
             // AGENTVFS_FC_SERVE_THREADS=0 forces the serial serve loop
@@ -1281,7 +1328,6 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 &touched,
                 &chunks,
                 &m,
-                &mhash,
                 fetch_stats.as_ref(),
                 socks.len() > 1,
             )
@@ -1437,6 +1483,8 @@ fn fc_serve_deferred(
         } else {
             None
         },
+        echo: false,
+        echo_queue: 0,
     };
     // p116: the same dispatch as the eager arm — AGENTVFS_FC_SERVE_THREADS=0
     // forces the serial loop; the default is the threaded path (the
@@ -1463,7 +1511,7 @@ fn fc_serve_deferred(
             log,
         )
     }?;
-    fc_serve_tail(stats, &touched, &chunks, &m, &mhash, fetch_stats.as_ref(), false)
+    fc_serve_tail(stats, &touched, &chunks, &m, fetch_stats.as_ref(), false)
 }
 
 /// The Phase 9b/9.7 serve arm: split at `--`, walk the flag pairs in any
@@ -2266,8 +2314,18 @@ fn main() -> ExitCode {
             let mut w = BufWriter::new(out);
             MemStore::open(Path::new(&args[3]))
                 .and_then(|store| export_artifact(&store, &mhash, &mut w))
-                .map(|total| {
-                    println!("EXPORTED bytes={total}");
+                .map(|out| {
+                    // The artifact's OWN manifest hash: a v4 source resolves
+                    // to a dense v3 artifact whose mman hash differs from
+                    // the source mhash (the explicit cross-host contract —
+                    // fetch URLs / adoption / artifact filenames use THIS
+                    // one; the source vmstate/light identities keep the
+                    // source's).
+                    println!(
+                        "EXPORTED bytes={} artifact_mhash={}",
+                        out.bytes,
+                        hash_to_hex(&out.manifest)
+                    );
                 })
         }
         "export-thint" if args.len() == 5 => {
@@ -2308,8 +2366,41 @@ fn main() -> ExitCode {
                         .map(|_| println!("EXTRACTED bytes={}", bytes.len()))
                 })
         }
+        "manifest-head" if args.len() == 4 => {
+            // Read-only head probe: version, depth, parent, tail, fs_root,
+            // page geometry — no page-map expansion (a v4 chain is never
+            // walked; the body's own head is the answer). The adapter reads
+            // a landed manifest's REAL depth here (restore/fork targets
+            // especially — a checkpoint-count guess would lie), GC scripts
+            // and capture validation use the same fields.
+            let mhash = match hex_to_hash_strict(&args[2]) {
+                Some(h) => h,
+                None => {
+                    eprintln!("memsnap: invalid manifest hash hex");
+                    return ExitCode::FAILURE;
+                }
+            };
+            MemStore::open(Path::new(&args[3]))
+                .and_then(|store| agentvfs::memsnap::manifest_head(&store, &mhash))
+                .map(|head| {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "version": head.version,
+                            "depth": head.depth,
+                            "parent": head.parent.map(|p| hash_to_hex(&p)),
+                            "tail": hash_to_hex(&head.tail_hash),
+                            "fs_root": hash_to_hex(&head.fs_root),
+                            "branch": head.branch,
+                            "pages": head.page_count,
+                            "blocks": head.block_count,
+                        })
+                    );
+                })
+        }
         "dump-manifest" if args.len() == 4 => {
-            // Read-only inspection: decode one mman record and print one
+            // Read-only inspection: resolve one mman record (a v4 chain
+            // expands through its parents) and print one
             // `<global-slot>\t<chunk-hash-hex>` line per page slot, with a
             // `# zero=<hex> fs_root=<hex> branch=<name> blocks=<n>` header.
             // The recurrence classifier (scripts/spike/mot-recurrence.py)
@@ -2322,8 +2413,7 @@ fn main() -> ExitCode {
                 }
             };
             MemStore::open(Path::new(&args[3])).and_then(|store| {
-                let body = store.read_record(MMAN_TAG, &mhash)?;
-                let m = decode_manifest(&body)?;
+                let m = agentvfs::memsnap::load_manifest(&store, &mhash)?;
                 println!(
                     "# zero={} fs_root={} branch={} blocks={}",
                     hash_to_hex(&zero_chunk_hash()),

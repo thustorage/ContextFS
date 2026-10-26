@@ -125,14 +125,12 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
-use crate::memsnap::{
-    decode_manifest, zero_chunk_hash, Manifest, MANIFEST_VERSION_FC, MMAN_TAG, PAGE_SIZE,
-};
+use crate::memsnap::{zero_chunk_hash, Manifest, MANIFEST_VERSION_FC, PAGE_SIZE};
 use crate::memserve::{fill_extent_ioctl, prefault_copy_slots, SharedChunks, TouchedSet};
 use crate::pack_store::MemStore;
 
@@ -373,10 +371,11 @@ pub fn send_handshake(sock: &UnixStream, regions: &[RegionMapping], fd: RawFd) -
 
 /// Load the manifest and pin the Firecracker form: a QEMU manifest here
 /// would mis-serve every fault (different page space), so reject it at
-/// startup rather than at the first fault.
+/// startup rather than at the first fault. A v4 sparse manifest resolves
+/// through its parent chain (the dense decoder refuses it by design); the
+/// resolved form is the v3 shape the serve walks.
 pub fn load_fc_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
-    let mbody = store.read_record(MMAN_TAG, manifest)?;
-    let m = decode_manifest(&mbody)?;
+    let m = crate::memsnap::load_manifest(store, manifest)?;
     if m.version != MANIFEST_VERSION_FC {
         return Err(err(
             "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
@@ -591,6 +590,13 @@ pub fn resolve_fault_granule(
     })
 }
 
+fn granule_echo_span(m: &Manifest, fill: &GranuleFill) -> Option<(u64, u64)> {
+    let zero = zero_chunk_hash();
+    (fill.slot..fill.slot + fill.pages)
+        .any(|slot| fc_slot_hash(m, slot).is_some_and(|hash| *hash != zero))
+        .then_some((fill.slot, fill.pages))
+}
+
 /// Fill one granule through the reporting uffd: assemble ALL slots (zero
 /// slots as zeros — hugetlbfs has no ZEROPAGE), ONE UFFDIO_COPY, then the
 /// mandatory UFFDIO_WAKE (point 3 above — also on the EEXIST skip, the
@@ -762,12 +768,24 @@ pub struct StreamStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EchoStats {
+    pub child: usize,
+    pub sent_pages: u64,
+    pub filled_pages: u64,
+    pub eexist_pages: u64,
+    pub dropped_pages: u64,
+    pub no_target_pages: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FcServeStats {
     pub streams: Vec<StreamStats>,
     pub faults: u64,
     pub pages_served: u64,
     pub bytes_served: u64,
     pub extents_served: u64,
+    pub echo: Vec<EchoStats>,
 }
 
 /// The Firecracker-side stream (the VMM's own VMAs).
@@ -830,6 +848,10 @@ pub struct FcServeOpts {
     /// once the firecracker stream's handshake lands — the handshake is the
     /// FC serve's ready signal: the registration just went live.
     pub prefault: Option<Vec<(usize, Vec<u8>)>>,
+    /// Best-effort FC-only sibling echo for a family serve.
+    pub echo: bool,
+    /// Maximum queued extents per child; producers drop instead of blocking.
+    pub echo_queue: usize,
 }
 
 /// The FC prefault worker: build the (guest address, chunk hash) worklist
@@ -1448,6 +1470,197 @@ impl Drop for OwnedUffd {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EchoMsg {
+    slot: u64,
+    pages: u64,
+}
+
+#[derive(Default)]
+struct EchoChildStats {
+    sent_pages: AtomicU64,
+    filled_pages: AtomicU64,
+    eexist_pages: AtomicU64,
+    dropped_pages: AtomicU64,
+    no_target_pages: AtomicU64,
+    errors: AtomicU64,
+}
+
+struct EchoTarget {
+    tx: SyncSender<EchoMsg>,
+    eventfd: RawFd,
+}
+
+struct EchoRouter {
+    targets: Mutex<Vec<Option<EchoTarget>>>,
+    stats: Vec<EchoChildStats>,
+}
+
+impl EchoRouter {
+    fn new(family: usize) -> Self {
+        Self {
+            targets: Mutex::new((0..family).map(|_| None).collect()),
+            stats: (0..family).map(|_| EchoChildStats::default()).collect(),
+        }
+    }
+
+    fn register(&self, child: usize, tx: SyncSender<EchoMsg>, eventfd: RawFd) {
+        let mut targets = self.targets.lock().unwrap();
+        targets[child] = Some(EchoTarget { tx, eventfd });
+    }
+
+    fn disable(&self, child: usize) {
+        let mut targets = self.targets.lock().unwrap();
+        targets[child] = None;
+    }
+
+    fn publish(&self, source: usize, slot: u64, pages: u64) {
+        let mut any = false;
+        let mut targets = self.targets.lock().unwrap();
+        for (child, target_slot) in targets.iter_mut().enumerate() {
+            if child == source {
+                continue;
+            }
+            let Some(target) = target_slot else {
+                continue;
+            };
+            any = true;
+            match target.tx.try_send(EchoMsg { slot, pages }) {
+                Ok(()) => {
+                    self.stats[child].sent_pages.fetch_add(pages, Ordering::Relaxed);
+                    let value = 1u64;
+                    unsafe {
+                        libc::write(
+                            target.eventfd,
+                            (&value as *const u64).cast::<libc::c_void>(),
+                            8,
+                        );
+                    }
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.stats[child].dropped_pages.fetch_add(pages, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.stats[child].dropped_pages.fetch_add(pages, Ordering::Relaxed);
+                    *target_slot = None;
+                }
+            }
+        }
+        if !any {
+            self.stats[source].no_target_pages.fetch_add(pages, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<EchoStats> {
+        self.stats
+            .iter()
+            .enumerate()
+            .map(|(child, stats)| EchoStats {
+                child,
+                sent_pages: stats.sent_pages.load(Ordering::Relaxed),
+                filled_pages: stats.filled_pages.load(Ordering::Relaxed),
+                eexist_pages: stats.eexist_pages.load(Ordering::Relaxed),
+                dropped_pages: stats.dropped_pages.load(Ordering::Relaxed),
+                no_target_pages: stats.no_target_pages.load(Ordering::Relaxed),
+                errors: stats.errors.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+}
+
+struct OwnedEventfd(RawFd);
+
+impl Drop for OwnedEventfd {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+struct EchoEndpoint {
+    router: Arc<EchoRouter>,
+    child: usize,
+    rx: Receiver<EchoMsg>,
+    eventfd: OwnedEventfd,
+    active: bool,
+}
+
+impl EchoEndpoint {
+    fn new(router: &Arc<EchoRouter>, child: usize, queue: usize) -> std::io::Result<Self> {
+        let (tx, rx) = sync_channel(queue.max(1));
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        router.register(child, tx, fd);
+        Ok(Self {
+            router: Arc::clone(router),
+            child,
+            rx,
+            eventfd: OwnedEventfd(fd),
+            active: true,
+        })
+    }
+
+    fn take_signal(&self) {
+        let mut value = 0u64;
+        unsafe {
+            libc::read(
+                self.eventfd.0,
+                (&mut value as *mut u64).cast::<libc::c_void>(),
+                8,
+            );
+        }
+    }
+}
+
+impl Drop for EchoEndpoint {
+    fn drop(&mut self) {
+        self.router.disable(self.child);
+    }
+}
+
+fn echo_fill(
+    uffd: RawFd,
+    regions: &[RegionMapping],
+    manifest: &Manifest,
+    chunks: &SharedChunks,
+    stats: &EchoChildStats,
+    msg: EchoMsg,
+) -> Result<()> {
+    let offset = msg
+        .slot
+        .checked_mul(PAGE_SIZE)
+        .ok_or_else(|| err("echo: slot offset overflows"))?;
+    let bytes = msg
+        .pages
+        .checked_mul(PAGE_SIZE)
+        .ok_or_else(|| err("echo: extent size overflows"))?;
+    let region = regions
+        .iter()
+        .find(|region| {
+            offset >= region.offset
+                && offset.checked_add(bytes).is_some_and(|end| {
+                    end <= region.offset + region.size
+                })
+        })
+        .ok_or_else(|| err(format!("echo: slot {} outside every region", msg.slot)))?;
+    let addr = region.base + (offset - region.offset);
+    let fill = FillExtent::Copy {
+        addr,
+        slot: msg.slot,
+        pages: msg.pages,
+    };
+    match fill_extent(uffd, &fill, manifest, chunks)? {
+        Some((pages, _)) => {
+            stats.filled_pages.fetch_add(pages, Ordering::Relaxed);
+        }
+        None => {
+            stats.eexist_pages.fetch_add(msg.pages, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
 /// One worker's terminal report: the stream's final stats plus a fatal
 /// error when the stream died of one. Exactly one report per worker, on
 /// every path (run() also converts a panic into one — the coordinator must
@@ -1480,6 +1693,7 @@ struct StreamWorker {
     manifest: Arc<Manifest>,
     chunks: SharedChunks,
     touched: Option<Arc<Mutex<TouchedSet>>>,
+    echo: Option<EchoEndpoint>,
     /// The fill-extent cap (FcServeOpts::readahead) for this stream's
     /// resolve_fault_extent.
     readahead: usize,
@@ -1548,6 +1762,37 @@ impl StreamWorker {
         }
     }
 
+    fn drain_echo(&mut self) {
+        let Some(endpoint) = &mut self.echo else {
+            return;
+        };
+        if !endpoint.active {
+            return;
+        }
+        for _ in 0..4 {
+            let msg = match endpoint.rx.try_recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            };
+            if let Err(e) = echo_fill(
+                self.uffd.0,
+                &self.regions,
+                &self.manifest,
+                &self.chunks,
+                &endpoint.router.stats[endpoint.child],
+                msg,
+            ) {
+                endpoint.router.stats[endpoint.child]
+                    .errors
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!("memsnap serve: sibling echo stopped for child {}: {e}", endpoint.child + 1);
+                endpoint.active = false;
+                endpoint.router.disable(endpoint.child);
+                break;
+            }
+        }
+    }
+
     /// The drain loop — serve_fc_serial's inner loop, verbatim, with the
     /// stop flag checked between polls and the shared bound counter
     /// checked per dispatched fault. Errors are fatal to the whole serve
@@ -1564,12 +1809,26 @@ impl StreamWorker {
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
+            let echo_fd = self
+                .echo
+                .as_ref()
+                .map_or(-1, |endpoint| if endpoint.active { endpoint.eventfd.0 } else { -1 });
             let mut pfd = libc::pollfd {
                 fd: self.uffd.0,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let n = unsafe { libc::poll(&mut pfd, 1, WORKER_POLL_MS) };
+            let mut fds = [
+                pfd,
+                libc::pollfd {
+                    fd: echo_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, WORKER_POLL_MS) };
+            pfd = fds[0];
+            let echo_revents = fds[1].revents;
             if n < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -1584,6 +1843,12 @@ impl StreamWorker {
                 if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                     break; // the uffd is done (the serial loop's conn_dead arm)
                 }
+                if echo_revents & libc::POLLIN != 0 {
+                    if let Some(endpoint) = &self.echo {
+                        endpoint.take_signal();
+                    }
+                }
+                self.drain_echo();
                 continue;
             }
             // Drain this uffd: one 32-byte uffd_msg per read until
@@ -1664,6 +1929,11 @@ impl StreamWorker {
                         __filled.map(|(_, b)| b).unwrap_or(0),
                     );
                     if let Some((pages, bytes)) = __filled {
+                        if let (Some(endpoint), Some((slot, echo_pages))) =
+                            (&self.echo, granule_echo_span(&self.manifest, &fill))
+                        {
+                            endpoint.router.publish(self.child, slot, echo_pages);
+                        }
                         stats.pages_served += pages;
                         stats.bytes_served += bytes;
                         stats.extents_served += 1;
@@ -1707,11 +1977,22 @@ impl StreamWorker {
                     __filled.map(|(_, b)| b).unwrap_or(0),
                 );
                 if let Some((pages, bytes)) = __filled {
+                    if let (Some(endpoint), FillExtent::Copy { slot, pages: echo_pages, .. }) =
+                        (&self.echo, &fill)
+                    {
+                        endpoint.router.publish(self.child, *slot, *echo_pages);
+                    }
                     stats.pages_served += pages;
                     stats.bytes_served += bytes;
                     stats.extents_served += 1;
                 }
             }
+            if echo_revents & libc::POLLIN != 0 {
+                if let Some(endpoint) = &self.echo {
+                    endpoint.take_signal();
+                }
+            }
+            self.drain_echo();
         }
         self.done(stats, None)
     }
@@ -1840,6 +2121,7 @@ pub fn serve_fc_family(
     let tag = |c: usize| if family > 1 { format!("c{} ", c + 1) } else { String::new() };
     let manifest = Arc::new(manifest.clone());
     let faults = Arc::new(AtomicU64::new(0));
+    let echo_router = (opts.echo && family > 1).then(|| Arc::new(EchoRouter::new(family)));
     let (tx, rx) = channel::<WorkerDone>();
     let mut pendings: Vec<FamilyPending> = Vec::new();
     // One slot per established stream, keyed by worker id (None once its
@@ -2093,6 +2375,21 @@ pub fn serve_fc_family(
                     established += 1;
                     pair_seen[child] |=
                         if role == ROLE_FIRECRACKER { PAIR_FIRECRACKER } else { PAIR_BACKEND };
+                    let echo = match &echo_router {
+                        Some(router) if role == ROLE_FIRECRACKER && !stop.load(Ordering::Acquire) => {
+                            match EchoEndpoint::new(router, child, opts.echo_queue) {
+                                Ok(endpoint) => {
+                                    log(&format!("{}echo registered", tag(child)));
+                                    Some(endpoint)
+                                }
+                                Err(e) => {
+                                    log(&format!("{}echo init failed: {e}; continuing without echo", tag(child)));
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let worker = StreamWorker {
                         id,
                         child,
@@ -2102,6 +2399,7 @@ pub fn serve_fc_family(
                         manifest: Arc::clone(&manifest),
                         chunks: Arc::clone(&chunks),
                         touched: opts.touched.clone(),
+                        echo,
                         readahead: opts.readahead,
                         max_faults,
                         faults: Arc::clone(&faults),
@@ -2163,6 +2461,9 @@ pub fn serve_fc_family(
         stats.bytes_served += s.bytes_served;
         stats.extents_served += s.extents_served;
         stats.streams.push(s);
+    }
+    if let Some(router) = echo_router {
+        stats.echo = router.snapshot();
     }
     log(&format!(
         "done faults={} pages={} bytes={}",
@@ -2851,6 +3152,25 @@ mod tests {
         unsafe { ((vma + off) as *const u8).read_volatile() }
     }
 
+    fn fam_wait_present(vma: u64, off: u64) -> bool {
+        for _ in 0..1000 {
+            let mut resident = [0u8; 1];
+            let rc = unsafe {
+                libc::mincore(
+                    (vma + off) as *mut libc::c_void,
+                    PAGE_SIZE as usize,
+                    resident.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+            if resident[0] & 1 != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     /// parallel-fill correctness across the family (test 1): 2 children ×
     /// 2 streams over ONE family serve, all four readers barrier-started
     /// together on disjoint page sets, so all four workers fill in
@@ -2950,6 +3270,91 @@ mod tests {
         assert_eq!(stats.faults, 4 * N as u64);
         assert_eq!(stats.pages_served, 4 * N as u64);
         assert_eq!(stats.bytes_served, (4 * N) as u64 * PAGE_SIZE);
+    }
+
+    #[test]
+    fn family_sibling_echo_prefills_without_a_second_fault() {
+        if !uffd_available() {
+            eprintln!("skip: /dev/userfaultfd not accessible");
+            return;
+        }
+        let m = slots_manifest(&[Hash([0xAAu8; 32])]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairs = family_pairs(dir.path(), "echo", 2);
+        let chunks = crate::memserve::shared_chunks(HashFillChunks);
+        let touched = Arc::new(Mutex::new(TouchedSet::new(&m)));
+        let t_srv = Arc::clone(&touched);
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (m_srv, p_srv, logs_srv) = (m.clone(), pairs.clone(), Arc::clone(&logs));
+        let serve = std::thread::spawn(move || {
+            let mut log = |line: &str| logs_srv.lock().unwrap().push(line.to_string());
+            serve_fc_family_socks(
+                &m_srv,
+                &p_srv,
+                chunks,
+                None,
+                &FcServeOpts {
+                    readahead: 0,
+                    touched: Some(t_srv),
+                    prefault: None,
+                    echo: true,
+                    echo_queue: 8,
+                },
+                &mut log,
+            )
+            .expect("family echo serve")
+        });
+        wait_family_socks(&pairs);
+        let kids = [FamilyMem::new(1), FamilyMem::new(1)];
+        let conns: Vec<(UnixStream, UnixStream)> =
+            kids.iter().enumerate().map(|(i, k)| handshake_child(&pairs, i, k, 1)).collect();
+        for _ in 0..1000 {
+            if logs.lock().unwrap().iter().filter(|line| line.contains("echo registered")).count()
+                >= 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            logs.lock().unwrap().iter().filter(|line| line.contains("echo registered")).count(),
+            2,
+            "both children must be registered before the leader faults"
+        );
+        assert_eq!(fam_rd(kids[0].vma_fc, 0), 0xAA, "the leader faults normally");
+        assert!(
+            fam_wait_present(kids[1].vma_fc, 0),
+            "the sibling was not prefilled by the leader's extent"
+        );
+        assert_eq!(fam_rd(kids[1].vma_fc, 0), 0xAA, "the echo-filled page is readable");
+        drop(conns);
+        let stats = serve.join().expect("join");
+        assert_eq!(stats.faults, 1, "only the leader generated a real fault");
+        assert!(stats.echo[1].filled_pages >= 1, "the sibling consumed the echo");
+    }
+
+    #[test]
+    fn echo_queue_is_bounded_and_disconnect_is_best_effort() {
+        let router = Arc::new(EchoRouter::new(2));
+        let endpoint0 = EchoEndpoint::new(&router, 0, 1).expect("endpoint0");
+        let _endpoint1 = EchoEndpoint::new(&router, 1, 1).expect("endpoint1");
+        router.publish(0, 0, 1);
+        router.publish(0, 1, 2);
+        let stats = router.snapshot();
+        assert_eq!(stats[1].sent_pages, 1);
+        assert_eq!(stats[1].dropped_pages, 2);
+        drop(endpoint0);
+        router.publish(1, 2, 3);
+        assert_eq!(router.snapshot()[1].no_target_pages, 3);
+    }
+
+    #[test]
+    fn echo_skips_zero_only_granules() {
+        let mut manifest = granule_manifest();
+        let fill = GranuleFill { addr: 0, slot: 0, pages: SLOTS_PER_GRANULE };
+        assert_eq!(granule_echo_span(&manifest, &fill), Some((0, SLOTS_PER_GRANULE)));
+        manifest.blocks[0].page_hashes.fill(zero_chunk_hash());
+        assert_eq!(granule_echo_span(&manifest, &fill), None);
     }
 
     /// poison scoping (test 2): a chunk source that fails only for child

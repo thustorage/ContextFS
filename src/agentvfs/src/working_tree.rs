@@ -24,9 +24,12 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{read_inode_id, read_shared_id};
+use crate::children_index::ChildrenIndex;
 use crate::error::{CasError, Result};
 use crate::hash::{Hash, ZERO_HASH};
 use crate::object_store::ObjectStore;
+pub(crate) use crate::reuse_cache::CachePrune;
+use crate::reuse_cache::ReuseCache;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -70,7 +73,9 @@ struct Inner {
     /// set_base/fold_into_base republishes carry no root identity and clear it.
     /// Serialize never touches it — `merkle_snapshot` gates on it.
     base_root: Option<Hash>,
+    base_index: ChildrenIndex,
     delta: BTreeMap<Vec<u8>, Entry>,
+    delta_index: ChildrenIndex,
     /// Paths known to remain present in source_root but not necessarily in
     /// base. Markers are folded away once their entries become base content.
     source_origin_paths: BTreeSet<Vec<u8>>,
@@ -84,7 +89,7 @@ struct Inner {
     /// p111: dir vpath → tree object hash from the last successful v2
     /// serialize (Exactly the dirs that serialize saw, dead paths dropped).
     /// None = no reuse: never serialized, or invalidated (set_base/fold).
-    last_dir_hashes: Option<Arc<BTreeMap<Vec<u8>, Hash>>>,
+    last_dir_hashes: Option<Arc<ReuseCache>>,
 }
 
 /// p111: the parent vpath, matching tree_serialize's rsplit_byte('/')
@@ -106,7 +111,7 @@ pub(crate) struct SerializeReuse {
     /// Dirs mutated since the last successful v2 serialize.
     pub(crate) dirty: BTreeSet<Vec<u8>>,
     /// dir vpath → tree object hash from that serialize.
-    pub(crate) cache: Arc<BTreeMap<Vec<u8>, Hash>>,
+    pub(crate) cache: Arc<ReuseCache>,
 }
 
 /// p115 (incremental commit stage 2): one candidate dir's extraction —
@@ -145,24 +150,6 @@ pub(crate) struct DirExtract {
     pub(crate) prune_prefixes: Vec<CachePrune>,
 }
 
-/// p115: one cache-entry removal decided by the incremental serialize. The
-/// two flavors differ in scope, mirroring the full walk's map exactly:
-/// a dir the walk cannot bucket loses only its own key, while a dir with
-/// nothing left below it loses its whole (bucket-less) subtree.
-#[derive(Clone, Debug)]
-pub(crate) enum CachePrune {
-    /// Drop exactly this key: a non-serializable candidate dir (no live
-    /// Tree entry, no non-skipped children). Cached dirs BELOW it stay —
-    /// e.g. the orphan bucket /x/y under a bucket-less /x is exactly what
-    /// the full walk keeps.
-    Key(Vec<u8>),
-    /// Drop this key and its whole subtree prefix (K == P or K starts with
-    /// P + "/"): a vanished child dir with NO merged entries below — no
-    /// future full walk can bucket anything under it, so every cached key
-    /// in the prefix is dead.
-    Prefix(Vec<u8>),
-}
-
 /// p115: the incremental commit's extraction (the primary v2 serialize
 /// path) — see `WorkingTree::serialize_dirs_context`.
 pub(crate) struct SerializeDirsContext {
@@ -172,7 +159,7 @@ pub(crate) struct SerializeDirsContext {
     /// `note_serialize_failed`.
     pub(crate) dirty: BTreeSet<Vec<u8>>,
     /// Arc-clone of the reuse cache as of this extraction.
-    pub(crate) cache: Arc<BTreeMap<Vec<u8>, Hash>>,
+    pub(crate) cache: Arc<ReuseCache>,
 }
 
 /// The AGENTVFS_INCREMENTAL_COMMIT kill switch (opt-out while the p111
@@ -182,6 +169,61 @@ fn incremental_commit_disabled() -> bool {
     std::env::var_os("AGENTVFS_INCREMENTAL_COMMIT")
         .map(|v| v == "0" || v == "off" || v == "false")
         .unwrap_or(false)
+}
+
+fn children_index_disabled() -> bool {
+    // Default OFF: warm-commit savings did not outweigh the VM readdir cost.
+    // =1 opts into the per-directory indexes; the reuse-cache overlay stays on.
+    std::env::var_os("AGENTVFS_CHILDREN_INDEX")
+        .map(|v| v == "0" || v == "off" || v == "false")
+        .unwrap_or(true)
+}
+
+fn build_children_index(
+    map: &BTreeMap<Vec<u8>, Entry>,
+    dir: &[u8],
+) -> ChildrenIndex {
+    let prefix = child_prefix(dir);
+    let mut index = ChildrenIndex::default();
+    for (path, entry) in map
+        .range(prefix.clone()..)
+        .take_while(|(path, _)| path.starts_with(&prefix))
+    {
+        let (parent, name): (&[u8], &[u8]) = match path.iter().rposition(|&b| b == b'/') {
+            None => (b"/", path),
+            Some(0) => (b"/", path.get(1..).unwrap_or(&[])),
+            Some(i) => (
+                path.get(..i).unwrap_or(&[]),
+                path.get(i + 1..).unwrap_or(&[]),
+            ),
+        };
+        if !name.is_empty() && parent == dir {
+            index.insert(path, *entry);
+        }
+    }
+    index.ensure_dir(dir);
+    index
+}
+
+fn indexed_children_locked<'a>(
+    inner: &'a mut Inner,
+    dir: &[u8],
+) -> Vec<&'a crate::children_index::ChildRecord> {
+    if inner.base_index.get(dir).is_none() {
+        let index = match inner.base.as_deref() {
+            Some(base) => build_children_index(base, dir),
+            None => {
+                let mut index = ChildrenIndex::default();
+                index.ensure_dir(dir);
+                index
+            }
+        };
+        inner.base_index.extend(index);
+    }
+    if inner.delta_index.get(dir).is_none() {
+        inner.delta_index.extend(build_children_index(&inner.delta, dir));
+    }
+    inner.base_index.merged(dir, &inner.delta_index)
 }
 
 /// p115: the child-prefix of a dir vpath — `"/"` for the root (whose
@@ -231,7 +273,9 @@ impl WorkingTree {
             inner: Mutex::new(Inner {
                 base: None,
                 base_root: None,
+                base_index: ChildrenIndex::default(),
                 delta: BTreeMap::new(),
+                delta_index: ChildrenIndex::default(),
                 source_origin_paths: BTreeSet::new(),
                 base_authoritative: false,
                 dirty_dirs: BTreeSet::new(),
@@ -246,6 +290,22 @@ impl WorkingTree {
         if inner.last_dir_hashes.is_some() {
             inner.dirty_dirs.insert(parent_vpath(path));
         }
+    }
+
+    fn delta_insert_locked(inner: &mut Inner, path: Vec<u8>, entry: Entry) {
+        let parent = parent_vpath(&path);
+        if inner.delta_index.contains(&parent) {
+            inner.delta_index.insert(&path, entry);
+        }
+        inner.delta.insert(path, entry);
+    }
+
+    fn delta_remove_locked(inner: &mut Inner, path: &[u8]) {
+        let parent = parent_vpath(path);
+        if inner.delta_index.contains(&parent) {
+            inner.delta_index.remove(path);
+        }
+        inner.delta.remove(path);
     }
 
     fn lookup_raw_locked(inner: &Inner, path: &[u8]) -> Option<Entry> {
@@ -282,7 +342,7 @@ impl WorkingTree {
     /// Mirrors C++ `insert`: writes to the delta overlay.
     pub fn upsert(&self, path: &[u8], entry: Entry) {
         let mut inner = self.lock();
-        inner.delta.insert(path.to_vec(), entry);
+        Self::delta_insert_locked(&mut inner, path.to_vec(), entry);
         Self::mark_dirty_locked(&mut inner, path);
     }
 
@@ -293,7 +353,7 @@ impl WorkingTree {
     /// removes always tombstone, so the marker is redundant there).
     pub fn insert_source(&self, path: &[u8], entry: Entry) {
         let mut inner = self.lock();
-        inner.delta.insert(path.to_vec(), entry);
+        Self::delta_insert_locked(&mut inner, path.to_vec(), entry);
         if inner.base_authoritative {
             inner.source_origin_paths.insert(path.to_vec());
         }
@@ -318,12 +378,13 @@ impl WorkingTree {
                 .map(|e| e.kind != EntryKind::Deleted)
                 .unwrap_or(false);
             if !in_base && !inner.source_origin_paths.contains(path) {
-                inner.delta.remove(path);
+                Self::delta_remove_locked(inner, path);
                 Self::mark_dirty_locked(inner, path);
                 return;
             }
         }
-        inner.delta.insert(
+        Self::delta_insert_locked(
+            inner,
             path.to_vec(),
             Entry {
                 kind: EntryKind::Deleted,
@@ -349,7 +410,7 @@ impl WorkingTree {
             // Mirrors rename_dir.
             Self::remove_locked(inner, to);
         } else {
-            inner.delta.insert(to.to_vec(), entry);
+            Self::delta_insert_locked(inner, to.to_vec(), entry);
             Self::mark_dirty_locked(inner, to);
         }
     }
@@ -446,7 +507,7 @@ impl WorkingTree {
                 Self::remove_locked(&mut inner, &new_path);
             } else {
                 Self::mark_dirty_locked(&mut inner, &new_path);
-                inner.delta.insert(new_path, entry);
+                Self::delta_insert_locked(&mut inner, new_path, entry);
             }
         }
     }
@@ -551,7 +612,7 @@ impl WorkingTree {
     /// only mutations this serialize did not cover.
     pub(crate) fn note_serialized(&self, map: BTreeMap<Vec<u8>, Hash>) {
         let mut inner = self.lock();
-        inner.last_dir_hashes = Some(Arc::new(map));
+        inner.last_dir_hashes = Some(Arc::new(ReuseCache::new(map)));
     }
 
     /// p111: a failed serialize returns the swapped-out dirty set so no
@@ -631,7 +692,7 @@ impl WorkingTree {
         for dir in &wanted {
             let mut malformed_children: BTreeSet<Vec<u8>> = BTreeSet::new();
             let children = Self::children_of_locked_with_malformed(
-                &inner,
+                &mut inner,
                 dir,
                 &mut malformed_children,
             );
@@ -663,14 +724,8 @@ impl WorkingTree {
                     .map(|(n, _)| n.as_slice())
                     .collect();
                 let pfx = child_prefix(dir);
-                for (k, _) in cache.range(pfx.clone()..) {
-                    if !k.starts_with(&pfx) {
-                        break;
-                    }
+                for k in cache.direct_child_dirs(dir) {
                     let rest = &k[pfx.len()..];
-                    if rest.is_empty() || rest.contains(&b'/') {
-                        continue; // not a direct-child dir of `dir`
-                    }
                     if tree_children.contains(rest) || wanted.contains(k) {
                         continue; // still referenced, or handled by its own rule
                     }
@@ -702,22 +757,27 @@ impl WorkingTree {
         })
     }
 
-    /// p115: locked, allocating variant of the full walk's BUCKET step —
-    /// returns the DIRECT children of `dir` as (name, entry) pairs, merged
-    /// view (delta wins), tombstones and never-materialized entries
-    /// included, grandchildren iterated past. The caller holds the tree
-    /// lock across its whole extraction; this helper does NOT re-lock.
-    ///
-    /// "Direct child" here is the bucket step's rsplit semantics (split at
-    /// the LAST '/', parent half must equal `dir`, b"/" for top-level names
-    /// and for the slash-less defensive fallback), NOT the prefix-strip
-    /// test of `for_each_child_including_deleted`: on a malformed path like
-    /// b"//f0" the walk buckets it under the root as name b"f0", so the
-    /// incremental extraction must see it too or the two paths diverge (the
-    /// p111 harness grows exactly such paths). The subtree range-seek still
-    /// bounds the scan: every path whose rsplit-parent is `dir` starts with
-    /// `dir + "/"` (with b"/" covering the whole tree).
     fn children_of_locked_with_malformed(
+        inner: &mut Inner,
+        dir: &[u8],
+        malformed: &mut BTreeSet<Vec<u8>>,
+    ) -> Vec<(Vec<u8>, Entry)> {
+        if children_index_disabled() {
+            return Self::children_of_locked_with_malformed_legacy(inner, dir, malformed);
+        }
+        let records = indexed_children_locked(inner, dir);
+        let mut out = Vec::with_capacity(records.len());
+        for record in records {
+            if record.malformed {
+                malformed.insert(record.name.clone());
+            }
+            out.push((record.name.clone(), record.entry));
+        }
+        out
+    }
+
+    /// Legacy range-walk reference, retained for the A/B switch and parity tests.
+    fn children_of_locked_with_malformed_legacy(
         inner: &Inner,
         dir: &[u8],
         malformed: &mut BTreeSet<Vec<u8>>,
@@ -772,7 +832,7 @@ impl WorkingTree {
     /// below `dir` (prefix `dir + "/"`). Decides whether a vanished cache
     /// key is truly dead: entries remaining means the full walk still has
     /// buckets below `dir` and the cached subtree hashes must survive; none
-    /// means the walk's map drops the whole prefix. O(subtree) merged pass.
+    /// means the walk's map drops the whole prefix.
     fn has_entries_below_locked(inner: &Inner, dir: &[u8]) -> bool {
         let prefix = child_prefix(dir);
         let mut found = false;
@@ -799,56 +859,26 @@ impl WorkingTree {
         found
     }
 
-    /// p115: after a SUCCESSFUL incremental v2 serialize, fold this run's
-    /// results into the reuse cache — NOT a wholesale replacement (the full
-    /// walk's `note_serialized` rebuilds the map from every dir it saw; the
-    /// incremental run only re-encoded the candidates). New cache = old
-    /// cache + `delta` (the fresh hash of every encoded candidate dir),
-    /// minus the `prune` list: each `CachePrune::Key` drops its exact key,
-    /// each `CachePrune::Prefix` drops its key AND the whole subtree prefix
-    /// (K == P or K starts with P + "/"). Delta and prune never collide:
-    /// pruned keys are dirs this run did not encode.
-    ///
-    /// The one-time clone of the old map is O(#cached dirs) — the recorded
-    /// residual of this path (a persistent map was considered and rejected
-    /// for now). If the cache was invalidated meanwhile (set_base/fold
-    /// racing the serialize), the delta is dropped: installing
-    /// candidate-only hashes on top of no cache would lose every clean
-    /// dir's entry, and the next serialize safely takes the full walk.
+    /// Apply one successful incremental serialize to the cache snapshot
+    /// extracted with it. Only the small overlay is cloned; the complete
+    /// base is shared. The Arc identity is the epoch guard: a base swap or
+    /// rebirth after extraction drops the stale result instead of layering
+    /// it over an unrelated tree.
     pub(crate) fn note_serialized_incremental(
         &self,
+        expected: &Arc<ReuseCache>,
         delta: BTreeMap<Vec<u8>, Hash>,
         prune: Vec<CachePrune>,
     ) {
         let mut inner = self.lock();
-        let Some(old) = inner.last_dir_hashes.as_ref() else {
+        let Some(current) = inner.last_dir_hashes.as_ref() else {
             return;
         };
-        let mut map: BTreeMap<Vec<u8>, Hash> = (**old).clone();
-        for (k, v) in delta {
-            map.insert(k, v);
+        if !Arc::ptr_eq(expected, current) {
+            return;
         }
-        for p in prune {
-            match p {
-                CachePrune::Key(k) => {
-                    map.remove(&k);
-                }
-                CachePrune::Prefix(p0) => {
-                    map.remove(&p0);
-                    let mut pfx = p0;
-                    pfx.push(b'/');
-                    let dead: Vec<Vec<u8>> = map
-                        .range(pfx.clone()..)
-                        .take_while(|(k, _)| k.starts_with(&pfx))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in dead {
-                        map.remove(&k);
-                    }
-                }
-            }
-        }
-        inner.last_dir_hashes = Some(Arc::new(map));
+        let next = expected.apply(delta, prune);
+        inner.last_dir_hashes = Some(Arc::new(next));
     }
 
     /// p115 tests: the reuse cache's key set — the prune tests' window into
@@ -860,7 +890,7 @@ impl WorkingTree {
         inner
             .last_dir_hashes
             .as_ref()
-            .map(|m| m.keys().cloned().collect())
+            .map(|cache| cache.materialize().into_keys().collect())
             .unwrap_or_default()
     }
 
@@ -870,7 +900,7 @@ impl WorkingTree {
     #[cfg(test)]
     pub(crate) fn reuse_cache_map(&self) -> Option<BTreeMap<Vec<u8>, Hash>> {
         let inner = self.lock();
-        inner.last_dir_hashes.as_deref().cloned()
+        inner.last_dir_hashes.as_ref().map(|cache| cache.materialize())
     }
 
     /// Direct-children variant of `for_each_including_deleted` (Phase 7.5):
@@ -889,7 +919,15 @@ impl WorkingTree {
             p.push(b'/');
             p
         };
-        let inner = self.lock();
+        let mut inner = self.lock();
+        if !children_index_disabled() {
+            for record in indexed_children_locked(&mut inner, dir) {
+                if !record.malformed {
+                    f(&record.raw, &record.entry);
+                }
+            }
+            return;
+        }
         let bstart = prefix.clone();
         let dstart = prefix.clone();
         let pb = prefix.clone();
@@ -988,7 +1026,7 @@ impl WorkingTree {
         dir_hashes: Option<BTreeMap<Vec<u8>, Hash>>,
     ) {
         let mut inner = self.lock();
-        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(Arc::new));
+        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(|map| Arc::new(ReuseCache::new(map))));
     }
 
     /// The locked counterpart: `build` produces the (entries, dir_hashes)
@@ -1002,7 +1040,7 @@ impl WorkingTree {
     ) -> std::result::Result<(), E> {
         let mut inner = self.lock();
         let (map, dir_hashes) = build()?;
-        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(Arc::new));
+        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(|map| Arc::new(ReuseCache::new(map))));
         Ok(())
     }
 
@@ -1020,11 +1058,13 @@ impl WorkingTree {
         inner: &mut Inner,
         root: Option<Hash>,
         map: BTreeMap<Vec<u8>, Entry>,
-        reuse: Option<Arc<BTreeMap<Vec<u8>, Hash>>>,
+        reuse: Option<Arc<ReuseCache>>,
     ) {
+        inner.base_index = ChildrenIndex::default();
         inner.base = Some(Arc::new(map));
         inner.base_root = root;
         inner.delta.clear();
+        inner.delta_index.clear();
         inner.source_origin_paths.clear();
         inner.base_authoritative = true;
         // p111: the base swap invalidates the incremental commit's reuse.
@@ -1068,25 +1108,16 @@ impl WorkingTree {
             None => false,
             Some(b) => !b.is_empty(),
         };
-        if !needs_merge {
-            // Empty (or absent) base: move delta wholesale into a fresh base.
-            let delta = std::mem::take(&mut inner.delta);
-            inner.base = Some(Arc::new(delta));
+        let map = if !needs_merge {
+            std::mem::take(&mut inner.delta)
         } else {
             let mut merged = (**inner.base.as_ref().unwrap()).clone();
             for (k, v) in inner.delta.iter() {
                 merged.insert(k.clone(), *v);
             }
-            inner.base = Some(Arc::new(merged));
-            inner.delta.clear();
-        }
-        inner.source_origin_paths.clear();
-        inner.base_authoritative = true;
-        // p111: fold republishes the base — no reuse across it.
-        inner.last_dir_hashes = None;
-        inner.dirty_dirs.clear();
-        // The folded base is delta-born, not a rebuild product: no root.
-        inner.base_root = None;
+            merged
+        };
+        Self::publish_base_with_reuse_locked(&mut inner, None, map, None);
     }
 
     /// A source walk makes base misses unsafe until the walk completes and
@@ -1137,7 +1168,9 @@ impl Clone for WorkingTree {
             inner: Mutex::new(Inner {
                 base: inner.base.clone(),
                 base_root: inner.base_root,
+                base_index: inner.base_index.clone(),
                 delta: inner.delta.clone(),
+                delta_index: inner.delta_index.clone(),
                 source_origin_paths: inner.source_origin_paths.clone(),
                 base_authoritative: inner.base_authoritative,
                 dirty_dirs: inner.dirty_dirs.clone(),
@@ -1181,7 +1214,8 @@ where
         })?;
 
     let Some(target) = resolve_group(&entry)? else {
-        inner.delta.insert(
+        WorkingTree::delta_insert_locked(
+            &mut inner,
             path.to_vec(),
             Entry {
                 hash: new_hash,
@@ -1203,7 +1237,8 @@ where
     }
 
     for (member_path, member_entry) in &members {
-        inner.delta.insert(
+        WorkingTree::delta_insert_locked(
+            &mut inner,
             member_path.clone(),
             Entry {
                 hash: new_hash,
@@ -1524,6 +1559,79 @@ mod tests {
             Some(EntryKind::Deleted)
         );
         assert!(wt.lookup(b"/source").is_some());
+    }
+
+    fn assert_children_index_parity(wt: &WorkingTree) {
+        let mut inner = wt.lock();
+        for dir in [b"/".as_slice(), b"/a", b"//a", b"/a/b", b"/new", b"bare"] {
+            let mut expected_malformed = BTreeSet::new();
+            let expected = WorkingTree::children_of_locked_with_malformed_legacy(
+                &inner,
+                dir,
+                &mut expected_malformed,
+            );
+            let records = indexed_children_locked(&mut inner, dir);
+            let mut actual_malformed = BTreeSet::new();
+            let actual: Vec<(Vec<u8>, Entry)> = records
+                .into_iter()
+                .map(|record| {
+                    if record.malformed {
+                        actual_malformed.insert(record.name.clone());
+                    }
+                    (record.name.clone(), record.entry)
+                })
+                .collect();
+            assert_eq!(actual, expected, "children mismatch at {dir:?}");
+            assert_eq!(actual_malformed, expected_malformed, "malformed mismatch at {dir:?}");
+        }
+    }
+
+    #[test]
+    fn children_index_matches_legacy_on_mixed_malformed_paths() {
+        let wt = WorkingTree::new();
+        let mut base = BTreeMap::new();
+        for path in [
+            b"/a".as_slice(),
+            b"/a/b",
+            b"/a/b/c",
+            b"//a",
+            b"//a/b",
+            b"/z",
+            b"bare",
+            b"/trail/",
+        ] {
+            base.insert(path.to_vec(), tree_entry());
+        }
+        wt.set_base(base);
+        wt.upsert(b"//a", tree_entry());
+        wt.upsert(b"/new", blob_entry());
+        wt.remove(b"/a/b/c");
+        assert_children_index_parity(&wt);
+        wt.rename_dir(b"/a", b"/");
+        assert_children_index_parity(&wt);
+        wt.fold_into_base();
+        assert_children_index_parity(&wt);
+    }
+
+    #[test]
+    fn stale_reuse_epoch_drops_incremental_result() {
+        let wt = WorkingTree::new();
+        wt.set_base([(b"/a".to_vec(), tree_entry())].into_iter().collect());
+        wt.note_serialized([(b"/".to_vec(), ZERO_HASH)].into_iter().collect());
+        wt.upsert(b"/a/b", tree_entry());
+        let ctx = wt.serialize_dirs_context().expect("reuse context");
+        wt.set_base([(b"/new".to_vec(), tree_entry())].into_iter().collect());
+        wt.note_serialized([(b"/new".to_vec(), ZERO_HASH)].into_iter().collect());
+        wt.note_serialized_incremental(
+            &ctx.cache,
+            [(b"/stale".to_vec(), ZERO_HASH)].into_iter().collect(),
+            Vec::new(),
+        );
+        assert_eq!(
+            wt.reuse_cache_keys(),
+            vec![b"/new".to_vec()],
+            "an extraction from the old base must not mutate the new epoch"
+        );
     }
 
     #[test]
@@ -1888,7 +1996,6 @@ mod link_tests {
         let (_d, s) = tmp();
         let content = object_hash(b"blob", b"shared");
         let new_content = object_hash(b"blob", b"edited");
-        let members = [b"/a".to_vec(), b"/b".to_vec()];
         let gid = Hash([7; 32]);
         let attrs_a = crate::attrs::write_attrs_block(
             &s,
@@ -1940,7 +2047,6 @@ mod link_tests {
     fn hardlink_rename_is_noop_but_identical_files_are_not_conflated() {
         let (_d, s) = tmp();
         let content = object_hash(b"blob", b"same bytes");
-        let members = [b"/a".to_vec(), b"/b".to_vec()];
         let gid = Hash([7; 32]);
         let attrs_a = crate::attrs::write_attrs_block(
             &s,

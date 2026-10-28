@@ -1,5 +1,10 @@
 use std::collections::HashMap;
 use std::io::{Error, Result};
+// === AGENTVFS LOCAL CHANGE BEGIN: Unix API socket permissions ===
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+// === AGENTVFS LOCAL CHANGE END ===
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -299,6 +304,35 @@ fn handle_http_request(
     response
 }
 
+// === AGENTVFS LOCAL CHANGE BEGIN: Unix API socket permissions ===
+fn bind_private_http_server(path: &Path) -> Result<HttpServer> {
+    static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let staging = parent.join(format!(
+        ".agentvfs-api-{}-{}",
+        std::process::id(),
+        NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let staged_socket = staging.join("sock");
+    let result = (|| {
+        let server = HttpServer::new(&staged_socket).map_err(|e| {
+            if let ServerError::IOError(e) = e {
+                e
+            } else {
+                Error::other(format!("{:?}", e))
+            }
+        })?;
+        fs::set_permissions(&staged_socket, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&staged_socket, path)?;
+        Ok(server)
+    })();
+    let _ = fs::remove_file(&staged_socket);
+    let _ = fs::remove_dir(&staging);
+    result
+}
+// === AGENTVFS LOCAL CHANGE END ===
 /// Start a HTTP server to serve API requests.
 ///
 /// Start a HTTP server parsing http requests and send to nydus API server a concrete
@@ -316,13 +350,9 @@ pub fn start_http_thread(
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), EXIT_TOKEN)?);
     let waker2 = waker.clone();
-    let mut server = HttpServer::new(socket_path).map_err(|e| {
-        if let ServerError::IOError(e) = e {
-            e
-        } else {
-            Error::other(format!("{:?}", e))
-        }
-    })?;
+    // === AGENTVFS LOCAL CHANGE BEGIN: Unix API socket permissions ===
+    let mut server = bind_private_http_server(&socket_path)?;
+    // === AGENTVFS LOCAL CHANGE END ===
     poll.registry().register(
         &mut SourceFd(&server.epoll().as_raw_fd()),
         REQUEST_TOKEN,
@@ -481,18 +511,55 @@ mod tests {
 
     #[test]
     fn test_start_http_thread() {
+        // === AGENTVFS LOCAL CHANGE BEGIN: Unix API socket permissions ===
+        use std::os::unix::fs::PermissionsExt;
+
         let tmpdir = TempFile::new().unwrap();
         let path = tmpdir.as_path().to_str().unwrap();
         let (to_api, from_route) = channel();
         let (_to_route, from_api) = channel();
         let (thread, waker) = start_http_thread(path, to_api, from_api).unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
         waker.wake().unwrap();
 
         let msg = from_route.recv().unwrap();
         assert!(msg.is_none());
         let _ = thread.join().unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+        // === AGENTVFS LOCAL CHANGE END ===
     }
 
+    // === AGENTVFS LOCAL CHANGE BEGIN: Unix API socket permissions ===
+    #[test]
+    fn test_private_http_server_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        use vmm_sys_util::tempdir::TempDir;
+
+        let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.as_path().join("api.sock");
+        let server = bind_private_http_server(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(server);
+        let staging_left = || {
+            std::fs::read_dir(tmpdir.as_path()).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".agentvfs-api-")
+            })
+        };
+        assert!(!staging_left());
+
+        let occupied = tmpdir.as_path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(bind_private_http_server(&occupied).is_err());
+        assert!(!staging_left());
+    }
+    // === AGENTVFS LOCAL CHANGE END ===
     #[test]
     fn test_translate_status_code() {
         use crate::{ApiError, DaemonErrorKind, MetricsError, MetricsErrorKind};

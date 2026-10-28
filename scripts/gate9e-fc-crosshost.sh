@@ -50,7 +50,7 @@
 #            intact): c4's first fetch-on-miss dies loud on verification;
 #            no VERIFY_OK; VMM alive.
 #   Regression block: scripts/gate9d-fc-memcow.sh (43/43),
-#     scripts/gate9c-firecracker.sh (44/44), cargo test -p agentvfs (744),
+#     scripts/gate9c-firecracker.sh (44/44), cargo test -p agentvfs (750),
 #     clippy --workspace --locked -- -D warnings, Firecracker vmm unit
 #     tests (fs / vhost_user / transport / persist scopes).
 #
@@ -1212,16 +1212,16 @@ else
   bad r2_gate9c "(see $OUT/r2-gate9c.log: $(grep '^GATE9C_FAIL' "$OUT/r2-gate9c.log" | head -3 | tr '\n' '|')"
 fi
 
-log "regression r3: cargo test -p agentvfs (744)"
+log "regression r3: cargo test -p agentvfs (750)"
 r3_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r3-cargo-test.log" 2>&1; then
   r3_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r3-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r3_total:-0} = 744 ]]; then
+if [[ ${r3_total:-0} = 750 ]]; then
   ok r3_cargo_test "($r3_total tests passed across all targets)"
 else
-  bad r3_cargo_test "(got ${r3_total:-0} passed, want 744 — see $OUT/r3-cargo-test.log)"
+  bad r3_cargo_test "(got ${r3_total:-0} passed, want 750 — see $OUT/r3-cargo-test.log)"
 fi
 
 log "regression r4: cargo clippy --workspace --locked -- -D warnings"

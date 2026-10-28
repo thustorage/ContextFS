@@ -680,7 +680,8 @@ fn manifest_v1_bodies_remain_readable() {
 // ---------------------------------------------------------------------------
 
 use agentvfs::memsnap::{
-    export_artifact, fetch_snapshot, CurlSource, RangeSource, CHUNK_RECORD_LEN,
+    export_artifact, fetch_prefix, fetch_snapshot, ChunkArea, CurlSource, FETCH_RECORD_WIRE_MAX,
+    RangeSource, CHUNK_RECORD_LEN,
 };
 use std::cell::Cell;
 use std::os::unix::fs::FileExt;
@@ -889,6 +890,163 @@ fn fetch_missing_artifact_is_loud() {
     assert!(fetch_snapshot(&bogus, &artifact_name(&bogus), &src, &mut mem).is_err());
 }
 
+// -- remote-input bounds: forged record headers, checked range arithmetic ----
+
+/// A RangeSource that records every requested (offset, len) and refuses to
+/// serve anything larger than `max_len` — the stand-in for "no giant GET may
+/// ever be attempted": the real HTTP path enforces the same rule with curl's
+/// --max-filesize, but the fetch logic under test must never even ask.
+struct BoundedSource {
+    root: PathBuf,
+    max_len: u64,
+    requested: std::cell::RefCell<Vec<(u64, u64)>>,
+}
+
+impl RangeSource for BoundedSource {
+    fn get_all(&self, _path: &str) -> agentvfs::Result<Vec<u8>> {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "get_all: unused").into())
+    }
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> agentvfs::Result<Vec<u8>> {
+        self.requested.borrow_mut().push((offset, len));
+        if len > self.max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("bounded source refusing a {len}-byte range GET"),
+            )
+            .into());
+        }
+        let f = std::fs::File::open(self.root.join(path))?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+}
+
+/// The artifact's mman record header (the first 8 bytes) claims the biggest
+/// payload the u32 length field allows: the fetch prefix must refuse it on
+/// the 8-byte probe alone — no huge GET issued, no huge buffer requested.
+#[test]
+fn fetch_prefix_rejects_a_forged_huge_mman_length_after_the_probe() {
+    let (origin, m1, _m2) = origin_store();
+    let path = origin.path().join(artifact_name(&m1));
+    let mut bytes = std::fs::read(&path).expect("artifact");
+    bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&path, &bytes).expect("patch artifact");
+    let art_len = bytes.len() as u64;
+
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = BoundedSource {
+        root: origin.path().to_path_buf(),
+        max_len: 1 << 20,
+        requested: std::cell::RefCell::new(Vec::new()),
+    };
+    let err = match fetch_prefix(&m1, &artifact_name(&m1), &src, &mut mem) {
+        Ok(_) => panic!("a forged mman length must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        src.requested.borrow().iter().all(|&(_, l)| l <= art_len),
+        "a forged header must not drive a huge GET: requested {:?}",
+        src.requested.borrow()
+    );
+    assert!(
+        format!("{err}").contains("wire cap"),
+        "the refusal must be the fetch prefix's wire cap, not a downstream fetch error: {err}"
+    );
+}
+
+/// Same forgery one record later: the mman record stays intact (it must
+/// verify against the manifest) and the mtail header that follows it claims
+/// a u32-max length — refused on its 8-byte header probe.
+#[test]
+fn fetch_prefix_rejects_a_forged_huge_mtail_length_after_the_probe() {
+    let (origin, m1, _m2) = origin_store();
+    let path = origin.path().join(artifact_name(&m1));
+    let mut bytes = std::fs::read(&path).expect("artifact");
+    let mman_len = 16 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    bytes[mman_len + 4..mman_len + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&path, &bytes).expect("patch artifact");
+    let art_len = bytes.len() as u64;
+
+    let target = target_store();
+    let mut mem = MemStore::open(target.path()).expect("target open");
+    let src = BoundedSource {
+        root: origin.path().to_path_buf(),
+        max_len: 1 << 20,
+        requested: std::cell::RefCell::new(Vec::new()),
+    };
+    let err = match fetch_prefix(&m1, &artifact_name(&m1), &src, &mut mem) {
+        Ok(_) => panic!("a forged mtail length must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        src.requested.borrow().iter().all(|&(_, l)| l <= art_len),
+        "a forged header must not drive a huge GET: requested {:?}",
+        src.requested.borrow()
+    );
+    assert!(
+        format!("{err}").contains("wire cap"),
+        "the refusal must be the fetch prefix's wire cap, not a downstream fetch error: {err}"
+    );
+}
+
+/// CurlSource's inclusive byte range must be checked BEFORE curl is spawned:
+/// a zero length has no end byte and `off + len - 1` must not wrap. (Both
+/// error before any I/O — the dead port is never contacted.)
+#[test]
+fn curl_source_range_arithmetic_is_checked() {
+    let src = CurlSource {
+        base: "http://127.0.0.1:9".into(),
+        proxy: None,
+    };
+    let e = src
+        .get_range("f", 0, 0)
+        .expect_err("zero-length range has no inclusive end byte");
+    assert!(format!("{e}").contains("zero-length"), "got: {e}");
+    let e = src
+        .get_range("f", u64::MAX, 2)
+        .expect_err("off + len - 1 must not wrap");
+    assert!(format!("{e}").contains("overflow"), "got: {e}");
+}
+
+/// ChunkArea's remote-input constructor checks BOTH overflow shapes: the
+/// lens prefix sum, and base + total (a wrapping base would land record
+/// offsets anywhere, likely INSIDE the artifact). The legal shapes are
+/// unchanged.
+#[test]
+fn chunk_area_try_new_rejects_prefix_sum_and_base_overflow() {
+    // lens prefix-sum overflow.
+    let e = ChunkArea::try_new(0, vec![u64::MAX, 1]).expect_err("sum overflow");
+    assert!(format!("{e}").contains("prefix sum"), "got: {e}");
+    // base + total overflow: the sums fit, the base pushes the offsets out.
+    let e = ChunkArea::try_new(u64::MAX - 1, vec![1, 1]).expect_err("base + sum overflow");
+    assert!(
+        format!("{e}").contains("base + record lengths"),
+        "base + sum must be checked too, not just the lens sum: {e}"
+    );
+    // The legal shapes: offsets, lens and runs exactly as before.
+    let a = ChunkArea::try_new(10, vec![3, 5]).expect("legal area");
+    assert_eq!(a.offset(0), 10);
+    assert_eq!(a.offset(1), 13);
+    assert_eq!(a.record_len(1), 5);
+    assert_eq!(a.run(0, 2), (10, 8));
+    // The largest legal area: base + sum lands exactly at u64::MAX.
+    let a = ChunkArea::try_new(u64::MAX - 2, vec![1, 1]).expect("legal at the u64 edge");
+    assert_eq!(a.offset(2), u64::MAX);
+}
+
+/// The cap is policy, not a magic number: it must stay above the legal
+/// Firecracker mtail scale (the vendored fork's 256_000_000-byte snapshot
+/// deserialization limit + 8 B le64 length prefix + 16 B record framing).
+#[test]
+fn fetch_record_wire_cap_clears_the_firecracker_bound() {
+    assert!(
+        FETCH_RECORD_WIRE_MAX >= 256_000_000 + 24,
+        "the wire cap must keep legal Firecracker-scale mtail records fetchable, got {FETCH_RECORD_WIRE_MAX}"
+    );
+}
+
 // -- the HTTP path: range-server.py origin + CurlSource -----------------------
 
 struct HttpOrigin {
@@ -955,6 +1113,50 @@ fn fetch_over_http_range_server_cold_and_warm() {
     assert_eq!(stats.records_fetched, 2); // mman2 + B7 chunk
     assert_eq!(stats.already_present, 3); // A9, C4, tail
     assert!(stats.bytes_fetched < 20_000);
+}
+
+#[test]
+fn curl_source_rejects_an_origin_that_ignores_range() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept curl");
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).expect("read request");
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n")
+            .expect("response headers");
+        stream.write_all(&[0xA5; 128]).expect("response body");
+        String::from_utf8(request).expect("HTTP request text")
+    });
+    let src = CurlSource {
+        base: format!("http://{addr}"),
+        proxy: None,
+    };
+    let err = src
+        .get_range("artifact", 7, 16)
+        .expect_err("a 128-byte full response must not satisfy a 16-byte Range");
+    assert!(
+        format!("{err}").contains("status: 63"),
+        "curl must reject at the --max-filesize transport bound, not after the full body arrives: {err}"
+    );
+    let request = server.join().expect("origin thread");
+    assert!(
+        request.contains("Range: bytes=7-22"),
+        "the request used the checked inclusive range: {request:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

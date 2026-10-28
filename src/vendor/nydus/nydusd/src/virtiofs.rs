@@ -471,7 +471,10 @@ fn maybe_restore_dax_mappings(
 // queue; `process_queue`'s intercept parks them here (no handle_message,
 // no add_used — the reply is owed later) and completes one when a batch
 // arrives (first consumer: the AgentVfs swap paths, via the NotifySink
-// adapter the backend installs into the mounted AgentVfs).
+// adapter the backend installs into the mounted AgentVfs). The pool is
+// bounded: NOTIFY_PARKED_CAP mirrors the guest's 4-deep post pool, and a
+// LISTEN past the cap is completed on the spot with -EMFILE instead of
+// parking (a malicious guest must not strand unbounded chains here).
 //
 // Locking: `inner` (parked + pending) is short-held and NEVER held across
 // the vring guard; the vring-0 guard is taken only inside the completion
@@ -482,6 +485,21 @@ fn maybe_restore_dax_mappings(
 // while taking the vring guard, so the order cannot invert against the
 // worker's (guard → inner) order.
 const NOTIFY_PENDING_CAP: usize = 64;
+
+/// The parked-LISTEN pool cap. The patched guest pre-posts a pool of
+/// `FUSE_AGENTVFS_NOTIFY_POOL` = 4 LISTENs and re-posts one only after
+/// its completion (`fuse_agentvfs_notify_done`), so an honest guest never
+/// has more than 4 in flight — the daemon enforces the same bound
+/// host-side, because the guest alone controls how many chains it posts
+/// and an unbounded `push_back` would let a malicious guest strand
+/// unbounded host memory in parked chains. A LISTEN arriving at the cap
+/// (`park`) is completed IMMEDIATELY with a deterministic -EMFILE
+/// header-only error reply — never parked, no apply-ack debt, no state
+/// pollution — and the guest's done path resolves any error completion
+/// as free-and-never-repost, so a flood retires itself. The quiesce and
+/// teardown drains are untouched by the cap: they resolve parked listens
+/// without ever admitting new ones.
+const NOTIFY_PARKED_CAP: usize = 4;
 
 /// p124 wire-debug gate (`AGENTVFS_P124DEBUG=1`): tagged logs at the
 /// channel enqueue/delivery points, mirroring the agentvfs-side
@@ -510,10 +528,26 @@ struct ParkedListen {
     chain: Option<DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>>,
 }
 
-/// The channel state: parked listens (bounded by the guest's pool, 4) and
-/// event batches that arrived with nothing parked (mount ramp, repost
-/// lag), capped at [`NOTIFY_PENDING_CAP`] — overflow coalesces to ONE
-/// INVALIDATE_ALL batch, the spec §3 honesty escape.
+/// What the receive path (`park`) did with one LISTEN. `Rejected` carries
+/// the deterministic errno the guest is told (the wire value, negative)
+/// and the exact framed reply bytes — the real path writes them into the
+/// chain before returning the descriptor; tests assert them.
+#[derive(Debug)]
+enum ListenPark {
+    /// Parked; the reply is owed later (batch arrival or teardown).
+    Parked,
+    /// The parked pool was full: the LISTEN was never parked, its
+    /// descriptor was completed immediately with the header-only error
+    /// reply, and no apply-ack state was touched.
+    Rejected { errno: i32, reply: Vec<u8> },
+}
+
+/// The channel state: parked listens — bounded by [`NOTIFY_PARKED_CAP`]
+/// (4, the guest's own pool; a LISTEN past the cap is completed
+/// immediately with -EMFILE, never parked) — and event batches that
+/// arrived with nothing parked (mount ramp, repost lag), capped at
+/// [`NOTIFY_PENDING_CAP`] — overflow coalesces to ONE INVALIDATE_ALL
+/// batch, the spec §3 honesty escape.
 #[derive(Default)]
 struct NotifyInner {
     parked: VecDeque<ParkedListen>,
@@ -668,8 +702,10 @@ struct NotifyChannel {
     vring0: std::sync::OnceLock<VringMutex<AgentVfsGuestMem>>,
     /// One completion driver at a time: the push path `try_lock`s it and
     /// leaves the batch pending on contention (a later push, park, or
-    /// teardown drains it — the guest keeps ≤4 listens parked and reposts
-    /// on completion, so nothing waits forever).
+    /// teardown drains it — the guest keeps ≤ [`NOTIFY_PARKED_CAP`] listens
+    /// parked (enforced host-side; a past-cap LISTEN is completed with
+    /// -EMFILE, not parked) and reposts on completion, so nothing waits
+    /// forever).
     gate: Mutex<()>,
     /// Set across the device-state transfer's quiesce window: pushes keep
     /// queueing but do not complete (the transfer owns every vring guard;
@@ -693,36 +729,82 @@ impl NotifyChannel {
     /// — listens only arrive on the hiprio queue). A pending batch that
     /// was waiting for a parked listen drains immediately: the guest is
     /// always owed its invalidations at the first opportunity.
+    ///
+    /// The admission check and the `push_back` are one `inner` section —
+    /// the pool can only ever be observed-and-mutated atomically (and the
+    /// only park caller holds queue 0's guard, which every completion
+    /// also takes). A LISTEN at [`NOTIFY_PARKED_CAP`] is rejected: its
+    /// descriptor is completed on the spot with a deterministic -EMFILE
+    /// header-only reply (never a silent drop), no live/ack/parked state
+    /// is touched, and any owed pending batch still drains.
     fn park(
         &self,
         core: ListenCore,
-        chain: DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>,
+        chain: Option<DescriptorChain<GuestMemoryLoadGuard<AgentVfsMmap>>>,
         vring0: &VringMutex<AgentVfsGuestMem>,
         vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
-    ) {
+    ) -> ListenPark {
         let _ = self.vring0.set(vring0.clone());
-        // p120 channel-liveness flag: the first parked listen (and every
-        // one after — idempotent) is the TTL lift's arming edge on the
-        // AgentVfs side.
-        self.live.store(true, Ordering::Release);
         let had_pending = {
             let mut inner = self.inner.lock().unwrap();
+            // The parked-pool cap (host-side mirror of the guest's
+            // 4-deep pool): a LISTEN past it is completed immediately,
+            // deterministically, and never parked.
+            if inner.parked.len() >= NOTIFY_PARKED_CAP {
+                let had_pending = !inner.pending.is_empty();
+                drop(inner);
+                let errno = -libc::EMFILE;
+                let reply = agentvfs::notify::encode_error(core.unique, errno);
+                // Complete the rejected descriptor — write + used-ring
+                // return, the exact completion every reply rides. With no
+                // chain (fake-sink tests) nothing is written; the reply
+                // bytes ride home on the return value.
+                if let Some(chain) = chain {
+                    complete_reply(
+                        &ParkedListen {
+                            core,
+                            chain: Some(chain),
+                        },
+                        &reply,
+                        vring_state,
+                    );
+                }
+                // The channel's delivery duty is not the reject's to
+                // wedge: a batch owed since before this LISTEN still
+                // drains (same `had_pending` shape the park path uses).
+                if had_pending {
+                    self.complete_with_guard(vring_state);
+                }
+                debug!(
+                    "agentvfs: notify: parked-pool full (cap {NOTIFY_PARKED_CAP}) — LISTEN unique={} rejected with {errno}",
+                    core.unique
+                );
+                return ListenPark::Rejected { errno, reply };
+            }
             inner.parked.push_back(ParkedListen {
                 core,
-                chain: Some(chain),
+                chain,
             });
             !inner.pending.is_empty()
         };
+        // p120 channel-liveness flag: the first parked listen (and every
+        // one after — idempotent) is the TTL lift's arming edge on the
+        // AgentVfs side. A REJECTED listen is not a parked one — arming
+        // stays a park-only effect (at the cap the flag is already true
+        // from the pool that filled it).
+        self.live.store(true, Ordering::Release);
         agentvfs::census::stage_gauge(agentvfs::census::Stage::NotifyParked, 0);
         // p124-ack: a parked listen here is a RE-POST — the guest applied
         // the batch the completed cookie carried (fuse_agentvfs_notify_
         // done: apply, then repost). Retire one delivered batch and wake
         // the swap path's apply-ack waiter. The INITIAL pool posts never
-        // had a delivery, so the saturating floor matters.
+        // had a delivery, so the saturating floor matters. A rejected
+        // LISTEN is no such proof — it is skipped with everything else.
         self.ack.ack_one(&self.inner);
         if had_pending {
             self.complete_with_guard(vring_state);
         }
+        ListenPark::Parked
     }
 
     /// p124-ack: block until every batch delivered to the guest has been
@@ -836,6 +918,16 @@ impl NotifyChannel {
             let NotifyInner { parked, pending } = &mut *inner;
             plan_completions(parked, pending)
         };
+        // p124-ack: every pair here is a BATCH delivered to the guest —
+        // owed until its re-post parks again. Counted here, not in
+        // `write_pairs`: the teardown/quiesce drains write through
+        // `write_pairs` too, and their replies are error resolutions the
+        // guest frees and never re-posts — counting those would rebuild
+        // the debt `ApplyAck::drain` just zeroed and strand every later
+        // apply-ack wait until the next teardown.
+        if !pairs.is_empty() {
+            self.ack.delivered(pairs.len());
+        }
         self.write_pairs(pairs, vring_state);
     }
 
@@ -878,44 +970,55 @@ impl NotifyChannel {
     /// descriptors, mirroring `process_queue`'s tail exactly (including
     /// the EVENT_IDX notification dance). A chain whose `Writer` cannot
     /// be built is a broken guest descriptor: log, still release the
-    /// slot (a wedged queue is the one unacceptable outcome).
+    /// slot (a wedged queue is the one unacceptable outcome). Ack
+    /// accounting is the caller's: batch deliveries count toward the
+    /// apply-ack debt ([`Self::complete_with_guard`]); teardown-shaped
+    /// error resolutions do not.
     fn write_pairs(
         &self,
         pairs: Vec<(ParkedListen, Vec<u8>)>,
         vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
     ) {
-        if !pairs.is_empty() {
-            // p124-ack: every written reply is a batch the guest has not
-            // applied yet — owed until its re-post parks again.
-            self.ack.delivered(pairs.len());
-        }
-        for (parked, bytes) in pairs {
-            if let Some(chain) = parked.chain.as_ref() {
-                let mem = chain.memory();
-                let built = VirtioFsWriter::new(mem, chain.clone()).map(Writer::from);
-                match built {
-                    Ok(mut writer) => {
-                        // Writer here is the transport `Writer` enum —
-                        // the exact type `handle_message` replies
-                        // through; a plain `write_all` lands the whole
-                        // framed reply (the virtio Writer is unbuffered).
-                        let write: std::io::Result<()> =
-                            std::io::Write::write_all(&mut writer, &bytes);
-                        if let Err(e) = write {
-                            warn!("agentvfs: notify: reply write failed: {e}");
-                        }
-                    }
-                    Err(e) => {
-                        warn!("agentvfs: notify: reply writer build failed: {e}");
-                    }
-                }
-            }
-            if vring_state.add_used(parked.core.head_index, 0).is_err() {
-                warn!("Couldn't return used descriptors to the ring");
-            }
-            vring_state.signal_used_queue().unwrap();
+        for (parked, bytes) in &pairs {
+            complete_reply(parked, bytes, vring_state);
         }
     }
+}
+
+/// The one-listen reply completion: write `bytes` into the parked chain —
+/// byte-identical framing to any ordinary reply, same Writer type
+/// `handle_message` replies through (the virtio Writer is unbuffered, one
+/// `write_all` lands the whole framed reply) — then return the descriptor:
+/// `add_used` + `signal_used_queue`, the same two calls the loop itself
+/// makes. A chain whose `Writer` cannot be built is a broken guest
+/// descriptor: log, still release the slot (a wedged queue is the one
+/// unacceptable outcome). No chain (fake-sink unit tests): nothing is
+/// written; the used-ring return degrades to the tolerated no-queue
+/// error.
+fn complete_reply(
+    parked: &ParkedListen,
+    bytes: &[u8],
+    vring_state: &mut std::sync::MutexGuard<'_, VringState<AgentVfsGuestMem>>,
+) {
+    if let Some(chain) = parked.chain.as_ref() {
+        let mem = chain.memory();
+        let built = VirtioFsWriter::new(mem, chain.clone()).map(Writer::from);
+        match built {
+            Ok(mut writer) => {
+                let write: std::io::Result<()> = std::io::Write::write_all(&mut writer, bytes);
+                if let Err(e) = write {
+                    warn!("agentvfs: notify: reply write failed: {e}");
+                }
+            }
+            Err(e) => {
+                warn!("agentvfs: notify: reply writer build failed: {e}");
+            }
+        }
+    }
+    if vring_state.add_used(parked.core.head_index, 0).is_err() {
+        warn!("Couldn't return used descriptors to the ring");
+    }
+    vring_state.signal_used_queue().unwrap();
 }
 
 /// The sink endpoint installed into the mounted AgentVfs: turns the swap
@@ -1224,8 +1327,10 @@ impl VhostUserFsBackend {
                             // here per queue), so it is also a teardown
                             // drain — the AgentVfs's TTL lift drops with
                             // the channel, same as `teardown()`'s own
-                            // clear.
+                            // clear. The apply-ack debt closes here too:
+                            // these error resolutions are freed, never reposted.
                             self.notify.live.store(false, Ordering::Release);
+                            self.notify.ack.drain(&self.notify.inner);
                             let mut inner = self.notify.inner.lock().unwrap();
                             inner.parked.push_back(ParkedListen {
                                 core,
@@ -1237,9 +1342,18 @@ impl VhostUserFsBackend {
                         } else {
                             // The stashed queue-0 vring: completions take
                             // its guard (initialized by the very kick
-                            // that delivered this listen).
+                            // that delivered this listen). Park owns the
+                            // parked-pool reject too: at the cap it
+                            // completes this descriptor immediately with
+                            // a deterministic -EMFILE (see
+                            // NOTIFY_PARKED_CAP) instead of parking.
                             let vring0 = self.vrings[0].get().expect("hiprio stash at park");
-                            self.notify.park(core, chain, vring0, vring_state);
+                            if let ListenPark::Rejected { errno, reply } =
+                                self.notify.park(core, Some(chain), vring0, vring_state)
+                            {
+                                debug_assert_eq!(errno, -libc::EMFILE);
+                                debug_assert_eq!(reply.len(), 16);
+                            }
                         }
                         // The avail slot is consumed; the reply is owed
                         // later. On to the next chain.
@@ -2272,6 +2386,7 @@ mod notify_tests {
         assert!(ch.wait_applied(std::time::Duration::from_millis(20)));
     }
 
+    #[test]
     fn completion_pairs_fifo_and_frames_the_reply() {
         let mut parked_q: VecDeque<ParkedListen> = VecDeque::new();
         parked_q.push_back(parked(core(11, 4096)));
@@ -2454,5 +2569,199 @@ mod notify_tests {
         let hdr = fuse_backend_rs::abi::fuse_abi::NotifyListenIn { max_payload: 64 };
         assert_eq!(hdr.max_payload, 64);
     }
+
+    /// A real, inert queue-0 vring so the tests drive the REAL park entry
+    /// (the receive-path call process_queue makes) instead of seeding
+    /// `inner` directly. Empty guest memory (the daemon's own construction
+    /// shape) is enough: `park`'s completions tolerate the no-queue
+    /// `add_used` error (warn-only) and `signal_used_queue` is a no-op
+    /// without a call fd. Chains stay `None` (fake-sink): the reply bytes
+    /// are asserted off `ListenPark::Rejected`'s carry instead of guest
+    /// RAM.
+    fn fake_vring0() -> VringMutex<AgentVfsGuestMem> {
+        let mem: AgentVfsGuestMem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
+        VringMutex::new(mem, QUEUE_SIZE as u16).expect("fake vring")
+    }
+
+    /// One LISTEN arrival through the real `park`, with no chain
+    /// (fake-sink: the reject carries its would-be reply bytes).
+    fn park_listen(
+        chan: &NotifyChannel,
+        vring: &VringMutex<AgentVfsGuestMem>,
+        unique: u64,
+    ) -> ListenPark {
+        let mut guard = vring.get_mut();
+        chan.park(core(unique, 4096), None, vring, &mut guard)
+    }
+
+    fn parked_uniques(chan: &NotifyChannel) -> Vec<u64> {
+        chan.inner
+            .lock()
+            .unwrap()
+            .parked
+            .iter()
+            .map(|p| p.core.unique)
+            .collect()
+    }
+
+    fn ack_in_flight(chan: &NotifyChannel) -> usize {
+        chan.ack.in_flight.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The cap's protocol shape: four concurrent LISTENs park (the
+    /// patched guest's whole pool), the 5th is completed immediately with
+    /// a deterministic -EMFILE header-only reply and never parks, the
+    /// existing four (FIFO), the pending queue, and the apply-ack debt
+    /// are untouched, and teardown still drains the pool — leaving zero
+    /// debt (an error reply is never a delivered batch).
+    #[test]
+    fn listen_park_cap_four_park_fifth_rejects_emfile_clean() {
+        let chan = NotifyChannel::new();
+        let vring = fake_vring0();
+
+        for i in 0..4u64 {
+            assert!(
+                matches!(park_listen(&chan, &vring, 100 + i), ListenPark::Parked),
+                "listen {i} of the honest pool parks"
+            );
+        }
+        assert_eq!(parked_uniques(&chan), vec![100, 101, 102, 103]);
+        assert!(chan.inner.lock().unwrap().pending.is_empty());
+        assert_eq!(ack_in_flight(&chan), 0);
+        assert!(chan.live.load(Ordering::Acquire), "parking arms the live flag");
+
+        // The 5th concurrent LISTEN (a malicious extra post): rejected.
+        let fifth = park_listen(&chan, &vring, 999);
+        let (errno, reply) = match fifth {
+            ListenPark::Rejected { errno, reply } => (errno, reply),
+            ListenPark::Parked => panic!("the 5th concurrent LISTEN must not park"),
+        };
+        assert_eq!(errno, -libc::EMFILE);
+        let dec = agentvfs::notify::decode_reply(&reply).expect("framed reply");
+        assert_eq!(dec.unique, 999);
+        assert_eq!(dec.error, -libc::EMFILE);
+        assert!(dec.batch.is_empty());
+        assert_eq!(
+            reply.len(),
+            std::mem::size_of::<fuse_backend_rs::abi::fuse_abi::OutHeader>(),
+            "header-only error reply"
+        );
+
+        // No pollution: the original four still parked, FIFO intact,
+        // nothing queued by the reject.
+        assert_eq!(parked_uniques(&chan), vec![100, 101, 102, 103]);
+        assert!(chan.inner.lock().unwrap().pending.is_empty());
+        // The reject carries no delivered/apply-ack debt in either
+        // direction: no batch was delivered, and a reject is not a
+        // re-post proof.
+        assert_eq!(ack_in_flight(&chan), 0);
+        assert!(chan.live.load(Ordering::Acquire), "a reject never disarms the channel");
+
+        // Normal teardown still drains the full pool (the cap never
+        // wedges the drain) and leaves zero apply-ack debt.
+        chan.teardown();
+        {
+            let inner = chan.inner.lock().unwrap();
+            assert!(inner.parked.is_empty());
+            assert!(inner.pending.is_empty());
+        }
+        assert!(
+            chan.wait_applied(std::time::Duration::from_millis(10)),
+            "teardown leaves zero apply-ack debt"
+        );
+        assert!(!chan.live.load(Ordering::Acquire), "teardown drops the lift");
+    }
+
+    /// The reject leaves the delivery rotation and the apply-ack ledger
+    /// exactly as it found them: a later batch pairs FIFO with the FIRST
+    /// original listen (the rejected request never re-enters), creating
+    /// exactly one debt, which the honest re-post clears.
+    #[test]
+    fn listen_park_reject_leaves_delivery_rotation_and_ack_intact() {
+        let chan = NotifyChannel::new();
+        let vring = fake_vring0();
+
+        for i in 0..4u64 {
+            park_listen(&chan, &vring, 10 + i);
+        }
+        let rej = park_listen(&chan, &vring, 555);
+        assert!(
+            matches!(&rej, ListenPark::Rejected { errno, .. } if *errno == -libc::EMFILE),
+            "the over-pool LISTEN is rejected with -EMFILE: {rej:?}"
+        );
+
+        // The owed batch completes into the FIRST parked listen — the
+        // reject is not in the rotation — and creates exactly one debt.
+        chan.push(entries_batch(&["a", "b"], 1));
+        {
+            let inner = chan.inner.lock().unwrap();
+            assert!(inner.pending.is_empty(), "the owed batch completed");
+            assert_eq!(inner.parked.len(), 3, "exactly one listen resolved");
+        }
+        assert_eq!(parked_uniques(&chan), vec![11, 12, 13]);
+        assert_eq!(ack_in_flight(&chan), 1, "one delivered batch owed");
+
+        // The honest re-post acks exactly that debt and parks again —
+        // the reject neither created nor consumed one.
+        assert!(matches!(park_listen(&chan, &vring, 77), ListenPark::Parked));
+        assert_eq!(ack_in_flight(&chan), 0);
+        assert_eq!(parked_uniques(&chan), vec![11, 12, 13, 77]);
+    }
+
+    /// An owed batch that was still pending when the reject landed
+    /// (here staged through the paused transfer window — the gate-
+    /// contention shape is its runtime twin) still drains on the
+    /// reject: the cap must never wedge the channel's delivery duty.
+    #[test]
+    fn listen_park_reject_drains_owed_pending_batches() {
+        let chan = NotifyChannel::new();
+        let vring = fake_vring0();
+
+        for i in 0..4u64 {
+            park_listen(&chan, &vring, 20 + i);
+        }
+        // Hold the batch behind the paused gate (the transfer-window
+        // shape): push queues, does not complete.
+        chan.paused.store(true, Ordering::Release);
+        chan.push(entries_batch(&["owed"], 1));
+        assert_eq!(chan.inner.lock().unwrap().pending.len(), 1);
+        chan.paused.store(false, Ordering::Release);
+
+        // Pool still full: this LISTEN is rejected — and the reject's
+        // pending drain delivers the owed batch to the first parked
+        // listen.
+        let rej = park_listen(&chan, &vring, 888);
+        assert!(
+            matches!(&rej, ListenPark::Rejected { errno, .. } if *errno == -libc::EMFILE),
+            "the over-pool LISTEN is rejected with -EMFILE: {rej:?}"
+        );
+        {
+            let inner = chan.inner.lock().unwrap();
+            assert!(inner.pending.is_empty(), "the owed batch drained");
+            assert_eq!(inner.parked.len(), 3);
+        }
+        assert_eq!(parked_uniques(&chan), vec![21, 22, 23]);
+        assert_eq!(ack_in_flight(&chan), 1, "the drained batch is owed until its re-post");
+    }
+
+    /// The wire shape the reject rides: `encode_error` is the generic
+    /// header-only error reply, and `encode_teardown` is exactly its
+    /// -ECONNABORTED flavor (byte-identical to the pre-helper encoder).
+    #[test]
+    fn encode_error_is_the_generic_header_only_error_reply() {
+        let wire = agentvfs::notify::encode_error(0xabc, -libc::EMFILE);
+        assert_eq!(wire.len(), 16);
+        let dec = agentvfs::notify::decode_reply(&wire).unwrap();
+        assert_eq!(dec.unique, 0xabc);
+        assert_eq!(dec.error, -libc::EMFILE);
+        assert!(dec.batch.is_empty());
+        assert_eq!(dec.total_len, 16);
+        // Teardown is the same shape with -ECONNABORTED.
+        assert_eq!(
+            agentvfs::notify::encode_teardown(42),
+            agentvfs::notify::encode_error(42, -libc::ECONNABORTED)
+        );
+    }
+
 }
 // === AGENTVFS LOCAL CHANGE END ===

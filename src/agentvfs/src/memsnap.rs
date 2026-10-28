@@ -2970,7 +2970,10 @@ pub const ARTIFACT_V2_MAGIC: &[u8; 8] = b"avsnp2\0\0";
 /// `i` sits at `base + Σ lens[..i]` — offsets are dense prefix-sum
 /// arithmetic in BOTH layouts (v1: uniform `CHUNK_RECORD_LEN` lens; v2:
 /// the artifact's per-record lengths table). The prefix sums are cached
-/// at construction so run offsets are O(1).
+/// at construction so run offsets are O(1). Construction is checked
+/// (`try_new`; `new` is the trusted-local wrapper): the sums and
+/// `base + Σ lens` must fit u64, since both come straight from artifact
+/// bytes on the fetch paths.
 #[derive(Clone, Debug)]
 pub struct ChunkArea {
     /// The chunk area's base offset in the artifact (record 0's offset).
@@ -2982,13 +2985,31 @@ pub struct ChunkArea {
 }
 
 impl ChunkArea {
+    /// The trusted-local constructor: `try_new` plus an expect — a local
+    /// artifact's geometry cannot overflow u64 offsets, and if it ever did
+    /// the panic is the right loudness. Remote (artifact-fetch) input must
+    /// use `try_new`.
     pub fn new(base: u64, lens: Vec<u64>) -> Self {
+        Self::try_new(base, lens).expect("ChunkArea: record offsets overflow u64")
+    }
+
+    /// The remote-input constructor: every prefix sum AND `base` plus the
+    /// total are checked, so a forged lengths table can never wrap the
+    /// record offsets into bogus (possibly small) byte ranges. With the
+    /// checks passed, every `offset(i) = base + sums[i]` fits u64.
+    pub fn try_new(base: u64, lens: Vec<u64>) -> Result<Self> {
         let mut sums = Vec::with_capacity(lens.len() + 1);
         sums.push(0u64);
+        let mut total = 0u64;
         for l in &lens {
-            sums.push(sums.last().copied().unwrap_or(0) + l);
+            total = total
+                .checked_add(*l)
+                .ok_or_else(|| corrupt("chunk area: record length prefix sum overflows u64"))?;
+            sums.push(total);
         }
-        Self { base, lens, sums }
+        base.checked_add(total)
+            .ok_or_else(|| corrupt("chunk area: base + record lengths overflow u64"))?;
+        Ok(Self { base, lens, sums })
     }
 
     /// Record `i`'s byte offset in the artifact.
@@ -3157,13 +3178,43 @@ pub(crate) fn distinct_chunk_order(m: &Manifest) -> Vec<Hash> {
     order
 }
 
+/// The fetch prefix's per-record wire cap, framing included: an mman/mtail
+/// record whose "AVD1" header claims more than this is refused before any
+/// ranged GET is issued. Sized by the largest LEGAL records, not guesswork:
+/// - mtail carries the vmstate verbatim. The vendored Firecracker fork
+///   deserializes snapshots up to SNAPSHOT_DESERIALIZATION_BYTES_LIMIT =
+///   256_000_000 bytes (thirdparty/firecracker/src/vmm/src/snapshot/mod.rs),
+///   so a legal mtail record is ≤ 16 B record framing + 8 B le64 length
+///   prefix + 256 MB ≈ 256.0 MB.
+/// - mman scales with guest RAM at ~32.1 B per 4 KiB slot in the dense
+///   v2/v3 form's worst case (page_count/8 slot bitmap + 32 B per non-zero
+///   slot + the small QEMU stream prefix) ≈ 0.78% of RAM: ~33 MiB for the
+///   adapter's default 4 GiB guest, still under 1 GiB for a fully-dirty
+///   128 GiB guest.
+///
+/// The header's u32 length field can claim ~4 GiB; 1 GiB keeps 4× headroom
+/// over the Firecracker bound and every manifest this system produces,
+/// while forged claims die at the 8-byte probe instead of driving a giant
+/// GET or allocation.
+pub const FETCH_RECORD_WIRE_MAX: u64 = 1 << 30;
+
 /// The record's total wire length from its first 8 bytes ("AVD1" ‖
-/// payload_len u32 LE): 16 (framing) + payload_len.
+/// payload_len u32 LE): 16 (framing) + payload_len — refused past
+/// FETCH_RECORD_WIRE_MAX. This is the only guard between the 8-byte probe
+/// GET and the record GET on the remote fetch paths: the artifact header is
+/// unauthenticated bytes, so the length must be bounded before it can shape
+/// a request (CurlSource additionally caps the response size per GET).
 fn record_len_from_header(hdr: &[u8]) -> Result<u64> {
     if hdr.len() < 8 || hdr[..4] != *b"AVD1" {
         return Err(corrupt("artifact: bad record header"));
     }
-    Ok(16 + u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64)
+    let len = 16 + u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+    if len > FETCH_RECORD_WIRE_MAX {
+        return Err(corrupt(format!(
+            "artifact: record length {len} past the {FETCH_RECORD_WIRE_MAX} wire cap"
+        )));
+    }
+    Ok(len)
 }
 
 /// Fetch the artifact's prefix records (mman + mtail) into the store,
@@ -3173,7 +3224,11 @@ fn record_len_from_header(hdr: &[u8]) -> Result<u64> {
 /// `fetch_snapshot` (eager whole-snapshot fetch, 9.5) and Phase 9.7's
 /// pre-warm (manifest + tail eagerly, chunks lazily). Layout detection
 /// reads the artifact's first 8 bytes: `ARTIFACT_V2_MAGIC` selects the v2
-/// flow, anything else must frame as the v1 mman record header. Fast
+/// flow, anything else must frame as the v1 mman record header. Remote-
+/// input discipline: the artifact's unauthenticated record headers are
+/// length-capped (`FETCH_RECORD_WIRE_MAX`) and the chunk area is the
+/// checked `ChunkArea::try_new`, so a forged artifact can neither drive a
+/// huge GET nor wrap the record offsets. Fast
 /// path: both records already local — the mman/mtail record lengths come
 /// from re-encoding (valid for both layouts: mman/mtail are never
 /// compressed), but the artifact's layout version is only the artifact's
@@ -3202,7 +3257,7 @@ pub fn fetch_prefix<S: RangeSource>(
                 let lens = parse_lengths_table(&table, count)?;
                 return Ok((
                     m,
-                    ChunkArea::new(8 + prefix_len + table_len, lens),
+                    ChunkArea::try_new(8 + prefix_len + table_len, lens)?,
                     FetchStats {
                         already_present: 2,
                         bytes_fetched: 8 + table_len,
@@ -3212,7 +3267,7 @@ pub fn fetch_prefix<S: RangeSource>(
             }
             return Ok((
                 m,
-                ChunkArea::new(prefix_len, vec![CHUNK_RECORD_LEN; count]),
+                ChunkArea::try_new(prefix_len, vec![CHUNK_RECORD_LEN; count])?,
                 FetchStats {
                     already_present: 2,
                     ..FetchStats::default()
@@ -3246,7 +3301,7 @@ pub fn fetch_prefix<S: RangeSource>(
     let (ttag, tbody) = crate::pack_store::parse_mem_record(&trec)?;
     adopt_check(&ttag, &tbody, &m.tail_hash, MTAIL_TAG)?;
     let count = distinct_chunk_order(&m).len();
-    let area = ChunkArea::new(mman_len + mtail_len, vec![CHUNK_RECORD_LEN; count]);
+    let area = ChunkArea::try_new(mman_len + mtail_len, vec![CHUNK_RECORD_LEN; count])?;
 
     // --- adopt the prefix records (dedup-safe).
     if store.contains(manifest) {
@@ -3315,7 +3370,7 @@ fn fetch_prefix_v2<S: RangeSource>(
         store.write_record(MTAIL_TAG, &tbody)?;
         stats.records_fetched += 1;
     }
-    let area = ChunkArea::new(8 + mman_len as u64 + mtail_len as u64 + table_len, lens);
+    let area = ChunkArea::try_new(8 + mman_len as u64 + mtail_len as u64 + table_len, lens)?;
     Ok((m, area, stats))
 }
 
@@ -3435,6 +3490,14 @@ fn adopt_check(tag: &[u8], body: &[u8], hash: &Hash, want_tag: &[u8]) -> Result<
 /// `base` is the origin URL prefix serving the store directory;
 /// `proxy`, when set, is passed to curl's `--proxy` (the Dragonfly
 /// dfdaemon proxy in the gate/production fabric).
+///
+/// Range discipline: the requested byte range is checked before curl is
+/// spawned (zero-length and overflowing `off + len - 1` are errors, never
+/// nonsense requests), and each ranged GET carries `--max-filesize` so an
+/// origin that ignores the Range header cannot push a huge response onto
+/// the wire — curl refuses to start past the declared size (Content-Length)
+/// or aborts mid-transfer once the downloaded size passes it. The
+/// exact-length check on the response stays as the second line of defense.
 pub struct CurlSource {
     pub base: String,
     pub proxy: Option<String>,
@@ -3453,7 +3516,25 @@ impl CurlSource {
             cmd.arg("--proxy").arg(p);
         }
         if let Some((off, len)) = range {
-            cmd.arg("-r").arg(format!("{}-{}", off, off + len - 1));
+            // Checked range arithmetic: a zero length has no inclusive end
+            // byte, and `off + len - 1` must not wrap — either would send a
+            // nonsense byte range.
+            if len == 0 {
+                return Err(CasError::InvalidInput(format!(
+                    "range fetch {url}: zero-length range (offset {off})"
+                )));
+            }
+            let end = off.checked_add(len - 1).ok_or_else(|| {
+                CasError::InvalidInput(format!(
+                    "range fetch {url}: range end overflows u64 (offset {off}, len {len})"
+                ))
+            })?;
+            // Same bound on the RESPONSE: if the origin ignores the Range
+            // header it may answer with the whole (much larger) file — cap
+            // the download at the requested span (this environment's curl
+            // 8.5.0 supports --max-filesize; exit 63 on excess).
+            cmd.arg("-r").arg(format!("{off}-{end}"));
+            cmd.arg("--max-filesize").arg(len.to_string());
         }
         let out = cmd
             .arg(&url)

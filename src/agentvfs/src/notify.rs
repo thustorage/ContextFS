@@ -406,13 +406,23 @@ pub fn encode_reply(unique: u64, max_payload: u64, batch: &NotifyBatch) -> Vec<u
     out
 }
 
+/// The generic header-only error reply: `OutHeader{len=16, error,
+/// unique}`, no body. The "resolve this LISTEN as failed" shape — the
+/// teardown flavor ([`encode_teardown`]) and the daemon's parked-pool
+/// overflow reject (-EMFILE) both ride it. `error` is the wire value (a
+/// negative errno); the guest's done path resolves any non-zero error
+/// completion as free-and-never-repost.
+pub fn encode_error(unique: u64, error: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(OUT_HEADER_LEN);
+    write_header(&mut out, OUT_HEADER_LEN as u32, error, unique);
+    out
+}
+
 /// The teardown-flavored reply: `error = -ECONNABORTED`, no body — the
 /// guest's pending LISTEN resolves as "channel closed" (frees, never
 /// reposts; spec §2 teardown).
 pub fn encode_teardown(unique: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(OUT_HEADER_LEN);
-    write_header(&mut out, OUT_HEADER_LEN as u32, -libc::ECONNABORTED, unique);
-    out
+    encode_error(unique, -libc::ECONNABORTED)
 }
 
 /// One decoded reply (the round-trip half of [`encode_reply`]): the

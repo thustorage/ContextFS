@@ -108,7 +108,9 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 land), mem_land_retry (a leftover capture's pre-pause
                 retry riding the next verb's record). p56
                 AGENTVFS_FC_LIVE_PREFAULT
-                (default OFF, live Diffs only) adds an in-pause pre-fault
+                (default ON — fail-closed since the p56-val flip,
+                =0/false/off restores the legacy proceed-anyway opt-out;
+                live Diffs only) adds an in-pause pre-fault
                 leg between create and the split — `memsnap
                 prefault-plan` (the safe absent set: mincore-absent ∩
                 pagemap-swapped, GPA-translated, size-gated) then
@@ -132,8 +134,13 @@ the serial transport (ATVERB/GO lines on the console FIFO).
                 global "swap-clean": the daemon's slots are not the
                 guest's); guest-dirty keeps the census + size gate. Any
                 failure — absent capability, unpatched binary, tripped
-                size gate — records prefault_skipped and proceeds with
-                today's capture (never die, never silent); prefault_us
+                size gate, a dead census — records prefault_skipped and
+                the checkpoint FAILS CLOSED before the split (never
+                silent: the verb's resume fence returns the guest to
+                Resumed and the failed verb row carries the reason — a
+                skipped prefault means the child could inherit stale
+                parent bytes, which is exactly the hole the leg exists to
+                close); prefault_us
                 rides inside latency_us, prefault_ranges / prefault_pages
                 / prefault_skipped / prefault_proof ride the verb record.
                 Any broker failure dies loudly —
@@ -430,6 +437,16 @@ class FcAgentvfsAdapter:
         # pending state — the next process simply never sees the manifest
         # promoted.
         self.pending_mem_land = None
+        # The checkpoint verb's pause-window bookkeeping: True exactly
+        # while a checkpoint verb on THIS adapter holds the guest Paused
+        # (set after the Paused PATCH returns, cleared after the Resumed
+        # PATCH). at_verb's resume fence reads it: any raise inside the
+        # window (the p56 prefault fail-closed gate, a failed split, a
+        # malformed verb body) best-effort-resumes the guest so the GO
+        # watch_verbs posts can actually proceed; a pre-pause raise (no
+        # window open) must never send a stray Resumed. Rollback/fork
+        # pauses don't touch the flag — the fence is checkpoint-scoped.
+        self.ckpt_paused = False
 
     def _store(self):
         """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
@@ -1500,13 +1517,49 @@ class FcAgentvfsAdapter:
 
     def at_verb(self, verb, extra):
         if verb == "checkpoint":
-            return self._checkpoint(extra["label"], extra["seq"])
+            try:
+                return self._checkpoint(extra["label"], extra["seq"])
+            except BaseException as e:  # noqa: BLE001 — re-raised below
+                # the resume fence (p56-val): a checkpoint that raised
+                # while it held the guest Paused must leave the guest
+                # RUNNING — watch_verbs records the failed verb row and
+                # posts the GO either way, but a Paused guest could never
+                # take it. The fence is best-effort and never masks the
+                # original exception.
+                self._resume_if_paused(e)
+                raise
         if verb == "rollback":
             return self._rollback(extra["label"], extra)
         if verb == "fork":
             return self._fork(extra)
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
+
+    def _resume_if_paused(self, exc):
+        """Best-effort Resumed for a checkpoint verb that raised with the
+        pause window still open (see the ckpt_paused flag). Never raises,
+        never re-throws, never swallows the caller's exception — the
+        original raise propagates unchanged; only the guest's state is
+        repaired (or, if this PATCH also fails, loudly noted)."""
+        if not self.ckpt_paused:
+            return
+        self.ckpt_paused = False
+        try:
+            self.fc("PATCH", "/vm", {"state": "Resumed"})
+        except BaseException as fe:  # noqa: BLE001 — best-effort by contract
+            try:
+                print(f"[ckpt-fence] resume PATCH failed too "
+                      f"({type(fe).__name__}: {fe}) — guest may stay Paused "
+                      f"(original verb failure: {type(exc).__name__}: {exc})",
+                      flush=True)
+            except BaseException:  # noqa: BLE001 — logging must not mask exc
+                pass
+        else:
+            try:
+                print(f"[ckpt-fence] guest resumed after a failed checkpoint "
+                      f"verb: {type(exc).__name__}: {exc}", flush=True)
+            except BaseException:  # noqa: BLE001 — logging must not mask exc
+                pass
 
     def _land_guest_logs(self, text):
         # land the in-guest logs alongside the other adapters
@@ -1792,22 +1845,28 @@ class FcAgentvfsAdapter:
 
     @staticmethod
     def _live_prefault():
-        """p56 in-pause pre-fault (live Diffs only; default OFF, =1 opts
-        in — the LIVE_FADV/REWARM opt-in family): close the p49
-        stale-inherit hole. A guest page re-dirtied then swapped out
-        before the pause is mincore-absent at the split, and absent slots
-        inherit the parent manifest's chunk hash — the child silently
-        carries STALE parent bytes. With the knob on, the live checkpoint
-        runs `memsnap prefault-plan` (the safe absent set: mincore-absent
-        ∩ pagemap-swapped, memfd-offset→GPA translated, size-gated) and
+        """p56 in-pause pre-fault (live Diffs only; default ON, FAIL-
+        CLOSED since the p56-val flip — AGENTVFS_FC_LIVE_PREFAULT=
+        0/false/off restores the legacy proceed-anyway opt-out): close
+        the p49 stale-inherit hole. A guest page re-dirtied then swapped
+        out before the pause is mincore-absent at the split, and absent
+        slots inherit the parent manifest's chunk hash — the child
+        silently carries STALE parent bytes. The live checkpoint runs
+        `memsnap prefault-plan` (the safe absent set: mincore-absent ∩
+        pagemap-swapped, memfd-offset→GPA translated, size-gated) and
         asks the patched FC to fault it resident via
         PUT /vm/pre-fault-memory (KVM_PRE_FAULT_MEMORY) BETWEEN the
         state-only create and the split; the split's own walk_live_pages
-        mincore is then the re-walk. NOT to be confused with the §10
+        mincore is then the re-walk. A skipped prefault (any non-empty
+        prefault_skipped) fails the checkpoint before the split — the
+        verb's resume fence returns the guest to Resumed and the failed
+        verb row carries the reason. NOT to be confused with the §10
         guest-side AGENTVFS_FC_PREFAULT (asprefault) knob — different
         layer, different lever."""
         v = os.environ.get("AGENTVFS_FC_LIVE_PREFAULT")
-        return v is not None and v not in ("0", "false", "off")
+        if v is not None:
+            return v not in ("0", "false", "off")
+        return True
 
     def _prefault_live(self, memfd):
         """p56: run the pre-fault leg (see _live_prefault). Census
@@ -1821,14 +1880,19 @@ class FcAgentvfsAdapter:
         brokering shape the live split itself uses. p56c: the smaps fd is
         brokered the same way (the per-VM swap gate reads the guest_mem
         VMAs' Swap: sum out of /proc/<pid>/smaps — yama=1 denies the
-        sibling the open there too). NEVER raises — the
-        §4af operating-bound posture: a tripped size gate or failed
-        census (plan exit != 0), an absent KVM capability or FC built
-        before the pre-fault patch (the API answers with the Error
-        envelope instead of the empty 204) — recorded in
-        prefault_skipped, the capture proceeds exactly as today. Loud,
-        never die, never silent. Returns the verb-record fields;
-        prefault_us spans census + PUT."""
+        sibling the open there too). The leg itself never raises — a
+        tripped size gate or failed census (plan exit != 0), an absent
+        KVM capability or FC built before the pre-fault patch (the API
+        answers with the Error envelope instead of the empty 204) — the
+        reason lands in prefault_skipped and the fields come back; the
+        CALLER fails closed on any non-empty prefault_skipped (the
+        checkpoint dies BEFORE the split: a skipped prefault means a
+        re-dirtied page can be out of RAM and would inherit stale parent
+        chunk bytes — never silent, and the verb's resume fence returns
+        the guest to Resumed; =0 is the legacy proceed-anyway opt-out).
+        Only a proven-safe abstention (p56b/p56c swap-clean) or an
+        armed-and-faulted plan reaches the split. Returns the verb-record
+        fields; prefault_us spans census + PUT."""
         t0 = time.perf_counter()
         ranges = []
         skipped = None
@@ -1859,7 +1923,8 @@ class FcAgentvfsAdapter:
                 capture_output=True, text=True, check=False)
             if r.returncode != 0:
                 # nonzero = the size gate tripped or the census failed —
-                # the loud-fallback contract (current behavior continues)
+                # recorded here; the caller fails the checkpoint CLOSED
+                # before the split (the fail-closed contract)
                 skipped = f"plan-exit-{r.returncode}: {r.stderr.strip()[:200]}"
             else:
                 try:
@@ -1879,7 +1944,7 @@ class FcAgentvfsAdapter:
                     proof = "swap-clean"
                 elif skipped is None and "proof=swap-clean scope=guest" in r.stderr:
                     proof = "swap-clean-guest"
-        except Exception as e:  # noqa: BLE001 — never fail a checkpoint
+        except Exception as e:  # noqa: BLE001 — recorded; caller fails closed
             skipped = f"plan-failed: {e}"
         finally:
             for fd in (pagemap, smaps):
@@ -1894,7 +1959,8 @@ class FcAgentvfsAdapter:
             if resp.strip():
                 # 204 is empty on success; ANY body is the Error envelope
                 # — CapabilityMissing, NotGuestRam, or the unknown path on
-                # an unpatched binary. Loud, then continue with the split.
+                # an unpatched binary. Recorded; the caller fails the
+                # checkpoint closed before the split.
                 skipped = f"api-error: {resp.strip()[:200]}"
         return {
             "prefault_us": int((time.perf_counter() - t0) * 1e6),
@@ -2466,6 +2532,7 @@ class FcAgentvfsAdapter:
                       "into the held request", flush=True)
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
+        self.ckpt_paused = True   # the resume fence's window opens
         t1 = time.perf_counter()
         harvest = None
         block_root = None
@@ -2633,6 +2700,20 @@ class FcAgentvfsAdapter:
                     # gone). Parentless fulls skip: no parent manifest → no
                     # inheritance → no staleness to fix (see _prefault_live).
                     m_pf = self._prefault_live(memfd)
+                    if m_pf["prefault_skipped"] is not None:
+                        # fail-closed (p56-val): a skipped prefault means a
+                        # re-dirtied page can still be out of RAM — the
+                        # split would hand its absent slot the parent's
+                        # STALE chunk bytes (the p49 STALE-PROVEN class).
+                        # Die IN the pause, before the split; at_verb's
+                        # resume fence returns the guest to Resumed and the
+                        # failed verb row carries the reason. Only the
+                        # proven-safe abstention (swap-clean) or an armed-
+                        # and-faulted plan reaches the split.
+                        raise RuntimeError(
+                            "live prefault skipped — refusing the split "
+                            f"(fail-closed, stale-inherit class): "
+                            f"{m_pf['prefault_skipped']}")
                 t2 = time.perf_counter()
                 split_cmd = [MEMSNAP, "split", "--firecracker",
                              "--live", "--pid", str(self.fc_proc.pid),
@@ -2704,6 +2785,7 @@ class FcAgentvfsAdapter:
             finally:
                 os.close(memfd)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
+            self.ckpt_paused = False   # the fence's window closes (success)
             if self.pending_mem_land is not None \
                     and self.pending_mem_land[0] == label \
                     and self._land_at_resume():
@@ -2736,6 +2818,7 @@ class FcAgentvfsAdapter:
             manifest = sh_out(split_cmd, env=split_env)
             t_split = (time.perf_counter() - t2) * 1e6
             self.fc("PATCH", "/vm", {"state": "Resumed"})
+            self.ckpt_paused = False   # the fence's window closes (success)
         if self.pending_mem_land is not None \
                 and self.pending_mem_land[0] == label:
             # --defer-land: the fs root committed at the DEVICE_STATE
@@ -2825,8 +2908,8 @@ class FcAgentvfsAdapter:
                 m["dirty_fetch_us"] = t_dirty_us
             if m_pf is not None:
                 # p56: the pre-fault leg's fields — present only when the
-                # knob armed the leg, so the default-off A/B arms' records
-                # stay byte-identical
+                # leg ran (=0 opts out entirely, so legacy opt-out records
+                # stay byte-identical)
                 m.update(m_pf)
         if m_ah is not None:
             # p57: the async-harvest watermark fields — knob-armed records
@@ -2856,6 +2939,7 @@ class FcAgentvfsAdapter:
         """
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
+        self.ckpt_paused = True   # the resume fence's window opens
         t1 = time.perf_counter()
         resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
         fs_root = resp.get("root")
@@ -2863,6 +2947,7 @@ class FcAgentvfsAdapter:
             raise RuntimeError(f"fs-only checkpoint verb failed: {resp}")
         harvest = resp.get("harvest")
         self.fc("PATCH", "/vm", {"state": "Resumed"})
+        self.ckpt_paused = False   # the fence's window closes (success)
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
         self.last_ckpt = label

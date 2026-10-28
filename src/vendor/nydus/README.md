@@ -229,11 +229,15 @@ see nydus-files.txt in this directory.
   `AgentvfsNotifyListen = 0x41470002`, hiprio queue) BEFORE the
   `Server::handle_message` call — no reply is sent, the chain is parked
   in the `NotifyChannel` (a `Mutex`'d `VecDeque`, pending batches capped
-  at 64 with the INVALIDATE_ALL coalesce-on-overflow escape) and
-  completed later through the per-queue `OnceLock` vring stash (the p12
-  save-drain mechanism, queue 0): `VirtioFsWriter::new(mem, chain)` +
-  `add_used` + `signal_used_queue` under the vring-0 guard. The DESTROY
-  opcode arm drains every parked listen with `-ECONNABORTED`; the
+  at 64 with the INVALIDATE_ALL coalesce-on-overflow escape). The parked
+  LISTEN pool is capped at the protocol's four; an excess request is
+  completed immediately with `-EMFILE`, never parked, and charged no
+  apply-ack debt. Replies complete later through the per-queue `OnceLock`
+  vring stash (the p12 save-drain mechanism, queue 0):
+  `VirtioFsWriter::new(mem, chain)` + `add_used` + `signal_used_queue`
+  under the vring-0 guard. The DESTROY opcode arm drains every parked
+  listen with `-ECONNABORTED`; teardown and device-state quiesce clear
+  apply-ack debt rather than expecting a repost that will never come. The
   device-state transfer pauses push-driven completions for its window
   (and the save drain releases each queue's guard before taking the
   next, so the DESTROY teardown cannot cycle against it). The
@@ -272,3 +276,13 @@ see nydus-files.txt in this directory.
   generation bump, and notify/ack are untouched. The verb-side core (the
   new method and the withdrawal semantics) lives in the agentvfs crate
   per rule 3; no other vendored surface changes.
+
+### Unix API socket permissions (2026-10-27)
+
+- `api/src/http_handler.rs`: `start_http_thread` binds in a private `0700`
+  staging directory, sets the socket to `0600`, then atomically renames it to
+  the requested path before starting the request loop. This avoids exposing a
+  listening socket with the process umask's broader permissions and avoids
+  chmod-by-path symlink races; the startup test checks the mode and staging
+  cleanup on both success and publish failure. This is a file-permission
+  boundary only, not an authentication or same-UID branch-isolation mechanism.

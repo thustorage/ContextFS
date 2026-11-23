@@ -454,6 +454,10 @@ fn branched_commits(
 #[test]
 fn merge_clean_fast_forward_and_up_to_date() {
     let (_t, fs) = mount("main");
+    assert_eq!(
+        fs.merge_plan("main", "main").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
     let (base, ours, theirs) = branched_commits(&fs, b"base", b"base", b"base");
 
     let plan = fs.merge_plan("feature", "main").unwrap();

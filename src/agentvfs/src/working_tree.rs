@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::attrs::{read_inode_id, read_shared_id};
+use crate::attrs::{
+    attrs_shared, derive_dir_inode_id, derive_inode_id, derive_special_inode_id, read_attrs_block,
+    read_inode_id, read_shared_id, write_attrs_block, AttrsBlock, XATTR_SHARED,
+};
 use crate::children_index::ChildrenIndex;
 use crate::error::{CasError, Result};
 use crate::hash::{Hash, ZERO_HASH};
@@ -64,6 +67,72 @@ pub struct Entry {
     pub uid: u32,
     pub gid: u32,
     pub attrs: Option<Hash>,
+}
+
+/// Ensure every live entry has a stable inode identity and mark hardlink
+/// groups shared by multiple live paths. Existing identities are preserved.
+pub(crate) fn ensure_working_tree_identities(store: &ObjectStore, wt: &WorkingTree) -> Result<usize> {
+    let mut entries: Vec<(Vec<u8>, Entry, Option<Hash>)> = Vec::new();
+    let mut id_counts: std::collections::HashMap<Hash, usize> = std::collections::HashMap::new();
+    let mut walk_err = None;
+    wt.for_each(&mut |path, entry| {
+        if walk_err.is_some() {
+            return;
+        }
+        match read_inode_id(store, entry) {
+            Ok(id) => {
+                if let Some(id) = id {
+                    *id_counts.entry(id).or_insert(0) += 1;
+                }
+                entries.push((path.to_vec(), *entry, id));
+            }
+            Err(e) => walk_err = Some(e),
+        }
+    });
+    if let Some(e) = walk_err {
+        return Err(e);
+    }
+    let mut migrated = 0usize;
+    for (path, entry, id) in entries {
+        let id = match id {
+            Some(id) => id,
+            None => match entry.kind {
+                EntryKind::Tree => derive_dir_inode_id(&path),
+                EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+                    derive_special_inode_id(entry.mode & libc::S_IFMT, &path)
+                }
+                _ => derive_inode_id(&entry.hash, &path),
+            },
+        };
+        let shared = id_counts.get(&id).copied().unwrap_or(0) > 1;
+        let mut block = match entry.attrs {
+            Some(hash) => read_attrs_block(store, &hash)?,
+            None => AttrsBlock {
+                xattrs: Vec::new(),
+                device: None,
+                inode_id: None,
+            },
+        };
+        let needs_id = block.inode_id != Some(id);
+        let needs_marker = shared && !attrs_shared(&block);
+        if !needs_id && !needs_marker {
+            continue;
+        }
+        block.inode_id = Some(id);
+        if needs_marker {
+            block.xattrs.push((XATTR_SHARED.to_vec(), vec![]));
+        }
+        let new_attrs = write_attrs_block(store, &block)?;
+        wt.upsert(
+            &path,
+            Entry {
+                attrs: Some(new_attrs),
+                ..entry
+            },
+        );
+        migrated += 1;
+    }
+    Ok(migrated)
 }
 
 struct Inner {
@@ -1091,12 +1160,16 @@ impl WorkingTree {
         Some((root, base, inner.delta.clone()))
     }
 
-    /// Tests: the raw base-origin root (merkle_snapshot folds the authority
-    /// gate into None; this distinguishes the two gates).
-    #[cfg(test)]
-    pub(crate) fn base_root_for_test(&self) -> Option<Hash> {
+    /// Raw base-origin root for stale-view checks (merkle_snapshot folds the
+    /// authority gate into None; this distinguishes the two gates).
+    pub fn base_root(&self) -> Option<Hash> {
         let inner = self.lock();
         inner.base_root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_root_for_test(&self) -> Option<Hash> {
+        self.base_root()
     }
 
     /// Folds delta into the base and publishes the result as the new

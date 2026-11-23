@@ -70,7 +70,7 @@
 //! `overlay_map` passes, falling back to that legacy arm on any
 //! unsupported shape.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -98,7 +98,7 @@ use nydus_utils::{round_down, round_up};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{attrs_shared, read_attrs_block, read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED};
-use crate::commit::{Commit, COMMIT_TAG};
+use crate::commit::COMMIT_TAG;
 use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, DirCacheDelta, DirSnapEntry, InodeTable, Node, NodeKey};
@@ -1423,156 +1423,14 @@ pub struct CommitOutcome {
     pub harvest: Option<crate::upper_harvest::HarvestStats>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PublishedCommit {
-    root: Hash,
-    commit: Hash,
-}
+type PublishedCommit = crate::repository::CommitPublication;
 
-fn commit_timestamp_ns() -> u64 {
-    let (secs, nanos) = now_secs();
-    (secs as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(nanos as u64)
-}
-
-/// Publish one tree as a versioned commit. Existing commit heads make a
-/// no-change checkpoint a no-op; a legacy tree head is first represented by
-/// a synthetic root commit so every subsequent commit has commit ancestry.
 fn publish_tree_commit(
     store: &ObjectStore,
     branch: &str,
     root: Hash,
 ) -> io::Result<PublishedCommit> {
-    let timestamp_ns = commit_timestamp_ns();
-    let expected = store.read_ref(branch).map_err(map_cas)?;
-    let mut parents = Vec::new();
-    let mut migrated_legacy: Option<Hash> = None;
-
-    if let Some(head) = expected {
-        match store.object_tag(&head).map_err(map_cas)?.as_slice() {
-            tag if tag == COMMIT_TAG => {
-                let previous = store.read_commit(&head).map_err(map_cas)?;
-                if previous.tree == root {
-                    return Ok(PublishedCommit {
-                        root,
-                        commit: head,
-                    });
-                }
-                parents.push(head);
-            }
-            b"tree" => {
-                let legacy_id = canonical_legacy_commit(store, &head)?;
-                if head == root {
-                    if !store
-                        .compare_and_swap_ref(branch, expected, &legacy_id)
-                        .map_err(map_cas)?
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            format!("agentvfs: branch '{branch}' changed during legacy migration"),
-                        ));
-                    }
-                    return Ok(PublishedCommit {
-                        root,
-                        commit: legacy_id,
-                    });
-                }
-                migrated_legacy = Some(legacy_id);
-            }
-            tag => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "agentvfs: branch '{branch}' has unsupported ref object tag {:?}",
-                        String::from_utf8_lossy(tag)
-                    ),
-                ));
-            }
-        }
-    }
-    if let Some(parent) = migrated_legacy {
-        parents.push(parent);
-    }
-
-    let commit = store
-        .write_commit(&Commit::new(root, parents, timestamp_ns))
-        .map_err(map_cas)?;
-    if !store
-        .compare_and_swap_ref(branch, expected, &commit)
-        .map_err(map_cas)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("agentvfs: branch '{branch}' changed during commit"),
-        ));
-    }
-    Ok(PublishedCommit { root, commit })
-}
-
-fn store_commit(store: &ObjectStore, hash: &Hash) -> io::Result<Commit> {
-    store.read_commit(hash).map_err(map_cas)
-}
-
-fn find_commit_by_tree(store: &ObjectStore, tree: &Hash) -> io::Result<Option<Hash>> {
-    let mut stack: Vec<Hash> = store
-        .list_refs()
-        .map_err(map_cas)?
-        .into_iter()
-        .map(|(_, hash)| hash)
-        .collect();
-    let mut seen = BTreeSet::new();
-    let mut best = None;
-    while let Some(hash) = stack.pop() {
-        if !seen.insert(hash) {
-            continue;
-        }
-        if store.object_tag(&hash).map_err(map_cas)?.as_slice() != COMMIT_TAG {
-            continue;
-        }
-        let commit = store.read_commit(&hash).map_err(map_cas)?;
-        if commit.tree == *tree {
-            best = Some(best.map_or(hash, |current: Hash| current.min(hash)));
-        }
-        stack.extend(commit.parents);
-    }
-    Ok(best)
-}
-
-/// Canonical tree-to-commit migration: reuse an existing commit when one is
-/// reachable, otherwise mint the same parentless commit on every branch.
-fn canonical_legacy_commit(store: &ObjectStore, tree: &Hash) -> io::Result<Hash> {
-    if let Some(commit) = find_commit_by_tree(store, tree)? {
-        return Ok(commit);
-    }
-    let mut commit = Commit::new(*tree, Vec::new(), 0);
-    commit.label = "legacy tree root".into();
-    store.write_commit(&commit).map_err(map_cas)
-}
-
-/// Reset a branch to the commit that already represents `root`. If the root
-/// predates commits or came from an external tree, mint a standalone commit
-/// for it rather than publishing a new bare-tree ref.
-fn reset_ref_to_tree(store: &ObjectStore, branch: &str, root: Hash) -> io::Result<Hash> {
-    let expected = store.read_ref(branch).map_err(map_cas)?;
-    if let Some(head) = expected {
-        if store.object_tag(&head).map_err(map_cas)?.as_slice() == COMMIT_TAG
-            && store.read_commit(&head).map_err(map_cas)?.tree == root
-        {
-            return Ok(head);
-        }
-    }
-    let target = canonical_legacy_commit(store, &root)?;
-    if !store
-        .compare_and_swap_ref(branch, expected, &target)
-        .map_err(map_cas)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("agentvfs: branch '{branch}' changed during reset"),
-        ));
-    }
-    Ok(target)
+    crate::repository::publish_tree_commit(store, branch, root)
 }
 
 fn reset_ref_to_target(
@@ -1581,29 +1439,7 @@ fn reset_ref_to_target(
     root: Hash,
     target: Option<Hash>,
 ) -> io::Result<Hash> {
-    let Some(target) = target else {
-        return reset_ref_to_tree(store, branch, root);
-    };
-    if store.tree_root_for_ref(&target).map_err(map_cas)? != root {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "agentvfs: reset commit does not name the requested tree",
-        ));
-    }
-    let expected = store.read_ref(branch).map_err(map_cas)?;
-    if expected == Some(target) {
-        return Ok(target);
-    }
-    if !store
-        .compare_and_swap_ref(branch, expected, &target)
-        .map_err(map_cas)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("agentvfs: branch '{branch}' changed during reset"),
-        ));
-    }
-    Ok(target)
+    crate::repository::reset_ref_to_target(store, branch, root, target)
 }
 
 /// Base-image context the Phase 21 scratch machinery needs off-`AgentVfs`
@@ -2928,68 +2764,7 @@ enum ChildKind {
 /// into `inode_id`); ids shared by ≥2 live entries gain the
 /// `agentvfs.shared` marker. Rewritten blocks land in the WorkingTree delta.
 fn ensure_working_tree_identities(store: &ObjectStore, wt: &WorkingTree) -> io::Result<usize> {
-    // Collect the live entries first (for_each holds the tree lock for the
-    // whole walk; upserts happen in the second pass).
-    let mut entries: Vec<(Vec<u8>, WtEntry, Option<Hash>)> = Vec::new();
-    let mut id_counts: std::collections::HashMap<Hash, usize> = std::collections::HashMap::new();
-    let mut walk_err = None;
-    wt.for_each(&mut |p, e| {
-        if walk_err.is_some() {
-            return;
-        }
-        match read_inode_id(store, e) {
-            Ok(id) => {
-                if let Some(id) = id {
-                    *id_counts.entry(id).or_insert(0) += 1;
-                }
-                entries.push((p.to_vec(), *e, id));
-            }
-            Err(e) => walk_err = Some(e),
-        }
-    });
-    if let Some(e) = walk_err {
-        return Err(map_cas(e));
-    }
-    let mut migrated = 0usize;
-    for (path, e, id) in entries {
-        let id = match id {
-            Some(id) => id,
-            // Kind-tagged derivations for the ZERO_HASH kinds (a legacy tree
-            // may hold a dir and a special file at one path — the untagged
-            // formula would alias them into one identity key).
-            None => match e.kind {
-                EntryKind::Tree => crate::attrs::derive_dir_inode_id(&path),
-                EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
-                    crate::attrs::derive_special_inode_id(e.mode & libc::S_IFMT, &path)
-                }
-                _ => crate::attrs::derive_inode_id(&e.hash, &path),
-            },
-        };
-        let shared = id_counts.get(&id).copied().unwrap_or(0) > 1;
-        let mut block = match e.attrs {
-            Some(h) => read_attrs_block(store, &h).map_err(map_cas)?,
-            None => empty_attrs(),
-        };
-        let needs_id = block.inode_id != Some(id);
-        let needs_marker = shared && !attrs_shared(&block);
-        if !needs_id && !needs_marker {
-            continue;
-        }
-        block.inode_id = Some(id);
-        if needs_marker {
-            block.xattrs.push((XATTR_SHARED.to_vec(), vec![]));
-        }
-        let new_attrs = write_attrs_block(store, &block).map_err(map_cas)?;
-        wt.upsert(
-            &path,
-            WtEntry {
-                attrs: Some(new_attrs),
-                ..e
-            },
-        );
-        migrated += 1;
-    }
-    Ok(migrated)
+    crate::working_tree::ensure_working_tree_identities(store, wt).map_err(map_cas)
 }
 
 /// Phase 14 store migration: a pre-v3 store (no `format` marker at the store
@@ -4991,18 +4766,6 @@ impl AgentVfs {
         Some((st, gen))
     }
 
-    fn normalize_merge_ref(&self, branch: &str, target: Hash) -> io::Result<Hash> {
-        if self.store.object_tag(&target).map_err(map_cas)?.as_slice() == COMMIT_TAG {
-            return Ok(target);
-        }
-        let root = self.store.tree_root_for_ref(&target).map_err(map_cas)?;
-        let tree = WorkingTree::new();
-        rebuild_working_tree(&root, &self.store, &tree).map_err(map_cas)?;
-        ensure_working_tree_identities(&self.store, &tree)?;
-        let root = crate::merge_state::serialize_merge_tree(&tree, &self.store).map_err(map_cas)?;
-        reset_ref_to_tree(&self.store, branch, root)
-    }
-
     /// Build a durable three-way merge plan for `source` into `target`.
     /// Fast-forward and up-to-date outcomes are represented explicitly so
     /// `merge_commit` need not manufacture a redundant merge commit.
@@ -5021,73 +4784,7 @@ impl AgentVfs {
         if control.branch == target {
             self.force_land_locked(target)?;
         }
-        let ours = self.store.read_ref(target).map_err(map_cas)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("agentvfs: target branch '{target}' has no head"))
-        })?;
-        let theirs = self.store.read_ref(source).map_err(map_cas)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("agentvfs: source branch '{source}' has no head"))
-        })?;
-        let ours = self.normalize_merge_ref(target, ours)?;
-        let theirs = self.normalize_merge_ref(source, theirs)?;
-        let base = crate::merge::merge_base(&self.store, &ours, &theirs)
-            .map_err(map_cas)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "agentvfs: no common ancestor"))?;
-
-        let (kind, tree, conflicts) = if ours == theirs {
-            (
-                crate::merge::MergeKind::UpToDate,
-                Some(store_commit(&self.store, &ours)?.tree),
-                Vec::new(),
-            )
-        } else if base == ours {
-            (
-                crate::merge::MergeKind::FastForward,
-                Some(store_commit(&self.store, &theirs)?.tree),
-                Vec::new(),
-            )
-        } else if base == theirs {
-            (
-                crate::merge::MergeKind::UpToDate,
-                Some(store_commit(&self.store, &ours)?.tree),
-                Vec::new(),
-            )
-        } else {
-            match crate::merge::three_way_merge(&self.store, &base, &ours, &theirs)
-                .map_err(map_cas)?
-            {
-                crate::merge::MergeTreeOutcome::Merged(tree) => {
-                    ensure_working_tree_identities(&self.store, &tree)?;
-                    (
-                        crate::merge::MergeKind::Merge,
-                        Some(crate::merge_state::serialize_merge_tree(&tree, &self.store).map_err(map_cas)?),
-                        Vec::new(),
-                    )
-                }
-                crate::merge::MergeTreeOutcome::Conflicts(conflicts) => {
-                    (crate::merge::MergeKind::Merge, None, conflicts)
-                }
-            }
-        };
-        let status = if conflicts.is_empty() {
-            crate::merge_state::MergePlanStatus::Ready
-        } else {
-            crate::merge_state::MergePlanStatus::Open
-        };
-        let mut plan = crate::merge_state::MergePlan {
-            id: crate::hash::ZERO_HASH,
-            target_branch: target.to_string(),
-            base,
-            ours,
-            theirs,
-            kind,
-            tree,
-            prepared_commit: None,
-            status,
-            conflicts,
-        };
-        plan.id = crate::merge_state::merge_plan_id(&plan).map_err(map_cas)?;
-        self.store.write_merge_plan(&plan).map_err(map_cas)?;
-        Ok(plan)
+        crate::repository::Repository::from_arc(self.store.clone()).merge_plan(source, target)
     }
 
     /// Apply one conflict resolution and, once every path is resolved,
@@ -5099,59 +4796,20 @@ impl AgentVfs {
         resolution: crate::merge_state::MergeResolution,
     ) -> io::Result<crate::merge_state::MergePlan> {
         let _control = self.control_lock();
-        let mut stored = self.store.read_merge_plan(id).map_err(map_cas)?;
-        if stored.plan.prepared_commit.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "agentvfs: cannot resolve conflicts after merge publication is prepared",
-            ));
-        }
-        let conflict = stored
-            .plan
-            .conflicts
-            .iter_mut()
-            .find(|conflict| conflict.path == path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "agentvfs: merge conflict path not found"))?;
-        crate::merge_state::validate_merge_resolution(&self.store, &resolution).map_err(map_cas)?;
-        conflict.resolution = Some(resolution);
-
-        if !stored.plan.unresolved() {
-            let base = crate::merge_state::load_commit_tree(&self.store, &stored.plan.base).map_err(map_cas)?;
-            let ours = crate::merge_state::load_commit_tree(&self.store, &stored.plan.ours).map_err(map_cas)?;
-            let theirs = crate::merge_state::load_commit_tree(&self.store, &stored.plan.theirs).map_err(map_cas)?;
-            crate::merge_state::apply_merge_resolutions(&self.store, &base, &ours, &theirs, &stored.plan.conflicts).map_err(map_cas)?;
-            let base = crate::merge_state::commit_merge_tree(&base, &self.store).map_err(map_cas)?;
-            let ours = crate::merge_state::commit_merge_tree(&ours, &self.store).map_err(map_cas)?;
-            let theirs = crate::merge_state::commit_merge_tree(&theirs, &self.store).map_err(map_cas)?;
-            match crate::merge::three_way_merge(&self.store, &base, &ours, &theirs).map_err(map_cas)? {
-                crate::merge::MergeTreeOutcome::Merged(tree) => {
-                    ensure_working_tree_identities(&self.store, &tree)?;
-                    stored.plan.tree = Some(crate::merge_state::serialize_merge_tree(&tree, &self.store).map_err(map_cas)?);
-                    stored.plan.status = crate::merge_state::MergePlanStatus::Ready;
-                }
-                crate::merge::MergeTreeOutcome::Conflicts(conflicts) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("agentvfs: resolutions leave {} structural conflicts", conflicts.len()),
-                    ));
-                }
-            }
-        }
-        self.store.write_merge_plan(&stored.plan).map_err(map_cas)?;
-        Ok(stored.plan)
+        crate::repository::Repository::from_arc(self.store.clone()).merge_resolve(id, path, resolution)
     }
 
     /// Return a durable merge plan, including all conflicts and resolutions.
     pub fn merge_status(&self, id: &Hash) -> io::Result<crate::merge_state::MergePlan> {
         let _control = self.control_lock();
-        Ok(self.store.read_merge_plan(id).map_err(map_cas)?.plan)
+        crate::repository::Repository::from_arc(self.store.clone()).merge_status(id)
     }
 
     /// Abort an active merge and release its GC roots. The merge commit and
     /// its parents are not affected if the plan was already published.
     pub fn merge_abort(&self, id: &Hash) -> io::Result<bool> {
         let _control = self.control_lock();
-        self.store.delete_merge_plan(id).map_err(map_cas)
+        crate::repository::Repository::from_arc(self.store.clone()).merge_abort(id)
     }
 
     /// Publish a ready merge plan. Fast-forward moves only the ref; a real
@@ -5160,8 +4818,7 @@ impl AgentVfs {
     /// failure so the caller can retry or abort without losing its history.
     pub fn merge_commit(&self, id: &Hash) -> io::Result<CommitOutcome> {
         let control = self.control_lock();
-        let stored = self.store.read_merge_plan(id).map_err(map_cas)?;
-        let mut plan = stored.plan;
+        let plan = self.store.read_merge_plan(id).map_err(map_cas)?.plan;
         if plan.unresolved() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -5171,107 +4828,22 @@ impl AgentVfs {
         if control.branch == plan.target_branch {
             self.force_land_locked(&plan.target_branch)?;
         }
-
-        let (root, commit) = match plan.kind {
-            crate::merge::MergeKind::UpToDate => {
-                (store_commit(&self.store, &plan.ours)?.tree, plan.ours)
-            }
-            crate::merge::MergeKind::FastForward => {
-                (store_commit(&self.store, &plan.theirs)?.tree, plan.theirs)
-            }
-            crate::merge::MergeKind::Merge => {
-                let root = plan.tree.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "agentvfs: merge plan is ready but has no tree",
-                    )
-                })?;
-                let commit = if let Some(commit) = plan.prepared_commit {
-                    let prepared = store_commit(&self.store, &commit)?;
-                    if prepared.tree != root || prepared.parents != vec![plan.ours, plan.theirs] {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "agentvfs: prepared merge commit does not match its plan",
-                        ));
-                    }
-                    commit
-                } else {
-                    let mut commit = Commit::new(
-                        root,
-                        vec![plan.ours, plan.theirs],
-                        commit_timestamp_ns(),
-                    );
-                    commit.label = format!("merge {} into {}", plan.theirs, plan.target_branch);
-                    let commit = self.store.write_commit(&commit).map_err(map_cas)?;
-                    plan.prepared_commit = Some(commit);
-                    self.store.write_merge_plan(&plan).map_err(map_cas)?;
-                    commit
-                };
-                (root, commit)
-            }
-        };
-        let current = self.store.read_ref(&plan.target_branch).map_err(map_cas)?;
-        let needs_publish = match plan.kind {
-            crate::merge::MergeKind::UpToDate => {
-                if current != Some(plan.ours) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("agentvfs: target branch '{}' advanced during merge", plan.target_branch),
-                    ));
-                }
-                false
-            }
-            crate::merge::MergeKind::FastForward => {
-                if current == Some(plan.theirs) {
-                    false
-                } else if current == Some(plan.ours) {
-                    true
-                } else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("agentvfs: target branch '{}' advanced during merge", plan.target_branch),
-                    ));
-                }
-            }
-            crate::merge::MergeKind::Merge => {
-                if current == Some(commit) {
-                    false
-                } else if current == Some(plan.ours) {
-                    true
-                } else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("agentvfs: target branch '{}' advanced during merge", plan.target_branch),
-                    ));
-                }
-            }
-        };
-        if needs_publish
-            && !self
-                .store
-                .compare_and_swap_ref(&plan.target_branch, Some(plan.ours), &commit)
-                .map_err(map_cas)?
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("agentvfs: target branch '{}' advanced during merge", plan.target_branch),
-            ));
-        }
-
-        if let Some(hook) = self
-            .merge_post_publish_hook
-            .lock()
-            .expect("merge post-publish hook mutex poisoned")
-            .as_ref()
-        {
-            hook()?;
-        }
-
         let mounted = control.branch == plan.target_branch;
-        if mounted {
-            self.swap_tree(&root, None)?;
-        }
-        self.store.delete_merge_plan(id).map_err(map_cas)?;
+        let published = crate::repository::Repository::from_arc(self.store.clone())
+            .merge_commit_with(id, |root, _commit| {
+                if let Some(hook) = self
+                    .merge_post_publish_hook
+                    .lock()
+                    .expect("merge post-publish hook mutex poisoned")
+                    .as_ref()
+                {
+                    hook()?;
+                }
+                if mounted {
+                    self.swap_tree(root, None)?;
+                }
+                Ok(())
+            })?;
         drop(control);
         if mounted && self.notify_on {
             let batch = crate::notify::NotifyBatch::invalidate_all();
@@ -5287,8 +4859,8 @@ impl AgentVfs {
             }
         }
         Ok(CommitOutcome {
-            root,
-            commit,
+            root: published.root,
+            commit: published.commit,
             objects: 0,
             ingest: IngestStats::default(),
             harvest: None,

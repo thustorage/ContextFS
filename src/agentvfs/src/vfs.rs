@@ -5295,6 +5295,28 @@ impl AgentVfs {
         })
     }
 
+    /// Fetch a source branch's exact commit closure into a local tracking ref.
+    /// The mounted view is unchanged; the fetched ref can feed merge_plan.
+    /// The control lock is held throughout transfer, serializing ref-plane
+    /// operations and checkpoints while a large closure is copied.
+    pub fn fetch_ref(
+        &self,
+        source: &ObjectStore,
+        source_ref: &str,
+        remote_ref: &str,
+        expected_old: Option<Hash>,
+    ) -> io::Result<crate::transfer::FetchOutcome> {
+        let control = self.control_lock();
+        if remote_ref == control.branch {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: fetch destination must be a tracking ref, not the mounted branch",
+            ));
+        }
+        crate::transfer::fetch_ref(source, source_ref, &self.store, remote_ref, expected_old)
+            .map_err(map_cas)
+    }
+
     /// Branch-create: a new ref `name` pointing at `from` (default: the
     /// mounted branch's current head). O(1) — one pack head record; the
     /// mounted branch and tree are unchanged. Ref names are validated by

@@ -872,3 +872,95 @@ fn inprocess_fork_simulation() {
         "child packs hold only divergence: {c1_data}, {c2_data} vs parent {p_data}"
     );
 }
+
+
+#[test]
+fn sandbox_children_fetch_and_merge_into_advanced_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pstore = tmp.path().join("parent");
+    let s1 = tmp.path().join("child1");
+    let s2 = tmp.path().join("child2");
+    let parent = mount_at(&pstore, &tmp.path().join("cache-p"), "main");
+    write_file(&parent, "/shared.txt", b"fork-point").unwrap();
+    parent.commit().unwrap();
+    let state = parent.save_state().unwrap();
+
+    let c1 = mount_layered(&s1, &pstore, &tmp.path().join("cache-c1"), "main");
+    c1.restore_state(&state).unwrap();
+    let c2 = mount_layered(&s2, &pstore, &tmp.path().join("cache-c2"), "main");
+    c2.restore_state(&state).unwrap();
+    write_file(&c1, "/child1.txt", b"child one").unwrap();
+    c1.commit().unwrap();
+    let c1_head = c1.object_store().read_ref("main").unwrap().unwrap();
+    write_file(&c2, "/child2.txt", b"child two").unwrap();
+    c2.commit().unwrap();
+    let c2_head = c2.object_store().read_ref("main").unwrap().unwrap();
+
+    write_file(&parent, "/parent-later.txt", b"parent after fork").unwrap();
+    parent.commit().unwrap();
+    let parent_head = parent.object_store().read_ref("main").unwrap().unwrap();
+    let err = parent
+        .fetch_ref(c1.object_store(), "main", "main", Some(parent_head))
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(parent.object_store().read_ref("main").unwrap(), Some(parent_head));
+
+    let fetched = parent
+        .fetch_ref(c1.object_store(), "main", "remotes/child1/main", None)
+        .unwrap();
+    assert_eq!(fetched.commit, c1_head);
+    assert!(fetched.stats.objects_present > 0);
+    assert_eq!(c1.object_store().read_ref("main").unwrap(), Some(c1_head));
+    let plan = parent.merge_plan("remotes/child1/main", "main").unwrap();
+    assert!(matches!(plan.kind, agentvfs::merge::MergeKind::Merge));
+    assert!(plan.conflicts.is_empty());
+    let merged1 = parent.merge_commit(&plan.id).unwrap();
+    assert_eq!(
+        parent.object_store().read_commit(&merged1.commit).unwrap().parents,
+        vec![parent_head, c1_head]
+    );
+    assert_eq!(read_file(&parent, "/child1.txt").unwrap(), b"child one");
+    assert_eq!(read_file(&parent, "/parent-later.txt").unwrap(), b"parent after fork");
+
+    parent
+        .fetch_ref(c2.object_store(), "main", "remotes/child2/main", None)
+        .unwrap();
+    let plan = parent.merge_plan("remotes/child2/main", "main").unwrap();
+    assert!(matches!(plan.kind, agentvfs::merge::MergeKind::Merge));
+    assert!(plan.conflicts.is_empty());
+    let merged2 = parent.merge_commit(&plan.id).unwrap();
+    assert_eq!(
+        parent.object_store().read_commit(&merged2.commit).unwrap().parents,
+        vec![merged1.commit, c2_head]
+    );
+    assert_eq!(parent.object_store().list_refs().unwrap().len(), 3);
+
+    drop(c1);
+    drop(c2);
+    let pending: Vec<_> = parent.object_store().drain_pending().into_iter().collect();
+    parent.object_store().fsync_pending(&pending).unwrap();
+    parent.gc_store(false).unwrap();
+    assert_eq!(
+        parent.object_store().read_commit(&merged2.commit).unwrap().parents,
+        vec![merged1.commit, c2_head]
+    );
+    drop(parent);
+
+    let parent = mount_at(&pstore, &tmp.path().join("cache-p-reopen"), "main");
+    for (path, content) in [
+        ("/shared.txt", b"fork-point".as_slice()),
+        ("/child1.txt", b"child one".as_slice()),
+        ("/child2.txt", b"child two".as_slice()),
+        ("/parent-later.txt", b"parent after fork".as_slice()),
+    ] {
+        assert_eq!(read_file(&parent, path).unwrap(), content, "{path}");
+    }
+    assert_eq!(
+        parent.object_store().read_ref("remotes/child1/main").unwrap(),
+        Some(c1_head)
+    );
+    assert_eq!(
+        parent.object_store().read_ref("remotes/child2/main").unwrap(),
+        Some(c2_head)
+    );
+}

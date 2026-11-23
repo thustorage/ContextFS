@@ -30,6 +30,7 @@ pub mod notify;
 pub mod object_store;
 pub mod pack_store;
 mod reuse_cache;
+pub mod transfer;
 pub mod tree_delta;
 pub mod tree_serialize;
 pub mod upper_harvest;

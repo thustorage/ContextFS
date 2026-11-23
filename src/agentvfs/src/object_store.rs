@@ -152,6 +152,25 @@ impl ObjectStore {
         &self.root
     }
 
+    pub(crate) fn transfer_parent(&self) -> Option<&ObjectStore> {
+        self.parent.as_deref()
+    }
+
+    pub(crate) fn create_transfer_pin(&self, id: &str, root: Option<&Hash>) -> Result<Option<std::fs::File>> {
+        match &self.backend {
+            Backend::Dir => Ok(None),
+            Backend::Pack(_) => {
+                let mut roots: Vec<Hash> = self.list_refs()?.into_iter().map(|(_, root)| root).collect();
+                if let Some(root) = root {
+                    if self.object_exists(root) && !roots.contains(root) {
+                        roots.push(*root);
+                    }
+                }
+                crate::pack_store::create_store_pin(&self.root, id, &roots).map(Some)
+            }
+        }
+    }
+
     /// Pack layout: one append-only data file plus one append-only metadata
     /// file per store.
     pub fn new_pack(root: &Path) -> Self {
@@ -1206,18 +1225,29 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
     }
 
     /// Append `tag || body` indexed under an explicit `hash` — ordinarily
-    /// `object_hash(tag, body)`; the Phase 8.5 manifest is instead keyed by
-    /// the whole-file blob hash its chunks reassemble to.
-    fn write_object_keyed(&self, tag: &[u8], body: &[u8], hash: &Hash) -> Result<()> {
+    /// `object_hash(tag, body)`; a Phase 8.5 manifest or canonical transfer
+    /// instead retains the source store's content identity.
+    pub(crate) fn write_object_keyed(&self, tag: &[u8], body: &[u8], hash: &Hash) -> Result<()> {
+        self.write_object_keyed_impl(tag, body, hash, true)
+    }
+
+    /// Transfer flattens destination layers: every fetched object is owned by
+    /// the destination even when its parent currently holds the same bytes.
+    pub(crate) fn write_transfer_object_keyed(&self, tag: &[u8], body: &[u8], hash: &Hash) -> Result<()> {
+        self.write_object_keyed_impl(tag, body, hash, false)
+    }
+
+    fn write_object_keyed_impl(&self, tag: &[u8], body: &[u8], hash: &Hash, dedup_parent: bool) -> Result<()> {
         match &self.backend {
             Backend::Dir => self.write_object_dir_keyed(tag, body, hash),
             Backend::Pack(p) => {
-                // Layered dedup: a parent-layer hit means NO child append
-                // (spec: writes consult the merged index; the read-only
-                // parent's open-time snapshot can never go stale).
-                if let Some(parent) = &self.parent {
-                    if parent.object_exists(hash) {
-                        return Ok(());
+                if dedup_parent {
+                    // Ordinary layered writes dedup against the parent;
+                    // transfer deliberately does not take this shortcut.
+                    if let Some(parent) = &self.parent {
+                        if parent.object_exists(hash) {
+                            return Ok(());
+                        }
                     }
                 }
                 let mut lk = self

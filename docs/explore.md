@@ -4,9 +4,9 @@
 
 This file is the branch's concise design and evidence record. It preserves the section numbering used by older specs and scripts. Per-phase designs remain in `docs/superpowers/specs/`, gate and spike evidence in `scripts/` and `out/`, and benchmark details in `benchmarks/agent-state/`. The original detailed history is available in git history; this record no longer duplicates every incident, knob, and matrix generation.
 
-- Branch: `explore`, through p132 (2026-11-23).
+- Branch: `explore`, through p133 (2026-11-23).
 - Active implementation: **Rust only** (`src/agentvfs/` plus the Rust vendored/VMM integration it requires). The C++ tree (`src/cas/`) is a legacy implementation used only for historical, format, and semantic reference; it receives no new collaboration features and is not the future host product path.
-- Recorded validation at p130: 750 `agentvfs` tests, workspace clippy clean, gate9d 43/43, and the gate14 fs-arm certification column 48/48. At p131: 763 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and the 13 checkpoint-fence cells pass. At p132: 785 `agentvfs` tests and workspace clippy pass; the two block merge cells also pass 20 repeated runs. gate9d was attempted at p131 but its D2 eager-restore step failed identically with the pre-P131 release control, so no new VM-gate pass is claimed for either phase. These entries distinguish the current checks from the historical p130 VM-gate records.
+- Recorded validation at p130: 750 `agentvfs` tests, workspace clippy clean, gate9d 43/43, and the gate14 fs-arm certification column 48/48. At p131: 763 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and the 13 checkpoint-fence cells pass. At p132: 785 `agentvfs` tests and workspace clippy pass; the two block merge cells also pass 20 repeated runs. At p133: 796 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, and workspace clippy pass. gate9d was attempted at p131 but its D2 eager-restore step failed identically with the pre-P131 release control, so no new VM-gate pass is claimed for either phase. These entries distinguish the current checks from the historical p130 VM-gate records.
 - **Current product gap:** the storage and sandbox mechanisms are substantially more complete than the collaboration semantics. The recommended implementation priorities are in §17.
 
 ## 1. Decision
@@ -135,8 +135,9 @@ Closed staged-size, DAX-coherence, layout, and reclaim-wedge defects; added the 
 - **p129–p130:** sparse rollback/commit deltas, parent-linked sparse memory manifests, reuse overlays, and negotiated release-less read-only DAX opens. Optional children indexes, family hints, and sibling echo remained off when their end-to-end results did not justify them.
 - **p131 — Rust Commit DAG + atomic refs:** added versioned commits with parents, Agent/task metadata, and optional state/runtime links; expected-old CAS publication; canonical deterministic legacy-tree migration that reuses existing tree commits; exact commit reset; v5 state blobs carrying both commit and tree identities; and commit-aware GC/store inspection. External `root`, block images, and memsnap anchors retain tree-hash semantics, while status/checkpoint responses also expose `commit`. Same-tree checkpoints reuse the current commit rather than growing empty history.
 - **p132 — Rust three-way merge + conflict lifecycle:** added deterministic multi-parent merge-base, fast-forward/up-to-date handling, semantic metadata comparison, structural conflicts, durable `mplan` objects with restart support, resolution/abort, two-parent merge commits, and expected-old CAS publication. Prepared commit ids are persisted before publication for idempotent post-crash retry; mounted-target capture isolation preserves other branches. Active plans pin their histories, prepared commits, and custom resolution closures in GC. Structural replacement handles descendants explicitly, custom Tree resolutions materialize the complete subtree, and final merge trees receive any missing inode identities. Internal directory mtimes are excluded from conflict detection while hardlink group identity is preserved.
+- **p133 — Cross-store closure transfer + sandbox merge:** added canonical streaming export/import and direct commit fetch with source-keyed manifest identities, complete destination verification, per-tag input limits, and expected-old remote-tracking ref CAS. Transfer pins cover every source/destination layer without introducing nonresident stale roots; layered destinations own the complete fetched closure rather than deduplicating it back into a parent whose GC could reclaim it. Two sandbox children and an advancing parent now form real two-parent merge commits, surviving GC and an independent parent-store restart. Runtime-memory-linked commits are explicitly rejected because MemStore migration is a separate protocol; no runtime link is silently discarded.
 
-The p108–p130 arc added no collaboration semantics. P131 lands the P0.1 history model and the P0.2 CAS/reset subset; P132 lands the P0.4 merge/conflict workflow. Workspace inspection APIs, revert/reflog retention, and cross-store integration remain open.
+The p108–p130 arc added no collaboration semantics. P131 lands the P0.1 history model and the P0.2 CAS/reset subset; P132 lands the P0.4 merge/conflict workflow; P133 lands P0.5 cross-store filesystem integration. Workspace inspection APIs, revert/reflog retention, and deployment-wide release coverage remain open.
 
 ## 7. The agent-state benchmark harness
 
@@ -421,7 +422,7 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 
 **Status:** satisfied by deterministic merge-base, semantic three-way merge, durable active plans with resolution/abort, idempotent prepared-commit publication after crash windows, canonical legacy ancestry, restart coverage, and active-plan GC. Structural and custom-subtree resolutions preserve explicit conflict choices and materialize complete, mountable trees. Text-level and rename-aware merge remain future work by design.
 
-#### P0.5 Enable cross-store integration for sandbox children
+#### P0.5 Enable cross-store integration for sandbox children — LANDED (p133)
 
 - Implement local object-closure import/export for commits, trees, blobs, attrs, chunks, and required refs. Verify hashes and fail loudly on incomplete closures.
 - Allow a parent/integration repository to fetch a child commit, merge it with the parent's continued history, and retain the child and parent as merge parents.
@@ -430,6 +431,8 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 - Use the existing virtio-fs and layered-store paths as soon as P0.1–P0.4 vertical slices become available. This is a required sandbox collaboration milestone, not an optional follow-up to a host-only product.
 
 **Exit condition:** two sandbox children diverge from one fork point while the parent also advances; each child can be integrated with a real merge commit and without losing the parent's later writes. The same transfer and merge machinery is reusable when host and sandbox workspaces share a repository.
+
+**Status:** satisfied for filesystem commits by verified canonical transfer, expected-old tracking refs, layered closure ownership, transfer-wide GC leases, and the two-child/advancing-parent merge test with GC and restart. Runtime-memory-linked commits fail loudly because MemStore migration is separate; network/HTTP fetch, runtime snapshot transfer, and remote-ref lifecycle management remain follow-up work rather than being silently treated as complete.
 
 #### P0.6 Make sandbox, host, and mixed deployment coverage a Rust release gate
 

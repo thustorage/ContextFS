@@ -99,6 +99,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::commit::{decode_commit, COMMIT_TAG};
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
+use crate::merge_state::{MergeResolution, StoredMergePlan};
 use crate::object_store::{manifest_chunk_count, BlobHandle};
 use crate::tree_serialize::deserialize_tree_entries;
 use crate::working_tree::EntryKind;
@@ -2190,8 +2191,9 @@ impl PackStore {
     /// (reachability-based reclaim — which snapshots the world still
     /// wants, a liveness policy — is the recorded future memory-aware GC).
     /// GC 结果度量（p112c/d）。
+    #[cfg(test)]
     pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
-        self.compact_ext(pending, &[], false, None).map(|_| ())
+        self.compact_ext(pending, &[], false, None, &[]).map(|_| ())
     }
 
     /// p112c/d: the parameterized sweep. `extra_roots` extend the mark root
@@ -2207,6 +2209,7 @@ impl PackStore {
         extra_roots: &[Hash],
         reclaim_mem: bool,
         parent: Option<&PackStore>,
+        merge_plans: &[StoredMergePlan],
     ) -> Result<GcOutcome> {
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
@@ -2241,6 +2244,33 @@ impl PackStore {
         let mut linked_mem_anchors: BTreeSet<(Hash, Hash)> = BTreeSet::new();
         let mut stack: Vec<Hash> = heads_snap.values().map(|h| h.root).collect();
         stack.extend_from_slice(extra_roots);
+        // Active merge plans are retention roots: their three commits and
+        // any resolved tree keep the whole DAG alive. Custom resolutions may
+        // also introduce blob/attrs objects not yet named by a commit.
+        for stored in merge_plans {
+            marked.insert(stored.object_hash);
+            stack.push(stored.plan.base);
+            stack.push(stored.plan.ours);
+            stack.push(stored.plan.theirs);
+            if let Some(tree) = stored.plan.tree {
+                stack.push(tree);
+            }
+            if let Some(commit) = stored.plan.prepared_commit {
+                stack.push(commit);
+            }
+            for conflict in &stored.plan.conflicts {
+                if let Some(MergeResolution::Entry(entry)) = conflict.resolution {
+                    if entry.kind == EntryKind::Tree && !entry.hash.is_zero() {
+                        stack.push(entry.hash);
+                    } else if !entry.hash.is_zero() {
+                        marked.insert(entry.hash);
+                    }
+                    if let Some(attrs) = entry.attrs {
+                        marked.insert(attrs);
+                    }
+                }
+            }
+        }
         let mut seen_versions: BTreeSet<Hash> = BTreeSet::new();
         while let Some(t) = stack.pop() {
             if !seen_versions.insert(t) {

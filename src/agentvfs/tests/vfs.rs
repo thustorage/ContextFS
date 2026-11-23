@@ -3926,6 +3926,34 @@ fn notify_branch_select_emits_invalidation_batch() {
     assert!(lp(&fs, "/new-on-exp.txt").is_err());
 }
 
+#[test]
+fn notify_merge_emits_invalidation_batch() {
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone(), dark_flag());
+
+    write_file(&fs, "/shared.txt", b"base").unwrap();
+    fs.commit().unwrap();
+    fs.branch_create("feature", None).unwrap();
+    write_file(&fs, "/ours.txt", b"ours").unwrap();
+    fs.commit().unwrap();
+    fs.branch_select("feature").unwrap();
+    write_file(&fs, "/theirs.txt", b"theirs").unwrap();
+    fs.commit().unwrap();
+    fs.branch_select("main").unwrap();
+    sink.batches.lock().unwrap().clear();
+
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    fs.merge_commit(&plan.id).unwrap();
+    let batches = sink.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1, "one INVALIDATE_ALL per mounted merge: {batches:?}");
+    assert!(batches[0].is_invalidate_all());
+    assert!(batches[0].records().is_empty());
+    assert_eq!(read_file(&fs, "/ours.txt").unwrap(), b"ours");
+    assert_eq!(read_file(&fs, "/theirs.txt").unwrap(), b"theirs");
+}
+
 // ---------------------------------------------------------------------------
 // p120 — notify phase 2: the conditional TTL + the ATTR_UPDATE pushes
 // ---------------------------------------------------------------------------

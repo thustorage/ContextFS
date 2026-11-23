@@ -2031,6 +2031,122 @@ fn async_harvest_force_land_ordering() {
     );
 }
 
+#[test]
+fn async_harvest_merge_force_lands_and_rejects_stale_target() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let o1 = h.commit().expect("commit k1");
+    fs.branch_create("alt", Some(&o1.root)).unwrap();
+    fs.branch_create("source", Some(&o1.root)).unwrap();
+
+    let edit = |upper: &str, body: &[u8]| {
+        let host = tmp.path().join("payload");
+        std::fs::write(&host, body).unwrap();
+        let out = Command::new("debugfs")
+            .arg("-w")
+            .arg("-R")
+            .arg(format!("write {} {upper}", host.display()))
+            .arg(images.join("upper.img"))
+            .output()
+            .expect("debugfs edit");
+        assert!(out.status.success(), "debugfs edit failed: {out:?}");
+    };
+
+    fs.branch_select("source").unwrap();
+    edit("/upper/source.txt", b"from source");
+    let _o2 = h.commit().expect("source commit");
+    fs.branch_select("alt").unwrap();
+
+    // merge_plan must force-land plan-tail before reading the target.
+    edit("/upper/plan-tail.txt", b"plan tail");
+    h.capture().expect("capture plan-tail");
+    let plan = fs.merge_plan("source", "alt").unwrap_or_else(|err| {
+        for (branch, head) in fs.object_store().list_refs().unwrap() {
+            eprintln!("merge failure ref {branch}={head}: {:?}", fs.object_store().read_commit(&head));
+        }
+        panic!("merge plan failed: {err:?}");
+    });
+    assert!(plan.tree.is_some());
+    assert!(matches!(plan.kind, agentvfs::merge::MergeKind::Merge));
+    let landed = committed(&store, "alt");
+    assert!(landed.contains_key(b"/plan-tail.txt".as_slice()));
+
+    // merge_commit must force-land commit-tail, then reject the stale plan
+    // instead of publishing over the newly advanced target.
+    edit("/upper/commit-tail.txt", b"commit tail");
+    h.capture().expect("capture commit-tail");
+    let err = fs.merge_commit(&plan.id).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(committed(&store, "alt").contains_key(b"/commit-tail.txt".as_slice()));
+    assert_ne!(fs.object_store().read_ref("alt").unwrap(), Some(plan.ours));
+    assert!(fs.merge_status(&plan.id).is_ok());
+    assert!(fs.merge_abort(&plan.id).unwrap());
+
+    // With no pending capture, the same source can be merged and all three
+    // landed contributions survive publication.
+    let plan = fs.merge_plan("source", "alt").unwrap();
+    let outcome = fs.merge_commit(&plan.id).unwrap();
+    assert_eq!(outcome.root, plan.tree.unwrap());
+    let final_tree = committed(&store, "alt");
+    for path in [b"/source.txt".as_slice(), b"/plan-tail.txt", b"/commit-tail.txt"] {
+        assert!(final_tree.contains_key(path), "missing {path:?}");
+    }
+}
+
+#[test]
+fn async_harvest_merge_does_not_land_mounted_capture_into_other_branch() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    h.commit().expect("commit base");
+    let base = fs.object_store().read_ref("main").unwrap().unwrap();
+    fs.branch_create("alt", None).unwrap();
+    let plan = fs.merge_plan("main", "alt").unwrap();
+
+    let host = tmp.path().join("payload");
+    std::fs::write(&host, b"mounted main only").unwrap();
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-R")
+        .arg(format!("write {} /upper/main-only.txt", host.display()))
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("debugfs edit");
+    assert!(out.status.success(), "debugfs edit failed: {out:?}");
+    h.capture().expect("capture mounted main");
+
+    fs.merge_commit(&plan.id).expect("non-mounted up-to-date merge");
+    assert_eq!(fs.object_store().read_ref("alt").unwrap(), Some(base));
+    assert!(!committed(&store, "alt").contains_key(b"/main-only.txt".as_slice()));
+
+    let plan = fs.merge_plan("main", "alt").expect("plan for non-mounted target");
+    assert_eq!(plan.ours, base);
+    assert_eq!(fs.object_store().read_ref("alt").unwrap(), Some(base));
+    assert!(fs.merge_abort(&plan.id).unwrap());
+    h.commit().expect("land mounted main capture");
+    assert!(committed(&store, "main").contains_key(b"/main-only.txt".as_slice()));
+    assert!(!committed(&store, "alt").contains_key(b"/main-only.txt".as_slice()));
+}
+
 /// The crash window (spec hazard 4 + validation item 1's "drop between
 /// capture and land"): with a capture unlanded, the CAS ref is unchanged
 /// (the checkpoint never existed), a restart discards the orphaned

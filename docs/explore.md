@@ -4,9 +4,9 @@
 
 This file is the branch's concise design and evidence record. It preserves the section numbering used by older specs and scripts. Per-phase designs remain in `docs/superpowers/specs/`, gate and spike evidence in `scripts/` and `out/`, and benchmark details in `benchmarks/agent-state/`. The original detailed history is available in git history; this record no longer duplicates every incident, knob, and matrix generation.
 
-- Branch: `explore`, through p131 (2026-11-23).
+- Branch: `explore`, through p132 (2026-11-23).
 - Active implementation: **Rust only** (`src/agentvfs/` plus the Rust vendored/VMM integration it requires). The C++ tree (`src/cas/`) is a legacy implementation used only for historical, format, and semantic reference; it receives no new collaboration features and is not the future host product path.
-- Recorded validation at p130: 750 `agentvfs` tests, workspace clippy clean, gate9d 43/43, and the gate14 fs-arm certification column 48/48. At p131: 763 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and the 13 checkpoint-fence cells pass. gate9d was attempted but its D2 eager-restore step failed identically with the pre-P131 release control, so no P131 VM-gate pass is claimed. These entries distinguish the current P131 checks from the historical p130 VM-gate records.
+- Recorded validation at p130: 750 `agentvfs` tests, workspace clippy clean, gate9d 43/43, and the gate14 fs-arm certification column 48/48. At p131: 763 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and the 13 checkpoint-fence cells pass. At p132: 785 `agentvfs` tests and workspace clippy pass; the two block merge cells also pass 20 repeated runs. gate9d was attempted at p131 but its D2 eager-restore step failed identically with the pre-P131 release control, so no new VM-gate pass is claimed for either phase. These entries distinguish the current checks from the historical p130 VM-gate records.
 - **Current product gap:** the storage and sandbox mechanisms are substantially more complete than the collaboration semantics. The recommended implementation priorities are in §17.
 
 ## 1. Decision
@@ -57,7 +57,7 @@ Resolution is WorkingTree delta (including tombstones) → WorkingTree base → 
 
 - **Tier 1 — Visible:** writes update staged state and the working view.
 - **Tier 2 — Durable bytes:** guest `fsync` persists pack data, but does not create a version. `AGENTVFS_DEFER_FSYNC_MS=50` is the recorded default, allowing a bounded durability window.
-- **Tier 3 — Committed:** checkpoint serializes a locked tree snapshot and publishes a ref. Active Rust currently publishes a tree root directly; the legacy C++ implementation's parent-linked commit object is a reference for the Rust Commit DAG required by §17.
+- **Tier 3 — Committed:** checkpoint serializes a locked tree snapshot and atomically publishes a versioned commit ref naming that tree and its parents. External image/root interfaces retain tree-hash semantics; legacy bare-tree refs migrate to canonical commit identities before new ancestry or merge publication.
 
 Pack records are length-prefixed and checksummed. Recovery keeps the last complete data-before-metadata prefix and truncates torn tails. Large files use deduplicated chunks and manifests. Compressed stores are the default for new stores; indexes and metadata compaction bound reopen and append costs. GC must retain every live ref and every object reachable from pins and paired memory anchors.
 
@@ -127,15 +127,16 @@ Added negative-dentry caching, no-opendir, compound read-only opens, vring polli
 
 Closed staged-size, DAX-coherence, layout, and reclaim-wedge defects; added the shared content-addressed DAX cache. The final posture uses DAX selectively on eligible base files, with normal FUSE fallback for writable or unmappable content.
 
-### 6.10 Post-record optimization arc (p108–p131)
+### 6.10 Post-record optimization arc (p108–p132)
 
 - **p108–p115:** parallel memory landing, earlier land triggers, branch deletion with ref tombstones, GC roots/pins/memory anchors, and incremental Merkle commit.
 - **p116–p121:** threaded and family-shared memory serving, compression by default, and the virtio-fs notify/ATTR_UPDATE channel with conditional TTLs.
 - **p122–p128:** drained fs-arm in-place rollback, live-view visibility fixes, coarse-then-lazy invalidation, and guest readdir-cache correctness.
 - **p129–p130:** sparse rollback/commit deltas, parent-linked sparse memory manifests, reuse overlays, and negotiated release-less read-only DAX opens. Optional children indexes, family hints, and sibling echo remained off when their end-to-end results did not justify them.
-- **p131 — Rust Commit DAG + atomic refs:** added versioned commits with parents, Agent/task metadata, and optional state/runtime links; expected-old CAS publication; lazy legacy-tree migration; exact commit reset; v5 state blobs carrying both commit and tree identities; and commit-aware GC/store inspection. External `root`, block images, and memsnap anchors retain tree-hash semantics, while status/checkpoint responses also expose `commit`. Same-tree checkpoints reuse the current commit rather than growing empty history.
+- **p131 — Rust Commit DAG + atomic refs:** added versioned commits with parents, Agent/task metadata, and optional state/runtime links; expected-old CAS publication; canonical deterministic legacy-tree migration that reuses existing tree commits; exact commit reset; v5 state blobs carrying both commit and tree identities; and commit-aware GC/store inspection. External `root`, block images, and memsnap anchors retain tree-hash semantics, while status/checkpoint responses also expose `commit`. Same-tree checkpoints reuse the current commit rather than growing empty history.
+- **p132 — Rust three-way merge + conflict lifecycle:** added deterministic multi-parent merge-base, fast-forward/up-to-date handling, semantic metadata comparison, structural conflicts, durable `mplan` objects with restart support, resolution/abort, two-parent merge commits, and expected-old CAS publication. Prepared commit ids are persisted before publication for idempotent post-crash retry; mounted-target capture isolation preserves other branches. Active plans pin their histories, prepared commits, and custom resolution closures in GC. Structural replacement handles descendants explicitly, custom Tree resolutions materialize the complete subtree, and final merge trees receive any missing inode identities. Internal directory mtimes are excluded from conflict detection while hardlink group identity is preserved.
 
-The p108–p130 arc added no collaboration semantics. P131 lands the P0.1 history model and the P0.2 CAS/reset subset. General merge/conflict workflows, revert/reflog retention, portable workspaces, and cross-store integration remain open.
+The p108–p130 arc added no collaboration semantics. P131 lands the P0.1 history model and the P0.2 CAS/reset subset; P132 lands the P0.4 merge/conflict workflow. Workspace inspection APIs, revert/reflog retention, and cross-store integration remain open.
 
 ## 7. The agent-state benchmark harness
 
@@ -242,7 +243,7 @@ The backend parses guest-controlled FUSE messages on the host. The intended boun
 
 ### Collaboration and repository gaps
 
-- P131 provides Rust commit DAGs and expected-old CAS refs. Still missing: revert/reflog retention, a Rust merge engine, durable conflict workflow, and general cross-store merge.
+- P131 provides Rust commit DAGs and expected-old CAS refs; P132 provides the merge engine and durable conflict lifecycle. Still missing: revert/reflog retention, workspace inspection APIs, and general cross-store merge.
 - Runtime snapshot refs are represented in the commit format, but the full capture/land publication flow still pairs memsnap through the existing tree-root anchor rather than publishing a commit-backpointer to the manifest.
 - No portable Rust workspace identity and API spanning existing sandbox workspaces, future Rust host workspaces, and mixed deployments.
 - No unified dirty-status, history, path-diff, selective-restore, fetch/push, or fan-in API.
@@ -408,7 +409,7 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 
 **Exit condition:** a Rust client can create two workspaces in any supported deployment combination, make independent changes, and inspect identical history/diff semantics. Existing sandbox workspaces use virtio-fs; host workspaces use only Rust code.
 
-#### P0.4 Implement merge and the conflict lifecycle
+#### P0.4 Implement merge and the conflict lifecycle — LANDED (p132)
 
 - Implement merge-base, fast-forward detection, three-way tree merge, and two-parent merge commits in Rust. Legacy `src/cas/branch_merge.cpp` is a semantic reference only, not code to extend or a second implementation to maintain. Define criss-cross behavior rather than silently choosing an arbitrary base forever.
 - Cover the metadata omitted by the legacy prototype's `same_entry`, including `uid/gid/attrs`. Rust merge must cover content, kind, mode, ownership, xattrs, hardlinks, tombstones, and structural file/directory changes.
@@ -417,6 +418,8 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 - P0 may report same-file content differences as whole-file conflicts. Text-level and rename-aware automation belong to P1; manual or agent-assisted resolution must already work in P0.
 
 **Exit condition:** disjoint changes merge cleanly; edit/edit, delete/edit, file/directory, rename, and metadata cases have deterministic results; conflicts carry enough information for a client to resolve, continue, or abort.
+
+**Status:** satisfied by deterministic merge-base, semantic three-way merge, durable active plans with resolution/abort, idempotent prepared-commit publication after crash windows, canonical legacy ancestry, restart coverage, and active-plan GC. Structural and custom-subtree resolutions preserve explicit conflict choices and materialize complete, mountable trees. Text-level and rename-aware merge remain future work by design.
 
 #### P0.5 Enable cross-store integration for sandbox children
 

@@ -417,6 +417,424 @@ fn legacy_tree_head_migrates_before_new_ancestry() {
     );
 }
 
+#[test]
+fn legacy_branch_commit_reuses_the_existing_tree_commit() {
+    let (_t, fs) = mount("main");
+    let base = fs.checkpoint_handle().commit().unwrap();
+    fs.branch_create("alt", Some(&base.root)).unwrap();
+    fs.branch_select("alt").unwrap();
+    write_file(&fs, "/etc/issue", b"canonical legacy parent").unwrap();
+    let next = fs.checkpoint_handle().commit().unwrap();
+    let commit = fs.object_store().read_commit(&next.commit).unwrap();
+    assert_eq!(commit.parents, vec![base.commit]);
+}
+
+fn branched_commits(
+    fs: &AgentVfs,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+) -> (Hash, Hash, Hash) {
+    write_file(fs, "/shared.txt", base).unwrap();
+    let base = fs.commit().unwrap();
+    fs.branch_create("feature", None).unwrap();
+    write_file(fs, "/shared.txt", ours).unwrap();
+    write_file(fs, "/ours.txt", b"ours").unwrap();
+    fs.commit().unwrap();
+    let ours = fs.object_store().read_ref("main").unwrap().unwrap();
+    fs.branch_select("feature").unwrap();
+    write_file(fs, "/shared.txt", theirs).unwrap();
+    write_file(fs, "/theirs.txt", b"theirs").unwrap();
+    fs.commit().unwrap();
+    let theirs = fs.object_store().read_ref("feature").unwrap().unwrap();
+    fs.branch_select("main").unwrap();
+    (base, ours, theirs)
+}
+
+#[test]
+fn merge_clean_fast_forward_and_up_to_date() {
+    let (_t, fs) = mount("main");
+    let (base, ours, theirs) = branched_commits(&fs, b"base", b"base", b"base");
+
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    assert!(matches!(plan.kind, agentvfs::merge::MergeKind::Merge));
+    assert!(plan.conflicts.is_empty());
+    let outcome = fs.merge_commit(&plan.id).unwrap();
+    let merged = fs.object_store().read_commit(&outcome.commit).unwrap();
+    assert_eq!(merged.parents, vec![ours, theirs]);
+    assert_eq!(read_file(&fs, "/shared.txt").unwrap(), b"base");
+    assert_eq!(read_file(&fs, "/ours.txt").unwrap(), b"ours");
+    assert_eq!(read_file(&fs, "/theirs.txt").unwrap(), b"theirs");
+
+    let up = fs.merge_plan("feature", "main").unwrap();
+    assert!(matches!(up.kind, agentvfs::merge::MergeKind::UpToDate));
+    let before = fs.object_store().read_ref("main").unwrap();
+    let noop = fs.merge_commit(&up.id).unwrap();
+    assert_eq!(noop.commit, outcome.commit);
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), before);
+
+    fs.branch_create("same", None).unwrap();
+    let same = fs.merge_plan("main", "same").unwrap();
+    assert!(matches!(same.kind, agentvfs::merge::MergeKind::UpToDate));
+    let same_outcome = fs.merge_commit(&same.id).unwrap();
+    assert_eq!(same_outcome.commit, outcome.commit);
+
+    fs.branch_create("ff", Some(&base)).unwrap();
+    let ff = fs.merge_plan("feature", "ff").unwrap();
+    assert!(matches!(ff.kind, agentvfs::merge::MergeKind::FastForward));
+    let forwarded = fs.merge_commit(&ff.id).unwrap();
+    assert_eq!(forwarded.commit, theirs);
+    assert_eq!(fs.object_store().read_ref("ff").unwrap(), Some(theirs));
+}
+
+#[test]
+fn merge_conflict_resolution_and_abort() {
+    let (_t, fs) = mount("main");
+    let (_base, ours, _theirs) = branched_commits(&fs, b"base", b"ours", b"theirs");
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].path, b"/shared.txt");
+    let before = fs.object_store().read_ref("main").unwrap();
+    assert_eq!(fs.merge_commit(&plan.id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), before);
+
+    let ready = fs
+        .merge_resolve(
+            &plan.id,
+            b"/shared.txt",
+            agentvfs::merge_state::MergeResolution::Theirs,
+        )
+        .unwrap();
+    assert!(ready.tree.is_some());
+    let merged = fs.merge_commit(&ready.id).unwrap();
+    assert_eq!(fs.object_store().read_commit(&merged.commit).unwrap().parents, vec![ours, ready.theirs]);
+    assert_eq!(read_file(&fs, "/shared.txt").unwrap(), b"theirs");
+    assert!(fs.merge_status(&ready.id).is_err(), "published plan is closed");
+
+    let aborted = fs.merge_plan("feature", "main").unwrap();
+    assert!(fs.merge_abort(&aborted.id).unwrap());
+    assert!(!fs.merge_abort(&aborted.id).unwrap());
+    assert!(fs.merge_status(&aborted.id).is_err());
+}
+
+#[test]
+fn merge_file_resolution_replaces_an_added_directory() {
+    let (_t, fs) = mount("main");
+    fs.commit().unwrap();
+    fs.branch_create("feature", None).unwrap();
+    fs.mkdir(&ctx(), ROOT_ID, &cstr("p"), 0o755, 0).unwrap();
+    write_file(&fs, "/p/x", b"ours child").unwrap();
+    fs.commit().unwrap();
+    fs.branch_select("feature").unwrap();
+    write_file(&fs, "/p", b"theirs file").unwrap();
+    fs.commit().unwrap();
+    fs.branch_select("main").unwrap();
+
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].path, b"/p");
+    let ready = fs
+        .merge_resolve(&plan.id, b"/p", agentvfs::merge_state::MergeResolution::Theirs)
+        .expect("a file resolution replaces the uncontested directory contents");
+    fs.merge_commit(&ready.id).unwrap();
+    assert_eq!(read_file(&fs, "/p").unwrap(), b"theirs file");
+    assert!(lp(&fs, "/p/x").is_err());
+}
+
+#[test]
+fn merge_custom_tree_resolution_replaces_the_whole_subtree() {
+    let (_t, fs) = mount("main");
+    fs.commit().unwrap();
+    fs.branch_create("feature", None).unwrap();
+    fs.mkdir(&ctx(), ROOT_ID, &cstr("p"), 0o755, 0).unwrap();
+    write_file(&fs, "/p/old", b"old child").unwrap();
+    fs.commit().unwrap();
+    fs.branch_select("feature").unwrap();
+    write_file(&fs, "/p", b"theirs file").unwrap();
+    fs.commit().unwrap();
+    fs.branch_select("main").unwrap();
+
+    let replacement = agentvfs::working_tree::WorkingTree::new();
+    replacement.upsert(
+        b"/new",
+        agentvfs::working_tree::Entry {
+            kind: agentvfs::working_tree::EntryKind::Blob,
+            hash: fs.object_store().write_blob(b"new child").unwrap(),
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        },
+    );
+    let replacement_root = agentvfs::tree_serialize::serialize_working_tree_v2(
+        &replacement,
+        fs.object_store(),
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    let ready = fs
+        .merge_resolve(
+            &plan.id,
+            b"/p",
+            agentvfs::merge_state::MergeResolution::Entry(agentvfs::working_tree::Entry {
+                kind: agentvfs::working_tree::EntryKind::Tree,
+                hash: replacement_root,
+                mode: 0o40755,
+                uid: 0,
+                gid: 0,
+                attrs: None,
+            }),
+        )
+        .unwrap();
+    fs.merge_commit(&ready.id).unwrap();
+    assert_eq!(read_file(&fs, "/p/new").unwrap(), b"new child");
+    assert!(lp(&fs, "/p/old").is_err());
+}
+
+#[test]
+fn merge_resolution_preserves_progress_after_structural_failure() {
+    let (_t, fs) = mount("main");
+    let store = fs.object_store();
+    let blob = |body: &[u8]| agentvfs::working_tree::Entry {
+        kind: agentvfs::working_tree::EntryKind::Blob,
+        hash: store.write_blob(body).unwrap(),
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    let dir = agentvfs::working_tree::Entry {
+        kind: agentvfs::working_tree::EntryKind::Tree,
+        hash: agentvfs::hash::ZERO_HASH,
+        mode: 0o40755,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    let commit_tree = |entries: &[(&[u8], agentvfs::working_tree::Entry)], parents: Vec<agentvfs::Hash>| {
+        let wt = agentvfs::working_tree::WorkingTree::new();
+        for (path, entry) in entries {
+            wt.upsert(path, *entry);
+        }
+        let root = agentvfs::tree_serialize::serialize_working_tree_v2(&wt, store, &mut Vec::new(), None)
+            .unwrap();
+        store.write_commit(&agentvfs::commit::Commit::new(root, parents, 0)).unwrap()
+    };
+    let base = commit_tree(&[(b"/p", dir), (b"/p/x", blob(b"base"))], Vec::new());
+    assert!(store.compare_and_swap_ref("main", None, &base).unwrap());
+    assert!(store.compare_and_swap_ref("feature", None, &base).unwrap());
+    let ours = commit_tree(&[(b"/p", blob(b"ours-file"))], vec![base]);
+    assert!(store.compare_and_swap_ref("main", Some(base), &ours).unwrap());
+    let theirs = commit_tree(&[(b"/p", dir), (b"/p/x", blob(b"theirs"))], vec![base]);
+    assert!(store.compare_and_swap_ref("feature", Some(base), &theirs).unwrap());
+
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    assert_eq!(plan.conflicts.len(), 2);
+    fs.merge_resolve(
+        &plan.id,
+        b"/p/x",
+        agentvfs::merge_state::MergeResolution::Theirs,
+    )
+    .unwrap();
+    let file_entry = agentvfs::working_tree::Entry {
+        kind: agentvfs::working_tree::EntryKind::Blob,
+        hash: fs.object_store().write_blob(b"replacement").unwrap(),
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    let err = fs
+        .merge_resolve(
+            &plan.id,
+            b"/p",
+            agentvfs::merge_state::MergeResolution::Entry(file_entry),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let loaded = fs.merge_status(&plan.id).unwrap();
+    let ancestor = loaded.conflicts.iter().find(|c| c.path == b"/p").unwrap();
+    let child = loaded.conflicts.iter().find(|c| c.path == b"/p/x").unwrap();
+    assert_eq!(ancestor.resolution, None);
+    assert_eq!(child.resolution, Some(agentvfs::merge_state::MergeResolution::Theirs));
+    assert!(loaded.unresolved());
+    assert!(fs.merge_abort(&plan.id).unwrap());
+}
+
+#[test]
+fn merge_publication_race_keeps_loser_plan_and_target() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/shared.txt", b"base").unwrap();
+    let base = fs.commit().unwrap();
+    fs.branch_create("a", None).unwrap();
+    fs.branch_create("b", None).unwrap();
+    write_file(&fs, "/target.txt", b"target").unwrap();
+    fs.commit().unwrap();
+    let target = fs.object_store().read_ref("main").unwrap().unwrap();
+    fs.branch_select("a").unwrap();
+    write_file(&fs, "/a.txt", b"a").unwrap();
+    fs.commit().unwrap();
+    let a = fs.object_store().read_ref("a").unwrap().unwrap();
+    fs.branch_select("b").unwrap();
+    write_file(&fs, "/b.txt", b"b").unwrap();
+    fs.commit().unwrap();
+    let b = fs.object_store().read_ref("b").unwrap().unwrap();
+    fs.branch_select("main").unwrap();
+
+    let pa = fs.merge_plan("a", "main").unwrap();
+    let pb = fs.merge_plan("b", "main").unwrap();
+    let published = fs.merge_commit(&pa.id).unwrap();
+    assert_eq!(fs.object_store().read_commit(&published.commit).unwrap().parents, vec![target, a]);
+    let err = fs.merge_commit(&pb.id).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(published.commit));
+    let loser = fs.merge_status(&pb.id).unwrap();
+    assert_eq!(loser.theirs, b);
+    let prepared = loser.prepared_commit.expect("the failed CAS persists its prepared commit");
+    let pending: Vec<_> = fs.object_store().drain_pending().into_iter().collect();
+    fs.object_store().fsync_pending(&pending).unwrap();
+    fs.object_store().gc(false).unwrap();
+    assert!(fs.object_store().read_commit(&prepared).is_ok());
+    assert!(fs.merge_abort(&pb.id).unwrap());
+    fs.object_store().gc(false).unwrap();
+    assert!(fs.object_store().read_commit(&prepared).is_err());
+    assert_eq!(read_file(&fs, "/a.txt").unwrap(), b"a");
+    assert_eq!(read_file(&fs, "/target.txt").unwrap(), b"target");
+    let _ = base;
+}
+
+#[test]
+fn merge_commit_retries_the_same_publication_after_swap_failure() {
+    let (_t, mut fs) = mount("main");
+    let (_base, ours, theirs) = branched_commits(&fs, b"base", b"base", b"base");
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_from_hook = calls.clone();
+    fs.set_merge_post_publish_hook_for_test(Some(Box::new(move || {
+        if calls_from_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Err(io::Error::other("injected post-publish failure"))
+        } else {
+            Ok(())
+        }
+    })));
+
+    let err = fs.merge_commit(&plan.id).unwrap_err();
+    assert_eq!(err.to_string(), "injected post-publish failure");
+    let published = fs.object_store().read_ref("main").unwrap().unwrap();
+    assert_ne!(published, ours);
+    let first = fs.object_store().read_commit(&published).unwrap();
+    assert_eq!(first.parents, vec![ours, theirs]);
+    assert_eq!(Some(first.tree), plan.tree);
+    assert!(read_file(&fs, "/theirs.txt").is_err(), "the old view is still mounted");
+    assert!(fs.merge_status(&plan.id).is_ok());
+
+    let completed = fs.merge_commit(&plan.id).expect("retry completes the published merge");
+    fs.set_merge_post_publish_hook_for_test(None);
+    assert_eq!(completed.commit, published);
+    assert_eq!(completed.root, first.tree);
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(published));
+    assert_eq!(read_file(&fs, "/theirs.txt").unwrap(), b"theirs");
+    assert!(fs.merge_status(&plan.id).is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn active_merge_plan_pins_history_until_abort() {
+    let (_t, fs) = mount("main");
+    let (_base, _ours, theirs) = branched_commits(&fs, b"base", b"ours", b"theirs");
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    fs.branch_delete("feature").unwrap();
+    let pending: Vec<_> = fs.object_store().drain_pending().into_iter().collect();
+    fs.object_store().fsync_pending(&pending).unwrap();
+    fs.object_store().gc(false).unwrap();
+    assert!(
+        fs.object_store().read_commit(&theirs).is_ok(),
+        "active plan retains the source commit after its branch ref is deleted"
+    );
+
+    assert!(fs.merge_abort(&plan.id).unwrap());
+    fs.object_store().gc(false).unwrap();
+    assert!(
+        fs.object_store().read_commit(&theirs).is_err(),
+        "aborted plan releases the otherwise unreachable source history"
+    );
+}
+
+#[test]
+fn merge_plan_and_custom_resolution_survive_restart_and_gc() {
+    let (tmp, fs) = mount("main");
+    let (_base, _ours, _theirs) = branched_commits(&fs, b"base", b"ours", b"theirs");
+    let plan = fs.merge_plan("feature", "main").unwrap();
+    let custom = fs.object_store().write_blob(b"custom resolution").unwrap();
+    drop(fs);
+
+    let store = tmp.path().join("store");
+    let fs = mount_at(&store, &tmp.path().join("cache2"), "main");
+    let loaded = fs.merge_status(&plan.id).unwrap();
+    assert_eq!(loaded.conflicts.len(), 1);
+    assert_eq!(loaded.conflicts[0].resolution, None);
+    let missing_blob = agentvfs::working_tree::Entry {
+        kind: agentvfs::working_tree::EntryKind::Blob,
+        hash: Hash([0x5a; 32]),
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    let err = fs
+        .merge_resolve(
+            &loaded.id,
+            &loaded.conflicts[0].path,
+            agentvfs::merge_state::MergeResolution::Entry(missing_blob),
+        )
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    let missing_attrs = agentvfs::working_tree::Entry {
+        hash: custom,
+        attrs: Some(Hash([0x5b; 32])),
+        ..missing_blob
+    };
+    let err = fs
+        .merge_resolve(
+            &loaded.id,
+            &loaded.conflicts[0].path,
+            agentvfs::merge_state::MergeResolution::Entry(missing_attrs),
+        )
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    assert_eq!(fs.merge_status(&loaded.id).unwrap().conflicts[0].resolution, None);
+    let entry = agentvfs::working_tree::Entry {
+        kind: agentvfs::working_tree::EntryKind::Blob,
+        hash: custom,
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        attrs: None,
+    };
+    let ready = fs
+        .merge_resolve(
+            &loaded.id,
+            &loaded.conflicts[0].path,
+            agentvfs::merge_state::MergeResolution::Entry(entry),
+        )
+        .unwrap();
+    assert!(ready.tree.is_some());
+
+    let pending: Vec<_> = fs.object_store().drain_pending().into_iter().collect();
+    fs.object_store().fsync_pending(&pending).unwrap();
+    fs.object_store().gc(false).unwrap();
+    assert_eq!(
+        fs.object_store().read_blob(&custom).unwrap(),
+        b"custom resolution",
+        "active custom resolution retains its new blob"
+    );
+    assert!(fs.merge_abort(&ready.id).unwrap());
+    fs.object_store().gc(false).unwrap();
+    assert!(fs.object_store().read_blob(&custom).is_err());
+}
+
 // ---------------------------------------------------------------------------
 // Rollback
 // ---------------------------------------------------------------------------

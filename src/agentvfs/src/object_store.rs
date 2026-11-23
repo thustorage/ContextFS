@@ -148,6 +148,10 @@ impl ObjectStore {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Pack layout: one append-only data file plus one append-only metadata
     /// file per store.
     pub fn new_pack(root: &Path) -> Self {
@@ -1003,11 +1007,12 @@ impl ObjectStore {
                             .into(),
                     ));
                 }
+                let merge_plans = self.list_merge_plans()?;
                 let lk = self
                     .pending
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.compact(&lk)
+                p.compact_ext(&lk, &[], false, None, &merge_plans).map(|_| ())
             }
         }
     }
@@ -1108,7 +1113,8 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
                     Backend::Pack(pp) => Some(&**pp),
                     Backend::Dir => None,
                 });
-                p.compact_ext(&lk, &pin_roots, reclaim_mem, parent_pack)
+                let merge_plans = self.list_merge_plans()?;
+                p.compact_ext(&lk, &pin_roots, reclaim_mem, parent_pack, &merge_plans)
             }
         }
     }
@@ -1193,7 +1199,7 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
         }
     }
 
-    fn write_object(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
+    pub(crate) fn write_object(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
         let hash = object_hash(tag, body);
         self.write_object_keyed(tag, body, &hash)?;
         Ok(hash)
@@ -1290,7 +1296,7 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
         Ok(())
     }
 
-    fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
+    pub(crate) fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
         let own = match &self.backend {
             Backend::Dir => self.read_object_dir(tag, hash),
             Backend::Pack(p) => p.read_object(tag, hash),

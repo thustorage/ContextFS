@@ -19,6 +19,7 @@ use std::process::ExitCode;
 
 use agentvfs::commit::COMMIT_TAG;
 use agentvfs::hash::{hash_to_hex, Hash};
+use agentvfs::merge_state::MergeResolution;
 use agentvfs::object_store::ObjectStore;
 use agentvfs::tree_serialize::deserialize_tree_entries;
 use agentvfs::working_tree::{Entry, EntryKind};
@@ -156,6 +157,30 @@ fn orphans(store: &ObjectStore) -> Result<Vec<Hash>, String> {
     let refs = store.list_refs().map_err(|e| format!("list refs: {e}"))?;
     let mut marked: BTreeSet<Hash> = BTreeSet::new();
     let mut stack: Vec<Hash> = refs.iter().map(|(_, root)| *root).collect();
+    for stored in store.list_merge_plans().map_err(|e| e.to_string())? {
+        marked.insert(stored.object_hash);
+        stack.push(stored.plan.base);
+        stack.push(stored.plan.ours);
+        stack.push(stored.plan.theirs);
+        if let Some(tree) = stored.plan.tree {
+            stack.push(tree);
+        }
+        if let Some(commit) = stored.plan.prepared_commit {
+            stack.push(commit);
+        }
+        for conflict in &stored.plan.conflicts {
+            if let Some(MergeResolution::Entry(entry)) = conflict.resolution {
+                if entry.kind == EntryKind::Tree && !entry.hash.is_zero() {
+                    stack.push(entry.hash);
+                } else if !entry.hash.is_zero() {
+                    marked.insert(entry.hash);
+                }
+                if let Some(attrs) = entry.attrs {
+                    marked.insert(attrs);
+                }
+            }
+        }
+    }
     let mut seen_versions: BTreeSet<Hash> = BTreeSet::new();
     while let Some(t) = stack.pop() {
         if !seen_versions.insert(t) {

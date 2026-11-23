@@ -70,7 +70,7 @@
 //! `overlay_map` passes, falling back to that legacy arm on any
 //! unsupported shape.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -98,6 +98,7 @@ use nydus_utils::{round_down, round_up};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{attrs_shared, read_attrs_block, read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED};
+use crate::commit::{Commit, COMMIT_TAG};
 use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, DirCacheDelta, DirSnapEntry, InodeTable, Node, NodeKey};
@@ -301,10 +302,17 @@ pub struct AgentVfsConfigDoc {
 pub struct AgentVfsStatus {
     /// The mounted branch.
     pub branch: String,
-    /// Hex root hash the branch ref heads at, if committed.
+    /// Hex tree root for the mounted branch, if committed. Kept for the
+    /// existing root-based control surface.
     pub head: Option<String>,
-    /// Every ref in the store, `(name, hex head)`.
+    /// Hex commit target for the mounted branch; absent for a legacy tree ref.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Every ref as `(name, hex tree root)`, resolved through commit objects.
     pub refs: Vec<(String, String)>,
+    /// Every ref that names a commit, as `(name, hex commit id)`.
+    #[serde(default)]
+    pub commit_refs: Vec<(String, String)>,
     /// Live inode-table nodes.
     pub live_nodes: usize,
     /// Nodeids ever allocated (monotone; `allocated - live` = retired).
@@ -1069,21 +1077,16 @@ struct RbPack {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 6 fork state blob ("AVFSST01" || one JSON document)
+// Phase 6 fork state blob ("AVFSST01" || one bincode document)
 // ---------------------------------------------------------------------------
 
 /// Magic prefix of the `AgentVfs::save_state` blob.
 const STATE_BLOB_MAGIC: &[u8; 8] = b"AVFSST01";
-/// Current blob layout version. v4 (2026-09-05): payload switches from
-/// serde_json to bincode — the JSON form serialized every path byte as a
-/// JSON number array (`[47,104,…]`), and the monotonically-growing inode
-/// table (§4d: live nodes linger) blew the blob past FC's 256MB
-/// deserialization limit on a mid-task desktop checkpoint (osworld 018,
-/// ~30k steps in). v3 (Phase 21): `DaxMapRec.writable` + `Node.scratch`.
-/// v4 accepts NO old blobs: a bincode frame cannot be mistaken for JSON,
-/// and the version gate fails closed as before (the Phase 20
-/// format-compat precedent).
-const STATE_BLOB_VERSION: u32 = 4;
+/// Current blob layout version. v5 (P131): adds an optional commit id while
+/// retaining `root` as the tree hash used by restore and memsnap. v4
+/// (2026-09-05) switched the payload to bincode; v4 blobs remain accepted
+/// and decode with `commit = None`. v3 and older blobs remain rejected.
+const STATE_BLOB_VERSION: u32 = 5;
 /// Oldest blob layout version `restore_state` accepts.
 const STATE_BLOB_MIN_VERSION: u32 = 4;
 
@@ -1112,6 +1115,50 @@ struct StateBlob {
     /// Serde-default keeps v1 blobs without the field loadable.
     #[serde(default)]
     dax_mappings: Vec<DaxMapRec>,
+    /// Versioned commit target for the branch. `root` remains the tree hash;
+    /// v4 blobs have no commit and restore by minting/mapping a commit later.
+    #[serde(default)]
+    commit: Option<Hash>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StateBlobV4 {
+    version: u32,
+    branch: String,
+    root: Hash,
+    mount_time: u64,
+    table: TableState,
+    handles: HandlesState,
+    #[serde(default)]
+    dax_mappings: Vec<DaxMapRec>,
+}
+
+impl From<StateBlobV4> for StateBlob {
+    fn from(state: StateBlobV4) -> Self {
+        Self {
+            version: state.version,
+            branch: state.branch,
+            root: state.root,
+            mount_time: state.mount_time,
+            table: state.table,
+            handles: state.handles,
+            dax_mappings: state.dax_mappings,
+            commit: None,
+        }
+    }
+}
+
+fn decode_state_blob(payload: &[u8]) -> io::Result<StateBlob> {
+    match bincode::deserialize::<StateBlob>(payload) {
+        Ok(state) => Ok(state),
+        Err(current) => match bincode::deserialize::<StateBlobV4>(payload) {
+            Ok(state) => Ok(state.into()),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("agentvfs: state blob: {current}"),
+            )),
+        },
+    }
 }
 
 /// One guest-window DAX mapping, keyed by the guest-chosen window offset
@@ -1140,9 +1187,7 @@ pub fn state_blob_to_json(blob: &[u8]) -> io::Result<serde_json::Value> {
     let payload = blob.strip_prefix(STATE_BLOB_MAGIC.as_slice()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "agentvfs: state blob: bad magic")
     })?;
-    let state: StateBlob = bincode::deserialize(payload).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("agentvfs: state blob: {e}"))
-    })?;
+    let state = decode_state_blob(payload)?;
     serde_json::to_value(&state).map_err(io::Error::other)
 }
 
@@ -1361,8 +1406,11 @@ pub struct CheckpointHandle {
 /// Phase 22: what a Tier-3 commit did — the checkpoint verb's payload.
 #[derive(Clone, Copy, Debug)]
 pub struct CommitOutcome {
-    /// The new branch-head tree root.
+    /// The committed tree root. External checkpoint, block-image, rollback,
+    /// and memsnap interfaces keep this tree-hash meaning.
     pub root: Hash,
+    /// The versioned commit object whose body names `root` and its parents.
+    pub commit: Hash,
     /// Tree objects written by the serialization.
     pub objects: usize,
     /// Scratch-ingestion stats of the pre-serialization pass.
@@ -1370,6 +1418,182 @@ pub struct CommitOutcome {
     /// Phase 25 block mode: the pre-commit upper-harvest stats (None on the
     /// fs arm).
     pub harvest: Option<crate::upper_harvest::HarvestStats>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PublishedCommit {
+    root: Hash,
+    commit: Hash,
+}
+
+fn commit_timestamp_ns() -> u64 {
+    let (secs, nanos) = now_secs();
+    (secs as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nanos as u64)
+}
+
+/// Publish one tree as a versioned commit. Existing commit heads make a
+/// no-change checkpoint a no-op; a legacy tree head is first represented by
+/// a synthetic root commit so every subsequent commit has commit ancestry.
+fn publish_tree_commit(
+    store: &ObjectStore,
+    branch: &str,
+    root: Hash,
+) -> io::Result<PublishedCommit> {
+    let timestamp_ns = commit_timestamp_ns();
+    let expected = store.read_ref(branch).map_err(map_cas)?;
+    let mut parents = Vec::new();
+    let mut migrated_legacy: Option<Hash> = None;
+
+    if let Some(head) = expected {
+        match store.object_tag(&head).map_err(map_cas)?.as_slice() {
+            tag if tag == COMMIT_TAG => {
+                let previous = store.read_commit(&head).map_err(map_cas)?;
+                if previous.tree == root {
+                    return Ok(PublishedCommit {
+                        root,
+                        commit: head,
+                    });
+                }
+                parents.push(head);
+            }
+            b"tree" => {
+                let mut legacy = Commit::new(head, Vec::new(), timestamp_ns);
+                legacy.label = "legacy tree root".into();
+                let legacy_id = store.write_commit(&legacy).map_err(map_cas)?;
+                if head == root {
+                    if !store
+                        .compare_and_swap_ref(branch, expected, &legacy_id)
+                        .map_err(map_cas)?
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            format!("agentvfs: branch '{branch}' changed during legacy migration"),
+                        ));
+                    }
+                    return Ok(PublishedCommit {
+                        root,
+                        commit: legacy_id,
+                    });
+                }
+                migrated_legacy = Some(legacy_id);
+            }
+            tag => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "agentvfs: branch '{branch}' has unsupported ref object tag {:?}",
+                        String::from_utf8_lossy(tag)
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(parent) = migrated_legacy {
+        parents.push(parent);
+    }
+
+    let commit = store
+        .write_commit(&Commit::new(root, parents, timestamp_ns))
+        .map_err(map_cas)?;
+    if !store
+        .compare_and_swap_ref(branch, expected, &commit)
+        .map_err(map_cas)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("agentvfs: branch '{branch}' changed during commit"),
+        ));
+    }
+    Ok(PublishedCommit { root, commit })
+}
+
+fn find_commit_by_tree(store: &ObjectStore, tree: &Hash) -> io::Result<Option<Hash>> {
+    let mut stack: Vec<Hash> = store
+        .list_refs()
+        .map_err(map_cas)?
+        .into_iter()
+        .map(|(_, hash)| hash)
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        if store.object_tag(&hash).map_err(map_cas)?.as_slice() != COMMIT_TAG {
+            continue;
+        }
+        let commit = store.read_commit(&hash).map_err(map_cas)?;
+        if commit.tree == *tree {
+            return Ok(Some(hash));
+        }
+        stack.extend(commit.parents);
+    }
+    Ok(None)
+}
+
+/// Reset a branch to the commit that already represents `root`. If the root
+/// predates commits or came from an external tree, mint a standalone commit
+/// for it rather than publishing a new bare-tree ref.
+fn reset_ref_to_tree(store: &ObjectStore, branch: &str, root: Hash) -> io::Result<Hash> {
+    let expected = store.read_ref(branch).map_err(map_cas)?;
+    if let Some(head) = expected {
+        if store.object_tag(&head).map_err(map_cas)?.as_slice() == COMMIT_TAG
+            && store.read_commit(&head).map_err(map_cas)?.tree == root
+        {
+            return Ok(head);
+        }
+    }
+    let target = match find_commit_by_tree(store, &root)? {
+        Some(commit) => commit,
+        None => {
+            let mut commit = Commit::new(root, Vec::new(), commit_timestamp_ns());
+            commit.label = "legacy tree target".into();
+            store.write_commit(&commit).map_err(map_cas)?
+        }
+    };
+    if !store
+        .compare_and_swap_ref(branch, expected, &target)
+        .map_err(map_cas)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("agentvfs: branch '{branch}' changed during reset"),
+        ));
+    }
+    Ok(target)
+}
+
+fn reset_ref_to_target(
+    store: &ObjectStore,
+    branch: &str,
+    root: Hash,
+    target: Option<Hash>,
+) -> io::Result<Hash> {
+    let Some(target) = target else {
+        return reset_ref_to_tree(store, branch, root);
+    };
+    if store.tree_root_for_ref(&target).map_err(map_cas)? != root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentvfs: reset commit does not name the requested tree",
+        ));
+    }
+    let expected = store.read_ref(branch).map_err(map_cas)?;
+    if expected == Some(target) {
+        return Ok(target);
+    }
+    if !store
+        .compare_and_swap_ref(branch, expected, &target)
+        .map_err(map_cas)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("agentvfs: branch '{branch}' changed during reset"),
+        ));
+    }
+    Ok(target)
 }
 
 /// Base-image context the Phase 21 scratch machinery needs off-`AgentVfs`
@@ -1999,7 +2223,7 @@ impl CheckpointHandle {
         b.capture_upper()
     }
 
-    /// Phase 57 land half: parse + apply + serialize + `write_ref` +
+    /// Phase 57 land half: parse + apply + serialize + commit publication +
     /// `finish_checkpoint` for the pending capture — the post-verb
     /// completion while the guest runs (the adapter's post_verb land
     /// trigger, or any force-land site). Returns the checkpoint-shaped
@@ -2060,7 +2284,7 @@ impl CheckpointHandle {
     /// STANDS — content-identical to the ref the last tree-mutating verb
     /// left (a land's root, OR a rollback swap's target root: across a
     /// rollback the tree is NOT unchanged since the last land — the
-    /// p57-val2 lesson), so the `write_ref` is idempotent and this
+    /// p57-val2 lesson), so publishing the same tree reuses the standing commit and this
     /// standing ref is the fact the adapter's PRE-PAUSE pairing check
     /// reads against its re-based tracker. With nothing pending it is
     /// exactly `commit` (the knob-off block arm's second, idempotent
@@ -2103,9 +2327,7 @@ impl CheckpointHandle {
         let mut written = Vec::new();
         let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
             .map_err(map_cas)?;
-        self.store
-            .write_ref(branch, &root)
-            .map_err(map_cas)?;
+        let published = publish_tree_commit(&self.store, branch, root)?;
         if finish {
             if let Some(b) = &self.block {
                 // Names the upper copy by the new root (the state triple's
@@ -2115,11 +2337,12 @@ impl CheckpointHandle {
                 // failure here fails the verb loudly; the ref has advanced,
                 // the tree is committed, and the next checkpoint re-harvests
                 // idempotently.
-                b.finish_checkpoint(&root)?;
+                b.finish_checkpoint(&published.root)?;
             }
         }
         Ok(CommitOutcome {
-            root,
+            root: published.root,
+            commit: published.commit,
             objects: written.len(),
             ingest,
             harvest,
@@ -2920,7 +3143,10 @@ impl AgentVfs {
         store.init_layout().map_err(map_cas)?;
         let wt = Arc::new(WorkingTree::new());
         match store.read_ref(&cfg.branch).map_err(map_cas)? {
-            Some(root) => rebuild_working_tree(&root, &store, &wt).map_err(map_cas)?,
+            Some(target) => {
+                let root = store.tree_root_for_ref(&target).map_err(map_cas)?;
+                rebuild_working_tree(&root, &store, &wt).map_err(map_cas)?;
+            }
             None => wt.set_base(BTreeMap::new()),
         }
         migrate_store_v3(&store, &wt, Path::new(&cfg.store))?;
@@ -3958,8 +4184,9 @@ impl AgentVfs {
         match &self.block {
             Some(b) => {
                 let mut keep = std::collections::BTreeSet::new();
-                for (_, h) in self.store.list_refs().map_err(map_cas)? {
-                    keep.insert(hash_to_hex(&h));
+                for (_, target) in self.store.list_refs().map_err(map_cas)? {
+                    let root = self.store.tree_root_for_ref(&target).map_err(map_cas)?;
+                    keep.insert(hash_to_hex(&root));
                 }
                 for h in keep_roots {
                     keep.insert(hash_to_hex(h));
@@ -4032,7 +4259,13 @@ impl AgentVfs {
             .last_open_rewound
             .lock()
             .expect("open_rewound mutex poisoned") = Vec::new();
-        self.swap_tree(root, Some(&branch))
+        let target = if self.store.object_tag(root).map_err(map_cas)?.as_slice() == COMMIT_TAG {
+            Some(*root)
+        } else {
+            None
+        };
+        let root = self.store.tree_root_for_ref(root).map_err(map_cas)?;
+        self.swap_tree(&root, Some((&branch, target)))
     }
 
     /// The last delta rollback's open-fd witness (see `OpenRewound`):
@@ -4098,6 +4331,13 @@ impl AgentVfs {
         root: &Hash,
         pack_rb: bool,
     ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let target = if self.store.object_tag(root).map_err(map_cas)?.as_slice() == COMMIT_TAG {
+            Some(*root)
+        } else {
+            None
+        };
+        let target_root = self.store.tree_root_for_ref(root).map_err(map_cas)?;
+        let root = &target_root;
         // p125: the early coarse invalidation (spec
         // docs/superpowers/specs/2026-10-20-agentvfs-p125-early-invalidate-design.md).
         // Pushed BEFORE the control lock — both because the push never
@@ -4205,7 +4445,7 @@ impl AgentVfs {
                     let _leg = crate::census::stage(crate::census::Stage::RbSwap);
                     self.swap_rebuild_legs_changed(
                         root,
-                        Some(&branch),
+                        Some((&branch, target)),
                         Some(&changed),
                         snap_hold.as_ref(),
                     )?;
@@ -4232,7 +4472,7 @@ impl AgentVfs {
                     // (never summed with it; the surgical read is
                     // rb.rebuild/rb.swap). The plain swaps keep those rows empty.
                     let _leg = crate::census::stage(crate::census::Stage::RbSwap);
-                    self.swap_rebuild_legs(root, Some(&branch))?;
+                    self.swap_rebuild_legs(root, Some((&branch, target)))?;
                 }
                 let after = {
                     let _leg = crate::census::stage(crate::census::Stage::RbAfterMap);
@@ -4758,8 +4998,18 @@ impl AgentVfs {
                     )
                 })?,
         };
-        self.store.write_ref(name, &head).map_err(map_cas)?;
-        Ok(head)
+        let root = self.store.tree_root_for_ref(&head).map_err(map_cas)?;
+        if !self
+            .store
+            .compare_and_swap_ref(name, None, &head)
+            .map_err(map_cas)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: branch '{name}' already exists"),
+            ));
+        }
+        Ok(root)
     }
 
     /// p112: delete a branch ref. Refuses the currently mounted branch (the
@@ -4807,7 +5057,7 @@ impl AgentVfs {
     /// selected head.
     pub fn branch_select(&self, name: &str) -> io::Result<Hash> {
         let mut control = self.control_lock();
-        let root = self
+        let target = self
             .store
             .read_ref(name)
             .map_err(map_cas)?
@@ -4817,6 +5067,7 @@ impl AgentVfs {
                     format!("agentvfs: no such branch (or never committed): {name}"),
                 )
             })?;
+        let root = self.store.tree_root_for_ref(&target).map_err(map_cas)?;
         // Phase 57 ordering guard (branch_select site): force-land before
         // the tree swap — the guard's call set (spec p57 hazards 2-3).
         self.force_land_locked(&control.branch)?;
@@ -4866,8 +5117,27 @@ impl AgentVfs {
     /// the table/store gauges the gate asserts on.
     pub fn status(&self) -> io::Result<AgentVfsStatus> {
         let control = self.control_lock();
-        let head = self.store.read_ref(&control.branch).map_err(map_cas)?;
-        let refs = self.store.list_refs().map_err(map_cas)?;
+        let head_target = self.store.read_ref(&control.branch).map_err(map_cas)?;
+        let targets = self.store.list_refs().map_err(map_cas)?;
+        let mut refs = Vec::with_capacity(targets.len());
+        let mut commit_refs = Vec::new();
+        for (name, target) in targets {
+            let root = self.store.tree_root_for_ref(&target).map_err(map_cas)?;
+            refs.push((name.clone(), hash_to_hex(&root)));
+            if self.store.object_tag(&target).map_err(map_cas)?.as_slice() == COMMIT_TAG {
+                commit_refs.push((name, hash_to_hex(&target)));
+            }
+        }
+        let head = match head_target {
+            Some(target) => Some(hash_to_hex(
+                &self.store.tree_root_for_ref(&target).map_err(map_cas)?,
+            )),
+            None => None,
+        };
+        let commit = commit_refs
+            .iter()
+            .find(|(name, _)| name == &control.branch)
+            .map(|(_, hash)| hash.clone());
         let (last_landed_seq, last_landed_root) = self
             .block
             .as_ref()
@@ -4875,11 +5145,10 @@ impl AgentVfs {
             .map_or((None, None), |(s, r)| (Some(s), Some(r)));
         Ok(AgentVfsStatus {
             branch: control.branch.clone(),
-            head: head.map(|h| hash_to_hex(&h)),
-            refs: refs
-                .iter()
-                .map(|(n, h)| (n.clone(), hash_to_hex(h)))
-                .collect(),
+            head,
+            commit,
+            refs,
+            commit_refs,
             live_nodes: self.table.len(),
             allocated_nodes: self.table.allocated_count() as usize,
             pending_objects: self.store.pending_snapshot().len(),
@@ -4942,11 +5211,12 @@ impl AgentVfs {
     }
 
     /// Phase 6 capture: serialize the minimal faithful AgentVfs state —
-    /// `"AVFSST01"` || one JSON document (the spec's blob format: version,
-    /// branch, root, mount_time, table{next,allocated,nodes}, handles{next,
-    /// files,dirs}). The caller runs the quiesce first (flush-all-dirty →
-    /// `commit()`), so the committed ref provably equals the WorkingTree's
-    /// merged view; `root` is `read_ref(branch)` at save time. A dirty
+    /// `"AVFSST01"` || one bincode document (version, branch, tree root,
+    /// optional commit target, mount_time, table and handles). The caller
+    /// runs quiesce first (flush-all-dirty → `commit()`), so the committed
+    /// ref provably equals the WorkingTree's merged view. `root` is resolved
+    /// through the current ref at save time and keeps its tree-hash meaning
+    /// for memsnap and WorkingTree rebuilds. A dirty
     /// handle at capture means the boundary was violated and fails the save
     /// (staged/dirty otherwise serialize as None/false). Takes the control
     /// mutex; handles/table/store are read sequentially under it (the
@@ -4995,11 +5265,9 @@ impl AgentVfs {
             let mut written = Vec::new();
             let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
                 .map_err(map_cas)?;
-            self.store
-                .write_ref(&control.branch, &root)
-                .map_err(map_cas)?;
+            publish_tree_commit(&self.store, &control.branch, root)?;
         }
-        let root = self
+        let target = self
             .store
             .read_ref(&control.branch)
             .map_err(map_cas)?
@@ -5012,6 +5280,12 @@ impl AgentVfs {
                     ),
                 )
             })?;
+        let root = self.store.tree_root_for_ref(&target).map_err(map_cas)?;
+        let commit = if self.store.object_tag(&target).map_err(map_cas)?.as_slice() == COMMIT_TAG {
+            Some(target)
+        } else {
+            None
+        };
         let handles = {
             let handles = self.handles_lock();
             for (id, fh) in &handles.files {
@@ -5086,6 +5360,7 @@ impl AgentVfs {
                 .values()
                 .copied()
                 .collect(),
+            commit,
         };
         let mut out = STATE_BLOB_MAGIC.to_vec();
         // bincode, not JSON — see STATE_BLOB_VERSION v4 note (the JSON
@@ -5095,10 +5370,10 @@ impl AgentVfs {
     }
 
     /// Phase 6 fork: install a `save_state` blob into this filesystem —
-    /// `write_ref(branch, root)` seeds the child-local ref (the head names
-    /// objects that resolve through the parent layer: branching by
-    /// reference), the WorkingTree is rebuilt from `root`, and the inode
-    /// and handle tables install VERBATIM (nodeids, generations, refcounts,
+    /// compare-and-swap the child-local ref to the blob's commit target (a v4
+    /// blob falls back to its tree root), rebuild the WorkingTree from the
+    /// blob's tree root, and install the inode and handle tables VERBATIM
+    /// (nodeids, generations, refcounts,
     /// handle ids — the resumed kernel's dentries/fds/cookies match
     /// exactly). Branch and `mount_time` come from the blob. Magic and
     /// version are validated before anything moves (InvalidData on
@@ -5111,12 +5386,8 @@ impl AgentVfs {
                 io::ErrorKind::InvalidData,
                 "agentvfs: state blob: bad magic",
             )
-        })?;        let state: StateBlob = bincode::deserialize(payload).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("agentvfs: state blob: {e}"),
-            )
         })?;
+        let state = decode_state_blob(payload)?;
         if !(STATE_BLOB_MIN_VERSION..=STATE_BLOB_VERSION).contains(&state.version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -5126,10 +5397,33 @@ impl AgentVfs {
                 ),
             ));
         }
+        if let Some(commit) = state.commit {
+            let commit_root = self.store.tree_root_for_ref(&commit).map_err(map_cas)?;
+            if commit_root != state.root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "agentvfs: state blob commit {} names tree {}, but blob root is {}",
+                        hash_to_hex(&commit),
+                        hash_to_hex(&commit_root),
+                        hash_to_hex(&state.root)
+                    ),
+                ));
+            }
+        }
         let mut control = self.control_lock();
-        self.store
-            .write_ref(&state.branch, &state.root)
-            .map_err(map_cas)?;
+        let expected = self.store.read_ref(&state.branch).map_err(map_cas)?;
+        let target = state.commit.unwrap_or(state.root);
+        if !self
+            .store
+            .compare_and_swap_ref(&state.branch, expected, &target)
+            .map_err(map_cas)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: branch '{}' changed during restore", state.branch),
+            ));
+        }
         let mut handles = self.handles_lock();
         rebuild_working_tree_locked(&state.root, &self.store, &self.wt).map_err(map_cas)?;
         // Handle table wholesale: next verbatim; files deserialize with
@@ -5184,7 +5478,7 @@ impl AgentVfs {
     /// `wt.lookup` with the handles guard held. Held across the rebuild, the
     /// guard also stops a racing write from re-staging old-tree content onto
     /// the new tree mid-swap.
-    fn swap_tree(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+    fn swap_tree(&self, root: &Hash, advance_branch: Option<(&str, Option<Hash>)>) -> io::Result<()> {
         self.swap_rebuild(root, advance_branch)?;
         // Conservative atomic invalidation: bump every live node (root
         // included). An unchanged node costs one revalidation; a missed
@@ -5201,7 +5495,7 @@ impl AgentVfs {
     /// `rollback_with_delta` bumps exactly the delta's paths). Uninstrumented
     /// — the plain-swap callers (plain rollback, branch_select, ...) keep
     /// the rb.* sub-leg rows empty.
-    fn swap_rebuild(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+    fn swap_rebuild(&self, root: &Hash, advance_branch: Option<(&str, Option<Hash>)>) -> io::Result<()> {
         self.swap_rebuild_impl(root, advance_branch, false, None, None)
     }
 
@@ -5209,7 +5503,7 @@ impl AgentVfs {
     /// path ONLY, so the sub-leg rows price the in-place rollback's swap
     /// and nothing else. rb.swap (the caller's leg) is the TOTAL wall;
     /// rb.pre_size / rb.rebuild / rb.dax / rb.orphan nest inside it.
-    fn swap_rebuild_legs(&self, root: &Hash, advance_branch: Option<&str>) -> io::Result<()> {
+    fn swap_rebuild_legs(&self, root: &Hash, advance_branch: Option<(&str, Option<Hash>)>) -> io::Result<()> {
         self.swap_rebuild_impl(root, advance_branch, true, None, None)
     }
 
@@ -5225,7 +5519,7 @@ impl AgentVfs {
     fn swap_rebuild_legs_changed(
         &self,
         root: &Hash,
-        advance_branch: Option<&str>,
+        advance_branch: Option<(&str, Option<Hash>)>,
         changed: Option<&std::collections::BTreeSet<Vec<u8>>>,
         snapshot: Option<&crate::working_tree::MerkleSnapshot>,
     ) -> io::Result<()> {
@@ -5246,7 +5540,7 @@ impl AgentVfs {
     fn swap_rebuild_impl(
         &self,
         root: &Hash,
-        advance_branch: Option<&str>,
+        advance_branch: Option<(&str, Option<Hash>)>,
         legs: bool,
         changed: Option<&std::collections::BTreeSet<Vec<u8>>>,
         snapshot: Option<&crate::working_tree::MerkleSnapshot>,
@@ -5560,8 +5854,8 @@ impl AgentVfs {
             self.shrink_window_active
                 .store(!window.is_empty(), Ordering::Relaxed);
         }
-        if let Some(branch) = advance_branch {
-            self.store.write_ref(branch, root).map_err(map_cas)?;
+        if let Some((branch, target)) = advance_branch {
+            reset_ref_to_target(&self.store, branch, *root, target)?;
         }
         // Phase 21 §7 rollback coherence under live mappings: scratch files
         // backing live WRITE mappings would keep serving pre-rollback bytes
@@ -11492,5 +11786,38 @@ mod phase14_migration_tests {
         let attrs_a = wt.lookup(b"/a").unwrap().attrs;
         migrate_store_v3(&store, &wt, d.path()).unwrap();
         assert_eq!(wt.lookup(b"/a").unwrap().attrs, attrs_a);
+    }
+}
+
+#[cfg(test)]
+mod p131_state_tests {
+    use super::*;
+
+    #[test]
+    fn v4_state_blob_decodes_without_a_commit_target() {
+        let legacy = StateBlobV4 {
+            version: 4,
+            branch: "main".into(),
+            root: Hash([7; 32]),
+            mount_time: 9,
+            table: TableState {
+                next: 0,
+                allocated: 0,
+                nodes: Vec::new(),
+            },
+            handles: HandlesState {
+                next: 0,
+                files: BTreeMap::new(),
+                dirs: BTreeMap::new(),
+            },
+            dax_mappings: Vec::new(),
+        };
+        let payload = bincode::serialize(&legacy).unwrap();
+        let decoded = decode_state_blob(&payload).unwrap();
+        assert_eq!(decoded.version, 4);
+        assert_eq!(decoded.branch, "main");
+        assert_eq!(decoded.root, Hash([7; 32]));
+        assert_eq!(decoded.mount_time, 9);
+        assert_eq!(decoded.commit, None);
     }
 }

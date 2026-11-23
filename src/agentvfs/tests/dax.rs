@@ -788,7 +788,7 @@ fn dax_save_state_with_dirty_scratch_forces_commit() {
     // + commit first, so the captured root reflects the window content.
     let blob = fs.save_state().expect("save_state forces ingestion");
     let v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
-    assert_eq!(v["version"], 4, "v4 blob (bincode payload)");
+    assert_eq!(v["version"], 5, "v5 blob (commit target + tree root)");
     assert_eq!(v["dax_mappings"][0]["writable"], true);
 
     // Restore-side readback oracle: a fresh daemon on the same store reads
@@ -998,7 +998,7 @@ fn dax_stateblob_v2_decodes_readonly() {
     let blob = fs.save_state().expect("save_state");
 
     // Doctor the blob to a version below the accepted range: restore must
-    // fail closed (v4 accepts only v4 — the pre-bincode JSON blobs are
+    // fail closed (v4/v5 are accepted — pre-bincode JSON blobs remain
     // undecodable by construction, so the old v2-acceptance path is gone).
     let mut v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
     v["version"] = serde_json::json!(2);
@@ -1009,11 +1009,11 @@ fn dax_stateblob_v2_decodes_readonly() {
     let err = fs2.restore_state(&v2blob).expect_err("v2 must fail closed");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-    // And above the range: a newer-than-v4 blob is rejected, never
+    // And above the range: a newer-than-v5 blob is rejected, never
     // silently downgraded (the Phase 20 precedent).
-    v["version"] = serde_json::json!(5);
-    let v5blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode v5 blob");
-    let err = fs2.restore_state(&v5blob).expect_err("v5 must fail closed");
+    v["version"] = serde_json::json!(6);
+    let v6blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode v6 blob");
+    let err = fs2.restore_state(&v6blob).expect_err("v6 must fail closed");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 

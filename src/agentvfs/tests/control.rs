@@ -350,7 +350,12 @@ fn zeroed_stat() -> stat64 {
 }
 
 fn read_ref(fs: &AgentVfs, branch: &str) -> Option<Hash> {
-    fs.object_store().read_ref(branch).expect("read_ref")
+    let target = fs.object_store().read_ref(branch).expect("read_ref")?;
+    Some(
+        fs.object_store()
+            .tree_root_for_ref(&target)
+            .expect("resolve ref target to tree"),
+    )
 }
 
 /// v1/v2 revision pair on /etc/issue, committed; returns (v1_root, v2_root).
@@ -361,6 +366,55 @@ fn two_revisions(fs: &AgentVfs) -> (Hash, Hash) {
     let r2 = fs.commit().expect("commit v2");
     assert_ne!(r1, r2);
     (r1, r2)
+}
+
+#[test]
+fn commit_dag_links_parents_and_reset_preserves_commit_ids() {
+    let (_t, fs) = mount("main");
+    let (r1, r2) = two_revisions(&fs);
+    let c2 = fs.object_store().read_ref("main").unwrap().unwrap();
+    let c1 = fs.object_store().read_commit(&c2).unwrap().parents[0];
+    assert_eq!(fs.object_store().read_commit(&c1).unwrap().tree, r1);
+    assert_eq!(fs.object_store().read_commit(&c2).unwrap().tree, r2);
+    assert_eq!(fs.object_store().read_commit(&c1).unwrap().parents, Vec::new());
+    assert_eq!(fs.object_store().read_commit(&c2).unwrap().parents, vec![c1]);
+
+    let noop = fs.checkpoint_handle().commit().unwrap();
+    assert_eq!(noop.commit, c2, "same-tree checkpoint reuses the commit");
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(c2));
+
+    fs.rollback(&c1).unwrap();
+    write_file(&fs, "/etc/motd", b"new lineage").unwrap();
+    let c3 = fs.checkpoint_handle().commit().unwrap().commit;
+    assert_eq!(fs.object_store().read_commit(&c3).unwrap().parents, vec![c1]);
+
+    // c2 is no longer an ancestor of c3. An exact commit reset must still
+    // select c2 rather than minting a different commit for the same tree.
+    fs.rollback(&c2).unwrap();
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(c2));
+    assert_eq!(read_file(&fs, "/etc/issue").unwrap(), b"BBBBBB");
+}
+
+#[test]
+fn legacy_tree_head_migrates_before_new_ancestry() {
+    let (_t, fs) = mount("main");
+    let r1 = fs.commit().unwrap();
+    fs.object_store().write_ref("main", &r1).unwrap();
+
+    let migrated = fs.checkpoint_handle().commit().unwrap();
+    assert_eq!(migrated.root, r1);
+    let base = fs.object_store().read_commit(&migrated.commit).unwrap();
+    assert_eq!(base.tree, r1);
+    assert_eq!(base.parents, Vec::new());
+    assert_eq!(base.label, "legacy tree root");
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(migrated.commit));
+
+    write_file(&fs, "/etc/motd", b"after migration").unwrap();
+    let next = fs.checkpoint_handle().commit().unwrap();
+    assert_eq!(
+        fs.object_store().read_commit(&next.commit).unwrap().parents,
+        vec![migrated.commit]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +871,9 @@ fn branch_errors() {
 
     // Ref-name validation happens in the store.
     fs.commit().expect("commit");
+    fs.branch_create("dup", None).unwrap();
+    let err = fs.branch_create("dup", None).expect_err("duplicate branch");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     for bad in ["", "has space", "has/slash/../dots", "exclaim!"] {
         assert!(
             fs.branch_create(bad, None).is_err(),

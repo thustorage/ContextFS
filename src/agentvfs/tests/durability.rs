@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use agentvfs::inode_table::ROOT_ID;
 use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
-use agentvfs::{rebuild_working_tree, WorkingTree};
+use agentvfs::{rebuild_working_tree, Hash, WorkingTree};
 use fuse_backend_rs::abi::fuse_abi::CreateIn;
 use fuse_backend_rs::api::filesystem::{
     Context, Entry, FileSystem, ZeroCopyReader, ZeroCopyWriter,
@@ -437,6 +437,11 @@ fn osync_write_persists_and_fsyncs_per_write() {
     assert!(fs.object_store().object_exists(&e.hash));
 }
 
+fn ref_tree(fs: &AgentVfs, branch: &str) -> Option<Hash> {
+    let target = fs.object_store().read_ref(branch).unwrap()?;
+    Some(fs.object_store().tree_root_for_ref(&target).unwrap())
+}
+
 // ---------------------------------------------------------------------------
 // (c) commit: restart state equals checkpoint state, exactly
 // ---------------------------------------------------------------------------
@@ -451,7 +456,7 @@ fn commit_survives_restart() {
         let root = fs.commit().expect("commit");
         // The branch ref advanced to the returned root.
         assert_eq!(
-            fs.object_store().read_ref("main").unwrap(),
+            ref_tree(&fs, "main"),
             Some(root),
             "branch ref advanced to the commit root"
         );
@@ -459,7 +464,7 @@ fn commit_survives_restart() {
     };
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
     assert_eq!(
-        fs2.object_store().read_ref("main").unwrap(),
+        ref_tree(&fs2, "main"),
         Some(root),
         "ref survives restart"
     );
@@ -803,6 +808,6 @@ fn deferred_flusher_drains_within_window() {
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
     let e2 = lp(&fs2, "/w.txt").expect("committed file present after restart");
     assert_eq!(e2.generation, 1);
-    let head = fs2.object_store().read_ref("main").unwrap();
+    let head = ref_tree(&fs2, "main");
     assert_eq!(head, Some(root));
 }

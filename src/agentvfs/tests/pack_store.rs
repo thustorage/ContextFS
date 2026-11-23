@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use agentvfs::attrs::{read_attrs_block, write_attrs_block, AttrsBlock};
+use agentvfs::commit::Commit;
 use agentvfs::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use agentvfs::object_store::{ObjectStore, BLOB_PAYLOAD_OFFSET};
 use agentvfs::pack_store::{
@@ -249,6 +250,89 @@ fn refs_write_read_list_rollback_fork_both_backends() {
             "{label}: sorted by name"
         );
     }
+}
+
+#[test]
+fn commit_objects_and_legacy_tree_targets_resolve_by_tag_both_backends() {
+    let (_dd, d) = dir_store();
+    let (_pd, p) = pack_store();
+    for (label, s) in [("dir", &d), ("pack", &p)] {
+        let tree = s.write_tree(&0u32.to_le_bytes()).unwrap();
+        let commit = Commit::new(tree, Vec::new(), 42);
+        let id = s.write_commit(&commit).unwrap();
+        assert_eq!(s.read_commit(&id).unwrap(), commit, "{label}");
+        assert_eq!(s.tree_root_for_ref(&id).unwrap(), tree, "{label}");
+        assert_eq!(s.tree_root_for_ref(&tree).unwrap(), tree, "{label}");
+
+        let blob = s.write_blob(b"not a ref target").unwrap();
+        assert!(s.tree_root_for_ref(&blob).is_err(), "{label}");
+    }
+}
+
+#[test]
+fn compare_and_swap_ref_checks_expected_target_both_backends() {
+    let (_dd, d) = dir_store();
+    let (_pd, p) = pack_store();
+    for (label, s) in [("dir", &d), ("pack", &p)] {
+        let h1 = s.write_blob(b"v1").unwrap();
+        checkpoint(s);
+        assert!(s.compare_and_swap_ref("main", None, &h1).unwrap(), "{label}");
+        assert_eq!(s.read_ref("main").unwrap(), Some(h1), "{label}");
+
+        let h2 = s.write_blob(b"v2").unwrap();
+        assert!(!s.compare_and_swap_ref("main", None, &h2).unwrap(), "{label}");
+        assert!(!s
+            .compare_and_swap_ref("main", Some(h2), &h2)
+            .unwrap(), "{label}");
+        assert_eq!(s.read_ref("main").unwrap(), Some(h1), "{label}");
+        assert!(s.pending_snapshot().contains(&h2), "{label}: rejected CAS keeps pending objects");
+        assert!(s
+            .compare_and_swap_ref("main", Some(h1), &h2)
+            .unwrap(), "{label}");
+        assert_eq!(s.read_ref("main").unwrap(), Some(h2), "{label}");
+    }
+}
+
+#[test]
+fn pack_cas_rejection_does_not_append_head() {
+    let (dir, s) = pack_store();
+    let h1 = s.write_blob(b"v1").unwrap();
+    let h2 = s.write_blob(b"v2").unwrap();
+    checkpoint(&s);
+    s.write_ref("main", &h1).unwrap();
+    let meta_before = file_len(&dir.path().join(META_LOG_FILE));
+
+    assert!(!s.compare_and_swap_ref("main", Some(h2), &h2).unwrap());
+    assert_eq!(file_len(&dir.path().join(META_LOG_FILE)), meta_before);
+    assert_eq!(s.read_ref("main").unwrap(), Some(h1));
+}
+
+#[test]
+fn concurrent_cas_has_exactly_one_winner() {
+    let (_dir, store) = pack_store();
+    let base = store.write_blob(b"base").unwrap();
+    checkpoint(&store);
+    assert!(store.compare_and_swap_ref("main", None, &base).unwrap());
+    let left = store.write_blob(b"left").unwrap();
+    let right = store.write_blob(b"right").unwrap();
+    checkpoint(&store);
+
+    let store = std::sync::Arc::new(store);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut workers = Vec::new();
+    for target in [left, right] {
+        let store = store.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            store.compare_and_swap_ref("main", Some(base), &target).unwrap()
+        }));
+    }
+    barrier.wait();
+    let outcomes: Vec<bool> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|won| **won).count(), 1);
+    let head = store.read_ref("main").unwrap().unwrap();
+    assert!(head == left || head == right);
 }
 
 #[test]
@@ -2596,7 +2680,8 @@ use agentvfs::memsnap::{
     SparseRun, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG,
 };
 
-/// Heads must name TREE roots (the GC mark walk reads them as trees).
+/// Heads may name legacy tree roots or commits; this helper builds a tree
+/// root, and tests choose which ref representation to exercise.
 fn tree_root_with(s: &ObjectStore, entries: &[(&[u8], Hash)]) -> Hash {
     let mut wt = WorkingTree::new();
     wt.set_base(Default::default());
@@ -2671,15 +2756,50 @@ fn p112_gc_fs_only_after_branch_delete() {
 }
 
 #[test]
+fn gc_retains_commit_ancestry_until_the_last_ref_is_deleted() {
+    let (_dir, s) = pack_store();
+    let b1 = s.write_blob(b"ancestor content").unwrap();
+    let b2 = s.write_blob(b"head content").unwrap();
+    let dead_blob = s.write_blob(b"unreachable content").unwrap();
+    let r1 = tree_root_with(&s, &[(b"/f", b1)]);
+    let r2 = tree_root_with(&s, &[(b"/f", b2)]);
+    let dead_root = tree_root_with(&s, &[(b"/f", dead_blob)]);
+    let c1 = s.write_commit(&Commit::new(r1, Vec::new(), 1)).unwrap();
+    let c2 = s.write_commit(&Commit::new(r2, vec![c1], 2)).unwrap();
+    let dead_commit = s
+        .write_commit(&Commit::new(dead_root, Vec::new(), 3))
+        .unwrap();
+    checkpoint(&s);
+    assert!(s.compare_and_swap_ref("main", None, &c2).unwrap());
+
+    s.gc(false).unwrap();
+    assert_eq!(s.read_commit(&c1).unwrap().tree, r1);
+    assert_eq!(s.read_commit(&c2).unwrap().parents, vec![c1]);
+    assert_eq!(s.read_blob(&b1).unwrap(), b"ancestor content");
+    assert_eq!(s.read_blob(&b2).unwrap(), b"head content");
+    assert!(s.read_commit(&dead_commit).is_err());
+    assert!(s.read_blob(&dead_blob).is_err());
+
+    s.delete_ref("main").unwrap();
+    s.gc(false).unwrap();
+    assert!(s.read_commit(&c1).is_err(), "unreferenced ancestry is collectable");
+    assert!(s.read_commit(&c2).is_err());
+    assert!(s.read_blob(&b1).is_err());
+    assert!(s.read_blob(&b2).is_err());
+}
+
+#[test]
 fn p112_gc_mem_sweep_by_anchor_reachability() {
     let (dir, s) = pack_store();
-    // fs side: two branch roots (tree roots — the mark walk reads trees)
+    // fs side: one commit head and one dead legacy tree head. The memory
+    // anchors continue to name tree roots in both representations.
     let b_live = s.write_blob(b"live root content").unwrap();
     let b_dead = s.write_blob(b"dead root content").unwrap();
     let r_live = tree_root_with(&s, &[(b"/f", b_live)]);
     let r_dead = tree_root_with(&s, &[(b"/f", b_dead)]);
+    let c_live = s.write_commit(&Commit::new(r_live, Vec::new(), 7)).unwrap();
     checkpoint(&s);
-    s.write_ref("main", &r_live).unwrap();
+    s.write_ref("main", &c_live).unwrap();
     s.write_ref("old", &r_dead).unwrap();
 
     // mem side: two manifests, one per fs root
@@ -2719,6 +2839,52 @@ fn p112_gc_mem_sweep_by_anchor_reachability() {
         m.copy_from_slice(&rec[32..]);
         anchors.push((Hash(r), Hash(m)));
     }
+    assert_eq!(anchors, vec![(r_live, ma)]);
+}
+
+#[test]
+fn gc_mem_sweep_follows_commit_runtime_links() {
+    let (dir, s) = pack_store();
+    let b_live = s.write_blob(b"live root content").unwrap();
+    let b_dead = s.write_blob(b"dead root content").unwrap();
+    let r_live = tree_root_with(&s, &[(b"/f", b_live)]);
+    let r_dead = tree_root_with(&s, &[(b"/f", b_dead)]);
+
+    let mut mem = MemStore::open(dir.path()).unwrap();
+    let ca = mem.write_record(CHUNK_TAG, &page_body(1)).unwrap();
+    let cb = mem.write_record(CHUNK_TAG, &page_body(2)).unwrap();
+    let ta = mem.write_record(MTAIL_TAG, b"tail-live").unwrap();
+    let tb = mem.write_record(MTAIL_TAG, b"tail-dead").unwrap();
+    let ma = write_manifest(&mut mem, r_live, &[ca], ta);
+    let mb = write_manifest(&mut mem, r_dead, &[cb], tb);
+    mem.note_mem_anchor(&r_dead, &mb).unwrap();
+    mem.commit().unwrap();
+    drop(mem);
+
+    let mut commit = Commit::new(r_live, Vec::new(), 8);
+    commit.runtime_snapshot_ref = Some(ma);
+    let c_live = s.write_commit(&commit).unwrap();
+    s.write_ref("main", &c_live).unwrap();
+    checkpoint(&s);
+    s.gc(true).unwrap();
+
+    let mem = MemStore::open(dir.path()).unwrap();
+    assert!(mem.read_record(MMAN_TAG, &ma).is_ok(), "commit-linked manifest survives");
+    assert_eq!(mem.read_record(CHUNK_TAG, &ca).unwrap(), page_body(1));
+    assert!(mem.read_record(MMAN_TAG, &mb).is_err(), "unlinked manifest swept");
+    assert!(mem.read_record(CHUNK_TAG, &cb).is_err());
+    assert!(mem.read_record(MTAIL_TAG, &tb).is_err());
+    let raw = std::fs::read(dir.path().join("mem-anchors")).unwrap();
+    let anchors: Vec<(Hash, Hash)> = raw[8..]
+        .chunks_exact(64)
+        .map(|rec| {
+            let mut r = [0u8; 32];
+            let mut m = [0u8; 32];
+            r.copy_from_slice(&rec[..32]);
+            m.copy_from_slice(&rec[32..]);
+            (Hash(r), Hash(m))
+        })
+        .collect();
     assert_eq!(anchors, vec![(r_live, ma)]);
 }
 

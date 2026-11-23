@@ -10,6 +10,7 @@ pub mod attrs;
 pub mod census;
 pub mod census_detail;
 mod children_index;
+pub mod commit;
 pub mod compress;
 pub mod dax_dirty;
 pub mod error;
@@ -39,6 +40,7 @@ pub use attrs::{
     read_attrs_block, read_inode_id, read_shared_id, write_attrs_block, AttrsBlock,
     XATTR_SHARED,
 };
+pub use commit::{decode_commit, encode_commit, Commit, COMMIT_TAG};
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 pub use ingest::{encode_mode_v1, ingest_v1, ingest_v2};

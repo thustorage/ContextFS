@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use agentvfs::inode_table::ROOT_ID;
 use agentvfs::pack_store::{DATA_PACK_FILE, META_LOG_FILE};
 use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
-use agentvfs::{rebuild_working_tree, ObjectStore, WorkingTree};
+use agentvfs::{rebuild_working_tree, Hash, ObjectStore, WorkingTree};
 use fuse_backend_rs::abi::fuse_abi::CreateIn;
 use fuse_backend_rs::api::filesystem::{
     Context, DirEntry, Entry, FileSystem, GetxattrReply, ZeroCopyReader, ZeroCopyWriter,
@@ -83,6 +83,23 @@ fn fixture() -> &'static Fixture {
             blobs,
         }
     })
+}
+
+fn read_ref_tree(fs: &AgentVfs, branch: &str) -> Option<Hash> {
+    let target = fs.object_store().read_ref(branch).unwrap()?;
+    Some(fs.object_store().tree_root_for_ref(&target).unwrap())
+}
+
+fn list_ref_trees(fs: &AgentVfs) -> Vec<(String, Hash)> {
+    fs.object_store()
+        .list_refs()
+        .unwrap()
+        .into_iter()
+        .map(|(name, target)| {
+            let root = fs.object_store().tree_root_for_ref(&target).unwrap();
+            (name, root)
+        })
+        .collect()
 }
 
 fn config_json(blobs: &Path, cache: &Path, store: &Path, parent: Option<&Path>, branch: &str) -> String {
@@ -391,7 +408,12 @@ fn state_roundtrip_byte_exact() {
     let root = fs.commit().unwrap();
     let blob = fs.save_state().unwrap();
     assert!(blob.starts_with(b"AVFSST01"), "blob magic");
-    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(root));
+    assert_eq!(read_ref_tree(&fs, "main"), Some(root));
+    let target = fs.object_store().read_ref("main").unwrap().unwrap();
+    let state_json = agentvfs::vfs::state_blob_to_json(&blob).unwrap();
+    assert_eq!(state_json["version"], 5);
+    assert_eq!(state_json["root"], agentvfs::hash_to_hex(&root));
+    assert_eq!(state_json["commit"], agentvfs::hash_to_hex(&target));
 
     // Pre-fork reference state (save_state does not mutate the parent).
     let mut nodes1 = fs.inode_table().snapshot_all();
@@ -462,6 +484,8 @@ fn restore_rejects_bad_blob() {
     write_file(&fs, "/etc/issue", b"AAAA").unwrap();
     fs.commit().unwrap();
     let blob = fs.save_state().unwrap();
+    write_file(&fs, "/etc/motd", b"other lineage").unwrap();
+    let other_commit = fs.checkpoint_handle().commit().unwrap().commit;
 
     let store = tmp.path().join("store");
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
@@ -502,6 +526,13 @@ fn restore_rejects_bad_blob() {
     let bad_version = agentvfs::vfs::state_blob_from_json(&doc).unwrap();
     let err = fs2.restore_state(&bad_version).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "wrong version");
+    assert_untouched(&fs2);
+
+    doc["version"] = 5u32.into();
+    doc["commit"] = agentvfs::hash_to_hex(&other_commit).into();
+    let mismatched = agentvfs::vfs::state_blob_from_json(&doc).unwrap();
+    let err = fs2.restore_state(&mismatched).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "commit/root mismatch");
     assert_untouched(&fs2);
 
     // The valid blob still restores cleanly afterwards.
@@ -602,11 +633,11 @@ fn layered_child_appends_private() {
 
     // Refs are child-local; the parent's head is unchanged.
     assert_eq!(
-        child.object_store().list_refs().unwrap(),
+        list_ref_trees(&child),
         vec![("main".to_string(), child_root)]
     );
     assert_eq!(
-        parent.object_store().list_refs().unwrap(),
+        list_ref_trees(&parent),
         vec![("main".to_string(), root)]
     );
 
@@ -685,7 +716,7 @@ fn layered_two_children_diverge() {
     assert_eq!(read_file(&c1, "/etc/issue").unwrap(), b"child-one");
     assert_eq!(read_file(&c2, "/etc/issue").unwrap(), b"child-two");
     assert_eq!(read_file(&parent, "/etc/issue").unwrap(), b"parent-v1");
-    assert_eq!(parent.object_store().read_ref("main").unwrap(), Some(root));
+    assert_eq!(read_ref_tree(&parent, "main"), Some(root));
 
     // Both children reopen cleanly on their own packs + the shared parent.
     drop(c1);
@@ -694,8 +725,8 @@ fn layered_two_children_diverge() {
     let c2b = mount_layered(&s2, &pstore, &tmp.path().join("cache-c2b"), "main");
     assert_eq!(read_file(&c1b, "/etc/issue").unwrap(), b"child-one");
     assert_eq!(read_file(&c2b, "/etc/issue").unwrap(), b"child-two");
-    assert_eq!(c1b.object_store().read_ref("main").unwrap(), Some(r1));
-    assert_eq!(c2b.object_store().read_ref("main").unwrap(), Some(r2));
+    assert_eq!(read_ref_tree(&c1b, "main"), Some(r1));
+    assert_eq!(read_ref_tree(&c2b, "main"), Some(r2));
 }
 
 #[test]
@@ -721,7 +752,7 @@ fn layered_frozen_view() {
     assert_eq!(read_file(&child, "/parent-file").unwrap(), b"np");
     let err = lp(&child, "/post-fork").expect_err("post-fork paths stay absent");
     assert_eq!(errno(&err), libc::ENOENT);
-    assert_eq!(child.object_store().read_ref("main").unwrap(), Some(root1));
+    assert_eq!(read_ref_tree(&child, "main"), Some(root1));
 }
 
 // ---------------------------------------------------------------------------
@@ -742,8 +773,9 @@ fn verify_store(store: &Path, parent: Option<&Path>, expect: &[(&str, &[u8])]) {
     os.init_layout().expect("verify open");
     let refs = os.list_refs().unwrap();
     assert_eq!(refs.len(), 1, "one ref per store in this scenario");
-    for (name, root) in refs {
+    for (name, target) in refs {
         assert_eq!(name, "main");
+        let root = os.tree_root_for_ref(&target).expect("resolve commit target");
         let wt = WorkingTree::new();
         rebuild_working_tree(&root, &os, &wt).expect("ref rebuilds cleanly");
         for (path, content) in expect {
@@ -786,7 +818,7 @@ fn inprocess_fork_simulation() {
     // names the parent's root (branching by reference).
     assert_eq!(read_file(&c1, "/etc/issue").unwrap(), b"fork-point");
     assert_eq!(read_file(&c2, "/etc/issue").unwrap(), b"fork-point");
-    assert_eq!(c1.object_store().read_ref("main").unwrap(), Some(root));
+    assert_eq!(read_ref_tree(&c1, "main"), Some(root));
 
     // The children diverge independently and commit; the parent (still the
     // single writer of its own store) continues and commits.
@@ -801,8 +833,8 @@ fn inprocess_fork_simulation() {
     assert_eq!(read_file(&c1, "/etc/issue").unwrap(), b"child-1");
     assert_eq!(read_file(&c2, "/etc/issue").unwrap(), b"child-2");
     assert_eq!(read_file(&parent, "/etc/issue").unwrap(), b"parent-continues");
-    assert_eq!(c1.object_store().read_ref("main").unwrap(), Some(r1));
-    assert_eq!(c2.object_store().read_ref("main").unwrap(), Some(r2));
+    assert_eq!(read_ref_tree(&c1, "main"), Some(r1));
+    assert_eq!(read_ref_tree(&c2, "main"), Some(r2));
 
     drop(c1);
     drop(c2);

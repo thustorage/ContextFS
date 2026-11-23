@@ -513,12 +513,17 @@ struct NormEntry {
     group: Option<usize>,
 }
 
-fn committed(store: &Path, branch: &str) -> BTreeMap<Vec<u8>, NormEntry> {
-    let s = ObjectStore::new_pack_read_only(store).expect("open store ro");
-    let root = s
+fn ref_tree(store: &ObjectStore, branch: &str) -> agentvfs::Hash {
+    let target = store
         .read_ref(branch)
         .expect("read ref")
         .unwrap_or_else(|| panic!("branch {branch} never committed"));
+    store.tree_root_for_ref(&target).expect("resolve commit target")
+}
+
+fn committed(store: &Path, branch: &str) -> BTreeMap<Vec<u8>, NormEntry> {
+    let s = ObjectStore::new_pack_read_only(store).expect("open store ro");
+    let root = ref_tree(&s, branch);
     let mut raw: BTreeMap<Vec<u8>, WtEntry> = BTreeMap::new();
     let mut stack: Vec<(agentvfs::Hash, Vec<u8>)> = vec![(root, b"/".to_vec())];
     while let Some((hash, prefix)) = stack.pop() {
@@ -1594,11 +1599,10 @@ fn async_harvest_rollback_moved_pairing_ref() {
     let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
     let h = fs.checkpoint_handle();
     let head = || {
-        ObjectStore::new_pack_read_only(&store)
-            .expect("store ro")
-            .read_ref("main")
-            .expect("ref")
-            .expect("head")
+        ref_tree(
+            &ObjectStore::new_pack_read_only(&store).expect("store ro"),
+            "main",
+        )
     };
     let edit_upper = |cmdsfile: &str, cmds: &[String]| {
         let cf = tmp.path().join(cmdsfile);
@@ -1971,7 +1975,7 @@ fn async_harvest_force_land_ordering() {
     // check here; the ref and the tree are the truth)
     let sro = ObjectStore::new_pack_read_only(&store).expect("store ro");
     assert_eq!(
-        sro.read_ref("main").expect("ref").expect("head"),
+        ref_tree(&sro, "main"),
         o1.root,
         "rollback_with_delta must head at the target"
     );
@@ -1999,7 +2003,7 @@ fn async_harvest_force_land_ordering() {
     h.capture().expect("capture k4 (pending)");
     let store_ro = || ObjectStore::new_pack_read_only(&store).expect("store ro");
     assert_eq!(
-        store_ro().read_ref("main").expect("ref").expect("head"),
+        ref_tree(&store_ro(), "main"),
         o3.root,
         "precondition: the ref still heads at o3 (the k4 capture is unlanded)"
     );
@@ -2007,7 +2011,7 @@ fn async_harvest_force_land_ordering() {
     // swaps — the end state is o1's tree.
     fs.rollback(&o1.root).expect("plain rollback force-lands first");
     assert_eq!(
-        store_ro().read_ref("main").expect("ref").expect("head"),
+        ref_tree(&store_ro(), "main"),
         o1.root
     );
     assert_eq!(committed(&store, "main"), tree_k1);
@@ -2019,11 +2023,10 @@ fn async_harvest_force_land_ordering() {
     assert_eq!(sel, o1.root);
     assert_eq!(fs.branch(), "alt");
     assert_eq!(
-        ObjectStore::new_pack_read_only(&store)
-            .expect("store ro")
-            .read_ref("alt")
-            .expect("ref alt")
-            .expect("head"),
+        ref_tree(
+            &ObjectStore::new_pack_read_only(&store).expect("store ro"),
+            "alt",
+        ),
         o1.root
     );
 }
@@ -2072,7 +2075,7 @@ fn async_harvest_crash_window_detection() {
     // never existed.
     let store_ro = ObjectStore::new_pack_read_only(&store).expect("store ro");
     assert_eq!(
-        store_ro.read_ref("main").expect("ref").expect("head"),
+        ref_tree(&store_ro, "main"),
         o1.root,
         "CAPTURED must not advance the ref"
     );
@@ -2106,11 +2109,10 @@ fn async_harvest_crash_window_detection() {
         .collect();
     assert!(after.is_empty(), "restart discards the orphan: {after:?}");
     assert_eq!(
-        ObjectStore::new_pack_read_only(&store)
-            .expect("store ro")
-            .read_ref("main")
-            .expect("ref")
-            .expect("head"),
+        ref_tree(
+            &ObjectStore::new_pack_read_only(&store).expect("store ro"),
+            "main",
+        ),
         o1.root,
         "the store must remain consistent across the crash + restart"
     );
@@ -2405,11 +2407,10 @@ fn capture_dir_restart_sweep() {
     );
     assert_eq!(staging_copies(&images.join("uppers")), 0);
     assert_eq!(
-        ObjectStore::new_pack_read_only(&store)
-            .expect("store ro")
-            .read_ref("main")
-            .expect("ref")
-            .expect("head"),
+        ref_tree(
+            &ObjectStore::new_pack_read_only(&store).expect("store ro"),
+            "main",
+        ),
         o1.root,
         "CAPTURED must not advance the ref"
     );
@@ -2425,11 +2426,10 @@ fn capture_dir_restart_sweep() {
         "restart discards the capture-root orphan"
     );
     assert_eq!(
-        ObjectStore::new_pack_read_only(&store)
-            .expect("store ro")
-            .read_ref("main")
-            .expect("ref")
-            .expect("head"),
+        ref_tree(
+            &ObjectStore::new_pack_read_only(&store).expect("store ro"),
+            "main",
+        ),
         o1.root,
         "the store stays consistent across the crash + restart"
     );

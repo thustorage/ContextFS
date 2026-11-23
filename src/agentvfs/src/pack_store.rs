@@ -96,6 +96,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::commit::{decode_commit, COMMIT_TAG};
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use crate::object_store::{manifest_chunk_count, BlobHandle};
@@ -1976,8 +1977,46 @@ impl PackStore {
     /// when this returns Ok, which is what makes rollback and fork O(1) and
     /// safe. Caller holds the pending mutex; the name is already validated.
     pub(crate) fn write_ref(&self, name: &str, root: &Hash, pending: &BTreeSet<Hash>) -> Result<()> {
+        self.update_ref(name, root, pending, None).map(|_| ())
+    }
+
+    /// Compare-and-swap a branch head. `Some(expected)` makes the update
+    /// conditional; `expected == None` means the ref must not yet exist. The
+    /// comparison and Head append share the append lock, so a failed CAS
+    /// leaves both meta.log and the in-memory head untouched.
+    pub(crate) fn compare_and_swap_ref(
+        &self,
+        name: &str,
+        expected: Option<Hash>,
+        root: &Hash,
+        pending: &BTreeSet<Hash>,
+    ) -> Result<bool> {
+        self.update_ref(name, root, pending, Some(expected))
+    }
+
+    /// `expected == None` is an unconditional write. `Some(Some(h))` requires
+    /// the current head to be `h`; `Some(None)` requires no current head.
+    fn update_ref(
+        &self,
+        name: &str,
+        root: &Hash,
+        pending: &BTreeSet<Hash>,
+        expected: Option<Option<Hash>>,
+    ) -> Result<bool> {
         let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
+        if let Some(expected) = expected {
+            let current = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?
+                .heads
+                .get(name)
+                .map(|h| h.root);
+            if current != expected {
+                return Ok(false);
+            }
+        }
         // The ordering rule applies to refs too: if any object is pending,
         // fsync data.pack first so data_sync_offset names a fsynced extent.
         if !pending.is_empty() {
@@ -2050,7 +2089,7 @@ impl PackStore {
                     .store(meta_len, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// p112: delete a branch ref — a Head record whose root is ZERO_HASH
@@ -2193,22 +2232,22 @@ impl PackStore {
         };
         let data_bytes_before = ap.data_len;
 
-        // Mark (same walk semantics as the C++ gc): roots are all Head root
-        // hashes plus the caller's extra roots; walk trees following
-        // blob/tree/attrs hashes. A missing or corrupt tree fails closed —
-        // nothing is collected. p112: a layered child's walk falls through
-        // to the parent's index+fd for parent-resident trees.
+        // Mark roots are all Head targets plus caller pins. A target may be
+        // a legacy tree or a versioned commit. Commits retain their complete
+        // ancestry; trees retain attrs/blob/chunk objects. Every live tree
+        // root is also recorded for the mem-anchor reachability check below.
         let mut marked: BTreeSet<Hash> = BTreeSet::new();
+        let mut live_fs_roots: BTreeSet<Hash> = BTreeSet::new();
+        let mut linked_mem_anchors: BTreeSet<(Hash, Hash)> = BTreeSet::new();
         let mut stack: Vec<Hash> = heads_snap.values().map(|h| h.root).collect();
         stack.extend_from_slice(extra_roots);
-        let mut seen_trees: BTreeSet<Hash> = BTreeSet::new();
+        let mut seen_versions: BTreeSet<Hash> = BTreeSet::new();
         while let Some(t) = stack.pop() {
-            if !seen_trees.insert(t) {
+            if !seen_versions.insert(t) {
                 continue;
             }
-            marked.insert(t);
             // p112: a layered child's walk falls through to the parent's
-            // index+fd for parent-resident trees.
+            // index+fd for parent-resident objects.
             let in_child = index_snap.get(&t);
             let (entry, from_parent) = match in_child {
                 Some(e) => (*e, false),
@@ -2216,18 +2255,45 @@ impl PackStore {
                     Some(e) => (e, true),
                     None => {
                         return Err(CasError::Missing(format!(
-                            "tree object missing: {}",
+                            "version object missing: {}",
                             hash_to_hex(&t)
                         )));
                     }
                 },
             };
-            let body = if from_parent {
-                let pfd = parent.expect("from_parent implies parent").read_fd_dup()?;
-                read_object_from(&pfd, &entry, b"tree", &t)?
+            let owner_fd = if from_parent {
+                parent.expect("from_parent implies parent").read_fd_dup()?
             } else {
-                read_object_from(&read_fd, &entry, b"tree", &t)?
+                read_fd.try_clone()?
             };
+            let (_payload_len, tag) = read_record_header(&owner_fd, &entry)?;
+            marked.insert(t);
+            if tag == COMMIT_TAG {
+                let body = read_object_from(&owner_fd, &entry, COMMIT_TAG, &t)?;
+                let commit = decode_commit(&body).map_err(|_| {
+                    CasError::Corrupt(format!("mark: corrupt commit object: {}", hash_to_hex(&t)))
+                })?;
+                live_fs_roots.insert(commit.tree);
+                stack.push(commit.tree);
+                stack.extend(commit.parents);
+                if let Some(state) = commit.agent_state_ref {
+                    marked.insert(state);
+                }
+                if let Some(mman) = commit.runtime_snapshot_ref {
+                    marked.insert(mman);
+                    linked_mem_anchors.insert((commit.tree, mman));
+                }
+                continue;
+            }
+            if tag != b"tree" {
+                return Err(CasError::Corrupt(format!(
+                    "mark: object {} has tag {:?}, expected commit or tree",
+                    hash_to_hex(&t),
+                    String::from_utf8_lossy(&tag)
+                )));
+            }
+            live_fs_roots.insert(t);
+            let body = read_object_from(&owner_fd, &entry, b"tree", &t)?;
             let entries = deserialize_tree_entries(&body).map_err(|_| {
                 CasError::Corrupt(format!("mark: corrupt tree object: {}", hash_to_hex(&t)))
             })?;
@@ -2404,10 +2470,12 @@ impl PackStore {
                     }
                 }
                 if reclaim_mem {
-                    let mut roots: BTreeSet<Hash> =
-                        heads_snap.values().map(|h| h.root).collect();
-                    roots.extend(extra_roots.iter().copied());
-                    let anchors = read_mem_anchors(&self.root)?;
+                    // memsnap anchors deliberately keep their historical
+                    // tree-root meaning. A root is live when it belongs to
+                    // any live commit ancestry or legacy/pinned tree.
+                    let roots = live_fs_roots;
+                    let mut anchors = read_mem_anchors(&self.root)?;
+                    anchors.extend(linked_mem_anchors);
                     if anchors.is_empty() {
                         return Err(CasError::InvalidInput(
                             "mem sweep refused: the store has mem content but no \

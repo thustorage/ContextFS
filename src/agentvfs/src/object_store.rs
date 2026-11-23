@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::SystemTime;
 
+use crate::commit::{decode_commit, encode_commit, Commit, COMMIT_TAG};
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash};
 use crate::pack_store::{CompactMetaOutcome, PackStore};
@@ -517,18 +518,20 @@ impl ObjectStore {
     }
 
     fn object_tag_dir(&self, hash: &Hash) -> Result<Vec<u8>> {
-        // Directory objects store tag || body with no length field; tags
-        // are 4 or 5 bytes and none is a prefix of another, so a 5-byte
-        // probe decides.
+        // Directory objects store tag || body with no length field. None of
+        // the 4-, 5-, or 6-byte tags is a prefix of another, so one probe
+        // decides the concrete type without guessing from the object hash.
         use std::io::Read;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.object_path(hash))?; // NotFound -> CasError::Io (a miss)
-        let mut probe = [0u8; 5];
+        let mut probe = [0u8; 6];
         file.read_exact(&mut probe)
             .map_err(|e| CasError::Corrupt(format!("object tag: short object: {e}")))?;
-        Ok(if &probe == b"chunk" || &probe == b"attrs" {
+        Ok(if &probe[..5] == b"chunk" || &probe[..5] == b"attrs" {
+            probe[..5].to_vec()
+        } else if &probe == COMMIT_TAG {
             probe.to_vec()
         } else {
             probe[..4].to_vec()
@@ -722,6 +725,29 @@ impl ObjectStore {
 
     pub fn read_tree(&self, hash: &Hash) -> Result<Vec<u8>> {
         self.read_object(b"tree", hash) // object_store.cpp:469-471
+    }
+
+    pub fn write_commit(&self, commit: &Commit) -> Result<Hash> {
+        self.write_object(COMMIT_TAG, &encode_commit(commit)?)
+    }
+
+    pub fn read_commit(&self, hash: &Hash) -> Result<Commit> {
+        decode_commit(&self.read_object(COMMIT_TAG, hash)?)
+    }
+
+    /// Resolve a ref target by its stored object tag. Legacy refs name a tree
+    /// directly; refs published after P131 name a commit whose body names the
+    /// tree. The hash alone is never used to guess the target type.
+    pub fn tree_root_for_ref(&self, hash: &Hash) -> Result<Hash> {
+        match self.object_tag(hash)?.as_slice() {
+            tag if tag == COMMIT_TAG => Ok(self.read_commit(hash)?.tree),
+            b"tree" => Ok(*hash),
+            tag => Err(CasError::InvalidInput(format!(
+                "ref target {} has unsupported object tag {:?}",
+                hash_to_hex(hash),
+                String::from_utf8_lossy(tag)
+            ))),
+        }
     }
 
     /// v2 attrs objects. The object layer is tag-agnostic; only the tag differs.
@@ -1104,15 +1130,39 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
     /// too), so the head is durable when this returns Ok.
     pub fn write_ref(&self, name: &str, hash: &Hash) -> Result<()> {
         validate_ref_name(name)?;
+        let lk = self
+            .pending
+            .lock()
+            .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
         match &self.backend {
             Backend::Dir => dir_write_ref(&self.root, name, hash),
-            Backend::Pack(p) => {
-                let lk = self
-                    .pending
-                    .lock()
-                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.write_ref(name, hash, &lk)
+            Backend::Pack(p) => p.write_ref(name, hash, &lk),
+        }
+    }
+
+    /// Atomically advance a ref only when its current target equals
+    /// `expected`. `None` requires the ref not to exist. A failed comparison
+    /// returns `Ok(false)` without publishing a new head; pending objects stay
+    /// pending so the caller can retry from the actual head.
+    pub fn compare_and_swap_ref(
+        &self,
+        name: &str,
+        expected: Option<Hash>,
+        hash: &Hash,
+    ) -> Result<bool> {
+        validate_ref_name(name)?;
+        let lk = self
+            .pending
+            .lock()
+            .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+        match &self.backend {
+            Backend::Dir => {
+                if dir_read_ref(&self.root, name)? != expected {
+                    return Ok(false);
+                }
+                dir_write_ref(&self.root, name, hash).map(|_| true)
             }
+            Backend::Pack(p) => p.compare_and_swap_ref(name, expected, hash, &lk),
         }
     }
 

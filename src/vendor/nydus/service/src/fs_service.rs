@@ -383,7 +383,7 @@ fn agentvfs_branch_json(branch: &str, head: &agentvfs::Hash) -> String {
 }
 
 /// `POST /api/v2/agentvfs/checkpoint`: commit the working tree and advance
-/// the mounted branch ref. Responds `{"root","objects",...}`. Phase 25:
+/// the mounted branch ref. Responds `{"root","commit","objects",...}`. Phase 25:
 /// block mode harvests the paused VM's upper into CAS first; the response
 /// gains the `harvest` counters object (null on the fs arm).
 pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
@@ -402,13 +402,14 @@ pub fn agentvfs_api_checkpoint(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<
     })
 }
 
-/// The checkpoint-family response body (`{"root","objects","harvest",...}`),
+/// The checkpoint-family response body (`{"root","commit","objects","harvest",...}`),
 /// shared by the sync verb and the Phase 57 land verb.
 fn agentvfs_checkpoint_json(
     outcome: &agentvfs::vfs::CommitOutcome,
 ) -> nydus_api::ApiResult<String> {
     serde_json::to_string(&serde_json::json!({
             "root": agentvfs::hash_to_hex(&outcome.root),
+            "commit": agentvfs::hash_to_hex(&outcome.commit),
             "objects": outcome.objects,
             "ingested": outcome.ingest.ingested,
             "dax_skipped_clean": outcome.ingest.skipped_clean,

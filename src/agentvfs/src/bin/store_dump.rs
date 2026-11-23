@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 
+use agentvfs::commit::COMMIT_TAG;
 use agentvfs::hash::{hash_to_hex, Hash};
 use agentvfs::object_store::ObjectStore;
 use agentvfs::tree_serialize::deserialize_tree_entries;
@@ -147,19 +148,32 @@ fn print_entry(store: &ObjectStore, path: &[u8], e: &Entry) {
 }
 
 /// Orphaned objects: every object in the store minus the mark-walk closure
-/// of ALL ref heads (same semantics as pack compaction: trees followed via
-/// tree/attrs/blob hashes, then blob manifests followed to their chunk
-/// records — Phase 8.5; a missing or corrupt tree fails closed).
+/// of ALL ref heads (same semantics as pack compaction: commits followed via
+/// parent/tree links and trees via tree/attrs/blob hashes, then blob
+/// manifests followed to their chunk records — a missing or corrupt object
+/// fails closed).
 fn orphans(store: &ObjectStore) -> Result<Vec<Hash>, String> {
     let refs = store.list_refs().map_err(|e| format!("list refs: {e}"))?;
     let mut marked: BTreeSet<Hash> = BTreeSet::new();
     let mut stack: Vec<Hash> = refs.iter().map(|(_, root)| *root).collect();
-    let mut seen_trees: BTreeSet<Hash> = BTreeSet::new();
+    let mut seen_versions: BTreeSet<Hash> = BTreeSet::new();
     while let Some(t) = stack.pop() {
-        if !seen_trees.insert(t) {
+        if !seen_versions.insert(t) {
             continue;
         }
         marked.insert(t);
+        if store.object_tag(&t).map_err(|e| e.to_string())?.as_slice() == COMMIT_TAG {
+            let commit = store.read_commit(&t).map_err(|e| e.to_string())?;
+            stack.push(commit.tree);
+            stack.extend(commit.parents);
+            if let Some(state) = commit.agent_state_ref {
+                marked.insert(state);
+            }
+            if let Some(runtime) = commit.runtime_snapshot_ref {
+                marked.insert(runtime);
+            }
+            continue;
+        }
         let body = store
             .read_tree(&t)
             .map_err(|e| format!("mark: read tree {}: {e}", hash_to_hex(&t)))?;
@@ -260,20 +274,14 @@ fn main() -> ExitCode {
     if list || stat_path.is_some() {
         let root = match &root_hex {
             Some(h) => match agentvfs::hash::hex_to_hash_strict(h) {
-                Some(r) => {
-                    println!("root={h}");
-                    r
-                }
+                Some(r) => r,
                 None => {
                     eprintln!("store_dump: --root '{h}' is not a 64-hex hash");
                     return ExitCode::FAILURE;
                 }
             },
             None => match store.read_ref(&branch) {
-                Ok(Some(h)) => {
-                    println!("branch={} root={}", branch, hash_to_hex(&h));
-                    h
-                }
+                Ok(Some(h)) => h,
                 Ok(None) => {
                     eprintln!("store_dump: branch '{branch}' not found");
                     return ExitCode::FAILURE;
@@ -284,6 +292,18 @@ fn main() -> ExitCode {
                 }
             },
         };
+        let root = match store.tree_root_for_ref(&root) {
+            Ok(root) => root,
+            Err(e) => {
+                eprintln!("store_dump: resolve ref target: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(h) = &root_hex {
+            println!("root={h}");
+        } else {
+            println!("branch={} root={}", branch, hash_to_hex(&root));
+        }
         let tree = match load_tree(&store, &root) {
             Ok(t) => t,
             Err(e) => {

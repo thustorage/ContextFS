@@ -18,6 +18,7 @@ pub mod hash;
 pub mod image_builder;
 pub mod ingest;
 pub mod inode_table;
+pub mod inspection;
 pub mod memsnap;
 pub mod memsnap_fc;
 pub mod memsnap_mapped;
@@ -38,6 +39,7 @@ pub mod upper_harvest;
 pub mod upper_restore;
 pub mod vfs;
 pub mod working_tree;
+pub mod workspace;
 
 pub use attrs::{
     attrs_shared, decode_attrs_block, derive_inode_id, encode_attrs_block,

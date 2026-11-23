@@ -9,9 +9,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commit::{Commit, COMMIT_TAG};
+use crate::commit::{encode_commit, Commit, COMMIT_TAG};
 use crate::error::CasError;
-use crate::hash::{Hash, ZERO_HASH};
+use crate::hash::{object_hash, Hash, ZERO_HASH};
 use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
 use crate::object_store::ObjectStore;
 use crate::tree_serialize::rebuild_working_tree;
@@ -21,6 +21,29 @@ use crate::working_tree::WorkingTree;
 pub struct CommitPublication {
     pub root: Hash,
     pub commit: Hash,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitProvenance {
+    pub agent_id: String,
+    pub task_id: String,
+    pub session_id: u64,
+    pub policy_version: u32,
+    pub label: String,
+}
+
+impl CommitProvenance {
+    /// Encode a turn in the existing session_id field and a tool call in the
+    /// existing label field, preserving the AVC1 wire format.
+    pub fn turn_tool(agent_id: &str, task_id: &str, turn: u64, tool_call_id: &str) -> Self {
+        Self {
+            agent_id: agent_id.to_string(),
+            task_id: task_id.to_string(),
+            session_id: turn,
+            policy_version: 0,
+            label: format!("turn={turn} tool_call={tool_call_id}"),
+        }
+    }
 }
 
 pub(crate) fn map_cas(e: CasError) -> io::Error {
@@ -97,6 +120,22 @@ fn publish_tree_commit_expected(
     root: Hash,
     expected: Option<Hash>,
 ) -> io::Result<CommitPublication> {
+    publish_tree_commit_expected_with_provenance(
+        store,
+        branch,
+        root,
+        expected,
+        &CommitProvenance::default(),
+    )
+}
+
+fn publish_tree_commit_expected_with_provenance(
+    store: &ObjectStore,
+    branch: &str,
+    root: Hash,
+    expected: Option<Hash>,
+    provenance: &CommitProvenance,
+) -> io::Result<CommitPublication> {
     let timestamp_ns = commit_timestamp_ns();
     let mut parents = Vec::new();
     let mut migrated_legacy: Option<Hash> = None;
@@ -144,9 +183,13 @@ fn publish_tree_commit_expected(
         parents.push(parent);
     }
 
-    let commit = store
-        .write_commit(&Commit::new(root, parents, timestamp_ns))
-        .map_err(map_cas)?;
+    let mut commit = Commit::new(root, parents, timestamp_ns);
+    commit.session_id = provenance.session_id;
+    commit.policy_version = provenance.policy_version;
+    commit.label = provenance.label.clone();
+    commit.agent_id = provenance.agent_id.clone();
+    commit.task_id = provenance.task_id.clone();
+    let commit = store.write_commit(&commit).map_err(map_cas)?;
     if !store
         .compare_and_swap_ref(branch, expected, &commit)
         .map_err(map_cas)?
@@ -229,6 +272,10 @@ impl Repository {
         }
     }
 
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.control.lock().expect("repository mutex poisoned")
+    }
+
     pub fn store(&self) -> &ObjectStore {
         &self.store
     }
@@ -254,6 +301,15 @@ impl Repository {
         branch: &str,
         tree: &WorkingTree,
     ) -> io::Result<CommitPublication> {
+        self.commit_working_tree_with_provenance(branch, tree, &CommitProvenance::default())
+    }
+
+    pub fn commit_working_tree_with_provenance(
+        &self,
+        branch: &str,
+        tree: &WorkingTree,
+        provenance: &CommitProvenance,
+    ) -> io::Result<CommitPublication> {
         let _control = self.control.lock().expect("repository mutex poisoned");
         let expected = self.store.read_ref(branch).map_err(map_cas)?;
         let expected_root = match expected {
@@ -264,7 +320,7 @@ impl Repository {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!(
-                    "agentvfs: working tree is behind branch '{branch}'; rebuild it before commit"
+                    "agentvfs: working tree is behind branch '{branch}'; refresh or rebuild it before commit"
                 ),
             ));
         }
@@ -275,7 +331,13 @@ impl Repository {
             None,
         )
         .map_err(map_cas)?;
-        let published = publish_tree_commit_expected(&self.store, branch, root, expected)?;
+        let published = publish_tree_commit_expected_with_provenance(
+            &self.store,
+            branch,
+            root,
+            expected,
+            provenance,
+        )?;
         rebuild_working_tree(&root, &self.store, tree).map_err(map_cas)?;
         Ok(published)
     }
@@ -297,6 +359,74 @@ impl Repository {
     ) -> io::Result<Hash> {
         let _control = self.control.lock().expect("repository mutex poisoned");
         reset_ref_to_target(&self.store, branch, root, target)
+    }
+
+    pub fn status(
+        &self,
+        branch: &str,
+        tree: &WorkingTree,
+    ) -> io::Result<crate::inspection::RepositoryStatus> {
+        let _control = self.lock();
+        crate::inspection::status(&self.store, branch, tree).map_err(map_cas)
+    }
+
+    pub fn live_diff(
+        &self,
+        branch: &str,
+        tree: &WorkingTree,
+    ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let _control = self.lock();
+        crate::inspection::live_diff(&self.store, branch, tree).map_err(map_cas)
+    }
+
+    pub fn committed_diff(
+        &self,
+        from: &Hash,
+        to: &Hash,
+    ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let _control = self.lock();
+        crate::inspection::committed_diff(&self.store, from, to).map_err(map_cas)
+    }
+
+    pub fn log(
+        &self,
+        branch: &str,
+        limit: usize,
+    ) -> io::Result<Vec<crate::inspection::CommitSummary>> {
+        let _control = self.lock();
+        let Some(head) = self.store.read_ref(branch).map_err(map_cas)? else {
+            return Ok(Vec::new());
+        };
+        match self.store.object_tag(&head).map_err(map_cas)?.as_slice() {
+            tag if tag == COMMIT_TAG => {
+                crate::inspection::log_walk(&self.store, Some(head), limit).map_err(map_cas)
+            }
+            b"tree" => {
+                if let Some(commit) = find_commit_by_tree(&self.store, &head)? {
+                    return crate::inspection::log_walk(&self.store, Some(commit), limit)
+                        .map_err(map_cas);
+                }
+                if limit == 0 {
+                    return Ok(Vec::new());
+                }
+                let mut commit = Commit::new(head, Vec::new(), 0);
+                commit.label = "legacy tree root".into();
+                let id = object_hash(COMMIT_TAG, &encode_commit(&commit).map_err(map_cas)?);
+                Ok(vec![crate::inspection::CommitSummary { id, commit }])
+            }
+            tag => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "agentvfs: cannot log ref with object tag {:?}",
+                    String::from_utf8_lossy(tag)
+                ),
+            )),
+        }
+    }
+
+    pub fn show(&self, target: &Hash) -> io::Result<crate::inspection::CommitDetails> {
+        let _control = self.lock();
+        crate::inspection::show(&self.store, target).map_err(map_cas)
     }
 
     pub fn fetch_ref(
@@ -513,9 +643,31 @@ impl Repository {
         self.merge_commit_with(id, |_, _| Ok(()))
     }
 
+    /// Publish a merge with agent metadata. Fast-forward and up-to-date plans
+    /// reuse an existing commit, so provenance does not alter that commit.
+    pub fn merge_commit_with_provenance(
+        &self,
+        id: &Hash,
+        provenance: &CommitProvenance,
+    ) -> io::Result<CommitPublication> {
+        self.merge_commit_with_prov(id, provenance, |_, _| Ok(()))
+    }
+
     pub(crate) fn merge_commit_with<F>(
         &self,
         id: &Hash,
+        after_publish: F,
+    ) -> io::Result<CommitPublication>
+    where
+        F: FnOnce(&Hash, &Hash) -> io::Result<()>,
+    {
+        self.merge_commit_with_prov(id, &CommitProvenance::default(), after_publish)
+    }
+
+    fn merge_commit_with_prov<F>(
+        &self,
+        id: &Hash,
+        provenance: &CommitProvenance,
         after_publish: F,
     ) -> io::Result<CommitPublication>
     where
@@ -557,7 +709,16 @@ impl Repository {
                 } else {
                     let mut commit =
                         Commit::new(root, vec![plan.ours, plan.theirs], commit_timestamp_ns());
-                    commit.label = format!("merge {} into {}", plan.theirs, plan.target_branch);
+                    let merge_label = format!("merge {} into {}", plan.theirs, plan.target_branch);
+                    if provenance.label.is_empty() {
+                        commit.label = merge_label;
+                    } else {
+                        commit.label = format!("{merge_label}; {}", provenance.label);
+                    }
+                    commit.session_id = provenance.session_id;
+                    commit.policy_version = provenance.policy_version;
+                    commit.agent_id = provenance.agent_id.clone();
+                    commit.task_id = provenance.task_id.clone();
                     let commit = self.store.write_commit(&commit).map_err(map_cas)?;
                     plan.prepared_commit = Some(commit);
                     self.store.write_merge_plan(&plan).map_err(map_cas)?;

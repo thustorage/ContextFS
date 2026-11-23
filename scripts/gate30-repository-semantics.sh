@@ -31,6 +31,8 @@ run_cargo deployment_host_only --test deployment host_
 run_cargo deployment_sandbox_only --test deployment sandbox_only
 run_cargo deployment_mixed --test deployment mixed
 run_cargo merge_lifecycle --test control merge_
+run_cargo workspace --test workspace
+run_cargo inspection --test control inspection_
 run_cargo closure_transfer --lib transfer::tests::
 run_cargo sandbox_fork --test fork
 run_cargo tree_delta --test tree_delta

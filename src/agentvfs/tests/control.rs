@@ -839,6 +839,32 @@ fn merge_plan_and_custom_resolution_survive_restart_and_gc() {
     assert!(fs.object_store().read_blob(&custom).is_err());
 }
 
+#[test]
+fn inspection_log_show_and_live_diff() {
+    let (_t, fs) = mount("main");
+    assert!(fs.log(10).unwrap().is_empty());
+    write_file(&fs, "/shared.txt", b"base").unwrap();
+    let pending = fs.object_store().pending_snapshot().len();
+    assert_eq!(fs.live_diff().unwrap().len(), 1);
+    assert_eq!(fs.object_store().pending_snapshot().len(), pending);
+
+    let r1 = fs.commit().unwrap();
+    let head1 = fs.object_store().read_ref("main").unwrap().unwrap();
+    assert_eq!(fs.show(&head1).unwrap().diff.len(), 1);
+    assert!(fs.live_diff().unwrap().is_empty());
+    write_file(&fs, "/shared.txt", b"changed").unwrap();
+    write_file(&fs, "/new.txt", b"new").unwrap();
+    let r2 = fs.commit().unwrap();
+    let head2 = fs.object_store().read_ref("main").unwrap().unwrap();
+    assert_eq!(fs.committed_diff(&r1, &r2).unwrap().len(), 2);
+    assert_eq!(fs.show(&head2).unwrap().diff.len(), 2);
+    let log = fs.log(2).unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().any(|entry| entry.id == head1));
+    assert!(log.iter().any(|entry| entry.id == head2));
+    assert!(fs.live_diff().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Rollback
 // ---------------------------------------------------------------------------

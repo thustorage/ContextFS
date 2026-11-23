@@ -4766,6 +4766,29 @@ impl AgentVfs {
         Some((st, gen))
     }
 
+    /// Read-only inspection of committed versus live WorkingTree content.
+    /// Pending block captures are not force-landed by this operation.
+    pub fn live_diff(&self) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let control = self.control_lock();
+        crate::repository::Repository::from_arc(self.store.clone())
+            .live_diff(&control.branch, &self.wt)
+    }
+
+    pub fn log(&self, limit: usize) -> io::Result<Vec<crate::inspection::CommitSummary>> {
+        let control = self.control_lock();
+        crate::repository::Repository::from_arc(self.store.clone()).log(&control.branch, limit)
+    }
+
+    pub fn show(&self, target: &Hash) -> io::Result<crate::inspection::CommitDetails> {
+        let _control = self.control_lock();
+        crate::repository::Repository::from_arc(self.store.clone()).show(target)
+    }
+
+    pub fn committed_diff(&self, from: &Hash, to: &Hash) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let _control = self.control_lock();
+        crate::repository::Repository::from_arc(self.store.clone()).committed_diff(from, to)
+    }
+
     /// Build a durable three-way merge plan for `source` into `target`.
     /// Fast-forward and up-to-date outcomes are represented explicitly so
     /// `merge_commit` need not manufacture a redundant merge commit.

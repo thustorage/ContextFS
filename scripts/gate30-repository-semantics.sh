@@ -35,6 +35,8 @@ run_cargo workspace --test workspace
 run_cargo inspection --test control inspection_
 run_cargo retention --test retention
 run_cargo revert --test control revert_
+run_cargo restore --test restore
+run_cargo host_workspace --test host_workspace
 run_cargo closure_transfer --lib transfer::tests::
 run_cargo sandbox_fork --test fork
 run_cargo tree_delta --test tree_delta

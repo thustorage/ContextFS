@@ -1,0 +1,1401 @@
+//! Pando M1 repository authority: one resident single-writer sidecar per
+//! integration pack store, plus the wire protocol and JSON DTOs its clients
+//! speak. RAFS-free: no image, no VMM, no mounted inode table — everything
+//! rides the Rust [`Repository`]/[`Workspace`]/[`HostWorkspace`] surface.
+//!
+//! # Single-writer authority
+//!
+//! [`Authority::open`] opens the pack store for writing
+//! ([`ObjectStore::new_pack`] + `init_layout`), which takes and holds the
+//! store's `writer.lock` flock for the authority's whole lifetime. Clients
+//! never touch the store directly; every mutation is a request through the
+//! socket and the authority's global request mutex serializes them
+//! (correctness first; fine-grained concurrency is future work).
+//!
+//! # Wire protocol
+//!
+//! Unix socket, one line-JSON request per connection, one line-JSON response:
+//! success `{"ok":true,"result":...}`, failure
+//! `{"ok":false,"error":{"kind":...,"message":...}}`. Request bodies are
+//! bounded by [`MAX_REQUEST_BYTES`]. Error kinds are stable strings mapped
+//! from `io::ErrorKind` (`would_block`, `not_found`, `invalid_input`,
+//! `conflict`, `permission_denied`, `io`).
+//!
+//! Paths and provenance cross the wire as UTF-8 JSON. Raw-byte capability is
+//! NOT weakened: the library layer below still carries `Vec<u8>` vpaths, and
+//! every DTO that can face a non-UTF-8 path reports it losslessly as
+//! `path_hex` alongside a `String::from_utf8_lossy` `path` rendering. Merge
+//! resolutions exposed over the wire are the named policies
+//! (`ours|theirs|base|delete`); raw `MergeResolution::Entry` closures stay a
+//! library-level capability.
+//!
+//! # Workspace lifecycle
+//!
+//! The registry maps client-chosen workspace ids to attached
+//! [`Workspace`]s (API-only) or [`HostWorkspace`]s (explicit host
+//! directory). Operations that move a branch ref refresh clean API-only
+//! followers. Host directories always require an explicit refresh before
+//! their unharvested edits may be discarded; they become stale after another
+//! slot advances the same branch and their next commit fails loudly.
+
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::hash::{hash_to_hex, hex_to_hash_strict, Hash};
+use crate::host_workspace::HostWorkspace;
+use crate::inspection::{CommitDetails, CommitSummary};
+use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
+use crate::object_store::ObjectStore;
+use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
+use crate::tree_delta::DeltaOp;
+use crate::working_tree::{Entry, EntryKind};
+use crate::workspace::{Deployment, Workspace, WorkspaceStatus};
+
+/// Wire protocol version (bumped on incompatible request/result changes).
+pub const PROTOCOL_VERSION: u32 = 1;
+/// A request line longer than this fails with `invalid_input` before parsing.
+pub const MAX_REQUEST_BYTES: usize = 1 << 20;
+/// `log` limit when the request omits one.
+const DEFAULT_LOG_LIMIT: usize = 100;
+/// Socket I/O safety net for a wedged client (a line protocol makes this
+/// generous); the authority never busy-waits past it.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(600);
+
+// ---------------------------------------------------------------------------
+// wire DTOs
+// ---------------------------------------------------------------------------
+
+fn hex(h: &Hash) -> String {
+    hash_to_hex(h)
+}
+
+fn hex_opt(h: Option<&Hash>) -> Option<String> {
+    h.map(hash_to_hex)
+}
+
+fn path_hex(path: &[u8]) -> String {
+    let mut out = String::with_capacity(path.len() * 2);
+    for byte in path {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn kind_str(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Blob => "blob",
+        EntryKind::Tree => "tree",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Deleted => "deleted",
+        EntryKind::Device => "device",
+        EntryKind::Fifo => "fifo",
+        EntryKind::Socket => "socket",
+    }
+}
+
+/// One tree entry. `path` is lossy UTF-8; `path_hex` is the lossless raw
+/// vpath so a client can round-trip non-UTF-8 names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EntryDto {
+    pub path: String,
+    pub path_hex: String,
+    pub kind: &'static str,
+    pub hash: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub attrs: Option<String>,
+}
+
+fn entry_dto(path: &[u8], entry: &Entry) -> EntryDto {
+    EntryDto {
+        path: String::from_utf8_lossy(path).into_owned(),
+        path_hex: path_hex(path),
+        kind: kind_str(entry.kind),
+        hash: hex(&entry.hash),
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        attrs: entry.attrs.as_ref().map(hex),
+    }
+}
+
+/// One conflicted merge path. Side snapshots are `None` where a side has the
+/// path absent or deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConflictDto {
+    pub path: String,
+    pub path_hex: String,
+    pub kind: &'static str,
+    pub base: Option<EntryDto>,
+    pub ours: Option<EntryDto>,
+    pub theirs: Option<EntryDto>,
+    pub resolution: Option<&'static str>,
+}
+
+fn side_entry(path: &[u8], side: &Option<Entry>) -> Option<EntryDto> {
+    side.as_ref().map(|entry| entry_dto(path, entry))
+}
+
+fn resolution_str(resolution: &MergeResolution) -> &'static str {
+    match resolution {
+        MergeResolution::Ours => "ours",
+        MergeResolution::Theirs => "theirs",
+        MergeResolution::Base => "base",
+        MergeResolution::Delete => "delete",
+        MergeResolution::Entry(_) => "custom",
+    }
+}
+
+fn conflict_dto(conflict: &crate::merge::MergeConflict) -> ConflictDto {
+    ConflictDto {
+        path: String::from_utf8_lossy(&conflict.path).into_owned(),
+        path_hex: path_hex(&conflict.path),
+        kind: match conflict.kind {
+            crate::merge::MergeConflictKind::BothModified => "both_modified",
+            crate::merge::MergeConflictKind::DeleteEdit => "delete_edit",
+            crate::merge::MergeConflictKind::AddAdd => "add_add",
+            crate::merge::MergeConflictKind::Structural => "structural",
+        },
+        base: side_entry(&conflict.path, &conflict.base),
+        ours: side_entry(&conflict.path, &conflict.ours),
+        theirs: side_entry(&conflict.path, &conflict.theirs),
+        resolution: conflict.resolution.as_ref().map(resolution_str),
+    }
+}
+
+/// A durable merge plan, as stored in the `mplan` object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanDto {
+    pub id: String,
+    pub target_branch: String,
+    pub base: String,
+    pub ours: String,
+    pub theirs: String,
+    pub kind: &'static str,
+    pub tree: Option<String>,
+    pub prepared_commit: Option<String>,
+    pub status: &'static str,
+    pub conflicts: Vec<ConflictDto>,
+}
+
+pub fn plan_dto(plan: &MergePlan) -> PlanDto {
+    PlanDto {
+        id: hex(&plan.id),
+        target_branch: plan.target_branch.clone(),
+        base: hex(&plan.base),
+        ours: hex(&plan.ours),
+        theirs: hex(&plan.theirs),
+        kind: match plan.kind {
+            crate::merge::MergeKind::UpToDate => "up_to_date",
+            crate::merge::MergeKind::FastForward => "fast_forward",
+            crate::merge::MergeKind::Merge => "merge",
+        },
+        tree: hex_opt(plan.tree.as_ref()),
+        prepared_commit: hex_opt(plan.prepared_commit.as_ref()),
+        status: match plan.status {
+            MergePlanStatus::Open => "open",
+            MergePlanStatus::Ready => "ready",
+        },
+        conflicts: plan.conflicts.iter().map(conflict_dto).collect(),
+    }
+}
+
+/// AVC1 commit metadata. `session_id` carries the turn and `label` the tool
+/// call (the recorded p135 provenance encoding).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CommitDto {
+    pub tree: String,
+    pub parents: Vec<String>,
+    pub session_id: u64,
+    pub timestamp_ns: u64,
+    pub label: String,
+    pub policy_version: u32,
+    pub agent_id: String,
+    pub task_id: String,
+    pub agent_state_ref: Option<String>,
+    pub runtime_snapshot_ref: Option<String>,
+}
+
+fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
+    CommitDto {
+        tree: hex(&commit.tree),
+        parents: commit.parents.iter().map(hex).collect(),
+        session_id: commit.session_id,
+        timestamp_ns: commit.timestamp_ns,
+        label: commit.label.clone(),
+        policy_version: commit.policy_version,
+        agent_id: commit.agent_id.clone(),
+        task_id: commit.task_id.clone(),
+        agent_state_ref: hex_opt(commit.agent_state_ref.as_ref()),
+        runtime_snapshot_ref: hex_opt(commit.runtime_snapshot_ref.as_ref()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CommitSummaryDto {
+    pub id: String,
+    pub commit: CommitDto,
+}
+
+fn summary_dto(summary: &CommitSummary) -> CommitSummaryDto {
+    CommitSummaryDto {
+        id: hex(&summary.id),
+        commit: commit_dto(&summary.commit),
+    }
+}
+
+/// Dirty ops (the live diff vocabulary: mkdir/file/symlink/delete with UTF-8
+/// paths — `live_diff` fails loudly on non-UTF-8 dirty paths, so the JSON
+/// array is always round-trippable).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DirtyOps(pub Vec<DeltaOp>);
+
+/// One registered workspace. `deployment` is always `"host"` on the wire
+/// (API-only workspaces have no sandbox runtime either); `root` distinguishes
+/// a directory-backed workspace from an API-only one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkspaceInfoDto {
+    pub id: String,
+    pub branch: String,
+    pub deployment: &'static str,
+    pub root: Option<String>,
+    pub head: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FetchDto {
+    pub commit: String,
+    pub remote_ref: String,
+    pub objects: u64,
+    pub bytes: u64,
+    pub objects_present: u64,
+}
+
+/// Response envelope. `result` rides only on success, `error` only on failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProtocolError {
+    pub kind: String,
+    pub message: String,
+}
+
+impl Response {
+    pub fn ok(result: Value) -> Self {
+        Self {
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(kind: &str, message: &str) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(ProtocolError {
+                kind: kind.to_string(),
+                message: message.to_string(),
+            }),
+        }
+    }
+}
+
+/// Stable failure kinds for the wire. `AlreadyExists` (duplicate workspace /
+/// live authority) maps to `conflict`; `WouldBlock` (lost CAS race, stale
+/// view, unresolved merge) stays `would_block`.
+pub fn error_kind(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::WouldBlock => "would_block",
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "invalid_input",
+        io::ErrorKind::AlreadyExists => "conflict",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        _ => "io",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// requests
+// ---------------------------------------------------------------------------
+
+/// One authority request, tagged by `"op"`. Optional fields follow the CLI
+/// flag surface; all strings are UTF-8 JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum Request {
+    Ping,
+    Shutdown,
+    WorkspaceCreate {
+        workspace: String,
+        branch: String,
+        from: Option<String>,
+        root: Option<String>,
+    },
+    WorkspaceAttach {
+        workspace: String,
+        root: Option<String>,
+        branch: Option<String>,
+        #[serde(default)]
+        allow_stale: bool,
+    },
+    WorkspaceList,
+    WorkspaceDetach {
+        workspace: String,
+        #[serde(default)]
+        discard: bool,
+    },
+    Refresh {
+        workspace: String,
+    },
+    Status {
+        workspace: String,
+        #[serde(default)]
+        harvest: bool,
+    },
+    Commit {
+        workspace: String,
+        agent: Option<String>,
+        task: Option<String>,
+        turn: Option<u64>,
+        tool_call: Option<String>,
+        label: Option<String>,
+    },
+    Diff {
+        workspace: String,
+        #[serde(default)]
+        harvest: bool,
+    },
+    Log {
+        workspace: String,
+        limit: Option<u64>,
+    },
+    Show {
+        target: String,
+    },
+    Restore {
+        workspace: String,
+        source: String,
+        /// UTF-8 paths to restore.
+        #[serde(default)]
+        paths: Vec<String>,
+        /// Raw-byte paths to restore (lowercase hex), for names the UTF-8
+        /// JSON surface cannot spell.
+        #[serde(default)]
+        paths_hex: Vec<String>,
+    },
+    Fetch {
+        source_store: String,
+        source_ref: String,
+        remote_ref: String,
+        #[serde(default)]
+        source_parents: Vec<String>,
+        expected_old: Option<String>,
+    },
+    MergePlan {
+        workspace: String,
+        source: String,
+    },
+    MergeResolve {
+        plan: String,
+        /// UTF-8 conflict path — exactly one of `path` / `path_hex`.
+        path: Option<String>,
+        /// Lossless raw-byte conflict path (lowercase hex), for conflicts the
+        /// UTF-8 JSON surface cannot spell. Exactly one of `path` / `path_hex`.
+        path_hex: Option<String>,
+        resolution: String,
+    },
+    MergeAbort {
+        plan: String,
+    },
+    MergeCommit {
+        plan: String,
+        agent: Option<String>,
+        task: Option<String>,
+        turn: Option<u64>,
+        tool_call: Option<String>,
+        label: Option<String>,
+    },
+    Reset {
+        workspace: String,
+        target: String,
+    },
+    Revert {
+        workspace: String,
+        target: String,
+        agent: Option<String>,
+        task: Option<String>,
+        turn: Option<u64>,
+        tool_call: Option<String>,
+        label: Option<String>,
+    },
+    Prune {
+        branch: String,
+    },
+    Checkpoint,
+    Gc,
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("agentvfs: {msg}"))
+}
+
+fn conflict_err(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, format!("agentvfs: {msg}"))
+}
+
+fn parse_hash_field(field: &str, value: &str) -> io::Result<Hash> {
+    hex_to_hash_strict(value)
+        .ok_or_else(|| invalid(format!("{field} '{value}' is not a 64-hex-digit hash")))
+}
+
+fn parse_resolution(value: &str) -> io::Result<MergeResolution> {
+    match value {
+        "ours" => Ok(MergeResolution::Ours),
+        "theirs" => Ok(MergeResolution::Theirs),
+        "base" => Ok(MergeResolution::Base),
+        "delete" => Ok(MergeResolution::Delete),
+        other => Err(invalid(format!(
+            "resolution '{other}' must be one of ours|theirs|base|delete"
+        ))),
+    }
+}
+
+/// Decode a lowercase-hex byte-pair string into raw bytes — the lossless
+/// input form for raw vpaths the UTF-8 JSON surface cannot spell.
+fn decode_hex_bytes(field: &str, value: &str) -> io::Result<Vec<u8>> {
+    let hex = value.as_bytes();
+    if !hex.len().is_multiple_of(2)
+        || !hex
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return Err(invalid(format!(
+            "{field} '{value}' must be lowercase hex byte pairs"
+        )));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.chunks(2) {
+        let parsed = std::str::from_utf8(pair)
+            .ok()
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        out.push(parsed.ok_or_else(|| invalid(format!("{field} '{value}' is not valid hex")))?);
+    }
+    Ok(out)
+}
+
+/// Turn/tool-call provenance: `turn` rides the AVC1 `session_id` field;
+/// `--label` overrides the derived `turn=N tool_call=X` label (p135 format).
+fn provenance_from(
+    agent: Option<String>,
+    task: Option<String>,
+    turn: Option<u64>,
+    tool_call: Option<String>,
+    label: Option<String>,
+) -> CommitProvenance {
+    let turn = turn.unwrap_or(0);
+    CommitProvenance {
+        agent_id: agent.unwrap_or_default(),
+        task_id: task.unwrap_or_default(),
+        session_id: turn,
+        policy_version: 0,
+        label: match (label, tool_call) {
+            (Some(label), _) => label,
+            (None, Some(tool_call)) => format!("turn={turn} tool_call={tool_call}"),
+            (None, None) => String::new(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// authority state
+// ---------------------------------------------------------------------------
+
+/// One attached workspace. API-only slots carry the bare [`Workspace`];
+/// directory-backed slots own the [`HostWorkspace`] (which in turn owns its
+/// `Workspace`).
+enum Attached {
+    Api(Workspace),
+    Host(HostWorkspace),
+}
+
+impl Attached {
+    fn ws(&self) -> &Workspace {
+        match self {
+            Attached::Api(ws) => ws,
+            Attached::Host(host) => host.workspace(),
+        }
+    }
+
+    fn branch(&self) -> &str {
+        self.ws().branch()
+    }
+
+    fn root(&self) -> Option<&Path> {
+        match self {
+            Attached::Api(_) => None,
+            Attached::Host(host) => Some(host.root()),
+        }
+    }
+
+    fn needs_host_dir(op: &str) -> io::Error {
+        invalid(format!(
+            "{op} requires a host directory workspace (created with a root)"
+        ))
+    }
+
+    /// Harvest the directory into the overlay (host workspaces only).
+    fn harvest(&mut self, op: &str) -> io::Result<()> {
+        match self {
+            Attached::Api(_) => Err(Self::needs_host_dir(op)),
+            Attached::Host(host) => host.harvest().map(|_| ()),
+        }
+    }
+
+    /// Commit with provenance. Host workspaces harvest first — the directory
+    /// is the editing surface, so its state must land in the overlay before
+    /// publication.
+    fn commit(&mut self, provenance: &CommitProvenance) -> io::Result<CommitPublication> {
+        match self {
+            Attached::Api(ws) => ws.commit(provenance),
+            Attached::Host(host) => {
+                host.harvest()?;
+                host.commit(provenance)
+            }
+        }
+    }
+
+    /// Discard-delta refresh from the branch head; host workspaces also
+    /// re-materialize the directory.
+    fn refresh(&mut self, repo: &Repository) -> io::Result<Option<Hash>> {
+        match self {
+            Attached::Api(ws) => repo.workspace_refresh(ws),
+            Attached::Host(host) => host.refresh(),
+        }
+    }
+}
+
+struct Slot {
+    id: String,
+    attached: Attached,
+}
+
+#[derive(Default)]
+struct Registry {
+    slots: Vec<Slot>,
+}
+
+impl Registry {
+    fn slot_index(&self, id: &str) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.id == id)
+    }
+
+    fn slot(&self, id: &str) -> io::Result<&Slot> {
+        self.slot_index(id)
+            .map(|index| &self.slots[index])
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: workspace '{id}' is not attached to this authority"),
+                )
+            })
+    }
+
+    fn slot_mut(&mut self, id: &str) -> io::Result<&mut Slot> {
+        match self.slot_index(id) {
+            Some(index) => Ok(&mut self.slots[index]),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("agentvfs: workspace '{id}' is not attached to this authority"),
+            )),
+        }
+    }
+
+    fn info_dto(&self, slot: &Slot) -> io::Result<WorkspaceInfoDto> {
+        let head = slot.attached.ws().head()?;
+        Ok(WorkspaceInfoDto {
+            id: slot.id.clone(),
+            branch: slot.attached.branch().to_string(),
+            deployment: "host",
+            root: slot
+                .attached
+                .root()
+                .map(|root| root.to_string_lossy().into_owned()),
+            head: hex_opt(head.as_ref()),
+        })
+    }
+
+    /// Refresh clean API-only followers on `branch`. Host directories are
+    /// never refreshed implicitly: their unharvested edits are invisible to
+    /// the overlay, so only an explicit refresh request may discard them.
+    fn refresh_branch_slots(
+        &mut self,
+        repo: &Repository,
+        branch: &str,
+        except: Option<&str>,
+    ) -> io::Result<Vec<String>> {
+        let mut refreshed = Vec::new();
+        for slot in &mut self.slots {
+            if Some(slot.id.as_str()) == except || slot.attached.branch() != branch {
+                continue;
+            }
+            if matches!(&slot.attached, Attached::Host(_))
+                || slot.attached.ws().tree().has_pending_delta()
+            {
+                continue;
+            }
+            slot.attached.refresh(repo)?;
+            refreshed.push(slot.id.clone());
+        }
+        Ok(refreshed)
+    }
+}
+
+/// The resident authority for one integration pack store.
+pub struct Authority {
+    repo: Arc<Repository>,
+    registry: Mutex<Registry>,
+    shutdown: AtomicBool,
+}
+
+impl Authority {
+    /// Open `store_root` as the authority's single writer. The pack store's
+    /// `writer.lock` is taken here and held for the authority's lifetime; a
+    /// second live writer on the same root fails immediately.
+    pub fn open(store_root: &Path) -> io::Result<Self> {
+        let store = ObjectStore::new_pack(store_root);
+        store.init_layout().map_err(map_cas)?;
+        Ok(Self {
+            repo: Arc::new(Repository::from_arc(Arc::new(store))),
+            registry: Mutex::new(Registry::default()),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    pub fn repository(&self) -> &Repository {
+        &self.repo
+    }
+
+    pub fn should_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Handle one request line and render the response line. Protocol
+    /// failures (bad JSON, unknown op, missing fields) are `invalid_input`
+    /// responses, never panics.
+    pub fn handle_line(&self, line: &str) -> String {
+        let line = line.trim();
+        let response = match serde_json::from_str::<Request>(line) {
+            Ok(request) => match self.handle(&request) {
+                Ok(result) => Response::ok(result),
+                Err(e) => Response::err(error_kind(&e), &e.to_string()),
+            },
+            Err(e) => Response::err("invalid_input", &format!("agentvfs: bad request: {e}")),
+        };
+        serde_json::to_string(&response).unwrap_or_else(|e| {
+            serde_json::to_string(&Response::err(
+                "io",
+                &format!("agentvfs: failed to render response: {e}"),
+            ))
+            .expect("static error response serializes")
+        })
+    }
+
+    /// Dispatch one parsed request. The global request mutex serializes every
+    /// operation (including read-only ones) so all clients observe one
+    /// mutation order.
+    pub fn handle(&self, request: &Request) -> io::Result<Value> {
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("agentvfs: authority registry poisoned");
+        match request {
+            Request::Ping => Ok(json!({
+                "pong": true,
+                "service": "agentvfs-repo",
+                "protocol": PROTOCOL_VERSION,
+            })),
+            Request::Shutdown => {
+                self.shutdown.store(true, Ordering::SeqCst);
+                Ok(json!({"shutdown": true}))
+            }
+            Request::WorkspaceCreate {
+                workspace,
+                branch,
+                from,
+                root,
+            } => self.workspace_create(
+                &mut registry,
+                workspace,
+                branch,
+                from.as_deref(),
+                root.as_deref(),
+            ),
+            Request::WorkspaceAttach {
+                workspace,
+                root,
+                branch,
+                allow_stale,
+            } => self.workspace_attach(
+                &mut registry,
+                workspace,
+                root.as_deref(),
+                branch.as_deref(),
+                *allow_stale,
+            ),
+            Request::WorkspaceList => {
+                let mut workspaces = Vec::new();
+                for slot in &registry.slots {
+                    workspaces.push(serde_json::to_value(registry.info_dto(slot)?)?);
+                }
+                Ok(json!({"workspaces": workspaces}))
+            }
+            Request::WorkspaceDetach { workspace, discard } => {
+                let index = registry.slot_index(workspace).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("agentvfs: workspace '{workspace}' is not attached"),
+                    )
+                })?;
+                let slot = &registry.slots[index];
+                let branch = slot.attached.branch().to_string();
+                let dirty = slot.attached.ws().tree().has_pending_delta();
+                if dirty && !discard && matches!(&slot.attached, Attached::Api(_)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: detaching a dirty API workspace requires --discard",
+                    ));
+                }
+                let slot = registry.slots.remove(index);
+                drop(slot);
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "detached": true,
+                    "had_delta": dirty,
+                }))
+            }
+            Request::Refresh { workspace } => {
+                let slot = registry.slot_mut(workspace)?;
+                let branch = slot.attached.branch().to_string();
+                let head = slot.attached.refresh(&self.repo)?;
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "head": hex_opt(head.as_ref()),
+                }))
+            }
+            Request::Status { workspace, harvest } => {
+                let slot = registry.slot_mut(workspace)?;
+                status_value(&mut slot.attached, *harvest)
+            }
+            Request::Commit {
+                workspace,
+                agent,
+                task,
+                turn,
+                tool_call,
+                label,
+            } => {
+                let provenance = provenance_from(
+                    agent.clone(),
+                    task.clone(),
+                    *turn,
+                    tool_call.clone(),
+                    label.clone(),
+                );
+                let slot = registry.slot_mut(workspace)?;
+                let branch = slot.attached.branch().to_string();
+                let published = slot.attached.commit(&provenance)?;
+                let (refreshed, refresh_error) =
+                    match registry.refresh_branch_slots(&self.repo, &branch, Some(workspace)) {
+                        Ok(refreshed) => (refreshed, Value::Null),
+                        Err(error) => (Vec::new(), json!(error.to_string())),
+                    };
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "root": hex(&published.root),
+                    "commit": hex(&published.commit),
+                    "refreshed": refreshed,
+                    "refresh_error": refresh_error,
+                }))
+            }
+            Request::Diff { workspace, harvest } => {
+                let slot = registry.slot_mut(workspace)?;
+                if *harvest {
+                    slot.attached.harvest("diff --harvest")?;
+                }
+                let branch = slot.attached.branch().to_string();
+                let dirty = slot.attached.ws().live_diff()?;
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "dirty": DirtyOps(dirty),
+                }))
+            }
+            Request::Log { workspace, limit } => {
+                let slot = registry.slot(workspace)?;
+                let branch = slot.attached.branch().to_string();
+                let limit = match limit {
+                    Some(limit) => usize::try_from(*limit)
+                        .map_err(|_| invalid(format!("limit {limit} exceeds usize")))?,
+                    None => DEFAULT_LOG_LIMIT,
+                };
+                let log = self.repo.log(&branch, limit)?;
+                let commits: Vec<CommitSummaryDto> = log.iter().map(summary_dto).collect();
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "commits": commits,
+                }))
+            }
+            Request::Show { target } => {
+                let target = parse_hash_field("target", target)?;
+                Ok(show_value(&self.repo.show(&target)?)?)
+            }
+            Request::Restore {
+                workspace,
+                source,
+                paths,
+                paths_hex,
+            } => {
+                let source = parse_hash_field("source", source)?;
+                let slot = registry.slot_mut(workspace)?;
+                let branch = slot.attached.branch().to_string();
+                let mut raw_paths: Vec<Vec<u8>> =
+                    paths.iter().map(|path| path.as_bytes().to_vec()).collect();
+                for hex in paths_hex {
+                    raw_paths.push(decode_hex_bytes("paths_hex entry", hex)?);
+                }
+                if raw_paths.is_empty() {
+                    return Err(invalid("restore requires at least one path".into()));
+                }
+                let path_slices: Vec<&[u8]> = raw_paths.iter().map(Vec::as_slice).collect();
+                let dirty = match &mut slot.attached {
+                    Attached::Api(ws) => ws.restore_paths(&source, &path_slices)?,
+                    Attached::Host(host) => host.restore_paths(&source, &path_slices)?,
+                };
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "dirty": DirtyOps(dirty),
+                }))
+            }
+            Request::Fetch {
+                source_store,
+                source_ref,
+                remote_ref,
+                source_parents,
+                expected_old,
+            } => self.fetch(
+                source_store,
+                source_ref,
+                remote_ref,
+                source_parents,
+                expected_old.as_deref(),
+            ),
+            Request::MergePlan { workspace, source } => {
+                let slot = registry.slot(workspace)?;
+                let plan = slot.attached.ws().merge_plan(source)?;
+                Ok(serde_json::to_value(plan_dto(&plan))?)
+            }
+            Request::MergeResolve {
+                plan,
+                path,
+                path_hex,
+                resolution,
+            } => {
+                let id = parse_hash_field("plan", plan)?;
+                let resolution = parse_resolution(resolution)?;
+                let raw_path = match (path, path_hex) {
+                    (Some(path), None) => path.as_bytes().to_vec(),
+                    (None, Some(hex)) => decode_hex_bytes("path_hex", hex)?,
+                    (Some(_), Some(_)) => {
+                        return Err(invalid(
+                            "merge-resolve takes exactly one of path or path_hex".into(),
+                        ))
+                    }
+                    (None, None) => {
+                        return Err(invalid("merge-resolve requires path or path_hex".into()))
+                    }
+                };
+                let updated = self.repo.merge_resolve(&id, &raw_path, resolution)?;
+                Ok(serde_json::to_value(plan_dto(&updated))?)
+            }
+            Request::MergeAbort { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                let aborted = self.repo.merge_abort(&id)?;
+                Ok(json!({"plan": plan, "aborted": aborted}))
+            }
+            Request::MergeCommit {
+                plan,
+                agent,
+                task,
+                turn,
+                tool_call,
+                label,
+            } => {
+                let id = parse_hash_field("plan", plan)?;
+                let provenance = provenance_from(
+                    agent.clone(),
+                    task.clone(),
+                    *turn,
+                    tool_call.clone(),
+                    label.clone(),
+                );
+                let target = self.repo.merge_status(&id)?.target_branch;
+                let published = self.repo.merge_commit_with_provenance(&id, &provenance)?;
+                let (refreshed, refresh_error) =
+                    match registry.refresh_branch_slots(&self.repo, &target, None) {
+                        Ok(refreshed) => (refreshed, Value::Null),
+                        Err(error) => (Vec::new(), json!(error.to_string())),
+                    };
+                Ok(json!({
+                    "root": hex(&published.root),
+                    "commit": hex(&published.commit),
+                    "branch": target,
+                    "refreshed": refreshed,
+                    "refresh_error": refresh_error,
+                }))
+            }
+            Request::Reset { workspace, target } => {
+                let target = parse_hash_field("target", target)?;
+                let slot = registry.slot_mut(workspace)?;
+                let branch = slot.attached.branch().to_string();
+                match &mut slot.attached {
+                    Attached::Api(ws) => {
+                        let root = self
+                            .repo
+                            .store()
+                            .tree_root_for_ref(&target)
+                            .map_err(map_cas)?;
+                        self.repo.reset_to_target(&branch, root, Some(target))?;
+                        self.repo.workspace_refresh(ws)?;
+                    }
+                    Attached::Host(host) => host.checkout(&target)?,
+                }
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "head": hex(&target),
+                }))
+            }
+            Request::Revert {
+                workspace,
+                target,
+                agent,
+                task,
+                turn,
+                tool_call,
+                label,
+            } => {
+                let target = parse_hash_field("target", target)?;
+                let provenance = provenance_from(
+                    agent.clone(),
+                    task.clone(),
+                    *turn,
+                    tool_call.clone(),
+                    label.clone(),
+                );
+                let slot = registry.slot_mut(workspace)?;
+                let branch = slot.attached.branch().to_string();
+                if let Attached::Host(host) = &mut slot.attached {
+                    host.ensure_current()?;
+                    host.harvest()?;
+                }
+                if slot.attached.ws().tree().has_pending_delta() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: revert requires a clean workspace; commit or refresh first",
+                    ));
+                }
+                let published = match &mut slot.attached {
+                    Attached::Api(ws) => ws.revert(&target, &provenance)?,
+                    Attached::Host(host) => {
+                        let published = host.workspace().revert(&target, &provenance)?;
+                        host.refresh()?;
+                        published
+                    }
+                };
+                Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "root": hex(&published.root),
+                    "commit": hex(&published.commit),
+                }))
+            }
+            Request::Prune { branch } => {
+                let pruned = self.repo.prune_redundant_history(branch)?;
+                Ok(json!({"branch": branch, "pruned": pruned}))
+            }
+            Request::Checkpoint => {
+                // Tier-2 durability flush under the authority's request lock:
+                // drain the pending set, fsync (data before metadata), and
+                // restore the set on failure so the next checkpoint retries.
+                let drained = self.repo.store().drain_pending();
+                let pending: Vec<Hash> = drained.iter().copied().collect();
+                match self.repo.store().fsync_pending(&pending) {
+                    Ok(()) => Ok(json!({"fsynced": pending.len()})),
+                    Err(e) => {
+                        self.repo.store().restore_pending(drained);
+                        Err(map_cas(e))
+                    }
+                }
+            }
+            Request::Gc => {
+                // Repository::gc carries the workspace-registry gate: any
+                // live workspace with an uncommitted delta refuses loudly,
+                // and pending objects are never drained to make it pass.
+                self.repo.gc()?;
+                Ok(json!({"gc": true}))
+            }
+        }
+    }
+
+    fn workspace_create(
+        &self,
+        registry: &mut Registry,
+        id: &str,
+        branch: &str,
+        from: Option<&str>,
+        root: Option<&str>,
+    ) -> io::Result<Value> {
+        if id.is_empty() {
+            return Err(invalid("workspace id must not be empty".into()));
+        }
+        if registry.slot_index(id).is_some() {
+            return Err(conflict_err(format!(
+                "workspace '{id}' is already attached to this authority"
+            )));
+        }
+        let from = match from {
+            Some(from) => Some(parse_hash_field("from", from)?),
+            None => None,
+        };
+        let attached = match root {
+            Some(root) => Attached::Host(HostWorkspace::create(
+                self.repo.clone(),
+                branch,
+                Path::new(root),
+                from,
+            )?),
+            None => Attached::Api(self.repo.workspace_create(branch, from, Deployment::Host)?),
+        };
+        let slot = Slot {
+            id: id.to_string(),
+            attached,
+        };
+        let info = registry.info_dto(&slot)?;
+        registry.slots.push(slot);
+        Ok(serde_json::to_value(info)?)
+    }
+
+    fn workspace_attach(
+        &self,
+        registry: &mut Registry,
+        id: &str,
+        root: Option<&str>,
+        branch: Option<&str>,
+        allow_stale: bool,
+    ) -> io::Result<Value> {
+        if id.is_empty() {
+            return Err(invalid("workspace id must not be empty".into()));
+        }
+        if registry.slot_index(id).is_some() {
+            return Err(conflict_err(format!(
+                "workspace '{id}' is already attached to this authority"
+            )));
+        }
+        let attached = match (root, branch) {
+            (Some(root), None) if allow_stale => Attached::Host(HostWorkspace::attach_stale(
+                self.repo.clone(),
+                Path::new(root),
+            )?),
+            (Some(root), None) => {
+                Attached::Host(HostWorkspace::attach(self.repo.clone(), Path::new(root))?)
+            }
+            (None, Some(branch)) => {
+                Attached::Api(self.repo.workspace_attach(branch, Deployment::Host)?)
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "attach takes exactly one of root (branch comes from the directory metadata) or branch"
+                        .into(),
+                ))
+            }
+            (None, None) => {
+                return Err(invalid(
+                    "attach requires a root directory (branch from metadata) or an explicit branch"
+                        .into(),
+                ))
+            }
+        };
+        let slot = Slot {
+            id: id.to_string(),
+            attached,
+        };
+        let info = registry.info_dto(&slot)?;
+        registry.slots.push(slot);
+        Ok(serde_json::to_value(info)?)
+    }
+
+    /// Fetch `source_ref` into `remotes/...` without modifying source objects
+    /// or refs. Source parents (oldest → nearest) and the source store itself
+    /// are opened READ-ONLY and layered; transfer creates only temporary GC
+    /// pins, never a source writer lock.
+    fn fetch(
+        &self,
+        source_store: &str,
+        source_ref: &str,
+        remote_ref: &str,
+        source_parents: &[String],
+        expected_old: Option<&str>,
+    ) -> io::Result<Value> {
+        if !remote_ref.starts_with("remotes/") {
+            return Err(invalid(format!(
+                "remote_ref '{remote_ref}' must start with 'remotes/'"
+            )));
+        }
+        let expected_old = match expected_old {
+            Some(hex) => Some(parse_hash_field("expected_old", hex)?),
+            None => None,
+        };
+        let mut layer = match source_parents.first() {
+            Some(oldest) => ObjectStore::new_pack_read_only(Path::new(oldest)).map_err(map_cas)?,
+            None => ObjectStore::new_pack_read_only(Path::new(source_store)).map_err(map_cas)?,
+        };
+        for parent in source_parents.iter().skip(1) {
+            layer = ObjectStore::new_pack_layered_read_only(Path::new(parent), layer)
+                .map_err(map_cas)?;
+        }
+        let source = if source_parents.is_empty() {
+            layer
+        } else {
+            ObjectStore::new_pack_layered_read_only(Path::new(source_store), layer)
+                .map_err(map_cas)?
+        };
+        let outcome = self
+            .repo
+            .fetch_ref(&source, source_ref, remote_ref, expected_old)?;
+        Ok(serde_json::to_value(FetchDto {
+            commit: hex(&outcome.commit),
+            remote_ref: outcome.remote_ref,
+            objects: outcome.stats.objects,
+            bytes: outcome.stats.bytes,
+            objects_present: outcome.stats.objects_present,
+        })?)
+    }
+}
+
+fn status_value(attached: &mut Attached, harvest: bool) -> io::Result<Value> {
+    match attached {
+        Attached::Api(ws) => {
+            if harvest {
+                return Err(Attached::needs_host_dir("status --harvest"));
+            }
+            let WorkspaceStatus { status, .. } = ws.status()?;
+            Ok(json!({
+                "deployment": "host",
+                "branch": status.branch,
+                "head": hex_opt(status.head.as_ref()),
+                "dirty": DirtyOps(status.dirty),
+            }))
+        }
+        Attached::Host(host) => {
+            let status = if harvest {
+                host.harvest_status()?
+            } else {
+                host.status()?
+            };
+            Ok(json!({
+                "deployment": "host",
+                "branch": status.branch,
+                "head": hex_opt(status.head.as_ref()),
+                "materialized_head": hex_opt(status.materialized_head.as_ref()),
+                "committed_head": hex_opt(status.committed_head.as_ref()),
+                "stale": status.stale,
+                "tree": {
+                    "branch": status.tree.branch,
+                    "head": hex_opt(status.tree.head.as_ref()),
+                    "dirty": DirtyOps(status.tree.dirty),
+                },
+            }))
+        }
+    }
+}
+
+fn show_value(details: &CommitDetails) -> io::Result<Value> {
+    let entries: Vec<EntryDto> = details
+        .entries
+        .iter()
+        .map(|(path, entry)| entry_dto(path, entry))
+        .collect();
+    Ok(json!({
+        "commit": summary_dto(&details.summary),
+        "entries": entries,
+        "diff": DirtyOps(details.diff.clone()),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// socket serving
+// ---------------------------------------------------------------------------
+
+pub struct ServeConfig {
+    pub store_root: PathBuf,
+    pub socket_path: PathBuf,
+}
+
+/// Bind the authority socket. A live authority on the same path is a `conflict`
+/// error; a STALE socket file (dead listener) is removed and rebound.
+fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match UnixListener::bind(path) {
+        Ok(listener) => Ok(listener),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            match UnixStream::connect(path) {
+                // A live authority answers; never steal its socket.
+                Ok(_) => Err(conflict_err(format!(
+                    "another authority is already serving on socket {}",
+                    path.display()
+                ))),
+                // Nobody answers: the socket file is stale wreckage.
+                Err(_) => {
+                    std::fs::remove_file(path)?;
+                    UnixListener::bind(path)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+enum LineRead {
+    Line(String),
+    /// More than MAX_REQUEST_BYTES without a newline.
+    TooLong,
+    /// Clean EOF before any byte arrived.
+    Eof,
+}
+
+fn read_line_bounded(stream: &mut UnixStream) -> io::Result<LineRead> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return if buf.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Err(invalid("request line has no terminating newline".into()))
+            };
+        }
+        if let Some(newline) = chunk[..read].iter().position(|&byte| byte == b'\n') {
+            buf.extend_from_slice(&chunk[..newline]);
+            return if buf.len() > MAX_REQUEST_BYTES {
+                Ok(LineRead::TooLong)
+            } else {
+                let line = String::from_utf8(buf)
+                    .map_err(|_| invalid("request line is not valid UTF-8".into()))?;
+                Ok(LineRead::Line(line))
+            };
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.len() > MAX_REQUEST_BYTES {
+            return Ok(LineRead::TooLong);
+        }
+    }
+}
+
+fn write_response(stream: &mut UnixStream, response: &str) {
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(b"\n");
+    let _ = stream.flush();
+}
+
+/// One connection, one request: read a bounded line, answer, close.
+fn handle_connection(mut stream: UnixStream, authority: &Authority) {
+    let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
+    match read_line_bounded(&mut stream) {
+        Ok(LineRead::Line(line)) => {
+            write_response(&mut stream, &authority.handle_line(&line));
+        }
+        Ok(LineRead::TooLong) => {
+            let response = Response::err(
+                "invalid_input",
+                &format!("agentvfs: request exceeds the {MAX_REQUEST_BYTES}-byte limit"),
+            );
+            write_response(
+                &mut stream,
+                &serde_json::to_string(&response).expect("static error response serializes"),
+            );
+        }
+        Ok(LineRead::Eof) => {}
+        Err(e) => {
+            let response = Response::err("invalid_input", &format!("agentvfs: read failed: {e}"));
+            write_response(
+                &mut stream,
+                &serde_json::to_string(&response).expect("static error response serializes"),
+            );
+        }
+    }
+    // Dropping the stream closes the connection: one request per connection.
+}
+
+/// Serve forever (foreground). Returns when a client issues `shutdown`: all
+/// in-flight requests drain, the socket file is removed, and the caller can
+/// exit normally. Startup failures (store open, live authority on the socket)
+/// return the error instead.
+pub fn serve(config: ServeConfig) -> io::Result<()> {
+    let authority = Arc::new(Authority::open(&config.store_root)?);
+    let listener = bind_socket(&config.socket_path)?;
+    std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    loop {
+        if authority.should_shutdown() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let authority = Arc::clone(&authority);
+                handles.push(std::thread::spawn(move || {
+                    handle_connection(stream, &authority)
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&config.socket_path);
+                return Err(e);
+            }
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let _ = std::fs::remove_file(&config.socket_path);
+    Ok(())
+}

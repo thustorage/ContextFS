@@ -282,7 +282,10 @@ fn fs_recovery_preserves_index_mem_and_still_checkpoints() {
     split(dir.path(), &sample_stream(&fs_root()));
 
     // FS reopen: recovery scans meta.log past the IndexMem envelopes
-    // (pre-9a this ended the prefix and truncated them away).
+    // (pre-9a this ended the prefix and truncated them away). The first
+    // FS writer drops first — one live writer per store (the split above
+    // already ran against the live daemon).
+    drop(fs);
     let fs2 = ObjectStore::new_pack(dir.path());
     fs2.init_layout().expect("FS recovery with IndexMem present");
     assert_eq!(

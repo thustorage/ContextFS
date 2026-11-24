@@ -4,10 +4,10 @@
 
 This file is the branch's concise design and evidence record. It preserves the section numbering used by older specs and scripts. Per-phase designs remain in `docs/superpowers/specs/`, gate and spike evidence in `scripts/` and `out/`, and benchmark details in `benchmarks/agent-state/`. The original detailed history is available in git history; this record no longer duplicates every incident, knob, and matrix generation.
 
-- Branch: `explore`, through p136 (2026-11-23).
+- Branch: `explore`, through p137 (2026-11-24).
 - Active implementation: **Rust only** (`src/agentvfs/` plus the Rust vendored/VMM integration it requires). The C++ tree (`src/cas/`) is a legacy implementation used only for historical, format, and semantic reference; it receives no new collaboration features and is not the future host product path.
-- Recorded validation at p130: 750 `agentvfs` tests, workspace clippy clean, gate9d 43/43, and the gate14 fs-arm certification column 48/48. At p131: 763 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and the 13 checkpoint-fence cells pass. At p132: 785 `agentvfs` tests and workspace clippy pass; the two block merge cells also pass 20 repeated runs. At p133: 796 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, and workspace clippy pass. At p134: 801 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and gate30 10/10 checks pass. At p135: 807 `agentvfs` tests, workspace clippy, and gate30 12/12 checks pass. At p136: 810 `agentvfs` tests, workspace clippy, and gate30 14/14 checks pass. gate9d was attempted at p131 but its D2 eager-restore step failed identically with the pre-P131 release control, so no new VM-gate pass is claimed for either phase. These entries distinguish the current checks from the historical p130 VM-gate records.
-- **Current product gap:** the storage and sandbox mechanisms are substantially more complete than the collaboration semantics. The recommended implementation priorities are in §17.
+- Recorded validation at p130: 750 `agentvfs` tests, workspace clippy clean, gate9d 43/43, and the gate14 fs-arm certification column 48/48. At p131: 763 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and the 13 checkpoint-fence cells pass. At p132: 785 `agentvfs` tests and workspace clippy pass; the two block merge cells also pass 20 repeated runs. At p133: 796 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, and workspace clippy pass. At p134: 801 `agentvfs` tests, `nydus-api` 129 tests, `nydusd` tests, workspace clippy, and gate30 10/10 checks pass. At p135: 807 `agentvfs` tests, workspace clippy, and gate30 12/12 checks pass. At p136: 810 `agentvfs` tests, workspace clippy, and gate30 14/14 checks pass. At p137: 880 `agentvfs` tests, workspace clippy, gate30 16/16, gate31 process 3/3 (including the real fusedev smoke), and gate31 mixed 28/28 pass. The mixed cell uses two real Firecracker/KVM cold starts and proves host→sandbox→integration→fresh-sandbox ancestry and content. gate9d was attempted at p131 but its D2 eager-restore step failed identically with the pre-P131 release control, so no new gate9d pass is claimed for that phase. These entries distinguish the current checks from the historical p130 VM-gate records.
+- **Current product gap:** the real two-agent collaboration loop now works across host and sandbox workspaces. The next gaps are fan-in/remote-ref lifecycle, stable client integrations, distribution, merge automation, and scale; the transparent host POSIX adapter remains optional follow-up work rather than a substitute for the explicit host directory surface. The recommended implementation priorities are in §17.
 
 ## 1. Decision
 
@@ -127,7 +127,7 @@ Added negative-dentry caching, no-opendir, compound read-only opens, vring polli
 
 Closed staged-size, DAX-coherence, layout, and reclaim-wedge defects; added the shared content-addressed DAX cache. The final posture uses DAX selectively on eligible base files, with normal FUSE fallback for writable or unmappable content.
 
-### 6.10 Post-record optimization arc (p108–p132)
+### 6.10 Post-record optimization arc (p108–p137)
 
 - **p108–p115:** parallel memory landing, earlier land triggers, branch deletion with ref tombstones, GC roots/pins/memory anchors, and incremental Merkle commit.
 - **p116–p121:** threaded and family-shared memory serving, compression by default, and the virtio-fs notify/ATTR_UPDATE channel with conditional TTLs.
@@ -139,8 +139,11 @@ Closed staged-size, DAX-coherence, layout, and reclaim-wedge defects; added the 
 - **p134 — Repository API + deployment release gate:** extracted commit publication, legacy migration, and the complete merge lifecycle into the RAFS-free Rust `Repository`; `AgentVfs` now delegates store semantics and retains only mounted-view force-land, swap, and notification duties. `commit_working_tree` rejects stale views after merge/reset, uses the sampled head as the final CAS expected-old, and refreshes the view after successful publication, preventing unsynchronized or racing host workspaces from silently reverting merged content. Added host-only, sandbox-only, and mixed parity tests with conflict/abort, publication races, deterministic merge ordering, reset, GC, and restart. The new `gate30-repository-semantics.sh` runs the full Rust suite plus nine semantic cells and is wired into Rust CI; no VMM is required for this collaboration gate.
 - **p135 — Workspace identity + inspection:** added independent Workspace create/attach/refresh with per-workspace branches, discard-delta refresh with stale-view retry, and provenance without changing AVC1 (`agent_id`/`task_id`, turn in `session_id`, tool call in label). Added zero-write dirty/live/committed diff, deterministic DAG log/show (timestamp descending, hash ascending), and legacy tree-ref inspection without minting objects. Workspace GC preserves the pending-set refusal instead of draining uncommitted objects. Gate30 now includes explicit Workspace and AgentVfs inspection cells.
 - **p136 — Revert + reflog-equivalent retention:** separated reset (move an existing ref) from revert (publish an older tree with the current head as parent). Reset, branch deletion, fetch overwrite, and restore-state now install durable `history/<branch-hash>/<old-head>` retention refs before mutation; ordinary commit/merge/revert do not create redundant roots because their parent/tree links already retain the old state. Added explicit per-head and per-branch forget APIs, restart/GC coverage, forward revert DAGs, same-tree no-op behavior, and mounted block capture force-land plus invalidation tests.
+- **p137 — Real two-agent collaboration vertical slice:** added nonblocking `writer.lock` exclusion before any pack recovery/truncation, with the lock carried across compaction and released on writer drop; `AgentVfs::drop` now also stops the deferred flusher so it cannot retain that lock. Repository workspace registration refuses GC whenever any live workspace has an uncommitted delta, even after drain/fsync; workspace detach releases the registration. `Workspace::write_blob` now serializes against GC and creates missing directory ancestors without permitting unreachable file-with-children shapes. Added path-scoped restore with source pins and conservative retention pruning that deletes only provably reachable retention refs.
+- **p137 — Authority + explicit host workspace:** added the RAFS-free `agentvfs-repo` resident single-writer authority and thin CLI over bounded Unix-socket line JSON. It exposes workspace create/attach/detach/refresh, commit/provenance, status/diff/log/show, restore, read-only fetch, merge plan/resolve/abort/commit, reset/revert, checkpoint, retention prune, and GC. `HostWorkspace` materializes ordinary directories and explicitly harvests edits without `fold_into_base`; it preserves mode/ownership/xattrs/mtime and hardlink identity, rejects unsafe paths and unsupported special files, and writes metadata atomically. Host directories are never implicitly refreshed after another workspace advances their branch: unharvested edits survive, stale attach is refresh-only until the client adopts a head, and refresh/revert/detach have separate discard semantics. Restore is previewed before touching the real overlay.
+- **p137 — Process + real mixed evidence:** `gate31-repository-process.sh` drives the sidecar from independent CLI processes through disjoint merges, cross-process conflict resolution, a one-winner merge race, dirty-GC refusal, kill -9/restart, and stale-directory recovery; its fusedev cell also passes real `/dev/fuse` writes/checkpoints/restart. `gate31-mixed-sandbox.sh` fetches a host history into an independent child store, writes and checkpoints from a real virtio-fs/Firecracker guest, advances the host parent, creates a real two-parent merge, and cold-starts a second VM from that merge. Every store has one live writer; no runtime snapshot is transferred or merged. The mixed gate deliberately does not claim conflict resolution, live merge-back into a running guest, scale, or performance coverage.
 
-The p108–p130 arc added no collaboration semantics. P131 lands the P0.1 history model and the P0.2 CAS/reset subset; P132 lands the P0.4 merge/conflict workflow; P133 lands P0.5 cross-store filesystem integration; P134 lands the P0.6 deployment release gate; P135 adds the P0.3 workspace identity, inspection, and provenance slice; P136 adds revert and reflog-equivalent retention. Path-scoped restore, retention policies, and the transparent host POSIX adapter remain open.
+The p108–p130 arc added no collaboration semantics. P131 lands the P0.1 history model and the P0.2 CAS/reset subset; P132 lands the P0.4 merge/conflict workflow; P133 lands P0.5 cross-store filesystem integration; P134 lands the P0.6 deployment release gate; P135 adds the P0.3 workspace identity, inspection, and provenance slice; P136 adds revert and reflog-equivalent retention. P137 completes P0.2 and turns the repository library into a real host/sandbox collaboration loop. Deeper lazy instantiation, structured turn/tool fields, automatic boundary policies, network distribution, and the transparent host POSIX adapter remain open.
 
 ## 7. The agent-state benchmark harness
 
@@ -247,17 +250,18 @@ The backend parses guest-controlled FUSE messages on the host. The intended boun
 
 ### Collaboration and repository gaps
 
-- P131 provides Rust commit DAGs and expected-old CAS refs; P132 provides the merge engine and durable conflict lifecycle. Still missing: revert/reflog retention, workspace inspection APIs, and general cross-store merge.
-- Runtime snapshot refs are represented in the commit format, but the full capture/land publication flow still pairs memsnap through the existing tree-root anchor rather than publishing a commit-backpointer to the manifest.
-- No portable Rust workspace identity and API spanning existing sandbox workspaces, future Rust host workspaces, and mixed deployments.
-- No unified dirty-status, history, path-diff, selective-restore, fetch/push, or fan-in API.
-- No Rust host workspace surface yet; the legacy C++ host adapters do not fill this role going forward.
+- P137 provides the real host/sandbox collaboration loop, including path restore, conservative retention prune, explicit host directories, and the resident authority. Still missing: multi-branch fan-in with partial-success reporting, remote-tracking ref listing/prune policies, head-change subscriptions, and automatic checkpoint policies.
+- Distribution remains local: no network clone/fetch/push/pull, thin-object negotiation, resumable transfer, or authenticated remote protocol. Runtime-memory-linked commits still fail transfer loudly because MemStore migration is a separate protocol.
+- The host surface is explicit materialize/harvest, not transparent POSIX. Deeper lazy workspace instantiation, structured turn/tool fields, and a stable versioned SDK/protocol remain open. The current authority protocol is a v1 integration surface, not a compatibility promise.
+- Text/rename-aware merge, approximately 100-workspace scale, resource quotas, and authorization are P1 work. The existing merge engine and conflict protocol are the base; no scale claim is made from the two-agent gate.
+- The mixed gate starts a fresh sandbox from the integration commit; it does not live-merge back into a running guest. Runtime snapshot refs remain in the commit format, while the full capture/land flow still pairs memsnap through the existing tree-root anchor rather than publishing a commit-backpointer to the manifest.
 - The legacy C++ merge is reference material only. Its missing resolution workflow and incomplete metadata comparison (`uid/gid/attrs` in `same_entry`) must not be carried into the Rust design.
 
 ### Engineering residuals
 
 - Cross-host byte paths are tested, but recorded network latencies are primarily loopback-stamped.
-- Threat-model hardening is declared rather than fully gated.
+- Threat-model hardening is declared rather than fully gated. The authority socket is mode 0600, but same-UID callers are trusted; peer-credential authorization and per-branch permissions are not implemented.
+- Host harvest currently reads file contents and holds the repository control lock for the scan; large-directory streaming and shorter critical sections are future work. Materialization fails loudly when the current user cannot preserve recorded ownership rather than silently changing uid/gid.
 - The p32/p41 resume over-sleep anomaly and an intermittent unidentified unit-test hang/flake remain watch items.
 - A marked-hardlink GETATTR path can still scan a large tree; the shared DAX cache has manual GC.
 - Historical optional optimizations remain opt-in or parked where their measurements did not justify default enablement.
@@ -275,9 +279,19 @@ Run commands from the repository root on the recorded host class (x86-64 with KV
 ```bash
 cargo test -p agentvfs
 cargo clippy --workspace --locked -- -D warnings
+bash scripts/gate30-repository-semantics.sh
+bash scripts/gate31-repository-process.sh
 bash scripts/gate9d-fc-memcow.sh
 python3 benchmarks/agent-state/fc_checkpoint_test.py
 ```
+
+The process gate includes the real fusedev smoke when `/dev/fuse` and the fixture are available; an environmental skip is reported explicitly. The required mixed collaboration certification is separate and needs KVM plus the `/tmp/p0` fixture:
+
+```bash
+bash scripts/gate31-mixed-sandbox.sh
+```
+
+A passing process gate alone does not complete the mixed milestone. The mixed gate is a semantic cold-start scenario, not a performance matrix.
 
 **Matrix and single cells:**
 
@@ -391,7 +405,7 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 
 **Status:** satisfied by versioned `Commit` objects, tag-based legacy resolution/migration, v5 sandbox state, and commit-aware GC. The implementation is entirely Rust.
 
-#### P0.2 Add atomic publication and safe recovery semantics — PARTIAL (p136)
+#### P0.2 Add atomic publication and safe recovery semantics — LANDED (p137)
 
 - Implement `compare_and_swap_ref(name, expected_old, new)` under one repository writer/append authority. Preserve the existing data-before-metadata durability order.
 - Keep pack stores single-writer. Coordinate multiple local workspaces through the repository authority; coordinate independent stores through transfer operations.
@@ -400,9 +414,9 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 
 **Exit condition:** two racing publishers cannot both advance the same expected head; crash points leave either the old or new valid publication; reset/revert followed by GC preserves the documented history.
 
-**Status:** expected-old CAS, concurrent-winner, duplicate-branch rejection, exact commit reset, legacy migration, forward revert, and reflog-equivalent retention are implemented and tested. Reset, branch deletion, fetch overwrite, and restore-state preserve old heads through durable retention refs; explicit forget is required before those roots can be reclaimed. Path-scoped restore and configurable retention policies remain open.
+**Status (p137):** expected-old CAS, concurrent-winner, duplicate-branch rejection, exact commit reset, legacy migration, forward revert, path-scoped restore, and reflog-equivalent retention are implemented and tested. Reset, branch deletion, fetch overwrite, and restore-state preserve old heads through durable retention refs. Conservative pruning deletes only retention targets reachable from the current head; unreachable history still requires explicit forget. Pack writer exclusion is enforced before recovery, and live-workspace GC refusal covers drained uncommitted deltas. Time/TTL retention policies remain P1 policy work rather than a correctness gap.
 
-#### P0.3 Make workspaces and inspection deployment-independent — PARTIAL (p135)
+#### P0.3 Make workspaces and inspection deployment-independent — PARTIAL (p137)
 
 - Introduce explicit Rust workspace identity/routing tokens and agent identity. A sandbox workspace attaches through the existing nydusd/virtio-fs backend; a host workspace attaches through a new Rust Repository API and, when transparent POSIX access is needed, a Rust host filesystem adapter.
 - Expose branch and workspace creation without a global `branch_select` side effect on other agents. One backend may remain one sandbox workspace; it must not serialize unrelated workspaces onto a shared mounted branch.
@@ -413,7 +427,7 @@ P0 items are dependency-ordered. Core semantics must not be tied to one VMM or b
 
 **Exit condition:** a Rust client can create two workspaces in any supported deployment combination, make independent changes, and inspect identical history/diff semantics. Existing sandbox workspaces use virtio-fs; host workspaces use only Rust code.
 
-**Status (p135, partial):** independent Workspace create/attach/refresh, per-workspace branches, turn/tool-call provenance, zero-write dirty/live/committed diff, deterministic DAG log/show, and legacy tree-ref inspection are implemented and tested. `commit_working_tree` rejects stale host views after ref changes and refreshes after commit. Workspace boundary policies, deeper lazy instantiation, structured turn/tool fields, cross-process retention, and a transparent host POSIX adapter remain open.
+**Status (p137, partial):** independent Workspace create/attach/detach/refresh, per-workspace branches, provenance, zero-write dirty/live/committed diff, deterministic DAG log/show, path restore, and legacy tree-ref inspection are implemented and tested. The resident `agentvfs-repo` authority exposes these semantics to real processes. `HostWorkspace` provides a real materialized-directory surface with explicit harvest/commit, while independent sandbox daemons and the authority integrate through verified closure transfer; gate31 proves this mixed loop with real VMs. Automatic boundary policies, deeper lazy instantiation, structured turn/tool fields, and a transparent host POSIX adapter remain open. `Deployment::Sandbox` still describes the daemon integration topology rather than one unified in-process Workspace implementation, so this item stays PARTIAL.
 
 #### P0.4 Implement merge and the conflict lifecycle — LANDED (p132)
 
@@ -445,17 +459,17 @@ Create one Rust repository semantics suite plus deployment-level integration tes
 
 Existing sandbox benchmarks remain regression gates but do not substitute for collaboration tests. P0 is complete only when the applicable §17.6 cases pass for sandbox-only, host-only, and mixed deployments, including crash and GC cases, and no agent must change its runtime merely to participate.
 
-**Status:** satisfied for the current Repository/AgentVfs surface. The same host, sandbox, and mixed cases share commit/diff/merge/conflict behavior, real ancestry, reset, CAS races, GC, and restart coverage. `gate30` passes all ten checks without a VMM and runs in Rust CI. This does not mark the remaining P0.2/P0.3 workspace-inspection or retention work complete.
+**Status (p137):** satisfied for the current Repository/AgentVfs/authority surface. `gate30` passes 16 checks without a VMM and runs in Rust CI. `gate31-repository-process.sh` adds real daemon/client processes, true client races, durable cross-process resolution, dirty-GC refusal, kill/restart, and fusedev I/O, and is also wired into Rust CI. `gate31-mixed-sandbox.sh` passes 28 checks with two real Firecracker/KVM cold starts, real two-parent ancestry, and merged-content verification in a fresh guest. The VM gate is a required local/KVM certification, not a hosted-CI claim. P0.3 remains partial only for the explicit non-goals recorded there; scale and live merge-back are not claimed.
 
 ### 17.4 P1 — distribution, integration quality, and scale
 
-After the P0 graph and invariants are stable:
+With p137's real two-agent loop in place, the next dependency-ordered milestone is **fan-in + remote-ref lifecycle + stable client protocol**: integrate several child branches with per-child success/conflict reports, enumerate and prune tracking refs, subscribe to head changes, and freeze the v1 authority protocol before building SDKs on it. Network distribution, merge automation, and scale should be pulled by this real usage rather than treated as prerequisites for the first collaboration loop.
 
-1. **Network repository protocol:** clone/fetch/push/pull, remote-tracking refs, missing-object negotiation, thin transfer, authentication, non-fast-forward rejection, and resumable verified transfer. `pull` is fetch + merge, not an unconditional ref copy.
-2. **Better merge automation:** text three-way merge for non-overlapping edits, rename detection, structured-file merge plugins, and explicit ours/theirs/union policies. These are optimizations over the P0 conflict protocol, not replacements for it.
-3. **Fan-in and notification:** sequential or tournament merge, partial-success reports, aggregated conflicts, head-change subscriptions, and automatic checkpoint policies tied to agent boundaries.
-4. **Scale and governance:** roughly 100 concurrent workspaces, lazy cold-state loading, per-agent resource quotas, branch protection, retention policies, and authorization for ref/conflict operations.
-5. **Client integration:** stable versioned protocol, Python/TypeScript SDKs, and framework adapters built on the same semantics rather than direct store manipulation.
+1. **Fan-in, remote refs, and notification:** sequential or tournament merge, partial-success reports, aggregated conflicts, remote-tracking ref list/prune, head-change subscriptions, and automatic checkpoint policies tied to agent boundaries.
+2. **Client integration:** a stable versioned authority protocol, Python/TypeScript SDKs, and framework adapters built on the same semantics rather than direct store manipulation.
+3. **Network repository protocol:** clone/fetch/push/pull, missing-object negotiation, thin transfer, authentication, non-fast-forward rejection, and resumable verified transfer. `pull` is fetch + merge, not an unconditional ref copy.
+4. **Better merge automation:** text three-way merge for non-overlapping edits, rename detection, structured-file merge plugins, and explicit ours/theirs/union policies. These are optimizations over the P0 conflict protocol, not replacements for it.
+5. **Scale and governance:** roughly 100 concurrent workspaces, lazy cold-state loading, per-agent resource quotas, branch protection, retention policies, and authorization for ref/conflict operations.
 
 ### 17.5 P2 — optional power features
 
@@ -470,7 +484,7 @@ These features must not delay the P0 collaboration loop or motivate more sandbox
 
 ### 17.6 Acceptance scenarios
 
-The new repository suite should include at least the following end-to-end cases:
+The new repository suite should include at least the following end-to-end cases. At p137, scenarios 1–3 have real-process authority coverage, scenario 4 remains a semantic unit matrix, scenario 5 has layered-store coverage plus a real one-child VM integration, scenario 6 has pack crash tests plus process kill/restart coverage rather than every publication-point injection, and scenario 7 has a real host+VM mixed cell. Scenario 8 and live merge-back into a running guest remain open.
 
 1. **Disjoint fan-out:** two agents edit different paths and merge cleanly in either order; the resulting graph contains the expected ancestry.
 2. **Conflict lifecycle:** two agents edit one file differently; the client inspects base/ours/theirs, resolves and continues, or aborts with the original target head and tree intact.
@@ -487,8 +501,8 @@ The new repository suite should include at least the following end-to-end cases:
 - Reuse Rust `tree_delta`, sparse Merkle walking, WorkingTree COW, pack durability, compression, indexes, GC, and pins as the optimized implementation base.
 - Reuse or reimplement semantic agent-state provenance in Rust rather than creating a separate versioning universe or adding a new C++ dependency.
 - Keep the existing nydusd/virtio-fs/DAX/notify path as the sandbox workspace foundation. Keep memsnap capture/land and atomic FS+runtime pairing as optional `runtime_snapshot_ref` producers and restore accelerators.
-- Add the non-sandbox surface in Rust through the Repository API and, where needed, a Rust host filesystem adapter. It shares the core rather than maintaining a second version-control implementation.
-- Keep one backend per mounted sandbox workspace. Build the shared Rust repository authority above the deployment adapters instead of forcing distributed writes into `PackStore`.
+- Use `HostWorkspace` for explicit host directory materialize/harvest and `agentvfs-repo` for the external control surface. Both share `Repository`/`Workspace`; a transparent host filesystem adapter, if pulled by usage, must reuse the same core rather than creating another version-control implementation.
+- Keep one backend per mounted sandbox workspace and one live writer per store. The resident Rust authority sits above deployment adapters; sandbox child stores and the integration store join through closure transfer rather than distributed writes into `PackStore`.
 
 The architectural test for every subsequent change is simple: **does it improve agents' ability to create, inspect, publish, integrate, and recover versions in sandbox, host, and mixed deployments without requiring a runtime migration?** Sandbox optimizations remain valuable when they serve that goal or protect existing regressions, but they are no longer the default definition of progress.
 

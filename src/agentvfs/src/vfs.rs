@@ -9180,6 +9180,9 @@ impl Drop for AgentVfs {
         // Tests (and crashed-daemon restarts) drop without destroy(); the
         // auto-checkpoint thread must not outlive the filesystem.
         self.stop_checkpoint_thread();
+        // The deferred flusher holds an Arc<ObjectStore>; leaving it running
+        // would retain the store's writer lock after the filesystem drops.
+        self.stop_defer_flusher();
         // p120: same rule for the attr-update flusher — it holds the
         // coalescer and the sink, nothing that outliving the mount would
         // corrupt, but a 2 ms poller past the drop is still a leak.

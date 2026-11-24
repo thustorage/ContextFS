@@ -6,7 +6,8 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::commit::{encode_commit, Commit, COMMIT_TAG};
@@ -15,7 +16,7 @@ use crate::hash::{object_hash, Hash, ZERO_HASH};
 use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
 use crate::object_store::ObjectStore;
 use crate::tree_serialize::rebuild_working_tree;
-use crate::working_tree::WorkingTree;
+use crate::working_tree::{Entry, EntryKind, WorkingTree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitPublication {
@@ -257,9 +258,24 @@ pub(crate) fn reset_ref_to_target(
     Ok(target)
 }
 
+/// One live workspace in the repository registry. The registry holds the
+/// working tree WEAKLY: the workspace owns the only strong reference, so
+/// dropping the `Workspace` value frees the tree and the entry goes stale
+/// (no strong Repository↔Workspace cycle, and no leak keeps GC blocked).
+struct WorkspaceRegistration {
+    id: u64,
+    branch: String,
+    tree: Weak<WorkingTree>,
+}
+
 pub struct Repository {
     store: Arc<ObjectStore>,
     control: Mutex<()>,
+    /// Live workspaces on this repository, guarded by its own mutex. Lock
+    /// order: control → workspaces → tree. Nothing may take the control lock
+    /// while holding the workspaces mutex (that would invert the order).
+    workspaces: Mutex<Vec<WorkspaceRegistration>>,
+    next_workspace_id: AtomicU64,
 }
 
 impl Repository {
@@ -271,6 +287,8 @@ impl Repository {
         Self {
             store,
             control: Mutex::new(()),
+            workspaces: Mutex::new(Vec::new()),
+            next_workspace_id: AtomicU64::new(1),
         }
     }
 
@@ -280,6 +298,128 @@ impl Repository {
 
     pub fn store(&self) -> &ObjectStore {
         &self.store
+    }
+
+    /// Register a live workspace so GC can see its uncommitted delta. Called
+    /// with the control lock held (workspace_create/workspace_attach), so the
+    /// workspaces mutex is taken in the documented order. The tree is held
+    /// weakly: the entry dies with the workspace's own strong reference.
+    pub(crate) fn register_workspace(&self, branch: &str, tree: &Arc<WorkingTree>) -> u64 {
+        let id = self.next_workspace_id.fetch_add(1, Ordering::Relaxed);
+        let mut workspaces = self.lock_workspaces();
+        Self::prune_stale_workspaces_locked(&mut workspaces);
+        workspaces.push(WorkspaceRegistration {
+            id,
+            branch: branch.to_string(),
+            tree: Arc::downgrade(tree),
+        });
+        id
+    }
+
+    /// Remove one workspace's registration. Runs from `Drop for Workspace`
+    /// with NO lock held, so only the workspaces mutex is taken — never the
+    /// control lock (the registry→control direction is forbidden).
+    pub(crate) fn unregister_workspace(&self, id: u64) {
+        let mut workspaces = self.lock_workspaces();
+        workspaces.retain(|registration| registration.id != id);
+    }
+
+    fn lock_workspaces(&self) -> std::sync::MutexGuard<'_, Vec<WorkspaceRegistration>> {
+        self.workspaces
+            .lock()
+            .expect("repository workspace registry poisoned")
+    }
+
+    fn prune_stale_workspaces_locked(workspaces: &mut Vec<WorkspaceRegistration>) {
+        workspaces.retain(|registration| registration.tree.strong_count() > 0);
+    }
+
+    /// GC gate: refuse while ANY live workspace on this store carries an
+    /// uncommitted delta. The refusal is independent of the pending set —
+    /// drained-and-fsynced delta objects are durable but reachable from no
+    /// ref, so compaction would still drop them. The caller must hold the
+    /// control lock (lock order control → workspaces → tree; each tree lock
+    /// is taken only for the emptiness probe).
+    pub(crate) fn assert_gc_safe(&self) -> io::Result<()> {
+        let mut workspaces = self.lock_workspaces();
+        Self::prune_stale_workspaces_locked(&mut workspaces);
+        for registration in workspaces.iter() {
+            if let Some(tree) = registration.tree.upgrade() {
+                if tree.has_pending_delta() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "agentvfs: gc refused: workspace '{}' has an uncommitted delta; \
+                             commit it or drop the workspace first",
+                            registration.branch
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run store GC with the workspace registry gate: any live workspace with
+    /// an uncommitted delta makes it fail loudly, even after the objects were
+    /// drained and fsynced. Clean workspaces never block.
+    pub fn gc(&self) -> io::Result<()> {
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        self.assert_gc_safe()?;
+        self.store.gc(false).map_err(map_cas)?;
+        Ok(())
+    }
+
+    /// Delete every retention ref of `branch` whose target is provably
+    /// contained in the current branch head's closure (commit-parent
+    /// reachability, or a legacy tree equal to the head's tree). Unprovable
+    /// roots — including everything on an unborn branch — are kept, and a
+    /// partial prune leaves the remaining retention refs in place (each
+    /// deletion is atomic; a re-run finishes the job).
+    pub fn prune_redundant_history(&self, branch: &str) -> io::Result<usize> {
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        crate::retention::prune_redundant_history(&self.store, branch).map_err(map_cas)
+    }
+
+    /// Restore files or directories from `source` — a commit or a legacy tree
+    /// hash — into the existing dirty overlay of `tree`. The branch ref never
+    /// moves, uncommitted state on other paths is preserved, a path the
+    /// source lacks is tombstoned (with its subtree), and directory restores
+    /// are recursive: the overlay under the path is made to match the source
+    /// exactly (extra local paths under it are removed, source tombstones are
+    /// carried). Structural file↔dir conflicts are rejected loudly BEFORE any
+    /// mutation, leaving the workspace untouched. Returns the post-restore
+    /// live diff.
+    ///
+    /// The source closure is protected by a pack-store pin for the whole
+    /// operation, so a concurrent GC refuses instead of reclaiming objects
+    /// mid-read.
+    pub fn restore_paths(
+        &self,
+        branch: &str,
+        tree: &WorkingTree,
+        source: &Hash,
+        paths: &[&[u8]],
+    ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        if paths.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: restore requires at least one path",
+            ));
+        }
+        let source_root = self.store.tree_root_for_ref(source).map_err(map_cas)?;
+        let _pins = RestorePins::acquire(&self.store, &source_root)?;
+        let directives = plan_restore(&self.store, &source_root, paths)?;
+        tree.restore_apply(|view| {
+            let mut removes = Vec::new();
+            let mut upserts = Vec::new();
+            for directive in &directives {
+                directive.apply_to_view(view, &mut removes, &mut upserts)?;
+            }
+            Ok((removes, upserts, ()))
+        })?;
+        crate::inspection::live_diff(&self.store, branch, tree).map_err(map_cas)
     }
 
     /// Publish an explicitly materialized tree. The caller must derive it
@@ -833,6 +973,339 @@ impl Repository {
         self.store.delete_merge_plan(id).map_err(map_cas)?;
         Ok(CommitPublication { root, commit })
     }
+}
+
+/// GC exclusion for an in-progress restore: the same pins/<id> mechanism the
+/// commit transfer uses. Pack-backend layers record the source root as a GC
+/// root and hold an flock for the operation's lifetime — a concurrent sweep
+/// refuses (`live child pin`) instead of compacting objects the restore is
+/// still reading. The directory backend needs no pins (its GC is age-fenced
+/// per object) and creates none.
+struct RestorePins {
+    paths: Vec<std::path::PathBuf>,
+    _files: Vec<std::fs::File>,
+}
+
+static NEXT_RESTORE_PIN: AtomicU64 = AtomicU64::new(1);
+
+impl RestorePins {
+    fn acquire(store: &ObjectStore, root: &Hash) -> io::Result<Self> {
+        let id = format!(
+            "restore-{}-{}",
+            std::process::id(),
+            NEXT_RESTORE_PIN.fetch_add(1, Ordering::Relaxed)
+        );
+        fn acquire_layer(
+            store: &ObjectStore,
+            id: &str,
+            root: &Hash,
+            pins: &mut RestorePins,
+        ) -> io::Result<()> {
+            if let Some(parent) = store.transfer_parent() {
+                acquire_layer(parent, id, root, pins)?;
+            }
+            if let Some(file) = store.create_transfer_pin(id, Some(root)).map_err(map_cas)? {
+                pins.paths
+                    .push(store.root().join(crate::pack_store::PINS_DIR).join(id));
+                pins._files.push(file);
+            }
+            Ok(())
+        }
+        let mut pins = RestorePins {
+            paths: Vec::new(),
+            _files: Vec::new(),
+        };
+        acquire_layer(store, &id, root, &mut pins)?;
+        Ok(pins)
+    }
+}
+
+impl Drop for RestorePins {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let result = (|| -> io::Result<()> {
+                let dirlock = std::fs::OpenOptions::new().read(true).write(true).open(
+                    path.parent()
+                        .unwrap_or_else(|| std::path::Path::new("/"))
+                        .join(crate::pack_store::PINS_LOCK_FILE),
+                )?;
+                dirlock.lock_shared()?;
+                match std::fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })();
+            if let Err(e) = result {
+                eprintln!(
+                    "agentvfs: failed to remove restore pin '{}': {e}; stale roots remain protected",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn restore_path_error(path: &[u8], problem: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "agentvfs: restore path '{}': {problem}",
+            String::from_utf8_lossy(path)
+        ),
+    )
+}
+
+fn restore_conflict(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn restore_prefix(path: &[u8]) -> Vec<u8> {
+    let mut prefix = path.to_vec();
+    prefix.push(b'/');
+    prefix
+}
+
+/// One requested restore path, fully resolved against the source BEFORE any
+/// tree mutation: every store read happens in `plan_restore`, so the
+/// tree-lock phase (`WorkingTree::restore_apply`) is validation plus pure
+/// map planning only.
+enum RestoreDirective {
+    /// The source lacks the path: the overlay must show it absent — remove
+    /// the path and everything below it (hygiene decides tombstone vs erase
+    /// per path).
+    Absent { path: Vec<u8> },
+    /// The source provides `entries`: the path's own entry first, then every
+    /// descendant for a directory (source tombstones carried verbatim).
+    /// `ensure_dirs` carries the source's ancestor Tree entries for ancestors
+    /// the overlay currently lacks.
+    Present {
+        ensure_dirs: Vec<(Vec<u8>, Entry)>,
+        entries: Vec<(Vec<u8>, Entry)>,
+    },
+}
+
+impl RestoreDirective {
+    /// Validate against the merged overlay view and extend the mutation
+    /// lists. Runs under the tree lock; it must not fail after extending.
+    fn apply_to_view(
+        &self,
+        view: &std::collections::BTreeMap<Vec<u8>, Entry>,
+        removes: &mut Vec<Vec<u8>>,
+        upserts: &mut Vec<(Vec<u8>, Entry)>,
+    ) -> io::Result<()> {
+        let (path, entries, ensure_dirs) = match self {
+            RestoreDirective::Absent { path } => (path, None, &Vec::new()),
+            RestoreDirective::Present {
+                ensure_dirs,
+                entries,
+            } => (&entries[0].0, Some(entries), ensure_dirs),
+        };
+        // Every proper ancestor must be absent or a live directory: restoring
+        // under (or tombstoning under) a live file would mint unreachable
+        // overlay shapes.
+        for ancestor in crate::working_tree::vpath_ancestors(path) {
+            if let Some(entry) = view.get(&ancestor) {
+                if entry.kind != EntryKind::Deleted && entry.kind != EntryKind::Tree {
+                    return Err(restore_conflict(format!(
+                        "agentvfs: restore of '{}' refused: ancestor '{}' is a live \
+                         entry of kind {:?} in the working tree (structural conflict)",
+                        String::from_utf8_lossy(path),
+                        String::from_utf8_lossy(&ancestor),
+                        entry.kind,
+                    )));
+                }
+            }
+        }
+        let prefix = restore_prefix(path);
+        let Some(entries) = entries else {
+            // Absent in the source: the path and its whole subtree go.
+            removes.push(path.clone());
+            for (below, _) in view
+                .range(prefix.clone()..)
+                .take_while(|(below, _)| below.starts_with(&prefix))
+            {
+                removes.push(below.clone());
+            }
+            return Ok(());
+        };
+        let is_dir = entries[0].1.kind == EntryKind::Tree;
+        if let Some(existing) = view.get(path) {
+            let live_file_over_dir =
+                is_dir && existing.kind != EntryKind::Deleted && existing.kind != EntryKind::Tree;
+            let live_dir_over_file = !is_dir && existing.kind == EntryKind::Tree;
+            if live_file_over_dir || live_dir_over_file {
+                return Err(restore_conflict(format!(
+                    "agentvfs: restore of '{}' refused: the working tree holds a live \
+                     entry of kind {:?} where the source provides a {} (structural conflict)",
+                    String::from_utf8_lossy(path),
+                    existing.kind,
+                    if is_dir { "directory" } else { "non-directory" },
+                )));
+            }
+        }
+        // Revive ancestors the overlay lacks (never touching live ones).
+        for (ancestor, entry) in ensure_dirs {
+            let missing = match view.get(ancestor) {
+                None => true,
+                Some(existing) => existing.kind == EntryKind::Deleted,
+            };
+            if missing {
+                upserts.push((ancestor.clone(), *entry));
+            }
+        }
+        let source_paths: std::collections::BTreeSet<&[u8]> = entries
+            .iter()
+            .map(|(source_path, _)| source_path.as_slice())
+            .collect();
+        upserts.extend(entries.iter().cloned());
+        if is_dir {
+            // Local paths under the directory that the source does not carry
+            // are removed, so the restored subtree matches the source exactly.
+            for (below, _) in view
+                .range(prefix.clone()..)
+                .take_while(|(below, _)| below.starts_with(&prefix))
+            {
+                if !source_paths.contains(below.as_slice()) {
+                    removes.push(below.clone());
+                }
+            }
+        } else {
+            // A file replaces whatever hid below it.
+            for (below, _) in view
+                .range(prefix.clone()..)
+                .take_while(|(below, _)| below.starts_with(&prefix))
+            {
+                removes.push(below.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One path's source resolution: the ancestor Tree entries on the way to the
+/// path, plus the entry itself and (for a directory) its full subtree.
+struct SourceResolution {
+    ancestors: Vec<(Vec<u8>, Entry)>,
+    entries: Vec<(Vec<u8>, Entry)>,
+}
+
+fn join_vpath(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut vpath = dir.to_vec();
+    vpath.push(b'/');
+    vpath.extend_from_slice(name);
+    vpath
+}
+
+/// Full-depth collection of a source directory's subtree, source tombstones
+/// included verbatim (they are part of the state being restored).
+fn collect_source_subtree(
+    store: &ObjectStore,
+    dir_hash: &Hash,
+    dir_path: &[u8],
+    out: &mut Vec<(Vec<u8>, Entry)>,
+) -> io::Result<()> {
+    let mut stack: Vec<(Hash, Vec<u8>)> = vec![(*dir_hash, dir_path.to_vec())];
+    while let Some((hash, path)) = stack.pop() {
+        let (_body, entries) =
+            crate::tree_serialize::load_tree_entries(store, &hash).map_err(map_cas)?;
+        for (name, entry) in entries {
+            let child = join_vpath(&path, &name);
+            if entry.kind == EntryKind::Tree {
+                stack.push((entry.hash, child.clone()));
+            }
+            out.push((child, entry));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve one validated path against the source root by walking its
+/// components. `Ok(None)` = the source lacks the path.
+fn resolve_source_path(
+    store: &ObjectStore,
+    source_root: &Hash,
+    path: &[u8],
+) -> io::Result<Option<SourceResolution>> {
+    let components: Vec<&[u8]> = path
+        .get(1..)
+        .unwrap_or(&[])
+        .split(|&byte| byte == b'/')
+        .collect();
+    let mut current = *source_root;
+    let mut ancestors: Vec<(Vec<u8>, Entry)> = Vec::new();
+    let mut walked = Vec::new();
+    for (depth, component) in components.iter().enumerate() {
+        let (_body, entries) =
+            crate::tree_serialize::load_tree_entries(store, &current).map_err(map_cas)?;
+        let Some((_, entry)) = entries.iter().find(|(name, _)| name == component) else {
+            return Ok(None);
+        };
+        walked.push(b'/');
+        walked.extend_from_slice(component);
+        let last = depth + 1 == components.len();
+        if entry.kind == EntryKind::Tree {
+            if last {
+                let mut resolved = SourceResolution {
+                    ancestors,
+                    entries: vec![(walked.clone(), *entry)],
+                };
+                collect_source_subtree(store, &entry.hash, &walked, &mut resolved.entries)?;
+                return Ok(Some(resolved));
+            }
+            ancestors.push((walked.clone(), *entry));
+            current = entry.hash;
+        } else if last {
+            return Ok(Some(SourceResolution {
+                ancestors,
+                entries: vec![(walked, *entry)],
+            }));
+        } else {
+            // A file in the middle of the path: the source cannot provide
+            // anything below it.
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+/// Validate and resolve every requested path, refusing duplicates and
+/// overlaps up front. Source reads happen here, under the caller's pins.
+fn plan_restore(
+    store: &ObjectStore,
+    source_root: &Hash,
+    paths: &[&[u8]],
+) -> io::Result<Vec<RestoreDirective>> {
+    let mut sorted: Vec<&[u8]> = paths.to_vec();
+    for path in &sorted {
+        crate::working_tree::validate_vpath(path)
+            .map_err(|err| restore_path_error(path, &format!("{err}")))?;
+    }
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        if pair[1] == pair[0] {
+            return Err(restore_path_error(pair[1], "requested more than once"));
+        }
+        if pair[1].starts_with(&restore_prefix(pair[0])) {
+            return Err(restore_path_error(
+                pair[1],
+                "overlaps an earlier requested path's subtree",
+            ));
+        }
+    }
+    let mut directives = Vec::with_capacity(sorted.len());
+    for path in sorted {
+        directives.push(match resolve_source_path(store, source_root, path)? {
+            None => RestoreDirective::Absent {
+                path: path.to_vec(),
+            },
+            Some(resolution) => RestoreDirective::Present {
+                ensure_dirs: resolution.ancestors,
+                entries: resolution.entries,
+            },
+        });
+    }
+    Ok(directives)
 }
 
 #[cfg(test)]

@@ -11,6 +11,10 @@ name = "cas_digest"
 path = "src/bin/cas_digest.rs"
 
 [[bin]]
+name = "agentvfs-repo"
+path = "src/bin/agentvfs_repo.rs"
+
+[[bin]]
 name = "store_dump"
 path = "src/bin/store_dump.rs"
 

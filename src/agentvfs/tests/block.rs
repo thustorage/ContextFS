@@ -2252,7 +2252,9 @@ fn async_harvest_crash_window_detection() {
     assert_eq!(orphan.len(), 1, "the capture's staging copy: {orphan:?}");
 
     // A restart (a fresh daemon over the same images dir) discards it and
-    // the store stays consistent (the ref is unchanged).
+    // the store stays consistent (the ref is unchanged). The stale handle
+    // drops before the daemon: it holds the store (one live writer).
+    drop(h);
     drop(fs);
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), Some((&images, 64)));
     // p57 round-3: the last-landed recording is process state — absent on
@@ -2578,7 +2580,9 @@ fn capture_dir_restart_sweep() {
 
     // A restart (fresh daemon over the same store/images/capture dir — the
     // in-process remount re-derives the same per-run root) discards the
-    // orphan and the store stays consistent.
+    // orphan and the store stays consistent. The stale handle drops before
+    // the daemon: it holds the store (one live writer).
+    drop(h);
     drop(fs);
     let fs2 = mount_at_capture(&store, &tmp.path().join("cache2"), &images, 64, capture.path());
     assert_eq!(

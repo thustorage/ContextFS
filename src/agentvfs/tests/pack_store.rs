@@ -761,9 +761,9 @@ fn commit_rollback_fork_are_constant_time() {
         let meta = dir.path().join(META_LOG_FILE);
         let root_entries = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(
-            root_entries, 4,
-            "version + data.pack + meta.log + index.snap only (no write_ref yet — \
-             data.idx arrives with the first write_ref's merge)"
+            root_entries, 5,
+            "version + data.pack + meta.log + index.snap + writer.lock only \
+             (no write_ref yet — data.idx arrives with the first write_ref's merge)"
         );
 
         // commit: 200 new branch heads
@@ -1476,7 +1476,11 @@ fn index_snap_shared_meta_log_persist_uses_true_file_end() {
         "snapshot carries the fixed header"
     );
     // A mid-envelope extent would truncate the shared log on the next
-    // open: with the flush intact, every mem record still resolves.
+    // open: with the flush intact, every mem record still resolves. The
+    // daemon drops first — one live writer per store (it stayed open
+    // through the split and the stale-bookkeeping write_ref above, which
+    // is what this test exercises).
+    drop(s);
     let s2 = reopen_pack(dir.path());
     assert_eq!(s2.read_ref("main").unwrap(), Some(root));
     assert_eq!(s2.read_blob(&h2).unwrap(), b"post-split guest work");
@@ -2750,7 +2754,9 @@ fn p112_gc_fs_only_after_branch_delete() {
     assert!(out.fs_objects_kept >= 2, "live tree + blob survive");
     assert_eq!(s.read_blob(&h_main).unwrap(), b"main content");
     assert!(s.read_blob(&h_dead).is_err(), "dead blob reclaimed");
-    // reopen: the swept store stands on its own
+    // reopen: the swept store stands on its own (the first writer drops
+    // first — one live writer per store).
+    drop(s);
     let s2 = reopen_pack(dir.path());
     assert_eq!(s2.read_blob(&h_main).unwrap(), b"main content");
 }
@@ -3080,9 +3086,15 @@ fn p112_gc_layered_child_sweeps_only_its_own() {
     let parent_meta_before = std::fs::read(pdir.path().join(META_LOG_FILE)).unwrap();
 
     // child: layered on the parent; its tree names the parent's blob AND a
-    // child-local blob
+    // child-local blob. The parent layer opens READ-ONLY (it is never
+    // written through the layer, and its RW handle would hold the parent
+    // store's writer lock that the reopen below needs). The RW setup
+    // handle drops first.
+    drop(parent);
+    let parent_ro =
+        ObjectStore::new_pack_read_only(pdir.path()).expect("read-only parent view");
     let cdir = tempfile::tempdir().unwrap();
-    let child = ObjectStore::new_pack_layered(cdir.path(), parent);
+    let child = ObjectStore::new_pack_layered(cdir.path(), parent_ro);
     child.init_layout().unwrap();
     let _hb = child.write_blob(b"child-local content, dead branch".repeat(4).as_slice()).unwrap();
     let hc = child.write_blob(b"child-local live").unwrap();
@@ -3132,7 +3144,9 @@ fn p112_gc_layered_child_sweeps_only_its_own() {
     assert_eq!(child.read_blob(&ha).unwrap(), b"parent-resident content");
     assert_eq!(child.read_blob(&hc).unwrap(), b"child-local live");
     assert!(child.read_blob(&garbage).is_err(), "child-local garbage swept");
-    // child store reopens on the swept files
+    // child store reopens on the swept files (the swept child drops first
+    // — one live writer per store).
+    drop(child);
     let child2 = ObjectStore::new_pack_layered(cdir.path(), reopen_pack(pdir.path()));
     child2.init_layout().unwrap();
     assert_eq!(child2.read_blob(&ha).unwrap(), b"parent-resident content");
@@ -3147,9 +3161,14 @@ fn p112_gc_pin_refusal_and_stale_pin_protection() {
     checkpoint(&parent);
     parent.write_ref("main", &ra).unwrap();
 
-    // live pin: the GC refuses
+    // The parent layer is opened READ-ONLY (it is never written through
+    // the layer, and the RW handle would hold the store's writer lock that
+    // parent2 below needs). The RW setup handle drops first.
+    drop(parent);
+    let parent_ro =
+        ObjectStore::new_pack_read_only(pdir.path()).expect("read-only parent view");
     let cdir = tempfile::tempdir().unwrap();
-    let child = ObjectStore::new_pack_layered(cdir.path(), parent);
+    let child = ObjectStore::new_pack_layered(cdir.path(), parent_ro);
     child.init_layout().unwrap();
     let _pin = child.pin_parent("child-1").unwrap(); // hold the pin File — dropping it releases the flock
     // the child's own gc is fine (no pins on the child); the PARENT's gc is
@@ -3167,4 +3186,126 @@ fn p112_gc_pin_refusal_and_stale_pin_protection() {
     let out = parent2.gc(false).unwrap();
     assert!(out.fs_objects_kept >= 1, "stale pin's roots still protected");
     assert_eq!(parent2.read_blob(&ha).unwrap(), b"shared at the fork point");
+}
+
+// ---------- single-writer exclusion (writer.lock) ----------
+
+#[test]
+fn second_writer_fails_and_never_truncates_the_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = ObjectStore::new_pack(dir.path());
+    a.init_layout().expect("first writer init");
+    let ha = a.write_blob(b"first").expect("write");
+    checkpoint(&a);
+    let data_before = file_len(&dir.path().join(DATA_PACK_FILE));
+    let meta_before = file_len(&dir.path().join(META_LOG_FILE));
+    fn dir_names(p: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(p)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+    let entries_before = dir_names(dir.path());
+
+    // A second independent writer instance on the same root fails the
+    // exclusive flock immediately — no waiting, and nothing is created,
+    // modified, or truncated (init fails before any store file is opened,
+    // so recovery never runs for the loser).
+    let b = ObjectStore::new_pack(dir.path());
+    let err = b.init_layout().expect_err("second writer must fail");
+    match &err {
+        CasError::InvalidInput(m) => assert!(m.contains("writer.lock"), "got: {m}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    drop(b);
+    assert_eq!(dir_names(dir.path()), entries_before, "failed open touched nothing");
+    assert_eq!(file_len(&dir.path().join(DATA_PACK_FILE)), data_before);
+    assert_eq!(file_len(&dir.path().join(META_LOG_FILE)), meta_before);
+
+    // The first writer is unharmed and stays writable.
+    assert_eq!(a.read_blob(&ha).unwrap(), b"first");
+    let hb = a.write_blob(b"second").expect("append after the conflict");
+    checkpoint(&a);
+    assert_eq!(
+        file_len(&dir.path().join(DATA_PACK_FILE)),
+        data_before + blob_record_len(6)
+    );
+    assert_eq!(
+        file_len(&dir.path().join(META_LOG_FILE)),
+        meta_before + INDEX_RECORD_LEN
+    );
+    assert_eq!(a.read_blob(&hb).unwrap(), b"second");
+}
+
+#[test]
+fn writer_lock_releases_on_drop_and_the_store_reopens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = ObjectStore::new_pack(dir.path());
+    a.init_layout().unwrap();
+    let ha = a.write_blob(b"durable").unwrap();
+    checkpoint(&a);
+    a.write_ref("main", &ha).unwrap();
+    drop(a);
+
+    // Reopen on the same root: the dropped writer's flock is gone (the
+    // lock fd died with the AppendState).
+    let b = reopen_pack(dir.path());
+    assert_eq!(b.read_blob(&ha).unwrap(), b"durable");
+    assert_eq!(b.read_ref("main").unwrap(), Some(ha));
+}
+
+#[test]
+fn read_only_snapshot_coexists_with_the_live_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = ObjectStore::new_pack(dir.path());
+    a.init_layout().unwrap();
+    let ha = a.write_blob(b"visible").unwrap();
+    checkpoint(&a);
+
+    // Read-only opens take no writer lock: the snapshot opens beside the
+    // live writer and reads the frozen prefix.
+    let ro =
+        ObjectStore::new_pack_read_only(dir.path()).expect("read-only open beside the live writer");
+    assert_eq!(ro.read_blob(&ha).unwrap(), b"visible");
+    assert!(ro.write_blob(b"no").is_err(), "the snapshot stays read-only");
+
+    // The writer is still unique: another writer instance still conflicts.
+    let err = ObjectStore::new_pack(dir.path())
+        .init_layout()
+        .expect_err("the snapshot grants no writer role");
+    assert!(matches!(err, CasError::InvalidInput(_)), "got {err:?}");
+}
+
+#[test]
+fn reinit_on_an_initialized_instance_is_a_no_op() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = ObjectStore::new_pack(dir.path());
+    a.init_layout().unwrap();
+    let ha = a.write_blob(b"kept").unwrap();
+    checkpoint(&a);
+    let data_before = file_len(&dir.path().join(DATA_PACK_FILE));
+    let meta_before = file_len(&dir.path().join(META_LOG_FILE));
+
+    a.init_layout().expect("re-init on the same instance succeeds");
+    assert_eq!(file_len(&dir.path().join(DATA_PACK_FILE)), data_before);
+    assert_eq!(file_len(&dir.path().join(META_LOG_FILE)), meta_before);
+    assert_eq!(a.read_blob(&ha).unwrap(), b"kept");
+}
+
+#[test]
+fn failed_init_releases_the_writer_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A not-a-pack-store version file fails the init AFTER the flock is
+    // taken: the failure path must release it, or the retry below would
+    // conflict with a phantom writer.
+    std::fs::write(dir.path().join("version"), b"bogus\n").unwrap();
+    let a = ObjectStore::new_pack(dir.path());
+    let err = a.init_layout().expect_err("not a pack store");
+    assert!(matches!(err, CasError::InvalidInput(_)), "got {err:?}");
+
+    // Fix the layout and retry: the same root opens cleanly.
+    std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+    a.init_layout().expect("retry succeeds — the failed attempt unlocked");
 }

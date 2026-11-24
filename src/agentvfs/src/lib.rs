@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 pub mod attrs;
+pub mod authority;
 pub mod census;
 pub mod census_detail;
 mod children_index;
@@ -15,6 +16,7 @@ pub mod compress;
 pub mod dax_dirty;
 pub mod error;
 pub mod hash;
+pub mod host_workspace;
 pub mod image_builder;
 pub mod ingest;
 pub mod inode_table;

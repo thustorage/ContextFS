@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, explore]
   pull_request:
-    branches: [main]
+    branches: [main, explore]
 
 jobs:
   linux-unit-tests:
@@ -199,3 +199,9 @@ jobs:
           CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
           NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
           OUT: ${{ runner.temp }}/gate30-repository
+      - name: Collaboration process gate
+        run: bash scripts/gate31-repository-process.sh
+        env:
+          CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
+          NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
+          OUT: ${{ runner.temp }}/gate31-process

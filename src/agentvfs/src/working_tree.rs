@@ -71,7 +71,10 @@ pub struct Entry {
 
 /// Ensure every live entry has a stable inode identity and mark hardlink
 /// groups shared by multiple live paths. Existing identities are preserved.
-pub(crate) fn ensure_working_tree_identities(store: &ObjectStore, wt: &WorkingTree) -> Result<usize> {
+pub(crate) fn ensure_working_tree_identities(
+    store: &ObjectStore,
+    wt: &WorkingTree,
+) -> Result<usize> {
     let mut entries: Vec<(Vec<u8>, Entry, Option<Hash>)> = Vec::new();
     let mut id_counts: std::collections::HashMap<Hash, usize> = std::collections::HashMap::new();
     let mut walk_err = None;
@@ -248,10 +251,7 @@ fn children_index_disabled() -> bool {
         .unwrap_or(true)
 }
 
-fn build_children_index(
-    map: &BTreeMap<Vec<u8>, Entry>,
-    dir: &[u8],
-) -> ChildrenIndex {
+fn build_children_index(map: &BTreeMap<Vec<u8>, Entry>, dir: &[u8]) -> ChildrenIndex {
     let prefix = child_prefix(dir);
     let mut index = ChildrenIndex::default();
     for (path, entry) in map
@@ -290,7 +290,9 @@ fn indexed_children_locked<'a>(
         inner.base_index.extend(index);
     }
     if inner.delta_index.get(dir).is_none() {
-        inner.delta_index.extend(build_children_index(&inner.delta, dir));
+        inner
+            .delta_index
+            .extend(build_children_index(&inner.delta, dir));
     }
     inner.base_index.merged(dir, &inner.delta_index)
 }
@@ -319,10 +321,7 @@ fn child_vpath_bytes(dir: &[u8], name: &[u8]) -> Vec<u8> {
 
 /// The rebuild build-closure's output: the base entries plus the optional
 /// reborn reuse cache (None when any tree body was not v2).
-pub(crate) type RebuiltBase = (
-    BTreeMap<Vec<u8>, Entry>,
-    Option<BTreeMap<Vec<u8>, Hash>>,
-);
+pub(crate) type RebuiltBase = (BTreeMap<Vec<u8>, Entry>, Option<BTreeMap<Vec<u8>, Hash>>);
 
 /// `merkle_snapshot`'s payload: the base's CAS root, the shared base map and
 /// a private copy of the pending delta.
@@ -760,11 +759,8 @@ impl WorkingTree {
         let mut candidates: BTreeMap<Vec<u8>, DirExtract> = BTreeMap::new();
         for dir in &wanted {
             let mut malformed_children: BTreeSet<Vec<u8>> = BTreeSet::new();
-            let children = Self::children_of_locked_with_malformed(
-                &mut inner,
-                dir,
-                &mut malformed_children,
-            );
+            let children =
+                Self::children_of_locked_with_malformed(&mut inner, dir, &mut malformed_children);
             // Live Tree entry AT the dir path itself (raw lookup: a
             // tombstone at the path is not a live tree).
             let is_live_tree = Self::lookup_raw_locked(&inner, dir)
@@ -969,7 +965,10 @@ impl WorkingTree {
     #[cfg(test)]
     pub(crate) fn reuse_cache_map(&self) -> Option<BTreeMap<Vec<u8>, Hash>> {
         let inner = self.lock();
-        inner.last_dir_hashes.as_ref().map(|cache| cache.materialize())
+        inner
+            .last_dir_hashes
+            .as_ref()
+            .map(|cache| cache.materialize())
     }
 
     /// Direct-children variant of `for_each_including_deleted` (Phase 7.5):
@@ -1058,6 +1057,71 @@ impl WorkingTree {
         }
     }
 
+    /// True while the overlay carries any uncommitted delta entry (whiteouts
+    /// included — a tombstone is pending state too). The GC gate keys on
+    /// this: a live workspace with pending state refuses compaction, since
+    /// drained-and-fsynced delta objects stay reachable from no ref.
+    pub fn has_pending_delta(&self) -> bool {
+        let inner = self.lock();
+        !inner.delta.is_empty()
+    }
+
+    /// write_blob support (`workspace.rs`): ONE tree-lock hold decides from
+    /// the merged view — a missing or tombstoned path receives `entry`
+    /// verbatim, a live Tree entry is preserved untouched (existing directory
+    /// metadata wins), and a live non-Tree entry is refused. The caller
+    /// holds the repository control lock, so the verdict cannot be
+    /// invalidated between the write path's conflict scan and this call.
+    pub(crate) fn ensure_directory_entry(&self, path: &[u8], entry: Entry) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        match Self::lookup_raw_locked(&inner, path) {
+            Some(existing) if existing.kind == EntryKind::Tree => Ok(()),
+            Some(existing) if existing.kind != EntryKind::Deleted => Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!(
+                    "agentvfs: '{}' is a live {:?}; a directory component is required",
+                    String::from_utf8_lossy(path),
+                    existing.kind
+                ),
+            )),
+            _ => {
+                Self::delta_insert_locked(&mut inner, path.to_vec(), entry);
+                Self::mark_dirty_locked(&mut inner, path);
+                Ok(())
+            }
+        }
+    }
+
+    /// Path-scoped restore mutation: `plan` sees the merged overlay view
+    /// (whiteouts included) under the tree lock and returns the paths to
+    /// remove, the entries to upsert, and an arbitrary carry-back value.
+    /// The plan must be validation-complete BEFORE it returns mutation
+    /// lists — a mid-apply failure would leave the overlay half-mutated.
+    /// Removes run through `remove_locked` (tombstone hygiene), upserts
+    /// through `delta_insert_locked` plus dirty marking, so the overlay
+    /// bookkeeping matches the public `remove`/`upsert` exactly.
+    pub fn restore_apply<T>(
+        &self,
+        plan: impl FnOnce(
+            &BTreeMap<Vec<u8>, Entry>,
+        ) -> std::io::Result<(Vec<Vec<u8>>, Vec<(Vec<u8>, Entry)>, T)>,
+    ) -> std::io::Result<T> {
+        let mut inner = self.lock();
+        let mut view: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+        Self::merged_for_each_locked(&inner, &mut |path, entry| {
+            view.insert(path.to_vec(), *entry);
+        });
+        let (removes, upserts, value) = plan(&view)?;
+        for path in &removes {
+            Self::remove_locked(&mut inner, path);
+        }
+        for (path, entry) in upserts {
+            Self::mark_dirty_locked(&mut inner, &path);
+            Self::delta_insert_locked(&mut inner, path, entry);
+        }
+        Ok(value)
+    }
+
     /// Publishes `map` as the new immutable authoritative base; the delta
     /// and source-origin markers are cleared (working_tree.cpp:229-235).
     pub fn set_base(&self, map: BTreeMap<Vec<u8>, Entry>) {
@@ -1095,7 +1159,12 @@ impl WorkingTree {
         dir_hashes: Option<BTreeMap<Vec<u8>, Hash>>,
     ) {
         let mut inner = self.lock();
-        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(|map| Arc::new(ReuseCache::new(map))));
+        Self::publish_base_with_reuse_locked(
+            &mut inner,
+            Some(*root),
+            map,
+            dir_hashes.map(|map| Arc::new(ReuseCache::new(map))),
+        );
     }
 
     /// The locked counterpart: `build` produces the (entries, dir_hashes)
@@ -1109,7 +1178,12 @@ impl WorkingTree {
     ) -> std::result::Result<(), E> {
         let mut inner = self.lock();
         let (map, dir_hashes) = build()?;
-        Self::publish_base_with_reuse_locked(&mut inner, Some(*root), map, dir_hashes.map(|map| Arc::new(ReuseCache::new(map))));
+        Self::publish_base_with_reuse_locked(
+            &mut inner,
+            Some(*root),
+            map,
+            dir_hashes.map(|map| Arc::new(ReuseCache::new(map))),
+        );
         Ok(())
     }
 
@@ -1222,6 +1296,50 @@ impl WorkingTree {
             .lock()
             .expect("WorkingTree mutex poisoned in lock()")
     }
+}
+
+/// Shared vpath rule for workspace writes and path restore: absolute, no
+/// empty components, no `.`/`..` components, never the root itself (the root
+/// is the tree, not an entry in it).
+pub(crate) fn validate_vpath(path: &[u8]) -> std::io::Result<()> {
+    let problem = if path.is_empty() || path.first() != Some(&b'/') {
+        Some("must be absolute (leading '/')")
+    } else if path == b"/" {
+        Some("the tree root is not an entry")
+    } else if path.last() == Some(&b'/') || path.windows(2).any(|pair| pair == b"//") {
+        Some("empty path components are not allowed")
+    } else if path
+        .get(1..)
+        .unwrap_or(&[])
+        .split(|&byte| byte == b'/')
+        .any(|component| component == b"." || component == b"..")
+    {
+        Some("'.' and '..' are not allowed")
+    } else {
+        None
+    };
+    match problem {
+        None => Ok(()),
+        Some(problem) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "agentvfs: path '{}': {problem}",
+                String::from_utf8_lossy(path)
+            ),
+        )),
+    }
+}
+
+/// The proper ancestors of a validated absolute path (`/a/b/c` → `/a`,
+/// `/a/b`), shortest first.
+pub(crate) fn vpath_ancestors(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (index, byte) in path.iter().enumerate().skip(1) {
+        if *byte == b'/' {
+            out.push(path[..index].to_vec());
+        }
+    }
+    out
 }
 
 impl Default for WorkingTree {
@@ -1655,7 +1773,10 @@ mod tests {
                 })
                 .collect();
             assert_eq!(actual, expected, "children mismatch at {dir:?}");
-            assert_eq!(actual_malformed, expected_malformed, "malformed mismatch at {dir:?}");
+            assert_eq!(
+                actual_malformed, expected_malformed,
+                "malformed mismatch at {dir:?}"
+            );
         }
     }
 

@@ -52,6 +52,7 @@ fn reset_retains_abandoned_heads_until_explicit_forget() {
     );
 
     drop(ws);
+    drop(repository);
     let reopened_repo = repo(&store_path);
     let attached = reopened_repo
         .workspace_attach("workspaces/reset/main", Deployment::Host)
@@ -169,4 +170,97 @@ fn reset_preserves_merge_commit_and_both_parents() {
     let retained = ws.store().read_commit(&merged).unwrap();
     assert_eq!(retained.parents, vec![a.commit, b.commit]);
     assert!(ws.store().read_commit(&b.commit).is_ok());
+}
+
+#[test]
+fn repository_prune_redundant_history_removes_only_provably_reachable_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repository = repo(&tmp.path().join("store"));
+    let ws = workspace(&repository, "workspaces/prune/main");
+    ws.write_blob(b"/value", b"a").unwrap();
+    let a = ws.commit(&CommitProvenance::default()).unwrap();
+    ws.write_blob(b"/value", b"b").unwrap();
+    let b = ws.commit(&CommitProvenance::default()).unwrap();
+    ws.write_blob(b"/value", b"c").unwrap();
+    let c = ws.commit(&CommitProvenance::default()).unwrap();
+
+    // reset to the root retains c; resetting onward to the first commit
+    // retains a. The two retention roots sit at opposite ends of
+    // reachability from the new head.
+    assert_eq!(ws.reset_to_tree(a.root).unwrap(), a.commit);
+    assert_eq!(ws.reset_to_tree(b.root).unwrap(), b.commit);
+    checkpoint(&ws);
+
+    // a is b's parent (provably redundant); c is unreachable from b and the
+    // prune must keep it.
+    assert_eq!(
+        repository
+            .prune_redundant_history("workspaces/prune/main")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ws.store()
+            .read_ref(&agentvfs::retention::retention_ref(
+                "workspaces/prune/main",
+                &a.commit
+            ))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ws.store()
+            .read_ref(&agentvfs::retention::retention_ref(
+                "workspaces/prune/main",
+                &c.commit
+            ))
+            .unwrap(),
+        Some(c.commit)
+    );
+
+    // GC honors the split: the pruned head survives through the parent
+    // chain, the retained one through its ref, and b through being c's
+    // parent.
+    ws.gc().unwrap();
+    assert!(ws.store().read_commit(&a.commit).is_ok());
+    assert!(ws.store().read_commit(&b.commit).is_ok());
+    assert!(ws.store().read_commit(&c.commit).is_ok());
+
+    // Forgetting the retained root finally lets GC reclaim b and c.
+    assert_eq!(
+        agentvfs::retention::forget_branch_history(ws.store(), "workspaces/prune/main").unwrap(),
+        1
+    );
+    checkpoint(&ws);
+    ws.gc().unwrap();
+    assert!(ws.store().read_commit(&c.commit).is_err());
+    assert!(ws.store().read_commit(&b.commit).is_ok());
+    assert!(ws.store().read_commit(&a.commit).is_ok());
+}
+
+#[test]
+fn prune_on_an_unborn_branch_keeps_every_retention_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repository = repo(&tmp.path().join("store"));
+    let ws = workspace(&repository, "workspaces/unborn/main");
+    ws.write_blob(b"/value", b"deleted").unwrap();
+    let deleted = ws.commit(&CommitProvenance::default()).unwrap();
+    assert!(ws.branch_delete().unwrap());
+    checkpoint(&ws);
+
+    assert_eq!(
+        repository
+            .prune_redundant_history("workspaces/unborn/main")
+            .unwrap(),
+        0
+    );
+    ws.gc().unwrap();
+    assert!(ws.store().read_commit(&deleted.commit).is_ok());
+    assert_eq!(
+        agentvfs::retention::forget_branch_history(ws.store(), "workspaces/unborn/main").unwrap(),
+        1
+    );
+    checkpoint(&ws);
+    ws.gc().unwrap();
+    assert!(ws.store().read_commit(&deleted.commit).is_err());
 }

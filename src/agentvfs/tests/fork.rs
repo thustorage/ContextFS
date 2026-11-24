@@ -425,6 +425,9 @@ fn state_roundtrip_byte_exact() {
     let issue_gen1 = fs.inode_table().get(issue.inode).unwrap().generation;
 
     // The child: a fresh AgentVfs on the SAME store, restored from the blob.
+    // The parent mount drops first: one live writer per store (the pre-fork
+    // snapshots above already froze everything this test compares).
+    drop(fs);
     let store = tmp.path().join("store");
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
     fs2.restore_state(&blob).expect("restore_state");
@@ -487,6 +490,10 @@ fn restore_rejects_bad_blob() {
     let blob = fs.save_state().unwrap();
     write_file(&fs, "/etc/motd", b"other lineage").unwrap();
     let other_commit = fs.checkpoint_handle().commit().unwrap().commit;
+    // The ref this test asserts stays untouched, captured before the store
+    // handle drops (one live writer per store: fs drops before fs2 mounts).
+    let expected_ref = fs.object_store().read_ref("main").unwrap();
+    drop(fs);
 
     let store = tmp.path().join("store");
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
@@ -495,7 +502,7 @@ fn restore_rejects_bad_blob() {
         assert_eq!(fs2.inode_table().len(), 1, "fresh table (root only)");
         assert_eq!(
             fs2.object_store().read_ref("main").unwrap(),
-            fs.object_store().read_ref("main").unwrap(),
+            expected_ref,
             "ref untouched"
         );
     };
@@ -549,6 +556,9 @@ fn forget_accounting_after_restore() {
     fs.commit().unwrap();
     let blob = fs.save_state().unwrap();
 
+    // One live writer per store: the parent mount drops before the restore
+    // side opens (everything fs contributed is durable above).
+    drop(fs);
     let store = tmp.path().join("store");
     let fs2 = mount_at(&store, &tmp.path().join("cache2"), "main");
     fs2.restore_state(&blob).expect("restore_state");

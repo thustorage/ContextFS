@@ -1606,7 +1606,9 @@ fn remount_reads_committed_tree() {
     // Delta over the committed base map.
     write_file(&fs2, "/committed.txt", b"v2").unwrap();
     assert_eq!(read_file(&fs2, "/committed.txt").unwrap(), b"v2");
-    // Missing branch = empty tree over the RAFS base.
+    // Missing branch = empty tree over the RAFS base. fs2 drops first: one
+    // live writer per store.
+    drop(fs2);
     let fs3 = mount_at(&store, tmp.path().join("cache3").as_path(), "no-such-branch");
     assert!(lp(&fs3, "/committed.txt").is_err());
     assert_eq!(read_file(&fs3, "/hello.txt").unwrap(), HELLO_CONTENT);

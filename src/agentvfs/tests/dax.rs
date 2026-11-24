@@ -562,6 +562,8 @@ fn dax_mappings_ride_state_blob_and_remap() {
 
     // A fresh AgentVfs on the SAME store (the restore side of a fork/
     // rollback): separate cache dir, so the re-map must re-materialize.
+    // One live writer per store: the mapping side drops before it.
+    drop(fs);
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");
     let fs2 = mount_agentvfs_at(true, &bootstrap, &blobs, &cache2, &cache.join("store"));
@@ -792,7 +794,9 @@ fn dax_save_state_with_dirty_scratch_forces_commit() {
     assert_eq!(v["dax_mappings"][0]["writable"], true);
 
     // Restore-side readback oracle: a fresh daemon on the same store reads
-    // the written bytes from the captured tree.
+    // the written bytes from the captured tree. The capture side drops
+    // first (one live writer per store).
+    drop(fs);
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");
     let fs2 = mount_agentvfs_at(true, &bootstrap, &blobs, &cache2, &cache.join("store"));
@@ -829,7 +833,9 @@ fn dax_restore_remaps_writable_with_content() {
 
     // Restore into a fresh daemon on the same store (its mount wiped the
     // scratch dir): the writable record re-materializes the scratch from
-    // the restored tree and re-maps RW.
+    // the restored tree and re-maps RW. One live writer per store: the
+    // capture side drops first.
+    drop(fs);
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");
     let fs2 = mount_agentvfs_at(true, &bootstrap, &blobs, &cache2, &cache.join("store"));
@@ -1003,6 +1009,9 @@ fn dax_stateblob_v2_decodes_readonly() {
     let mut v = agentvfs::vfs::state_blob_to_json(&blob).expect("blob decode");
     v["version"] = serde_json::json!(2);
     let v2blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode v2 blob");
+    // One live writer per store: the capture side drops before the restore
+    // side opens.
+    drop(fs);
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");
     let fs2 = mount_agentvfs_at(true, &bootstrap, &blobs, &cache2, &cache.join("store"));
@@ -1143,6 +1152,9 @@ fn dax_restore_base_only_record_and_bogus_record() {
     }));
     let blob = agentvfs::vfs::state_blob_from_json(&v).expect("encode doctored blob");
 
+    // One live writer per store: the capture side drops before the restore
+    // side opens.
+    drop(fs);
     let cache2 = cache.parent().unwrap().join("cache2");
     std::fs::create_dir_all(&cache2).expect("mkdir cache2");
     let fs2 = mount_agentvfs_at(true, &bootstrap, &blobs, &cache2, &cache.join("store"));
@@ -1883,6 +1895,7 @@ fn compound_ro_declines_dax_marked_inodes() {
         .expect("compound_ro on a marked inode");
     assert_eq!(out.content_size, 0, "a DAX-marked inode must decline");
     assert!(content.is_empty(), "a decline's reply is empty");
+    drop(fs); // one live writer per store: each leg remounts the same one
 
     // Mark /usr instead: the same file is unmarked and compounds.
     let fs = mount_agentvfs_prefixed(true, &["/usr"], &[], &bootstrap, &blobs, &cache);
@@ -1898,6 +1911,7 @@ fn compound_ro_declines_dax_marked_inodes() {
         .expect("compound_ro on an unmarked inode");
     assert_eq!(out.content_size, 15);
     assert_eq!(content, b"agentvfs smoke\n");
+    drop(fs); // same store remounts again below
 
     // Control: DAX disabled entirely — the decline never fires.
     let fs = mount_agentvfs(false, &bootstrap, &blobs, &cache);

@@ -1312,9 +1312,11 @@ fn branch_create_select_and_status() {
     assert_eq!(read_ref(&fs, "exp"), Some(outcome.root));
     assert_eq!(read_ref(&fs, "main"), Some(r2));
 
-    // Restart on the selected branch reads its own state.
+    // Restart on the selected branch reads its own state. The handle drops
+    // with the daemon (it holds the store — one live writer per store).
     let store = tmp.path().join("store");
     let cache2 = tmp.path().join("cache2");
+    drop(handle);
     drop(fs);
     let fs2 = mount_at(&store, &cache2, "exp");
     assert_eq!(fs2.branch(), "exp");

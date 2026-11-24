@@ -1,0 +1,1135 @@
+//! gate31: real-process evidence for the resident repository authority
+//! (Pando M1). Every scenario drives the fixed external interface —
+//!
+//!   authority sidecar:  `agentvfs-repo serve --store S --socket X`
+//!   client:             `agentvfs-repo --socket X <op> ...`
+//!
+//! — across separate OS processes: the authority is a real spawned sidecar
+//! (`env!("CARGO_BIN_EXE_agentvfs-repo")`), and every client call below is a
+//! fresh `agentvfs-repo` process talking one-line JSON over the Unix socket
+//! (success `{"ok":true,"result":...}`, failure `{"ok":false,"error":
+//! {"kind":...,"message":...}}` with a nonzero exit; would_block/not_found/
+//! invalid_input kinds). The integration store is never opened by the test
+//! process, for reads or writes: the only writer is the authority, and the
+//! only handles the test touches directly are the host directories (the
+//! materialized editing surface) and the socket.
+//!
+//! Evidence class: at least two independent client OS processes per scenario,
+//! including a cross-process merge resolution, a concurrent merge-commit race
+//! where exactly one client wins and the loser gets would_block with its
+//! durable plan still evaluable and abortable, a dirty-workspace GC refusal
+//! that a later commit+checkpoint clears, and a kill -9 crash whose locks the
+//! kernel releases for a restart on the same store. VM/virtiofs sandbox cells
+//! are NOT this file's evidence (see scripts/gate31-repository-process.sh).
+//!
+//! Process hygiene: every authority is killed by its tracked pid only (no
+//! global kill), sockets live under the test's own unique temp directory (no
+//! fixed names), and `Drop` reaps the child and cleans the directory even on
+//! assertion failure.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const REPO_BIN: &str = env!("CARGO_BIN_EXE_agentvfs-repo");
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const OP_TIMEOUT: Duration = Duration::from_secs(120);
+
+// ---------------------------------------------------------------------------
+// authority sidecar process
+// ---------------------------------------------------------------------------
+
+struct Authority {
+    dir: PathBuf,
+    socket: PathBuf,
+    store: PathBuf,
+    child: Child,
+    /// True only for the creator of `dir`; restarts share the predecessor's
+    /// directory and must not delete it out from under the running sidecar.
+    owns_dir: bool,
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "agentvfs-gate31-{}-{tag}-{nanos}",
+        std::process::id()
+    ))
+}
+
+impl Authority {
+    /// Spawn `agentvfs-repo serve` on a fresh store and wait until `ping`
+    /// succeeds over the socket.
+    fn launch(tag: &str) -> Authority {
+        let dir = unique_dir(tag);
+        std::fs::create_dir_all(&dir).expect("create authority dir");
+        let mut authority = Authority::spawn_at(&dir, &dir.join("repo.sock"), &dir.join("store"));
+        authority.owns_dir = true;
+        authority
+    }
+
+    fn spawn_at(dir: &Path, socket: &Path, store: &Path) -> Authority {
+        // Sidecar output goes to files, not pipes: an unread pipe fills at
+        // 64 KiB and would silently block the authority mid-test.
+        let out = std::fs::File::create(dir.join("serve.out")).expect("create serve.out");
+        let err = std::fs::File::create(dir.join("serve.err")).expect("create serve.err");
+        let child = Command::new(REPO_BIN)
+            .args(["serve", "--store"])
+            .arg(store)
+            .args(["--socket"])
+            .arg(socket)
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("spawn agentvfs-repo serve");
+        let mut authority = Authority {
+            dir: dir.to_path_buf(),
+            socket: socket.to_path_buf(),
+            store: store.to_path_buf(),
+            child,
+            owns_dir: false,
+        };
+        authority.wait_ready();
+        authority
+    }
+
+    /// Restart on the SAME store after a crash: fresh socket path, same
+    /// store directory. Reaching ready at all proves the crashed writer's
+    /// locks died with the process (kernel-released flocks).
+    fn restart_same_store(&mut self, tag: &str) {
+        let socket = self.dir.join(format!("repo-restart-{tag}.sock"));
+        let mut replacement = Authority::spawn_at(&self.dir, &socket, &self.store);
+        std::mem::swap(self, &mut replacement);
+        // After the swap `replacement` holds the dead pre-crash child AND the
+        // old dir-ownership flag: keep ownership with the restarted authority
+        // (self) so nothing deletes the live socket/store out from under it.
+        self.owns_dir = true;
+        replacement.owns_dir = false;
+        // `replacement` drops here; its Drop reaps only the dead child.
+    }
+
+    fn wait_ready(&mut self) {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            if !self.socket.exists() {
+                if self.child_try_wait().is_some() {
+                    break; // sidecar died during startup
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            last = self.ping_probe();
+            if let Some(value) = Authority::parse_reply(&last) {
+                if value["ok"] == serde_json::Value::Bool(true) {
+                    return;
+                }
+            }
+            if self.child_try_wait().is_some() {
+                break; // sidecar died during startup
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let serve_err = std::fs::read_to_string(self.dir.join("serve.err")).unwrap_or_default();
+        let serve_out = std::fs::read_to_string(self.dir.join("serve.out")).unwrap_or_default();
+        panic!(
+            "authority did not become ready (last ping reply: {last:?}); \
+             serve.out: {serve_out:?}; serve.err: {serve_err:?}"
+        );
+    }
+
+    fn child_try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("try_wait authority")
+    }
+
+    /// One throwaway ping client process; returns its raw stdout (best effort).
+    fn ping_probe(&self) -> String {
+        Command::new(REPO_BIN)
+            .args(["--socket"])
+            .arg(&self.socket)
+            .arg("ping")
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+            .unwrap_or_default()
+    }
+
+    /// Run one client op as its OWN OS process and require the fixed
+    /// success contract: zero exit plus `{"ok":true,...}`. Returns `result`.
+    fn ok(&self, args: &[&str]) -> serde_json::Value {
+        match self.try_op(args) {
+            Ok((value, output)) if value["ok"] == serde_json::Value::Bool(true) => {
+                assert!(
+                    output.status.success(),
+                    "op {args:?} replied ok:true but exited nonzero ({:?})",
+                    output.status
+                );
+                value["result"].clone()
+            }
+            Ok((value, output)) => panic!(
+                "op {args:?} failed (status {:?}): {}",
+                output.status,
+                serde_json::to_string(&value).unwrap_or_default()
+            ),
+            Err(raw) => panic!("op {args:?} produced no line-JSON reply: {raw}"),
+        }
+    }
+
+    /// Run one client op expecting the fixed failure contract: nonzero exit
+    /// plus `{"ok":false,"error":{"kind":...,"message":...}}`. Returns the
+    /// whole reply value.
+    fn err(&self, args: &[&str]) -> serde_json::Value {
+        match self.try_op(args) {
+            Ok((value, output))
+                if value["ok"] == serde_json::Value::Bool(false) && !output.status.success() =>
+            {
+                assert!(
+                    value["error"]["kind"].is_string() && value["error"]["message"].is_string(),
+                    "op {args:?} error reply missing kind/message: {value}"
+                );
+                value
+            }
+            Ok((value, output)) => panic!(
+                "op {args:?} was expected to fail but gave ok={} status {:?}: {}",
+                value["ok"],
+                output.status,
+                serde_json::to_string(&value).unwrap_or_default()
+            ),
+            Err(raw) => panic!("op {args:?} produced no line-JSON reply: {raw}"),
+        }
+    }
+
+    /// Spawn one client process, capture its output, parse the last
+    /// line-JSON reply. Does not judge ok/exit — the callers do.
+    fn try_op(&self, args: &[&str]) -> Result<(serde_json::Value, Output), String> {
+        let mut child = Command::new(REPO_BIN)
+            .args(["--socket"])
+            .arg(&self.socket)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn client: {e}"))?;
+        let deadline = Instant::now() + OP_TIMEOUT;
+        loop {
+            match child.try_wait().expect("try_wait client") {
+                Some(_status) => {
+                    let output = child
+                        .wait_with_output()
+                        .expect("client wait_with_output after exit");
+                    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+                    match Authority::parse_reply(&raw) {
+                        Some(value) => return Ok((value, output)),
+                        None => {
+                            return Err(format!(
+                                "status {:?}; stdout: {raw:?}; stderr: {:?}",
+                                output.status,
+                                String::from_utf8_lossy(&output.stderr)
+                            ))
+                        }
+                    }
+                }
+                None if Instant::now() > deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("client timed out after {OP_TIMEOUT:?}: {args:?}"));
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// Last parseable `{"ok":...}` line of a client's stdout (the fixed
+    /// wire is one-line JSON; nothing else may precede it).
+    fn parse_reply(raw: &str) -> Option<serde_json::Value> {
+        raw.lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|value| value.get("ok").is_some())
+    }
+
+    /// Graceful shutdown via the fixed op, then require the sidecar process
+    /// to exit on its own.
+    fn shutdown(&mut self) {
+        self.ok(&["shutdown"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.child_try_wait().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("authority ignored shutdown op");
+    }
+
+    fn kill9(&mut self, why: &str) {
+        // std's kill is SIGKILL: the literal kill -9 crash point.
+        self.child.kill().expect("kill -9 authority");
+        let status = self.child.wait().expect("reap kill -9 authority");
+        assert!(!status.success(), "authority survived kill -9 ({why})");
+    }
+
+    // -- fixed-op wrappers ---------------------------------------------------
+
+    /// `workspace-create --workspace W --branch B [--from HEX] [--root DIR]`.
+    fn workspace_create(
+        &self,
+        id: &str,
+        branch: &str,
+        from: Option<&str>,
+        root: Option<&Path>,
+    ) -> serde_json::Value {
+        let mut args: Vec<String> = vec![
+            "workspace-create".into(),
+            "--workspace".into(),
+            id.into(),
+            "--branch".into(),
+            branch.into(),
+        ];
+        if let Some(from) = from {
+            args.extend(["--from".into(), from.into()]);
+        }
+        if let Some(root) = root {
+            args.extend(["--root".into(), root.to_string_lossy().into_owned()]);
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.ok(&refs)
+    }
+
+    /// `workspace-attach --workspace W --branch B` (API-only slot).
+    fn workspace_attach_branch(&self, id: &str, branch: &str) {
+        self.ok(&["workspace-attach", "--workspace", id, "--branch", branch]);
+    }
+
+    /// `workspace-attach --workspace W --root DIR` (dir carries metadata).
+    fn workspace_attach_root(&self, id: &str, root: &Path) {
+        self.ok(&[
+            "workspace-attach",
+            "--workspace",
+            id,
+            "--root",
+            root.to_str().expect("utf-8 root"),
+        ]);
+    }
+
+    /// `commit --workspace W` with provenance flags. Returns the commit id.
+    fn commit(&self, id: &str, agent: &str, task: &str) -> String {
+        let result = self.ok(&[
+            "commit",
+            "--workspace",
+            id,
+            "--agent",
+            agent,
+            "--task",
+            task,
+            "--turn",
+            "1",
+            "--tool-call",
+            "authority-process-test",
+        ]);
+        result["commit"]
+            .as_str()
+            .expect("commit result carries commit hex")
+            .to_string()
+    }
+
+    fn head_of(&self, id: &str) -> Option<String> {
+        let result = self.ok(&["status", "--workspace", id]);
+        result
+            .get("head")
+            .and_then(|head| head.as_str())
+            .map(str::to_string)
+    }
+
+    /// `diff --workspace W` (no harvest): current overlay delta paths.
+    fn dirty_paths(&self, id: &str) -> Vec<String> {
+        let result = self.ok(&["diff", "--workspace", id]);
+        delta_paths(&result["dirty"])
+    }
+
+    /// Explicit harvest without commit, via `status --harvest` (host slots
+    /// only) — the CLI's separate harvest verb.
+    fn harvest(&self, id: &str) {
+        self.ok(&["status", "--workspace", id, "--harvest"]);
+    }
+
+    /// `merge-plan --workspace W --source B` into W's branch.
+    fn merge_plan(&self, id: &str, source: &str) -> serde_json::Value {
+        self.ok(&["merge-plan", "--workspace", id, "--source", source])
+    }
+
+    /// `merge-resolve --plan H --path P --resolution theirs`. Returns the
+    /// updated plan DTO (the fixed interface's plan-inspection read).
+    fn merge_resolve_theirs(&self, plan: &str, path: &str) -> serde_json::Value {
+        self.ok(&[
+            "merge-resolve",
+            "--plan",
+            plan,
+            "--path",
+            path,
+            "--resolution",
+            "theirs",
+        ])
+    }
+
+    fn merge_abort(&self, plan: &str) -> bool {
+        let result = self.ok(&["merge-abort", "--plan", plan]);
+        result["aborted"].as_bool().expect("aborted flag")
+    }
+
+    /// `merge-commit --plan H` as its own process; Ok(commit id) or the full
+    /// failure reply (kind/message preserved for WouldBlock assertions).
+    fn merge_commit(&self, plan: &str) -> Result<String, serde_json::Value> {
+        match self.try_op(&["merge-commit", "--plan", plan]) {
+            Ok((value, output)) if value["ok"] == serde_json::Value::Bool(true) => {
+                assert!(
+                    output.status.success(),
+                    "merge-commit replied ok:true but exited {:?}",
+                    output.status
+                );
+                Ok(value["result"]["commit"]
+                    .as_str()
+                    .expect("merge-commit result carries commit hex")
+                    .to_string())
+            }
+            Ok((value, output))
+                if value["ok"] == serde_json::Value::Bool(false) && !output.status.success() =>
+            {
+                Err(value)
+            }
+            Ok((value, output)) => panic!(
+                "merge-commit broke the fixed envelope contract: ok={} status {:?}: {}",
+                value["ok"],
+                output.status,
+                serde_json::to_string(&value).unwrap_or_default()
+            ),
+            Err(raw) => panic!("merge-commit produced no line-JSON reply: {raw}"),
+        }
+    }
+
+    fn checkpoint(&self) {
+        self.ok(&["checkpoint"]);
+    }
+
+    fn gc(&self) -> Result<(), serde_json::Value> {
+        match self.try_op(&["gc"]) {
+            Ok((value, output)) if value["ok"] == serde_json::Value::Bool(true) => {
+                assert!(
+                    output.status.success(),
+                    "gc replied ok:true but exited {:?}",
+                    output.status
+                );
+                Ok(())
+            }
+            Ok((value, output))
+                if value["ok"] == serde_json::Value::Bool(false) && !output.status.success() =>
+            {
+                Err(value)
+            }
+            Ok((value, output)) => panic!(
+                "gc broke the fixed envelope contract: ok={} status {:?}: {}",
+                value["ok"],
+                output.status,
+                serde_json::to_string(&value).unwrap_or_default()
+            ),
+            Err(raw) => panic!("gc produced no line-JSON reply: {raw}"),
+        }
+    }
+}
+
+impl Drop for Authority {
+    fn drop(&mut self) {
+        // Tracked pid only — never a global sweep.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.owns_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// client-side helpers over the host editing surface
+// ---------------------------------------------------------------------------
+
+/// Host-directory path for a vpath ("/a/b" → root/a/b). The vpath is UTF-8
+/// on the wire (fixed JSON client contract); the directory is plain std::fs.
+fn host_path(root: &Path, vpath: &str) -> PathBuf {
+    assert!(
+        vpath.starts_with('/'),
+        "vpaths carry a leading slash: {vpath}"
+    );
+    assert!(!vpath.contains('\0'));
+    let mut path = root.to_path_buf();
+    for component in vpath[1..].split('/') {
+        assert!(
+            !component.is_empty() && component != "." && component != "..",
+            "bad vpath {vpath}"
+        );
+        path.push(component);
+    }
+    path
+}
+
+fn write_host_file(root: &Path, vpath: &str, content: &str) {
+    let path = host_path(root, vpath);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create host parent dir");
+    }
+    let mut file = std::fs::File::create(&path).expect("create host file");
+    file.write_all(content.as_bytes()).expect("write host file");
+}
+
+fn read_host_file(root: &Path, vpath: &str) -> String {
+    std::fs::read_to_string(host_path(root, vpath)).expect("read host file")
+}
+
+/// Path strings out of a delta/conflict list (objects carrying a "path"
+/// field per the authority DTOs).
+fn delta_paths(list: &serde_json::Value) -> Vec<String> {
+    list.as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| match entry {
+                    serde_json::Value::String(path) => path.clone(),
+                    other => other["path"]
+                        .as_str()
+                        .expect("delta entry carries a path")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .expect("delta list is a JSON array")
+}
+
+fn err_kind(reply: &serde_json::Value) -> &str {
+    reply["error"]["kind"].as_str().expect("error kind")
+}
+
+/// One throwaway merge-commit client OS process (the race arm).
+fn run_merge_commit_client(socket: &Path, plan: &str) -> Output {
+    Command::new(REPO_BIN)
+        .args(["--socket"])
+        .arg(socket)
+        .args(["merge-commit", "--plan", plan])
+        .output()
+        .expect("spawn racing merge-commit client")
+}
+
+/// Does this failure reply identify WouldBlock? The envelope is fixed and
+/// the authority maps io::ErrorKind::WouldBlock to kind "would_block"; the
+/// message match is a defensive fallback for the same semantics.
+fn is_would_block(reply: &serde_json::Value) -> bool {
+    let normalized = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect::<String>()
+    };
+    let kind = normalized(reply["error"]["kind"].as_str().unwrap_or_default());
+    let message = normalized(reply["error"]["message"].as_str().unwrap_or_default());
+    kind.contains("wouldblock")
+        || message.contains("wouldblock")
+        || message.contains("advancedduringmerge")
+        || message.contains("unresolvedconflicts")
+}
+
+/// Sorted parent list of a commit, via `show --target H`.
+fn parents_of(authority: &Authority, commit: &str) -> Vec<String> {
+    let shown = authority.ok(&["show", "--target", commit]);
+    shown["commit"]["commit"]["parents"]
+        .as_array()
+        .expect("show carries commit.parents")
+        .iter()
+        .map(|parent| {
+            parent
+                .as_str()
+                .expect("parent is a hash string")
+                .to_string()
+        })
+        .collect()
+}
+
+/// Materialize `branch` at `head` into a fresh directory through a new
+/// dir-backed workspace slot (the CLI's materialization path).
+fn materialize_for_verify(
+    authority: &mut Authority,
+    slot: &str,
+    branch: &str,
+    head: &str,
+) -> PathBuf {
+    let dir = authority.dir.join(format!("host-verify-{slot}"));
+    authority.workspace_create(slot, branch, Some(head), Some(&dir));
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// scenario building blocks
+// ---------------------------------------------------------------------------
+
+/// Seed `branch` with one host commit: a fresh host dir, one file, commit
+/// (which harvests the directory first). Returns the new head.
+fn seed_branch(
+    authority: &mut Authority,
+    slot: &str,
+    branch: &str,
+    vpath: &str,
+    content: &str,
+) -> String {
+    let dir = authority.dir.join(format!("host-{slot}"));
+    authority.workspace_create(slot, branch, None, Some(&dir));
+    write_host_file(&dir, vpath, content);
+    authority.commit(slot, "seeder", "seed-task")
+}
+
+/// Fork `branch` from `from_branch`'s current head into a fresh host
+/// directory; returns (slot id, directory).
+fn fork_branch(authority: &mut Authority, from_slot: &str, slot: &str, branch: &str) -> PathBuf {
+    let from = authority
+        .head_of(from_slot)
+        .unwrap_or_else(|| panic!("{from_slot} has no head to fork from"));
+    let dir = authority.dir.join(format!("host-{slot}"));
+    authority.workspace_create(slot, branch, Some(&from), Some(&dir));
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// 1. disjoint host edits by two clients merge clean: two parents, files right
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disjoint_host_edits_merge_two_parents_and_files() {
+    let mut authority = Authority::launch("disjoint");
+    let base = seed_branch(&mut authority, "main", "main", "/base.txt", "seed-v0");
+
+    // Two agents fork the same base into disjoint host directories and edit
+    // disjoint paths — B's path is non-ASCII, exercising UTF-8 JSON paths on
+    // the wire end to end.
+    let dir_a = fork_branch(&mut authority, "main", "ws-a", "agents/a/main");
+    let dir_b = fork_branch(&mut authority, "main", "ws-b", "agents/b/main");
+    assert_ne!(dir_a, dir_b);
+    let listed = authority.ok(&["workspace-list"]).to_string();
+    assert!(
+        listed.contains("agents/a/main") && listed.contains("agents/b/main"),
+        "workspace-list shows both workspaces: {listed}"
+    );
+
+    write_host_file(&dir_a, "/a-only.txt", "edit-from-a");
+    let head_a = authority.commit("ws-a", "agent-a", "task-a");
+
+    write_host_file(&dir_b, "/b-唯一.txt", "edit-from-b");
+    let head_b = authority.commit("ws-b", "agent-b", "task-b");
+
+    assert_ne!(head_a, head_b);
+    assert_ne!(head_a, base);
+    assert_eq!(authority.dirty_paths("ws-a"), Vec::<String>::new());
+
+    // A third process plans and publishes B into A: a real three-way merge
+    // (base == main, disjoint adds), so the publication must be a two-parent
+    // merge commit, not a fast-forward.
+    let plan = authority.merge_plan("ws-a", "agents/b/main");
+    let plan_id = plan["id"]
+        .as_str()
+        .expect("merge-plan carries id")
+        .to_string();
+    assert_eq!(plan["kind"], "merge", "disjoint forks produce a real merge");
+    assert_eq!(plan["status"], "ready");
+    let merge = authority
+        .merge_commit(&plan_id)
+        .expect("clean merge commit");
+
+    let mut parents = parents_of(&authority, &merge);
+    parents.sort();
+    let mut expected = vec![head_a.clone(), head_b.clone()];
+    expected.sort();
+    assert_eq!(parents, expected, "merge commit parents are ours+theirs");
+    assert_eq!(
+        authority.head_of("ws-a"),
+        Some(merge.clone()),
+        "merged branch advanced to the merge commit"
+    );
+    assert_eq!(
+        authority.head_of("ws-b"),
+        Some(head_b.clone()),
+        "source branch untouched by the merge"
+    );
+    assert_eq!(
+        authority.head_of("main"),
+        Some(base),
+        "base branch untouched by the merge"
+    );
+
+    // Materialize the merged branch into a fresh host directory and verify
+    // the file level: base + both disjoint edits, B's file byte-identical.
+    let dir_verify =
+        materialize_for_verify(&mut authority, "verify-disjoint", "agents/a/main", &merge);
+    assert_eq!(read_host_file(&dir_verify, "/base.txt"), "seed-v0");
+    assert_eq!(read_host_file(&dir_verify, "/a-only.txt"), "edit-from-a");
+    assert_eq!(read_host_file(&dir_verify, "/b-唯一.txt"), "edit-from-b");
+
+    // A second, independent client process still sees the same history.
+    let log = authority.ok(&["log", "--workspace", "ws-a", "--limit", "10"]);
+    let ids: Vec<String> = log["commits"]
+        .as_array()
+        .expect("log carries commits")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("log entry id").to_string())
+        .collect();
+    for expected_id in [&merge, &head_a, &head_b] {
+        assert!(
+            ids.iter().any(|id| id == expected_id),
+            "log shows {expected_id}: {ids:?}"
+        );
+    }
+
+    authority.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 2. same-file edit/edit: a second process resolves theirs, a third publishes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn same_file_conflict_resolved_theirs_by_second_process() {
+    let mut authority = Authority::launch("conflict");
+    seed_branch(
+        &mut authority,
+        "main",
+        "main",
+        "/shared.txt",
+        "base-content",
+    );
+
+    let dir_a = fork_branch(&mut authority, "main", "ws-a", "agents/a/conflict");
+    let dir_b = fork_branch(&mut authority, "main", "ws-b", "agents/b/conflict");
+
+    write_host_file(&dir_a, "/shared.txt", "a-side-edit");
+    let head_a = authority.commit("ws-a", "agent-a", "task-a");
+
+    write_host_file(&dir_b, "/shared.txt", "b-side-edit");
+    let head_b = authority.commit("ws-b", "agent-b", "task-b");
+
+    // Planner process: same-file edit/edit is an open plan, not a silent pick.
+    let plan = authority.merge_plan("ws-a", "agents/b/conflict");
+    let plan_id = plan["id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan["status"], "open", "conflicted plan is open");
+    let conflicts = delta_paths(&plan["conflicts"]);
+    assert_eq!(
+        conflicts,
+        vec!["/shared.txt".to_string()],
+        "exactly the same-file conflict"
+    );
+    assert_eq!(plan["conflicts"][0]["kind"], "both_modified");
+
+    // Resolver process: an independent OS process resolves theirs and the
+    // returned plan turns ready. Planner and resolver share no state beyond
+    // the durable plan object in the store.
+    let resolved = authority.merge_resolve_theirs(&plan_id, "/shared.txt");
+    assert_eq!(resolved["id"], plan["id"], "same durable plan");
+    assert_eq!(resolved["status"], "ready", "plan ready after resolution");
+    assert_eq!(
+        resolved["conflicts"][0]["resolution"], "theirs",
+        "resolution recorded on the conflict"
+    );
+
+    // Publisher process: yet another process publishes the resolved plan.
+    let merge = authority
+        .merge_commit(&plan_id)
+        .expect("resolved plan publishes");
+
+    let mut parents = parents_of(&authority, &merge);
+    parents.sort();
+    let mut expected = vec![head_a, head_b];
+    expected.sort();
+    assert_eq!(
+        parents, expected,
+        "resolved merge keeps two-parent ancestry"
+    );
+
+    let dir_verify = materialize_for_verify(
+        &mut authority,
+        "verify-conflict",
+        "agents/a/conflict",
+        &merge,
+    );
+    assert_eq!(
+        read_host_file(&dir_verify, "/shared.txt"),
+        "b-side-edit",
+        "theirs resolution won the content"
+    );
+
+    authority.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 3. two plans off the same ours race merge-commit: one winner, one would_block
+// ---------------------------------------------------------------------------
+
+#[test]
+fn concurrent_merge_commit_single_winner_loser_would_block() {
+    let mut authority = Authority::launch("race");
+    seed_branch(
+        &mut authority,
+        "main",
+        "main",
+        "/race-base.txt",
+        "race-base",
+    );
+
+    // Two children fork the same base; then main itself advances, so BOTH
+    // merges into main are real three-way plans over the SAME ours.
+    let dir_c1 = fork_branch(&mut authority, "main", "ws-c1", "agents/c1/race");
+    let dir_c2 = fork_branch(&mut authority, "main", "ws-c2", "agents/c2/race");
+    write_host_file(&dir_c1, "/c1.txt", "c1-wins-maybe");
+    let head_c1 = authority.commit("ws-c1", "agent-c1", "task-c1");
+    write_host_file(&dir_c2, "/c2.txt", "c2-wins-maybe");
+    let head_c2 = authority.commit("ws-c2", "agent-c2", "task-c2");
+    let main_dir = authority.dir.join("host-main");
+    write_host_file(&main_dir, "/main-extra.txt", "main-advanced");
+    let main_advance = authority.commit("main", "main-agent", "task-main");
+
+    let plan1 = authority.merge_plan("main", "agents/c1/race");
+    let plan2 = authority.merge_plan("main", "agents/c2/race");
+    let plan1_id = plan1["id"].as_str().expect("plan1 id").to_string();
+    let plan2_id = plan2["id"].as_str().expect("plan2 id").to_string();
+    assert_ne!(plan1_id, plan2_id);
+    for plan in [&plan1, &plan2] {
+        assert_eq!(plan["kind"], "merge", "plans are real three-way merges");
+        assert_eq!(plan["status"], "ready", "plans are publishable");
+        assert_eq!(
+            plan["ours"], plan1["ours"],
+            "both plans share the same ours"
+        );
+    }
+
+    // Two independent client OS processes race merge-commit concurrently.
+    let socket = authority.socket.clone();
+    let socket_t = socket.clone();
+    let plan2_t = plan2_id.clone();
+    let handle = std::thread::spawn(move || run_merge_commit_client(&socket_t, &plan2_t));
+    let out1 = run_merge_commit_client(&socket, &plan1_id);
+    let out2 = handle.join().expect("race thread");
+    let decode = |name: &str, output: Output| -> (bool, String, serde_json::Value) {
+        let raw = String::from_utf8_lossy(&output.stdout).to_string();
+        let value = Authority::parse_reply(&raw)
+            .unwrap_or_else(|| panic!("{name} produced no line-JSON reply: {raw:?}"));
+        let ok = value["ok"] == serde_json::Value::Bool(true) && output.status.success();
+        (ok, raw, value)
+    };
+    let (ok1, raw1, value1) = decode("plan1", out1);
+    let (ok2, raw2, value2) = decode("plan2", out2);
+    assert!(
+        ok1 ^ ok2,
+        "exactly one racing merge-commit succeeds (plan1 ok={ok1} raw={raw1:?}; \
+         plan2 ok={ok2} raw={raw2:?})"
+    );
+
+    let (winner_plan, loser_plan, loser_value, loser_raw) = if ok1 {
+        (plan1_id.clone(), plan2_id.clone(), value2, raw2)
+    } else {
+        (plan2_id.clone(), plan1_id.clone(), value1, raw1)
+    };
+    assert!(
+        is_would_block(&loser_value),
+        "loser reports would_block, got {} ({loser_raw:?})",
+        loser_value
+    );
+
+    // The branch shows exactly one winner's advance — a fresh merge commit,
+    // never either child head directly.
+    let winner_head = if winner_plan == plan1_id {
+        head_c1.clone()
+    } else {
+        head_c2.clone()
+    };
+    let main_head = authority.head_of("main").expect("main head after the race");
+    assert_ne!(
+        main_head, winner_head,
+        "the winner published a merge commit"
+    );
+    let raced_parents = parents_of(&authority, &main_head);
+    assert_eq!(
+        raced_parents,
+        vec![main_advance, winner_head],
+        "main carries the two-parent merge of the winning plan"
+    );
+
+    // The loser's plan is still a durable, evaluable store object for a
+    // fresh process (the fixed interface has no read-only plan-get, so
+    // evaluation through merge-commit is the inspection), and that process
+    // can abort it.
+    let again = authority
+        .merge_commit(&loser_plan)
+        .expect_err("loser still loses");
+    assert!(
+        is_would_block(&again),
+        "second attempt stays would_block (plan persisted): {again}"
+    );
+    assert!(authority.merge_abort(&loser_plan), "loser plan aborts");
+    let gone = authority.err(&["merge-commit", "--plan", &loser_plan]);
+    assert_eq!(err_kind(&gone), "not_found", "aborted plan is gone: {gone}");
+
+    // Re-planning the loser's branch after the race sees main advanced: a
+    // clean three-way merge now, and its content still lands.
+    let loser_branch = if winner_plan == plan1_id {
+        "agents/c2/race"
+    } else {
+        "agents/c1/race"
+    };
+    let retry = authority.merge_plan("main", loser_branch);
+    let retry_id = retry["id"].as_str().expect("retry plan id").to_string();
+    assert_eq!(retry["status"], "ready", "retry plan is clean");
+    let retry_commit = authority
+        .merge_commit(&retry_id)
+        .expect("loser content lands");
+    assert_eq!(
+        authority.head_of("main"),
+        Some(retry_commit.clone()),
+        "main advanced to the retry merge commit"
+    );
+
+    let dir_verify = materialize_for_verify(&mut authority, "verify-race", "main", &retry_commit);
+    assert_eq!(read_host_file(&dir_verify, "/race-base.txt"), "race-base");
+    assert_eq!(
+        read_host_file(&dir_verify, "/main-extra.txt"),
+        "main-advanced"
+    );
+    assert_eq!(read_host_file(&dir_verify, "/c1.txt"), "c1-wins-maybe");
+    assert_eq!(read_host_file(&dir_verify, "/c2.txt"), "c2-wins-maybe");
+
+    authority.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 4. dirty host workspace blocks gc until commit, then checkpoint + gc pass
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dirty_workspace_blocks_gc_until_commit_checkpoint() {
+    let mut authority = Authority::launch("gcgate");
+    seed_branch(&mut authority, "main", "main", "/gc-base.txt", "gc-base-v0");
+
+    let dir_d = fork_branch(&mut authority, "main", "ws-d", "agents/d/gc");
+    write_host_file(&dir_d, "/gc-dirty.txt", "dirty-but-not-committed");
+    // Explicit harvest WITHOUT commit (the CLI's separate harvest verb).
+    authority.harvest("ws-d");
+    assert_eq!(
+        authority.dirty_paths("ws-d"),
+        vec!["/gc-dirty.txt".to_string()],
+        "harvest made the workspace dirty"
+    );
+
+    // Durable (checkpointed) store, dirty workspace: GC must refuse — the
+    // workspace's uncommitted delta is exactly what GC must not sweep.
+    authority.checkpoint();
+    let refused = authority.gc().expect_err("gc refuses a dirty workspace");
+    assert_eq!(
+        err_kind(&refused),
+        "invalid_input",
+        "gc refusal kind: {refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("uncommitted delta"),
+        "gc refusal names the uncommitted delta: {refused}"
+    );
+
+    // Commit clears the delta (commit harvests first); checkpoint + gc then
+    // both succeed.
+    authority.commit("ws-d", "agent-d", "task-d");
+    assert_eq!(authority.dirty_paths("ws-d"), Vec::<String>::new());
+    authority.checkpoint();
+    authority.gc().expect("gc passes after commit + checkpoint");
+
+    // And the committed content survives the sweep byte-identical.
+    let head = authority.head_of("ws-d").expect("head after commit");
+    let dir_verify = materialize_for_verify(&mut authority, "verify-gc", "agents/d/gc", &head);
+    assert_eq!(
+        read_host_file(&dir_verify, "/gc-dirty.txt"),
+        "dirty-but-not-committed"
+    );
+    assert_eq!(read_host_file(&dir_verify, "/gc-base.txt"), "gc-base-v0");
+
+    authority.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 5. kill -9 the authority: locks release, restart reattaches, plan durable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill9_restart_reattaches_durable_plan_and_gc_semantics() {
+    let mut authority = Authority::launch("kill9");
+    let seed_head = seed_branch(
+        &mut authority,
+        "main",
+        "main",
+        "/restart-base.txt",
+        "restart-v0",
+    );
+
+    // Leave a DURABLE OPEN merge plan behind for the restart to find: a
+    // same-file conflict between two forks of main.
+    let dir_a = fork_branch(&mut authority, "main", "ws-a", "agents/a/kill9");
+    let dir_b = fork_branch(&mut authority, "main", "ws-b", "agents/b/kill9");
+    write_host_file(&dir_a, "/shared.txt", "a-before-crash");
+    let head_a_pre = authority.commit("ws-a", "agent-a", "task-a");
+    write_host_file(&dir_b, "/shared.txt", "b-before-crash");
+    authority.commit("ws-b", "agent-b", "task-b");
+    let plan = authority.merge_plan("ws-a", "agents/b/kill9");
+    let plan_id = plan["id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan["status"], "open", "pre-crash plan is open");
+
+    // Crash point: kill -9 while a plan is open and a second workspace is
+    // mid-edit (never resolved, never checkpointed).
+    let dir_dirty = authority.dir.join("host-agents-d-kill9");
+    authority.workspace_create(
+        "ws-d",
+        "agents/d/kill9",
+        Some(seed_head.as_str()),
+        Some(&dir_dirty),
+    );
+    write_host_file(&dir_dirty, "/after-crash.txt", "written before the crash");
+    authority.harvest("ws-d");
+    assert!(!authority.dirty_paths("ws-d").is_empty());
+    authority.kill9("mid-plan crash");
+    // The socket file may survive the crash; a restart must not need it.
+
+    // Restart on the SAME store: same store directory, fresh socket.
+    authority.restart_same_store("kill9");
+
+    // History intact through a fresh client process.
+    let ws_main = "main-ro";
+    authority.workspace_attach_branch(ws_main, "main");
+    assert_eq!(
+        authority.head_of(ws_main),
+        Some(seed_head),
+        "main head survived the crash"
+    );
+    let log = authority.ok(&["log", "--workspace", ws_main, "--limit", "10"]);
+    assert!(
+        !log["commits"].as_array().expect("log commits").is_empty(),
+        "history readable after restart"
+    );
+
+    // A dir-backed re-attach of the pre-crash host directory works (its
+    // metadata records the pre-crash head, which still is the branch head).
+    authority.workspace_attach_root("ws-a2", &dir_a);
+    assert_eq!(
+        authority.head_of("ws-a2"),
+        Some(head_a_pre),
+        "pre-crash branch head intact through the re-attach"
+    );
+
+    // The durable plan survived; a fresh process evaluates it (would_block:
+    // still conflicted), resolves theirs, and publishes it.
+    let again = authority
+        .merge_commit(&plan_id)
+        .expect_err("durable plan still open after restart");
+    assert!(
+        is_would_block(&again),
+        "post-restart evaluation reports would_block (plan persisted): {again}"
+    );
+    let resolved = authority.merge_resolve_theirs(&plan_id, "/shared.txt");
+    assert_eq!(resolved["status"], "ready", "plan ready after resolution");
+    let merge = authority
+        .merge_commit(&plan_id)
+        .expect("plan publishes after restart");
+    assert_eq!(
+        authority.head_of("ws-a2"),
+        Some(merge.clone()),
+        "restart completes the pre-crash merge"
+    );
+    authority.ok(&["refresh", "--workspace", "ws-a2"]);
+
+    // Materialize the merged branch into a fresh dir and check content.
+    let dir_verify =
+        materialize_for_verify(&mut authority, "verify-kill9", "agents/a/kill9", &merge);
+    assert_eq!(read_host_file(&dir_verify, "/shared.txt"), "b-before-crash");
+    assert_eq!(
+        read_host_file(&dir_verify, "/restart-base.txt"),
+        "restart-v0"
+    );
+
+    // Directory modifications flow again on the re-attached host slot:
+    // harvest → gc refuses (dirty), commit → checkpoint → gc passes. Same
+    // semantics as before the crash.
+    write_host_file(&dir_a, "/after-restart.txt", "written after the restart");
+    authority.harvest("ws-a2");
+    authority
+        .gc()
+        .expect_err("gc still refuses a dirty workspace after restart");
+    authority.commit("ws-a2", "agent-a", "task-after-restart");
+    authority.checkpoint();
+    authority
+        .gc()
+        .expect("gc passes after restart commit + checkpoint");
+    let head_final = authority.head_of("ws-a2").expect("final head");
+    let dir_final = materialize_for_verify(
+        &mut authority,
+        "verify-kill9-final",
+        "agents/a/kill9",
+        &head_final,
+    );
+    assert_eq!(
+        read_host_file(&dir_final, "/after-restart.txt"),
+        "written after the restart",
+        "post-restart directory edit committed and materialized"
+    );
+
+    authority.shutdown();
+}
+
+#[test]
+fn stale_restart_requires_allow_stale_and_explicit_refresh() {
+    let mut authority = Authority::launch("stale-restart");
+    let dir_a = authority.dir.join("host-stale-a");
+    authority.workspace_create("ws-a", "main", None, Some(&dir_a));
+    write_host_file(&dir_a, "/base.txt", "base");
+    authority.commit("ws-a", "agent-a", "stale-base");
+
+    let dir_b = authority.dir.join("host-stale-b");
+    authority.workspace_create("ws-b", "main", None, Some(&dir_b));
+    write_host_file(&dir_b, "/advanced.txt", "advanced");
+    authority.commit("ws-b", "agent-b", "stale-advanced");
+    write_host_file(&dir_a, "/unharvested.txt", "preserve until refresh");
+    authority.kill9("restart with a stale host directory");
+    authority.restart_same_store("stale-restart");
+
+    let root = dir_a.to_string_lossy().to_string();
+    let strict = authority.err(&[
+        "workspace-attach",
+        "--workspace",
+        "strict-stale",
+        "--root",
+        &root,
+    ]);
+    assert_eq!(err_kind(&strict), "would_block");
+    assert_eq!(
+        read_host_file(&dir_a, "/unharvested.txt"),
+        "preserve until refresh"
+    );
+    authority.ok(&[
+        "workspace-attach",
+        "--workspace",
+        "allowed-stale",
+        "--root",
+        &root,
+        "--allow-stale",
+    ]);
+    assert_eq!(
+        read_host_file(&dir_a, "/unharvested.txt"),
+        "preserve until refresh"
+    );
+    authority.ok(&["refresh", "--workspace", "allowed-stale"]);
+    assert!(!dir_a.join("unharvested.txt").exists());
+    assert_eq!(read_host_file(&dir_a, "/advanced.txt"), "advanced");
+
+    authority.shutdown();
+}

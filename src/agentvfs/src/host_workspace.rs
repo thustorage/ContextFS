@@ -1,0 +1,1424 @@
+//! Host directory workspace: a RAFS-free, explicit materialization of a
+//! [`Workspace`] branch into a plain directory. The directory is the editing
+//! surface (normal shell tools, no FUSE mount); `harvest` merges its full
+//! state into the workspace's `WorkingTree` overlay, `commit` publishes that
+//! overlay, and `materialize`/`checkout`/`refresh`/`discard` write tree state
+//! back into the directory.
+//!
+//! State lives in `<root>/.agentvfs/workspace.json` ([`WorkspaceMeta`]): the
+//! format version, the branch, the head the directory was last materialized
+//! from, and the last head committed through this handle. `harvest` skips
+//! that directory. Strict `attach` refuses (WouldBlock) when the recorded
+//! materialization head no longer matches the branch head. `attach_stale`
+//! attaches without touching the directory so the client can explicitly
+//! choose `refresh`/`discard`; no attach path silently discards local edits.
+//!
+//! Contracts worth stating plainly:
+//! - `harvest` merges into the existing tree overlay (`upsert`/`remove`
+//!   only). It never calls the ingest walks, `fold_into_base`, or
+//!   `begin_source_walk`, so `base_root` — and with it the commit CAS —
+//!   survives untouched. It holds the repository control lock for its whole
+//!   run, serializing against GC/commit/checkpoint, and calls no `Workspace`
+//!   method (they would re-take that lock) — tree and store directly.
+//! - `materialize` first refuses a stale working tree (the tree's
+//!   `base_root` must be the current branch head's tree; otherwise the run
+//!   would record a head the directory does not mirror), then validates the
+//!   full entry set — vpath safety, special files, never-materialized
+//!   entries, object readability, file entries as ancestors, and current
+//!   on-disk symlinks on every target chain — BEFORE deleting or creating
+//!   any host entry. Malicious/structural input therefore leaves nothing
+//!   behind; ordinary IO failures during the write pass may still leave
+//!   partial state (materialize is not transactional).
+//! - `status` is read-only over the store and the tree; it does not read
+//!   directory contents, so directory-side changes are invisible to it until
+//!   `harvest` (or `harvest_status`, which harvests first and says so).
+//!   Nothing here pretends a directory scan is zero-write.
+//! - mtime rides the reserved `agentvfs.mtime` attrs record (sec i64 LE ||
+//!   nsec u32 LE, the vfs.rs overlay convention): harvest stamps it from
+//!   lstat, materialize restores it with `utimensat(AT_SYMLINK_NOFOLLOW)`,
+//!   directories last (children writes bump them). The reserved name is
+//!   never set as an on-disk xattr — user-visible `agentvfs.*` names stay
+//!   hidden, and mode/uid/gid are re-applied with libc.
+//! - Metadata that cannot be preserved is a loud failure, not a silent
+//!   skip: `lchown` that fails with EPERM only passes when the file already
+//!   carries exactly the target ownership (a verified no-op); an xattr set
+//!   failure only passes when the on-disk value already equals the entry's.
+//! - Special files (device/fifo/socket) fail loudly in both directions.
+//! - Hardlink identity: files sharing an on-disk inode inside one harvest
+//!   clone the first sighting's entry (one minted inode id, the
+//!   `agentvfs.shared` marker on multi-member groups), so a group never
+//!   silently splits into independent files; materialize re-links entries
+//!   sharing an inode id.
+//! - vpath→host conversion rejects `..`, relative paths, NUL bytes, and the
+//!   reserved `.agentvfs` component.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::{CString, OsString};
+use std::io;
+use std::io::Write as _;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::attrs::{
+    attrs_shared, derive_dir_inode_id, derive_inode_id, encode_attrs_block, read_attrs_block,
+    read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED,
+};
+use crate::hash::{object_hash, Hash, ZERO_HASH};
+use crate::inspection::RepositoryStatus;
+use crate::object_store::ObjectStore;
+use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
+use crate::tree_delta::DeltaOp;
+use crate::vfs::set_attrs_mtime;
+use crate::working_tree::{Entry, EntryKind, WorkingTree};
+use crate::workspace::{Deployment, Workspace};
+
+/// On-disk metadata format version ([`WorkspaceMeta::format`]).
+pub const WORKSPACE_FORMAT: u32 = 1;
+
+/// The root-level directory carrying the metadata file; skipped by harvest
+/// and materialize, rejected as a vpath component.
+pub const META_DIR: &str = ".agentvfs";
+
+/// Reserved attrs record carrying the overlay mtime (vfs.rs convention):
+/// sec i64 LE || nsec u32 LE. Harvested from lstat, restored via utimensat;
+/// never written to disk as an actual xattr.
+pub const XATTR_MTIME: &[u8] = b"agentvfs.mtime";
+
+const META_FILE: &str = "workspace.json";
+const RESERVED_COMPONENT: &[u8] = b".agentvfs";
+const RESERVED_XATTR_PREFIX: &[u8] = b"agentvfs.";
+const XATTR_RETRY_LIMIT: usize = 8;
+
+/// `.agentvfs/workspace.json`. `materialized_head` is the branch head the
+/// directory contents mirror (the attach invariant); `committed_head` is the
+/// last head this handle committed, adopted, or checked out (informational).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMeta {
+    pub format: u32,
+    pub branch: String,
+    pub materialized_head: Option<Hash>,
+    pub committed_head: Option<Hash>,
+}
+
+/// What a `harvest` changed: entry upserts (new or changed content or
+/// metadata, mtime included) and tree-path removals for entries the
+/// directory no longer has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HarvestReport {
+    pub upserted: usize,
+    pub removed: usize,
+}
+
+/// Read-only workspace state. `tree.dirty` covers the tree overlay only;
+/// directory-side changes need `harvest` first (module docs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostStatus {
+    pub branch: String,
+    pub head: Option<Hash>,
+    pub materialized_head: Option<Hash>,
+    pub committed_head: Option<Hash>,
+    /// `head != materialized_head`: attach would fail with WouldBlock until
+    /// refresh/discard.
+    pub stale: bool,
+    pub tree: RepositoryStatus,
+}
+
+pub struct HostWorkspace {
+    ws: Workspace,
+    root: PathBuf,
+    meta: WorkspaceMeta,
+    stale: bool,
+}
+
+impl HostWorkspace {
+    /// Create a host workspace at `root` for `branch`. The directory must be
+    /// empty (created on demand), or already carry valid metadata for the
+    /// same branch — the latter behaves exactly like [`Self::attach`]. When
+    /// the branch is unborn, `from` seeds it (the ref is published only if
+    /// the branch stays unborn); when the branch has a head, `from` must
+    /// equal it and the head's content is materialized into the directory.
+    /// Exactly one `Workspace` is constructed — and so registered once.
+    pub fn create(
+        repo: Arc<Repository>,
+        branch: &str,
+        root: &Path,
+        from: Option<Hash>,
+    ) -> io::Result<Self> {
+        std::fs::create_dir_all(root)?;
+        if !root.is_dir() {
+            return Err(invalid(format!(
+                "host workspace root {} is not a directory",
+                root.display()
+            )));
+        }
+        match read_meta_opt(root)? {
+            Some(meta) => {
+                if meta.branch != branch {
+                    return Err(invalid(format!(
+                        "host workspace {} carries metadata for branch '{}', not '{branch}'",
+                        root.display(),
+                        meta.branch
+                    )));
+                }
+                attach_validated(repo, root, meta, false)
+            }
+            None => {
+                if !dir_is_empty(root)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "host workspace root {} is not empty and carries no valid {META_DIR} metadata",
+                            root.display()
+                        ),
+                    ));
+                }
+                let existing = repo.store().read_ref(branch).map_err(map_cas)?;
+                let ws = match existing {
+                    Some(head) => {
+                        if from.is_some_and(|f| f != head) {
+                            return Err(invalid(format!(
+                                "branch '{branch}' head {head} does not match requested base {}",
+                                from.unwrap_or(ZERO_HASH)
+                            )));
+                        }
+                        repo.workspace_attach(branch, Deployment::Host)?
+                    }
+                    None => repo.workspace_create(branch, from, Deployment::Host)?,
+                };
+                let seeded = ws.head()?;
+                let mut hw = Self {
+                    ws,
+                    root: root.to_path_buf(),
+                    meta: WorkspaceMeta {
+                        format: WORKSPACE_FORMAT,
+                        branch: branch.to_string(),
+                        materialized_head: seeded,
+                        committed_head: seeded,
+                    },
+                    stale: false,
+                };
+                if seeded.is_some() {
+                    hw.materialize()?;
+                }
+                hw.store_meta()?;
+                Ok(hw)
+            }
+        }
+    }
+
+    /// Attach to a directory carrying valid metadata. The metadata branch
+    /// must resolve in the store (an unborn branch with no recorded heads is
+    /// fine), and the recorded materialization head must equal the current
+    /// branch head — otherwise the directory's modifications could only be
+    /// honored by discarding them, so this fails with WouldBlock until
+    /// [`Self::refresh`] or [`Self::discard`].
+    pub fn attach(repo: Arc<Repository>, root: &Path) -> io::Result<Self> {
+        let meta = read_meta_opt(root)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "host workspace {} carries no {META_DIR}/{META_FILE}",
+                    root.display()
+                ),
+            )
+        })?;
+        attach_validated(repo, root, meta, false)
+    }
+
+    /// Attach a stale directory without changing it, solely so the client can
+    /// explicitly refresh/discard or inspect it. Harvest and commit remain
+    /// blocked until refresh because the directory is based on an older head.
+    pub fn attach_stale(repo: Arc<Repository>, root: &Path) -> io::Result<Self> {
+        let meta = read_meta_opt(root)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "host workspace {} carries no {META_DIR}/{META_FILE}",
+                    root.display()
+                ),
+            )
+        })?;
+        attach_validated(repo, root, meta, true)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn branch(&self) -> &str {
+        self.ws.branch()
+    }
+
+    /// The recorded metadata (mirrors the on-disk file).
+    pub fn metadata(&self) -> &WorkspaceMeta {
+        &self.meta
+    }
+
+    /// The underlying branch workspace (tree, store, commit/merge verbs).
+    pub fn workspace(&self) -> &Workspace {
+        &self.ws
+    }
+
+    fn head(&self) -> io::Result<Option<Hash>> {
+        self.ws.head()
+    }
+
+    /// Sync the directory to the tree's merged (base+delta) view: upsert
+    /// every live tree entry, remove every directory entry the tree does not
+    /// name. Refuses a stale working tree (the tree's `base_root` must be
+    /// the current branch head's tree — a stale tree would record a head the
+    /// directory does not mirror), then runs the full semantic pre-check
+    /// before touching the host (module docs). Records the current branch
+    /// head as the materialization head; the directory mirrors the merged
+    /// view, including uncommitted delta.
+    pub fn materialize(&mut self) -> io::Result<()> {
+        let _control = self.ws.repository().lock();
+        self.ensure_current_control_held()?;
+        let head = self.head()?;
+        self.precheck_tree(self.ws.tree())?;
+        let mut entries: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+        self.ws.tree().for_each(&mut |path, entry| {
+            entries.insert(path.to_vec(), *entry);
+        });
+        materialize_tree(&self.root, self.ws.store(), &entries)?;
+        self.meta.materialized_head = head;
+        self.meta.committed_head = head.or(self.meta.committed_head);
+        self.store_meta()
+    }
+
+    /// Reject a stale working tree before an operation mutates either the
+    /// overlay or the host directory.
+    pub fn ensure_current(&self) -> io::Result<()> {
+        let _control = self.ws.repository().lock();
+        self.ensure_current_control_held()
+    }
+
+    fn ensure_current_control_held(&self) -> io::Result<()> {
+        if self.stale {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "agentvfs: host workspace is stale; refresh() before harvest or commit",
+            ));
+        }
+        let head = self.head()?;
+        let head_root = match head {
+            Some(h) => Some(self.ws.store().tree_root_for_ref(&h).map_err(map_cas)?),
+            None => None,
+        };
+        if self.ws.tree().base_root() != head_root {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "agentvfs: host workspace {} holds a stale working tree; refresh() first",
+                    self.root.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn precheck_tree(&self, tree: &WorkingTree) -> io::Result<()> {
+        let mut entries: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+        tree.for_each(&mut |path, entry| {
+            entries.insert(path.to_vec(), *entry);
+        });
+        precheck_materialize(self.ws.store(), &self.root, &entries)
+    }
+
+    /// Move the branch to `target` (a commit or legacy tree ref), rebuild the
+    /// tree from it, and re-materialize the directory. Uncommitted tree delta
+    /// and directory modifications are discarded — this is the explicit
+    /// "point the workspace elsewhere" verb.
+    pub fn checkout(&mut self, target: &Hash) -> io::Result<()> {
+        let root = self.ws.store().tree_root_for_ref(target).map_err(map_cas)?;
+        let branch = self.ws.branch().to_string();
+        self.ws
+            .repository()
+            .reset_to_target(&branch, root, Some(*target))?;
+        self.ws.repository().workspace_refresh(&self.ws)?;
+        self.stale = false;
+        self.meta.committed_head = Some(*target);
+        self.materialize()
+    }
+
+    /// Merge the directory's full state into the tree overlay: upsert new or
+    /// changed entries, remove tree paths the directory no longer has, keep
+    /// everything else (and `base_root`) untouched. Regular files, dirs, and
+    /// symlinks are supported; special files fail loudly. Holds the
+    /// repository control lock for the whole run — GC/commit/checkpoint on
+    /// this repository serialize behind it — and calls no `Workspace`
+    /// method (they would re-take the lock); the tree and store are driven
+    /// directly.
+    pub fn harvest(&mut self) -> io::Result<HarvestReport> {
+        let _control = self.ws.repository().lock();
+        self.ensure_current_control_held()?;
+        let store = self.ws.store();
+        let tree = self.ws.tree();
+        let mut scanned = scan_directory(&self.root)?;
+        scanned.sort_by(|a, b| a.vpath.cmp(&b.vpath));
+
+        // Hardlink groups by on-disk inode: the first (byte-order) sighting
+        // carries the canonical entry; later members clone it wholesale
+        // (ingest_v2 semantics) so one inode never carries two identities.
+        let mut inodes: HashMap<(u64, u64), HarvestedInode> = HashMap::new();
+        let mut report = HarvestReport::default();
+
+        for item in &scanned {
+            let existing = tree.lookup_raw(&item.vpath);
+            let candidate = if item.kind == EntryKind::Tree {
+                build_scanned_entry(store, item, existing)?
+            } else {
+                let key = (item.dev, item.ino);
+                if let Some(seen) = inodes.get_mut(&key) {
+                    seen.members.push(item.vpath.clone());
+                    seen.entry
+                } else {
+                    let entry = build_scanned_entry(store, item, existing)?;
+                    inodes.insert(
+                        key,
+                        HarvestedInode {
+                            entry,
+                            nlink: item.nlink,
+                            members: vec![item.vpath.clone()],
+                        },
+                    );
+                    entry
+                }
+            };
+            if existing != Some(candidate) {
+                tree.upsert(&item.vpath, candidate);
+                report.upserted += 1;
+            }
+        }
+
+        // Finalize hardlink groups: >1 member seen AND the first lstat's
+        // nlink > 1 — add the `agentvfs.shared` marker so the runtime group
+        // scans discriminate members from plain files.
+        for inode in inodes.values() {
+            if inode.members.len() < 2 || inode.nlink < 2 {
+                continue;
+            }
+            let Some(attrs) = inode.entry.attrs else {
+                continue;
+            };
+            let mut block = read_attrs_block(store, &attrs).map_err(map_cas)?;
+            if attrs_shared(&block) {
+                continue;
+            }
+            block.xattrs.push((XATTR_SHARED.to_vec(), vec![]));
+            let new_attrs = write_attrs_block(store, &block).map_err(map_cas)?;
+            let marked = Entry {
+                attrs: Some(new_attrs),
+                ..inode.entry
+            };
+            for path in &inode.members {
+                let existing = tree.lookup_raw(path);
+                if existing != Some(marked) {
+                    tree.upsert(path, marked);
+                    report.upserted += 1;
+                }
+            }
+        }
+
+        // Every live tree path absent from the directory is a removal; the
+        // tombstone-hygiene rules inside remove() decide whiteout vs erase.
+        let present: BTreeSet<&[u8]> = scanned.iter().map(|i| i.vpath.as_slice()).collect();
+        let mut live: Vec<Vec<u8>> = Vec::new();
+        tree.for_each(&mut |path, _| live.push(path.to_vec()));
+        for path in live {
+            if !present.contains(path.as_slice()) {
+                tree.remove(&path);
+                report.removed += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Commit the harvested tree overlay to the branch and record the new
+    /// head as both the committed and the materialized head (the directory
+    /// mirrored the overlay it was harvested from).
+    pub fn commit(&mut self, provenance: &CommitProvenance) -> io::Result<CommitPublication> {
+        self.ensure_current()?;
+        let published = self.ws.commit(provenance)?;
+        self.meta.materialized_head = Some(published.commit);
+        self.meta.committed_head = Some(published.commit);
+        self.store_meta()?;
+        Ok(published)
+    }
+
+    /// [`Self::harvest`] followed by [`Self::commit`]. NOT atomic, and not
+    /// claimed to be: the two steps take the repository control lock
+    /// separately, so a concurrent GC/commit may interleave between them
+    /// (the commit's own CAS still rejects a stale base). The commit step
+    /// cannot run under harvest's lock — `Workspace::commit` takes that lock
+    /// itself. Authority flows that want the two steps explicit can call
+    /// `harvest()` then `commit()`; this is pure convenience.
+    pub fn harvest_commit(
+        &mut self,
+        provenance: &CommitProvenance,
+    ) -> io::Result<(HarvestReport, CommitPublication)> {
+        let report = self.harvest()?;
+        let published = self.commit(provenance)?;
+        Ok((report, published))
+    }
+
+    /// Restore paths through a preview first. Directory edits are harvested,
+    /// stale bases and unmaterializable results are rejected before the real
+    /// overlay changes, and unrelated dirty paths survive materialization.
+    pub fn restore_paths(&mut self, source: &Hash, paths: &[&[u8]]) -> io::Result<Vec<DeltaOp>> {
+        self.ensure_current()?;
+        self.harvest()?;
+        let preview = self.ws.tree().clone();
+        let dirty = self
+            .ws
+            .repository()
+            .restore_paths(self.branch(), &preview, source, paths)?;
+        self.precheck_tree(&preview)?;
+        let dirty = self
+            .ws
+            .repository()
+            .restore_paths(self.branch(), self.ws.tree(), source, paths)
+            .map(|_| dirty)?;
+        self.materialize()?;
+        Ok(dirty)
+    }
+
+    /// Adopt the branch's current head: rebuild the tree from it and
+    /// re-materialize the directory. Directory modifications and uncommitted
+    /// tree delta are discarded — the explicit resolver for a stale attach.
+    pub fn refresh(&mut self) -> io::Result<Option<Hash>> {
+        let head = self.ws.repository().workspace_refresh(&self.ws)?;
+        self.stale = false;
+        self.materialize()?;
+        Ok(head)
+    }
+
+    /// Drop uncommitted changes (tree delta and directory modifications) by
+    /// rebuilding from the current head and re-materializing. The same
+    /// primitive as [`Self::refresh`], named for the intent.
+    pub fn discard(&mut self) -> io::Result<()> {
+        self.refresh()?;
+        Ok(())
+    }
+
+    /// Read-only status: recorded metadata vs the current branch head plus
+    /// the repository-level tree status. Does NOT read directory contents —
+    /// directory-side changes need [`Self::harvest`] or
+    /// [`Self::harvest_status`].
+    pub fn status(&self) -> io::Result<HostStatus> {
+        let head = self.head()?;
+        Ok(HostStatus {
+            branch: self.ws.branch().to_string(),
+            head,
+            materialized_head: self.meta.materialized_head,
+            committed_head: self.meta.committed_head,
+            stale: self.stale || head != self.meta.materialized_head,
+            tree: self.ws.status()?.status,
+        })
+    }
+
+    /// [`Self::harvest`] followed by [`Self::status`]. The name is the
+    /// contract: this writes (blob/attrs objects, tree overlay) before it
+    /// reports; it is not a zero-write status.
+    pub fn harvest_status(&mut self) -> io::Result<HostStatus> {
+        self.harvest()?;
+        self.status()
+    }
+
+    /// Metadata writes go through a same-directory temp file with
+    /// `sync_all`, an atomic rename over the final name, and a directory
+    /// fsync — a crash can leave a stale metadata file, never a truncated
+    /// JSON body.
+    fn store_meta(&self) -> io::Result<()> {
+        let dir = self.root.join(META_DIR);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_symlink() => {
+                return Err(invalid(format!("{} is a symlink", dir.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dir)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let body = serde_json::to_string_pretty(&self.meta)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let tmp = dir.join(format!("{META_FILE}.tmp"));
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, dir.join(META_FILE))?;
+        std::fs::File::open(&dir)?.sync_all()
+    }
+}
+
+struct HarvestedInode {
+    entry: Entry,
+    nlink: u64,
+    members: Vec<Vec<u8>>,
+}
+
+/// One scanned directory entry, lstat'd (never followed) and fully read.
+struct Scanned {
+    vpath: Vec<u8>,
+    kind: EntryKind,
+    /// Full lstat type+perm bits (`st_mode & 0o177777`), ingest_v2 style.
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    /// Guest-visible xattrs (reserved `agentvfs.*` names filtered).
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    /// File bytes, or the symlink target; empty for dirs.
+    content: Vec<u8>,
+    /// `blake3("blob" || le64(len) || bytes)` — the whole-blob identity
+    /// `write_blob` uses for every non-chunked path, computable without a
+    /// store write so an unchanged re-harvest writes nothing.
+    stream_hash: Hash,
+}
+
+fn attach_validated(
+    repo: Arc<Repository>,
+    root: &Path,
+    meta: WorkspaceMeta,
+    allow_stale: bool,
+) -> io::Result<HostWorkspace> {
+    let head = repo.store().read_ref(&meta.branch).map_err(map_cas)?;
+    let ws = match head {
+        Some(_) => repo.workspace_attach(&meta.branch, Deployment::Host)?,
+        None if meta.materialized_head.is_none() && meta.committed_head.is_none() => {
+            repo.workspace_create(&meta.branch, None, Deployment::Host)?
+        }
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "host workspace branch '{}' has no ref but its metadata records content",
+                    meta.branch
+                ),
+            ));
+        }
+    };
+    if !allow_stale && head != meta.materialized_head {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "host workspace {} was materialized at {} but branch '{}' head is {}; \
+                 directory modifications are never discarded implicitly — \
+                 call refresh() or discard() to re-materialize",
+                root.display(),
+                match meta.materialized_head {
+                    Some(h) => h.to_string(),
+                    None => "no head".to_string(),
+                },
+                meta.branch,
+                match head {
+                    Some(h) => h.to_string(),
+                    None => "no head".to_string(),
+                }
+            ),
+        ));
+    }
+    Ok(HostWorkspace {
+        ws,
+        root: root.to_path_buf(),
+        stale: head != meta.materialized_head,
+        meta,
+    })
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn os_bytes(b: &[u8]) -> OsString {
+    OsString::from_vec(b.to_vec())
+}
+
+fn dir_is_empty(root: &Path) -> io::Result<bool> {
+    Ok(root.read_dir()?.next().is_none())
+}
+
+fn read_meta_opt(root: &Path) -> io::Result<Option<WorkspaceMeta>> {
+    let dir = root.join(META_DIR);
+    if let Ok(md) = std::fs::symlink_metadata(&dir) {
+        if md.is_symlink() {
+            return Err(invalid(format!("{} is a symlink", dir.display())));
+        }
+    }
+    let path = dir.join(META_FILE);
+    let Ok(md) = std::fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if md.is_symlink() {
+        return Err(invalid(format!("{} is a symlink", path.display())));
+    }
+    let body = std::fs::read(&path)?;
+    let meta: WorkspaceMeta = serde_json::from_slice(&body).map_err(|e| {
+        invalid(format!(
+            "host workspace metadata {} is corrupt: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.format != WORKSPACE_FORMAT {
+        return Err(invalid(format!(
+            "host workspace metadata {} has unsupported format {} (expected {WORKSPACE_FORMAT})",
+            path.display(),
+            meta.format
+        )));
+    }
+    if meta.branch.is_empty() {
+        return Err(invalid(format!(
+            "host workspace metadata {} names no branch",
+            path.display()
+        )));
+    }
+    Ok(Some(meta))
+}
+
+/// Split a vpath into safe components: absolute, no NUL, no empty/`.`/`..`
+/// components, and never the reserved metadata component.
+fn vpath_components(vpath: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    let bad = |why: &str| {
+        invalid(format!(
+            "unsafe vpath {:?}: {why}",
+            String::from_utf8_lossy(vpath)
+        ))
+    };
+    if vpath.first() != Some(&b'/') {
+        return Err(bad("not absolute"));
+    }
+    if vpath.contains(&0) {
+        return Err(bad("NUL byte"));
+    }
+    let mut comps = Vec::new();
+    for comp in vpath[1..].split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." || comp == b".." {
+            return Err(bad("empty, '.', or '..' component"));
+        }
+        if comp == RESERVED_COMPONENT {
+            return Err(bad("reserved metadata component"));
+        }
+        comps.push(comp.to_vec());
+    }
+    Ok(comps)
+}
+
+/// Host path for validated components, refusing to descend through symlinks:
+/// every component below the root is lstat'd; a symlinked intermediate is a
+/// loud error (a tree entry must never be written through a directory
+/// symlink — that is how writes leave the workspace). Missing parents are
+/// created when `create_parents`.
+fn resolve_host_path(root: &Path, comps: &[Vec<u8>], create_parents: bool) -> io::Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for comp in &comps[..comps.len().saturating_sub(1)] {
+        cur.push(os_bytes(comp));
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if md.is_symlink() {
+                    return Err(invalid(format!(
+                        "symlink escape: {} is a symlink on the path",
+                        cur.display()
+                    )));
+                }
+                if !md.is_dir() {
+                    return Err(invalid(format!(
+                        "{} is not a directory on the path",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if create_parents {
+                    std::fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(comp) = comps.last() {
+        cur.push(os_bytes(comp));
+    }
+    Ok(cur)
+}
+
+/// Remove whatever sits at `path`: dirs recursively, files and symlinks
+/// themselves (never following).
+fn remove_host(path: &Path, md: &std::fs::Metadata) -> io::Result<()> {
+    if md.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Clear anything at `path` that would collide with a file write: dirs and
+/// symlinks are removed, existing regular files are kept (truncate-write).
+fn prepare_file_dest(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else if md.is_symlink() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Remove anything at `path` (dirs recursively, symlinks themselves).
+fn clear_dest(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => remove_host(path, &md),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn cstring(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| invalid(format!("path {} has a NUL byte: {e}", path.display())))
+}
+
+/// Preserve the entry's ownership. An `lchown` that fails with EPERM only
+/// passes when the file already carries exactly the target ids (the
+/// unprivileged no-op); anything else would silently lose the recorded
+/// owner, so it is loud.
+fn chown_verifying(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let c = cstring(path)?;
+    let rc = unsafe { libc::lchown(c.as_ptr(), uid, gid) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EPERM) {
+        let cur = std::fs::symlink_metadata(path)?;
+        if cur.uid() == uid && cur.gid() == gid {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            err.kind(),
+            format!(
+                "cannot preserve ownership {uid}:{gid} on {} (currently {}:{}): {err}",
+                path.display(),
+                cur.uid(),
+                cur.gid()
+            ),
+        ));
+    }
+    Err(err)
+}
+
+/// Preserve one xattr. A failed `lsetxattr` only passes when the on-disk
+/// value already equals the entry's exactly (verified by re-reading it);
+/// anything else is metadata loss — loud, with both errnos in the message.
+fn set_xattr_verifying(
+    path: &Path,
+    cpath: &CString,
+    cname: &CString,
+    name: &[u8],
+    value: &[u8],
+) -> io::Result<()> {
+    let rc = unsafe {
+        libc::lsetxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            value.as_ptr() as *const libc::c_void,
+            value.len(),
+            0,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    let probe = sized_xattr_bytes(|buf, len| unsafe {
+        libc::lgetxattr(cpath.as_ptr(), cname.as_ptr(), buf as *mut _, len)
+    });
+    match probe {
+        Ok(actual) if actual.as_slice() == value => Ok(()),
+        probe => Err(io::Error::new(
+            err.kind(),
+            format!(
+                "setxattr {:?} on {} failed: {err} (on-disk value {:?}, wanted {} bytes)",
+                String::from_utf8_lossy(name),
+                path.display(),
+                probe,
+                value.len()
+            ),
+        )),
+    }
+}
+
+/// Apply an entry's guest-visible xattrs with `lsetxattr` (never follows
+/// symlinks). Reserved `agentvfs.*` names are internal markers — mtime rides
+/// `utimensat` below, the rest are runtime state — and never reach disk.
+fn apply_xattrs_verifying(path: &Path, block: &AttrsBlock) -> io::Result<()> {
+    let cpath = cstring(path)?;
+    let mut wanted = BTreeSet::new();
+    for (name, value) in &block.xattrs {
+        if name.starts_with(RESERVED_XATTR_PREFIX) {
+            continue;
+        }
+        wanted.insert(name.as_slice());
+        let cname = CString::new(name.as_slice())
+            .map_err(|e| invalid(format!("xattr name with NUL byte: {e}")))?;
+        set_xattr_verifying(path, &cpath, &cname, name, value)?;
+    }
+    for (name, _) in read_xattrs(path)? {
+        if wanted.contains(name.as_slice()) {
+            continue;
+        }
+        let cname = CString::new(name.as_slice())
+            .map_err(|e| invalid(format!("xattr name with NUL byte: {e}")))?;
+        if unsafe { libc::lremovexattr(cpath.as_ptr(), cname.as_ptr()) } != 0 {
+            return Err(io::Error::new(
+                io::Error::last_os_error().kind(),
+                format!(
+                    "remove stale xattr {:?} on {} failed",
+                    String::from_utf8_lossy(&name),
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decode of the reserved mtime record; a malformed payload is a loud
+/// error rather than silently lost metadata.
+fn decode_entry_mtime(block: &AttrsBlock) -> io::Result<Option<(i64, u32)>> {
+    let Some((_, v)) = block
+        .xattrs
+        .iter()
+        .find(|(n, _)| n.as_slice() == XATTR_MTIME)
+    else {
+        return Ok(None);
+    };
+    if v.len() != 12 {
+        return Err(invalid(format!(
+            "reserved mtime record is {} bytes, expected 12",
+            v.len()
+        )));
+    }
+    let (sec, nsec) = (v[..8].try_into(), v[8..12].try_into());
+    match (sec, nsec) {
+        (Ok(sec), Ok(nsec)) => Ok(Some((i64::from_le_bytes(sec), u32::from_le_bytes(nsec)))),
+        _ => Err(invalid(
+            "reserved mtime record payload truncated".to_string(),
+        )),
+    }
+}
+
+fn set_mtime_libc(path: &Path, sec: i64, nsec: u32) -> io::Result<()> {
+    let times = [
+        libc::timespec {
+            tv_sec: sec,
+            tv_nsec: nsec as libc::c_long,
+        },
+        libc::timespec {
+            tv_sec: sec,
+            tv_nsec: nsec as libc::c_long,
+        },
+    ];
+    let c = cstring(path)?;
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Mode/ownership/xattrs/mtime for one materialized entry. Linux symlink
+/// modes are not settable (no lchmod) and are skipped; mtime goes last so no
+/// earlier write bumps it.
+fn apply_entry_metadata(
+    store: &ObjectStore,
+    path: &Path,
+    entry: &Entry,
+    is_symlink: bool,
+) -> io::Result<()> {
+    chown_verifying(path, entry.uid, entry.gid)?;
+    if !is_symlink {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(entry.mode & 0o7777))?;
+    }
+    let block = match entry.attrs {
+        Some(h) => read_attrs_block(store, &h).map_err(map_cas)?,
+        None => AttrsBlock {
+            xattrs: vec![],
+            device: None,
+            inode_id: None,
+        },
+    };
+    apply_xattrs_verifying(path, &block)?;
+    if let Some((sec, nsec)) = decode_entry_mtime(&block)? {
+        set_mtime_libc(path, sec, nsec)?;
+    }
+    Ok(())
+}
+
+/// Semantic validation of the full entry set, run before any host mutation:
+/// vpath safety, special files, never-materialized entries, object
+/// readability, file entries as ancestors, and on-disk symlinks on any
+/// target chain. Malicious/structural input can therefore never leave
+/// earlier writes behind; the write pass only fails on ordinary IO.
+fn precheck_materialize(
+    store: &ObjectStore,
+    root: &Path,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+) -> io::Result<()> {
+    let mut kinds: BTreeMap<Vec<u8>, EntryKind> = BTreeMap::new();
+    for (vpath, entry) in entries {
+        let comps = vpath_components(vpath)?;
+        match entry.kind {
+            EntryKind::Tree => {}
+            EntryKind::Blob | EntryKind::Symlink => {
+                if entry.hash.is_zero() {
+                    return Err(invalid(format!(
+                        "entry {} was never materialized (ZERO_HASH); \
+                         harvest it or write its content first",
+                        String::from_utf8_lossy(vpath)
+                    )));
+                }
+                store.read_blob(&entry.hash).map_err(map_cas)?;
+                read_inode_id(store, entry).map_err(map_cas)?;
+            }
+            EntryKind::Deleted => {
+                return Err(invalid(format!(
+                    "tombstone at {} cannot be materialized",
+                    String::from_utf8_lossy(vpath)
+                )));
+            }
+            EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+                return Err(invalid(format!(
+                    "special file ({:?}) at {} cannot round-trip a plain \
+                     directory workspace",
+                    entry.kind,
+                    String::from_utf8_lossy(vpath)
+                )));
+            }
+        }
+        // A file (blob/symlink) entry must never be an ancestor of another
+        // entry: the write pass would have to write THROUGH it. Byte order
+        // sorts parents before children, so the map already holds every
+        // recorded ancestor of this vpath.
+        let mut ancestor = b"/".to_vec();
+        for comp in &comps[..comps.len().saturating_sub(1)] {
+            if ancestor.len() > 1 {
+                ancestor.push(b'/');
+            }
+            ancestor.extend_from_slice(comp);
+            if let Some(kind) = kinds.get(&ancestor) {
+                if *kind != EntryKind::Tree {
+                    return Err(invalid(format!(
+                        "file entry {} is an ancestor of {}",
+                        String::from_utf8_lossy(&ancestor),
+                        String::from_utf8_lossy(vpath)
+                    )));
+                }
+            }
+        }
+        kinds.insert(vpath.clone(), entry.kind);
+    }
+
+    // Current disk structure: no target chain may run through a symlink
+    // that sits below the root right now. Non-dir intermediates are fine
+    // (the removal/write passes replace them); this check exists so a
+    // malicious or stale symlink can never become a write path.
+    for vpath in entries.keys() {
+        let comps = vpath_components(vpath)?;
+        let mut cur = root.to_path_buf();
+        for comp in &comps[..comps.len().saturating_sub(1)] {
+            cur.push(os_bytes(comp));
+            match std::fs::symlink_metadata(&cur) {
+                Ok(md) if md.is_symlink() => {
+                    return Err(invalid(format!(
+                        "symlink escape: {} is a symlink on the path to {}",
+                        cur.display(),
+                        String::from_utf8_lossy(vpath)
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sync the directory to `entries` (the merged live view): remove everything
+/// the tree does not name, then upsert every entry. The caller has already
+/// run [`precheck_materialize`] — this pass only fails on ordinary IO, and
+/// may leave partial state (not transactional).
+fn materialize_tree(
+    root: &Path,
+    store: &ObjectStore,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+) -> io::Result<()> {
+    let disk = scan_disk_paths(root)?;
+    let wanted: BTreeSet<&[u8]> = entries.keys().map(|p| p.as_slice()).collect();
+
+    // Stale files/symlinks first, then stale dirs deepest-first. A stale dir
+    // that still holds a wanted path (only reachable through an incoherent
+    // overlay) is left in place — the write pass needs it as a parent.
+    let mut stale_dirs = Vec::new();
+    for (vpath, path, is_dir) in &disk {
+        if wanted.contains(vpath.as_slice()) {
+            continue;
+        }
+        if *is_dir {
+            stale_dirs.push((vpath.clone(), path.clone()));
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    stale_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (vpath, path) in &stale_dirs {
+        let mut prefix = vpath.clone();
+        prefix.push(b'/');
+        let subtree_wanted = entries.keys().any(|k| k.starts_with(prefix.as_slice()));
+        if subtree_wanted {
+            continue;
+        }
+        std::fs::remove_dir(path)?;
+    }
+
+    // Entries sharing an inode id materialize as real hardlinks (first
+    // sighting carries the content), so the on-disk group survives a
+    // re-harvest.
+    let mut link_first: HashMap<Hash, PathBuf> = HashMap::new();
+    let mut dir_meta: Vec<(PathBuf, Entry)> = Vec::new();
+
+    for (vpath, entry) in entries {
+        let comps = vpath_components(vpath)?;
+        let host = resolve_host_path(root, &comps, true)?;
+        match entry.kind {
+            EntryKind::Tree => {
+                let need = match std::fs::symlink_metadata(&host) {
+                    Ok(md) => {
+                        if !md.is_dir() {
+                            remove_host(&host, &md)?;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(e),
+                };
+                if need {
+                    std::fs::create_dir(&host)?;
+                }
+                dir_meta.push((host, *entry));
+            }
+            EntryKind::Blob | EntryKind::Symlink => {
+                if entry.kind == EntryKind::Blob {
+                    let id = read_inode_id(store, entry).map_err(map_cas)?;
+                    if let Some(first) = id.and_then(|id| link_first.get(&id)) {
+                        clear_dest(&host)?;
+                        std::fs::hard_link(first, &host)?;
+                        apply_entry_metadata(store, &host, entry, false)?;
+                        continue;
+                    }
+                    let content = store.read_blob(&entry.hash).map_err(map_cas)?;
+                    prepare_file_dest(&host)?;
+                    std::fs::write(&host, &content)?;
+                    if let Some(id) = id {
+                        link_first.insert(id, host.clone());
+                    }
+                } else {
+                    let target = store.read_blob(&entry.hash).map_err(map_cas)?;
+                    clear_dest(&host)?;
+                    std::os::unix::fs::symlink(os_bytes(&target), &host)?;
+                }
+                apply_entry_metadata(store, &host, entry, entry.kind == EntryKind::Symlink)?;
+            }
+            // The pre-check rejects these before any mutation; this arm is
+            // belt-and-suspenders for direct callers of materialize_tree.
+            EntryKind::Deleted | EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+                return Err(invalid(format!(
+                    "entry of kind {:?} at {} cannot be materialized",
+                    entry.kind,
+                    String::from_utf8_lossy(vpath)
+                )));
+            }
+        }
+    }
+
+    // Dir metadata last, deepest-first: children writes would otherwise bump
+    // the dir mtime after a restrictive mode could block them outright.
+    for (host, entry) in dir_meta.iter().rev() {
+        apply_entry_metadata(store, host, entry, false)?;
+    }
+    Ok(())
+}
+
+/// Harvest-side walk: every entry lstat'd (symlinks never followed, so a
+/// directory symlink is recorded but never descended — the harvest cannot
+/// leave the root through it), specials rejected loudly.
+fn scan_directory(root: &Path) -> io::Result<Vec<Scanned>> {
+    let mut out = Vec::new();
+    let mut queue: VecDeque<(Vec<u8>, PathBuf)> = VecDeque::new();
+    queue.push_back((b"/".to_vec(), root.to_path_buf()));
+    while let Some((vpath, host)) = queue.pop_front() {
+        for entry in host.read_dir()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_b = name.as_bytes();
+            if name_b == RESERVED_COMPONENT {
+                continue;
+            }
+            let mut child_v = vpath.clone();
+            if vpath != b"/" {
+                child_v.push(b'/');
+            }
+            child_v.extend_from_slice(name_b);
+            let child_host = entry.path();
+            let st = std::fs::symlink_metadata(&child_host)?;
+            let type_bits = st.mode() & 0o170000;
+            let mut scanned = Scanned {
+                vpath: child_v,
+                kind: EntryKind::Tree,
+                mode: st.mode() & 0o177777,
+                uid: st.uid(),
+                gid: st.gid(),
+                dev: st.dev(),
+                ino: st.ino(),
+                nlink: st.nlink(),
+                xattrs: read_xattrs(&child_host)?,
+                mtime_sec: st.mtime(),
+                mtime_nsec: st.mtime_nsec() as u32,
+                content: Vec::new(),
+                stream_hash: ZERO_HASH,
+            };
+            match type_bits {
+                0o040000 => {
+                    queue.push_back((scanned.vpath.clone(), child_host));
+                }
+                0o100000 => {
+                    scanned.kind = EntryKind::Blob;
+                    scanned.content = std::fs::read(&child_host)?;
+                    scanned.stream_hash = blob_stream_hash(scanned.content.len(), &scanned.content);
+                }
+                0o120000 => {
+                    scanned.kind = EntryKind::Symlink;
+                    scanned.content = std::fs::read_link(&child_host)?
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec();
+                    scanned.stream_hash = blob_stream_hash(scanned.content.len(), &scanned.content);
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "host workspace harvest: unsupported special file at {} ({})",
+                        child_host.display(),
+                        match type_bits {
+                            0o020000 => "character device",
+                            0o060000 => "block device",
+                            0o010000 => "fifo",
+                            0o140000 => "socket",
+                            _ => "unknown type",
+                        }
+                    )));
+                }
+            }
+            out.push(scanned);
+        }
+    }
+    Ok(out)
+}
+
+/// Materialize-side walk: relative paths only (kind, host path), metadata
+/// dirs skipped, symlinks recorded without descending.
+fn scan_disk_paths(root: &Path) -> io::Result<Vec<(Vec<u8>, PathBuf, bool)>> {
+    let mut out = Vec::new();
+    let mut queue: VecDeque<(Vec<u8>, PathBuf)> = VecDeque::new();
+    queue.push_back((b"/".to_vec(), root.to_path_buf()));
+    while let Some((vpath, host)) = queue.pop_front() {
+        for entry in host.read_dir()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.as_bytes() == RESERVED_COMPONENT {
+                continue;
+            }
+            let mut child_v = vpath.clone();
+            if vpath != b"/" {
+                child_v.push(b'/');
+            }
+            child_v.extend_from_slice(name.as_bytes());
+            let child_host = entry.path();
+            let st = std::fs::symlink_metadata(&child_host)?;
+            let is_dir = st.is_dir();
+            if is_dir {
+                queue.push_back((child_v.clone(), child_host.clone()));
+            }
+            out.push((child_v, child_host, is_dir));
+        }
+    }
+    Ok(out)
+}
+
+fn blob_stream_hash(len: usize, content: &[u8]) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"blob");
+    hasher.update(&(len as u64).to_le_bytes());
+    hasher.update(content);
+    Hash(*hasher.finalize().as_bytes())
+}
+
+/// Build the tree entry for one scanned item, writing the store only when
+/// the merged view does not already carry exactly this content/metadata:
+/// content is hashed first (pure), attrs encoded (pure), and both objects
+/// are written only on a real change. mtime rides the reserved
+/// `agentvfs.mtime` record, so an mtime-only touch still merges.
+fn build_scanned_entry(
+    store: &ObjectStore,
+    item: &Scanned,
+    existing: Option<Entry>,
+) -> io::Result<Entry> {
+    let hash = match item.kind {
+        EntryKind::Tree => ZERO_HASH,
+        EntryKind::Blob | EntryKind::Symlink => {
+            if existing.is_some_and(|e| e.kind == item.kind && e.hash == item.stream_hash) {
+                item.stream_hash
+            } else {
+                store.write_blob(&item.content).map_err(map_cas)?
+            }
+        }
+        _ => {
+            return Err(invalid(format!(
+                "special file at {} cannot be harvested",
+                String::from_utf8_lossy(&item.vpath)
+            )));
+        }
+    };
+    let id = match item.kind {
+        EntryKind::Tree => derive_dir_inode_id(&item.vpath),
+        _ => derive_inode_id(&hash, &item.vpath),
+    };
+    let mut block = AttrsBlock {
+        xattrs: item.xattrs.clone(),
+        device: None,
+        inode_id: Some(id),
+    };
+    // A group marker recorded by an earlier harvest (partner outside this
+    // tree, or a member whose sibling was removed) must survive the merge.
+    if let Some(prev) = existing.and_then(|e| e.attrs) {
+        let prev = read_attrs_block(store, &prev).map_err(map_cas)?;
+        if attrs_shared(&prev) && !attrs_shared(&block) {
+            block.xattrs.push((XATTR_SHARED.to_vec(), vec![]));
+        }
+    }
+    set_attrs_mtime(&mut block, item.mtime_sec, item.mtime_nsec);
+    let encoded = encode_attrs_block(&block).map_err(map_cas)?;
+    let mut attrs_hash = object_hash(b"attrs", &encoded);
+    if existing.and_then(|e| e.attrs) != Some(attrs_hash) {
+        attrs_hash = store.write_attrs(&encoded).map_err(map_cas)?;
+    }
+    // A dir's stored hash is derived at serialize time (ZERO_HASH on the
+    // delta, the real subtree hash after a commit rebuild); when the dir
+    // metadata is unchanged the existing hash is carried so the candidate
+    // compares equal and the base entry stays untouched.
+    let hash = match item.kind {
+        EntryKind::Tree => match existing {
+            Some(e)
+                if e.kind == EntryKind::Tree
+                    && e.mode == item.mode
+                    && e.uid == item.uid
+                    && e.gid == item.gid
+                    && e.attrs == Some(attrs_hash) =>
+            {
+                e.hash
+            }
+            _ => hash,
+        },
+        _ => hash,
+    };
+    Ok(Entry {
+        kind: item.kind,
+        hash,
+        mode: item.mode,
+        uid: item.uid,
+        gid: item.gid,
+        attrs: Some(attrs_hash),
+    })
+}
+
+/// Raw libc xattr read (llistxattr + lgetxattr, never following symlinks).
+/// Reserved `agentvfs.*` names are internal markers and are filtered; an
+/// xattr that vanishes mid-read (ENODATA) is skipped.
+fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let cpath = cstring(path)?;
+    let list = sized_xattr_bytes(|buf, len| unsafe {
+        libc::llistxattr(cpath.as_ptr(), buf as *mut _, len)
+    })?;
+    let mut out = Vec::new();
+    for name in list.split(|&b| b == 0) {
+        if name.is_empty() || name.starts_with(RESERVED_XATTR_PREFIX) {
+            continue;
+        }
+        let cname =
+            CString::new(name).map_err(|e| invalid(format!("xattr name with NUL byte: {e}")))?;
+        let value = sized_xattr_bytes(|buf, len| unsafe {
+            libc::lgetxattr(cpath.as_ptr(), cname.as_ptr(), buf as *mut _, len)
+        })?;
+        out.push((name.to_vec(), value));
+    }
+    Ok(out)
+}
+
+/// Probe the size, read the bytes, retry on ERANGE when the inode's metadata
+/// grows between the two calls; ENODATA (xattr vanished) reads as empty.
+fn sized_xattr_bytes(f: impl Fn(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
+    for _ in 0..XATTR_RETRY_LIMIT {
+        let size = f(std::ptr::null_mut(), 0);
+        if size < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ERANGE) => continue,
+                Some(libc::ENODATA) => return Ok(Vec::new()),
+                _ => return Err(err),
+            }
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; size as usize];
+        let got = f(buf.as_mut_ptr(), size as usize);
+        if got < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ERANGE) => continue,
+                Some(libc::ENODATA) => return Ok(Vec::new()),
+                _ => return Err(err),
+            }
+        }
+        if got as usize > size as usize {
+            return Err(io::Error::other("xattr read outgrew its buffer"));
+        }
+        buf.truncate(got as usize);
+        return Ok(buf);
+    }
+    Err(io::Error::other("xattr size probe retry limit exhausted"))
+}

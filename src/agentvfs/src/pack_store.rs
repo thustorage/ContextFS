@@ -131,6 +131,11 @@ pub const DATA_IDX_FILE: &str = "data.idx";
 /// flock'd by sibling mem-side writers (the fanout serve legs' exit thints);
 /// an inert empty file otherwise.
 pub const APPEND_LOCK_FILE: &str = "mem-append.lock";
+/// The store root's single-writer flock file: `init_layout` takes
+/// LOCK_EX|LOCK_NB here before touching any store file, and the lock fd
+/// rides the AppendState until the writer drops. Read-only opens
+/// (`open_read_only`) never take it.
+pub const WRITER_LOCK_FILE: &str = "writer.lock";
 pub const PACK_VERSION: &[u8; 2] = b"2\n";
 /// Phase 20: "3\n" = pack layout whose records may use the seekable-
 /// compressed encoding (compress.rs c-tags). Old binaries refuse a "3\n"
@@ -185,6 +190,10 @@ struct HeadState {
 struct AppendState {
     data: std::fs::File,
     meta: std::fs::File,
+    /// The store root's single-writer flock (WRITER_LOCK_FILE), taken at
+    /// init_layout and held until the AppendState (and with it the writer)
+    /// drops. `None` for states installed without the writer role.
+    writer_lock: Option<std::fs::File>,
     data_len: u64,
     meta_len: u64,
 }
@@ -221,7 +230,9 @@ impl DecodeCache {
             return;
         }
         while self.map.len() >= self.cap {
-            let Some(victim) = self.order.pop_front() else { break };
+            let Some(victim) = self.order.pop_front() else {
+                break;
+            };
             self.map.remove(&victim);
         }
         self.order.push_back(h);
@@ -325,10 +336,22 @@ pub struct PackMode {
 /// binaries refuse a prefix-compacted store (fail closed).
 fn version_mode(content: &[u8]) -> Option<PackMode> {
     match content {
-        b"2\n" | b"6\n" => Some(PackMode { compress: false, identity_v4: false }),
-        b"3\n" | b"7\n" => Some(PackMode { compress: true, identity_v4: false }),
-        b"4\n" | b"8\n" => Some(PackMode { compress: false, identity_v4: true }),
-        b"5\n" | b"9\n" => Some(PackMode { compress: true, identity_v4: true }),
+        b"2\n" | b"6\n" => Some(PackMode {
+            compress: false,
+            identity_v4: false,
+        }),
+        b"3\n" | b"7\n" => Some(PackMode {
+            compress: true,
+            identity_v4: false,
+        }),
+        b"4\n" | b"8\n" => Some(PackMode {
+            compress: false,
+            identity_v4: true,
+        }),
+        b"5\n" | b"9\n" => Some(PackMode {
+            compress: true,
+            identity_v4: true,
+        }),
         _ => None,
     }
 }
@@ -361,7 +384,10 @@ fn compacted_version(content: &[u8]) -> Option<&'static [u8; 2]> {
 /// write_all over an IoSlice list, absorbing the short writes
 /// write_vectored is allowed to return. (std's write_all_vectored is
 /// unstable on this toolchain, hence the local loop.)
-fn write_all_vectored(f: &mut std::fs::File, mut iov: &mut [std::io::IoSlice<'_>]) -> std::io::Result<()> {
+fn write_all_vectored(
+    f: &mut std::fs::File,
+    mut iov: &mut [std::io::IoSlice<'_>],
+) -> std::io::Result<()> {
     while !iov.is_empty() {
         match f.write_vectored(iov) {
             Ok(0) => {
@@ -501,7 +527,8 @@ pub(crate) fn create_store_pin(
 /// p112: scan a store's pins dir → (protected roots, live-pin count). A
 /// flock-held pin means a live child — the GC refuses to run. A stale pin
 /// (unlocked) contributes its recorded roots and GC proceeds.
-pub(crate) fn collect_store_pins(root: &Path) -> Result<(Vec<Hash>, usize)> {    let dir = root.join(PINS_DIR);
+pub(crate) fn collect_store_pins(root: &Path) -> Result<(Vec<Hash>, usize)> {
+    let dir = root.join(PINS_DIR);
     let mut roots = Vec::new();
     let mut live = 0usize;
     let entries = match std::fs::read_dir(&dir) {
@@ -543,7 +570,9 @@ pub(crate) fn collect_store_pins(root: &Path) -> Result<(Vec<Hash>, usize)> {   
 
 pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     if tag.len() > u8::MAX as usize {
-        return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
+        return Err(CasError::InvalidInput(
+            "object tag exceeds u8 length".into(),
+        ));
     }
     let payload_len = 1 + tag.len() + body.len();
     if payload_len > u32::MAX as usize {
@@ -562,7 +591,9 @@ pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
 /// so all framing sites produce identical bytes by construction.
 pub(crate) fn frame_data_record_into(tag: &[u8], body: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if tag.len() > u8::MAX as usize {
-        return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
+        return Err(CasError::InvalidInput(
+            "object tag exceeds u8 length".into(),
+        ));
     }
     let payload_len = 1 + tag.len() + body.len();
     if payload_len > u32::MAX as usize {
@@ -665,67 +696,68 @@ fn parse_meta_envelope(
     if h.finalize().as_bytes()[..8] != cksum[..] {
         return Ok(None);
     }
-    let rec = match kind {
-        k if k == META_KIND_INDEX || k == META_KIND_INDEX_MEM => {
-            if payload.len() != INDEX_PAYLOAD_LEN {
-                return Ok(None);
-            }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&payload[..32]);
-            let offset = u64::from_le_bytes(payload[32..40].try_into().map_err(|_| {
-                CasError::Corrupt("meta index record: offset field".into())
-            })?);
-            let record_len = u64::from_le_bytes(payload[40..48].try_into().map_err(|_| {
-                CasError::Corrupt("meta index record: record_len field".into())
-            })?);
-            if k == META_KIND_INDEX_MEM {
-                MetaRecord::IndexMem {
-                    hash: Hash(hash),
-                    offset,
-                    record_len,
+    let rec =
+        match kind {
+            k if k == META_KIND_INDEX || k == META_KIND_INDEX_MEM => {
+                if payload.len() != INDEX_PAYLOAD_LEN {
+                    return Ok(None);
                 }
-            } else {
-                MetaRecord::Index {
-                    hash: Hash(hash),
-                    offset,
-                    record_len,
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&payload[..32]);
+                let offset =
+                    u64::from_le_bytes(payload[32..40].try_into().map_err(|_| {
+                        CasError::Corrupt("meta index record: offset field".into())
+                    })?);
+                let record_len = u64::from_le_bytes(payload[40..48].try_into().map_err(|_| {
+                    CasError::Corrupt("meta index record: record_len field".into())
+                })?);
+                if k == META_KIND_INDEX_MEM {
+                    MetaRecord::IndexMem {
+                        hash: Hash(hash),
+                        offset,
+                        record_len,
+                    }
+                } else {
+                    MetaRecord::Index {
+                        hash: Hash(hash),
+                        offset,
+                        record_len,
+                    }
                 }
             }
-        }
-        _ => {
-            // Head: name_len u16 ‖ name ‖ root(32) ‖ seqno(8) ‖ dso(8).
-            if payload.len() < 2 + 32 + 8 + 8 {
-                return Ok(None);
+            _ => {
+                // Head: name_len u16 ‖ name ‖ root(32) ‖ seqno(8) ‖ dso(8).
+                if payload.len() < 2 + 32 + 8 + 8 {
+                    return Ok(None);
+                }
+                let name_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+                if payload.len() != 2 + name_len + 32 + 8 + 8 {
+                    return Ok(None);
+                }
+                let name = match std::str::from_utf8(&payload[2..2 + name_len]) {
+                    Ok(n) => n.to_string(),
+                    Err(_) => return Ok(None),
+                };
+                let base = 2 + name_len;
+                let mut root = [0u8; 32];
+                root.copy_from_slice(&payload[base..base + 32]);
+                let seqno = u64::from_le_bytes(
+                    payload[base + 32..base + 40]
+                        .try_into()
+                        .map_err(|_| CasError::Corrupt("meta head record: seqno field".into()))?,
+                );
+                let data_sync_offset =
+                    u64::from_le_bytes(payload[base + 40..base + 48].try_into().map_err(|_| {
+                        CasError::Corrupt("meta head record: data_sync_offset".into())
+                    })?);
+                MetaRecord::Head {
+                    name,
+                    root: Hash(root),
+                    seqno,
+                    data_sync_offset,
+                }
             }
-            let name_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-            if payload.len() != 2 + name_len + 32 + 8 + 8 {
-                return Ok(None);
-            }
-            let name = match std::str::from_utf8(&payload[2..2 + name_len]) {
-                Ok(n) => n.to_string(),
-                Err(_) => return Ok(None),
-            };
-            let base = 2 + name_len;
-            let mut root = [0u8; 32];
-            root.copy_from_slice(&payload[base..base + 32]);
-            let seqno = u64::from_le_bytes(
-                payload[base + 32..base + 40]
-                    .try_into()
-                    .map_err(|_| CasError::Corrupt("meta head record: seqno field".into()))?,
-            );
-            let data_sync_offset = u64::from_le_bytes(
-                payload[base + 40..base + 48]
-                    .try_into()
-                    .map_err(|_| CasError::Corrupt("meta head record: data_sync_offset".into()))?,
-            );
-            MetaRecord::Head {
-                name,
-                root: Hash(root),
-                seqno,
-                data_sync_offset,
-            }
-        }
-    };
+        };
     Ok(Some((rec, total)))
 }
 
@@ -792,7 +824,11 @@ struct TrustedBase {
 
 /// Open-path recovery (spec: Recovery). Both files' magics are already
 /// validated by the caller. Truncates both files to the consistent prefix.
-fn recover(data: &std::fs::File, meta: &std::fs::File, base: Option<TrustedBase>) -> Result<RecoveredState> {
+fn recover(
+    data: &std::fs::File,
+    meta: &std::fs::File,
+    base: Option<TrustedBase>,
+) -> Result<RecoveredState> {
     let recovered = scan_consistent_prefix_from(data, meta, base)?;
     // Truncate crash garbage. The removed bytes were never fsynced, so no
     // fsync is owed here; the next checkpoint covers the kept prefix.
@@ -981,7 +1017,9 @@ fn encode_heads_snap(
     b.extend_from_slice(&(heads.len() as u32).to_le_bytes());
     for (name, h) in heads {
         if name.len() > u16::MAX as usize {
-            return Err(CasError::InvalidInput("index.snap: head name too long".into()));
+            return Err(CasError::InvalidInput(
+                "index.snap: head name too long".into(),
+            ));
         }
         b.extend_from_slice(&(name.len() as u16).to_le_bytes());
         b.extend_from_slice(name.as_bytes());
@@ -1096,17 +1134,22 @@ fn load_index_snap(root: &Path, data: &std::fs::File, meta: &std::fs::File) -> O
         if Hash(root) == ZERO_HASH {
             continue;
         }
-        heads.insert(name, HeadState {
-            root: Hash(root),
-            seqno,
-        });
+        heads.insert(
+            name,
+            HeadState {
+                root: Hash(root),
+                seqno,
+            },
+        );
     }
     let index_count = c.u32()?;
     let index = c.index_entries(index_count)?;
     if !c.done() {
         return None;
     }
-    if snap_dev_ino(data).ok()? != (data_dev, data_ino) || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino) {
+    if snap_dev_ino(data).ok()? != (data_dev, data_ino)
+        || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino)
+    {
         return None;
     }
     if data.metadata().ok()?.len() < data_len || meta.metadata().ok()?.len() < meta_len {
@@ -1174,17 +1217,22 @@ fn load_snap_heads(
         if Hash(root) == ZERO_HASH {
             continue;
         }
-        heads.insert(name, HeadState {
-            root: Hash(root),
-            seqno,
-        });
+        heads.insert(
+            name,
+            HeadState {
+                root: Hash(root),
+                seqno,
+            },
+        );
     }
     // v2 ends here (trailing bytes reject); v1's inline index is skipped —
     // the ladder supplies the index from data.idx or the v1 full reader.
     if version == SNAP_VERSION_V2 && !c.done() {
         return None;
     }
-    if snap_dev_ino(data).ok()? != (data_dev, data_ino) || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino) {
+    if snap_dev_ino(data).ok()? != (data_dev, data_ino)
+        || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino)
+    {
         return None;
     }
     if version == SNAP_VERSION
@@ -1333,7 +1381,9 @@ fn read_object_from(
 ) -> Result<Vec<u8>> {
     let hex = hash_to_hex(hash);
     if entry.record_len < DATA_RECORD_OVERHEAD + 1 {
-        return Err(CasError::Corrupt(format!("read object {hex}: short record")));
+        return Err(CasError::Corrupt(format!(
+            "read object {hex}: short record"
+        )));
     }
     let payload_len = entry.record_len - DATA_RECORD_OVERHEAD;
     let mut payload = vec![0u8; payload_len as usize];
@@ -1387,15 +1437,43 @@ impl PackStore {
 
     /// Create (or validate) the pack layout and run open-path recovery.
     /// Idempotent: a second call on an initialized store is a no-op, matching
-    /// the directory backend's re-init behavior.
+    /// the directory backend's re-init behavior. Before creating or modifying
+    /// any store file (version, data.pack, meta.log) and before the recover
+    /// truncate, takes the store's single-writer flock — LOCK_EX|LOCK_NB on
+    /// the root's WRITER_LOCK_FILE — so a second live writer on the same root
+    /// fails immediately (never blocks, never truncates the first's
+    /// appends). The lock fd is installed with the AppendState, so it is held
+    /// until this writer drops; every failure path releases it on the way
+    /// out. Read-only opens (`open_read_only`) never take it.
     pub(crate) fn init_layout(&self) -> Result<()> {
-        {
-            let ap = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
-            if ap.is_some() {
-                return Ok(());
-            }
+        // Held across the whole init: the is_some check and the install below
+        // are one critical section, so concurrent inits on the SAME instance
+        // serialize (the second sees the install and returns Ok) instead of
+        // racing to a flock their own open-file descriptions would deny.
+        let mut ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
+        if ap_lk.is_some() {
+            return Ok(());
         }
         std::fs::create_dir_all(&self.root)?;
+        // Writer exclusion first — before version, data.pack, meta.log, and
+        // the recover-truncate below. The lock file's content is never
+        // meaningful; a conflict surfaces here as InvalidInput, nothing has
+        // been touched yet.
+        let writer_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(WRITER_LOCK_FILE))?;
+        writer_lock.try_lock().map_err(|_| {
+            CasError::InvalidInput(format!(
+                "store root '{}' already has a live writer (writer.lock is held)",
+                self.root.display()
+            ))
+        })?;
         // version file: "2\n" = pack layout. A store root is exactly one
         // layout; a version file naming the directory layout is an error.
         let ver = self.root.join("version");
@@ -1462,11 +1540,19 @@ impl PackStore {
         // migrations complete at the first due write_ref).
         if base_extents != Some((recovered.data_len, recovered.meta_len)) {
             let _ = persist_heads_snap(&self.root, recovered.d0, &recovered.heads);
-            if pack_idx_merge_due(recovered.index.total_len(), idx_meta_end, recovered.meta_len)
-                && recovered
-                    .index
-                    .merge(&self.root, IdxKind::Data, recovered.data_len, recovered.meta_len)
-                    .unwrap_or(false)
+            if pack_idx_merge_due(
+                recovered.index.total_len(),
+                idx_meta_end,
+                recovered.meta_len,
+            ) && recovered
+                .index
+                .merge(
+                    &self.root,
+                    IdxKind::Data,
+                    recovered.data_len,
+                    recovered.meta_len,
+                )
+                .unwrap_or(false)
             {
                 idx_meta_end = recovered.meta_len;
             }
@@ -1475,17 +1561,20 @@ impl PackStore {
             .read(true)
             .open(self.root.join(DATA_PACK_FILE))?;
         {
-            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            let mut wr = self
+                .read
+                .write()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             wr.index = recovered.index;
             wr.heads = recovered.heads;
             wr.data = Some(data_read);
         }
         self.idx_meta_end
             .store(idx_meta_end, std::sync::atomic::Ordering::Relaxed);
-        let mut ap = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
-        *ap = Some(AppendState {
+        *ap_lk = Some(AppendState {
             data,
             meta,
+            writer_lock: Some(writer_lock),
             data_len: recovered.data_len,
             meta_len: recovered.meta_len,
         });
@@ -1546,7 +1635,10 @@ impl PackStore {
                 open_t0.elapsed().as_secs_f64() * 1e3,
             );
         }
-        let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+        let mut wr = self
+            .read
+            .write()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         wr.index = recovered.index;
         wr.heads = recovered.heads;
         wr.data = Some(data);
@@ -1587,7 +1679,10 @@ impl PackStore {
                 Ok(f)
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let f = std::fs::OpenOptions::new().read(true).append(true).open(&path)?;
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(&path)?;
                 let mut buf = [0u8; MAGIC_LEN as usize];
                 match f.read_exact_at(&mut buf, 0) {
                     Ok(()) if &buf == magic => Ok(f),
@@ -1612,7 +1707,10 @@ impl PackStore {
     ) -> Result<()> {
         // Dedup hit: the adoption-equivalent — no append, no pending entry.
         {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             if rd.index.contains(hash) {
                 return Ok(());
             }
@@ -1630,7 +1728,10 @@ impl PackStore {
             encode_data_record(tag, body)?
         };
         let record_len = record.len() as u64;
-        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let mut ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
         let offset = ap.data_len;
         let index_record = encode_index_record(hash, offset, record_len);
@@ -1649,14 +1750,20 @@ impl PackStore {
         }
         ap.meta_len += index_record.len() as u64;
         drop(ap_lk);
-        let wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+        let wr = self
+            .read
+            .write()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         wr.index.insert(*hash, IndexEntry { offset, record_len })?;
         pending.insert(*hash);
         Ok(())
     }
 
     pub(crate) fn read_object(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
             Some(e) => e,
             None => {
@@ -1680,7 +1787,10 @@ impl PackStore {
     /// ranged reads map across chunk records (`pread_chunk`).
     pub(crate) fn open_blob(&self, hash: &Hash) -> Result<BlobHandle> {
         let hex = hash_to_hex(hash);
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
             Some(e) => e,
             None => {
@@ -1703,10 +1813,11 @@ impl PackStore {
                 if plain.len() < 8 {
                     return Err(CasError::Corrupt("open cblob view: short body".into()));
                 }
-                let payload_size =
-                    u64::from_le_bytes(plain[..8].try_into().map_err(|_| {
-                        CasError::Corrupt("open cblob view: length field".into())
-                    })?);
+                let payload_size = u64::from_le_bytes(
+                    plain[..8]
+                        .try_into()
+                        .map_err(|_| CasError::Corrupt("open cblob view: length field".into()))?,
+                );
                 if payload_size != plain.len() as u64 - 8 {
                     return Err(CasError::Corrupt(
                         "open cblob view: encoded size does not match object".into(),
@@ -1762,26 +1873,23 @@ impl PackStore {
                 // manifest body = le64(total_len) ‖ count u32 ‖ count × 32B.
                 let body_len = payload_len - 1 - tag.len() as u64;
                 if body_len < 12 {
-                    return Err(CasError::Corrupt(
-                        "open blob view: short manifest".into(),
-                    ));
+                    return Err(CasError::Corrupt("open blob view: short manifest".into()));
                 }
                 let mut mb = vec![0u8; body_len as usize];
-                file.read_exact_at(&mut mb, body_offset)
-                    .map_err(|e| CasError::Corrupt(format!("open blob view: short manifest: {e}")))?;
-                let total_len = u64::from_le_bytes(
-                    mb[..8]
-                        .try_into()
-                        .map_err(|_| CasError::Corrupt("open blob view: manifest length".into()))?,
-                );
+                file.read_exact_at(&mut mb, body_offset).map_err(|e| {
+                    CasError::Corrupt(format!("open blob view: short manifest: {e}"))
+                })?;
+                let total_len =
+                    u64::from_le_bytes(mb[..8].try_into().map_err(|_| {
+                        CasError::Corrupt("open blob view: manifest length".into())
+                    })?);
                 let count = u32::from_le_bytes(
                     mb[8..12]
                         .try_into()
                         .map_err(|_| CasError::Corrupt("open blob view: manifest count".into()))?,
                 ) as u64;
-                let expected = manifest_chunk_count(total_len).map_err(|_| {
-                    CasError::Corrupt("open blob view: manifest length".into())
-                })?;
+                let expected = manifest_chunk_count(total_len)
+                    .map_err(|_| CasError::Corrupt("open blob view: manifest length".into()))?;
                 if count != expected || body_len != 12 + count * 32 {
                     return Err(CasError::Corrupt(
                         "open blob view: encoded size does not match manifest".into(),
@@ -1808,9 +1916,7 @@ impl PackStore {
                     decoded: None,
                 })
             }
-            _ => Err(CasError::Corrupt(
-                "open blob view: invalid type tag".into(),
-            )),
+            _ => Err(CasError::Corrupt("open blob view: invalid type tag".into())),
         }
     }
 
@@ -1819,7 +1925,10 @@ impl PackStore {
     /// length is `Corrupt` (exact-read semantics).
     pub(crate) fn pread_chunk(&self, hash: &Hash, offset: u64, buf: &mut [u8]) -> Result<u64> {
         let hex = hash_to_hex(hash);
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
             Some(e) => e,
             None => {
@@ -1835,7 +1944,10 @@ impl PackStore {
             // and the returned length excludes the prefix — the plain
             // path's contract.
             let body = {
-                let mut cache = self.decode_cache.lock().map_err(|_| lock_poisoned("decode cache"))?;
+                let mut cache = self
+                    .decode_cache
+                    .lock()
+                    .map_err(|_| lock_poisoned("decode cache"))?;
                 match cache.get(hash) {
                     Some(b) => b,
                     None => {
@@ -1899,7 +2011,10 @@ impl PackStore {
     /// The record's type tag (diagnostics: store_dump's orphan-chunk count).
     pub(crate) fn object_tag(&self, hash: &Hash) -> Result<Vec<u8>> {
         let hex = hash_to_hex(hash);
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         let entry = match rd.index.get(hash) {
             Some(e) => e,
             None => {
@@ -1930,7 +2045,10 @@ impl PackStore {
 
     /// Iterate every object in the store in append order.
     pub(crate) fn for_each_object(&self, f: &mut dyn FnMut(&Hash)) -> Result<()> {
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         let mut entries = rd.index.entries();
         entries.sort_by_key(|(_, e)| e.offset);
         for (h, _) in &entries {
@@ -1942,8 +2060,15 @@ impl PackStore {
     /// Checkpoint (spec: the fsync ordering rule). Subset semantics
     /// preserved, whole-file cost: data.pack before meta.log, never the
     /// reverse; then erase exactly `hashes` from the pending set.
-    pub(crate) fn fsync_pending(&self, hashes: &[Hash], pending: &mut BTreeSet<Hash>) -> Result<()> {
-        let ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+    pub(crate) fn fsync_pending(
+        &self,
+        hashes: &[Hash],
+        pending: &mut BTreeSet<Hash>,
+    ) -> Result<()> {
+        let ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_ref().ok_or_else(not_initialized)?;
         ap.data.sync_data().map_err(|e| {
             CasError::Io(std::io::Error::new(
@@ -1965,19 +2090,30 @@ impl PackStore {
     }
 
     pub(crate) fn read_ref(&self, name: &str) -> Result<Option<Hash>> {
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         Ok(rd.heads.get(name).map(|h| h.root))
     }
 
     pub(crate) fn list_refs(&self) -> Result<Vec<(String, Hash)>> {
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         Ok(rd.heads.iter().map(|(n, h)| (n.clone(), h.root)).collect())
     }
 
     /// Append a Head record and fsync meta.log — a branch head is durable
     /// when this returns Ok, which is what makes rollback and fork O(1) and
     /// safe. Caller holds the pending mutex; the name is already validated.
-    pub(crate) fn write_ref(&self, name: &str, root: &Hash, pending: &BTreeSet<Hash>) -> Result<()> {
+    pub(crate) fn write_ref(
+        &self,
+        name: &str,
+        root: &Hash,
+        pending: &BTreeSet<Hash>,
+    ) -> Result<()> {
         self.update_ref(name, root, pending, None).map(|_| ())
     }
 
@@ -2004,7 +2140,10 @@ impl PackStore {
         pending: &BTreeSet<Hash>,
         expected: Option<Option<Hash>>,
     ) -> Result<bool> {
-        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let mut ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
         if let Some(expected) = expected {
             let current = self
@@ -2030,7 +2169,10 @@ impl PackStore {
         }
         let data_sync_offset = ap.data_len;
         let seqno = {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             rd.heads.get(name).map(|h| h.seqno).unwrap_or(0) + 1
         };
         let record = encode_head_record(name, root, seqno, data_sync_offset);
@@ -2057,8 +2199,12 @@ impl PackStore {
         ap.meta_len = meta_len;
         drop(ap_lk);
         let heads = {
-            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
-            wr.heads.insert(name.to_string(), HeadState { root: *root, seqno });
+            let mut wr = self
+                .read
+                .write()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.heads
+                .insert(name.to_string(), HeadState { root: *root, seqno });
             wr.heads.clone()
         };
         // The heads cache's persist point: the fsynced prefix just advanced
@@ -2072,11 +2218,7 @@ impl PackStore {
         // that skip it leave the on-disk table stale BY DESIGN; its
         // recorded watermarks bound the next open's tail replay.
         let idx_meta_end = self.idx_meta_end.load(std::sync::atomic::Ordering::Relaxed);
-        let total_len = self
-            .read
-            .read()
-            .map(|rd| rd.index.total_len())
-            .unwrap_or(0);
+        let total_len = self.read.read().map(|rd| rd.index.total_len()).unwrap_or(0);
         if pack_idx_merge_due(total_len, idx_meta_end, meta_len) {
             let merged = self
                 .read
@@ -2101,10 +2243,16 @@ impl PackStore {
     /// (torn record truncated away) or to the deletion (complete record) —
     /// never a third state. Returns true when the ref existed.
     pub(crate) fn delete_ref(&self, name: &str, pending: &BTreeSet<Hash>) -> Result<bool> {
-        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let mut ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
         {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             if !rd.heads.contains_key(name) {
                 return Ok(false);
             }
@@ -2121,7 +2269,10 @@ impl PackStore {
         }
         let data_sync_offset = ap.data_len;
         let seqno = {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             rd.heads.get(name).map(|h| h.seqno).unwrap_or(0) + 1
         };
         let record = encode_head_record(name, &ZERO_HASH, seqno, data_sync_offset);
@@ -2141,7 +2292,10 @@ impl PackStore {
         ap.meta_len = meta_len;
         drop(ap_lk);
         let heads = {
-            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            let mut wr = self
+                .read
+                .write()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             wr.heads.remove(name);
             wr.heads.clone()
         };
@@ -2169,14 +2323,16 @@ impl PackStore {
     /// p112: a dup of this store's data.pack read fd (the layered child
     /// GC's parent read-through; same try_clone shape as compact's own).
     pub(crate) fn read_fd_dup(&self) -> Result<std::fs::File> {
-        let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+        let rd = self
+            .read
+            .read()
+            .map_err(|_| lock_poisoned("pack read-state"))?;
         rd.data
             .as_ref()
             .ok_or_else(not_initialized)?
             .try_clone()
             .map_err(CasError::Io)
     }
-
 
     /// Mark-and-copy compaction (spec: GC = compaction). Offline and
     /// quiesced: caller holds the pending mutex and the pending set must be
@@ -2216,19 +2372,24 @@ impl PackStore {
                 "compact requires an empty pending set (checkpoint first)".into(),
             ));
         }
-        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let mut ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
 
         // Snapshot the read state (index + heads + a dup of the read fd).
         let (index_snap, heads_snap, read_fd) = {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
-            let fd = rd
-                .data
-                .as_ref()
-                .ok_or_else(not_initialized)?
-                .try_clone()?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
+            let fd = rd.data.as_ref().ok_or_else(not_initialized)?.try_clone()?;
             (
-                rd.index.entries().into_iter().collect::<HashMap<Hash, IndexEntry>>(),
+                rd.index
+                    .entries()
+                    .into_iter()
+                    .collect::<HashMap<Hash, IndexEntry>>(),
                 rd.heads.clone(),
                 fd,
             )
@@ -2368,9 +2529,11 @@ impl PackStore {
                         hash_to_hex(&h)
                     )));
                 }
-                let count = u32::from_le_bytes(body[8..12].try_into().map_err(|_| {
-                    CasError::Corrupt("mark: manifest count field".into())
-                })?) as usize;
+                let count = u32::from_le_bytes(
+                    body[8..12]
+                        .try_into()
+                        .map_err(|_| CasError::Corrupt("mark: manifest count field".into()))?,
+                ) as usize;
                 if body.len() != 12 + count * 32 {
                     return Err(CasError::Corrupt(format!(
                         "mark: corrupt manifest: {}",
@@ -2681,9 +2844,14 @@ impl PackStore {
         let data_read = std::fs::OpenOptions::new()
             .read(true)
             .open(self.root.join(DATA_PACK_FILE))?;
-        let snap_d0 = if heads_snap.is_empty() { MAGIC_LEN } else { data_len };
+        let snap_d0 = if heads_snap.is_empty() {
+            MAGIC_LEN
+        } else {
+            data_len
+        };
         let _ = persist_heads_snap(&self.root, snap_d0, &heads_snap);
-        let mut new_sorted: Vec<(Hash, IndexEntry)> = new_index.iter().map(|(h, e)| (*h, *e)).collect();
+        let mut new_sorted: Vec<(Hash, IndexEntry)> =
+            new_index.iter().map(|(h, e)| (*h, *e)).collect();
         new_sorted.sort_unstable_by_key(|(h, _)| *h);
         let write_fresh_table = || -> Option<PackIdx> {
             let (a_dev, a_ino) = snap_dev_ino_path(&self.root, DATA_PACK_FILE).ok()?;
@@ -2747,7 +2915,10 @@ impl PackStore {
             let _ = write_fresh_mem_table();
         }
         {
-            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            let mut wr = self
+                .read
+                .write()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             wr.index = new_tiered;
             wr.heads = heads_snap;
             wr.data = Some(data_read);
@@ -2757,6 +2928,7 @@ impl PackStore {
         *ap = AppendState {
             data: data_append,
             meta: meta_append,
+            writer_lock: ap.writer_lock.take(),
             data_len,
             meta_len,
         };
@@ -2797,7 +2969,10 @@ impl PackStore {
                 "compact_meta requires an empty pending set (checkpoint first)".into(),
             ));
         }
-        let mut ap_lk = self.append.lock().map_err(|_| lock_poisoned("pack append"))?;
+        let mut ap_lk = self
+            .append
+            .lock()
+            .map_err(|_| lock_poisoned("pack append"))?;
         let ap = ap_lk.as_mut().ok_or_else(not_initialized)?;
 
         // Both tables must be present and adoptable (identity + watermarks
@@ -2854,7 +3029,10 @@ impl PackStore {
         // fully checkpointed, so its full extent is a true
         // data_sync_offset for every carried head.
         let heads = {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             rd.heads.clone()
         };
         let data_len = ap.data_len;
@@ -2919,7 +3097,11 @@ impl PackStore {
         // still names the old file, so persist_heads_snap's path-stat is
         // hand-rolled here with the identity explicit; it lands BEFORE
         // the rename, with the dir fsync persist_snap_file omits.
-        let snap_d0 = if heads.is_empty() { MAGIC_LEN } else { data_len };
+        let snap_d0 = if heads.is_empty() {
+            MAGIC_LEN
+        } else {
+            data_len
+        };
         let (data_dev, data_ino) = snap_dev_ino_path(&self.root, DATA_PACK_FILE)?;
         let snap = encode_heads_snap(data_dev, data_ino, b_dev, b_ino, snap_d0, &heads)?;
         persist_snap_file(&self.root, INDEX_SNAP_FILE, &snap)?;
@@ -2949,7 +3131,10 @@ impl PackStore {
         let meta_len = meta_append.metadata().map_err(CasError::Io)?.len();
         let data_b_len = rebase(data_idx.b_len);
         let (delta, all_entries) = {
-            let rd = self.read.read().map_err(|_| lock_poisoned("pack read-state"))?;
+            let rd = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             (rd.index.delta_snapshot(), rd.index.entries())
         };
         let new_tiered = match load_pack_idx(&self.root, IdxKind::Data, &ap.data, &meta_append) {
@@ -2960,7 +3145,10 @@ impl PackStore {
             None => TieredIndex::new(PackIdx::empty(), all_entries.into_iter().collect()),
         };
         {
-            let mut wr = self.read.write().map_err(|_| lock_poisoned("pack read-state"))?;
+            let mut wr = self
+                .read
+                .write()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
             wr.index = new_tiered;
         }
         self.idx_meta_end
@@ -3014,7 +3202,10 @@ fn open_pack_append(root: &Path, name: &str, magic: &[u8; 8]) -> Result<std::fs:
             Ok(f)
         }
         Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let f = std::fs::OpenOptions::new().read(true).append(true).open(&path)?;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)?;
             let mut buf = [0u8; MAGIC_LEN as usize];
             match f.read_exact_at(&mut buf, 0) {
                 Ok(()) if &buf == magic => Ok(f),
@@ -3056,7 +3247,9 @@ fn load_mem_snap(
     if !c.done() {
         return None;
     }
-    if snap_dev_ino(mem).ok()? != (mem_dev, mem_ino) || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino) {
+    if snap_dev_ino(mem).ok()? != (mem_dev, mem_ino)
+        || snap_dev_ino(meta).ok()? != (meta_dev, meta_ino)
+    {
         return None;
     }
     if mem.metadata().ok()?.len() < mem_len || meta.metadata().ok()?.len() < meta_end {
@@ -3207,12 +3400,17 @@ impl PackIdx {
         }
         let map = self.map.as_ref()?;
         let at = PACK_IDX_HASHES_OFF + 32 * i as usize;
-        Some(Hash(map.bytes()[at..at + 32].try_into().expect("hash slot")))
+        Some(Hash(
+            map.bytes()[at..at + 32].try_into().expect("hash slot"),
+        ))
     }
 
     /// The i-th (offset, record-len) pair of the parallel arrays.
     fn entry_at(&self, i: u32) -> IndexEntry {
-        let map = self.map.as_ref().expect("entry_at: i < count implies a table");
+        let map = self
+            .map
+            .as_ref()
+            .expect("entry_at: i < count implies a table");
         let b = map.bytes();
         let n = self.count as usize;
         let i = i as usize;
@@ -3229,7 +3427,11 @@ impl PackIdx {
     fn probe(&self, hash: &Hash) -> Option<IndexEntry> {
         self.map.as_ref()?;
         let bucket = hash.0[0] as usize;
-        let mut lo = if bucket == 0 { 0 } else { self.fanout[bucket - 1] };
+        let mut lo = if bucket == 0 {
+            0
+        } else {
+            self.fanout[bucket - 1]
+        };
         let mut hi = self.fanout[bucket];
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -3264,12 +3466,15 @@ fn read_pack_idx(f: &std::fs::File, kind: IdxKind) -> Option<PackIdx> {
     if u32::from_le_bytes(hdr[8..12].try_into().ok()?) != PACK_IDX_VERSION {
         return None;
     }
-    let u64_at = |off: usize| -> Option<u64> { Some(u64::from_le_bytes(hdr[off..off + 8].try_into().ok()?)) };
+    let u64_at = |off: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(hdr[off..off + 8].try_into().ok()?))
+    };
     let (a_dev, a_ino) = (u64_at(12)?, u64_at(20)?);
     let (b_dev, b_ino) = (u64_at(28)?, u64_at(36)?);
     let (a_len, b_len) = (u64_at(44)?, u64_at(52)?);
     let mut fanout_b = [0u8; PACK_IDX_FANOUT_LEN];
-    f.read_exact_at(&mut fanout_b, PACK_IDX_HEADER_LEN as u64).ok()?;
+    f.read_exact_at(&mut fanout_b, PACK_IDX_HEADER_LEN as u64)
+        .ok()?;
     let mut fanout = [0u32; 256];
     for (i, b) in fanout_b.chunks_exact(4).enumerate() {
         fanout[i] = u32::from_le_bytes(b.try_into().ok()?);
@@ -3316,7 +3521,12 @@ fn read_pack_idx(f: &std::fs::File, kind: IdxKind) -> Option<PackIdx> {
 /// pack files (dev+ino — a compact rename swap invalidates it), and both
 /// files still reach its watermarks (a recover-truncate below them
 /// invalidates it) — the same adoption rule the pre-p66 snap had.
-fn load_pack_idx(root: &Path, kind: IdxKind, fa: &std::fs::File, fb: &std::fs::File) -> Option<PackIdx> {
+fn load_pack_idx(
+    root: &Path,
+    kind: IdxKind,
+    fa: &std::fs::File,
+    fb: &std::fs::File,
+) -> Option<PackIdx> {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .open(root.join(kind.file_name()))
@@ -3484,7 +3694,9 @@ fn write_pack_idx(
             w.write_all(&b.to_le_bytes())?;
         }
         for_each_merged(base, delta_sorted, &mut |h, _| w.write_all(&h.0))?;
-        for_each_merged(base, delta_sorted, &mut |_, e| w.write_all(&e.offset.to_le_bytes()))?;
+        for_each_merged(base, delta_sorted, &mut |_, e| {
+            w.write_all(&e.offset.to_le_bytes())
+        })?;
         for_each_merged(base, delta_sorted, &mut |_, e| {
             w.write_all(&(e.record_len as u32).to_le_bytes())
         })?;
@@ -3561,7 +3773,6 @@ pub(crate) struct TieredIndex {
     delta: RwLock<HashMap<Hash, IndexEntry>>,
     base: RwLock<Arc<PackIdx>>,
 }
-
 
 impl TieredIndex {
     fn new(base: PackIdx, delta: HashMap<Hash, IndexEntry>) -> TieredIndex {
@@ -3660,7 +3871,8 @@ impl TieredIndex {
             .unwrap_or_else(|_| Arc::new(PackIdx::empty()));
         let delta: HashMap<Hash, IndexEntry> =
             self.delta.read().map(|d| d.clone()).unwrap_or_default();
-        let mut out: Vec<(Hash, IndexEntry)> = Vec::with_capacity(base.count as usize + delta.len());
+        let mut out: Vec<(Hash, IndexEntry)> =
+            Vec::with_capacity(base.count as usize + delta.len());
         for i in 0..base.count {
             if let Some(h) = base.hash_at(i) {
                 if !delta.contains_key(&h) {
@@ -3697,7 +3909,10 @@ impl TieredIndex {
             .map_err(|_| lock_poisoned("pack idx base"))?
             .clone();
         let mut delta_sorted: Vec<(Hash, IndexEntry)> = {
-            let d = self.delta.read().map_err(|_| lock_poisoned("pack idx delta"))?;
+            let d = self
+                .delta
+                .read()
+                .map_err(|_| lock_poisoned("pack idx delta"))?;
             if d.is_empty() {
                 return Ok(false);
             }
@@ -4040,7 +4255,8 @@ impl MemStore {
             return Err(CasError::Io(e));
         }
         self.mem_len += record_len;
-        self.pending.push(encode_index_mem_record(&hash, offset, record_len));
+        self.pending
+            .push(encode_index_mem_record(&hash, offset, record_len));
         // The shared two-tier index: the delta write lock wraps ONLY the
         // insert — hasher lookups block for nanoseconds, never for the
         // append above.
@@ -4134,10 +4350,12 @@ impl MemStore {
         let mut buf = vec![0u8; entry.record_len as usize];
         self.mem
             .read_exact_at(&mut buf, entry.offset)
-            .map_err(|e| CasError::Corrupt(format!(
-                "read record {}: short record: {e}",
-                hash_to_hex(hash)
-            )))?;
+            .map_err(|e| {
+                CasError::Corrupt(format!(
+                    "read record {}: short record: {e}",
+                    hash_to_hex(hash)
+                ))
+            })?;
         Ok(buf)
     }
 
@@ -4154,7 +4372,10 @@ impl MemStore {
     /// delta to exactly the envelopes they fsynced.
     pub fn commit(&mut self) -> Result<()> {
         self.mem.sync_data().map_err(|e| {
-            CasError::Io(std::io::Error::new(e.kind(), "failed to fsync mem pack file"))
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                "failed to fsync mem pack file",
+            ))
         })?;
         for env in std::mem::take(&mut self.pending) {
             self.meta.write_all(&env).map_err(CasError::Io)?;
@@ -4233,7 +4454,8 @@ impl MemStore {
             }
         }
         let meta_file_len = self.meta.metadata()?.len();
-        while let Some((rec, len)) = parse_meta_envelope(&self.meta, self.meta_pos, meta_file_len)? {
+        while let Some((rec, len)) = parse_meta_envelope(&self.meta, self.meta_pos, meta_file_len)?
+        {
             self.meta_pos += len;
             if let MetaRecord::IndexMem {
                 hash,
@@ -4268,7 +4490,8 @@ pub struct AppendEpoch {
 /// magic, and the blake3 checksum — returning (tag, body). Any mismatch is
 /// `Corrupt`: a fetched record is adopted only after this and the
 /// caller's content re-hash both pass.
-pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {    if bytes.len() < DATA_RECORD_OVERHEAD as usize + 1 {
+pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    if bytes.len() < DATA_RECORD_OVERHEAD as usize + 1 {
         return Err(CasError::Corrupt("mem record: short record".into()));
     }
     if bytes[..4] != RECORD_MAGIC[..] {
@@ -4328,7 +4551,13 @@ impl MemStore {
     /// tail; dropping a non-empty batcher abandons the unflushed records
     /// (the land's error paths fail loudly upstream regardless).
     pub(crate) fn mem_batch_appender(&mut self) -> MemBatchAppender<'_, '_> {
-        MemBatchAppender { store: self, buf: Vec::new(), recs: Vec::new(), pending: std::collections::HashSet::new(), bytes: 0 }
+        MemBatchAppender {
+            store: self,
+            buf: Vec::new(),
+            recs: Vec::new(),
+            pending: std::collections::HashSet::new(),
+            bytes: 0,
+        }
     }
 
     /// p108: the parallel land's probe view — the index state at call time
@@ -4415,7 +4644,8 @@ impl MemStore {
             let record_len = s.len() as u64;
             let offset = self.mem_len;
             self.mem_len += record_len;
-            self.pending.push(encode_index_mem_record(&h, offset, record_len));
+            self.pending
+                .push(encode_index_mem_record(&h, offset, record_len));
             self.index.insert(h, IndexEntry { offset, record_len })?;
         }
         *bytes = 0;
@@ -4427,7 +4657,11 @@ impl MemStore {
 /// caller's arena.
 enum MemBatchRec<'b> {
     /// A (tag, body) to frame at flush.
-    Plain { hash: Hash, tag: &'b [u8], body: &'b [u8] },
+    Plain {
+        hash: Hash,
+        tag: &'b [u8],
+        body: &'b [u8],
+    },
     /// A fully-framed record (the capture's lz4-encoded spans) — one
     /// piece, nothing to compute.
     PreEncoded { hash: Hash, record: &'b [u8] },
@@ -4462,11 +4696,15 @@ impl<'b> MemBatchAppender<'_, 'b> {
             return Ok(());
         }
         if tag.len() > u8::MAX as usize {
-            return Err(CasError::InvalidInput("object tag exceeds u8 length".into()));
+            return Err(CasError::InvalidInput(
+                "object tag exceeds u8 length".into(),
+            ));
         }
         let payload_len = 1 + tag.len() + body.len();
         if payload_len > u32::MAX as usize {
-            return Err(CasError::InvalidInput("object too large for a pack record".into()));
+            return Err(CasError::InvalidInput(
+                "object too large for a pack record".into(),
+            ));
         }
         self.bytes += DATA_RECORD_OVERHEAD as usize + payload_len;
         self.recs.push(MemBatchRec::Plain { hash, tag, body });
@@ -4550,15 +4788,20 @@ impl<'b> MemBatchAppender<'_, 'b> {
         }
         for rec in self.recs.drain(..) {
             let (hash, record_len) = match rec {
-                MemBatchRec::Plain { hash, tag, body } => {
-                    (hash, DATA_RECORD_OVERHEAD + (1 + tag.len() + body.len()) as u64)
-                }
+                MemBatchRec::Plain { hash, tag, body } => (
+                    hash,
+                    DATA_RECORD_OVERHEAD + (1 + tag.len() + body.len()) as u64,
+                ),
                 MemBatchRec::PreEncoded { hash, record } => (hash, record.len() as u64),
             };
             let offset = self.store.mem_len;
             self.store.mem_len += record_len;
-            self.store.pending.push(encode_index_mem_record(&hash, offset, record_len));
-            self.store.index.insert(hash, IndexEntry { offset, record_len })?;
+            self.store
+                .pending
+                .push(encode_index_mem_record(&hash, offset, record_len));
+            self.store
+                .index
+                .insert(hash, IndexEntry { offset, record_len })?;
         }
         self.pending.clear();
         self.bytes = 0;
@@ -4626,7 +4869,10 @@ mod tests {
 
         let bytes_a = std::fs::read(tmp_a.path().join("mem.pack")).unwrap();
         let bytes_b = std::fs::read(tmp_b.path().join("mem.pack")).unwrap();
-        assert_eq!(bytes_a, bytes_b, "batch append must land byte-identical mem.pack bytes");
+        assert_eq!(
+            bytes_a, bytes_b,
+            "batch append must land byte-identical mem.pack bytes"
+        );
         for (h, body) in hashes.iter().zip(&bodies).step_by(37) {
             assert_eq!(b_store.read_record(b"tst", h).unwrap(), *body);
         }
@@ -4636,7 +4882,11 @@ mod tests {
     fn pack_idx_merge_due_truth_table() {
         // Small index: every commit merges, lag or no lag.
         assert!(pack_idx_merge_due(0, MAGIC_LEN, MAGIC_LEN));
-        assert!(pack_idx_merge_due(PACK_IDX_MERGE_SMALL, MAGIC_LEN, MAGIC_LEN + 1));
+        assert!(pack_idx_merge_due(
+            PACK_IDX_MERGE_SMALL,
+            MAGIC_LEN,
+            MAGIC_LEN + 1
+        ));
         // Big index under the floor crossover: only a full floor lag past
         // the on-disk table's coverage merges.
         let big = PACK_IDX_MERGE_SMALL + 1;
@@ -4669,7 +4919,10 @@ mod tests {
         // 29 GB-store sizing, preserved by construction.
         assert_eq!(pack_idx_merge_lag(0), PACK_IDX_MERGE_LAG_FLOOR);
         let crossover = PACK_IDX_MERGE_LAG_FLOOR * 16 / PACK_IDX_ENTRY_BYTES;
-        assert_eq!(pack_idx_merge_lag(crossover as usize), PACK_IDX_MERGE_LAG_FLOOR);
+        assert_eq!(
+            pack_idx_merge_lag(crossover as usize),
+            PACK_IDX_MERGE_LAG_FLOOR
+        );
         assert!(pack_idx_merge_lag(crossover as usize + 1) > PACK_IDX_MERGE_LAG_FLOOR);
         assert_eq!(pack_idx_merge_lag(6_000_000), 16_500_000);
     }
@@ -4751,8 +5004,15 @@ mod tests {
             (a_dev, a_ino),
             "the rebased table names the NEW mem.pack (the pre-fix table's identity dangled)"
         );
-        assert_eq!((post.b_dev, post.b_ino), (b_dev, b_ino), "new meta.log identity");
-        assert_eq!(post.a_len, pre_a_len, "the verbatim-copied prefix keeps its extent");
+        assert_eq!(
+            (post.b_dev, post.b_ino),
+            (b_dev, b_ino),
+            "new meta.log identity"
+        );
+        assert_eq!(
+            post.a_len, pre_a_len,
+            "the verbatim-copied prefix keeps its extent"
+        );
         assert_eq!(post.count as usize, hashes.len());
         for (h, want) in hashes.iter().zip(pre_entries.iter()) {
             let got = post.probe(h).expect("rebased table names the record");
@@ -4780,7 +5040,10 @@ mod tests {
             !dir.path().join(MEM_IDX_FILE).exists(),
             "no mem pack present → no mem.idx written"
         );
-        assert!(!dir.path().join(MEM_PACK_FILE).exists(), "compact never creates mem.pack");
+        assert!(
+            !dir.path().join(MEM_PACK_FILE).exists(),
+            "compact never creates mem.pack"
+        );
     }
 
     #[test]
@@ -4794,19 +5057,31 @@ mod tests {
         assert_eq!(version_mode(b"9\n"), version_mode(b"5\n"));
         assert_eq!(
             version_mode(b"6\n"),
-            Some(PackMode { compress: false, identity_v4: false })
+            Some(PackMode {
+                compress: false,
+                identity_v4: false
+            })
         );
         assert_eq!(
             version_mode(b"7\n"),
-            Some(PackMode { compress: true, identity_v4: false })
+            Some(PackMode {
+                compress: true,
+                identity_v4: false
+            })
         );
         assert_eq!(
             version_mode(b"8\n"),
-            Some(PackMode { compress: false, identity_v4: true })
+            Some(PackMode {
+                compress: false,
+                identity_v4: true
+            })
         );
         assert_eq!(
             version_mode(b"9\n"),
-            Some(PackMode { compress: true, identity_v4: true })
+            Some(PackMode {
+                compress: true,
+                identity_v4: true
+            })
         );
         // Unknown values still refuse — fail closed.
         for bad in [&b"1\n"[..], b"10\n", b"6", b"", b"6 \n", b"\xff\xff"] {
@@ -4828,7 +5103,9 @@ mod tests {
     /// A deterministic hash stream (xorshift64 over the index, expanded
     /// into the 32 bytes) — no rand dependency, stable across runs.
     fn test_hash(i: u64) -> Hash {
-        let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xD1B5_4A32_D192_ED03);
+        let mut x = i
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xD1B5_4A32_D192_ED03);
         let mut h = [0u8; 32];
         for b in h.chunks_exact_mut(8) {
             x ^= x << 13;
@@ -4885,13 +5162,17 @@ mod tests {
         // One entry.
         let one = [(test_hash(42), test_entry(42))];
         let idx = build_table(dir.path(), &one);
-        assert_eq!(idx.probe(&one[0].0).map(|e| e.offset), Some(one[0].1.offset));
+        assert_eq!(
+            idx.probe(&one[0].0).map(|e| e.offset),
+            Some(one[0].1.offset)
+        );
         assert!(idx.probe(&test_hash(43)).is_none());
 
         // Multi-bucket: 1024 entries spread over the fanout space (blake3
         // inputs here are the deterministic test stream — coverage of both
         // edge buckets is asserted explicitly below), all resolvable.
-        let entries: Vec<(Hash, IndexEntry)> = (0..1024).map(|i| (test_hash(i), test_entry(i))).collect();
+        let entries: Vec<(Hash, IndexEntry)> =
+            (0..1024).map(|i| (test_hash(i), test_entry(i))).collect();
         let idx = build_table(dir.path(), &entries);
         assert_eq!(idx.count, 1024);
         for (h, e) in &entries {
@@ -4904,7 +5185,8 @@ mod tests {
     #[test]
     fn mem_idx_probe_matches_a_reference_map() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let entries: Vec<(Hash, IndexEntry)> = (0..20_000).map(|i| (test_hash(i), test_entry(i))).collect();
+        let entries: Vec<(Hash, IndexEntry)> =
+            (0..20_000).map(|i| (test_hash(i), test_entry(i))).collect();
         let reference: HashMap<Hash, IndexEntry> = entries.iter().copied().collect();
         let idx = build_table(dir.path(), &entries);
         // Present hashes: probe must equal the reference map exactly.
@@ -4914,7 +5196,10 @@ mod tests {
         }
         // Absent hashes (a disjoint stream): probe must miss.
         for i in 20_000..30_000u64 {
-            assert!(idx.probe(&test_hash(i)).is_none(), "absent hash {i} probed present");
+            assert!(
+                idx.probe(&test_hash(i)).is_none(),
+                "absent hash {i} probed present"
+            );
         }
     }
 
@@ -4934,9 +5219,15 @@ mod tests {
         entries.sort_unstable_by_key(|(h, _)| *h);
         entries.dedup_by_key(|(h, _)| *h);
         let idx = build_table(dir.path(), &entries);
-        assert_eq!(idx.fanout[0] as usize, entries.iter().filter(|(h, _)| h.0[0] == 0x00).count());
+        assert_eq!(
+            idx.fanout[0] as usize,
+            entries.iter().filter(|(h, _)| h.0[0] == 0x00).count()
+        );
         assert_eq!(idx.fanout[255] as usize, entries.len());
-        assert_eq!(idx.fanout[254], idx.fanout[255] - entries.iter().filter(|(h, _)| h.0[0] == 0xff).count() as u32);
+        assert_eq!(
+            idx.fanout[254],
+            idx.fanout[255] - entries.iter().filter(|(h, _)| h.0[0] == 0xff).count() as u32
+        );
         for (h, e) in &entries {
             assert_eq!(idx.probe(h).map(|g| g.offset), Some(e.offset));
         }
@@ -4949,7 +5240,8 @@ mod tests {
     #[test]
     fn mem_idx_trailer_rejects_a_flipped_byte_and_torn_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let entries: Vec<(Hash, IndexEntry)> = (0..512).map(|i| (test_hash(i), test_entry(i))).collect();
+        let entries: Vec<(Hash, IndexEntry)> =
+            (0..512).map(|i| (test_hash(i), test_entry(i))).collect();
         build_table(dir.path(), &entries);
         let path = dir.path().join(MEM_IDX_FILE);
         let good = std::fs::read(&path).unwrap();
@@ -4959,7 +5251,10 @@ mod tests {
         bad[PACK_IDX_HASHES_OFF + 100] ^= 0x01;
         std::fs::write(&path, &bad).unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "flipped byte must fail the trailer");
+        assert!(
+            read_pack_idx(&f, IdxKind::Mem).is_none(),
+            "flipped byte must fail the trailer"
+        );
 
         // A torn (truncated) table: length mismatch.
         truncate_to(&path, good.len() as u64 - 100);
@@ -4970,7 +5265,10 @@ mod tests {
         std::fs::write(&path, &good).unwrap();
         append_to(&path, b"\x00");
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "appended garbage");
+        assert!(
+            read_pack_idx(&f, IdxKind::Mem).is_none(),
+            "appended garbage"
+        );
 
         // Bad magic.
         let mut bad = good.clone();
@@ -4982,14 +5280,21 @@ mod tests {
         // A non-monotone fanout (crafted, then the trailer re-forged so the
         // structural check — not the trailer — is what rejects it).
         let mut bad = good;
-        let f0 = u32::from_le_bytes(bad[PACK_IDX_HEADER_LEN..PACK_IDX_HEADER_LEN + 4].try_into().unwrap());
+        let f0 = u32::from_le_bytes(
+            bad[PACK_IDX_HEADER_LEN..PACK_IDX_HEADER_LEN + 4]
+                .try_into()
+                .unwrap(),
+        );
         bad[PACK_IDX_HEADER_LEN..PACK_IDX_HEADER_LEN + 4].copy_from_slice(&(f0 + 2).to_le_bytes());
         let trailer = blake3::hash(&bad[..bad.len() - PACK_IDX_TRAILER_LEN]);
         let n = bad.len() - PACK_IDX_TRAILER_LEN;
         bad[n..].copy_from_slice(trailer.as_bytes());
         std::fs::write(&path, &bad).unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        assert!(read_pack_idx(&f, IdxKind::Mem).is_none(), "non-monotone fanout");
+        assert!(
+            read_pack_idx(&f, IdxKind::Mem).is_none(),
+            "non-monotone fanout"
+        );
     }
 
     fn truncate_to(path: &Path, len: u64) {
@@ -5007,7 +5312,8 @@ mod tests {
     fn pack_idx_merge_unions_base_and_delta() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Base: entries 0..500.
-        let base_entries: Vec<(Hash, IndexEntry)> = (0..500).map(|i| (test_hash(i), test_entry(i))).collect();
+        let base_entries: Vec<(Hash, IndexEntry)> =
+            (0..500).map(|i| (test_hash(i), test_entry(i))).collect();
         let base = build_table(dir.path(), &base_entries);
         // Delta: 400..1000 — 100 hashes overlap the base (with FRESH
         // offsets), 600 are new.
@@ -5040,9 +5346,15 @@ mod tests {
         assert_eq!(merged.a_len, 3_000_000);
         assert_eq!(merged.b_len, 4_000_000);
         for i in 0..1000u64 {
-            let got = merged.probe(&test_hash(i)).expect("union covers base and delta");
+            let got = merged
+                .probe(&test_hash(i))
+                .expect("union covers base and delta");
             if (400..1000).contains(&i) {
-                assert_eq!(got.offset, test_entry(i).offset + 1_000_000_000, "delta wins ties");
+                assert_eq!(
+                    got.offset,
+                    test_entry(i).offset + 1_000_000_000,
+                    "delta wins ties"
+                );
             } else {
                 assert_eq!(got.offset, test_entry(i).offset, "base-only entry");
             }
@@ -5053,7 +5365,8 @@ mod tests {
     #[test]
     fn tiered_index_two_tier_lookup_and_precedence() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let base_entries: Vec<(Hash, IndexEntry)> = (0..100).map(|i| (test_hash(i), test_entry(i))).collect();
+        let base_entries: Vec<(Hash, IndexEntry)> =
+            (0..100).map(|i| (test_hash(i), test_entry(i))).collect();
         let base = build_table(dir.path(), &base_entries);
         let mut delta = HashMap::new();
         // A hash in both tiers with different offsets: the delta wins
@@ -5066,20 +5379,32 @@ mod tests {
         let new_h = test_hash(10_000);
         delta.insert(new_h, test_entry(10_000));
         let index = TieredIndex::new(base, delta);
-        assert_eq!(index.get(&dup).map(|e| e.offset), Some(9_999_999), "delta wins");
-        assert_eq!(index.get(&new_h).map(|e| e.offset), Some(test_entry(10_000).offset));
+        assert_eq!(
+            index.get(&dup).map(|e| e.offset),
+            Some(9_999_999),
+            "delta wins"
+        );
+        assert_eq!(
+            index.get(&new_h).map(|e| e.offset),
+            Some(test_entry(10_000).offset)
+        );
         assert_eq!(
             index.get(&test_hash(60)).map(|e| e.offset),
             Some(test_entry(60).offset),
             "base-only entry"
         );
         assert!(index.get(&test_hash(20_000)).is_none());
-        assert!(index.contains(&dup) && index.contains(&new_h) && !index.contains(&test_hash(20_000)));
+        assert!(
+            index.contains(&dup) && index.contains(&new_h) && !index.contains(&test_hash(20_000))
+        );
         assert_eq!(index.total_len(), 102);
         // The writer's insert lands in the delta and is immediately visible.
         let w = test_hash(30_000);
         index.insert(w, test_entry(30_000)).unwrap();
-        assert_eq!(index.get(&w).map(|e| e.offset), Some(test_entry(30_000).offset));
+        assert_eq!(
+            index.get(&w).map(|e| e.offset),
+            Some(test_entry(30_000).offset)
+        );
         assert_eq!(index.total_len(), 103);
     }
 
@@ -5092,7 +5417,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::File::create(dir.path().join("mem.pack")).unwrap();
         std::fs::File::create(dir.path().join("meta.log")).unwrap();
-        assert!(!index.merge(dir.path(), IdxKind::Mem, MAGIC_LEN, MAGIC_LEN).unwrap());
+        assert!(!index
+            .merge(dir.path(), IdxKind::Mem, MAGIC_LEN, MAGIC_LEN)
+            .unwrap());
         assert!(!dir.path().join(MEM_IDX_FILE).exists());
         // A merge with only a delta writes the first table; lookups then
         // hit the base (delta cleared) and the file verifies.
@@ -5100,8 +5427,14 @@ mod tests {
         index.insert(test_hash(2), test_entry(2)).unwrap();
         assert!(index.merge(dir.path(), IdxKind::Mem, 100, 200).unwrap());
         assert_eq!(index.total_len(), 2);
-        assert_eq!(index.get(&test_hash(1)).map(|e| e.offset), Some(test_entry(1).offset));
-        assert_eq!(index.get(&test_hash(2)).map(|e| e.offset), Some(test_entry(2).offset));
+        assert_eq!(
+            index.get(&test_hash(1)).map(|e| e.offset),
+            Some(test_entry(1).offset)
+        );
+        assert_eq!(
+            index.get(&test_hash(2)).map(|e| e.offset),
+            Some(test_entry(2).offset)
+        );
         let f = std::fs::File::open(dir.path().join(MEM_IDX_FILE)).unwrap();
         let idx = read_pack_idx(&f, IdxKind::Mem).expect("the merge's table verifies");
         assert_eq!(idx.count, 2);
@@ -5112,7 +5445,10 @@ mod tests {
         assert!(index.merge(dir.path(), IdxKind::Mem, 300, 400).unwrap());
         assert_eq!(index.total_len(), 3);
         for i in 1..=3u64 {
-            assert_eq!(index.get(&test_hash(i)).map(|e| e.offset), Some(test_entry(i).offset));
+            assert_eq!(
+                index.get(&test_hash(i)).map(|e| e.offset),
+                Some(test_entry(i).offset)
+            );
         }
     }
 
@@ -5134,7 +5470,10 @@ mod tests {
         mem.read_page_into(b"chunk", &h, &mut buf).unwrap();
         assert_eq!(buf, page, "plaintext page bytes land directly");
         let mut short = vec![0u8; 2048];
-        assert!(mem.read_page_into(b"chunk", &h, &mut short).is_err(), "wrong-sized buffer rejected");
+        assert!(
+            mem.read_page_into(b"chunk", &h, &mut short).is_err(),
+            "wrong-sized buffer rejected"
+        );
         assert!(matches!(
             mem.read_page_into(b"chunk", &test_hash(999), &mut buf),
             Err(CasError::Missing(_))

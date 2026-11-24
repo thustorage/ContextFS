@@ -1,0 +1,597 @@
+"""RepoClient: the agentvfs repository-authority wire client.
+
+Transport contract (mirrors the authority's fixed protocol):
+
+- Unix socket, one connection per request, one line-JSON request, one
+  line-JSON response (the server closes the connection after answering).
+- Success ``{"ok": true, "result": ...}``; failure ``{"ok": false, "error":
+  {"kind": ..., "message": ...}}``. Wire failure kinds are stable strings
+  (``would_block``, ``not_found``, ``invalid_input``, ``conflict``,
+  ``permission_denied``, ``io``) and surface verbatim as
+  :attr:`AgentVfsError.kind`. Client-side failures use ``timeout``,
+  ``protocol``, and ``capability``.
+
+Method results are the authority's JSON ``result`` payloads passed through
+as dicts, with two unwraps called out in the docstrings: ``fan_in`` /
+``fan_in_status`` return ``result.report``, and the list-shaped ops
+(``workspace_list``, ``remote_list``) return the list directly.
+
+Capability gating: ``ping`` caches the authority's advertised
+``capabilities``; ops that need a capability the authority does not
+advertise raise :class:`CapabilityMissing` instead of silently degrading
+(for example an old authority would otherwise ignore provenance fields it
+does not know).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import socket
+from typing import Any, Dict, Iterator, List, Optional
+
+__all__ = [
+    "DEFAULT_TIMEOUT",
+    "MAX_WATCH_TIMEOUT_MS",
+    "SOCKET_PATH_ENV",
+    "AgentVfsError",
+    "CapabilityMissing",
+    "ProtocolError",
+    "RepoClient",
+    "Turn",
+]
+
+#: Default per-request socket timeout, in seconds.
+DEFAULT_TIMEOUT = 30.0
+#: ``watch`` wait bound on the wire: the authority's default and maximum.
+MAX_WATCH_TIMEOUT_MS = 30000
+#: Environment variable supplying the default socket path.
+SOCKET_PATH_ENV = "AGENTVFS_SOCKET"
+
+#: The authority rejects request lines above 1 MiB before parsing; the
+#: client pre-checks so oversized payloads fail locally with the same kind.
+_MAX_REQUEST_BYTES = 1 << 20
+#: Safety net against a peer that streams without ever closing.
+_MAX_RESPONSE_BYTES = 64 << 20
+
+
+class AgentVfsError(Exception):
+    """One failed request or transport failure.
+
+    ``kind`` is the wire error kind verbatim for authority failures, or a
+    client-side kind (``timeout``, ``protocol``, ``capability``, ``io``).
+    """
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(f"{kind}: {message}")
+        self.kind = kind
+        self.message = message
+
+
+class ProtocolError(AgentVfsError):
+    """The peer broke the envelope contract (unparseable or misframed)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("protocol", message)
+        self.message = message
+
+
+class CapabilityMissing(AgentVfsError):
+    """The authority's ping does not advertise a required capability."""
+
+    def __init__(self, capability: str, available: Any) -> None:
+        super().__init__(
+            "capability",
+            "authority does not advertise capability "
+            f"'{capability}' (advertised: {sorted(available)})",
+        )
+        self.capability = capability
+        self.available = frozenset(available)
+
+
+class RepoClient:
+    """Small synchronous client for one authority socket.
+
+    Args:
+        socket_path: authority Unix-socket path; defaults to the
+            ``AGENTVFS_SOCKET`` environment variable.
+        timeout: per-request socket timeout in seconds. ``watch`` extends it
+            by the requested server-side wait so the request timeout never
+            fires before the authority's own timeout.
+    """
+
+    def __init__(
+        self,
+        socket_path: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        self.socket_path = socket_path or os.environ.get(SOCKET_PATH_ENV)
+        if not self.socket_path:
+            raise AgentVfsError(
+                "io",
+                "no authority socket: pass socket_path or set "
+                f"the {SOCKET_PATH_ENV} environment variable",
+            )
+        self.timeout = float(timeout)
+        self._capabilities: Optional[frozenset] = None
+
+    # ------------------------------------------------------------------
+    # transport
+    # ------------------------------------------------------------------
+
+    def call(self, op: str, timeout: Optional[float] = None, **params: Any) -> Any:
+        """Send one request on a fresh connection and return the ``result``.
+
+        ``None`` parameters are omitted from the wire request. Raises
+        :class:`AgentVfsError` on the failure envelope and on any transport
+        or framing problem.
+        """
+        request: Dict[str, Any] = {"op": op}
+        for key, value in params.items():
+            if value is not None:
+                request[key] = value
+        line = json.dumps(request, separators=(",", ":"), ensure_ascii=False)
+        payload = line.encode("utf-8")
+        if len(payload) > _MAX_REQUEST_BYTES:
+            raise AgentVfsError(
+                "invalid_input",
+                f"request of {len(payload)} bytes exceeds the "
+                f"{_MAX_REQUEST_BYTES}-byte wire limit",
+            )
+        reply = self._roundtrip(payload, self.timeout if timeout is None else timeout)
+        return self._unpack(op, reply)
+
+    def _roundtrip(self, payload: bytes, timeout: float) -> bytes:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            connection.settimeout(timeout)
+            connection.connect(self.socket_path)
+            connection.sendall(payload + b"\n")
+            chunks: List[bytes] = []
+            size = 0
+            while True:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > _MAX_RESPONSE_BYTES:
+                    raise ProtocolError(
+                        f"response exceeds the {_MAX_RESPONSE_BYTES}-byte safety limit"
+                    )
+                chunks.append(chunk)
+        except socket.timeout:
+            raise AgentVfsError(
+                "timeout",
+                f"authority at {self.socket_path} did not answer within {timeout}s",
+            ) from None
+        except OSError as error:
+            raise AgentVfsError(
+                "io",
+                f"cannot exchange a request with authority socket "
+                f"{self.socket_path}: {error}",
+            ) from None
+        finally:
+            connection.close()
+        return b"".join(chunks)
+
+    @staticmethod
+    def _unpack(op: str, data: bytes) -> Any:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ProtocolError(f"{op} response is not valid UTF-8") from None
+        text = text.strip()
+        if not text or "\n" in text:
+            raise ProtocolError(
+                f"{op} response is not exactly one line-JSON reply: {text[:120]!r}"
+            )
+        try:
+            envelope = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ProtocolError(f"{op} response is not JSON: {error}") from None
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("ok"), bool):
+            raise ProtocolError(
+                f"{op} response is not an ok/result envelope: {text[:120]!r}"
+            )
+        if envelope["ok"]:
+            if "result" not in envelope:
+                raise ProtocolError(f"{op} success envelope carries no result")
+            return envelope["result"]
+        error = envelope.get("error")
+        if not isinstance(error, dict) or not isinstance(error.get("kind"), str):
+            raise ProtocolError(f"{op} failure envelope carries no error kind")
+        message = error.get("message")
+        if not isinstance(message, str):
+            message = json.dumps(error)
+        raise AgentVfsError(error["kind"], message)
+
+    # ------------------------------------------------------------------
+    # capabilities
+    # ------------------------------------------------------------------
+
+    def ping(self) -> Dict[str, Any]:
+        """Send ``ping`` and cache the advertised ``capabilities``."""
+        result = self.call("ping")
+        self._capabilities = frozenset(result.get("capabilities", ()))
+        return result
+
+    @property
+    def capabilities(self) -> frozenset:
+        """Capabilities advertised by ``ping`` (fetches it on first use)."""
+        if self._capabilities is None:
+            self.ping()
+        return self._capabilities
+
+    def require_capability(self, name: str) -> None:
+        """Raise :class:`CapabilityMissing` unless ``name`` is advertised."""
+        if name not in self.capabilities:
+            raise CapabilityMissing(name, self.capabilities)
+
+    # ------------------------------------------------------------------
+    # authority lifecycle
+    # ------------------------------------------------------------------
+
+    def shutdown(self) -> Dict[str, Any]:
+        """Ask the resident authority to drain and exit cleanly."""
+        return self.call("shutdown")
+
+    def checkpoint(self) -> Dict[str, Any]:
+        """Flush (fsync) the authority's pending object set."""
+        return self.call("checkpoint")
+
+    def gc(self) -> Dict[str, Any]:
+        """Run store garbage collection (refuses dirty workspaces)."""
+        return self.call("gc")
+
+    # ------------------------------------------------------------------
+    # workspace lifecycle
+    # ------------------------------------------------------------------
+
+    def workspace_create(
+        self,
+        workspace: str,
+        branch: str,
+        from_head: Optional[str] = None,
+        root: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a workspace slot on a fresh branch.
+
+        ``from_head`` forks the branch at that commit (64-hex, CAS-published
+        only if the branch is unborn); omit it for an unborn branch.
+        ``root`` makes it a host-directory workspace whose plain files are
+        the editing surface; otherwise the workspace is API-only.
+        """
+        return self.call(
+            "workspace-create",
+            workspace=workspace,
+            branch=branch,
+            **{"from": from_head, "root": root},
+        )
+
+    def workspace_attach(
+        self,
+        workspace: str,
+        root: Optional[str] = None,
+        branch: Optional[str] = None,
+        allow_stale: bool = False,
+    ) -> Dict[str, Any]:
+        """Attach an existing branch (``branch``) or host directory (``root``).
+
+        Exactly one of ``root`` / ``branch``: a root attach reads branch and
+        head from the directory metadata; ``allow_stale`` admits a directory
+        whose materialized head is behind the branch (pair it with
+        :meth:`refresh`).
+        """
+        return self.call(
+            "workspace-attach",
+            workspace=workspace,
+            root=root,
+            branch=branch,
+            allow_stale=allow_stale,
+        )
+
+    def workspace_list(self) -> List[Dict[str, Any]]:
+        """List attached workspaces (unwrapped from ``result.workspaces``)."""
+        return self.call("workspace-list")["workspaces"]
+
+    def workspace_detach(self, workspace: str, discard: bool = False) -> Dict[str, Any]:
+        """Detach a workspace slot; ``discard`` drops a dirty API slot."""
+        return self.call("workspace-detach", workspace=workspace, discard=discard)
+
+    def refresh(self, workspace: str) -> Dict[str, Any]:
+        """Rebuild a workspace from its branch head, discarding its delta.
+
+        Host directories are never refreshed implicitly by the authority:
+        after another slot advanced the branch, this is the explicit
+        "my directory may be discarded" step (and re-materializes the files).
+        """
+        return self.call("refresh", workspace=workspace)
+
+    def status(self, workspace: str, harvest: bool = False) -> Dict[str, Any]:
+        """Workspace status; ``harvest`` ingests host-directory edits first."""
+        return self.call("status", workspace=workspace, harvest=harvest)
+
+    def diff(self, workspace: str, harvest: bool = False) -> List[Dict[str, Any]]:
+        """Dirty-op list for a workspace (unwrapped from ``result.dirty``)."""
+        return self.call("diff", workspace=workspace, harvest=harvest)["dirty"]
+
+    def commit(
+        self,
+        workspace: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        tool_call: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Harvest (host) and publish the workspace delta as one commit.
+
+        Provenance keeps the AVC1 fields for compatibility: ``turn`` becomes
+        ``session_id`` and the label derives ``turn=N tool_call=X``. When
+        structured turn/tool fields are requested, the authority also writes
+        AVC2 metadata and exposes it through the DTO; those requests require
+        the ``commit-metadata-v2`` capability.
+        """
+        params = dict(
+            agent=agent, task=task, turn=turn, tool_call=tool_call, label=label
+        )
+        if turn is not None or tool_call is not None:
+            self.require_capability("commit-metadata-v2")
+        return self.call("commit", workspace=workspace, **params)
+
+    def log(self, workspace: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Recent commits of the workspace branch (unwrapped
+        ``result.commits``): ``{"id", "commit"}`` entries."""
+        return self.call("log", workspace=workspace, limit=limit)["commits"]
+
+    def show(self, target: str) -> Dict[str, Any]:
+        """One commit's details (metadata, entries, diff) by 64-hex id."""
+        return self.call("show", target=target)
+
+    # ------------------------------------------------------------------
+    # fan-in
+    # ------------------------------------------------------------------
+
+    def fan_in(
+        self,
+        workspace: str,
+        operation_id: str,
+        sources: List[str],
+        continue_on_conflict: bool = False,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        tool_call: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Integrate source branches into the workspace branch, in order.
+
+        Returns the durable fan-in report (unwrapped from
+        ``result.report``). ``operation_id`` makes the operation idempotent
+        and restart-safe: re-sending it replays the stored report instead of
+        re-running, and ``fan_in_status`` recovers it after an authority
+        restart. Requires the ``fan-in`` capability.
+        """
+        self.require_capability("fan-in")
+        return self.call(
+            "fan-in",
+            workspace=workspace,
+            operation_id=operation_id,
+            sources=sources,
+            continue_on_conflict=continue_on_conflict,
+            agent=agent,
+            task=task,
+            turn=turn,
+            tool_call=tool_call,
+            label=label,
+        )["report"]
+
+    def fan_in_status(self, operation_id: str) -> Dict[str, Any]:
+        """Fetch a durable fan-in report (unwrapped ``result.report``)."""
+        self.require_capability("fan-in")
+        return self.call("fan-in-status", operation_id=operation_id)["report"]
+
+    # ------------------------------------------------------------------
+    # watch
+    # ------------------------------------------------------------------
+
+    def watch(
+        self,
+        workspace: str,
+        known_head: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Wait for the workspace branch head to move past ``known_head``.
+
+        ``known_head`` omitted/``None`` means the branch is expected unborn.
+        ``timeout_ms`` is clamped to the wire default/maximum of 30000. The
+        reply is ``{"workspace", "branch", "head", "changed"}``:
+        ``changed`` is false only when the timeout elapsed without any
+        movement. Events may be coalesced — watch is a resync point, not a
+        reliable per-event queue: reconnecting with the returned head is the
+        defined way to keep following. Requires the ``watch-v1`` capability.
+        """
+        self.require_capability("watch-v1")
+        if timeout_ms is not None:
+            if timeout_ms < 0:
+                raise AgentVfsError("invalid_input", f"timeout_ms {timeout_ms} is negative")
+            timeout_ms = min(timeout_ms, MAX_WATCH_TIMEOUT_MS)
+        wait_ms = MAX_WATCH_TIMEOUT_MS if timeout_ms is None else timeout_ms
+        return self.call(
+            "watch",
+            # The wait can consume the whole server-side timeout, so the
+            # socket deadline must exceed it.
+            timeout=self.timeout + wait_ms / 1000.0 + 5.0,
+            workspace=workspace,
+            known_head=known_head,
+            timeout_ms=timeout_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # merge plans
+    # ------------------------------------------------------------------
+
+    def merge_plan(self, workspace: str, source: str) -> Dict[str, Any]:
+        """Plan merging ``source`` into the workspace branch.
+
+        Returns the durable PlanDto verbatim: ``id`` (64-hex plan handle),
+        ``kind`` (``up_to_date`` | ``fast_forward`` | ``merge``), ``status``
+        (``open`` while conflicts are unresolved, ``ready`` once
+        publishable), ``conflicts`` with base/ours/theirs snapshots.
+        """
+        return self.call("merge-plan", workspace=workspace, source=source)
+
+    def merge_resolve(
+        self,
+        plan: str,
+        path: Optional[str] = None,
+        path_hex: Optional[str] = None,
+        resolution: str = "",
+    ) -> Dict[str, Any]:
+        """Resolve one conflicted path of a durable plan.
+
+        Exactly one of ``path`` (UTF-8) / ``path_hex`` (lowercase hex bytes).
+        ``resolution`` is one of ``ours|theirs|base|delete``. Returns the
+        updated PlanDto (``ready`` once every conflict is resolved).
+        """
+        return self.call(
+            "merge-resolve",
+            plan=plan,
+            path=path,
+            path_hex=path_hex,
+            resolution=resolution,
+        )
+
+    def merge_abort(self, plan: str) -> Dict[str, Any]:
+        """Delete a durable merge plan."""
+        return self.call("merge-abort", plan=plan)
+
+    def merge_commit(
+        self,
+        plan: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        tool_call: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Publish a ready plan; ``would_block`` if it is stale or unresolved.
+
+        Plans are durable and fail closed: if the target branch advanced
+        after the plan was built, publishing it refuses with ``would_block``
+        (build a fresh plan instead). Provenance gates the same way as
+        :meth:`commit`.
+        """
+        params = dict(
+            agent=agent, task=task, turn=turn, tool_call=tool_call, label=label
+        )
+        if turn is not None or tool_call is not None:
+            self.require_capability("commit-metadata-v2")
+        return self.call("merge-commit", plan=plan, **params)
+
+    # ------------------------------------------------------------------
+    # remote refs
+    # ------------------------------------------------------------------
+
+    def remote_list(self, prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Remote refs, optionally filtered (unwrapped ``result.refs``)."""
+        self.require_capability("remote-lifecycle")
+        return self.call("remote-list", prefix=prefix)["refs"]
+
+    def remote_prune(self, remote_ref: str, expected_old: str) -> Dict[str, Any]:
+        """CAS-prune a remote ref that still sits at ``expected_old``."""
+        self.require_capability("remote-lifecycle")
+        return self.call(
+            "remote-prune", remote_ref=remote_ref, expected_old=expected_old
+        )
+
+    def remote_forget(self, remote_ref: str, head: str) -> Dict[str, Any]:
+        """Forget a pruned remote ref whose head is exactly ``head``."""
+        self.require_capability("remote-lifecycle")
+        return self.call("remote-forget", remote_ref=remote_ref, head=head)
+
+    # ------------------------------------------------------------------
+    # turn / tool-call provenance context
+    # ------------------------------------------------------------------
+
+    def turn(
+        self,
+        workspace: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> "Turn":
+        """Context manager that auto-commits the workspace on clean exit.
+
+        Writes performed inside the ``with`` block are committed once at
+        exit with the given provenance (plus the most recently entered
+        ``tool_call`` name). If the body raises, nothing is committed.
+        Do not call :meth:`commit` manually inside a turn.
+        """
+        if turn is not None:
+            self.require_capability("commit-metadata-v2")
+        return Turn(
+            self,
+            workspace,
+            agent=agent,
+            task=task,
+            turn=turn,
+            label=label,
+        )
+
+
+class Turn:
+    """One auto-committing turn; enter via :meth:`RepoClient.turn`.
+
+    After a clean exit, ``result`` holds the commit reply and ``commit_id``
+    its 64-hex commit. ``turn.tool_call("name")`` scopes a nested tool call:
+    the commit label records the most recently entered tool call (as the
+    derived ``turn=N tool_call=X`` label unless an explicit ``label`` was
+    given).
+    """
+
+    def __init__(
+        self,
+        client: RepoClient,
+        workspace: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> None:
+        self.client = client
+        self.workspace = workspace
+        self.agent = agent
+        self.task = task
+        self.turn = turn
+        self.label = label
+        self.result: Optional[Dict[str, Any]] = None
+        self.commit_id: Optional[str] = None
+        self._last_tool_call: Optional[str] = None
+        self._committed = False
+
+    def __enter__(self) -> "Turn":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc_type is None and not self._committed:
+            self.result = self.client.commit(
+                self.workspace,
+                agent=self.agent,
+                task=self.task,
+                turn=self.turn,
+                tool_call=self._last_tool_call,
+                label=self.label,
+            )
+            self.commit_id = self.result.get("commit")
+            self._committed = True
+        return False
+
+    @contextlib.contextmanager
+    def tool_call(self, name: str) -> Iterator["Turn"]:
+        """Mark edits made inside the block with tool-call provenance."""
+        self.client.require_capability("commit-metadata-v2")
+        self._last_tool_call = name
+        yield self

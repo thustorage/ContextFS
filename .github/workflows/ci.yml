@@ -211,3 +211,9 @@ jobs:
           CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
           NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
           OUT: ${{ runner.temp }}/gate32-fan-in
+      - name: Watch and SDK collaboration gate
+        run: bash scripts/gate33-watch-collaboration.sh
+        env:
+          CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
+          NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
+          OUT: ${{ runner.temp }}/gate33-watch

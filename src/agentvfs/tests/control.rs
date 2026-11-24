@@ -1224,22 +1224,29 @@ fn commit_rollback_concurrent_consistent() {
     let (r1, r2) = two_revisions(&fs);
     let fs = Arc::new(fs);
 
-    // Two writers commit in a loop while the main thread rolls back.
+    // Two bounded writers commit while the main thread rolls back. The start
+    // barrier preserves interleaving, while the bound prevents scheduler
+    // starvation from keeping the gate alive forever.
+    let start = Arc::new(std::sync::Barrier::new(3));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut joins = Vec::new();
     for name in ["w1", "w2"] {
         let fs = Arc::clone(&fs);
+        let start = Arc::clone(&start);
         let stop = Arc::clone(&stop);
         joins.push(std::thread::spawn(move || {
             let path = format!("/etc/{name}.txt");
-            let mut i = 0u32;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            start.wait();
+            for i in 0..1_000u32 {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 write_file(&fs, &path, format!("{name}-{i}").as_bytes()).unwrap();
                 fs.commit().expect("writer commit");
-                i += 1;
             }
         }));
     }
+    start.wait();
     for _ in 0..20 {
         fs.rollback(&r1).expect("rollback r1");
         fs.rollback(&r2).expect("rollback r2");

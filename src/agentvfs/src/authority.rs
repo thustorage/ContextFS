@@ -29,6 +29,14 @@
 //! (`ours|theirs|base|delete`); raw `MergeResolution::Entry` closures stay a
 //! library-level capability.
 //!
+//! # Watch
+//!
+//! `watch` is a long-poll against a workspace branch and a caller-supplied
+//! head. It waits with the registry lock released, wakes on ref-mutating
+//! requests or shutdown, and returns the current head. Intermediate changes
+//! may coalesce; clients resynchronize after reconnect rather than relying on
+//! an in-memory event queue.
+//!
 //! # Workspace lifecycle
 //!
 //! The registry maps client-chosen workspace ids to attached
@@ -43,8 +51,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -68,6 +76,8 @@ const DEFAULT_LOG_LIMIT: usize = 100;
 /// Socket I/O safety net for a wedged client (a line protocol makes this
 /// generous); the authority never busy-waits past it.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_WATCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // wire DTOs
@@ -209,8 +219,10 @@ pub fn plan_dto(plan: &MergePlan) -> PlanDto {
     }
 }
 
-/// AVC1 commit metadata. `session_id` carries the turn and `label` the tool
-/// call (the recorded p135 provenance encoding).
+/// Commit metadata for the wire. `session_id`/`label` keep the original AVC1
+/// provenance encoding; `turn_id`/`tool_call_id` carry the structured AVC2
+/// fields when present, and the p135-derived values (or null) for old AVC1
+/// commits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CommitDto {
     pub tree: String,
@@ -223,6 +235,8 @@ pub struct CommitDto {
     pub task_id: String,
     pub agent_state_ref: Option<String>,
     pub runtime_snapshot_ref: Option<String>,
+    pub turn_id: Option<u64>,
+    pub tool_call_id: Option<String>,
 }
 
 fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
@@ -237,6 +251,8 @@ fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
         task_id: commit.task_id.clone(),
         agent_state_ref: hex_opt(commit.agent_state_ref.as_ref()),
         runtime_snapshot_ref: hex_opt(commit.runtime_snapshot_ref.as_ref()),
+        turn_id: commit.turn_id,
+        tool_call_id: commit.tool_call_id.clone(),
     }
 }
 
@@ -368,6 +384,11 @@ pub enum Request {
         workspace: String,
         #[serde(default)]
         harvest: bool,
+    },
+    Watch {
+        workspace: String,
+        known_head: Option<String>,
+        timeout_ms: Option<u64>,
     },
     Commit {
         workspace: String,
@@ -541,9 +562,14 @@ fn provenance_from(
     turn: Option<u64>,
     tool_call: Option<String>,
     label: Option<String>,
-) -> CommitProvenance {
+) -> io::Result<CommitProvenance> {
+    if label.is_some() && tool_call.is_some() {
+        return Err(invalid(
+            "tool_call cannot be combined with a custom label; omit one of them".to_string(),
+        ));
+    }
     let turn = turn.unwrap_or(0);
-    CommitProvenance {
+    Ok(CommitProvenance {
         agent_id: agent.unwrap_or_default(),
         task_id: task.unwrap_or_default(),
         session_id: turn,
@@ -553,7 +579,7 @@ fn provenance_from(
             (None, Some(tool_call)) => format!("turn={turn} tool_call={tool_call}"),
             (None, None) => String::new(),
         },
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +730,7 @@ impl Registry {
 pub struct Authority {
     repo: Arc<Repository>,
     registry: Mutex<Registry>,
+    watchers: Condvar,
     shutdown: AtomicBool,
 }
 
@@ -717,6 +744,7 @@ impl Authority {
         Ok(Self {
             repo: Arc::new(Repository::from_arc(Arc::new(store))),
             registry: Mutex::new(Registry::default()),
+            watchers: Condvar::new(),
             shutdown: AtomicBool::new(false),
         })
     }
@@ -754,15 +782,45 @@ impl Authority {
     /// operation (including read-only ones) so all clients observe one
     /// mutation order.
     pub fn handle(&self, request: &Request) -> io::Result<Value> {
-        let mut registry = self
+        let registry = self
             .registry
             .lock()
             .expect("agentvfs: authority registry poisoned");
+        let notify_watchers = matches!(
+            request,
+            Request::Shutdown
+                | Request::WorkspaceCreate { .. }
+                | Request::Commit { .. }
+                | Request::Fetch { .. }
+                | Request::FanIn { .. }
+                | Request::RemotePrune { .. }
+                | Request::MergeCommit { .. }
+                | Request::Reset { .. }
+                | Request::Revert { .. }
+        );
+        let result = self.handle_inner(request, registry);
+        if notify_watchers {
+            self.watchers.notify_all();
+        }
+        result
+    }
+
+    fn handle_inner(
+        &self,
+        request: &Request,
+        mut registry: std::sync::MutexGuard<'_, Registry>,
+    ) -> io::Result<Value> {
         match request {
             Request::Ping => Ok(json!({
                 "pong": true,
                 "service": "agentvfs-repo",
                 "protocol": PROTOCOL_VERSION,
+                "capabilities": [
+                    "fan-in",
+                    "remote-lifecycle",
+                    "watch-v1",
+                    "commit-metadata-v2",
+                ],
             })),
             Request::Shutdown => {
                 self.shutdown.store(true, Ordering::SeqCst);
@@ -838,6 +896,29 @@ impl Authority {
                 let slot = registry.slot_mut(workspace)?;
                 status_value(&mut slot.attached, *harvest)
             }
+            Request::Watch {
+                workspace,
+                known_head,
+                timeout_ms,
+            } => {
+                let known_head = match known_head {
+                    Some(head) => Some(parse_hash_field("known_head", head)?),
+                    None => None,
+                };
+                let timeout = match timeout_ms {
+                    Some(ms) if *ms <= MAX_WATCH_TIMEOUT.as_millis() as u64 => {
+                        Duration::from_millis(*ms)
+                    }
+                    Some(_) => {
+                        return Err(invalid(format!(
+                            "watch timeout_ms must be <= {}",
+                            MAX_WATCH_TIMEOUT.as_millis()
+                        )));
+                    }
+                    None => DEFAULT_WATCH_TIMEOUT,
+                };
+                self.watch(registry, workspace, known_head, timeout)
+            }
             Request::Commit {
                 workspace,
                 agent,
@@ -852,7 +933,7 @@ impl Authority {
                     *turn,
                     tool_call.clone(),
                     label.clone(),
-                );
+                )?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
                 let published = slot.attached.commit(&provenance)?;
@@ -991,7 +1072,7 @@ impl Authority {
                         *turn,
                         tool_call.clone(),
                         label.clone(),
-                    ),
+                    )?,
                 };
                 let report = self.repo.fan_in(&request)?;
                 let (refreshed, refresh_error) =
@@ -1086,7 +1167,7 @@ impl Authority {
                     *turn,
                     tool_call.clone(),
                     label.clone(),
-                );
+                )?;
                 let target = self.repo.merge_status(&id)?.target_branch;
                 let published = self.repo.merge_commit_with_provenance(&id, &provenance)?;
                 let (refreshed, refresh_error) =
@@ -1140,7 +1221,7 @@ impl Authority {
                     *turn,
                     tool_call.clone(),
                     label.clone(),
-                );
+                )?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
                 if let Attached::Host(host) = &mut slot.attached {
@@ -1193,6 +1274,43 @@ impl Authority {
                 self.repo.gc()?;
                 Ok(json!({"gc": true}))
             }
+        }
+    }
+
+    fn watch(
+        &self,
+        mut registry: std::sync::MutexGuard<'_, Registry>,
+        workspace: &str,
+        known_head: Option<Hash>,
+        timeout: Duration,
+    ) -> io::Result<Value> {
+        let branch = registry.slot(workspace)?.attached.branch().to_string();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let current = self.repo.store().read_ref(&branch).map_err(map_cas)?;
+            let changed = current != known_head;
+            if changed || self.should_shutdown() {
+                return Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "head": hex_opt(current.as_ref()),
+                    "changed": changed,
+                }));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(json!({
+                    "workspace": workspace,
+                    "branch": branch,
+                    "head": hex_opt(current.as_ref()),
+                    "changed": false,
+                }));
+            }
+            let (next, _) = self
+                .watchers
+                .wait_timeout(registry, remaining)
+                .expect("agentvfs: authority watch mutex poisoned");
+            registry = next;
         }
     }
 

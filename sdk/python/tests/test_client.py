@@ -1,0 +1,457 @@
+"""SDK unit tests against a fake authority: wire shapes, error kinds,
+watch semantics, capability gating, and the turn/tool-call context."""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+_SDK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for path in (_SDK, os.path.dirname(os.path.abspath(__file__))):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+from agentvfs import (  # noqa: E402
+    AgentVfsError,
+    CapabilityMissing,
+    ProtocolError,
+    RepoClient,
+)
+import fake_authority  # noqa: E402
+
+HEX_A = "aa" * 32
+HEX_B = "bb" * 32
+HEX_C = "cc" * 32
+FULL_CAPABILITIES = ["fan-in", "remote-lifecycle", "watch-v1", "commit-metadata-v2"]
+
+
+class ClientTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.authority = fake_authority.FakeAuthority(self.tmp.name)
+        self.authority.start()
+        self.client = RepoClient(self.authority.socket_path)
+        self.addCleanup(self.authority.stop)
+
+    def last_request(self):
+        return self.authority.requests[-1]
+
+    def last_line(self):
+        return self.authority.raw_lines[-1]
+
+
+class PingCapabilityTest(ClientTestCase):
+    def test_ping_wire_and_capability_cache(self):
+        self.authority.result_for(
+            "ping",
+            {
+                "pong": True,
+                "service": "agentvfs-repo",
+                "protocol": 1,
+                "capabilities": FULL_CAPABILITIES,
+            },
+        )
+        result = self.client.ping()
+        self.assertTrue(result["pong"])
+        self.assertEqual(self.last_request(), {"op": "ping"})
+        self.assertEqual(frozenset(self.client.capabilities), frozenset(FULL_CAPABILITIES))
+        # The capabilities cache is populated once; ping again refreshes it.
+        self.authority.result_for("ping", {"pong": True, "capabilities": []})
+        self.client.ping()
+        self.assertEqual(frozenset(self.client.capabilities), frozenset())
+
+    def test_require_capability_raises_when_missing(self):
+        self.authority.result_for("ping", {"pong": True, "capabilities": ["fan-in"]})
+        self.client.ping()
+        with self.assertRaises(CapabilityMissing) as caught:
+            self.client.require_capability("watch-v1")
+        self.assertEqual(caught.exception.kind, "capability")
+        self.assertEqual(caught.exception.capability, "watch-v1")
+
+    def test_capability_check_pings_lazily(self):
+        self.authority.result_for("ping", {"pong": True, "capabilities": ["watch-v1"]})
+        self.client.require_capability("watch-v1")
+        self.assertEqual([request["op"] for request in self.authority.requests], ["ping"])
+
+
+class WireShapeTest(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.authority.result_for(
+            "ping", {"pong": True, "capabilities": FULL_CAPABILITIES}
+        )
+        self.client.ping()
+
+    def test_request_params_cross_verbatim(self):
+        self.authority.result_for("workspace-create", {"id": "ws"})
+        self.client.workspace_create(
+            "ws", "agents/a", from_head=HEX_A, root="/tmp/root"
+        )
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "workspace-create",
+                "workspace": "ws",
+                "branch": "agents/a",
+                "from": HEX_A,
+                "root": "/tmp/root",
+            },
+        )
+
+    def test_none_params_are_omitted(self):
+        self.authority.result_for("commit", {"commit": HEX_B})
+        self.client.commit("ws")
+        self.assertEqual(
+            json.loads(self.last_line()), {"op": "commit", "workspace": "ws"}
+        )
+
+    def test_boolean_flags_cross_explicitly(self):
+        self.authority.result_for("workspace-detach", {"detached": True})
+        self.client.workspace_detach("ws", discard=True)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {"op": "workspace-detach", "workspace": "ws", "discard": True},
+        )
+        self.authority.result_for("fan-in", {"report": {}})
+        self.client.fan_in("ws", "op-1", ["b"])
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "fan-in",
+                "workspace": "ws",
+                "operation_id": "op-1",
+                "sources": ["b"],
+                "continue_on_conflict": False,
+            },
+        )
+
+    def test_each_call_uses_a_fresh_connection(self):
+        # Two calls; the fake serves connections serially, so two recorded
+        # requests prove the one-connection-per-request contract end to end.
+        self.authority.result_for("ping", {"pong": 1})
+        self.authority.result_for("gc", {"gc": True})
+        self.assertEqual(self.client.call("ping"), {"pong": 1})
+        self.assertEqual(self.client.call("gc"), {"gc": True})
+        self.assertEqual(
+            [request["op"] for request in self.authority.requests][1:],
+            ["ping", "gc"],
+            "one request per call after the setUp ping",
+        )
+
+    def test_list_ops_unwrap_their_payload(self):
+        self.authority.result_for("workspace-list", {"workspaces": [{"id": "ws"}]})
+        self.assertEqual(self.client.workspace_list(), [{"id": "ws"}])
+        self.authority.result_for("remote-list", {"refs": [{"remote_ref": "r"}]})
+        self.assertEqual(self.client.remote_list(prefix="r/"), [{"remote_ref": "r"}])
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {"op": "remote-list", "prefix": "r/"},
+        )
+
+    def test_fan_in_and_status_unwrap_report(self):
+        report = {"operation_id": "op-1", "status": "Complete"}
+        self.authority.result_for("fan-in", {"report": report, "refreshed": []})
+        self.assertEqual(self.client.fan_in("ws", "op-1", ["b"]), report)
+        self.authority.result_for("fan-in-status", {"report": report})
+        self.assertEqual(self.client.fan_in_status("op-1"), report)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {"op": "fan-in-status", "operation_id": "op-1"},
+        )
+
+    def test_oversized_request_fails_locally(self):
+        with self.assertRaises(AgentVfsError) as caught:
+            self.client.call("log", workspace="x" * (1 << 21))
+        self.assertEqual(caught.exception.kind, "invalid_input")
+        self.assertEqual(
+            [request["op"] for request in self.authority.requests],
+            ["ping"],
+            "the oversized request never reaches the authority",
+        )
+
+
+class ErrorEnvelopeTest(ClientTestCase):
+    def test_failure_envelope_raises_with_wire_kind(self):
+        self.authority.error_for(
+            "commit", "would_block", "agentvfs: fan-in requires a clean target"
+        )
+        with self.assertRaises(AgentVfsError) as caught:
+            self.client.commit("ws")
+        error = caught.exception
+        self.assertEqual(error.kind, "would_block")
+        self.assertIn("clean target", error.message)
+        self.assertIn("would_block", str(error))
+
+    def test_malformed_json_response_is_protocol_error(self):
+        self.authority.raw_reply_for("ping", b"not json at all\n")
+        with self.assertRaises(ProtocolError):
+            self.client.ping()
+
+    def test_success_without_result_is_protocol_error(self):
+        self.authority.raw_reply_for("ping", b'{"ok": true}\n')
+        with self.assertRaises(ProtocolError):
+            self.client.ping()
+
+    def test_failure_without_kind_is_protocol_error(self):
+        self.authority.raw_reply_for("ping", b'{"ok": false, "error": {}}\n')
+        with self.assertRaises(ProtocolError):
+            self.client.ping()
+
+    def test_two_line_response_is_protocol_error(self):
+        self.authority.raw_reply_for("ping", b'{"ok": true}\n{"ok": true}\n')
+        with self.assertRaises(ProtocolError):
+            self.client.ping()
+
+    def test_missing_socket_is_io_error(self):
+        client = RepoClient(os.path.join(self.tmp.name, "absent.sock"))
+        with self.assertRaises(AgentVfsError) as caught:
+            client.ping()
+        self.assertEqual(caught.exception.kind, "io")
+
+    def test_slow_server_raises_client_timeout(self):
+        gate = threading.Event()
+        self.authority.handler_for(
+            "ping", lambda request: gate.wait(10) or {"pong": True}
+        )
+        client = RepoClient(self.authority.socket_path, timeout=0.2)
+        with self.assertRaises(AgentVfsError) as caught:
+            client.ping()
+        self.assertEqual(caught.exception.kind, "timeout")
+        gate.set()
+
+
+class WatchTest(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.authority.result_for(
+            "ping",
+            {"pong": True, "capabilities": FULL_CAPABILITIES},
+        )
+        self.client.ping()
+
+    def test_change_reported_with_wire_fields(self):
+        self.authority.handler_for(
+            "watch",
+            lambda request: {
+                "workspace": request["workspace"],
+                "branch": "agents/a",
+                "head": HEX_B,
+                "changed": True,
+            },
+        )
+        result = self.client.watch("ws-a", known_head=HEX_A, timeout_ms=1500)
+        self.assertEqual(
+            result,
+            {"workspace": "ws-a", "branch": "agents/a", "head": HEX_B, "changed": True},
+        )
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "watch",
+                "workspace": "ws-a",
+                "known_head": HEX_A,
+                "timeout_ms": 1500,
+            },
+        )
+
+    def test_unborn_watch_omits_known_head_and_default_timeout(self):
+        self.authority.handler_for(
+            "watch",
+            lambda request: {
+                "workspace": request["workspace"],
+                "branch": "main",
+                "head": HEX_A,
+                "changed": True,
+            },
+        )
+        result = self.client.watch("ws-main")
+        self.assertTrue(result["changed"])
+        self.assertEqual(json.loads(self.last_line()), {"op": "watch", "workspace": "ws-main"})
+
+    def test_timeout_elapsed_reports_unchanged_head(self):
+        self.authority.handler_for(
+            "watch",
+            lambda request: (
+                time.sleep(0.3),
+                {
+                    "workspace": request["workspace"],
+                    "branch": "agents/a",
+                    "head": request.get("known_head"),
+                    "changed": False,
+                },
+            )[-1],
+        )
+        result = self.client.watch("ws-a", known_head=HEX_A, timeout_ms=250)
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["head"], HEX_A)
+
+    def test_timeout_ms_is_clamped_to_wire_maximum(self):
+        self.authority.handler_for(
+            "watch",
+            lambda request: {
+                "workspace": request["workspace"],
+                "branch": "b",
+                "head": None,
+                "changed": False,
+            },
+        )
+        self.client.watch("ws", timeout_ms=999999)
+        self.assertEqual(self.last_request()["timeout_ms"], 30000)
+
+    def test_negative_timeout_ms_is_invalid_input(self):
+        with self.assertRaises(AgentVfsError) as caught:
+            self.client.watch("ws", timeout_ms=-1)
+        self.assertEqual(caught.exception.kind, "invalid_input")
+
+    def test_watch_without_capability_fails_closed(self):
+        self.authority.result_for("ping", {"pong": True, "capabilities": ["fan-in"]})
+        self.client.ping()
+        with self.assertRaises(CapabilityMissing) as caught:
+            self.client.watch("ws")
+        self.assertEqual(caught.exception.capability, "watch-v1")
+        self.assertEqual(
+            [request["op"] for request in self.authority.requests],
+            ["ping", "ping"],
+            "no watch request is sent to an authority without the capability",
+        )
+
+
+class ProvenanceCapabilityTest(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.authority.result_for(
+            "ping", {"pong": True, "capabilities": ["fan-in"]}
+        )
+        self.client.ping()
+
+    def test_commit_with_provenance_requires_commit_metadata(self):
+        self.authority.result_for("commit", {"commit": HEX_B})
+        with self.assertRaises(CapabilityMissing) as caught:
+            self.client.commit("ws", agent="a", turn=1)
+        self.assertEqual(caught.exception.capability, "commit-metadata-v2")
+        self.authority.result_for(
+            "ping", {"pong": True, "capabilities": FULL_CAPABILITIES}
+        )
+        self.client.ping()
+        self.client.commit("ws", agent="a", task="t", turn=3, tool_call="edit")
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "commit",
+                "workspace": "ws",
+                "agent": "a",
+                "task": "t",
+                "turn": 3,
+                "tool_call": "edit",
+            },
+        )
+
+    def test_commit_without_provenance_skips_capability(self):
+        self.authority.result_for("commit", {"commit": HEX_B})
+        self.client.commit("ws")
+        self.assertEqual(self.last_request()["op"], "commit")
+
+    def test_agent_task_provenance_does_not_require_avc2(self):
+        self.authority.result_for("commit", {"commit": HEX_B})
+        self.client.commit("ws", agent="a", task="t", label="checkpoint")
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "commit",
+                "workspace": "ws",
+                "agent": "a",
+                "task": "t",
+                "label": "checkpoint",
+            },
+        )
+
+    def test_turn_and_tool_call_fail_before_edits_without_avc2(self):
+        with self.assertRaises(CapabilityMissing):
+            self.client.turn("ws", turn=7)
+        turn = self.client.turn("ws")
+        with self.assertRaises(CapabilityMissing):
+            with turn.tool_call("edit"):
+                self.fail("tool_call body must not run without its capability")
+
+    def test_remote_lifecycle_gating(self):
+        self.authority.result_for("remote-prune", {"pruned": True})
+        with self.assertRaises(CapabilityMissing):
+            self.client.remote_prune("r/main", HEX_A)
+        self.authority.result_for(
+            "ping", {"pong": True, "capabilities": FULL_CAPABILITIES}
+        )
+        self.client.ping()
+        self.assertTrue(self.client.remote_prune("r/main", HEX_A)["pruned"])
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {"op": "remote-prune", "remote_ref": "r/main", "expected_old": HEX_A},
+        )
+
+
+class TurnContextTest(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.authority.result_for(
+            "ping", {"pong": True, "capabilities": FULL_CAPABILITIES}
+        )
+        self.client.ping()
+        commit = {"workspace": "ws", "branch": "b", "commit": HEX_B, "refreshed": []}
+        self.authority.result_for("commit", commit)
+
+    def test_turn_commits_on_clean_exit_with_tool_call_label(self):
+        with self.client.turn("ws", agent="agent-a", task="t", turn=7) as turn:
+            with turn.tool_call("write-edit"):
+                pass
+        self.assertEqual(turn.commit_id, HEX_B)
+        self.assertEqual(turn.result["commit"], HEX_B)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "commit",
+                "workspace": "ws",
+                "agent": "agent-a",
+                "task": "t",
+                "turn": 7,
+                "tool_call": "write-edit",
+            },
+        )
+
+    def test_last_tool_call_wins(self):
+        with self.client.turn("ws") as turn:
+            with turn.tool_call("first"):
+                pass
+            with turn.tool_call("second"):
+                pass
+        self.assertEqual(self.last_request()["tool_call"], "second")
+
+    def test_turn_without_tool_call_commits_bare(self):
+        with self.client.turn("ws", agent="a") as turn:
+            pass
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {"op": "commit", "workspace": "ws", "agent": "a"},
+        )
+        self.assertEqual(turn.commit_id, HEX_B)
+
+    def test_turn_body_error_commits_nothing(self):
+        with self.assertRaises(RuntimeError):
+            with self.client.turn("ws", agent="a"):
+                raise RuntimeError("agent crashed mid-turn")
+        self.assertEqual(
+            [request["op"] for request in self.authority.requests], ["ping"]
+        )
+
+    def test_turn_commit_failure_propagates(self):
+        self.authority.error_for("commit", "would_block", "stale")
+        with self.assertRaises(AgentVfsError) as caught:
+            with self.client.turn("ws"):
+                pass
+        self.assertEqual(caught.exception.kind, "would_block")
+
+
+if __name__ == "__main__":
+    unittest.main()

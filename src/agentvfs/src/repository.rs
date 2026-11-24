@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commit::{encode_commit, Commit, COMMIT_TAG};
+use crate::commit::{derive_turn_tool, encode_commit, Commit, COMMIT_TAG};
 use crate::error::CasError;
 use crate::hash::{object_hash, Hash, ZERO_HASH};
 use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
@@ -139,6 +139,7 @@ fn publish_tree_commit_expected(
         root,
         expected,
         &CommitProvenance::default(),
+        None,
     )
 }
 
@@ -148,6 +149,7 @@ fn publish_tree_commit_expected_with_provenance(
     root: Hash,
     expected: Option<Hash>,
     provenance: &CommitProvenance,
+    structured_label: Option<&str>,
 ) -> io::Result<CommitPublication> {
     let timestamp_ns = commit_timestamp_ns();
     let mut parents = Vec::new();
@@ -202,6 +204,12 @@ fn publish_tree_commit_expected_with_provenance(
     commit.label = provenance.label.clone();
     commit.agent_id = provenance.agent_id.clone();
     commit.task_id = provenance.task_id.clone();
+    let (turn_id, tool_call_id) = derive_turn_tool(
+        provenance.session_id,
+        structured_label.unwrap_or(&provenance.label),
+    );
+    commit.turn_id = turn_id;
+    commit.tool_call_id = tool_call_id;
     let commit = store.write_commit(&commit).map_err(map_cas)?;
     if !store
         .compare_and_swap_ref(branch, expected, &commit)
@@ -516,6 +524,7 @@ impl Repository {
             root,
             expected,
             provenance,
+            None,
         )?;
         rebuild_working_tree(&root, &self.store, tree).map_err(map_cas)?;
         Ok(published)
@@ -557,6 +566,7 @@ impl Repository {
         let root = self.store.tree_root_for_ref(target).map_err(map_cas)?;
         let expected = self.store.read_ref(branch).map_err(map_cas)?;
         let mut provenance = provenance.clone();
+        let structured_label = provenance.label.clone();
         if provenance.label.is_empty() {
             provenance.label = format!("revert {target}");
         } else {
@@ -568,6 +578,7 @@ impl Repository {
             root,
             expected,
             &provenance,
+            Some(&structured_label),
         )
     }
 
@@ -1081,6 +1092,12 @@ impl Repository {
                     commit.policy_version = provenance.policy_version;
                     commit.agent_id = provenance.agent_id.clone();
                     commit.task_id = provenance.task_id.clone();
+                    // The raw provenance label (before the merge prefix) is
+                    // the p135-encoded segment, if any.
+                    let (turn_id, tool_call_id) =
+                        derive_turn_tool(provenance.session_id, &provenance.label);
+                    commit.turn_id = turn_id;
+                    commit.tool_call_id = tool_call_id;
                     let commit = self.store.write_commit(&commit).map_err(map_cas)?;
                     plan.prepared_commit = Some(commit);
                     self.store.write_merge_plan(&plan).map_err(map_cas)?;

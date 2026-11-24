@@ -97,6 +97,12 @@ const OPS: &[Spec] = &[
         switches: &["harvest"],
     },
     Spec {
+        op: "watch",
+        values: &["workspace", "known-head", "timeout-ms"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "commit",
         values: &["workspace"],
         multi: &[],
@@ -384,6 +390,11 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
         "status" | "diff" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
             request.insert("harvest".into(), json!(map.switches.contains(&"harvest")));
+        }
+        "watch" => {
+            require(map, spec, "workspace", "workspace", &mut request)?;
+            optional_hex(map, "known-head", "known_head", &mut request)?;
+            optional_u64(map, "timeout-ms", "timeout_ms", &mut request)?;
         }
         "commit" => {
             require(map, spec, "workspace", "workspace", &mut request)?;

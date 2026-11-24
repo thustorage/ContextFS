@@ -101,6 +101,17 @@ fn ping_and_shutdown_set_the_flag() {
     assert_eq!(pong["pong"], json!(true));
     assert_eq!(pong["protocol"], json!(PROTOCOL_VERSION));
     assert_eq!(pong["service"], json!("agentvfs-repo"));
+    for capability in [
+        "fan-in",
+        "remote-lifecycle",
+        "watch-v1",
+        "commit-metadata-v2",
+    ] {
+        assert!(pong["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(capability)));
+    }
     assert!(!authority.should_shutdown());
     assert_eq!(
         ok(&authority, json!({"op": "shutdown"}))["shutdown"],
@@ -285,6 +296,8 @@ fn host_workspace_harvest_commit_show_log() {
     assert_eq!(shown["commit"]["commit"]["agent_id"], json!("agent-a"));
     assert_eq!(shown["commit"]["commit"]["task_id"], json!("task-1"));
     assert_eq!(shown["commit"]["commit"]["session_id"], json!(7));
+    assert_eq!(shown["commit"]["commit"]["turn_id"], json!(7));
+    assert_eq!(shown["commit"]["commit"]["tool_call_id"], json!("tc-9"));
     assert_eq!(
         shown["commit"]["commit"]["label"],
         json!("turn=7 tool_call=tc-9")
@@ -1267,4 +1280,173 @@ fn fan_in_and_remote_wire_validation() {
         }),
     );
     assert_eq!(missing["pruned"], json!(false));
+}
+
+#[test]
+fn watch_wakes_for_commit_reset_and_shutdown_without_blocking_clients() {
+    let (tmp, authority) = open_authority();
+    let authority = Arc::new(authority);
+    let dir = tmp.path().join("main");
+    host(&authority, "main", "main", &dir);
+    expect_error(
+        &authority,
+        json!({"op": "watch", "workspace": "main", "timeout_ms": 30_001}),
+        "invalid_input",
+    );
+    let timeout = ok(
+        &authority,
+        json!({"op": "watch", "workspace": "main", "timeout_ms": 1}),
+    );
+    assert_eq!(timeout["changed"], json!(false));
+    assert_eq!(timeout["head"], json!(null));
+
+    let watcher = {
+        let authority = Arc::clone(&authority);
+        thread::spawn(move || {
+            ok(
+                &authority,
+                json!({"op": "watch", "workspace": "main", "timeout_ms": 1_000}),
+            )
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    write_file(&dir, "one.txt", "one");
+    let first = provenanced_commit(&authority, "main");
+    let changed = watcher.join().unwrap();
+    assert_eq!(changed["changed"], json!(true));
+    assert_eq!(changed["head"], first["commit"]);
+    assert_eq!(changed["branch"], json!("main"));
+
+    write_file(&dir, "two.txt", "two");
+    let second = provenanced_commit(&authority, "main");
+    let watcher = {
+        let authority = Arc::clone(&authority);
+        let expected = second["commit"].clone();
+        thread::spawn(move || {
+            ok(
+                &authority,
+                json!({
+                    "op": "watch",
+                    "workspace": "main",
+                    "known_head": expected,
+                    "timeout_ms": 1_000,
+                }),
+            )
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    ok(
+        &authority,
+        json!({"op": "reset", "workspace": "main", "target": first["commit"]}),
+    );
+    let reset = watcher.join().unwrap();
+    assert_eq!(reset["changed"], json!(true));
+    assert_eq!(reset["head"], first["commit"]);
+
+    let watcher = {
+        let authority = Arc::clone(&authority);
+        let expected = first["commit"].clone();
+        thread::spawn(move || {
+            ok(
+                &authority,
+                json!({
+                    "op": "watch",
+                    "workspace": "main",
+                    "known_head": expected,
+                    "timeout_ms": 30_000,
+                }),
+            )
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    ok(&authority, json!({"op": "shutdown"}));
+    let stopped = watcher.join().unwrap();
+    assert_eq!(stopped["changed"], json!(false));
+    assert_eq!(stopped["head"], first["commit"]);
+}
+
+#[test]
+fn watch_still_wakes_when_reset_fails_after_moving_the_ref() {
+    let (tmp, authority) = open_authority();
+    let authority = Arc::new(authority);
+    let dir = tmp.path().join("main");
+    host(&authority, "main", "main", &dir);
+    write_file(&dir, "base.txt", "base");
+    let base = provenanced_commit(&authority, "main");
+
+    let source_root = tmp.path().join("source");
+    let target = {
+        let store = ObjectStore::new_pack(&source_root);
+        store.init_layout().unwrap();
+        let repo = Arc::new(Repository::new(store));
+        let workspace = repo
+            .workspace_create("main", None, Deployment::Host)
+            .unwrap();
+        workspace.write_blob(b"/root-owned.txt", b"root").unwrap();
+        workspace
+            .commit(&CommitProvenance::default())
+            .unwrap()
+            .commit
+    };
+    ok(
+        &authority,
+        json!({
+            "op": "fetch",
+            "source_store": source_root.to_string_lossy(),
+            "source_ref": "main",
+            "remote_ref": "remotes/root/main",
+        }),
+    );
+    ok(
+        &authority,
+        json!({"op": "reset", "workspace": "main", "target": base["commit"]}),
+    );
+
+    let watcher = {
+        let authority = Arc::clone(&authority);
+        let expected = base["commit"].clone();
+        thread::spawn(move || {
+            ok(
+                &authority,
+                json!({
+                    "op": "watch",
+                    "workspace": "main",
+                    "known_head": expected,
+                    "timeout_ms": 1_000,
+                }),
+            )
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    let failed = call(
+        &authority,
+        json!({"op": "reset", "workspace": "main", "target": hash_to_hex(&target)}),
+    );
+    assert_eq!(
+        failed["ok"],
+        json!(false),
+        "root-owned materialization must fail"
+    );
+    let changed = watcher.join().unwrap();
+    assert_eq!(changed["changed"], json!(true));
+    assert_eq!(changed["head"], json!(hash_to_hex(&target)));
+}
+
+#[test]
+fn custom_label_and_tool_call_are_rejected_together() {
+    let (tmp, authority) = open_authority();
+    let dir = tmp.path().join("main");
+    host(&authority, "main", "main", &dir);
+    let error = expect_error(
+        &authority,
+        json!({
+            "op": "commit",
+            "workspace": "main",
+            "turn": 7,
+            "tool_call": "tc-9",
+            "label": "custom",
+        }),
+        "invalid_input",
+    );
+    assert!(error.contains("cannot be combined"), "message: {error}");
 }

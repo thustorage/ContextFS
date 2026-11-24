@@ -1,0 +1,153 @@
+# agentvfs Python SDK
+
+A **stdlib-only** Python client for the `agentvfs-repo` repository-authority
+sidecar. No third-party dependencies, no LLM-framework binding: it speaks the
+sidecar's Unix-socket line-JSON protocol and nothing else.
+
+```
+success  {"ok": true,  "result": ...}
+failure  {"ok": false, "error": {"kind": ..., "message": ...}}
+```
+
+One connection per request; the authority answers one line and closes.
+
+## Layout
+
+- `agentvfs/client.py` — `RepoClient`, `Turn`, error types
+- `agentvfs/__init__.py` — public exports
+- `dogfood.py` — three independent agent processes + coordinator against a
+  real sidecar (see below)
+- `tests/` — unit tests against a scripted fake authority
+
+## Quickstart
+
+```python
+from agentvfs import RepoClient
+
+client = RepoClient("/path/to/authority.sock", timeout=30.0)   # or $AGENTVFS_SOCKET
+client.ping()                       # caches result["capabilities"]
+
+client.workspace_create("ws", "topic", from_head=base_hex, root="/host/dir")
+with client.turn("ws", agent="agent-a", task="demo", turn=1) as turn:
+    with turn.tool_call("write-edit"):
+        ...write plain files under the host directory...
+print(turn.commit_id)               # committed automatically at turn exit
+```
+
+Start the sidecar the SDK talks to:
+
+```
+agentvfs-repo serve --store S --socket /path/to/authority.sock
+```
+
+## API and semantics
+
+**Capabilities.** `ping()` caches the authority's advertised `capabilities`
+(`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`).
+`require_capability(name)` raises `CapabilityMissing`; ops that would
+silently degrade on an old authority gate on it (structured turn/tool
+provenance → `commit-metadata-v2`, `fan_in`/`fan_in_status` → `fan-in`,
+`remote_*` → `remote-lifecycle`, `watch` → `watch-v1`). Agent/task/label
+provenance remains available through the older AVC1 fields.
+
+**Workspace lifecycle.** `workspace_create(workspace, branch, from_head,
+root)` forks an unborn branch (CAS-published at `from_head`); `root` makes a
+host-directory workspace whose plain files are the editing surface.
+`workspace_attach` re-attaches a branch or a directory (`allow_stale` for a
+directory behind its branch). `status` / `diff` inspect; `commit` harvests
+(host) and publishes; `refresh` rebuilds from the branch head, discarding
+the delta — host directories are never refreshed implicitly, so after
+another slot advances the branch, refresh is the explicit "my edits may go"
+step. `workspace_detach` drops the slot (`discard=True` for a dirty API
+slot).
+
+**Turn / tool-call provenance.** `client.turn(workspace, agent=, task=,
+turn=)` auto-commits once on clean exit (nothing commits if the body
+raises). Nested `turn.tool_call("name")` blocks record tool-call provenance;
+the commit is labeled with the most recently entered tool call (derived
+`turn=N tool_call=X` label unless `label=` overrides). Don't call `commit`
+inside a turn. Commit DTOs expose matching optional `turn_id` and
+`tool_call_id` fields; provenance-free commits retain their AVC1 encoding.
+
+**Fan-in.** `fan_in(workspace, operation_id, sources,
+continue_on_conflict, ...)` integrates source branches in order and returns
+the durable report (unwrapped from `result.report`; statuses include
+`Complete`, `CompletedWithIssues`, `Conflicted`, `Blocked`; per-source steps
+carry `Integrated`/`Conflicted`/`Failed`/`Pending`/`Planned`). The
+`operation_id` is the
+idempotency and restart key: re-sending the **identical request** replays
+the stored report; a different request under the same id refuses with
+`invalid_input`. Reports are durable objects — after an authority crash,
+`fan_in_status(operation_id)` recovers the report on the restarted
+authority. A conflicted step keeps an open plan in the store.
+
+**Watch.** `watch(workspace, known_head=None, timeout_ms=None)` waits for
+the workspace branch head to move past `known_head` (`None`/omitted =
+expected unborn) and returns `{"workspace", "branch", "head", "changed"}`.
+`timeout_ms` defaults to and is clamped at **30000**. The stream is a
+**coalescing hint, not a reliable per-event queue**: multiple commits may
+arrive as one `changed=true`, and there is no replay — to keep following,
+**resync by reconnecting** with the returned `head` as the next
+`known_head`. A parked watch does not block other clients (the authority
+releases its registry while waiting).
+
+**Merge plans.** `merge_plan(workspace, source)` builds a durable plan
+against the workspace branch; the result is the PlanDto (`id` handle,
+`status` `open` while conflicts are unresolved / `ready` once publishable,
+`conflicts` with base/ours/theirs snapshots). `merge_resolve(plan, path,
+resolution)` records `ours|theirs|base|delete` per path; `merge_commit`
+publishes. Plans **fail closed**: if the target branch advanced after the
+plan was built, `merge_commit` returns `would_block` — build a fresh plan
+(pre-crash/conflicted plans go stale exactly this way). `merge_abort`
+deletes a plan.
+
+**Remote lifecycle.** `remote_list(prefix)`, `remote_prune(remote_ref,
+expected_old)` and `remote_forget(remote_ref, head)` are compare-and-swap
+ops on remote refs: prune only while the ref still sits at `expected_old`;
+forget only an already-pruned ref whose head is exactly `head` (repeating a
+forget returns `forgotten: false`).
+
+**Also:** `shutdown`, `checkpoint` (fsync pending objects), `gc` (refuses
+dirty workspaces), `log(workspace, limit)` / `show(target)` (commit
+metadata, entries, parent DAG), `workspace_list`, `fan_in_status`.
+`call(op, **params)` is the escape hatch for protocol operations without a
+named wrapper, such as `fan-in-abort` and `fan-in-forget`.
+
+**Errors.** Every failure raises `AgentVfsError` with `.kind` / `.message`.
+Authority failures use the wire kinds verbatim (`would_block`,
+`not_found`, `invalid_input`, `conflict`, `permission_denied`, `io`);
+client-side failures use `timeout` (request deadline), `protocol` (envelope
+violation), `capability`, and `io` (transport). `CapabilityMissing` and
+`ProtocolError` are subclasses.
+
+## Tests
+
+```sh
+# unit tests (fake authority; no binary needed)
+python3 -m unittest discover -s sdk/python/tests -v
+
+# + the dogfood, against the real sidecar
+AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" \
+    python3 -m unittest discover -s sdk/python/tests -v
+```
+
+## Dogfood
+
+`dogfood.py` spawns one real `agentvfs-repo serve` sidecar plus **three
+independent Python agent processes** (plain `subprocess` children of the
+unittest coordinator doing real SDK work — these are not LLM calls). The
+agents fork at a base commit; A and C edit independent paths, B edits the
+shared path; the coordinator parks `watch`es on the agent branches *before*
+they commit, advances `main`, fan-ins with `continue_on_conflict` (A
+integrates, B conflicts, C integrates), `kill -9`s and restarts the
+authority, recovers the fan-in report via `fan_in_status`, publishes B with
+a **fresh** plan + `theirs` resolution (the pre-crash plan fails closed),
+then refreshes the stale host directory and verifies every file and the
+full two-parent DAG.
+
+```sh
+AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" python3 sdk/python/dogfood.py -v
+```
+
+`AGENTVFS_REPO_BIN` defaults to `target/debug/agentvfs-repo` relative to the
+repository root; discovery skips the dogfood when no binary is present.

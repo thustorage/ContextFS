@@ -14,15 +14,60 @@ Checkpoint/rewind extension for the [Pi coding agent](https://github.com/earendi
 
 ## Requirements
 
-1. `agentvfs` daemon must be running on your workspace mount.
-2. `agentvfs-ctl` must be on your `$PATH`.
+- Node.js 22.15 or newer is required for the extension and its test loader.
+
+1. For the repo backend: `agentvfs-repo` must be running on your workspace store.
+   For the legacy backend: the `agentvfs` FUSE daemon and `agentvfs-ctl` are required.
+2. `AGENTVFS_BACKEND` selects `auto` (default), `repo`, or `legacy`. Auto probes
+   `agentvfs-repo` first and otherwise keeps the legacy FUSE path.
 3. `AGENTVFS_SOCK` should point to the daemon's control socket. The extension
    can fall back to scanning `/tmp/agentvfs-*.sock`, but an explicit socket is
    safer when more than one daemon may be running.
+4. Set `AGENTVFS_REPO_BIN` when `agentvfs-repo` is not on `$PATH`.
+
+The repo backend uses an ordinary host directory, not a FUSE mount. On first
+use the extension atomically bootstraps `.agentvfs/workspace.json`; existing
+files are harvested, not overwritten. Empty roots use the authority-native
+`workspace-create`, which materializes content and writes metadata as one
+operation rather than leaving a refresh window. Attach failures never trigger
+an implicit refresh. Existing metadata is discovered by walking from cwd to the workspace
+root; set `PI_AGENTVFS_WORKSPACE_ROOT` to override that discovery.
 
 ## Usage
 
-### Mount your project with agentvfs
+### Repo backend (no FUSE)
+
+```bash
+export AGENTVFS_REPO_BIN=/path/to/agentvfs-repo
+export AGENTVFS_SOCK=/tmp/pi-agentvfs.sock
+export AGENTVFS_BACKEND=repo
+
+"$AGENTVFS_REPO_BIN" serve --store /path/to/store --socket "$AGENTVFS_SOCK" &
+cd /path/to/project
+"$AGENTVFS_REPO_BIN" --socket "$AGENTVFS_SOCK" ping
+"$AGENTVFS_REPO_BIN" --socket "$AGENTVFS_SOCK" \
+  -e /path/to/extensions/pi/src/index.ts
+```
+
+The extension attaches or bootstraps the project workspace itself. New agent
+workspaces are materialized only when their directory starts empty, so fork
+contents are present without discarding existing edits. If `main` already has a
+head, an unrelated nonempty directory is rejected instead of replacing that
+history; use a separate store or an empty directory. Do not start a second
+authority on the same store while the first is alive. After authority restart,
+the extension revalidates the workspace slot and reattaches as needed; a stale
+directory requires the explicit `workspace-attach --allow-stale` followed by
+`refresh`, which is the documented discard path.
+
+Use auto mode to keep the old FUSE backend as a fallback:
+
+```bash
+export AGENTVFS_BACKEND=auto
+```
+
+### Legacy FUSE backend
+
+Mount your project with agentvfs
 
 Pick stable paths for the mount and control socket:
 
@@ -84,6 +129,8 @@ For direct AgentVFS operations:
 /agentvfs rewind
 /agentvfs tree off
 /agentvfs tree on
+/agentvfs watch 30000
+/agentvfs fan-in agents/a/main my-operation-id
 ```
 
 `/rewind` remains available as an alias for direct filesystem rewind when you do
@@ -104,6 +151,11 @@ agentvfs-ctl --sock "$AGENTVFS_SOCK" rollback before-refactor
 agentvfs-ctl --sock "$AGENTVFS_SOCK" status
 ```
 
+Repo `reset` moves the ref before materialization. If materialization fails,
+the ref may already have moved; the error includes the actual head. Use
+`status --workspace <id>` rather than assuming that a failed reset changed
+nothing.
+
 ## Architecture
 
 ```
@@ -111,13 +163,13 @@ agentvfs-ctl --sock "$AGENTVFS_SOCK" status
 │  Pi agent   │ ─────────────────► │ pi-agentvfs-     │
 │  (extension)│                    │ rewind           │
 └─────────────┘                    └────────┬─────────┘
-       ▲                                    │ checkpoint / rollback
+       ▲                                    │ commit/reset/watch/fan-in
        │ select & restore                   │ via Unix socket
        └────────────────────────────────────┘
-                                    ┌────────┴─────────┐
-                                    │  agentvfs daemon  │
-                                    │  (FUSE mount)     │
-                                    └───────────────────┘
+                              ┌─────────────┴─────────────┐
+                              │ agentvfs-repo authority   │
+                              │ or legacy FUSE daemon     │
+                              └───────────────────────────┘
 ```
 
 ## Files
@@ -126,6 +178,7 @@ agentvfs-ctl --sock "$AGENTVFS_SOCK" status
 |------|---------|
 | `src/index.ts` | Extension entry point — event listeners |
 | `src/core.ts` | `agentvfs-ctl` wrapper, socket discovery |
+| `src/repo_backend.ts` | `agentvfs-repo` client, workspace bootstrap, commit/reset/watch/fan-in |
 | `src/state.ts` | Shared mutable state |
 | `src/commands.ts` | `/rewind`, `/agentvfs`, and fork/tree workspace alignment handlers |
 | `src/ui.ts` | Footer status updates |

@@ -16,10 +16,14 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { resolve } from "path";
+import { repoStatus } from "./repo_backend.js";
 import type { CheckpointData } from "./state.js";
 import {
   findAgentvfsSocket,
   createCheckpoint,
+  ensureRepoWorkspace,
+  pingRepo,
   findAgentvfsMountForPath,
   getStatus,
   loadCheckpointMetadata,
@@ -55,6 +59,12 @@ function describeToolCall(toolName: string, input: any): string {
   }
 }
 
+function isWithinWorkspace(cwd: string, root: string): boolean {
+  const path = resolve(cwd);
+  const base = resolve(root);
+  return path === base || path.startsWith(base.endsWith("/") ? base : `${base}/`);
+}
+
 export default function (pi: ExtensionAPI) {
   const state = createInitialState();
 
@@ -67,6 +77,52 @@ export default function (pi: ExtensionAPI) {
 
   async function ensureAgentvfs(ctx: any): Promise<boolean> {
     const cwd = String(ctx.cwd || process.cwd());
+    if (state.agentvfsAvailable && state.socketPath && state.mountPoint && isWithinWorkspace(cwd, state.mountPoint)) {
+      if (state.backend !== "repo" || !state.workspace) return true;
+      try {
+        await repoStatus(state.socketPath, state.workspace);
+        return true;
+      } catch {
+        state.agentvfsAvailable = false;
+        state.workspace = null;
+      }
+    }
+
+    const mode = process.env.AGENTVFS_BACKEND ?? "auto";
+    if (mode !== "legacy") {
+      const sock = await findAgentvfsSocket();
+      if (sock) {
+        const pong = await pingRepo(sock);
+        if (pong?.pong) {
+          try {
+            const workspace = await ensureRepoWorkspace(sock, cwd);
+            state.socketPath = sock;
+            state.mountPoint = workspace.root;
+            state.workspaceRoot = workspace.root;
+            state.workspace = workspace;
+            state.backend = "repo";
+            state.agentvfsAvailable = true;
+            if (!state.sessionId) state.sessionId = ctx.sessionManager.getSessionId();
+            return true;
+          } catch (error) {
+            if (ctx.hasUI) {
+              ctx.ui.notify(
+                `agentvfs-repo workspace attach failed: ${error instanceof Error ? error.message : String(error)}`,
+                "warning",
+              );
+            }
+            return false;
+          }
+        }
+      }
+      if (mode === "repo") {
+        state.agentvfsAvailable = false;
+        state.workspace = null;
+        if (ctx.hasUI) clearStatus(ctx);
+        return false;
+      }
+    }
+
     const mount = await findAgentvfsMountForPath(cwd);
     if (!mount) {
       state.agentvfsAvailable = false;
@@ -80,14 +136,6 @@ export default function (pi: ExtensionAPI) {
         );
       }
       return false;
-    }
-
-    if (
-      state.agentvfsAvailable &&
-      state.socketPath &&
-      state.mountPoint === mount.mountPoint
-    ) {
-      return true;
     }
 
     const sock = await findAgentvfsSocket();
@@ -104,9 +152,11 @@ export default function (pi: ExtensionAPI) {
 
     state.socketPath = sock;
     state.mountPoint = mount.mountPoint;
+    state.workspaceRoot = mount.mountPoint;
+    state.workspace = null;
+    state.backend = "legacy";
     state.agentvfsAvailable = true;
     if (!state.sessionId) state.sessionId = ctx.sessionManager.getSessionId();
-    state.workspaceRoot = mount.mountPoint;
     return true;
   }
 
@@ -136,6 +186,8 @@ export default function (pi: ExtensionAPI) {
         turnIndex: state.currentTurnIndex,
         trigger,
         description,
+        backend: state.backend,
+        workspace: state.workspace ?? undefined,
       });
       const cp: CheckpointData = {
         id,
@@ -146,6 +198,7 @@ export default function (pi: ExtensionAPI) {
         trigger,
         description,
         timestamp: ts,
+        backend: state.backend,
       };
       state.checkpoints.set(cp.id, cp);
       appendCheckpointEntry(pi, cp);
@@ -222,6 +275,8 @@ export default function (pi: ExtensionAPI) {
         sessionId: state.sessionId!,
         turnIndex: 0,
         trigger: "resume",
+        backend: state.backend,
+        workspace: state.workspace ?? undefined,
       });
       const cp = {
         id,
@@ -231,6 +286,7 @@ export default function (pi: ExtensionAPI) {
         turnIndex: 0,
         trigger: "resume" as const,
         timestamp: ts,
+        backend: state.backend,
       };
       state.resumeCheckpoint = cp;
       state.checkpoints.set(cp.id, cp);
@@ -246,6 +302,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (event, ctx) => {
     if (event.reason === "fork") {
       // Fork: just update session ID for new checkpoint tagging
+      try {
+        if (state.pending) await state.pending;
+      } catch {
+        // The next checkpoint will report a fresh error if necessary.
+      }
       if (!state.agentvfsAvailable) return;
       state.sessionId = ctx.sessionManager.getSessionId();
       state.workspaceRoot = state.mountPoint;

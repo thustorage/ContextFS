@@ -13,6 +13,12 @@ import {
   saveCheckpointMetadata,
   sanitizeForLabel,
 } from "./core.js";
+import {
+  repoFanIn,
+  repoRefresh,
+  repoStatus,
+  repoWatch,
+} from "./repo_backend.js";
 
 // ============================================================================
 // Helpers
@@ -53,8 +59,17 @@ async function performRestore(
   } = {},
 ): Promise<void> {
   if (!state.socketPath || !state.sessionId) return;
+  const backend = target.backend ?? "legacy";
+  if (backend !== state.backend) {
+    const error = new Error(
+      `checkpoint backend mismatch: checkpoint=${backend}, active=${state.backend}`,
+    );
+    ctx.ui.notify(error.message, "error");
+    throw error;
+  }
 
   // 1. Create before-restore checkpoint as a safety net
+  let pushed = false;
   try {
     const ts = Date.now();
     const trigger = opts.safetyTrigger ?? "before-restore";
@@ -68,6 +83,8 @@ async function performRestore(
       turnIndex: 0,
       trigger,
       description: opts.safetyDescription,
+      backend: state.backend,
+      workspace: state.workspace ?? undefined,
     });
     const cp: CheckpointData = {
       id,
@@ -78,8 +95,10 @@ async function performRestore(
       trigger,
       description: opts.safetyDescription,
       timestamp: ts,
+      backend: state.backend,
     };
     state.redoStack.push(cp);
+    pushed = true;
     await persistCheckpointMetadata(state);
   } catch {
     // Continue anyway — we tried
@@ -87,8 +106,17 @@ async function performRestore(
 
   // 2. Roll back via agentvfs
   try {
-    await rollbackTo(state.socketPath, target.commitHash);
+    await rollbackTo(
+      state.socketPath,
+      target.commitHash,
+      state.backend,
+      state.workspace ?? undefined,
+    );
   } catch (err) {
+    if (pushed) {
+      state.redoStack.pop();
+      await persistCheckpointMetadata(state);
+    }
     ctx.ui.notify(
       `Rollback failed: ${err instanceof Error ? err.message : String(err)}`,
       "error"
@@ -125,10 +153,15 @@ function findCheckpointAtOrBefore(
   state: RewindState,
   timestamp: number,
 ): CheckpointData | null {
-  const sorted = [...state.checkpoints.values()].sort(
-    (a, b) => b.timestamp - a.timestamp
-  );
-  return sorted.find((cp) => cp.timestamp <= timestamp) ?? state.resumeCheckpoint;
+  const sorted = [...state.checkpoints.values()]
+    .filter((cp) => (cp.backend ?? "legacy") === state.backend)
+    .sort((a, b) => b.timestamp - a.timestamp);
+  const match = sorted.find((cp) => cp.timestamp <= timestamp);
+  if (match) return match;
+  return state.resumeCheckpoint &&
+    (state.resumeCheckpoint.backend ?? "legacy") === state.backend
+    ? state.resumeCheckpoint
+    : null;
 }
 
 function findCheckpointFromTreeEntry(
@@ -195,6 +228,8 @@ async function createManualCheckpoint(
     turnIndex: state.currentTurnIndex,
     trigger: "manual",
     description: labelArg?.trim() || "Manual checkpoint",
+    backend: state.backend,
+    workspace: state.workspace ?? undefined,
   });
   const cp: CheckpointData = {
     id,
@@ -205,6 +240,7 @@ async function createManualCheckpoint(
     trigger: "manual",
     description: labelArg?.trim() || "Manual checkpoint",
     timestamp: ts,
+    backend: state.backend,
   };
   state.checkpoints.set(cp.id, cp);
   appendCheckpointEntry(pi, cp);
@@ -228,6 +264,7 @@ export async function runRewindFlow(
 
     const MAX_DISPLAY = 25;
     const checkpoints = [...state.checkpoints.values()]
+      .filter((cp) => (cp.backend ?? "legacy") === state.backend)
       .sort((a, b) => b.timestamp - a.timestamp)
       .slice(0, MAX_DISPLAY);
 
@@ -238,10 +275,9 @@ export async function runRewindFlow(
 
     // Build picker items
     const items: string[] = [];
-    const undoRef =
-      state.redoStack.length > 0
-        ? state.redoStack[state.redoStack.length - 1]
-        : null;
+    const undoRef = [...state.redoStack]
+      .reverse()
+      .find((cp) => (cp.backend ?? "legacy") === state.backend) ?? null;
     if (undoRef) {
       items.push("↩ Undo last rewind");
     }
@@ -386,6 +422,8 @@ function formatStatus(state: RewindState, ctx: any): string {
   )[0];
   const lines = [
     `agentvfs: ${state.agentvfsAvailable ? "connected" : "not connected"}`,
+    `backend: ${state.backend}`,
+    `workspace id: ${state.workspace?.id ?? "(legacy)"}`,
     `mount: ${state.mountPoint ?? "(none)"}`,
     `socket: ${state.socketPath ?? "(none)"}`,
     `workspace: ${state.workspaceRoot ?? "(none)"}`,
@@ -455,6 +493,52 @@ async function runAgentvfsCommand(
       return;
     }
 
+    case "watch": {
+      if (state.backend !== "repo" || !state.workspace) {
+        ctx.ui.notify("agentvfs watch requires the repo backend", "warning");
+        return;
+      }
+      const timeout = rest.length === 0 ? 30000 : Number(rest[0]);
+      if (!Number.isInteger(timeout) || timeout < 0 || timeout > 30000) {
+        ctx.ui.notify("Usage: /agentvfs watch [timeout-ms <= 30000]", "warning");
+        return;
+      }
+      const status = await repoStatus(state.socketPath!, state.workspace);
+      const result = await repoWatch(
+        state.socketPath!,
+        state.workspace,
+        status.head ?? null,
+        timeout,
+      );
+      ctx.ui.notify(JSON.stringify(result), result.changed ? "info" : "warning");
+      return;
+    }
+
+    case "fan-in": {
+      if (state.backend !== "repo" || !state.workspace) {
+        ctx.ui.notify("agentvfs fan-in requires the repo backend", "warning");
+        return;
+      }
+      const source = rest[0];
+      if (!source) {
+        ctx.ui.notify("Usage: /agentvfs fan-in <source-ref> [operation-id]", "warning");
+        return;
+      }
+      const operationId = rest[1] ?? `pi-${state.sessionId}-${Date.now()}`;
+      const result = await repoFanIn(
+        state.socketPath!,
+        state.workspace,
+        operationId,
+        [source],
+        true,
+      );
+      await repoRefresh(state.socketPath!, state.workspace);
+      const report = result.report;
+      const level = report?.status === "Complete" ? "info" : "warning";
+      ctx.ui.notify(JSON.stringify(report ?? result), level);
+      return;
+    }
+
     case "mount":
       ctx.ui.notify(
         state.mountPoint
@@ -466,7 +550,7 @@ async function runAgentvfsCommand(
 
     default:
       ctx.ui.notify(
-        "Usage: /agentvfs [status|checkpoint <label>|rewind|tree on|tree off|mount]",
+        "Usage: /agentvfs [status|checkpoint <label>|rewind|watch [ms]|fan-in <ref> [operation-id]|tree on|tree off|mount]",
         "warning",
       );
   }
@@ -494,7 +578,7 @@ export function registerCommands(pi: ExtensionAPI, state: RewindState): void {
   pi.registerCommand("agentvfs", {
     description: "Show and control AgentVFS workspace integration",
     getArgumentCompletions: (prefix: string) => {
-      const items = ["status", "checkpoint", "rewind", "tree on", "tree off", "mount"];
+      const items = ["status", "checkpoint", "rewind", "watch", "fan-in", "tree on", "tree off", "mount"];
       const filtered = items.filter((item) => item.startsWith(prefix));
       return filtered.length > 0
         ? filtered.map((item) => ({ value: item, label: item }))

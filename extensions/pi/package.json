@@ -4,6 +4,13 @@
   "description": "Checkpoint/rewind extension for the Pi coding agent backed by ContextFS agentvfs daemon",
   "license": "Apache-2.0",
   "author": "ContextFS",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "test": "node --import ./tests/register.mjs --test tests/*.test.ts"
+  },
   "files": [
     "src/",
     "README.md",

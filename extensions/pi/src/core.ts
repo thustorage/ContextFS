@@ -11,6 +11,16 @@ import { mkdir, readFile, rename, writeFile } from "fs/promises";
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import type { CheckpointData } from "./state.js";
+import {
+  ensureRepoWorkspace,
+  pingRepo,
+  repoCommit,
+  repoReset,
+} from "./repo_backend.js";
+import type { BackendKind, RepoWorkspace } from "./repo_backend.js";
+
+export { ensureRepoWorkspace, pingRepo };
+export type { BackendKind, RepoWorkspace };
 
 // ============================================================================
 // Constants
@@ -155,6 +165,8 @@ export interface CreateCheckpointOpts {
   turnIndex: number;
   trigger: "resume" | "pre-tool" | "tool" | "before-restore" | "before-tree-restore" | "manual";
   description?: string;
+  backend?: BackendKind;
+  workspace?: RepoWorkspace;
 }
 
 export interface CheckpointResult {
@@ -179,6 +191,15 @@ export interface PersistedCheckpointState {
 export async function createCheckpoint(
   opts: CreateCheckpointOpts
 ): Promise<CheckpointResult> {
+  if (opts.backend === "repo") {
+    if (!opts.workspace) throw new Error("repo backend requires a workspace");
+    return repoCommit(opts.socket, opts.workspace, {
+      label: opts.label || "checkpoint",
+      sessionId: opts.sessionId,
+      turnIndex: opts.turnIndex,
+      trigger: opts.trigger,
+    });
+  }
   const args = opts.label ? ["checkpoint", opts.label] : ["checkpoint"];
   const out = await runCtl(opts.socket, args);
   const commitHash = out.split("\n")[0].trim();
@@ -188,8 +209,14 @@ export async function createCheckpoint(
 /** Roll back to a checkpoint target (label or commit hash). */
 export async function rollbackTo(
   socket: string,
-  target: string
+  target: string,
+  backend: BackendKind = "legacy",
+  workspace?: RepoWorkspace,
 ): Promise<string> {
+  if (backend === "repo") {
+    if (!workspace) throw new Error("repo backend requires a workspace");
+    return repoReset(socket, workspace, target);
+  }
   const out = await runCtl(socket, ["rollback", target]);
   return out.split("\n")[0].trim();
 }

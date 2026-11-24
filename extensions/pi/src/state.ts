@@ -4,6 +4,8 @@
  * Mutable state shared between index.ts, commands.ts, and ui.ts.
  */
 
+import type { BackendKind, RepoWorkspace } from "./repo_backend.js";
+
 export interface CheckpointData {
   /** Unique checkpoint ID (used internally) */
   id: string;
@@ -21,6 +23,8 @@ export interface CheckpointData {
   description?: string;
   /** Epoch ms when created */
   timestamp: number;
+  /** Store that owns commitHash; older metadata defaults to legacy. */
+  backend?: BackendKind;
 }
 
 export interface TreeRestoreData {
@@ -36,6 +40,10 @@ export interface RewindState {
   agentvfsAvailable: boolean;
   /** Path to agentvfs control socket */
   socketPath: string | null;
+  /** Active control plane; legacy remains the fallback. */
+  backend: BackendKind;
+  /** repo-authority workspace, when backend is repo. */
+  workspace: RepoWorkspace | null;
   /** agentvfs FUSE mount containing the Pi cwd */
   mountPoint: string | null;
   /** Current session ID (UUID) */
@@ -80,6 +88,8 @@ export function createInitialState(): RewindState {
   return {
     agentvfsAvailable: false,
     socketPath: null,
+    backend: "legacy",
+    workspace: null,
     mountPoint: null,
     sessionId: null,
     workspaceRoot: null,
@@ -102,6 +112,8 @@ export function resetState(state: RewindState): void {
   const treeIntegrationEnabled = state.treeIntegrationEnabled;
   state.agentvfsAvailable = false;
   state.socketPath = null;
+  state.backend = "legacy";
+  state.workspace = null;
   state.mountPoint = null;
   state.sessionId = null;
   state.workspaceRoot = null;

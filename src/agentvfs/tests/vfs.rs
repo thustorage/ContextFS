@@ -3954,6 +3954,31 @@ fn notify_merge_emits_invalidation_batch() {
     assert_eq!(read_file(&fs, "/theirs.txt").unwrap(), b"theirs");
 }
 
+#[test]
+fn notify_revert_emits_invalidation_batch() {
+    let (_t, mut fs) = mount("main");
+    fs.set_notify_for_test(true);
+    let sink = Arc::new(NotifyCapture::default());
+    fs.install_notify_sink(sink.clone(), dark_flag());
+
+    write_file(&fs, "/value.txt", b"a").unwrap();
+    let r1 = fs.commit().unwrap();
+    let c1 = fs.object_store().read_ref("main").unwrap().unwrap();
+    write_file(&fs, "/value.txt", b"b").unwrap();
+    fs.commit().unwrap();
+    let c2 = fs.object_store().read_ref("main").unwrap().unwrap();
+    sink.batches.lock().unwrap().clear();
+
+    let reverted = fs.revert(&c1).unwrap();
+    assert_eq!(reverted.root, r1);
+    assert_eq!(fs.object_store().read_commit(&reverted.commit).unwrap().parents, vec![c2]);
+    assert_eq!(read_file(&fs, "/value.txt").unwrap(), b"a");
+    let batches = sink.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1, "one INVALIDATE_ALL per mounted revert: {batches:?}");
+    assert!(batches[0].is_invalidate_all());
+    assert!(batches[0].records().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // p120 — notify phase 2: the conditional TTL + the ATTR_UPDATE pushes
 // ---------------------------------------------------------------------------

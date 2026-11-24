@@ -152,6 +152,22 @@ impl Workspace {
         Ok(target)
     }
 
+    pub fn revert(
+        &self,
+        target: &Hash,
+        provenance: &CommitProvenance,
+    ) -> io::Result<CommitPublication> {
+        let published = self
+            .repo
+            .revert_with_provenance(&self.branch, target, provenance)?;
+        self.refresh()?;
+        Ok(published)
+    }
+
+    pub fn branch_delete(&self) -> io::Result<bool> {
+        self.repo.branch_delete(&self.branch)
+    }
+
     pub fn status(&self) -> io::Result<WorkspaceStatus> {
         Ok(WorkspaceStatus {
             deployment: self.deployment,

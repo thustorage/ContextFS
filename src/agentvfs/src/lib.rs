@@ -31,6 +31,7 @@ pub mod notify;
 pub mod object_store;
 pub mod pack_store;
 pub mod repository;
+pub mod retention;
 mod reuse_cache;
 pub mod transfer;
 pub mod tree_delta;

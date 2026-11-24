@@ -2147,6 +2147,51 @@ fn async_harvest_merge_does_not_land_mounted_capture_into_other_branch() {
     assert!(!committed(&store, "alt").contains_key(b"/main-only.txt".as_slice()));
 }
 
+#[test]
+fn async_harvest_revert_force_lands_before_forward_publication() {
+    if !have_tools() {
+        eprintln!("skip: no debugfs/mke2fs");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = tmp.path().join("store");
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).expect("mkdir images");
+    let fs = mount_at(&store, &tmp.path().join("cache"), Some((&images, 64)));
+    let h = fs.checkpoint_handle();
+    let (staging, fixups) = battery_upper_staging();
+    build_upper_image(staging.path(), &fixups, &images);
+    let base = h.commit().expect("commit base");
+    let base_commit = fs.object_store().read_ref("main").unwrap().unwrap();
+
+    let host = tmp.path().join("payload");
+    std::fs::write(&host, b"capture before revert").unwrap();
+    let out = Command::new("debugfs")
+        .arg("-w")
+        .arg("-R")
+        .arg(format!("write {} /upper/revert-tail.txt", host.display()))
+        .arg(images.join("upper.img"))
+        .output()
+        .expect("debugfs edit");
+    assert!(out.status.success(), "debugfs edit failed: {out:?}");
+    h.capture().expect("capture revert tail");
+
+    let reverted = fs.revert(&base_commit).unwrap();
+    assert_eq!(reverted.root, base.root);
+    assert_ne!(reverted.commit, base_commit);
+    let commit = fs.object_store().read_commit(&reverted.commit).unwrap();
+    assert_eq!(commit.parents.len(), 1);
+    let landed = commit.parents[0];
+    assert_ne!(landed, base_commit);
+    let landed_root = fs.object_store().read_commit(&landed).unwrap().tree;
+    let landed_tree = agentvfs::working_tree::WorkingTree::new();
+    agentvfs::tree_serialize::rebuild_working_tree(&landed_root, fs.object_store(), &landed_tree)
+        .unwrap();
+    assert!(landed_tree.lookup(b"/revert-tail.txt").is_some());
+    assert!(!committed(&store, "main").contains_key(b"/revert-tail.txt".as_slice()));
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(reverted.commit));
+}
+
 /// The crash window (spec hazard 4 + validation item 1's "drop between
 /// capture and land"): with a capture unlanded, the CAS ref is unchanged
 /// (the checkpoint never existed), a restart discards the orphaned

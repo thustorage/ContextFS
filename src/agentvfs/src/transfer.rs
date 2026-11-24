@@ -288,6 +288,7 @@ fn publish_ref(
     }
     let pending: Vec<Hash> = store.pending_snapshot().into_iter().collect();
     store.fsync_pending(&pending)?;
+    crate::retention::retain_ref_history(store, remote_ref, expected_old)?;
     if !store.compare_and_swap_ref(remote_ref, expected_old, root)? {
         return Err(CasError::InvalidInput(format!(
             "fetch ref '{remote_ref}' changed during closure transfer"

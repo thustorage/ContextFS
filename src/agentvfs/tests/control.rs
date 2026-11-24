@@ -759,10 +759,21 @@ fn active_merge_plan_pins_history_until_abort() {
     );
 
     assert!(fs.merge_abort(&plan.id).unwrap());
+    assert_eq!(
+        fs.object_store()
+            .read_ref(&agentvfs::retention::retention_ref("feature", &theirs))
+            .unwrap(),
+        Some(theirs),
+        "branch deletion leaves an explicit retention root after the plan closes"
+    );
+    assert!(
+        agentvfs::retention::forget_ref_history(fs.object_store(), "feature", &theirs).unwrap(),
+        "aborted plan no longer needs retention; deleting it is an explicit operation"
+    );
     fs.object_store().gc(false).unwrap();
     assert!(
         fs.object_store().read_commit(&theirs).is_err(),
-        "aborted plan releases the otherwise unreachable source history"
+        "after explicit retention cleanup, the otherwise unreachable source history is reclaimed"
     );
 }
 
@@ -837,6 +848,35 @@ fn merge_plan_and_custom_resolution_survive_restart_and_gc() {
     assert!(fs.merge_abort(&ready.id).unwrap());
     fs.object_store().gc(false).unwrap();
     assert!(fs.object_store().read_blob(&custom).is_err());
+}
+
+#[test]
+fn revert_roundtrip_and_gc() {
+    let (_t, fs) = mount("main");
+    write_file(&fs, "/value.txt", b"a").unwrap();
+    let r1 = fs.commit().unwrap();
+    let c1 = fs.object_store().read_ref("main").unwrap().unwrap();
+    write_file(&fs, "/value.txt", b"b").unwrap();
+    let r2 = fs.commit().unwrap();
+    let c2 = fs.object_store().read_ref("main").unwrap().unwrap();
+
+    let r3 = fs.revert(&c1).unwrap();
+    assert_eq!(r3.root, r1);
+    assert_eq!(fs.object_store().read_commit(&r3.commit).unwrap().parents, vec![c2]);
+    assert_eq!(read_file(&fs, "/value.txt").unwrap(), b"a");
+    let r4 = fs.revert(&c2).unwrap();
+    assert_eq!(r4.root, r2);
+    assert_eq!(fs.object_store().read_commit(&r4.commit).unwrap().parents, vec![r3.commit]);
+    assert_eq!(read_file(&fs, "/value.txt").unwrap(), b"b");
+    let noop = fs.revert(&c2).unwrap();
+    assert_eq!(noop.commit, r4.commit);
+
+    let pending: Vec<_> = fs.object_store().drain_pending().into_iter().collect();
+    fs.object_store().fsync_pending(&pending).unwrap();
+    fs.object_store().gc(false).unwrap();
+    for commit in [c1, c2, r3.commit, r4.commit] {
+        assert!(fs.object_store().read_commit(&commit).is_ok());
+    }
 }
 
 #[test]

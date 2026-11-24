@@ -95,6 +95,7 @@ fn list_ref_trees(fs: &AgentVfs) -> Vec<(String, Hash)> {
         .list_refs()
         .unwrap()
         .into_iter()
+        .filter(|(name, _)| !agentvfs::retention::is_history_ref(name))
         .map(|(name, target)| {
             let root = fs.object_store().tree_root_for_ref(&target).unwrap();
             (name, root)
@@ -771,7 +772,12 @@ fn verify_store(store: &Path, parent: Option<&Path>, expect: &[(&str, &[u8])]) {
         None => ObjectStore::new_pack(store),
     };
     os.init_layout().expect("verify open");
-    let refs = os.list_refs().unwrap();
+    let refs: Vec<_> = os
+        .list_refs()
+        .unwrap()
+        .into_iter()
+        .filter(|(name, _)| !agentvfs::retention::is_history_ref(name))
+        .collect();
     assert_eq!(refs.len(), 1, "one ref per store in this scenario");
     for (name, target) in refs {
         assert_eq!(name, "main");
@@ -933,7 +939,16 @@ fn sandbox_children_fetch_and_merge_into_advanced_parent() {
         parent.object_store().read_commit(&merged2.commit).unwrap().parents,
         vec![merged1.commit, c2_head]
     );
-    assert_eq!(parent.object_store().list_refs().unwrap().len(), 3);
+    assert_eq!(
+        parent
+            .object_store()
+            .list_refs()
+            .unwrap()
+            .into_iter()
+            .filter(|(name, _)| !agentvfs::retention::is_history_ref(name))
+            .count(),
+        3
+    );
 
     drop(c1);
     drop(c2);

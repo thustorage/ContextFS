@@ -212,6 +212,7 @@ pub(crate) fn reset_ref_to_tree(store: &ObjectStore, branch: &str, root: Hash) -
         }
     }
     let target = canonical_legacy_commit(store, &root)?;
+    crate::retention::retain_ref_history(store, branch, expected).map_err(map_cas)?;
     if !store
         .compare_and_swap_ref(branch, expected, &target)
         .map_err(map_cas)?
@@ -243,6 +244,7 @@ pub(crate) fn reset_ref_to_target(
     if expected == Some(target) {
         return Ok(target);
     }
+    crate::retention::retain_ref_history(store, branch, expected).map_err(map_cas)?;
     if !store
         .compare_and_swap_ref(branch, expected, &target)
         .map_err(map_cas)?
@@ -361,6 +363,37 @@ impl Repository {
         reset_ref_to_target(&self.store, branch, root, target)
     }
 
+    /// Revert a commit or legacy tree by publishing its root as a new commit
+    /// whose parent is the current branch head. Unlike reset_to_target, the
+    /// head moves forward. An unborn branch creates a root commit.
+    pub fn revert(&self, branch: &str, target: &Hash) -> io::Result<CommitPublication> {
+        self.revert_with_provenance(branch, target, &CommitProvenance::default())
+    }
+
+    pub fn revert_with_provenance(
+        &self,
+        branch: &str,
+        target: &Hash,
+        provenance: &CommitProvenance,
+    ) -> io::Result<CommitPublication> {
+        let _control = self.lock();
+        let root = self.store.tree_root_for_ref(target).map_err(map_cas)?;
+        let expected = self.store.read_ref(branch).map_err(map_cas)?;
+        let mut provenance = provenance.clone();
+        if provenance.label.is_empty() {
+            provenance.label = format!("revert {target}");
+        } else {
+            provenance.label = format!("revert {target}; {}", provenance.label);
+        }
+        publish_tree_commit_expected_with_provenance(
+            &self.store,
+            branch,
+            root,
+            expected,
+            &provenance,
+        )
+    }
+
     pub fn status(
         &self,
         branch: &str,
@@ -427,6 +460,15 @@ impl Repository {
     pub fn show(&self, target: &Hash) -> io::Result<crate::inspection::CommitDetails> {
         let _control = self.lock();
         crate::inspection::show(&self.store, target).map_err(map_cas)
+    }
+
+    pub fn branch_delete(&self, name: &str) -> io::Result<bool> {
+        let _control = self.lock();
+        let Some(head) = self.store.read_ref(name).map_err(map_cas)? else {
+            return Ok(false);
+        };
+        crate::retention::retain_ref_history(&self.store, name, Some(head)).map_err(map_cas)?;
+        self.store.delete_ref(name).map_err(map_cas)
     }
 
     pub fn fetch_ref(

@@ -4890,6 +4890,42 @@ impl AgentVfs {
         })
     }
 
+    /// Revert a commit by publishing its tree with the current head as parent,
+    /// then refresh the mounted view. This is not a reset: history moves forward.
+    pub fn revert(&self, target: &Hash) -> io::Result<CommitOutcome> {
+        let control = self.control_lock();
+        self.store.tree_root_for_ref(target).map_err(map_cas)?;
+        self.force_land_locked(&control.branch)?;
+        let published = crate::repository::Repository::from_arc(self.store.clone())
+            .revert(&control.branch, target)?;
+        self.swap_tree(&published.root, None)?;
+        self.last_open_rewound
+            .lock()
+            .expect("last open rewound mutex poisoned")
+            .clear();
+        drop(control);
+        if self.notify_on {
+            let batch = crate::notify::NotifyBatch::invalidate_all();
+            let carries = !batch.is_empty();
+            let live = self.notify_live();
+            self.notify_push(batch);
+            if carries && live {
+                let (applied, _took) =
+                    self.notify_wait_applied(std::time::Duration::from_millis(NOTIFY_APPLY_ACK_MS));
+                if !applied {
+                    crate::census::stage_gauge(crate::census::Stage::NotifyApplyAckTimeout, 1);
+                }
+            }
+        }
+        Ok(CommitOutcome {
+            root: published.root,
+            commit: published.commit,
+            objects: 0,
+            ingest: IngestStats::default(),
+            harvest: None,
+        })
+    }
+
     /// Fetch a source branch's exact commit closure into a local tracking ref.
     /// The mounted view is unchanged; the fetched ref can feed merge_plan.
     /// The control lock is held throughout transfer, serializing ref-plane
@@ -4973,7 +5009,7 @@ impl AgentVfs {
                 format!("agentvfs: cannot delete the mounted branch '{name}'"),
             ));
         }
-        self.store.delete_ref(name).map_err(map_cas)
+        crate::repository::Repository::from_arc(self.store.clone()).branch_delete(name)
     }
 
     /// p112c/d: the GC verb. Maintenance operation — runs the sweep with the
@@ -5069,6 +5105,9 @@ impl AgentVfs {
         let mut refs = Vec::with_capacity(targets.len());
         let mut commit_refs = Vec::new();
         for (name, target) in targets {
+            if crate::retention::is_history_ref(&name) {
+                continue;
+            }
             let root = self.store.tree_root_for_ref(&target).map_err(map_cas)?;
             refs.push((name.clone(), hash_to_hex(&root)));
             if self.store.object_tag(&target).map_err(map_cas)?.as_slice() == COMMIT_TAG {
@@ -5361,6 +5400,7 @@ impl AgentVfs {
         let mut control = self.control_lock();
         let expected = self.store.read_ref(&state.branch).map_err(map_cas)?;
         let target = state.commit.unwrap_or(state.root);
+        crate::retention::retain_ref_history(&self.store, &state.branch, expected).map_err(map_cas)?;
         if !self
             .store
             .compare_and_swap_ref(&state.branch, expected, &target)

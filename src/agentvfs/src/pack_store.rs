@@ -87,7 +87,7 @@
 //!
 //! Locking: the owning ObjectStore's pending mutex serializes all appends;
 //! mutating PackStore methods take the caller's pending guard as proof.
-//! Internal lock order: pending → append → read.
+//! Internal lock order: pending → ref_mutation → append → read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
@@ -98,6 +98,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::commit::{decode_commit, COMMIT_TAG};
 use crate::error::{CasError, Result};
+use crate::fan_in::{FanInStepStatus, StoredFanInReport};
 use crate::hash::{hash_to_hex, object_hash, Hash, ZERO_HASH};
 use crate::merge_state::{MergeResolution, StoredMergePlan};
 use crate::object_store::{manifest_chunk_count, BlobHandle};
@@ -277,6 +278,7 @@ pub enum CompactMetaOutcome {
 
 pub struct PackStore {
     root: PathBuf,
+    ref_mutation: Mutex<()>,
     /// None until init_layout completes.
     append: Mutex<Option<AppendState>>,
     read: RwLock<ReadState>,
@@ -1412,6 +1414,7 @@ impl PackStore {
     pub(crate) fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            ref_mutation: Mutex::new(()),
             append: Mutex::new(None),
             read: RwLock::new(ReadState {
                 index: TieredIndex::new(PackIdx::empty(), HashMap::new()),
@@ -2140,6 +2143,10 @@ impl PackStore {
         pending: &BTreeSet<Hash>,
         expected: Option<Option<Hash>>,
     ) -> Result<bool> {
+        let ref_mutation = self
+            .ref_mutation
+            .lock()
+            .map_err(|_| lock_poisoned("pack ref mutation"))?;
         let mut ap_lk = self
             .append
             .lock()
@@ -2207,6 +2214,7 @@ impl PackStore {
                 .insert(name.to_string(), HeadState { root: *root, seqno });
             wr.heads.clone()
         };
+        drop(ref_mutation);
         // The heads cache's persist point: the fsynced prefix just advanced
         // to (data_sync_offset, meta_len) with this Head as the anchor.
         // Best-effort — a lost snapshot costs one full scan at the next open.
@@ -2243,6 +2251,28 @@ impl PackStore {
     /// (torn record truncated away) or to the deletion (complete record) —
     /// never a third state. Returns true when the ref existed.
     pub(crate) fn delete_ref(&self, name: &str, pending: &BTreeSet<Hash>) -> Result<bool> {
+        self.delete_ref_inner(name, pending, None)
+    }
+
+    pub(crate) fn compare_and_delete_ref(
+        &self,
+        name: &str,
+        expected: &Hash,
+        pending: &BTreeSet<Hash>,
+    ) -> Result<bool> {
+        self.delete_ref_inner(name, pending, Some(*expected))
+    }
+
+    fn delete_ref_inner(
+        &self,
+        name: &str,
+        pending: &BTreeSet<Hash>,
+        expected: Option<Hash>,
+    ) -> Result<bool> {
+        let ref_mutation = self
+            .ref_mutation
+            .lock()
+            .map_err(|_| lock_poisoned("pack ref mutation"))?;
         let mut ap_lk = self
             .append
             .lock()
@@ -2253,7 +2283,8 @@ impl PackStore {
                 .read
                 .read()
                 .map_err(|_| lock_poisoned("pack read-state"))?;
-            if !rd.heads.contains_key(name) {
+            let current = rd.heads.get(name).map(|head| head.root);
+            if current.is_none() || expected.is_some_and(|expected| current != Some(expected)) {
                 return Ok(false);
             }
         }
@@ -2299,6 +2330,7 @@ impl PackStore {
             wr.heads.remove(name);
             wr.heads.clone()
         };
+        drop(ref_mutation);
         // Same persist point as write_ref: the fsynced prefix advanced with
         // the tombstone as the anchor; the snap simply lacks the name.
         let _ = persist_heads_snap(&self.root, data_sync_offset, &heads);
@@ -2349,7 +2381,8 @@ impl PackStore {
     /// GC 结果度量（p112c/d）。
     #[cfg(test)]
     pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
-        self.compact_ext(pending, &[], false, None, &[]).map(|_| ())
+        self.compact_ext(pending, &[], false, None, &[], &[])
+            .map(|_| ())
     }
 
     /// p112c/d: the parameterized sweep. `extra_roots` extend the mark root
@@ -2366,12 +2399,17 @@ impl PackStore {
         reclaim_mem: bool,
         parent: Option<&PackStore>,
         merge_plans: &[StoredMergePlan],
+        fan_in_reports: &[StoredFanInReport],
     ) -> Result<GcOutcome> {
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
                 "compact requires an empty pending set (checkpoint first)".into(),
             ));
         }
+        let _ref_mutation = self
+            .ref_mutation
+            .lock()
+            .map_err(|_| lock_poisoned("pack ref mutation"))?;
         let mut ap_lk = self
             .append
             .lock()
@@ -2405,21 +2443,21 @@ impl PackStore {
         let mut linked_mem_anchors: BTreeSet<(Hash, Hash)> = BTreeSet::new();
         let mut stack: Vec<Hash> = heads_snap.values().map(|h| h.root).collect();
         stack.extend_from_slice(extra_roots);
-        // Active merge plans are retention roots: their three commits and
-        // any resolved tree keep the whole DAG alive. Custom resolutions may
-        // also introduce blob/attrs objects not yet named by a commit.
-        for stored in merge_plans {
-            marked.insert(stored.object_hash);
-            stack.push(stored.plan.base);
-            stack.push(stored.plan.ours);
-            stack.push(stored.plan.theirs);
-            if let Some(tree) = stored.plan.tree {
+        fn push_merge_plan_roots(
+            stack: &mut Vec<Hash>,
+            marked: &mut BTreeSet<Hash>,
+            plan: &crate::merge_state::MergePlan,
+        ) {
+            stack.push(plan.base);
+            stack.push(plan.ours);
+            stack.push(plan.theirs);
+            if let Some(tree) = plan.tree {
                 stack.push(tree);
             }
-            if let Some(commit) = stored.plan.prepared_commit {
+            if let Some(commit) = plan.prepared_commit {
                 stack.push(commit);
             }
-            for conflict in &stored.plan.conflicts {
+            for conflict in &plan.conflicts {
                 if let Some(MergeResolution::Entry(entry)) = conflict.resolution {
                     if entry.kind == EntryKind::Tree && !entry.hash.is_zero() {
                         stack.push(entry.hash);
@@ -2429,6 +2467,28 @@ impl PackStore {
                     if let Some(attrs) = entry.attrs {
                         marked.insert(attrs);
                     }
+                }
+            }
+        }
+        // Active merge plans are retention roots: their three commits and
+        // any resolved tree keep the whole DAG alive. Custom resolutions may
+        // also introduce blob/attrs objects not yet named by a commit.
+        for stored in merge_plans {
+            marked.insert(stored.object_hash);
+            push_merge_plan_roots(&mut stack, &mut marked, &stored.plan);
+        }
+        for stored in fan_in_reports {
+            marked.insert(stored.object_hash);
+            stack.push(stored.report.initial_head);
+            stack.push(stored.report.final_head);
+            for step in &stored.report.steps {
+                stack.push(step.source_commit);
+                match &step.status {
+                    FanInStepStatus::Planned { plan } | FanInStepStatus::Conflicted { plan } => {
+                        push_merge_plan_roots(&mut stack, &mut marked, plan);
+                    }
+                    FanInStepStatus::Integrated { commit, .. } => stack.push(*commit),
+                    FanInStepStatus::Pending | FanInStepStatus::Failed { .. } => {}
                 }
             }
         }
@@ -2969,6 +3029,10 @@ impl PackStore {
                 "compact_meta requires an empty pending set (checkpoint first)".into(),
             ));
         }
+        let _ref_mutation = self
+            .ref_mutation
+            .lock()
+            .map_err(|_| lock_poisoned("pack ref mutation"))?;
         let mut ap_lk = self
             .append
             .lock()

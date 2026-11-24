@@ -133,6 +133,54 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "fan-in",
+        values: &["workspace", "operation-id"],
+        multi: &["source"],
+        switches: &["continue-on-conflict"],
+    },
+    Spec {
+        op: "fan-in-status",
+        values: &["operation-id"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "fan-in-list",
+        values: &[],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "fan-in-abort",
+        values: &["operation-id"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "fan-in-forget",
+        values: &["operation-id"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "remote-list",
+        values: &["prefix"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "remote-prune",
+        values: &["remote-ref", "expected-old"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "remote-forget",
+        values: &["remote-ref", "head"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "merge-plan",
         values: &["workspace", "source"],
         multi: &[],
@@ -179,7 +227,7 @@ const OPS: &[Spec] = &[
 // Commit/merge-commit/revert all accept provenance flags.
 fn provenance_values(op: &str) -> &'static [&'static str] {
     match op {
-        "commit" | "merge-commit" | "revert" => PROVENANCE,
+        "commit" | "merge-commit" | "revert" | "fan-in" => PROVENANCE,
         _ => &[],
     }
 }
@@ -310,7 +358,7 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
     let mut request = Map::new();
     request.insert("op".into(), json!(spec.op));
     match spec.op {
-        "ping" | "shutdown" | "workspace-list" | "checkpoint" | "gc" => {}
+        "ping" | "shutdown" | "workspace-list" | "fan-in-list" | "checkpoint" | "gc" => {}
         "workspace-detach" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
             request.insert("discard".into(), json!(map.switches.contains(&"discard")));
@@ -373,6 +421,36 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
                 request.insert("source_parents".into(), json!(parents));
             }
             optional_hex(map, "expected-old", "expected_old", &mut request)?;
+        }
+        "fan-in" => {
+            require(map, spec, "workspace", "workspace", &mut request)?;
+            require(map, spec, "operation-id", "operation_id", &mut request)?;
+            let sources = map.multi.get("source").cloned().unwrap_or_default();
+            if sources.is_empty() {
+                return Err(String::from("op 'fan-in' requires at least one --source"));
+            }
+            request.insert("sources".into(), json!(sources));
+            request.insert(
+                "continue_on_conflict".into(),
+                json!(map.switches.contains(&"continue-on-conflict")),
+            );
+            insert_provenance(map, &mut request)?;
+        }
+        "fan-in-status" | "fan-in-abort" | "fan-in-forget" => {
+            require(map, spec, "operation-id", "operation_id", &mut request)?;
+        }
+        "remote-list" => {
+            optional(map, "prefix", "prefix", &mut request);
+        }
+        "remote-prune" => {
+            require(map, spec, "remote-ref", "remote_ref", &mut request)?;
+            require(map, spec, "expected-old", "expected_old", &mut request)?;
+            optional_hex(map, "expected-old", "expected_old", &mut request)?;
+        }
+        "remote-forget" => {
+            require(map, spec, "remote-ref", "remote_ref", &mut request)?;
+            require(map, spec, "head", "head", &mut request)?;
+            optional_hex(map, "head", "head", &mut request)?;
         }
         "merge-plan" => {
             require(map, spec, "workspace", "workspace", &mut request)?;

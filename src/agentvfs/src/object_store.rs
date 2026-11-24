@@ -156,11 +156,19 @@ impl ObjectStore {
         self.parent.as_deref()
     }
 
-    pub(crate) fn create_transfer_pin(&self, id: &str, root: Option<&Hash>) -> Result<Option<std::fs::File>> {
+    pub(crate) fn create_transfer_pin(
+        &self,
+        id: &str,
+        root: Option<&Hash>,
+    ) -> Result<Option<std::fs::File>> {
         match &self.backend {
             Backend::Dir => Ok(None),
             Backend::Pack(_) => {
-                let mut roots: Vec<Hash> = self.list_refs()?.into_iter().map(|(_, root)| root).collect();
+                let mut roots: Vec<Hash> = self
+                    .list_refs()?
+                    .into_iter()
+                    .map(|(_, root)| root)
+                    .collect();
                 if let Some(root) = root {
                     if self.object_exists(root) && !roots.contains(root) {
                         roots.push(*root);
@@ -467,8 +475,7 @@ impl ObjectStore {
                     return Ok(());
                 }
                 use std::os::unix::fs::FileExt;
-                view.file
-                    .read_exact_at(buf, view.payload_offset + offset)?;
+                view.file.read_exact_at(buf, view.payload_offset + offset)?;
                 Ok(())
             }
             Some(chunks) => {
@@ -1027,11 +1034,13 @@ impl ObjectStore {
                     ));
                 }
                 let merge_plans = self.list_merge_plans()?;
+                let fan_in_reports = self.list_fan_in_reports()?;
                 let lk = self
                     .pending
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.compact_ext(&lk, &[], false, None, &merge_plans).map(|_| ())
+                p.compact_ext(&lk, &[], false, None, &merge_plans, &fan_in_reports)
+                    .map(|_| ())
             }
         }
     }
@@ -1070,12 +1079,12 @@ impl ObjectStore {
         }
     }
 
-/// p112: pin the parent store for GC-exclusion while this layered child
-/// is alive. Writes pins/<child_id> in the parent with the parent's
-/// live head set (the complete closure this child can reference), and
-/// holds the flock until the store drops. No-op error on a non-layered
-/// store.
-pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
+    /// p112: pin the parent store for GC-exclusion while this layered child
+    /// is alive. Writes pins/<child_id> in the parent with the parent's
+    /// live head set (the complete closure this child can reference), and
+    /// holds the flock until the store drops. No-op error on a non-layered
+    /// store.
+    pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
         let Some(parent) = &self.parent else {
             return Err(CasError::InvalidInput(
                 "pin_parent on a non-layered store".into(),
@@ -1133,14 +1142,23 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
                     Backend::Dir => None,
                 });
                 let merge_plans = self.list_merge_plans()?;
-                p.compact_ext(&lk, &pin_roots, reclaim_mem, parent_pack, &merge_plans)
+                let fan_in_reports = self.list_fan_in_reports()?;
+                p.compact_ext(
+                    &lk,
+                    &pin_roots,
+                    reclaim_mem,
+                    parent_pack,
+                    &merge_plans,
+                    &fan_in_reports,
+                )
             }
         }
     }
 
     /// Read a branch ref. Ok(None) = no such ref. Names are validated
     /// identically on both backends (`[A-Za-z0-9._/-]+`, no `..`, max 128).
-    pub fn read_ref(&self, name: &str) -> Result<Option<Hash>> {        validate_ref_name(name)?;
+    pub fn read_ref(&self, name: &str) -> Result<Option<Hash>> {
+        validate_ref_name(name)?;
         match &self.backend {
             Backend::Dir => dir_read_ref(&self.root, name),
             Backend::Pack(p) => p.read_ref(name),
@@ -1218,6 +1236,29 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
         }
     }
 
+    pub fn compare_and_delete_ref(&self, name: &str, expected: &Hash) -> Result<bool> {
+        validate_ref_name(name)?;
+        match &self.backend {
+            Backend::Dir => {
+                let _lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                if dir_read_ref(&self.root, name)? != Some(*expected) {
+                    return Ok(false);
+                }
+                dir_delete_ref(&self.root, name)
+            }
+            Backend::Pack(p) => {
+                let lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                p.compare_and_delete_ref(name, expected, &lk)
+            }
+        }
+    }
+
     pub(crate) fn write_object(&self, tag: &[u8], body: &[u8]) -> Result<Hash> {
         let hash = object_hash(tag, body);
         self.write_object_keyed(tag, body, &hash)?;
@@ -1233,11 +1274,22 @@ pub fn pin_parent(&self, child_id: &str) -> Result<std::fs::File> {
 
     /// Transfer flattens destination layers: every fetched object is owned by
     /// the destination even when its parent currently holds the same bytes.
-    pub(crate) fn write_transfer_object_keyed(&self, tag: &[u8], body: &[u8], hash: &Hash) -> Result<()> {
+    pub(crate) fn write_transfer_object_keyed(
+        &self,
+        tag: &[u8],
+        body: &[u8],
+        hash: &Hash,
+    ) -> Result<()> {
         self.write_object_keyed_impl(tag, body, hash, false)
     }
 
-    fn write_object_keyed_impl(&self, tag: &[u8], body: &[u8], hash: &Hash, dedup_parent: bool) -> Result<()> {
+    fn write_object_keyed_impl(
+        &self,
+        tag: &[u8],
+        body: &[u8],
+        hash: &Hash,
+        dedup_parent: bool,
+    ) -> Result<()> {
         match &self.backend {
             Backend::Dir => self.write_object_dir_keyed(tag, body, hash),
             Backend::Pack(p) => {
@@ -1604,7 +1656,6 @@ fn create_tmp_ref(tmp_dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
         "failed to allocate a unique temporary ref path",
     ))
 }
-
 
 fn validate_object_shards_writable(objects_dir: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;

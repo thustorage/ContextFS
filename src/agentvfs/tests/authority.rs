@@ -849,6 +849,42 @@ fn fetch_layered_read_only_source_and_remote_prefix() {
     assert_eq!(fetched["remote_ref"], json!("remotes/origin/main"));
     assert_eq!(fetched["commit"], json!(commit_hex));
     assert!(fetched["objects"].as_u64().unwrap() >= 3);
+    expect_error(
+        &authority,
+        json!({
+            "op": "fetch",
+            "source_store": child_root.to_string_lossy(),
+            "source_ref": "main",
+            "remote_ref": "remotes/origin/main",
+            "source_parents": [parent_root.to_string_lossy()],
+        }),
+        "would_block",
+    );
+    let refetched = ok(
+        &authority,
+        json!({
+            "op": "fetch",
+            "source_store": child_root.to_string_lossy(),
+            "source_ref": "main",
+            "remote_ref": "remotes/origin/main",
+            "source_parents": [parent_root.to_string_lossy()],
+            "expected_old": commit_hex,
+        }),
+    );
+    assert_eq!(refetched["commit"], json!(commit_hex));
+    assert!(refetched["objects_present"].as_u64().unwrap() >= 3);
+    expect_error(
+        &authority,
+        json!({
+            "op": "fetch",
+            "source_store": child_root.to_string_lossy(),
+            "source_ref": "main",
+            "remote_ref": "remotes/origin/main",
+            "source_parents": [parent_root.to_string_lossy()],
+            "expected_old": "0".repeat(64),
+        }),
+        "would_block",
+    );
 
     // the fetched closure is present in the authority's own store
     let shown = ok(&authority, json!({"op": "show", "target": commit_hex}));
@@ -1014,8 +1050,15 @@ fn wait_for_socket(path: &Path, child: &mut std::process::Child) {
         if let Ok(Some(status)) = child.try_wait() {
             panic!("serve exited early with {status}");
         }
-        if UnixStream::connect(path).is_ok() {
-            return;
+        if let Ok(mut stream) = UnixStream::connect(path) {
+            let mut response = Vec::new();
+            if stream.write_all(b"{\"op\":\"ping\"}\n").is_ok()
+                && stream.read_to_end(&mut response).is_ok()
+                && serde_json::from_slice::<Value>(&response)
+                    .is_ok_and(|value| value["ok"] == json!(true))
+            {
+                return;
+            }
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -1113,4 +1156,115 @@ fn serve_recovers_a_stale_socket_file() {
     roundtrip(&sock, r#"{"op":"shutdown"}"#);
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn fan_in_and_remote_wire_validation() {
+    let (tmp, authority) = open_authority();
+    let main_dir = tmp.path().join("main");
+    host(&authority, "main", "main", &main_dir);
+    write_file(&main_dir, "base.txt", "base");
+    let base = provenanced_commit(&authority, "main");
+    let source_dir = tmp.path().join("source");
+    ok(
+        &authority,
+        json!({
+            "op": "workspace-create",
+            "workspace": "source",
+            "branch": "remotes/source/main",
+            "from": base["commit"],
+            "root": source_dir.to_string_lossy(),
+        }),
+    );
+    write_file(&source_dir, "source.txt", "source");
+    let source = provenanced_commit(&authority, "source");
+
+    let empty = expect_error(
+        &authority,
+        json!({
+            "op": "fan-in",
+            "workspace": "main",
+            "operation_id": "wire-empty",
+            "sources": [],
+        }),
+        "invalid_input",
+    );
+    assert!(empty.contains("at least one source"), "message: {empty}");
+    let invalid_id = expect_error(
+        &authority,
+        json!({
+            "op": "fan-in",
+            "workspace": "main",
+            "operation_id": "../escape",
+            "sources": ["remotes/source/main"],
+        }),
+        "invalid_input",
+    );
+    assert!(!invalid_id.is_empty());
+    expect_error(
+        &authority,
+        json!({"op": "remote-list", "prefix": "agents/"}),
+        "invalid_input",
+    );
+    expect_error(
+        &authority,
+        json!({
+            "op": "remote-prune",
+            "remote_ref": "remotes/source/main",
+            "expected_old": "zz",
+        }),
+        "invalid_input",
+    );
+    expect_error(
+        &authority,
+        json!({
+            "op": "remote-forget",
+            "remote_ref": "agents/source/main",
+            "head": "0".repeat(64),
+        }),
+        "invalid_input",
+    );
+
+    let report = ok(
+        &authority,
+        json!({
+            "op": "fan-in",
+            "workspace": "main",
+            "operation_id": "wire-running",
+            "sources": ["remotes/source/main"],
+            "agent": "wire-test",
+        }),
+    );
+    assert_eq!(report["report"]["status"], json!("Complete"));
+    assert_eq!(
+        report["report"]["steps"][0]["source_commit"],
+        source["commit"]
+    );
+    let listed = ok(&authority, json!({"op": "fan-in-list"}));
+    assert_eq!(listed["reports"].as_array().unwrap().len(), 1);
+
+    let mut running = authority
+        .repository()
+        .fan_in_status("wire-running")
+        .unwrap();
+    running.status = agentvfs::fan_in::FanInReportStatus::Running;
+    authority
+        .repository()
+        .store()
+        .write_fan_in_report(&running)
+        .unwrap();
+    expect_error(
+        &authority,
+        json!({"op": "fan-in-forget", "operation_id": "wire-running"}),
+        "would_block",
+    );
+    let missing = ok(
+        &authority,
+        json!({
+            "op": "remote-prune",
+            "remote_ref": "remotes/missing/main",
+            "expected_old": "0".repeat(64),
+        }),
+    );
+    assert_eq!(missing["pruned"], json!(false));
 }

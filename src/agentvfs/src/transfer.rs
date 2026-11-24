@@ -11,7 +11,7 @@
 //! filesystem object tags; other state representations fail loudly.
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -275,23 +275,34 @@ fn verify_destination(store: &ObjectStore, root: &Hash) -> Result<()> {
     verify_manifests(store, &manifests)
 }
 
+fn assert_expected_ref(
+    store: &ObjectStore,
+    remote_ref: &str,
+    expected_old: Option<Hash>,
+) -> Result<()> {
+    if store.read_ref(remote_ref)? != expected_old {
+        return Err(CasError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("fetch ref '{remote_ref}' does not match expected-old"),
+        )));
+    }
+    Ok(())
+}
+
 fn publish_ref(
     store: &ObjectStore,
     root: &Hash,
     remote_ref: &str,
     expected_old: Option<Hash>,
 ) -> Result<()> {
-    if store.read_ref(remote_ref)? != expected_old {
-        return Err(CasError::InvalidInput(format!(
-            "fetch ref '{remote_ref}' does not match expected-old"
-        )));
-    }
+    assert_expected_ref(store, remote_ref, expected_old)?;
     let pending: Vec<Hash> = store.pending_snapshot().into_iter().collect();
     store.fsync_pending(&pending)?;
     crate::retention::retain_ref_history(store, remote_ref, expected_old)?;
     if !store.compare_and_swap_ref(remote_ref, expected_old, root)? {
-        return Err(CasError::InvalidInput(format!(
-            "fetch ref '{remote_ref}' changed during closure transfer"
+        return Err(CasError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("fetch ref '{remote_ref}' changed during closure transfer"),
         )));
     }
     Ok(())
@@ -340,6 +351,7 @@ pub fn import_commit_closure(
     let mut root = [0u8; 32];
     reader.read_exact(&mut root)?;
     let root = Hash(root);
+    assert_expected_ref(destination, remote_ref, expected_old)?;
     let _pins = TransferPin::acquire(destination, &transfer_id("import"), Some(&root))?;
     let mut stats = TransferStats::default();
     let mut seen = BTreeSet::new();
@@ -409,6 +421,7 @@ fn fetch_commit_with_source_pins(
     remote_ref: &str,
     expected_old: Option<Hash>,
 ) -> Result<FetchOutcome> {
+    assert_expected_ref(destination, remote_ref, expected_old)?;
     let _destination_pins =
         TransferPin::acquire(destination, &transfer_id("destination"), Some(root))?;
     let mut objects_present = 0;

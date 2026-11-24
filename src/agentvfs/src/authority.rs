@@ -408,6 +408,39 @@ pub enum Request {
         source_parents: Vec<String>,
         expected_old: Option<String>,
     },
+    FanIn {
+        workspace: String,
+        operation_id: String,
+        sources: Vec<String>,
+        #[serde(default)]
+        continue_on_conflict: bool,
+        agent: Option<String>,
+        task: Option<String>,
+        turn: Option<u64>,
+        tool_call: Option<String>,
+        label: Option<String>,
+    },
+    FanInStatus {
+        operation_id: String,
+    },
+    FanInList,
+    FanInAbort {
+        operation_id: String,
+    },
+    FanInForget {
+        operation_id: String,
+    },
+    RemoteList {
+        prefix: Option<String>,
+    },
+    RemotePrune {
+        remote_ref: String,
+        expected_old: String,
+    },
+    RemoteForget {
+        remote_ref: String,
+        head: String,
+    },
     MergePlan {
         workspace: String,
         source: String,
@@ -911,6 +944,100 @@ impl Authority {
                 source_parents,
                 expected_old.as_deref(),
             ),
+            Request::FanIn {
+                workspace,
+                operation_id,
+                sources,
+                continue_on_conflict,
+                agent,
+                task,
+                turn,
+                tool_call,
+                label,
+            } => {
+                let existing = match self.repo.fan_in_status(operation_id) {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error),
+                };
+                let branch = {
+                    let slot = registry.slot_mut(workspace)?;
+                    if !existing {
+                        if let Attached::Host(host) = &mut slot.attached {
+                            host.ensure_current()?;
+                            host.harvest()?;
+                        }
+                        if slot.attached.ws().tree().has_pending_delta() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "agentvfs: fan-in requires a clean target workspace; commit first",
+                            ));
+                        }
+                    }
+                    slot.attached.branch().to_string()
+                };
+                let request = crate::repository::FanInRequest {
+                    operation_id: operation_id.clone(),
+                    target_branch: branch,
+                    sources: sources.clone(),
+                    conflict_policy: if *continue_on_conflict {
+                        crate::fan_in::FanInConflictPolicy::Continue
+                    } else {
+                        crate::fan_in::FanInConflictPolicy::Stop
+                    },
+                    provenance: provenance_from(
+                        agent.clone(),
+                        task.clone(),
+                        *turn,
+                        tool_call.clone(),
+                        label.clone(),
+                    ),
+                };
+                let report = self.repo.fan_in(&request)?;
+                let (refreshed, refresh_error) =
+                    match registry.refresh_branch_slots(&self.repo, &report.target_branch, None) {
+                        Ok(refreshed) => (refreshed, Value::Null),
+                        Err(error) => (Vec::new(), json!(error.to_string())),
+                    };
+                Ok(json!({
+                    "report": report,
+                    "refreshed": refreshed,
+                    "refresh_error": refresh_error,
+                }))
+            }
+            Request::FanInStatus { operation_id } => Ok(json!({
+                "report": self.repo.fan_in_status(operation_id)?,
+            })),
+            Request::FanInList => Ok(json!({
+                "reports": self.repo.fan_in_reports()?,
+            })),
+            Request::FanInAbort { operation_id } => Ok(json!({
+                "report": self.repo.fan_in_abort(operation_id)?,
+            })),
+            Request::FanInForget { operation_id } => Ok(json!({
+                "operation_id": operation_id,
+                "forgotten": self.repo.fan_in_forget(operation_id)?,
+            })),
+            Request::RemoteList { prefix } => Ok(json!({
+                "refs": self.repo.remote_refs(prefix.as_deref())?,
+            })),
+            Request::RemotePrune {
+                remote_ref,
+                expected_old,
+            } => {
+                let expected = parse_hash_field("expected_old", expected_old)?;
+                Ok(json!({
+                    "remote_ref": remote_ref,
+                    "pruned": self.repo.remote_prune(remote_ref, expected)?,
+                }))
+            }
+            Request::RemoteForget { remote_ref, head } => {
+                let head = parse_hash_field("head", head)?;
+                Ok(json!({
+                    "remote_ref": remote_ref,
+                    "forgotten": self.repo.remote_forget(remote_ref, &head)?,
+                }))
+            }
             Request::MergePlan { workspace, source } => {
                 let slot = registry.slot(workspace)?;
                 let plan = slot.attached.ws().merge_plan(source)?;
@@ -1168,11 +1295,7 @@ impl Authority {
         source_parents: &[String],
         expected_old: Option<&str>,
     ) -> io::Result<Value> {
-        if !remote_ref.starts_with("remotes/") {
-            return Err(invalid(format!(
-                "remote_ref '{remote_ref}' must start with 'remotes/'"
-            )));
-        }
+        crate::remote::validate_remote_ref(remote_ref).map_err(map_cas)?;
         let expected_old = match expected_old {
             Some(hex) => Some(parse_hash_field("expected_old", hex)?),
             None => None,

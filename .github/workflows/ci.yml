@@ -205,3 +205,9 @@ jobs:
           CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
           NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
           OUT: ${{ runner.temp }}/gate31-process
+      - name: Fan-in collaboration gate
+        run: bash scripts/gate32-fan-in.sh
+        env:
+          CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
+          NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
+          OUT: ${{ runner.temp }}/gate32-fan-in

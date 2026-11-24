@@ -24,7 +24,7 @@ pub struct CommitPublication {
     pub commit: Hash,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitProvenance {
     pub agent_id: String,
     pub task_id: String,
@@ -46,6 +46,18 @@ impl CommitProvenance {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FanInRequest {
+    pub operation_id: String,
+    pub target_branch: String,
+    pub sources: Vec<String>,
+    pub conflict_policy: crate::fan_in::FanInConflictPolicy,
+    pub provenance: CommitProvenance,
+}
+
+#[doc(hidden)]
+pub type FanInReplanHook = Box<dyn FnMut() -> io::Result<()> + Send + 'static>;
 
 pub(crate) fn map_cas(e: CasError) -> io::Error {
     match e {
@@ -271,6 +283,8 @@ struct WorkspaceRegistration {
 pub struct Repository {
     store: Arc<ObjectStore>,
     control: Mutex<()>,
+    fan_in_operations: Mutex<()>,
+    fan_in_replan_hook: Mutex<Option<FanInReplanHook>>,
     /// Live workspaces on this repository, guarded by its own mutex. Lock
     /// order: control → workspaces → tree. Nothing may take the control lock
     /// while holding the workspaces mutex (that would invert the order).
@@ -287,6 +301,8 @@ impl Repository {
         Self {
             store,
             control: Mutex::new(()),
+            fan_in_operations: Mutex::new(()),
+            fan_in_replan_hook: Mutex::new(None),
             workspaces: Mutex::new(Vec::new()),
             next_workspace_id: AtomicU64::new(1),
         }
@@ -355,6 +371,27 @@ impl Repository {
                         ),
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assert_branch_clean(&self, branch: &str) -> io::Result<()> {
+        let _control = self.lock();
+        let mut workspaces = self.lock_workspaces();
+        Self::prune_stale_workspaces_locked(&mut workspaces);
+        for registration in workspaces.iter().filter(|item| item.branch == branch) {
+            if registration
+                .tree
+                .upgrade()
+                .is_some_and(|tree| tree.has_pending_delta())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "agentvfs: fan-in target '{branch}' has an uncommitted workspace delta"
+                    ),
+                ));
             }
         }
         Ok(())
@@ -602,6 +639,119 @@ impl Repository {
         crate::inspection::show(&self.store, target).map_err(map_cas)
     }
 
+    #[doc(hidden)]
+    pub fn set_fan_in_replan_hook_for_test(&self, hook: Option<FanInReplanHook>) {
+        *self
+            .fan_in_replan_hook
+            .lock()
+            .expect("fan-in replan hook mutex poisoned") = hook;
+    }
+
+    pub(crate) fn fire_fan_in_replan_hook(&self) -> io::Result<()> {
+        let mut hook = self
+            .fan_in_replan_hook
+            .lock()
+            .expect("fan-in replan hook mutex poisoned");
+        match hook.as_mut() {
+            Some(hook) => hook(),
+            None => Ok(()),
+        }
+    }
+
+    /// Run or resume an operation through this Repository's single-writer
+    /// control plane. Independent Repository instances must not run, abort, or
+    /// forget operations on the same store concurrently; the resident
+    /// authority enforces that ownership for pack stores.
+    pub fn fan_in(&self, request: &FanInRequest) -> io::Result<crate::fan_in::FanInReport> {
+        let _operation = self
+            .fan_in_operations
+            .lock()
+            .expect("fan-in operation mutex poisoned");
+        crate::fan_in_run::run(self, request)
+    }
+
+    pub fn fan_in_status(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
+        let _control = self.lock();
+        Ok(self
+            .store
+            .read_fan_in_report(operation_id)
+            .map_err(map_cas)?
+            .report)
+    }
+
+    pub fn fan_in_reports(&self) -> io::Result<Vec<crate::fan_in::FanInReport>> {
+        let _control = self.lock();
+        Ok(self
+            .store
+            .list_fan_in_reports()
+            .map_err(map_cas)?
+            .into_iter()
+            .map(|stored| stored.report)
+            .collect())
+    }
+
+    pub fn fan_in_abort(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
+        let _operation = self
+            .fan_in_operations
+            .lock()
+            .expect("fan-in operation mutex poisoned");
+        crate::fan_in_run::abort(self, operation_id)
+    }
+
+    pub fn fan_in_forget(&self, operation_id: &str) -> io::Result<bool> {
+        let _operation = self
+            .fan_in_operations
+            .lock()
+            .expect("fan-in operation mutex poisoned");
+        crate::fan_in_run::forget(self, operation_id)
+    }
+
+    pub fn remote_refs(&self, prefix: Option<&str>) -> io::Result<Vec<crate::remote::RemoteRef>> {
+        let _control = self.lock();
+        crate::remote::list_remote_refs(&self.store, prefix).map_err(map_cas)
+    }
+
+    pub fn remote_prune(&self, name: &str, expected: Hash) -> io::Result<bool> {
+        crate::remote::validate_remote_ref(name).map_err(map_cas)?;
+        let _control = self.lock();
+        let Some(current) = self.store.read_ref(name).map_err(map_cas)? else {
+            return Ok(false);
+        };
+        let mut workspaces = self.lock_workspaces();
+        Self::prune_stale_workspaces_locked(&mut workspaces);
+        if workspaces.iter().any(|workspace| workspace.branch == name) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: remote ref '{name}' is attached to a live workspace"),
+            ));
+        }
+        drop(workspaces);
+        if current != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: remote ref '{name}' changed during prune"),
+            ));
+        }
+        crate::retention::retain_ref_history(&self.store, name, Some(expected)).map_err(map_cas)?;
+        if !self
+            .store
+            .compare_and_delete_ref(name, &expected)
+            .map_err(map_cas)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: remote ref '{name}' changed during prune"),
+            ));
+        }
+        Ok(true)
+    }
+
+    pub fn remote_forget(&self, name: &str, head: &Hash) -> io::Result<bool> {
+        crate::remote::validate_remote_ref(name).map_err(map_cas)?;
+        let _control = self.lock();
+        crate::retention::forget_ref_history(&self.store, name, head).map_err(map_cas)
+    }
+
     pub fn branch_delete(&self, name: &str) -> io::Result<bool> {
         let _control = self.lock();
         let Some(head) = self.store.read_ref(name).map_err(map_cas)? else {
@@ -635,42 +785,12 @@ impl Repository {
         reset_ref_to_tree(&self.store, branch, root)
     }
 
-    pub fn merge_plan(&self, source: &str, target: &str) -> io::Result<MergePlan> {
-        if source == target {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "agentvfs: cannot merge a branch into itself",
-            ));
-        }
-        let _control = self.control.lock().expect("repository mutex poisoned");
-        let ours = self
-            .store
-            .read_ref(target)
-            .map_err(map_cas)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("agentvfs: target branch '{target}' has no head"),
-                )
-            })?;
-        let theirs = self
-            .store
-            .read_ref(source)
-            .map_err(map_cas)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("agentvfs: source branch '{source}' has no head"),
-                )
-            })?;
-        let ours = self.normalize_merge_ref(target, ours)?;
-        let theirs = self.normalize_merge_ref(source, theirs)?;
+    fn build_merge_plan(&self, ours: Hash, theirs: Hash, target: &str) -> io::Result<MergePlan> {
         let base = crate::merge::merge_base(&self.store, &ours, &theirs)
             .map_err(map_cas)?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "agentvfs: no common ancestor")
             })?;
-
         let (kind, tree, conflicts) = if ours == theirs {
             (
                 crate::merge::MergeKind::UpToDate,
@@ -728,6 +848,66 @@ impl Repository {
             conflicts,
         };
         plan.id = crate::merge_state::merge_plan_id(&plan).map_err(map_cas)?;
+        Ok(plan)
+    }
+
+    pub(crate) fn prepare_merge_plan_from_commit(
+        &self,
+        source: Hash,
+        target: &str,
+    ) -> io::Result<MergePlan> {
+        let _control = self.lock();
+        let ours = self
+            .store
+            .read_ref(target)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: target branch '{target}' has no head"),
+                )
+            })?;
+        if self.store.object_tag(&source).map_err(map_cas)?.as_slice() != COMMIT_TAG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: fan-in source must name a commit",
+            ));
+        }
+        let ours = self.normalize_merge_ref(target, ours)?;
+        self.build_merge_plan(ours, source, target)
+    }
+
+    pub fn merge_plan(&self, source: &str, target: &str) -> io::Result<MergePlan> {
+        if source == target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: cannot merge a branch into itself",
+            ));
+        }
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        let ours = self
+            .store
+            .read_ref(target)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: target branch '{target}' has no head"),
+                )
+            })?;
+        let theirs = self
+            .store
+            .read_ref(source)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: source branch '{source}' has no head"),
+                )
+            })?;
+        let ours = self.normalize_merge_ref(target, ours)?;
+        let theirs = self.normalize_merge_ref(source, theirs)?;
+        let plan = self.build_merge_plan(ours, theirs, target)?;
         self.store.write_merge_plan(&plan).map_err(map_cas)?;
         Ok(plan)
     }

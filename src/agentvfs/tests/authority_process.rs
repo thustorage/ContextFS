@@ -1,4 +1,4 @@
-//! gate31: real-process evidence for the resident repository authority
+//! gate31/gate32: real-process evidence for the resident repository authority
 //! (Pando M1). Every scenario drives the fixed external interface —
 //!
 //!   authority sidecar:  `agentvfs-repo serve --store S --socket X`
@@ -1131,5 +1131,172 @@ fn stale_restart_requires_allow_stale_and_explicit_refresh() {
     assert!(!dir_a.join("unharvested.txt").exists());
     assert_eq!(read_host_file(&dir_a, "/advanced.txt"), "advanced");
 
+    authority.shutdown();
+}
+
+#[test]
+fn fan_in_partial_success_remote_lifecycle_and_restart() {
+    let mut authority = Authority::launch("fanin");
+    seed_branch(&mut authority, "main", "main", "/shared.txt", "base");
+    let dir_a = fork_branch(&mut authority, "main", "ws-a", "remotes/a/main");
+    let dir_b = fork_branch(&mut authority, "main", "ws-b", "remotes/b/main");
+    let dir_c = fork_branch(&mut authority, "main", "ws-c", "remotes/c/main");
+    write_host_file(&dir_a, "/a.txt", "a");
+    let head_a = authority.commit("ws-a", "agent-a", "task-a");
+    write_host_file(&dir_b, "/shared.txt", "b");
+    authority.commit("ws-b", "agent-b", "task-b");
+    write_host_file(&dir_c, "/c.txt", "c");
+    let head_c = authority.commit("ws-c", "agent-c", "task-c");
+    let dir_main = authority.dir.join("host-main");
+    write_host_file(&dir_main, "/shared.txt", "main");
+    write_host_file(&dir_main, "/parent.txt", "parent");
+    let parent = authority.commit("main", "agent-main", "task-main");
+
+    let fan_in_args = [
+        "fan-in",
+        "--workspace",
+        "main",
+        "--operation-id",
+        "gate32-fanin",
+        "--source",
+        "remotes/a/main",
+        "--source",
+        "remotes/b/main",
+        "--source",
+        "remotes/c/main",
+        "--continue-on-conflict",
+        "--agent",
+        "integrator",
+        "--task",
+        "gate32",
+    ];
+    let result = authority.ok(&fan_in_args);
+    let report = &result["report"];
+    assert_eq!(report["status"], "CompletedWithIssues");
+    assert!(!dir_main.join("a.txt").exists());
+    assert!(!dir_main.join("c.txt").exists());
+    let merge_a = report["steps"][0]["status"]["Integrated"]["commit"]
+        .as_str()
+        .expect("A integrated")
+        .to_string();
+    assert_eq!(
+        parents_of(&authority, &merge_a),
+        vec![parent.clone(), head_a.clone()]
+    );
+    let plan_b = report["steps"][1]["status"]["Conflicted"]["plan"]["id"]
+        .as_str()
+        .expect("B conflict plan")
+        .to_string();
+    let merge_c = report["steps"][2]["status"]["Integrated"]["commit"]
+        .as_str()
+        .expect("C integrated despite B conflict")
+        .to_string();
+    assert_eq!(
+        parents_of(&authority, &merge_c),
+        vec![merge_a.clone(), head_c.clone()]
+    );
+    assert_eq!(report["final_head"], merge_c);
+
+    let status = authority.ok(&["fan-in-status", "--operation-id", "gate32-fanin"]);
+    assert_eq!(status["report"]["final_head"], merge_c);
+    let listed = authority.ok(&["fan-in-list"]);
+    assert_eq!(
+        listed["reports"].as_array().expect("fan-in reports").len(),
+        1
+    );
+    let again = authority.ok(&fan_in_args);
+    assert_eq!(again["report"]["final_head"], merge_c);
+    assert_eq!(authority.head_of("main"), Some(merge_c.clone()));
+    authority.ok(&["refresh", "--workspace", "main"]);
+    assert_eq!(read_host_file(&dir_main, "/shared.txt"), "main");
+    assert_eq!(read_host_file(&dir_main, "/a.txt"), "a");
+    assert_eq!(read_host_file(&dir_main, "/c.txt"), "c");
+
+    let refs = authority.ok(&["remote-list", "--prefix", "remotes/"]);
+    assert_eq!(refs["refs"].as_array().expect("remote refs").len(), 3);
+    let active = authority.err(&[
+        "remote-prune",
+        "--remote-ref",
+        "remotes/a/main",
+        "--expected-old",
+        &head_a,
+    ]);
+    assert_eq!(err_kind(&active), "would_block");
+    authority.ok(&["workspace-detach", "--workspace", "ws-a"]);
+    let wrong = authority.err(&[
+        "remote-prune",
+        "--remote-ref",
+        "remotes/a/main",
+        "--expected-old",
+        &head_c,
+    ]);
+    assert_eq!(err_kind(&wrong), "would_block");
+    let pruned = authority.ok(&[
+        "remote-prune",
+        "--remote-ref",
+        "remotes/a/main",
+        "--expected-old",
+        &head_a,
+    ]);
+    assert_eq!(pruned["pruned"], true);
+    let forgotten_remote = authority.ok(&[
+        "remote-forget",
+        "--remote-ref",
+        "remotes/a/main",
+        "--head",
+        &head_a,
+    ]);
+    assert_eq!(forgotten_remote["forgotten"], true);
+    let forgotten_remote = authority.ok(&[
+        "remote-forget",
+        "--remote-ref",
+        "remotes/a/main",
+        "--head",
+        &head_a,
+    ]);
+    assert_eq!(forgotten_remote["forgotten"], false);
+    let refs = authority.ok(&["remote-list"]);
+    assert_eq!(refs["refs"].as_array().expect("remote refs").len(), 2);
+
+    write_host_file(&dir_main, "/dirty.txt", "must block a new operation");
+    let dirty = authority.err(&[
+        "fan-in",
+        "--workspace",
+        "main",
+        "--operation-id",
+        "gate32-dirty",
+        "--source",
+        "remotes/c/main",
+    ]);
+    assert_eq!(err_kind(&dirty), "would_block");
+    let missing = authority.err(&["fan-in-status", "--operation-id", "gate32-dirty"]);
+    assert_eq!(err_kind(&missing), "not_found");
+    authority.ok(&["refresh", "--workspace", "main"]);
+
+    authority.kill9("fan-in report and conflict plan must survive");
+    authority.restart_same_store("fanin");
+    let recovered = authority.ok(&["fan-in-status", "--operation-id", "gate32-fanin"]);
+    assert_eq!(recovered["report"]["final_head"], merge_c);
+    assert_eq!(
+        recovered["report"]["steps"][1]["status"]["Conflicted"]["plan"]["id"],
+        plan_b
+    );
+    let resolved = authority.merge_resolve_theirs(&plan_b, "/shared.txt");
+    assert_eq!(resolved["status"], "ready");
+    let stale = authority
+        .merge_commit(&plan_b)
+        .expect_err("C advanced the target after B's conflict plan");
+    assert!(
+        is_would_block(&stale),
+        "stale conflict plan fails closed: {stale}"
+    );
+    let aborted = authority.ok(&["fan-in-abort", "--operation-id", "gate32-fanin"]);
+    assert_eq!(aborted["report"]["status"], "Aborted");
+    let forgotten = authority.ok(&["fan-in-forget", "--operation-id", "gate32-fanin"]);
+    assert_eq!(forgotten["forgotten"], true);
+    authority.checkpoint();
+    authority
+        .gc()
+        .expect("aborted fan-in and clean workspaces permit GC");
     authority.shutdown();
 }

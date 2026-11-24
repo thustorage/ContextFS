@@ -31,7 +31,7 @@ use nydus::{
     agentvfs_api_block_capture, agentvfs_api_block_ensure_image, agentvfs_api_block_gc_images,
     agentvfs_api_block_land, agentvfs_api_block_restore_path, agentvfs_api_branch_create,
     agentvfs_api_branch_delete, agentvfs_api_branch_select, agentvfs_api_checkpoint,
-    agentvfs_api_gc, agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_api_gc, agentvfs_api_merge_back, agentvfs_api_rollback, agentvfs_api_status,
     agentvfs_api_tree_delta,
 };
 
@@ -85,6 +85,19 @@ impl ApiServer {
             ApiRequest::AgentVfsRollback(root, include_delta, include_rb_pack) => {
                 self.agentvfs_rollback(&root, include_delta, include_rb_pack)
             }
+            ApiRequest::AgentVfsMergeBack(
+                source_store,
+                source_commit,
+                expected_old,
+                remote_ref,
+                source_parents,
+            ) => self.agentvfs_merge_back(
+                &source_store,
+                &source_commit,
+                &expected_old,
+                &remote_ref,
+                &source_parents,
+            ),
             ApiRequest::AgentVfsBranchCreate(name, from) => {
                 self.agentvfs_branch_create(&name, from.as_deref())
             }
@@ -409,6 +422,26 @@ impl ApiServer {
         let fs = self.get_default_fs_service()?;
         agentvfs_api_rollback(&fs, root, include_delta, include_rb_pack)
             .map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_merge_back(
+        &self,
+        source_store: &str,
+        source_commit: &str,
+        expected_old: &str,
+        remote_ref: &str,
+        source_parents: &[String],
+    ) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_merge_back(
+            &fs,
+            source_store,
+            source_commit,
+            expected_old,
+            remote_ref,
+            source_parents,
+        )
+        .map(ApiResponsePayload::AgentVfsInfo)
     }
 
     fn agentvfs_branch_create(&self, name: &str, from: Option<&str>) -> ApiResponse {

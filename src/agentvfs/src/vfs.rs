@@ -79,7 +79,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuse_backend_rs::abi::fuse_abi::{
@@ -103,7 +103,10 @@ use crate::error::CasError;
 use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, DirCacheDelta, DirSnapEntry, InodeTable, Node, NodeKey};
 use crate::object_store::{ObjectStore, CHUNK_SIZE};
-use crate::tree_serialize::{rebuild_working_tree, rebuild_working_tree_locked, serialize_working_tree_v2};
+use crate::tree_serialize::{
+    rebuild_working_tree, rebuild_working_tree_locked, rebuild_working_tree_locked_checked,
+    serialize_working_tree_v2,
+};
 use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
 
 // ---------------------------------------------------------------------------
@@ -1423,6 +1426,16 @@ pub struct CommitOutcome {
     pub harvest: Option<crate::upper_harvest::HarvestStats>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MergeBackOutcome {
+    pub branch: String,
+    pub root: Hash,
+    pub commit: Hash,
+    pub remote_ref: String,
+    pub transfer: crate::transfer::TransferStats,
+    pub already_applied: bool,
+}
+
 type PublishedCommit = crate::repository::CommitPublication;
 
 fn publish_tree_commit(
@@ -2512,6 +2525,11 @@ pub struct AgentVfs {
     /// of the RAM image, and the guest's mapping table IS, so without the
     /// re-map a restored guest would read zeros from a fresh window.
     dax_maps: Arc<Mutex<BTreeMap<u64, DaxMapRec>>>,
+    /// Serializes a clean merge-back against new DAX mappings. Read-only
+    /// mappings may remain; writable mappings and dirty scratches reject the
+    /// operation while this write guard prevents a new grant from racing the
+    /// final clean check and tree rebuild.
+    dax_merge_back: RwLock<()>,
     /// DAX mappings installed by `restore_state`, awaiting the vhost-user
     /// backend-req channel (whichever arrives last triggers the re-map —
     /// see `restore_dax_mappings`).
@@ -3047,6 +3065,7 @@ impl AgentVfs {
             dax_exclude_prefixes: cfg.dax_exclude_prefixes.clone(),
             blobcache_work_dir,
             dax_maps: Arc::new(Mutex::new(BTreeMap::new())),
+            dax_merge_back: RwLock::new(()),
             pending_dax_restore: Mutex::new(Vec::new()),
             dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
             dax_run_warmed: Mutex::new(HashSet::new()),
@@ -3188,6 +3207,7 @@ impl AgentVfs {
             dax_exclude_prefixes: Vec::new(),
             blobcache_work_dir,
             dax_maps: Arc::new(Mutex::new(BTreeMap::new())),
+            dax_merge_back: RwLock::new(()),
             pending_dax_restore: Mutex::new(Vec::new()),
             dax_scratch: Arc::new(Mutex::new(BTreeMap::new())),
             dax_run_warmed: Mutex::new(HashSet::new()),
@@ -3827,6 +3847,15 @@ impl AgentVfs {
         self.dax_scratch.lock().unwrap().get(&node).map(|r| r.dirty)
     }
 
+    #[doc(hidden)]
+    pub fn dax_scratch_defer_for_test(&self, node: u64) -> Option<u64> {
+        self.dax_scratch
+            .lock()
+            .unwrap()
+            .get(&node)
+            .and_then(|r| r.defer_truncate_to)
+    }
+
     /// The mounted WorkingTree (host-side assertions and Phase 5 verbs).
     pub fn working_tree(&self) -> &WorkingTree {
         &self.wt
@@ -4132,6 +4161,16 @@ impl AgentVfs {
         root: &Hash,
         pack_rb: bool,
     ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        self.rollback_with_delta_impl(root, pack_rb, None, None)
+    }
+
+    fn rollback_with_delta_impl(
+        &self,
+        root: &Hash,
+        pack_rb: bool,
+        clean_expected: Option<Hash>,
+        control_held: Option<std::sync::MutexGuard<'_, ControlState>>,
+    ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
         let target = if self.store.object_tag(root).map_err(map_cas)?.as_slice() == COMMIT_TAG {
             Some(*root)
         } else {
@@ -4145,10 +4184,13 @@ impl AgentVfs {
         // nests under it and because the point is to start the guest's
         // eager apply before the verb interior runs. Idempotent against
         // the post-swap push below; skipped when disarmed or opted out.
-        if self.notify_on && self.notify_early_on {
+        if clean_expected.is_none() && self.notify_on && self.notify_early_on {
             self.notify_push(crate::notify::NotifyBatch::invalidate_all());
         }
-        let control = self.control_lock();
+        let control = match control_held {
+            Some(control) => control,
+            None => self.control_lock(),
+        };
         let branch = control.branch.clone();
         // Phase 57 ordering guard (rollback_with_delta site): the in-place
         // rollback's before-map MUST see the LANDED tree — the adapter's
@@ -4160,6 +4202,34 @@ impl AgentVfs {
             let _leg = crate::census::stage(crate::census::Stage::RbForceLand);
             self.force_land_locked(&branch)?;
         }
+        if let Some(expected) = clean_expected {
+            let current = self.store.read_ref(&branch).map_err(map_cas)?;
+            if current != Some(expected) && current != target {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "agentvfs: merge-back branch '{branch}' advanced past expected-old {}",
+                        hash_to_hex(&expected)
+                    ),
+                ));
+            }
+            let target_commit = target.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: merge-back target must be a commit",
+                )
+            })?;
+            if !crate::merge::is_ancestor(&self.store, &expected, &target_commit)
+                .map_err(map_cas)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: merge-back target is not a descendant of expected-old",
+                ));
+            }
+        }
+        let dax_merge_back = clean_expected
+            .map(|_| self.dax_merge_back.write().expect("DAX merge-back lock poisoned"));
         // The no-pack live-Merkle fast path (fs arm): snapshot + sparse
         // diff BEFORE the swap (the snapshot is the pre-swap tree; the
         // swap replaces it). pack_rb=true and the opted-out knob never
@@ -4249,6 +4319,7 @@ impl AgentVfs {
                         Some((&branch, target)),
                         Some(&changed),
                         snap_hold.as_ref(),
+                        clean_expected,
                     )?;
                 }
                 ops = {
@@ -4273,7 +4344,7 @@ impl AgentVfs {
                     // (never summed with it; the surgical read is
                     // rb.rebuild/rb.swap). The plain swaps keep those rows empty.
                     let _leg = crate::census::stage(crate::census::Stage::RbSwap);
-                    self.swap_rebuild_legs(root, Some((&branch, target)))?;
+                    self.swap_rebuild_legs(root, Some((&branch, target)), clean_expected)?;
                 }
                 let after = {
                     let _leg = crate::census::stage(crate::census::Stage::RbAfterMap);
@@ -4288,6 +4359,7 @@ impl AgentVfs {
                 after_full = Some(after);
             }
         }
+        drop(dax_merge_back);
         {
             use std::collections::HashSet;
             let changed: HashSet<&[u8]> = ops
@@ -4948,6 +5020,114 @@ impl AgentVfs {
             .map_err(map_cas)
     }
 
+    /// Open a source pack and its parents (oldest first) read-only, then
+    /// merge back the exact commit without taking the source writer lock.
+    pub fn merge_back_from_store(
+        &self,
+        source_store: &Path,
+        source_parents: &[String],
+        source_commit: &Hash,
+        remote_ref: &str,
+        expected_old: &Hash,
+    ) -> io::Result<MergeBackOutcome> {
+        let mut layer = match source_parents.first() {
+            Some(oldest) => ObjectStore::new_pack_read_only(Path::new(oldest)).map_err(map_cas)?,
+            None => ObjectStore::new_pack_read_only(source_store).map_err(map_cas)?,
+        };
+        for parent in source_parents.iter().skip(1) {
+            layer = ObjectStore::new_pack_layered_read_only(Path::new(parent), layer)
+                .map_err(map_cas)?;
+        }
+        let source = if source_parents.is_empty() {
+            layer
+        } else {
+            ObjectStore::new_pack_layered_read_only(source_store, layer).map_err(map_cas)?
+        };
+        self.merge_back(&source, source_commit, remote_ref, expected_old)
+    }
+
+    /// Fetch one exact integration commit and advance the mounted branch to it
+    /// without rebooting the guest. The source is read-only; this daemon stays
+    /// the destination store's only writer. Unlike rollback, merge-back fails
+    /// closed on uncommitted content, writable handles, or writable DAX state.
+    pub fn merge_back(
+        &self,
+        source: &ObjectStore,
+        source_commit: &Hash,
+        remote_ref: &str,
+        expected_old: &Hash,
+    ) -> io::Result<MergeBackOutcome> {
+        if self.block.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: merge-back is currently supported on the fs arm only",
+            ));
+        }
+        crate::remote::validate_remote_ref(remote_ref).map_err(map_cas)?;
+        for commit in [expected_old, source_commit] {
+            if source.object_tag(commit).map_err(map_cas)?.as_slice() != COMMIT_TAG {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: merge-back expected-old and target must be commits",
+                ));
+            }
+        }
+        if !crate::merge::is_ancestor(source, expected_old, source_commit).map_err(map_cas)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: merge-back target is not a descendant of expected-old",
+            ));
+        }
+        let control = self.control_lock();
+        let branch = control.branch.clone();
+        let current = self.store.read_ref(&branch).map_err(map_cas)?;
+        if current != Some(*expected_old) && current != Some(*source_commit) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: merge-back branch '{branch}' does not match expected-old"),
+            ));
+        }
+        let already_applied = current == Some(*source_commit);
+        let remote_expected = match self.store.read_ref(remote_ref).map_err(map_cas)? {
+            None => None,
+            Some(commit) if commit == *source_commit => Some(*source_commit),
+            Some(commit)
+                if crate::merge::is_ancestor(source, &commit, source_commit).map_err(map_cas)? =>
+            {
+                Some(commit)
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("agentvfs: merge-back remote ref '{remote_ref}' names another commit"),
+                ));
+            }
+        };
+        let fetched = crate::transfer::fetch_commit(
+            source,
+            source_commit,
+            &self.store,
+            remote_ref,
+            remote_expected,
+        )
+        .map_err(map_cas)?;
+        let root = self.store.tree_root_for_ref(source_commit).map_err(map_cas)?;
+        self.rollback_with_delta_impl(
+            source_commit,
+            false,
+            Some(*expected_old),
+            Some(control),
+        )?;
+        Ok(MergeBackOutcome {
+            branch,
+            root,
+            commit: *source_commit,
+            remote_ref: fetched.remote_ref,
+            transfer: fetched.stats,
+            already_applied,
+        })
+    }
+
     /// Branch-create: a new ref `name` pointing at `from` (default: the
     /// mounted branch's current head). O(1) — one pack head record; the
     /// mounted branch and tree are unchanged. Ref names are validated by
@@ -5483,15 +5663,20 @@ impl AgentVfs {
     /// — the plain-swap callers (plain rollback, branch_select, ...) keep
     /// the rb.* sub-leg rows empty.
     fn swap_rebuild(&self, root: &Hash, advance_branch: Option<(&str, Option<Hash>)>) -> io::Result<()> {
-        self.swap_rebuild_impl(root, advance_branch, false, None, None)
+        self.swap_rebuild_impl(root, advance_branch, false, None, None, None)
     }
 
     /// `swap_rebuild` with the rb.* sub-leg timers on — the delta-rollback
     /// path ONLY, so the sub-leg rows price the in-place rollback's swap
     /// and nothing else. rb.swap (the caller's leg) is the TOTAL wall;
     /// rb.pre_size / rb.rebuild / rb.dax / rb.orphan nest inside it.
-    fn swap_rebuild_legs(&self, root: &Hash, advance_branch: Option<(&str, Option<Hash>)>) -> io::Result<()> {
-        self.swap_rebuild_impl(root, advance_branch, true, None, None)
+    fn swap_rebuild_legs(
+        &self,
+        root: &Hash,
+        advance_branch: Option<(&str, Option<Hash>)>,
+        clean_expected: Option<Hash>,
+    ) -> io::Result<()> {
+        self.swap_rebuild_impl(root, advance_branch, true, None, None, clean_expected)
     }
 
     /// `swap_rebuild_legs` with the pre-swap size probe NARROWED to
@@ -5509,9 +5694,10 @@ impl AgentVfs {
         advance_branch: Option<(&str, Option<Hash>)>,
         changed: Option<&std::collections::BTreeSet<Vec<u8>>>,
         snapshot: Option<&crate::working_tree::MerkleSnapshot>,
+        clean_expected: Option<Hash>,
     ) -> io::Result<()> {
         debug_assert_eq!(changed.is_some(), snapshot.is_some());
-        self.swap_rebuild_impl(root, advance_branch, true, changed, snapshot)
+        self.swap_rebuild_impl(root, advance_branch, true, changed, snapshot, clean_expected)
     }
 
     /// The shared impl behind the wrappers. `legs=false` never
@@ -5531,6 +5717,7 @@ impl AgentVfs {
         legs: bool,
         changed: Option<&std::collections::BTreeSet<Vec<u8>>>,
         snapshot: Option<&crate::working_tree::MerkleSnapshot>,
+        clean_expected: Option<Hash>,
     ) -> io::Result<()> {
         // Phase 39 stale-write shrink window: snapshot every live regular
         // file's size BEFORE the rebuild so the post-rebuild pass can name
@@ -5629,10 +5816,36 @@ impl AgentVfs {
             // identity: their full-scan probe is unchanged. (The pre-rebuild
             // hook fires LATER — immediately before the rebuild, after p124 —
             // see below.)
-            let _identity = match (changed, snapshot) {
-                (Some(_), Some(_)) => Some(self.identity_lock()),
-                _ => None,
-            };
+            let _identity = (clean_expected.is_some() || matches!((changed, snapshot), (Some(_), Some(_))))
+                .then(|| self.identity_lock());
+            if clean_expected.is_some() {
+                if let Some((handle, _)) = handles.files.iter().find(|(_, file)| file.writable) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "agentvfs: merge-back requires no writable FUSE handles (handle {handle} is open)"
+                        ),
+                    ));
+                }
+                let writable_dax = self.dax_maps.lock().unwrap().values().any(|map| map.writable);
+                let dirty_scratch = self
+                    .dax_scratch
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|scratch| {
+                        scratch.dirty
+                            || scratch.fuse_dirty
+                            || scratch.live_write
+                            || scratch.defer_truncate_to.is_some()
+                    });
+                if writable_dax || dirty_scratch {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: merge-back requires no writable DAX mappings or dirty scratches",
+                    ));
+                }
+            }
             // The narrowed arm's FINAL check (live-Merkle only), under the
             // same handles hold the rebuild runs under: every handle-carrying
             // writer (write / flush / release / O_TRUNC, the staged and delta
@@ -5776,7 +5989,63 @@ impl AgentVfs {
         // elsewhere (the surgical-rebuild read is rb.rebuild/rb.swap).
         {
             let _leg = legs.then(|| crate::census::stage(crate::census::Stage::RbRebuild));
-            rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+            if let Some(expected) = clean_expected {
+                let (branch, target) = advance_branch.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "agentvfs: clean merge-back must name a branch and commit",
+                    )
+                })?;
+                let current = self.store.read_ref(branch).map_err(map_cas)?;
+                if current != Some(expected) && current != target {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("agentvfs: merge-back branch '{branch}' changed before tree rebuild"),
+                    ));
+                }
+                let head = current.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "agentvfs: merge-back branch is unborn")
+                })?;
+                let committed_root = self.store.tree_root_for_ref(&head).map_err(map_cas)?;
+                let committed = crate::tree_delta::effective(&self.store, &committed_root)?;
+                let resumed_target = if current == Some(expected) && target != current {
+                    Some(crate::tree_delta::effective(&self.store, root)?)
+                } else {
+                    None
+                };
+                rebuild_working_tree_locked_checked(root, &self.store, &self.wt, |live| {
+                    let dirty = crate::tree_delta::delta_of(
+                        &self.store,
+                        &committed,
+                        &live,
+                        &mut |_| Ok(None),
+                    )?;
+                    if dirty.is_empty() {
+                        return Ok(());
+                    }
+                    if let Some(target) = resumed_target.as_ref() {
+                        let remaining = crate::tree_delta::delta_of(
+                            &self.store,
+                            target,
+                            &live,
+                            &mut |_| Ok(None),
+                        )?;
+                        if remaining.is_empty() {
+                            return Ok(());
+                        }
+                    }
+                    Err(CasError::Io(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "agentvfs: merge-back requires a clean working tree ({} live changes)",
+                            dirty.len()
+                        ),
+                    )))
+                })
+                .map_err(map_cas)?;
+            } else {
+                rebuild_working_tree_locked(root, &self.store, &self.wt).map_err(map_cas)?;
+            }
         }
         // R1: the identity barrier's job is done — the tree is published.
         // Release BEFORE the root replant / shrink loop / DAX legs: the
@@ -8923,6 +9192,12 @@ impl AgentVfs {
     /// re-establishes file-length authority: any rollback-deferred truncate
     /// is discarded.
     fn dax_scratch_truncate(&self, node: &Node, new_len: u64) -> io::Result<()> {
+        let _merge_back = self.dax_merge_back.try_read().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "agentvfs: scratch truncate conflicts with merge-back",
+            )
+        })?;
         let path = self.dax_scratch_ensure(node)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -8954,6 +9229,12 @@ impl AgentVfs {
         start: u64,
         len: u64,
     ) -> io::Result<()> {
+        let _merge_back = self.dax_merge_back.try_read().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "agentvfs: scratch write conflicts with merge-back",
+            )
+        })?;
         let path = self.dax_scratch_ensure(node)?;
         let mut buf = vec![0u8; len as usize];
         self.stage_read(stage, start, &mut buf)?;
@@ -8962,17 +9243,27 @@ impl AgentVfs {
             .write(true)
             .open(&path)?;
         file.write_all_at(&buf, start)?;
-        self.dax_scratch_set_dirty(node.id);
+        if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node.id) {
+            rec.dirty = true;
+            rec.fuse_dirty = true;
+        }
         Ok(())
     }
 
     /// Phase 21 §4: set the conservative dirty bit for FUSE-side mutations
     /// of a scratch-backed node that do not change its length (utimens).
-    fn dax_scratch_set_dirty(&self, node_id: u64) {
+    fn dax_scratch_set_dirty(&self, node_id: u64) -> io::Result<()> {
+        let _merge_back = self.dax_merge_back.try_read().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "agentvfs: scratch metadata update conflicts with merge-back",
+            )
+        })?;
         if let Some(rec) = self.dax_scratch.lock().unwrap().get_mut(&node_id) {
             rec.dirty = true;
             rec.fuse_dirty = true;
         }
+        Ok(())
     }
 
     /// Phase 21 §10 lifecycle: once the node is gone from the inode table
@@ -9114,6 +9405,7 @@ impl AgentVfs {
         &self,
         vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
     ) -> io::Result<usize> {
+        let _merge_back = self.dax_merge_back.read().expect("DAX merge-back lock poisoned");
         let pending = std::mem::take(&mut *self.pending_dax_restore.lock().unwrap());
         let mut done = 0usize;
         let mut writable = 0usize;
@@ -9514,7 +9806,7 @@ impl FileSystem for AgentVfs {
             if valid.contains(SetattrValid::SIZE) {
                 self.dax_scratch_truncate(&node, attr.st_size.max(0) as u64)?;
             } else if valid.intersects(SetattrValid::MTIME | SetattrValid::MTIME_NOW) {
-                self.dax_scratch_set_dirty(node.id);
+                self.dax_scratch_set_dirty(node.id)?;
             }
         }
 
@@ -11011,6 +11303,7 @@ impl FileSystem for AgentVfs {
         if !self.dax_enabled {
             return Err(io_err(libc::ENOSYS));
         }
+        let _merge_back = self.dax_merge_back.read().expect("DAX merge-back lock poisoned");
 
         let writable = (flags & SetupmappingFlags::WRITE.bits()) != 0;
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
@@ -11073,6 +11366,7 @@ impl FileSystem for AgentVfs {
         if !self.dax_enabled {
             return Err(io_err(libc::ENOSYS));
         }
+        let _merge_back = self.dax_merge_back.read().expect("DAX merge-back lock poisoned");
         // p98 hazard injection (debug only — see ENV_DEBUG_RM_HOLD_FILE):
         // hold this reply so an FC pause can land mid-flight, reproducing
         // the consumed-not-replied restore loss deterministically.

@@ -618,6 +618,48 @@ fn copy_up_hello(fs: &agentvfs::AgentVfs, cache: &Path) -> u64 {
     entry.inode
 }
 
+fn copy_up_hello_closed(fs: &agentvfs::AgentVfs, cache: &Path) -> u64 {
+    let ctx = Context::default();
+    let entry = fs
+        .lookup(&ctx, 1, std::ffi::CStr::from_bytes_with_nul(b"hello.txt\0").unwrap())
+        .expect("lookup hello.txt");
+    let (handle, _, _) = fs
+        .open(&ctx, entry.inode, libc::O_WRONLY as u32, 0)
+        .expect("write-intent open copies up");
+    fs.release(&ctx, entry.inode, 0, handle.unwrap(), false, false, None)
+        .expect("close writable handle");
+    assert!(scratch_path(cache, entry.inode).exists());
+    entry.inode
+}
+
+fn pack_source() -> (tempfile::TempDir, agentvfs::ObjectStore) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = agentvfs::ObjectStore::new_pack(&tmp.path().join("store"));
+    store.init_layout().unwrap();
+    (tmp, store)
+}
+
+fn descendant(
+    source: &agentvfs::ObjectStore,
+    child: &agentvfs::AgentVfs,
+    parent: &agentvfs::Hash,
+) -> agentvfs::Hash {
+    if !source.object_exists(parent) {
+        agentvfs::transfer::fetch_commit(
+            child.object_store(),
+            parent,
+            source,
+            &format!("remotes/child/{parent}"),
+            None,
+        )
+        .unwrap();
+    }
+    let tree = source.read_commit(parent).unwrap().tree;
+    source
+        .write_commit(&agentvfs::Commit::new(tree, vec![*parent], 99))
+        .unwrap()
+}
+
 #[test]
 fn dax_write_mapping_accepted_after_copy_up() {
     let (_tmp, bootstrap, blobs, cache) = build_fixture();
@@ -2454,4 +2496,105 @@ fn dax_churn_remap_gauge_counts_map_remove_remap() {
         2,
         "each remove→map cycle counts once"
     );
+}
+
+#[test]
+fn merge_back_refuses_writable_dax_until_unmap_and_checkpoint() {
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let inode = copy_up_hello_closed(&fs, &cache);
+    let c1 = fs.checkpoint_handle().commit().unwrap().commit;
+    let mut handler = RecordingHandler::default();
+    fs.setupmapping(
+        &ctx,
+        inode,
+        0,
+        0,
+        4096,
+        SetupmappingFlags::WRITE.bits(),
+        0x400000,
+        &mut handler,
+    )
+    .unwrap();
+    let (_source_tmp, source) = pack_source();
+    let m1 = descendant(&source, &fs, &c1);
+
+    let error = fs
+        .merge_back(&source, &m1, "remotes/integration/main", &c1)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(c1));
+
+    fs.removemapping(
+        &ctx,
+        inode,
+        vec![RemovemappingOne {
+            moffset: 0x400000,
+            len: 0x200000,
+        }],
+        &mut handler,
+    )
+    .unwrap();
+    let error = fs
+        .merge_back(&source, &m1, "remotes/integration/main", &c1)
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WouldBlock,
+        "unmapping alone does not discharge the dirty scratch"
+    );
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(c1));
+
+    let c2 = fs.checkpoint_handle().commit().unwrap().commit;
+    let m2 = descendant(&source, &fs, &c2);
+    fs.merge_back(&source, &m2, "remotes/integration/second", &c2)
+        .unwrap();
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(m2));
+}
+
+#[test]
+fn merge_back_refuses_deferred_scratch_truncate_without_dirty_or_write_mapping() {
+    let (_tmp, bootstrap, blobs, cache) = build_fixture();
+    let fs = mount_agentvfs(true, &bootstrap, &blobs, &cache);
+    let ctx = Context::default();
+    let inode = copy_up_hello_closed(&fs, &cache);
+    let long = fs.checkpoint_handle().commit().unwrap().commit;
+    let mut stat = zeroed_stat();
+    stat.st_size = 15;
+    fs.setattr(&ctx, inode, stat, None, SetattrValid::SIZE)
+        .unwrap();
+    let short = fs.checkpoint_handle().commit().unwrap().commit;
+    fs.rollback(&long).unwrap();
+
+    let mut handler = RecordingHandler::default();
+    fs.setupmapping(&ctx, inode, 0, 0, 4096, 0, 0x400000, &mut handler)
+        .unwrap();
+    fs.rollback(&short).unwrap();
+    assert_eq!(fs.dax_scratch_defer_for_test(inode), Some(15));
+    assert_eq!(fs.dax_scratch_dirty_for_test(inode), Some(false));
+    assert!(handler.maps.iter().all(|map| map.flags == 0));
+
+    let (_source_tmp, source) = pack_source();
+    let merged = descendant(&source, &fs, &short);
+    let error = fs
+        .merge_back(&source, &merged, "remotes/integration/main", &short)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(short));
+
+    fs.removemapping(
+        &ctx,
+        inode,
+        vec![RemovemappingOne {
+            moffset: 0x400000,
+            len: 0x200000,
+        }],
+        &mut handler,
+    )
+    .unwrap();
+    assert_eq!(fs.dax_scratch_defer_for_test(inode), None);
+    fs.merge_back(&source, &merged, "remotes/integration/main", &short)
+        .unwrap();
+    assert_eq!(fs.object_store().read_ref("main").unwrap(), Some(merged));
 }

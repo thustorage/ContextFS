@@ -885,6 +885,15 @@ pub fn rebuild_working_tree_locked(
     wt.set_base_locked_with_reuse(root, || build_base_map(root, store))
 }
 
+pub(crate) fn rebuild_working_tree_locked_checked(
+    root: &Hash,
+    store: &ObjectStore,
+    wt: &WorkingTree,
+    check: impl FnOnce(std::collections::BTreeMap<Vec<u8>, Entry>) -> Result<()>,
+) -> Result<()> {
+    wt.set_base_locked_with_reuse_checked(root, || build_base_map(root, store), check)
+}
+
 /// One tree object read: the raw body (the v2 reuse gate's magic check reads
 /// it) plus its parsed name-sorted entries.
 pub(crate) type LoadedTree = (Vec<u8>, Vec<(Vec<u8>, Entry)>);

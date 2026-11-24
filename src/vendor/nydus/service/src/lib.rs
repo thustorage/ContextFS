@@ -44,8 +44,9 @@ pub use fs_service::{
     agentvfs_api_block_capture, agentvfs_api_block_ensure_image, agentvfs_api_block_gc_images,
     agentvfs_api_block_land, agentvfs_api_block_restore_path, agentvfs_api_branch_create,
     agentvfs_api_branch_delete, agentvfs_api_branch_select, agentvfs_api_checkpoint,
-    agentvfs_api_gc, agentvfs_api_rollback, agentvfs_api_status, agentvfs_api_tree_delta,
-    agentvfs_checkpoint_handle, agentvfs_device_state_load, agentvfs_device_state_save,
+    agentvfs_api_gc, agentvfs_api_merge_back, agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_api_tree_delta, agentvfs_checkpoint_handle, agentvfs_device_state_load,
+    agentvfs_device_state_save,
     FsBackendCollection, FsBackendMountCmd, FsBackendUmountCmd, FsService,
 };
 // === AGENTVFS LOCAL CHANGE END ===

@@ -346,14 +346,17 @@ fn with_agentvfs_root<R>(
 }
 
 /// Map an AgentVfs control-verb io error to the nydus API error convention:
-/// unknown/corrupt root, unknown branch, bad ref name (raw ENOENT,
-/// `NotFound`, `InvalidInput`) read as client errors (`UnexpectedEvent`,
-/// HTTP 400); anything else is a daemon error (`Other`, HTTP 500).
+/// unknown/corrupt root, unknown branch, bad ref name, and expected-old/dirty
+/// conflicts (raw ENOENT, `NotFound`, `InvalidInput`, `WouldBlock`) read as
+/// client errors (`UnexpectedEvent`, HTTP 400); anything else is a daemon
+/// error (`Other`, HTTP 500).
 fn agentvfs_io_error(e: std::io::Error) -> nydus_api::ApiError {
     let kind = if e.raw_os_error() == Some(libc::ENOENT)
         || matches!(
             e.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::WouldBlock
         ) {
         nydus_api::DaemonErrorKind::UnexpectedEvent(format!("{e}"))
     } else {
@@ -609,6 +612,44 @@ pub fn agentvfs_api_rollback(
             vfs.rollback(&root).map_err(agentvfs_io_error)?;
             Ok(agentvfs_branch_json(&vfs.branch(), &root))
         }
+    })
+}
+
+/// Fetch an exact integration commit and apply it to the mounted fs-arm view.
+/// The request carries the commit expected before the integration merge-back;
+/// a dirty working tree, writable handles/DAX, or a changed head fail closed.
+pub fn agentvfs_api_merge_back(
+    fs: &Arc<dyn FsService>,
+    source_store: &str,
+    source_commit: &str,
+    expected_old: &str,
+    remote_ref: &str,
+    source_parents: &[String],
+) -> nydus_api::ApiResult<String> {
+    let source_commit = agentvfs_parse_root(source_commit)?;
+    let expected_old = agentvfs_parse_root(expected_old)?;
+    with_agentvfs_root(fs, |vfs| {
+        let outcome = vfs
+            .merge_back_from_store(
+                std::path::Path::new(source_store),
+                source_parents,
+                &source_commit,
+                remote_ref,
+                &expected_old,
+            )
+            .map_err(agentvfs_io_error)?;
+        serde_json::to_string(&serde_json::json!({
+            "branch": outcome.branch,
+            "head": agentvfs::hash_to_hex(&outcome.commit),
+            "commit": agentvfs::hash_to_hex(&outcome.commit),
+            "root": agentvfs::hash_to_hex(&outcome.root),
+            "remote_ref": outcome.remote_ref,
+            "objects": outcome.transfer.objects,
+            "bytes": outcome.transfer.bytes,
+            "objects_present": outcome.transfer.objects_present,
+            "already_applied": outcome.already_applied,
+        }))
+        .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
     })
 }
 

@@ -1176,7 +1176,23 @@ impl WorkingTree {
         root: &Hash,
         build: impl FnOnce() -> std::result::Result<RebuiltBase, E>,
     ) -> std::result::Result<(), E> {
+        self.set_base_locked_with_reuse_checked(root, build, |_| Ok(()))
+    }
+
+    pub(crate) fn set_base_locked_with_reuse_checked<E>(
+        &self,
+        root: &Hash,
+        build: impl FnOnce() -> std::result::Result<RebuiltBase, E>,
+        check: impl FnOnce(BTreeMap<Vec<u8>, Entry>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let mut inner = self.lock();
+        let mut live = BTreeMap::new();
+        Self::merged_for_each_locked(&inner, &mut |path, entry| {
+            if path != b"/" {
+                live.insert(path.to_vec(), *entry);
+            }
+        });
+        check(live)?;
         let (map, dir_hashes) = build()?;
         Self::publish_base_with_reuse_locked(
             &mut inner,

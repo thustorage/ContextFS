@@ -142,6 +142,9 @@ pub enum ApiRequest {
     /// the second (default on) whether the delta rollback assembles the
     /// rb-pack side-channel (false = skip; meaningless without the first).
     AgentVfsRollback(String, bool, bool),
+    /// Fetch an exact commit and cleanly advance the mounted branch:
+    /// `(source_store, source_commit, expected_old, remote_ref, source_parents)`.
+    AgentVfsMergeBack(String, String, String, String, Vec<String>),
     /// Create an AgentVfs branch `(name, optional from-root hex)`.
     AgentVfsBranchCreate(String, Option<String>),
     /// Select the mounted AgentVfs branch by name.

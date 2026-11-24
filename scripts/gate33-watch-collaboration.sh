@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # gate33: resumable head watch, structured commit metadata, and SDK dogfood.
-# No network protocol, running-guest merge-back, scale, or performance claim.
+# No network protocol, scale, or performance claim. Running-guest merge-back
+# evidence is separate: scripts/gate35-live-merge-back.sh.
 
 set -u -o pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,7 +45,7 @@ run_cell python_sdk env \
 
 say "SCOPE: long-poll watch with reconnect resync, AVC1/AVC2 metadata,"
 say "SCOPE: and three independent SDK agent processes + authority restart."
-say "SCOPE: no network, live guest merge-back, scale, or performance claim."
+say "SCOPE: no network, scale, or performance claim; live merge-back is gate35."
 
 if (( fail > 0 )); then
   say "GATE33_FAIL ($fail checks)"

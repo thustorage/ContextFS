@@ -138,6 +138,16 @@ fn agentvfs_default_true() -> bool {
     true
 }
 
+#[derive(Deserialize)]
+struct AgentVfsMergeBackCmd {
+    source_store: String,
+    source_commit: String,
+    expected_old: String,
+    remote_ref: String,
+    #[serde(default)]
+    source_parents: Vec<String>,
+}
+
 /// Request body of `POST /agentvfs/branch/create`.
 #[derive(Deserialize)]
 struct AgentVfsBranchCreateCmd {
@@ -235,6 +245,31 @@ impl EndpointHandler for AgentVfsRollbackHandlerV2 {
                     cmd.root,
                     cmd.include_delta,
                     cmd.include_rb_pack,
+                ));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Fetch and apply an exact integration commit without rebooting the guest.
+pub struct AgentVfsMergeBackHandlerV2 {}
+impl EndpointHandler for AgentVfsMergeBackHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsMergeBackCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsMergeBack(
+                    cmd.source_store,
+                    cmd.source_commit,
+                    cmd.expected_old,
+                    cmd.remote_ref,
+                    cmd.source_parents,
                 ));
                 Ok(convert_to_response(r, HttpError::AgentVfsControl))
             }
@@ -778,6 +813,45 @@ mod agentvfs_tests {
         let req = Request::try_from(raw.as_slice(), None).unwrap();
         let result = handler.handle_request(&req, &|_| ok_info());
         assert!(matches!(result, Err(HttpError::BadRequest)));
+    }
+
+    #[test]
+    fn test_agentvfs_merge_back_handler_post() {
+        let handler = AgentVfsMergeBackHandlerV2 {};
+        let body = format!(
+            r#"{{"source_store":"/integration/store","source_commit":"{}","expected_old":"{}","remote_ref":"remotes/integration/main","source_parents":["/base/store"]}}"#,
+            ROOT_HEX, ROOT_HEX
+        );
+        let req = post_req_body("http://localhost/api/v2/agentvfs/merge-back", &body);
+        let (result, captured) = kick_capturing(&handler, &req);
+        match captured {
+            Some(ApiRequest::AgentVfsMergeBack(
+                source_store,
+                source_commit,
+                expected_old,
+                remote_ref,
+                source_parents,
+            )) => {
+                assert_eq!(source_store, "/integration/store");
+                assert_eq!(source_commit, ROOT_HEX);
+                assert_eq!(expected_old, ROOT_HEX);
+                assert_eq!(remote_ref, "remotes/integration/main");
+                assert_eq!(source_parents, vec!["/base/store"]);
+            }
+            other => panic!("unexpected request: {:?}", other),
+        }
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+
+        let req = post_req_body("http://localhost/api/v2/agentvfs/merge-back", "{}");
+        assert!(matches!(
+            handler.handle_request(&req, &|_| ok_info()),
+            Err(HttpError::ParseBody(_))
+        ));
+        let req = get_req("http://localhost/api/v2/agentvfs/merge-back");
+        assert!(matches!(
+            handler.handle_request(&req, &|_| ok_info()),
+            Err(HttpError::BadRequest)
+        ));
     }
 
     #[test]

@@ -1817,3 +1817,378 @@ fn rollback_pre_swap_probe_full_on_pack_and_legacy_arms() {
     assert_eq!(legacy.rb_merkle_used_for_test(), 0);
     assert_eq!(pack_probes, legacy_probes, "both arms scan everything");
 }
+
+struct MergeBackFixture {
+    child_tmp: tempfile::TempDir,
+    _source_tmp: tempfile::TempDir,
+    child: AgentVfs,
+    source: AgentVfs,
+    c1: Hash,
+    c2: Hash,
+    cg: Hash,
+    merged: Hash,
+}
+
+fn merge_back_fixture() -> MergeBackFixture {
+    let (child_tmp, child) = mount("main");
+    write_file(&child, "/base.txt", b"base").unwrap();
+    let c1 = child.checkpoint_handle().commit().unwrap().commit;
+    write_file(&child, "/guest.txt", b"from guest").unwrap();
+    let cg = child.checkpoint_handle().commit().unwrap().commit;
+    assert!(child
+        .object_store()
+        .compare_and_swap_ref("remotes/integration/main", None, &c1)
+        .unwrap());
+
+    let (source_tmp, source) = mount("main");
+    source
+        .fetch_ref(
+            child.object_store(),
+            "main",
+            "remotes/child/main",
+            None,
+        )
+        .unwrap();
+    source.branch_create("main", Some(&c1)).unwrap();
+    source.branch_select("main").unwrap();
+    write_file(&source, "/host.txt", b"from host").unwrap();
+    let c2 = source.checkpoint_handle().commit().unwrap().commit;
+    let plan = source.merge_plan("remotes/child/main", "main").unwrap();
+    assert!(matches!(plan.kind, agentvfs::merge::MergeKind::Merge));
+    let merged = source.merge_commit(&plan.id).unwrap().commit;
+    assert_eq!(
+        source.object_store().read_commit(&merged).unwrap().parents,
+        vec![c2, cg]
+    );
+    MergeBackFixture {
+        child_tmp,
+        _source_tmp: source_tmp,
+        child,
+        source,
+        c1,
+        c2,
+        cg,
+        merged,
+    }
+}
+
+#[test]
+fn merge_back_applies_exact_commit_retries_and_survives_gc_restart() {
+    let fixture = merge_back_fixture();
+    let MergeBackFixture {
+        child_tmp,
+        _source_tmp: _,
+        child,
+        source,
+        c1,
+        c2,
+        cg,
+        merged,
+    } = fixture;
+    let outcome = child
+        .merge_back(
+            source.object_store(),
+            &merged,
+            "remotes/integration/main",
+            &cg,
+        )
+        .unwrap();
+    assert_eq!(outcome.commit, merged);
+    assert!(!outcome.already_applied);
+    assert!(agentvfs::merge::is_ancestor(child.object_store(), &c1, &merged).unwrap());
+    assert_eq!(child.object_store().read_ref("main").unwrap(), Some(merged));
+    assert_eq!(read_file(&child, "/guest.txt").unwrap(), b"from guest");
+    assert_eq!(read_file(&child, "/host.txt").unwrap(), b"from host");
+    assert_eq!(
+        child.object_store().read_commit(&merged).unwrap().parents,
+        vec![c2, cg]
+    );
+
+    let retry = child
+        .merge_back(
+            source.object_store(),
+            &merged,
+            "remotes/integration/main",
+            &cg,
+        )
+        .unwrap();
+    assert!(retry.already_applied);
+    assert!(retry.transfer.objects_present > 0);
+
+    let store = child_tmp.path().join("store");
+    let cache = child_tmp.path().join("cache");
+    drop(child);
+    drop(source);
+    let reopened = mount_at(&store, &cache, "main");
+    reopened.gc_store(false).unwrap();
+    assert_eq!(reopened.status().unwrap().commit.as_deref(), Some(hash_to_hex(&merged).as_str()));
+    assert_eq!(read_file(&reopened, "/guest.txt").unwrap(), b"from guest");
+    assert_eq!(read_file(&reopened, "/host.txt").unwrap(), b"from host");
+}
+
+#[test]
+fn merge_back_rejects_stale_head_and_preserves_dirty_content() {
+    let fixture = merge_back_fixture();
+    write_file(&fixture.child, "/later.txt", b"later").unwrap();
+    let later = fixture.child.checkpoint_handle().commit().unwrap().commit;
+    let error = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(later));
+    assert_eq!(
+        fixture
+            .child
+            .object_store()
+            .read_ref("remotes/integration/main")
+            .unwrap(),
+        Some(fixture.c1),
+        "a stale branch must fail before the existing C1 tracking ref changes"
+    );
+    assert_eq!(read_file(&fixture.child, "/later.txt").unwrap(), b"later");
+
+    let fixture = merge_back_fixture();
+    write_file(&fixture.child, "/dirty.txt", b"keep dirty").unwrap();
+    let error = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(fixture.cg));
+    assert_eq!(read_file(&fixture.child, "/dirty.txt").unwrap(), b"keep dirty");
+    assert_eq!(
+        fixture
+            .child
+            .object_store()
+            .read_ref("remotes/integration/main")
+            .unwrap(),
+        Some(fixture.merged),
+        "the independently durable fetch phase may complete before the clean check"
+    );
+}
+
+#[test]
+fn merge_back_rejects_writable_handles_and_preserves_read_only_handles() {
+    let fixture = merge_back_fixture();
+    let c = ctx();
+    let writable_entry = lp(&fixture.child, "/etc/issue").unwrap();
+    let (writable, _, _) = fixture
+        .child
+        .open(&c, writable_entry.inode, libc::O_WRONLY as u32, 0)
+        .unwrap();
+    let writable = writable.unwrap();
+    let error = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(fixture.cg));
+    fixture
+        .child
+        .release(&c, writable_entry.inode, 0, writable, false, false, None)
+        .unwrap();
+    fixture.child.forget(&c, writable_entry.inode, 1);
+    let error = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    fixture.child.rollback(&fixture.cg).unwrap();
+
+    let read_entry = lp(&fixture.child, "/etc/issue").unwrap();
+    let (read_handle, _, _) = fixture
+        .child
+        .open(&c, read_entry.inode, libc::O_RDONLY as u32, 0)
+        .unwrap();
+    let read_handle = read_handle.unwrap();
+    fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    let mut out = VecWriter::default();
+    fixture
+        .child
+        .read(&c, read_entry.inode, read_handle, &mut out, 1024, 0, None, 0)
+        .unwrap();
+    assert_eq!(out.0, b"issue file\n");
+    fixture
+        .child
+        .release(&c, read_entry.inode, 0, read_handle, false, false, None)
+        .unwrap();
+    fixture.child.forget(&c, read_entry.inode, 1);
+}
+
+#[test]
+fn merge_back_final_barrier_rejects_a_racing_write() {
+    let mut fixture = merge_back_fixture();
+    fixture.child.set_final_probe_hook_for_test(Some(Box::new(|fs| {
+        write_file(fs, "/racing.txt", b"racing write").unwrap();
+    })));
+    let error = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap_err();
+    fixture.child.set_final_probe_hook_for_test(None);
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(fixture.cg));
+    assert_eq!(read_file(&fixture.child, "/racing.txt").unwrap(), b"racing write");
+    assert!(read_file(&fixture.child, "/host.txt").is_err());
+}
+
+#[test]
+fn merge_back_resumes_after_fetch_and_rejects_non_descendants() {
+    let fixture = merge_back_fixture();
+    agentvfs::transfer::fetch_commit(
+        fixture.source.object_store(),
+        &fixture.merged,
+        fixture.child.object_store(),
+        "remotes/integration/main",
+        Some(fixture.c1),
+    )
+    .unwrap();
+    let outcome = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    assert!(!outcome.already_applied);
+    assert!(outcome.transfer.objects_present > 0);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(fixture.merged));
+
+    let fixture = merge_back_fixture();
+    let error = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.c2,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(fixture.cg));
+}
+
+#[test]
+fn merge_back_retries_a_tree_applied_before_ref_publication() {
+    let fixture = merge_back_fixture();
+    fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    assert!(fixture
+        .child
+        .object_store()
+        .compare_and_swap_ref("main", Some(fixture.merged), &fixture.cg)
+        .unwrap());
+    let outcome = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    assert!(!outcome.already_applied);
+    assert_eq!(fixture.child.object_store().read_ref("main").unwrap(), Some(fixture.merged));
+    assert_eq!(read_file(&fixture.child, "/guest.txt").unwrap(), b"from guest");
+    assert_eq!(read_file(&fixture.child, "/host.txt").unwrap(), b"from host");
+}
+
+#[derive(Default)]
+struct MergeBackNotifyCapture {
+    batches: std::sync::Mutex<Vec<agentvfs::notify::NotifyBatch>>,
+    waits: std::sync::atomic::AtomicUsize,
+}
+
+impl agentvfs::notify::NotifySink for MergeBackNotifyCapture {
+    fn push(&self, batch: agentvfs::notify::NotifyBatch) {
+        self.batches.lock().unwrap().push(batch);
+    }
+
+    fn wait_applied(&self, _timeout: std::time::Duration) -> bool {
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+#[test]
+fn merge_back_pushes_invalidation_and_waits_for_apply_ack() {
+    let mut fixture = merge_back_fixture();
+    fixture.child.set_notify_for_test(true);
+    fixture.child.set_notify_early_for_test(false);
+    let sink = Arc::new(MergeBackNotifyCapture::default());
+    fixture.child.install_notify_sink(
+        sink.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    );
+    fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    assert_eq!(sink.batches.lock().unwrap().len(), 1);
+    assert!(sink.batches.lock().unwrap()[0].is_invalidate_all());
+    assert_eq!(sink.waits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &fixture.merged,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    assert_eq!(
+        sink.batches.lock().unwrap().len(),
+        1,
+        "an idempotent retry has no view change and needs no invalidation"
+    );
+    assert_eq!(sink.waits.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

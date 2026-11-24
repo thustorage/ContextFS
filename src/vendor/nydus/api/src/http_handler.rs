@@ -38,7 +38,8 @@ use crate::http_endpoint_v2::{
     AgentVfsBranchCreateHandlerV2, AgentVfsBlockCaptureHandlerV2, AgentVfsBlockEnsureImageHandlerV2,
     AgentVfsBlockGcImagesHandlerV2, AgentVfsBlockLandHandlerV2, AgentVfsBlockRestorePathHandlerV2,
     AgentVfsBranchDeleteHandlerV2, AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2,
-    AgentVfsGcHandlerV2, AgentVfsRollbackHandlerV2, AgentVfsStatusHandlerV2, AgentVfsTreeDeltaHandlerV2,
+    AgentVfsGcHandlerV2, AgentVfsMergeBackHandlerV2, AgentVfsRollbackHandlerV2,
+    AgentVfsStatusHandlerV2, AgentVfsTreeDeltaHandlerV2,
 };
 // === AGENTVFS LOCAL CHANGE END ===
 
@@ -194,6 +195,10 @@ lazy_static! {
         r.routes.insert(
             endpoint_v2!("/agentvfs/rollback"),
             Box::new(AgentVfsRollbackHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/merge-back"),
+            Box::new(AgentVfsMergeBackHandlerV2{}),
         );
         r.routes.insert(
             endpoint_v2!("/agentvfs/branch/create"),
@@ -462,6 +467,9 @@ mod tests {
         assert!(HTTP_ROUTES
             .routes
             .contains_key("/api/v2/agentvfs/rollback"));
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/merge-back"));
         assert!(HTTP_ROUTES
             .routes
             .contains_key("/api/v2/agentvfs/branch/create"));

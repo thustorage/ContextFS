@@ -143,17 +143,21 @@ def to_readonly_step(name, args):
     return None
 
 
-def convert(branch, include_readonly=True, with_ts=False):
+def convert(branch, include_readonly=True, with_ts=False, with_provenance=False):
     """Yield replay step dicts, plus a stats dict.
 
     with_ts: annotate every tool-derived step with "_ts"/"_end" (host epoch
     seconds of the tool call's start/end, from the session timestamps) for
     the session+trace merge converter; stripped on the plain path.
+    with_provenance: retain the one-based assistant turn, tool-call id, and
+    tool name on tool-derived steps for the collaboration replay adapter.
+    The default output remains byte-for-byte compatible with the frozen format.
     """
     steps = []
     dropped_readonly = 0
     dropped_malformed = 0
     pending_gap_ms = 0
+    turn = 0
 
     def emit_think():
         nonlocal pending_gap_ms
@@ -171,6 +175,7 @@ def convert(branch, include_readonly=True, with_ts=False):
             continue
         if role != "assistant":
             continue
+        turn += 1
         # LLM think time = stream duration (persist time - stream start).
         entry_ms = iso_to_ms(entry.get("timestamp", ""))
         if entry_ms is not None:
@@ -197,6 +202,8 @@ def convert(branch, include_readonly=True, with_ts=False):
                 continue
             emit_think()
             step["call_id"] = call.get("id")
+            step["_turn"] = turn
+            step["_tool"] = name
             steps.append(step)
 
     # Fill original tool durations on emitted steps. Duration of a call is
@@ -234,6 +241,13 @@ def convert(branch, include_readonly=True, with_ts=False):
                 baseline = t1
     for step in steps:
         cid = step.pop("call_id", None)
+        if with_provenance and cid is not None:
+            step["turn"] = step.pop("_turn", None)
+            step["tool_call"] = cid
+            step["tool"] = step.pop("_tool", None)
+        else:
+            step.pop("_turn", None)
+            step.pop("_tool", None)
         if cid is not None and cid in dur_by_call:
             step["orig_duration_s"] = dur_by_call[cid]
         if with_ts and cid in window_by_call:

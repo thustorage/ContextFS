@@ -181,3 +181,40 @@ in the run dir and the tarball (the steps already carry the merged trace).
 ```bash
 python3 freeze.py    # defaults: out/qwen500-full-io -> frozen500/
 ```
+
+## Real-workload collaboration replay (Gate39)
+
+`collaboration_replay.py` consumes the frozen sessions/steps without calling an
+LLM. It restores exact assistant-turn/tool-call provenance, replays the selected
+`clean` episode through a real `agentvfs-repo` HostWorkspace, and commits at
+mutating tool boundaries. The image digest, frozen base's ancestry of the
+seeded HEAD (including any SWE-bench setup commits), executable-step
+completeness, and generation-vs-replay tool error classes are checked. A fresh
+materialization of the final replay commit is compared with the replayed
+workspace by path, type, mode, and content hash.
+
+The collaboration stage uses only recorded write/edit effects. It derives an
+A/B same-file conflict, an independent C source, and an independently advancing
+integration parent, then checks fan-in, durable resolution, authority SIGKILL
+recovery, replan/continue, GC, final content, ancestry, and provenance. This is
+**real single-agent LLM output with a derived branch topology**, not a natural
+multi-agent trace or a live task-success evaluation.
+
+```bash
+cargo build -p agentvfs --locked --bin agentvfs-repo
+AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" \
+  python3 benchmarks/trajectory-gen/collaboration_replay.py \
+  --instance django__django-14404 --out-dir out/gate39-real-workload --census
+
+# Unit, provenance, and real-authority tests (no Docker or model):
+AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" \
+  python3 benchmarks/trajectory-gen/test_collaboration_replay.py
+
+# Full gate:
+bash scripts/gate39-real-workload-collaboration.sh
+```
+
+The run directory contains `gate39-report.json`, `corpus-census.json` when
+`--census` is enabled, replay/commit logs, and the durable store. Docker image
+pulling is the only online operation when the pinned image is not already
+present. TLS and per-branch ACLs are not part of this trusted local validation.

@@ -237,6 +237,17 @@ def main():
         assert (steps_ts[10]["_ts"], steps_ts[10]["_end"]) == (1028.0, 1028.5)
         assert (steps_ts[12]["_ts"], steps_ts[12]["_end"]) == (1030.0, 1031.0)
 
+        steps_prov, _ = convert(branch, with_provenance=True)
+        assert "turn" not in steps[1] and "tool_call" not in steps[1]
+        assert (steps_prov[1]["turn"], steps_prov[1]["tool_call"], steps_prov[1]["tool"]) == (
+            1, "c1", "bash"
+        )
+        assert (steps_prov[5]["turn"], steps_prov[6]["turn"]) == (3, 3)
+        assert steps_prov[6]["tool_call"] == "c4"
+        assert steps_prov[10]["turn"] == 6
+        assert steps_prov[10]["tool_call"] == "c10"
+        assert [s["turn"] for s in steps_prov[12:15]] == [7, 7, 7]
+
         # --drop-readonly restores the legacy behavior
         steps_dr, stats_dr = convert(branch, include_readonly=False)
         kinds_dr = [s["kind"] for s in steps_dr]

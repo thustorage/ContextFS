@@ -410,6 +410,10 @@ impl Authority {
         self.ok(&["merge-plan", "--workspace", id, "--source", source])
     }
 
+    fn merge_replan(&self, plan: &str) -> serde_json::Value {
+        self.ok(&["merge-replan", "--plan", plan])
+    }
+
     /// `merge-resolve --plan H --path P --resolution theirs`. Returns the
     /// updated plan DTO (the fixed interface's plan-inspection read).
     fn merge_resolve_theirs(&self, plan: &str, path: &str) -> serde_json::Value {
@@ -908,9 +912,8 @@ fn concurrent_merge_commit_single_winner_loser_would_block() {
     );
 
     // The loser's plan is still a durable, evaluable store object for a
-    // fresh process (the fixed interface has no read-only plan-get, so
-    // evaluation through merge-commit is the inspection), and that process
-    // can abort it.
+    // fresh process. Replanning pins its original source commit and targets
+    // the winner's head; the stale object remains independently abortable.
     let again = authority
         .merge_commit(&loser_plan)
         .expect_err("loser still loses");
@@ -918,20 +921,21 @@ fn concurrent_merge_commit_single_winner_loser_would_block() {
         is_would_block(&again),
         "second attempt stays would_block (plan persisted): {again}"
     );
+    let loser_head = if winner_plan == plan1_id {
+        head_c2.clone()
+    } else {
+        head_c1.clone()
+    };
+    let retry = authority.merge_replan(&loser_plan);
+    let retry_id = retry["id"].as_str().expect("retry plan id").to_string();
+    assert_ne!(retry_id, loser_plan);
+    assert_eq!(retry["status"], "ready", "retry plan is clean");
+    assert_eq!(retry["ours"], main_head);
+    assert_eq!(retry["theirs"], loser_head);
     assert!(authority.merge_abort(&loser_plan), "loser plan aborts");
     let gone = authority.err(&["merge-commit", "--plan", &loser_plan]);
     assert_eq!(err_kind(&gone), "not_found", "aborted plan is gone: {gone}");
 
-    // Re-planning the loser's branch after the race sees main advanced: a
-    // clean three-way merge now, and its content still lands.
-    let loser_branch = if winner_plan == plan1_id {
-        "agents/c2/race"
-    } else {
-        "agents/c1/race"
-    };
-    let retry = authority.merge_plan("main", loser_branch);
-    let retry_id = retry["id"].as_str().expect("retry plan id").to_string();
-    assert_eq!(retry["status"], "ready", "retry plan is clean");
     let retry_commit = authority
         .merge_commit(&retry_id)
         .expect("loser content lands");
@@ -950,6 +954,88 @@ fn concurrent_merge_commit_single_winner_loser_would_block() {
     assert_eq!(read_host_file(&dir_verify, "/c1.txt"), "c1-wins-maybe");
     assert_eq!(read_host_file(&dir_verify, "/c2.txt"), "c2-wins-maybe");
 
+    authority.shutdown();
+}
+
+#[test]
+fn conflicted_replan_preserves_compatible_resolutions_across_restart_and_gc() {
+    let mut authority = Authority::launch("replan-conflict");
+    seed_branch(&mut authority, "main", "main", "/base.txt", "base");
+    let main_dir = authority.dir.join("host-main");
+    write_host_file(&main_dir, "/reuse.txt", "base");
+    write_host_file(&main_dir, "/changed.txt", "base");
+    authority.commit("main", "main-agent", "base");
+
+    let dir_b = fork_branch(&mut authority, "main", "ws-b", "agents/b/replan");
+    write_host_file(&main_dir, "/reuse.txt", "main-reuse");
+    write_host_file(&main_dir, "/changed.txt", "main-changed");
+    authority.commit("main", "main-agent", "diverge");
+    write_host_file(&dir_b, "/reuse.txt", "source-reuse");
+    write_host_file(&dir_b, "/changed.txt", "source-changed");
+    let theirs = authority.commit("ws-b", "agent-b", "diverge");
+
+    let plan = authority.merge_plan("main", "agents/b/replan");
+    let plan_id = plan["id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan["status"], "open");
+    assert_eq!(delta_paths(&plan["conflicts"]).len(), 2);
+    authority.merge_resolve_theirs(&plan_id, "/reuse.txt");
+    let ready = authority.merge_resolve_theirs(&plan_id, "/changed.txt");
+    assert_eq!(ready["status"], "ready");
+
+    write_host_file(&main_dir, "/changed.txt", "main-current");
+    write_host_file(&main_dir, "/concurrent.txt", "concurrent");
+    let current = authority.commit("main", "main-agent", "advance");
+    let stale = authority
+        .merge_commit(&plan_id)
+        .expect_err("stale resolved plan cannot publish");
+    assert!(is_would_block(&stale), "stale plan failure: {stale}");
+    authority.checkpoint();
+    authority.gc().expect("GC retains the stale plan");
+
+    authority.kill9("resolved stale plan");
+    authority.restart_same_store("replan-conflict");
+    let replanned = authority.merge_replan(&plan_id);
+    let replanned_id = replanned["id"].as_str().expect("replan id").to_string();
+    assert_ne!(replanned_id, plan_id);
+    assert_eq!(replanned["status"], "open");
+    assert_eq!(replanned["base"], plan["base"]);
+    assert_eq!(replanned["ours"], current);
+    assert_eq!(replanned["theirs"], theirs);
+    let conflict = |value: &serde_json::Value, path: &str| {
+        value["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .iter()
+            .find(|conflict| conflict["path"] == path)
+            .unwrap_or_else(|| panic!("missing conflict {path}: {value}"))
+            .clone()
+    };
+    assert_eq!(conflict(&replanned, "/reuse.txt")["resolution"], "theirs");
+    assert_eq!(
+        conflict(&replanned, "/changed.txt")["resolution"],
+        serde_json::Value::Null
+    );
+    authority.gc().expect("GC retains the replanned inputs");
+
+    let ready = authority.merge_resolve_theirs(&replanned_id, "/changed.txt");
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(conflict(&ready, "/reuse.txt")["resolution"], "theirs");
+    let merged = authority
+        .merge_commit(&replanned_id)
+        .expect("resolved replan publishes");
+    assert_eq!(parents_of(&authority, &merged), vec![current, theirs]);
+    let stale = authority
+        .merge_commit(&plan_id)
+        .expect_err("the old plan remains stale after the replan publishes");
+    assert!(is_would_block(&stale), "old plan failure: {stale}");
+    assert!(authority.merge_abort(&plan_id));
+    authority.checkpoint();
+    authority.gc().expect("GC after replan publication");
+
+    let verify = materialize_for_verify(&mut authority, "verify-replan", "main", &merged);
+    assert_eq!(read_host_file(&verify, "/reuse.txt"), "source-reuse");
+    assert_eq!(read_host_file(&verify, "/changed.txt"), "source-changed");
+    assert_eq!(read_host_file(&verify, "/concurrent.txt"), "concurrent");
     authority.shutdown();
 }
 

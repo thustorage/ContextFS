@@ -530,9 +530,8 @@ class ThreeAgentDogfood(unittest.TestCase):
         recovered_plan_b = recovered["steps"][1]["status"]["Conflicted"]["plan"]
         self.assertEqual(recovered_plan_b["id"], plan_b["id"])
 
-        # --- 7. B's pre-crash plan is stale; a fresh plan publishes --------
-        # The p138 failure mode: resolve the old plan, and its commit fails
-        # closed because C advanced main past the plan's ours.
+        # --- 7. Replan B's stale plan, retaining its valid resolution -----
+        # C advanced main past the plan's ours, so the old plan fails closed.
         resolved_old = recovered_client.merge_resolve(
             plan_b["id"], path="/shared/plan.json", resolution="theirs"
         )
@@ -541,24 +540,19 @@ class ThreeAgentDogfood(unittest.TestCase):
             recovered_client.merge_commit(plan_b["id"])
         self.assertEqual(stale.exception.kind, "would_block", stale.exception.message)
 
-        # Re-attach main as an API slot for planning (registry is in-memory
-        # and died with the crash).
-        recovered_client.workspace_attach("main", branch="main")
-        fresh_plan = recovered_client.merge_plan("main", agents["b"]["branch"])
-        self.assertEqual(fresh_plan["status"], "open")
+        # Replanning needs no workspace slot after restart. C changed only
+        # independent paths, so the complete conflict inputs are unchanged.
+        replanned = recovered_client.merge_replan(plan_b["id"])
+        self.assertEqual(replanned["status"], "ready")
         self.assertNotEqual(
-            fresh_plan["id"],
+            replanned["id"],
             plan_b["id"],
-            "the fresh plan must be a new durable object, not the stale one",
+            "replanning creates a new durable object, not the stale one",
         )
-        self.assertEqual(fresh_plan["ours"], merge_c, "fresh plan targets current main")
-        resolved = recovered_client.merge_resolve(
-            fresh_plan["id"], path="/shared/plan.json", resolution="theirs"
-        )
-        self.assertEqual(resolved["status"], "ready")
-        self.assertEqual(resolved["conflicts"][0]["resolution"], "theirs")
+        self.assertEqual(replanned["ours"], merge_c, "replan targets current main")
+        self.assertEqual(replanned["conflicts"][0]["resolution"], "theirs")
         published = recovered_client.merge_commit(
-            fresh_plan["id"],
+            replanned["id"],
             agent="coordinator",
             task="resolve-b",
             turn=3,
@@ -570,6 +564,7 @@ class ThreeAgentDogfood(unittest.TestCase):
             sorted(recovered_client.show(merge_b)["commit"]["commit"]["parents"]),
             sorted([merge_c, head_b]),
         )
+        recovered_client.workspace_attach("main", branch="main")
 
         # --- 8. refresh the stale host directory; verify content + DAG -----
         # The host main directory is behind (host slots are never refreshed

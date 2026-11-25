@@ -622,6 +622,102 @@ fn replanning_adopts_an_existing_resolution_instead_of_overwriting_it() {
 }
 
 #[test]
+fn replan_preserves_only_unchanged_conflict_resolutions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo(&tmp.path().join("store"));
+    let main = workspace(&repo, "main", None);
+    main.write_blob(b"/reuse.txt", b"base").unwrap();
+    main.write_blob(b"/changed.txt", b"base").unwrap();
+    let base = main.commit(&CommitProvenance::default()).unwrap().commit;
+    let source = workspace(&repo, "remotes/a/main", Some(base));
+    source.write_blob(b"/reuse.txt", b"source-reuse").unwrap();
+    source
+        .write_blob(b"/changed.txt", b"source-changed")
+        .unwrap();
+    let theirs = source.commit(&CommitProvenance::default()).unwrap().commit;
+    main.write_blob(b"/reuse.txt", b"main-reuse").unwrap();
+    main.write_blob(b"/changed.txt", b"main-changed").unwrap();
+    let stale_ours = main.commit(&CommitProvenance::default()).unwrap().commit;
+
+    let plan = repo.merge_plan("remotes/a/main", "main").unwrap();
+    assert_eq!(plan.conflicts.len(), 2);
+    repo.merge_resolve(&plan.id, b"/reuse.txt", MergeResolution::Theirs)
+        .unwrap();
+    let ready = repo
+        .merge_resolve(&plan.id, b"/changed.txt", MergeResolution::Ours)
+        .unwrap();
+    assert_eq!(ready.status, agentvfs::merge_state::MergePlanStatus::Ready);
+    source
+        .write_blob(b"/source-later.txt", b"not-in-this-merge")
+        .unwrap();
+    source.commit(&CommitProvenance::default()).unwrap();
+
+    main.write_blob(b"/changed.txt", b"main-current").unwrap();
+    main.write_blob(b"/concurrent.txt", b"concurrent").unwrap();
+    let current = main.commit(&CommitProvenance::default()).unwrap().commit;
+    let stale = repo.merge_commit(&plan.id).unwrap_err();
+    assert_eq!(stale.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(repo
+        .merge_status(&plan.id)
+        .unwrap()
+        .prepared_commit
+        .is_some());
+    assert_eq!(repo.store().read_ref("main").unwrap(), Some(current));
+
+    let replanned = repo.merge_replan(&plan.id).unwrap();
+    assert_ne!(replanned.id, plan.id);
+    assert_eq!(replanned.base, plan.base);
+    assert_eq!(replanned.ours, current);
+    assert_eq!(replanned.theirs, theirs);
+    assert!(replanned.tree.is_none());
+    assert!(replanned.prepared_commit.is_none());
+    assert!(replanned.unresolved());
+    let resolution = |plan: &agentvfs::merge_state::MergePlan, path: &[u8]| {
+        plan.conflicts
+            .iter()
+            .find(|conflict| conflict.path == path)
+            .unwrap()
+            .resolution
+    };
+    assert_eq!(
+        resolution(&replanned, b"/reuse.txt"),
+        Some(MergeResolution::Theirs)
+    );
+    assert_eq!(resolution(&replanned, b"/changed.txt"), None);
+
+    let again = repo.merge_replan(&replanned.id).unwrap();
+    assert_eq!(again.id, replanned.id);
+    assert_eq!(
+        resolution(&again, b"/reuse.txt"),
+        Some(MergeResolution::Theirs)
+    );
+    assert_eq!(resolution(&again, b"/changed.txt"), None);
+    let unresolved = repo.merge_commit(&replanned.id).unwrap_err();
+    assert_eq!(unresolved.kind(), std::io::ErrorKind::WouldBlock);
+
+    let ready = repo
+        .merge_resolve(&replanned.id, b"/changed.txt", MergeResolution::Theirs)
+        .unwrap();
+    assert!(!ready.unresolved());
+    let published = repo.merge_commit(&ready.id).unwrap();
+    assert_eq!(
+        repo.store().read_commit(&published.commit).unwrap().parents,
+        vec![current, theirs]
+    );
+    assert_ne!(stale_ours, current);
+    main.refresh().unwrap();
+    assert_eq!(main.read(b"/reuse.txt").unwrap(), b"source-reuse");
+    assert_eq!(main.read(b"/changed.txt").unwrap(), b"source-changed");
+    assert_eq!(main.read(b"/concurrent.txt").unwrap(), b"concurrent");
+    assert!(main.read(b"/source-later.txt").is_err());
+    assert_eq!(
+        repo.merge_commit(&plan.id).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(repo.merge_abort(&plan.id).unwrap());
+}
+
+#[test]
 fn compare_delete_and_ref_cas_are_linearized() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(ObjectStore::new_pack(&tmp.path().join("store")));

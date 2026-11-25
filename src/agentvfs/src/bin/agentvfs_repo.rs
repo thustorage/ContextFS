@@ -248,6 +248,12 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "merge-replan",
+        values: &["plan"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "merge-resolve",
         values: &["plan", "path", "path-hex", "resolution"],
         multi: &[],
@@ -552,6 +558,9 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
         "merge-plan" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
             require(map, spec, "source", "source", &mut request)?;
+        }
+        "merge-replan" => {
+            require(map, spec, "plan", "plan", &mut request)?;
         }
         "merge-resolve" => {
             require(map, spec, "plan", "plan", &mut request)?;

@@ -108,6 +108,7 @@ fn ping_and_shutdown_set_the_flag() {
         "commit-metadata-v2",
         "artifact-fetch-v1",
         "remote-push-v1",
+        "merge-replan-v1",
     ] {
         assert!(pong["capabilities"]
             .as_array()

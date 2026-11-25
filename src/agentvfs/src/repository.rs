@@ -923,6 +923,89 @@ impl Repository {
         Ok(plan)
     }
 
+    fn finish_resolution_pass(&self, plan: &mut MergePlan) -> io::Result<()> {
+        let base =
+            crate::merge_state::load_commit_tree(&self.store, &plan.base).map_err(map_cas)?;
+        let ours =
+            crate::merge_state::load_commit_tree(&self.store, &plan.ours).map_err(map_cas)?;
+        let theirs =
+            crate::merge_state::load_commit_tree(&self.store, &plan.theirs).map_err(map_cas)?;
+        crate::merge_state::apply_merge_resolutions(
+            &self.store,
+            &base,
+            &ours,
+            &theirs,
+            &plan.conflicts,
+        )
+        .map_err(map_cas)?;
+        let base = crate::merge_state::commit_merge_tree(&base, &self.store).map_err(map_cas)?;
+        let ours = crate::merge_state::commit_merge_tree(&ours, &self.store).map_err(map_cas)?;
+        let theirs =
+            crate::merge_state::commit_merge_tree(&theirs, &self.store).map_err(map_cas)?;
+        match crate::merge::three_way_merge(&self.store, &base, &ours, &theirs).map_err(map_cas)? {
+            crate::merge::MergeTreeOutcome::Merged(tree) => {
+                crate::working_tree::ensure_working_tree_identities(&self.store, &tree)
+                    .map_err(map_cas)?;
+                plan.tree = Some(
+                    crate::merge_state::serialize_merge_tree(&tree, &self.store)
+                        .map_err(map_cas)?,
+                );
+                plan.status = MergePlanStatus::Ready;
+                Ok(())
+            }
+            crate::merge::MergeTreeOutcome::Conflicts(conflicts) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "agentvfs: resolutions leave {} structural conflicts",
+                    conflicts.len()
+                ),
+            )),
+        }
+    }
+
+    /// Replan against the current target head while pinning the original
+    /// source commit. Resolutions migrate only when every conflict input is
+    /// unchanged; the old plan remains durable and publication still uses CAS.
+    pub fn merge_replan(&self, id: &Hash) -> io::Result<MergePlan> {
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        let previous = self.store.read_merge_plan(id).map_err(map_cas)?.plan;
+        let target = previous.target_branch.clone();
+        let current = self
+            .store
+            .read_ref(&target)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: target branch '{target}' has no head"),
+                )
+            })?;
+        let ours = self.normalize_merge_ref(&target, current)?;
+        if ours == previous.ours {
+            return Ok(previous);
+        }
+
+        let mut plan = self.build_merge_plan(ours, previous.theirs, &target)?;
+        for conflict in &mut plan.conflicts {
+            conflict.resolution = previous
+                .conflicts
+                .iter()
+                .find(|old| {
+                    old.path == conflict.path
+                        && old.kind == conflict.kind
+                        && old.base == conflict.base
+                        && old.ours == conflict.ours
+                        && old.theirs == conflict.theirs
+                })
+                .and_then(|old| old.resolution);
+        }
+        if !plan.conflicts.is_empty() && !plan.unresolved() {
+            self.finish_resolution_pass(&mut plan)?;
+        }
+        self.store.write_merge_plan(&plan).map_err(map_cas)?;
+        Ok(plan)
+    }
+
     pub fn merge_resolve(
         &self,
         id: &Hash,
@@ -952,48 +1035,7 @@ impl Repository {
         conflict.resolution = Some(resolution);
 
         if !stored.plan.unresolved() {
-            let base = crate::merge_state::load_commit_tree(&self.store, &stored.plan.base)
-                .map_err(map_cas)?;
-            let ours = crate::merge_state::load_commit_tree(&self.store, &stored.plan.ours)
-                .map_err(map_cas)?;
-            let theirs = crate::merge_state::load_commit_tree(&self.store, &stored.plan.theirs)
-                .map_err(map_cas)?;
-            crate::merge_state::apply_merge_resolutions(
-                &self.store,
-                &base,
-                &ours,
-                &theirs,
-                &stored.plan.conflicts,
-            )
-            .map_err(map_cas)?;
-            let base =
-                crate::merge_state::commit_merge_tree(&base, &self.store).map_err(map_cas)?;
-            let ours =
-                crate::merge_state::commit_merge_tree(&ours, &self.store).map_err(map_cas)?;
-            let theirs =
-                crate::merge_state::commit_merge_tree(&theirs, &self.store).map_err(map_cas)?;
-            match crate::merge::three_way_merge(&self.store, &base, &ours, &theirs)
-                .map_err(map_cas)?
-            {
-                crate::merge::MergeTreeOutcome::Merged(tree) => {
-                    crate::working_tree::ensure_working_tree_identities(&self.store, &tree)
-                        .map_err(map_cas)?;
-                    stored.plan.tree = Some(
-                        crate::merge_state::serialize_merge_tree(&tree, &self.store)
-                            .map_err(map_cas)?,
-                    );
-                    stored.plan.status = MergePlanStatus::Ready;
-                }
-                crate::merge::MergeTreeOutcome::Conflicts(conflicts) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "agentvfs: resolutions leave {} structural conflicts",
-                            conflicts.len()
-                        ),
-                    ));
-                }
-            }
+            self.finish_resolution_pass(&mut stored.plan)?;
         }
         self.store.write_merge_plan(&stored.plan).map_err(map_cas)?;
         Ok(stored.plan)

@@ -531,6 +531,9 @@ pub enum Request {
         workspace: String,
         source: String,
     },
+    MergeReplan {
+        plan: String,
+    },
     MergeResolve {
         plan: String,
         /// UTF-8 conflict path — exactly one of `path` / `path_hex`.
@@ -968,6 +971,7 @@ impl Authority {
                     "commit-metadata-v2",
                     "artifact-fetch-v1",
                     "remote-push-v1",
+                    "merge-replan-v1",
                 ],
             })),
             Request::Shutdown => {
@@ -1273,6 +1277,11 @@ impl Authority {
             Request::MergePlan { workspace, source } => {
                 let slot = registry.slot(workspace)?;
                 let plan = slot.attached.ws().merge_plan(source)?;
+                Ok(serde_json::to_value(plan_dto(&plan))?)
+            }
+            Request::MergeReplan { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                let plan = self.repo.merge_replan(&id)?;
                 Ok(serde_json::to_value(plan_dto(&plan))?)
             }
             Request::MergeResolve {

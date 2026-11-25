@@ -44,12 +44,13 @@ agentvfs-repo serve --store S --socket /path/to/authority.sock
 
 **Capabilities.** `ping()` caches the authority's advertised `capabilities`
 (`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`,
-`artifact-fetch-v1`, `remote-push-v1`).
+`artifact-fetch-v1`, `remote-push-v1`, `merge-replan-v1`).
 `require_capability(name)` raises `CapabilityMissing`; ops that would
 silently degrade on an old authority gate on it (structured turn/tool
 provenance → `commit-metadata-v2`, `fan_in`/`fan_in_status` → `fan-in`,
-`remote_*` → `remote-lifecycle`, `watch` → `watch-v1`). Agent/task/label
-provenance remains available through the older AVC1 fields.
+`remote_*` → `remote-lifecycle`, `watch` → `watch-v1`, `merge_replan` →
+`merge-replan-v1`). Agent/task/label provenance remains available through
+the older AVC1 fields.
 
 **Workspace lifecycle.** `workspace_create(workspace, branch, from_head,
 root)` forks an unborn branch (CAS-published at `from_head`); `root` makes a
@@ -114,9 +115,12 @@ against the workspace branch; the result is the PlanDto (`id` handle,
 `conflicts` with base/ours/theirs snapshots). `merge_resolve(plan, path,
 resolution)` records `ours|theirs|base|delete` per path; `merge_commit`
 publishes. Plans **fail closed**: if the target branch advanced after the
-plan was built, `merge_commit` returns `would_block` — build a fresh plan
-(pre-crash/conflicted plans go stale exactly this way). `merge_abort`
-deletes a plan.
+plan was built, `merge_commit` returns `would_block`. `merge_replan(plan)`
+pins the original source commit, reads the current target head, and carries
+a resolution only when the conflict's path, kind, and all three input Entries
+are unchanged. Changed conflicts must be resolved again; both the old and new
+plans remain durable until explicitly committed or aborted, and publication
+still uses expected-old CAS. `merge_abort` deletes a plan.
 
 **Remote lifecycle.** `remote_list(prefix)`, `remote_prune(remote_ref,
 expected_old)` and `remote_forget(remote_ref, head)` are compare-and-swap
@@ -157,10 +161,10 @@ agents fork at a base commit; A and C edit independent paths, B edits the
 shared path; the coordinator parks `watch`es on the agent branches *before*
 they commit, advances `main`, fan-ins with `continue_on_conflict` (A
 integrates, B conflicts, C integrates), `kill -9`s and restarts the
-authority, recovers the fan-in report via `fan_in_status`, publishes B with
-a **fresh** plan + `theirs` resolution (the pre-crash plan fails closed),
-then refreshes the stale host directory and verifies every file and the
-full two-parent DAG.
+authority, recovers the fan-in report via `fan_in_status`, replans B against
+the current target and reuses its still-compatible `theirs` resolution (the
+pre-crash plan fails closed), then refreshes the stale host directory and
+verifies every file and the full two-parent DAG.
 
 ```sh
 AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" python3 sdk/python/dogfood.py -v

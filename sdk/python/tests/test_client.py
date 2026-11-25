@@ -32,6 +32,7 @@ FULL_CAPABILITIES = [
     "commit-metadata-v2",
     "artifact-fetch-v1",
     "remote-push-v1",
+    "merge-replan-v1",
 ]
 
 
@@ -78,6 +79,9 @@ class PingCapabilityTest(ClientTestCase):
             self.client.require_capability("watch-v1")
         self.assertEqual(caught.exception.kind, "capability")
         self.assertEqual(caught.exception.capability, "watch-v1")
+        with self.assertRaises(CapabilityMissing) as caught:
+            self.client.merge_replan(HEX_A)
+        self.assertEqual(caught.exception.capability, "merge-replan-v1")
 
     def test_capability_check_pings_lazily(self):
         self.authority.result_for("ping", {"pong": True, "capabilities": ["watch-v1"]})
@@ -168,6 +172,14 @@ class WireShapeTest(ClientTestCase):
         self.assertEqual(
             json.loads(self.last_line()),
             {"op": "fan-in-status", "operation_id": "op-1"},
+        )
+
+    def test_merge_replan_wire_shape(self):
+        self.authority.result_for("merge-replan", {"id": HEX_B, "status": "ready"})
+        result = self.client.merge_replan(HEX_A)
+        self.assertEqual(result["id"], HEX_B)
+        self.assertEqual(
+            json.loads(self.last_line()), {"op": "merge-replan", "plan": HEX_A}
         )
 
     def test_oversized_request_fails_locally(self):

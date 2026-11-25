@@ -4882,6 +4882,17 @@ impl AgentVfs {
         crate::repository::Repository::from_arc(self.store.clone()).merge_plan(source, target)
     }
 
+    /// Replan against the current target while retaining only resolutions
+    /// whose complete conflict inputs are unchanged.
+    pub fn merge_replan(&self, id: &Hash) -> io::Result<crate::merge_state::MergePlan> {
+        let control = self.control_lock();
+        let target = self.store.read_merge_plan(id).map_err(map_cas)?.plan.target_branch;
+        if control.branch == target {
+            self.force_land_locked(&target)?;
+        }
+        crate::repository::Repository::from_arc(self.store.clone()).merge_replan(id)
+    }
+
     /// Apply one conflict resolution and, once every path is resolved,
     /// materialize the final tree through another structural merge pass.
     pub fn merge_resolve(

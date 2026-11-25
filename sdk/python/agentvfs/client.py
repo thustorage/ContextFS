@@ -563,6 +563,15 @@ class RepoClient:
         """
         return self.call("merge-plan", workspace=workspace, source=source)
 
+    def merge_replan(self, plan: str) -> Dict[str, Any]:
+        """Rebuild a stale plan against the current target head.
+
+        The original source commit stays pinned. A resolution is carried over
+        only when its path and all base/ours/theirs inputs are unchanged.
+        """
+        self.require_capability("merge-replan-v1")
+        return self.call("merge-replan", plan=plan)
+
     def merge_resolve(
         self,
         plan: str,
@@ -601,8 +610,8 @@ class RepoClient:
 
         Plans are durable and fail closed: if the target branch advanced
         after the plan was built, publishing it refuses with ``would_block``
-        (build a fresh plan instead). Provenance gates the same way as
-        :meth:`commit`.
+        (use :meth:`merge_replan` to retain compatible resolutions).
+        Provenance gates the same way as :meth:`commit`.
         """
         params = dict(
             agent=agent, task=task, turn=turn, tool_call=tool_call, label=label

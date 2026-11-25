@@ -217,6 +217,10 @@ impl Workspace {
         self.repo.merge_plan(source, &self.branch)
     }
 
+    pub fn merge_replan(&self, id: &Hash) -> io::Result<crate::merge_state::MergePlan> {
+        self.repo.merge_replan(id)
+    }
+
     pub fn merge_resolve(
         &self,
         id: &Hash,

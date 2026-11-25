@@ -40,13 +40,14 @@ def annotation_test(tmp):
         "".join(json.dumps(step) + "\n" for step in steps)
     )
     (frozen / f"{instance}.meta.json").write_text(json.dumps({
-        "provider": "test-provider",
-        "model": "test-model",
         "base_commit": "0" * 40,
         "image": "unused/test:image",
         "session_file": "session.jsonl",
         "replay_class": "clean",
     }))
+    (frozen / "FREEZE.json").write_text(json.dumps({"instances": {
+        instance: {"provider": "test-provider", "model": "test-model"}
+    }}))
     annotated, info = annotate_trajectory(instance, frozen, tmp / "generation", tmp / "annotated")
     checkpoints = [step for step in annotated if step["kind"] == "verb"]
     assert len(checkpoints) == 5, checkpoints
@@ -150,6 +151,40 @@ def authority_test(tmp):
         authority.stop()
 
 
+def clean_authority_test(tmp):
+    repo_bin = os.environ.get("AGENTVFS_REPO_BIN", str(REPO / "target/debug/agentvfs-repo"))
+    if not Path(repo_bin).exists():
+        return
+    authority = Authority(tmp / "authority", repo_bin)
+    try:
+        client = authority.start()
+        seed = tmp / "seed"
+        (seed / "src").mkdir(parents=True)
+        (seed / "tests").mkdir()
+        (seed / "src/main.py").write_text("value = 'base'\n")
+        (seed / "tests/shared.py").write_text("first = 'base'\nsecond = 'base'\n")
+        attach_seeded_workspace(client, "seed", "seed/main", seed)
+        base = client.commit(
+            "seed", agent="test-bootstrap", task="test", turn=0, tool_call="seed"
+        )["commit"]
+        effects = derived_effects()
+        effects[2]["content"] = "first = 'A'\nsecond = 'base'\n"
+        effects[3]["content"] = "first = 'base'\nsecond = 'B'\n"
+        client, report = run_derived_collaboration(
+            authority, client, {"instance": "test__clean-1", "model": "test-model"},
+            effects, base, tmp,
+        )
+        assert report["initial_status"] == "Complete"
+        assert report["conflicts"] == 0
+        assert report["automatic_integrated_sources"] == 3
+        assert report["resolver_interventions"] == 0
+        assert report["resolved_bytes"] == 0
+        assert report["final_head"] == report["merge_commits"]["c"]
+        assert report["final_merge_content_oracle"] == "independent non-overlapping text three-way merge"
+    finally:
+        authority.stop()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="agentvfs-g39-test-") as directory:
         tmp = Path(directory)
@@ -158,6 +193,8 @@ def main():
         census_test(tmp / "census")
     with tempfile.TemporaryDirectory(prefix="agentvfs-g39-authority-") as directory:
         authority_test(Path(directory))
+    with tempfile.TemporaryDirectory(prefix="agentvfs-g39-clean-") as directory:
+        clean_authority_test(Path(directory))
     print("test_collaboration_replay: all assertions passed")
 
 

@@ -6,12 +6,15 @@ write through virtiofs and checkpoint real commits. Agent 0 and the integration
 authority are SIGKILLed after durable checkpoints/reports. The final DAG is
 verified on the host and final content in a fresh guest. No external LLM,
 memsnap, runtime transfer, hard RSS
-bound, or 100-sandbox claim is implied.
+bound, or 100-sandbox claim is implied. The optional p149 real_workload path
+replaces guest writes with frozen real-LLM effects and digest checks while
+keeping this default p147 behavior unchanged.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
 import json
@@ -303,6 +306,8 @@ class Sandbox:
         run_id: str,
         index: int | None = None,
         expected: dict[str, str] | None = None,
+        expected_digests: dict[str, str] | None = None,
+        effect: dict | None = None,
     ) -> None:
         self.tag = tag
         self.directory = directory
@@ -314,6 +319,8 @@ class Sandbox:
         self.run_id = run_id
         self.index = index
         self.expected = expected
+        self.expected_digests = expected_digests
+        self.effect = effect
         self.api_socket = short_socket_path(directory, tag, "api")
         self.vhost_socket = short_socket_path(directory, tag, "vhost")
         self.fc_socket = short_socket_path(directory, tag, "fc")
@@ -331,7 +338,8 @@ class Sandbox:
 
     @property
     def marker(self) -> str:
-        return f"P147_{self.tag.upper().replace('-', '_')}"
+        phase = "P149" if self.effect is not None or self.expected_digests is not None else "P147"
+        return f"{phase}_{self.tag.upper().replace('-', '_')}"
 
     def _init_script(self) -> str:
         prefix = """#!/bin/sh
@@ -343,13 +351,19 @@ mkdir -p /mnt/vfs
 mount -t virtiofs agentvfs /mnt/vfs || { echo MOUNT_FAILED; reboot -f; exec /bin/sh; }
 V=/mnt/vfs
 """
-        if self.expected is not None:
+        if self.expected is not None or self.expected_digests is not None:
             checks = [f"echo {self.marker}_MOUNT_OK"]
-            for path, value in sorted(self.expected.items()):
+            for path, value in sorted((self.expected or {}).items()):
                 checks.append(
                     f"if [ \"$(cat $V{path} 2>/dev/null)\" = '{value}' ]; then "
                     f"echo {self.marker}_OK {path}; else "
                     f"echo {self.marker}_FAIL {path} got=\"$(cat $V{path} 2>/dev/null)\"; fi"
+                )
+            for path, digest in sorted((self.expected_digests or {}).items()):
+                checks.append(
+                    f"if [ \"$(sha256sum $V{path} 2>/dev/null | cut -d' ' -f1)\" = '{digest}' ]; then "
+                    f"echo {self.marker}_OK {path}; else "
+                    f"echo {self.marker}_FAIL {path} sha256-mismatch; fi"
                 )
             checks.extend(
                 [
@@ -365,14 +379,28 @@ V=/mnt/vfs
         script = prefix + f"echo {self.marker}_MOUNT_OK\n"
         script += "if [ \"$(cat $V/base.txt)\" = 'base-v1' ]; then echo BASE_OK; else echo BASE_FAIL; fi\n"
         script += f"mkdir -p $V/agents\nprintf '%s\\n' '{unique}' > $V/agents/agent-{self.index}.txt\n"
-        if self.index < 2:
+        effect_verify = ""
+        if self.effect is not None:
+            raw_path = self.effect["path"]
+            require(raw_path.startswith("/testbed/"), f"real effect is outside /testbed: {raw_path}")
+            vpath = raw_path.removeprefix("/testbed")
+            parent = str(Path(vpath).parent)
+            digest = self.effect["sha256"]
+            script += f"mkdir -p $V{parent}\n"
+            script += f"base64 -d > $V{vpath} <<'P149_EFFECT'\n{self.effect['content_b64']}\nP149_EFFECT\n"
+            effect_verify = (
+                f"if [ \"$(sha256sum $V{vpath} | cut -d' ' -f1)\" = '{digest}' ]; then "
+                f"echo {self.marker}_EFFECT_OK; else echo {self.marker}_EFFECT_FAIL; fi\n"
+            )
+            script += effect_verify
+        elif self.index < 2:
             script += f"printf '%s\\n' '{shared}' > $V/shared.txt\n"
         script += f"""sync
 if [ "$(cat $V/agents/agent-{self.index}.txt)" = '{unique}' ]; then echo {self.marker}_WRITE_OK; else echo {self.marker}_WRITE_FAIL; fi
 echo {self.marker}_WRITES_DONE
 read -t 180 GO < /dev/ttyS0
 if [ "$(cat $V/agents/agent-{self.index}.txt)" = '{unique}' ]; then echo {self.marker}_REREAD_OK; else echo {self.marker}_REREAD_FAIL; fi
-echo {self.marker}_DONE
+{effect_verify}echo {self.marker}_DONE
 reboot -f
 exec /bin/sh
 """
@@ -483,6 +511,9 @@ exec /bin/sh
         require("BASE_OK" in text and "BASE_FAIL" not in text, f"{self.tag} could not read base: {text[-2000:]}")
         require(f"{self.marker}_WRITE_OK" in text, f"{self.tag} guest writes failed: {text[-2000:]}")
         require(f"{self.marker}_WRITE_FAIL" not in text, f"{self.tag} guest write marker failed")
+        if self.effect is not None:
+            require(f"{self.marker}_EFFECT_OK" in text, f"{self.tag} real effect digest failed: {text[-2000:]}")
+            require(f"{self.marker}_EFFECT_FAIL" not in text, f"{self.tag} real effect marker failed")
 
     def checkpoint(self, base: str) -> tuple[str, float]:
         started = time.perf_counter()
@@ -498,6 +529,9 @@ exec /bin/sh
         os.write(self.fifo_fd, b"GO\n")
         text = wait_for_marker(self.guest_log, f"{self.marker}_DONE", self.fc_process, timeout=60.0)
         require(f"{self.marker}_REREAD_OK" in text, f"{self.tag} post-checkpoint reread failed")
+        if self.effect is not None:
+            require(text.count(f"{self.marker}_EFFECT_OK") == 2, f"{self.tag} real effect reread failed: {text[-2000:]}")
+            require(f"{self.marker}_EFFECT_FAIL" not in text, f"{self.tag} real effect reread marker failed")
         self.fc_process.wait(timeout=30)
         self.nydusd_process.terminate()
         require(self.nydusd_process.wait(timeout=30) == 0, f"{self.tag} nydusd did not exit cleanly")
@@ -532,9 +566,10 @@ exec /bin/sh
         text = wait_for_marker(self.guest_log, f"{self.marker}_DONE", self.fc_process)
         require(f"{self.marker}_FAIL" not in text, f"final guest content mismatch: {text[-4000:]}")
         require(f"{self.marker}_MOUNT_OK" in text, "final guest did not mount virtiofs")
-        require(self.expected is not None, "final verifier requires expected content")
+        expected_count = len(self.expected or {}) + len(self.expected_digests or {})
+        require(expected_count > 0, "final verifier requires expected content")
         require(
-            text.count(f"{self.marker}_OK ") == len(self.expected),
+            text.count(f"{self.marker}_OK ") == expected_count,
             f"final guest did not verify every expected file: {text[-4000:]}",
         )
         self.fc_process.wait(timeout=30)
@@ -577,10 +612,11 @@ def run_agent(
     sampler: ResourceSampler,
     base: str,
     run_id: str,
+    effect: dict | None = None,
 ) -> dict:
     directory = case_dir / "agents" / f"agent-{index}"
     sandbox = Sandbox(
-        f"agent-{index}", directory, fixture, nydusd, firecracker, owner, sampler, run_id, index=index
+        f"agent-{index}", directory, fixture, nydusd, firecracker, owner, sampler, run_id, index=index, effect=effect
     )
     try:
         prepared = time.perf_counter()
@@ -623,8 +659,17 @@ def run_case(
     nydusd: Path,
     firecracker: Path,
     run_id: str,
+    real_workload: dict | None = None,
 ) -> dict:
     case_dir.mkdir(parents=True, exist_ok=True)
+    if real_workload is not None:
+        require(count == 3, "the real-workload mixed cell requires exactly three guests")
+        require(
+            set(real_workload["effects"]) == {"main", "a", "b", "c"},
+            "real workload must provide main/A/B/C effects",
+        )
+        sys.path.insert(0, str(REPO_ROOT / "benchmarks/trajectory-gen"))
+        from collaboration_replay import apply_real_effect, host_effect_path, step_digest
     owner = ProcessOwner()
     integration_dir = case_dir / "integration"
     integration_root = integration_dir / "root"
@@ -636,6 +681,15 @@ def run_case(
         owner.track(authority.process)
         client = RepoClient(authority.socket, timeout=120.0)
         client.workspace_create("main-host", "main", root=str(integration_root))
+        if real_workload is not None:
+            for item in real_workload["base_files"]:
+                _, target = host_effect_path(integration_root, item)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(base64.b64decode(item["content_b64"]))
+                require(
+                    hashlib.sha256(target.read_bytes()).hexdigest() == item["sha256"],
+                    f"real base file digest mismatch: {item['path']}",
+                )
         write_host_file(str(integration_root), "/base.txt", "base-v1")
         write_host_file(str(integration_root), "/shared.txt", "shared-base")
         base = client.commit("main-host", agent="p147", task="seed", turn=1)["commit"]
@@ -669,15 +723,28 @@ def run_case(
                     sampler,
                     base,
                     run_id,
+                    effect=(
+                        None if real_workload is None
+                        else real_workload["effects"][("a", "b", "c")[index]]
+                    ),
                 )
                 for index in range(count)
             ]
             agents = [future.result() for future in futures]
         sandbox_wall_ms = milliseconds(sandbox_started)
 
-        write_host_file(str(integration_root), "/shared.txt", f"shared-main-{run_id}")
+        main_digest = None
+        if real_workload is not None:
+            main_digest = apply_real_effect(integration_root, real_workload["effects"]["main"])
+        else:
+            write_host_file(str(integration_root), "/shared.txt", f"shared-main-{run_id}")
         write_host_file(str(integration_root), "/main.txt", f"main-{run_id}")
-        target = client.commit("main-host", agent="p147", task="main-advance", turn=2)["commit"]
+        target = client.commit(
+            "main-host",
+            agent="p149-real-workload" if real_workload is not None else "p147",
+            task="main-advance",
+            turn=2,
+        )["commit"]
         client.checkpoint()
         client.workspace_detach("main-host")
         client.workspace_attach("main-api", branch="main")
@@ -696,7 +763,7 @@ def run_case(
             require(details["commit"]["commit"]["parents"] == [base], f"agent {agent['index']} parent diverged")
             sources.append(remote)
 
-        operation_id = f"p147-{run_id}-{count}"
+        operation_id = f"{'p149' if real_workload is not None else 'p147'}-{run_id}-{count}"
         fan_started = time.perf_counter()
         report = client.fan_in(
             "main-api",
@@ -707,9 +774,10 @@ def run_case(
             task="real-sandbox-fan-in",
         )
         fan_in_ms = milliseconds(fan_started)
-        require(report["status"] == "CompletedWithIssues", f"expected two sandbox conflicts: {report}")
+        expected_conflicts = 1 if real_workload is not None else 2
+        require(report["status"] == "CompletedWithIssues", f"expected sandbox conflicts: {report}")
         conflicts = [step for step in report["steps"] if "Conflicted" in step["status"]]
-        require(len(conflicts) == 2, f"expected exactly two conflicts, got {len(conflicts)}")
+        require(len(conflicts) == expected_conflicts, f"expected {expected_conflicts} conflicts, got {len(conflicts)}")
 
         authority.kill9()
         recovery_started = time.perf_counter()
@@ -766,9 +834,19 @@ def run_case(
 
         expected = {
             "/base.txt": "base-v1",
-            "/shared.txt": f"shared-agent-1-{run_id}",
+            "/shared.txt": "shared-base" if real_workload is not None else f"shared-agent-1-{run_id}",
             "/main.txt": f"main-{run_id}",
         }
+        expected_digests = None
+        if real_workload is not None:
+            expected_digests = {}
+            for role, digest in (
+                ("b", step_digest(real_workload["effects"]["b"])),
+                ("c", step_digest(real_workload["effects"]["c"])),
+                ("main", main_digest),
+            ):
+                path = real_workload["effects"][role]["path"].removeprefix("/testbed")
+                expected_digests[path] = digest
         for index in range(count):
             expected[f"/agents/agent-{index}.txt"] = f"agent-{index}-{run_id}"
         final_dir = case_dir / "final"
@@ -783,6 +861,7 @@ def run_case(
             sampler,
             run_id,
             expected=expected,
+            expected_digests=expected_digests,
         )
         try:
             final_sandbox.prepare()
@@ -807,9 +886,26 @@ def run_case(
             "fan_in_ms": fan_in_ms,
             "authority_recovery_including_continue_ms": authority_recovery_ms,
             "resources": resource,
-            "final_guest_verified_files": len(expected),
+            "final_guest_verified_files": len(expected) + len(expected_digests or {}),
             "history_verified_commits": sorted(required_history),
         }
+        if real_workload is not None:
+            result["real_workload"] = {
+                "instance": real_workload["info"]["instance"],
+                "model": real_workload["info"]["model"],
+                "session_id": real_workload["info"]["session_id"],
+                "live_llm_calls": 0,
+                "natural_multi_agent_trace": False,
+                "topology": "real single-agent LLM effects; derived sandbox branches",
+                "effects": {
+                    role: {
+                        key: real_workload["effects"][role].get(key)
+                        for key in ("orig", "path", "turn", "tool_call")
+                    }
+                    for role in ("main", "a", "b", "c")
+                },
+                "verified_final_digests": expected_digests,
+            }
         write_json(case_dir / "result.json", result)
         return result
     finally:

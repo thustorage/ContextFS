@@ -191,12 +191,21 @@ mutating tool boundaries. The image digest, frozen base's ancestry of the
 seeded HEAD (including any SWE-bench setup commits), executable-step
 completeness, and generation-vs-replay tool error classes are checked. A fresh
 materialization of the final replay commit is compared with the replayed
-workspace by path, type, mode, and content hash.
+workspace by path, type, mode, and content hash. Containers run as root to match
+the generation environment, including traced writes outside the repository. At
+each quiescent checkpoint `/testbed` is re-owned to the host uid so the
+HostWorkspace can harvest and materialize it safely; effects outside `/testbed`
+are replayed for fidelity but are not part of the repository commit. Git's
+`safe.directory` is set only through the replay process environment for this
+known workspace, so ownership normalization cannot change Git command results.
 
-The collaboration stage uses only recorded write/edit effects. It derives an
-A/B same-file conflict, an independent C source, and an independently advancing
-integration parent, then checks fan-in, durable resolution, authority SIGKILL
-recovery, replan/continue, GC, final content, ancestry, and provenance. This is
+The collaboration stage uses only recorded write/edit effects. It derives A/B
+same-file alternatives, an independent C source, and an independently advancing
+integration parent. A clean automatic merge is checked against the recorded B
+version or an independent non-overlapping text-merge oracle; a conflict instead
+checks durable resolution and replan/continue. Both paths check authority
+SIGKILL recovery, idempotent recovery, GC, final content, ancestry, and
+provenance. This is
 **real single-agent LLM output with a derived branch topology**, not a natural
 multi-agent trace or a live task-success evaluation.
 
@@ -218,3 +227,39 @@ The run directory contains `gate39-report.json`, `corpus-census.json` when
 `--census` is enabled, replay/commit logs, and the durable store. Docker image
 pulling is the only online operation when the pinned image is not already
 present. TLS and per-branch ACLs are not part of this trusted local validation.
+
+## Representative matrix, folding evidence, and mixed cell (Gate40)
+
+Gate40 freezes four representative `clean` episodes rather than selecting new
+cases by their outcomes: `django__django-14404`, `django__django-14855`,
+`astropy__astropy-14096`, and `matplotlib__matplotlib-13989`. It runs each full
+host replay/collaboration path independently, continues past individual episode
+failures, and writes an aggregate `matrix-report.json` with replay, provenance,
+conflict, resolver, and materialization metrics.
+
+`folding_evidence.py` then reads the persisted annotated steps and commit logs
+to measure real multi-session edit chains and distinct heads per turn/tool call.
+The current replay records provenance but does not emit AVC3 `edit_ops`, so
+these are folding candidates, not measured operation compatibility or merge-rate
+improvements.
+
+```bash
+# Representative host matrix (sequential episodes, partial-failure report kept):
+AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" \
+  python3 benchmarks/trajectory-gen/collaboration_matrix.py \
+  --out-dir out/gate40-real-workload-matrix
+
+# One real-effect three-guest Firecracker/virtio-fs mixed cell:
+python3 benchmarks/trajectory-gen/collaboration_mixed.py \
+  --out-dir out/gate40-real-workload-mixed
+
+# Full gate, including all adapter tests and folding analysis:
+bash scripts/gate40-real-workload-matrix.sh
+```
+
+The mixed cell writes the same real A/B/C effects through three independent
+Firecracker/virtio-fs guests, injects the corresponding real base files, and
+verifies the final B/C/integration-parent digests in a fresh guest after conflict
+resolution, authority recovery, and GC. The default p147 Gate38 behavior remains
+a separate regression arm. All Gate40 collaboration topologies are derived from
+single-agent trajectories; no natural multi-agent or live-model claim is made.

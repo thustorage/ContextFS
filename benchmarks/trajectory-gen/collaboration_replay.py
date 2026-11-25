@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import difflib
 import hashlib
 import json
 import os
@@ -101,9 +102,12 @@ def make_checkpoint(step, instance, sequence):
 def annotate_trajectory(instance, frozen_dir, generation_dir, out_dir):
     frozen_dir = Path(frozen_dir)
     meta = json.loads((frozen_dir / f"{instance}.meta.json").read_text())
-    if meta.get("replay_class") is None:
-        manifest = json.loads((frozen_dir / "FREEZE.json").read_text())["instances"]
-        meta["replay_class"] = manifest[instance]["replay_class"]
+    manifest_path = frozen_dir / "FREEZE.json"
+    if manifest_path.exists():
+        registered = json.loads(manifest_path.read_text())["instances"][instance]
+        for key in ("provider", "model", "base_commit", "image", "image_digest", "replay_class"):
+            if key not in meta and key in registered:
+                meta[key] = registered[key]
     if meta["replay_class"] != "clean":
         raise ValueError(f"{instance}: replay_class={meta['replay_class']}, need clean")
     session = Path(generation_dir) / instance / "sessions" / meta["session_file"]
@@ -385,6 +389,11 @@ def seed_testbed(image, root):
 
 
 def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
+    """Replay as root for system-path fidelity, normalizing only /testbed ownership
+    at each quiescent checkpoint so the host authority can harvest it. Git's
+    safe.directory exception is scoped to this known workspace through the
+    driver's environment, never a global config mutation.
+    """
     root = Path(root)
     run_dir = Path(run_dir)
     (run_dir / "run").mkdir(parents=True, exist_ok=True)
@@ -393,8 +402,7 @@ def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
     mirror = repo_root / "benchmarks/agent-state/mirror"
     command = [
         "docker", "run", "-d", "--name", name, "--network", "none",
-        "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
-        "-v", f"{run_dir}:/work", "-v", f"{root}:/testbed",
+        "-e", "HOME=/root", "-v", f"{run_dir}:/work", "-v", f"{root}:/testbed",
     ]
     if mirror.exists():
         command += ["-v", f"{mirror}:/mirror:ro"]
@@ -405,7 +413,10 @@ def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
     process = None
     try:
         process = subprocess.Popen(
-            ["docker", "exec", "-e", "AGENTSTATE_MIRROR=/mirror", name,
+            ["docker", "exec", "-e", "AGENTSTATE_MIRROR=/mirror",
+             "-e", "GIT_CONFIG_COUNT=1",
+             "-e", "GIT_CONFIG_KEY_0=safe.directory",
+             "-e", "GIT_CONFIG_VALUE_0=/testbed", name,
              "python3", "/work/replay_driver.py", "/work/annotated.jsonl",
              "--workspace", "/testbed", "--run-dir", "/work/run", "--think-cap", "0"],
             stdout=driver_log,
@@ -427,6 +438,12 @@ def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
                 try:
                     if request["verb"] != "checkpoint":
                         raise ValueError(f"unsupported Gate39 verb: {request['verb']}")
+                    subprocess.run(
+                        ["docker", "exec", name, "chown", "-R",
+                         f"{os.getuid()}:{os.getgid()}", "/testbed"],
+                        check=True,
+                        capture_output=True,
+                    )
                     result = client.commit(
                         "trajectory",
                         agent=f"pi:{info['model']}",
@@ -555,6 +572,41 @@ def derived_branch(client, info, role, base, root, step):
     return {"workspace": role, "branch": f"agents/{role}/main", "head": result["commit"], "root": root, "digest": digest}
 
 
+def line_edits(base_lines, side_lines):
+    matcher = difflib.SequenceMatcher(a=base_lines, b=side_lines, autojunk=False)
+    return [
+        (start, end, side_lines[new_start:new_end])
+        for tag, start, end, new_start, new_end in matcher.get_opcodes()
+        if tag != "equal"
+    ]
+
+
+def independent_text_merge(base, ours, theirs):
+    base_lines = base.decode("utf-8").splitlines(keepends=True)
+    ours_lines = ours.decode("utf-8").splitlines(keepends=True)
+    theirs_lines = theirs.decode("utf-8").splitlines(keepends=True)
+    edits = line_edits(base_lines, ours_lines) + line_edits(base_lines, theirs_lines)
+    unique = []
+    for edit in edits:
+        if edit not in unique:
+            unique.append(edit)
+    ordered = sorted(unique, key=lambda edit: (edit[0], edit[1]))
+    for index, (start, end, _) in enumerate(ordered):
+        for other_start, other_end, _ in ordered[index + 1:]:
+            if start == other_start and end == other_end:
+                raise ValueError("independent oracle found different edits at one base range")
+            if start == end or other_start == other_end:
+                if start == other_start:
+                    raise ValueError("independent oracle found different insertions at one base point")
+                continue
+            if max(start, other_start) < min(end, other_end):
+                raise ValueError("independent oracle found overlapping base ranges")
+    merged = list(base_lines)
+    for start, end, replacement in reversed(ordered):
+        merged[start:end] = replacement
+    return "".join(merged).encode("utf-8")
+
+
 def conflict_plan(report):
     conflicts = []
     for index, step in enumerate(report["steps"]):
@@ -580,24 +632,37 @@ def run_derived_collaboration(authority, client, info, annotated, base, run_dir)
     parent = client.commit("integration", **commit_provenance(info, selected["main"], "main"))["commit"]
     verify_provenance(client, parent, info, selected["main"], "main")
     operation = f"gate39-{info['instance']}-{os.getpid()}"
-    initial = client.fan_in(
-        "integration", operation, [sources[role]["branch"] for role in ("a", "b", "c")],
-        continue_on_conflict=True, agent="gate39-coordinator", task=info["instance"],
-        turn=max(step["turn"] for step in selected.values()), tool_call="derived-fan-in",
-    )
-    conflict_index, plan = conflict_plan(initial)
-    if conflict_index != 1 or initial["status"] != "CompletedWithIssues":
-        raise AssertionError(f"expected A integrated, B conflicted, C integrated: {initial}")
-    if initial["steps"][2]["status"].get("Integrated") is None:
-        raise AssertionError(f"C did not integrate after B conflict: {initial}")
+    fan_request = {
+        "operation_id": operation,
+        "sources": [sources[role]["branch"] for role in ("a", "b", "c")],
+        "continue_on_conflict": True,
+        "agent": "gate39-coordinator",
+        "task": info["instance"],
+        "turn": max(step["turn"] for step in selected.values()),
+        "tool_call": "derived-fan-in",
+    }
+    initial = client.fan_in("integration", **fan_request)
     merge_a = initial["steps"][0]["status"]["Integrated"]["commit"]
-    merge_c = initial["steps"][2]["status"]["Integrated"]["commit"]
-    detailed_plan = client.merge_status(plan["id"])
-    for conflict in detailed_plan["conflicts"]:
-        client.merge_resolve(plan["id"], path_hex=conflict["path_hex"], resolution="theirs")
-    ready = client.merge_status(plan["id"])
-    if ready["status"] != "ready":
-        raise AssertionError(f"real B resolution did not make plan ready: {ready}")
+    detailed_plan = None
+    if initial["status"] == "Complete":
+        merge_b = initial["steps"][1]["status"]["Integrated"]["commit"]
+        merge_c = initial["steps"][2]["status"]["Integrated"]["commit"]
+        final = initial
+    elif initial["status"] == "CompletedWithIssues":
+        conflict_index, plan = conflict_plan(initial)
+        if conflict_index != 1:
+            raise AssertionError(f"expected B to be the conflicted source: {initial}")
+        if initial["steps"][2]["status"].get("Integrated") is None:
+            raise AssertionError(f"C did not integrate after B conflict: {initial}")
+        merge_c = initial["steps"][2]["status"]["Integrated"]["commit"]
+        detailed_plan = client.merge_status(plan["id"])
+        for conflict in detailed_plan["conflicts"]:
+            client.merge_resolve(plan["id"], path_hex=conflict["path_hex"], resolution="theirs")
+        ready = client.merge_status(plan["id"])
+        if ready["status"] != "ready":
+            raise AssertionError(f"real B resolution did not make plan ready: {ready}")
+    else:
+        raise AssertionError(f"unexpected fan-in result: {initial}")
     client.checkpoint()
     authority.kill9()
     client = authority.start()
@@ -605,33 +670,59 @@ def run_derived_collaboration(authority, client, info, annotated, base, run_dir)
     recovered = client.fan_in_status(operation)
     if recovered["operation_id"] != operation:
         raise AssertionError("fan-in report did not recover")
-    final = client.fan_in_continue("integration", operation)
+    if detailed_plan is None:
+        if recovered != initial:
+            raise AssertionError("clean fan-in report changed across authority restart")
+        final = client.fan_in("integration", **fan_request)
+        if final != initial:
+            raise AssertionError("clean fan-in replay is not idempotent")
+    else:
+        final = client.fan_in_continue("integration", operation)
     if final["status"] != "Complete":
-        raise AssertionError(f"fan-in continue did not complete: {final}")
+        raise AssertionError(f"fan-in did not complete: {final}")
     merge_b = final["steps"][1]["status"]["Integrated"]["commit"]
+    final_head = final["final_head"]
+    expected_final_head = merge_c if detailed_plan is None else merge_b
+    if final_head != expected_final_head:
+        raise AssertionError("final integration head does not match the merge sequence")
     commits = {entry["id"]: entry["commit"] for entry in client.log("integration", limit=50)}
     if commits[merge_a]["parents"] != [parent, sources["a"]["head"]]:
         raise AssertionError("A merge ancestry mismatch")
-    if commits[merge_c]["parents"] != [merge_a, sources["c"]["head"]]:
-        raise AssertionError("C merge ancestry mismatch")
-    if commits[merge_b]["parents"] != [merge_c, sources["b"]["head"]]:
-        raise AssertionError("B replanned merge ancestry mismatch")
+    if detailed_plan is None:
+        if commits[merge_b]["parents"] != [merge_a, sources["b"]["head"]]:
+            raise AssertionError("automatic B merge ancestry mismatch")
+        if commits[merge_c]["parents"] != [merge_b, sources["c"]["head"]]:
+            raise AssertionError("automatic C merge ancestry mismatch")
+    else:
+        if commits[merge_c]["parents"] != [merge_a, sources["c"]["head"]]:
+            raise AssertionError("C merge ancestry mismatch")
+        if commits[merge_b]["parents"] != [merge_c, sources["b"]["head"]]:
+            raise AssertionError("B replanned merge ancestry mismatch")
     client.checkpoint()
     client.gc()
     authority.kill9()
     client = authority.start()
-    if client.fan_in_status(operation)["final_head"] != merge_b:
+    if client.fan_in_status(operation)["final_head"] != final_head:
         raise AssertionError("final fan-in head changed across GC/restart")
     verify_root = derived_dir / "verify"
-    client.workspace_create("verify", "verify/final", from_head=merge_b, root=str(verify_root))
-    expected = {
-        "main": (selected["main"], main_digest),
-        "a": (selected["a"], sources["a"]["digest"]),
-        "b": (selected["b"], sources["b"]["digest"]),
-        "c": (selected["c"], sources["c"]["digest"]),
-    }
-    if materialized_digest(verify_root, selected["b"]) != sources["b"]["digest"]:
-        raise AssertionError("final conflict content is not the real B version")
+    client.workspace_create("verify", "verify/final", from_head=final_head, root=str(verify_root))
+    final_b_digest = materialized_digest(verify_root, selected["b"])
+    if detailed_plan is not None:
+        if final_b_digest != sources["b"]["digest"]:
+            raise AssertionError("final conflict content is not the real B version")
+        merge_oracle = "recorded B version selected by durable theirs resolution"
+    elif final_b_digest == sources["b"]["digest"]:
+        merge_oracle = "automatic merge equals the complete recorded B version"
+    else:
+        _, base_path = host_effect_path(integration_root, selected["a"])
+        _, a_path = host_effect_path(sources["a"]["root"], selected["a"])
+        _, b_path = host_effect_path(sources["b"]["root"], selected["b"])
+        expected_bytes = independent_text_merge(
+            base_path.read_bytes(), a_path.read_bytes(), b_path.read_bytes()
+        )
+        if final_b_digest != hashlib.sha256(expected_bytes).hexdigest():
+            raise AssertionError("automatic merged content differs from the independent text oracle")
+        merge_oracle = "independent non-overlapping text three-way merge"
     if materialized_digest(verify_root, selected["c"]) != sources["c"]["digest"]:
         raise AssertionError("final clean-source content mismatch")
     if materialized_digest(verify_root, selected["main"]) != main_digest:
@@ -643,20 +734,25 @@ def run_derived_collaboration(authority, client, info, annotated, base, run_dir)
         "selected_effects": {
             role: {"orig": step["orig"], "kind": step["kind"], "path": step["path"],
                    "turn": step["turn"], "tool_call": step["tool_call"],
-                   "sha256_after_replay": expected[role][1]}
+                   "sha256_after_replay": main_digest if role == "main" else sources[role]["digest"]}
             for role, step in selected.items()
         },
         "base": base,
         "integration_parent": parent,
         "source_heads": {role: source["head"] for role, source in sources.items()},
         "initial_status": initial["status"],
-        "conflicts": len(detailed_plan["conflicts"]),
-        "automatic_integrated_sources": 2,
-        "resolver_interventions": 1,
-        "resolved_bytes": len(step_bytes(selected["b"])),
+        "conflicts": 0 if detailed_plan is None else len(detailed_plan["conflicts"]),
+        "automatic_integrated_sources": 3 if detailed_plan is None else 2,
+        "resolver_interventions": 0 if detailed_plan is None else 1,
+        "resolved_bytes": 0 if detailed_plan is None else len(step_bytes(selected["b"])),
         "merge_commits": {"a": merge_a, "b": merge_b, "c": merge_c},
-        "final_head": merge_b,
-        "recovery": "authority SIGKILL after durable resolution; fan-in continue; GC; second restart",
+        "final_head": final_head,
+        "final_merge_content_oracle": merge_oracle,
+        "recovery": (
+            "authority SIGKILL after durable resolution; fan-in continue; GC; second restart"
+            if detailed_plan is not None
+            else "authority SIGKILL; idempotent clean replay; GC; second restart"
+        ),
         "final_content_verified": True,
         "ancestry_verified": True,
     }
@@ -849,6 +945,7 @@ def run_gate39(args):
             "final_replay_head": final_replay_head,
             "replay": {
                 "executed": not args.skip_full_replay,
+                "container_execution": "root; /testbed ownership normalized to the host uid at each quiescent checkpoint",
                 **replay_validation,
                 "commits": len(replay_metrics),
                 "distinct_commit_heads": len({m["commit"] for m in replay_metrics}),

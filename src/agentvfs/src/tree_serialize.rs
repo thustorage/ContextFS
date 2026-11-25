@@ -413,6 +413,7 @@ fn serialize_working_tree_impl(
     referenced_leaf_hashes: Option<&mut Vec<Hash>>,
     version: Version,
 ) -> Result<Hash> {
+    wt.materialize_base()?;
     // p115 (incremental commit stage 2): the primary v2 path — extract only
     // the dirty dirs and their ancestor chain and re-encode those,
     // O(dirty) instead of the O(tree) snapshot walk below. Taken when:
@@ -453,7 +454,7 @@ fn serialize_working_tree_impl(
         Version::V2 => wt.serialize_context(),
         Version::V1 => {
             let mut snapshot: Vec<(Vec<u8>, Entry)> = Vec::new();
-            wt.for_each_including_deleted(&mut |p, e| snapshot.push((p.to_vec(), *e)));
+            wt.try_for_each_including_deleted(&mut |p, e| snapshot.push((p.to_vec(), *e)))?;
             (snapshot, None)
         }
     };
@@ -1170,7 +1171,11 @@ mod tests {
         let wt = WorkingTree::new();
         let hash = object_hash(b"tree", b"blocked-by-nondirectory-shard");
         let hex = hash_to_hex(&hash);
-        std::fs::write(dir.path().join("objects").join(&hex[..2]), b"not a directory").unwrap();
+        std::fs::write(
+            dir.path().join("objects").join(&hex[..2]),
+            b"not a directory",
+        )
+        .unwrap();
 
         let err = rebuild_working_tree(&hash, &s, &wt).unwrap_err();
         assert!(
@@ -1504,7 +1509,8 @@ mod tests {
     }
 
     #[test]
-    fn v1_reader_untouched_and_v2_magic_dispatch() {        // v1 bodies still read (migration: read both, write v2)
+    fn v1_reader_untouched_and_v2_magic_dispatch() {
+        // v1 bodies still read (migration: read both, write v2)
         let kids = vec![(b"a".to_vec(), blob(0o100644))];
         let v1_body = serialize_tree_v1(&kids);
         let entries = deserialize_tree_entries(&v1_body).unwrap();
@@ -1553,7 +1559,12 @@ mod tests {
             let d = if parent == b"/" {
                 format!("/d{i}").into_bytes()
             } else {
-                [parent.as_slice(), b"/d".as_slice(), i.to_string().as_bytes()].concat()
+                [
+                    parent.as_slice(),
+                    b"/d".as_slice(),
+                    i.to_string().as_bytes(),
+                ]
+                .concat()
             };
             wt.upsert(&d, tree_e());
             dirs.push(d);
@@ -1571,10 +1582,13 @@ mod tests {
         let mut wnoop = Vec::new();
         let root_noop = serialize_working_tree_v2(&wt, &s, &mut wnoop, None).unwrap();
         assert_eq!(root_noop, root0, "no-op commit keeps the root");
-        assert_eq!(wnoop.len(), 0, "no-op commit reuses every dir (0 tree writes)");
+        assert_eq!(
+            wnoop.len(),
+            0,
+            "no-op commit reuses every dir (0 tree writes)"
+        );
 
         for round in 0..200u64 {
-
             let n = 20 + next() % 30;
             for _ in 0..n {
                 let pick = |v: &Vec<Vec<u8>>, r: u64| v[(r as usize) % v.len()].clone();
@@ -1601,7 +1615,12 @@ mod tests {
                         // rename a file
                         let f = pick(&files, next());
                         let d = pick(&dirs, next());
-                        let t = [d.as_slice(), b"/r".as_slice(), next().to_string().as_bytes()].concat();
+                        let t = [
+                            d.as_slice(),
+                            b"/r".as_slice(),
+                            next().to_string().as_bytes(),
+                        ]
+                        .concat();
                         wt.rename_entry(&f, &t);
                         files.push(t);
                     }
@@ -1615,14 +1634,24 @@ mod tests {
                         if parent.starts_with(&from[..]) {
                             continue;
                         }
-                        let to = [parent.as_slice(), b"/rd".as_slice(), next().to_string().as_bytes()].concat();
+                        let to = [
+                            parent.as_slice(),
+                            b"/rd".as_slice(),
+                            next().to_string().as_bytes(),
+                        ]
+                        .concat();
                         wt.rename_dir(&from, &to);
                         dirs.push(to);
                     }
                     5 => {
                         // mkdir a fresh dir
                         let d = pick(&dirs, next());
-                        let nd = [d.as_slice(), b"/m".as_slice(), next().to_string().as_bytes()].concat();
+                        let nd = [
+                            d.as_slice(),
+                            b"/m".as_slice(),
+                            next().to_string().as_bytes(),
+                        ]
+                        .concat();
                         wt.upsert(&nd, tree_e());
                         dirs.push(nd);
                     }
@@ -1652,10 +1681,12 @@ mod tests {
             let oracle = wt.clone_without_reuse();
             let mut w2 = Vec::new();
             let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
-            assert_eq!(inc, full, "round {round}: incremental root diverged from full walk");
+            assert_eq!(
+                inc, full,
+                "round {round}: incremental root diverged from full walk"
+            );
         }
     }
-
 
     /// p111 sizing bench (NOT a correctness test — run
     /// `cargo test -p agentvfs --release p111_bench -- --ignored --nocapture`):
@@ -1688,8 +1719,13 @@ mod tests {
         let mut w = Vec::new();
         let t0 = std::time::Instant::now();
         let r0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
-        println!("initial serialize ({} dirs + {} files): {:.1} ms ({} trees)",
-            ndirs, nfiles, t0.elapsed().as_secs_f64() * 1e3, w.len());
+        println!(
+            "initial serialize ({} dirs + {} files): {:.1} ms ({} trees)",
+            ndirs,
+            nfiles,
+            t0.elapsed().as_secs_f64() * 1e3,
+            w.len()
+        );
 
         // 1% dirty: modify 1000 files concentrated in 50 dirs (1000 of
         // 100k files; 50 of 2000 dirs — the shape reuse is for).
@@ -1700,8 +1736,11 @@ mod tests {
         let mut w1 = Vec::new();
         let t1 = std::time::Instant::now();
         let r1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
-        println!("incremental (1% dirty): {:.1} ms ({} trees written)",
-            t1.elapsed().as_secs_f64() * 1e3, w1.len());
+        println!(
+            "incremental (1% dirty): {:.1} ms ({} trees written)",
+            t1.elapsed().as_secs_f64() * 1e3,
+            w1.len()
+        );
         assert_ne!(r0, r1);
         let mut last = r1;
         for round in 0..4u64 {
@@ -1712,15 +1751,22 @@ mod tests {
             let mut wr = Vec::new();
             let tr = std::time::Instant::now();
             last = serialize_working_tree_v2(&wt, &s, &mut wr, None).unwrap();
-            println!("incremental warm {}: {:.1} ms ({} trees written)",
-                round + 1, tr.elapsed().as_secs_f64() * 1e3, wr.len());
+            println!(
+                "incremental warm {}: {:.1} ms ({} trees written)",
+                round + 1,
+                tr.elapsed().as_secs_f64() * 1e3,
+                wr.len()
+            );
         }
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
         let t2 = std::time::Instant::now();
         let r1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
-        println!("full-walk control: {:.1} ms ({} trees written)",
-            t2.elapsed().as_secs_f64() * 1e3, w2.len());
+        println!(
+            "full-walk control: {:.1} ms ({} trees written)",
+            t2.elapsed().as_secs_f64() * 1e3,
+            w2.len()
+        );
         assert_eq!(last, r1f);
     }
 
@@ -1755,7 +1801,10 @@ mod tests {
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
         let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
-        assert_eq!(root1, root1f, "rename: incremental root diverged from full walk");
+        assert_eq!(
+            root1, root1f,
+            "rename: incremental root diverged from full walk"
+        );
         assert_eq!(w1.len(), 3, "only /b/sub, /b and / are re-encoded");
         assert_eq!(
             wt.reuse_cache_keys(),
@@ -1775,7 +1824,10 @@ mod tests {
         let oracle2 = wt.clone_without_reuse();
         let mut w4 = Vec::new();
         let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
-        assert_eq!(root2, root2f, "empty tree: incremental root diverged from full walk");
+        assert_eq!(
+            root2, root2f,
+            "empty tree: incremental root diverged from full walk"
+        );
         assert_eq!(w3.len(), 1, "only the explicit empty root is written");
         assert!(
             wt.reuse_cache_keys().is_empty(),
@@ -1849,10 +1901,7 @@ mod tests {
         let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
         // First commit = full walk (no cache yet): /x/y/z buckets under
         // /x/y, /top under /; /x itself is no entry's parent, so no /x key.
-        assert_eq!(
-            wt.reuse_cache_keys(),
-            vec![b"/".to_vec(), b"/x/y".to_vec()]
-        );
+        assert_eq!(wt.reuse_cache_keys(), vec![b"/".to_vec(), b"/x/y".to_vec()]);
 
         // Remove the only top-level entry (erased: delta-only) — "/" loses
         // its bucket and the explicit empty root is written on both paths,
@@ -1864,7 +1913,10 @@ mod tests {
         let mut w2 = Vec::new();
         let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
         assert_eq!(root1, root1f, "empty root over orphan chain: parity");
-        assert_ne!(root0, root1, "the root fell back to the explicit empty root");
+        assert_ne!(
+            root0, root1,
+            "the root fell back to the explicit empty root"
+        );
         assert_eq!(
             wt.reuse_cache_keys(),
             vec![b"/x/y".to_vec()],
@@ -1921,7 +1973,12 @@ mod tests {
         let full_cache = wt.reuse_cache_map().expect("full walk installs the cache");
         assert_eq!(
             full_cache.keys().map(Vec::as_slice).collect::<Vec<_>>(),
-            vec![b"/".as_slice(), b"/d".as_slice(), b"/d/deep".as_slice(), b"/empty".as_slice()]
+            vec![
+                b"/".as_slice(),
+                b"/d".as_slice(),
+                b"/d/deep".as_slice(),
+                b"/empty".as_slice()
+            ]
         );
 
         let rebuilt = WorkingTree::new();
@@ -1936,7 +1993,10 @@ mod tests {
         let mut w2 = Vec::new();
         let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None).unwrap();
         assert_eq!(root2, root);
-        assert!(w2.is_empty(), "no-op commit on the reborn cache writes nothing");
+        assert!(
+            w2.is_empty(),
+            "no-op commit on the reborn cache writes nothing"
+        );
     }
 
     /// The empty-tree edge: the full walk's own cache never carries "/" (the
@@ -2063,10 +2123,15 @@ mod tests {
             ..tree_e()
         };
 
-        let v1_root = s.write_tree(&serialize_tree_v1(&[(b"d".to_vec(), kid)])).unwrap();
+        let v1_root = s
+            .write_tree(&serialize_tree_v1(&[(b"d".to_vec(), kid)]))
+            .unwrap();
         let rebuilt = WorkingTree::new();
         rebuild_working_tree(&v1_root, &s, &rebuilt).unwrap();
-        assert!(rebuilt.lookup(b"/d/f").is_some(), "entries rebuild read-only fine");
+        assert!(
+            rebuilt.lookup(b"/d/f").is_some(),
+            "entries rebuild read-only fine"
+        );
         assert!(
             rebuilt.reuse_cache_map().is_none(),
             "a v1 tree must not install the reuse cache"
@@ -2117,8 +2182,15 @@ mod tests {
         let (root2, base2, delta2) = wt.merkle_snapshot().unwrap();
         assert_eq!(root2, root, "mutations never move the root identity");
         assert!(Arc::ptr_eq(&base, &base2), "the base Arc is stable");
-        assert_eq!(delta2.len(), 2, "the upsert and the tombstone ride the delta");
-        assert_eq!(delta2.get(b"/a/g".as_slice()).unwrap().kind, EntryKind::Blob);
+        assert_eq!(
+            delta2.len(),
+            2,
+            "the upsert and the tombstone ride the delta"
+        );
+        assert_eq!(
+            delta2.get(b"/a/g".as_slice()).unwrap().kind,
+            EntryKind::Blob
+        );
         assert_eq!(
             delta2.get(b"/a/f".as_slice()).unwrap().kind,
             EntryKind::Deleted
@@ -2210,7 +2282,11 @@ mod tests {
         rebuild_working_tree(&root, &s, &wt).unwrap();
 
         wt.begin_source_walk();
-        assert_eq!(wt.base_root_for_test(), Some(root), "walk keeps the identity");
+        assert_eq!(
+            wt.base_root_for_test(),
+            Some(root),
+            "walk keeps the identity"
+        );
         assert_eq!(wt.merkle_snapshot(), None, "an open walk has no snapshot");
 
         wt.upsert(b"/walked", blob(0o100644));
@@ -2229,7 +2305,10 @@ mod tests {
             .unwrap();
         let rebuilt = WorkingTree::new();
         rebuild_working_tree(&v1_root, &s, &rebuilt).unwrap();
-        assert!(rebuilt.reuse_cache_map().is_none(), "v1 keeps the cache off");
+        assert!(
+            rebuilt.reuse_cache_map().is_none(),
+            "v1 keeps the cache off"
+        );
         let (snap_root, base, delta) = rebuilt.merkle_snapshot().unwrap();
         assert_eq!(snap_root, v1_root);
         assert_eq!(base.len(), 1);
@@ -2287,9 +2366,17 @@ mod tests {
         assert_eq!(root2, root1);
         assert!(w2.is_empty());
 
-        assert_eq!(wt.base_root_for_test(), Some(root0), "commits do not rebase");
+        assert_eq!(
+            wt.base_root_for_test(),
+            Some(root0),
+            "commits do not rebase"
+        );
         let (snap_root, _, delta) = wt.merkle_snapshot().unwrap();
         assert_eq!(snap_root, root0);
-        assert_eq!(delta.len(), 1, "the committed mutation still rides the delta");
+        assert_eq!(
+            delta.len(),
+            1,
+            "the committed mutation still rides the delta"
+        );
     }
 }

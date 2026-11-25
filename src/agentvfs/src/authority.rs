@@ -58,6 +58,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -69,11 +70,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::hash::{hash_to_hex, hex_to_hash_strict, Hash};
-use crate::host_workspace::HostWorkspace;
+use crate::host_workspace::{DirScan, HostWorkspace};
 use crate::inspection::{CommitDetails, CommitSummary};
 use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
 use crate::object_store::ObjectStore;
 use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
+use crate::resource::{dirty_usage, ResourceLimits, WatchQuota};
 use crate::tree_delta::DeltaOp;
 use crate::working_tree::{Entry, EntryKind, WorkingTree};
 use crate::workspace::{Deployment, Workspace, WorkspaceStatus};
@@ -100,6 +102,10 @@ fn hex(h: &Hash) -> String {
 
 fn hex_opt(h: Option<&Hash>) -> Option<String> {
     h.map(hash_to_hex)
+}
+
+fn unlimited_limit(limit: usize) -> Option<usize> {
+    (limit != usize::MAX).then_some(limit)
 }
 
 fn path_hex(path: &[u8]) -> String {
@@ -730,17 +736,35 @@ impl Attached {
         }
     }
 
+    fn check_dirty_limits(&self, limits: &ResourceLimits) -> io::Result<()> {
+        let (entries, bytes) = dirty_usage(self.ws().store(), self.ws().tree())?;
+        limits.check_dirty(entries, bytes)
+    }
+
     /// Commit with provenance and optional atomic edit operations. Host
     /// workspaces harvest first so the directory lands before publication.
     fn commit(
         &mut self,
         provenance: &CommitProvenance,
         edit_ops: &[crate::commit::EditOp],
+        limits: &ResourceLimits,
+        scan: Option<DirScan>,
     ) -> io::Result<CommitPublication> {
         match self {
-            Attached::Api(ws) => ws.commit_with_edit_ops(provenance, edit_ops),
+            Attached::Api(ws) => {
+                let (entries, bytes) = dirty_usage(ws.store(), ws.tree())?;
+                limits.check_dirty(entries, bytes)?;
+                ws.commit_with_edit_ops(provenance, edit_ops)
+            }
             Attached::Host(host) => {
-                host.harvest()?;
+                if let Some(scan) = scan {
+                    host.harvest_apply_with_limits(scan, Some(limits))?;
+                } else {
+                    host.harvest()?;
+                }
+                let (entries, bytes) =
+                    dirty_usage(host.workspace().store(), host.workspace().tree())?;
+                limits.check_dirty(entries, bytes)?;
                 host.commit_with_edit_ops(provenance, edit_ops)
             }
         }
@@ -848,6 +872,8 @@ pub struct Authority {
     repo: Arc<Repository>,
     registry: Mutex<Registry>,
     watchers: Condvar,
+    watch_quota: WatchQuota,
+    limits: ResourceLimits,
     shutdown: AtomicBool,
 }
 
@@ -856,12 +882,18 @@ impl Authority {
     /// `writer.lock` is taken here and held for the authority's lifetime; a
     /// second live writer on the same root fails immediately.
     pub fn open(store_root: &Path) -> io::Result<Self> {
+        Self::open_with_limits(store_root, ResourceLimits::from_env()?)
+    }
+
+    pub fn open_with_limits(store_root: &Path, limits: ResourceLimits) -> io::Result<Self> {
         let store = ObjectStore::new_pack(store_root);
         store.init_layout().map_err(map_cas)?;
         Ok(Self {
             repo: Arc::new(Repository::from_arc(Arc::new(store))),
             registry: Mutex::new(Registry::default()),
             watchers: Condvar::new(),
+            watch_quota: WatchQuota::new(limits.max_watchers),
+            limits,
             shutdown: AtomicBool::new(false),
         })
     }
@@ -895,9 +927,9 @@ impl Authority {
         })
     }
 
-    /// Dispatch one parsed request. The global request mutex serializes every
-    /// operation (including read-only ones) so all clients observe one
-    /// mutation order.
+    /// Dispatch one parsed request. The registry mutex serializes ordinary
+    /// workspace operations; network I/O, host directory scans, and watch
+    /// waits run outside it so other clients can make progress.
     pub fn handle(&self, request: &Request) -> io::Result<Value> {
         let remote = match request {
             Request::FetchRemote {
@@ -1013,7 +1045,15 @@ impl Authority {
                     "merge-replan-v1",
                     "edit-ops-v1",
                     "merge-resolve-entry-v1",
+                    "resource-limits-v1",
                 ],
+                "resource_limits": {
+                    "max_workspaces": self.limits.max_workspaces,
+                    "max_watchers": unlimited_limit(self.limits.max_watchers),
+                    "fan_in_max_sources": unlimited_limit(self.limits.fan_in_max_sources),
+                    "max_dirty_entries": self.limits.max_dirty_entries,
+                    "max_dirty_bytes": self.limits.max_dirty_bytes,
+                },
             })),
             Request::Shutdown => {
                 self.shutdown.store(true, Ordering::SeqCst);
@@ -1086,8 +1126,17 @@ impl Authority {
                 }))
             }
             Request::Status { workspace, harvest } => {
+                if *harvest {
+                    let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
+                    let had_scan = scan.is_some();
+                    self.apply_harvest(&mut registry, workspace, scan)?;
+                    let slot = registry.slot_mut(workspace)?;
+                    let value = status_value(&mut slot.attached, !had_scan)?;
+                    slot.attached.check_dirty_limits(&self.limits)?;
+                    return Ok(value);
+                }
                 let slot = registry.slot_mut(workspace)?;
-                status_value(&mut slot.attached, *harvest)
+                status_value(&mut slot.attached, false)
             }
             Request::Watch {
                 workspace,
@@ -1110,6 +1159,7 @@ impl Authority {
                     }
                     None => DEFAULT_WATCH_TIMEOUT,
                 };
+                let _permit = self.watch_quota.try_acquire()?;
                 self.watch(registry, workspace, known_head, timeout)
             }
             Request::Commit {
@@ -1142,9 +1192,12 @@ impl Authority {
                         })
                     })
                     .collect::<io::Result<Vec<_>>>()?;
+                let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
-                let published = slot.attached.commit(&provenance, &edit_ops)?;
+                let published = slot
+                    .attached
+                    .commit(&provenance, &edit_ops, &self.limits, scan)?;
                 let (refreshed, refresh_error) =
                     match registry.refresh_branch_slots(&self.repo, &branch, Some(workspace)) {
                         Ok(refreshed) => (refreshed, Value::Null),
@@ -1160,10 +1213,24 @@ impl Authority {
                 }))
             }
             Request::Diff { workspace, harvest } => {
-                let slot = registry.slot_mut(workspace)?;
                 if *harvest {
-                    slot.attached.harvest("diff --harvest")?;
+                    let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
+                    let had_scan = scan.is_some();
+                    self.apply_harvest(&mut registry, workspace, scan)?;
+                    let slot = registry.slot_mut(workspace)?;
+                    if !had_scan {
+                        slot.attached.harvest("diff --harvest")?;
+                    }
+                    slot.attached.check_dirty_limits(&self.limits)?;
+                    let branch = slot.attached.branch().to_string();
+                    let dirty = slot.attached.ws().live_diff()?;
+                    return Ok(json!({
+                        "workspace": workspace,
+                        "branch": branch,
+                        "dirty": DirtyOps(dirty),
+                    }));
                 }
+                let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
                 let dirty = slot.attached.ws().live_diff()?;
                 Ok(json!({
@@ -1252,21 +1319,29 @@ impl Authority {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                     Err(error) => return Err(error),
                 };
-                let branch = {
-                    let slot = registry.slot_mut(workspace)?;
-                    if !existing {
-                        if let Attached::Host(host) = &mut slot.attached {
-                            host.ensure_current()?;
-                            host.harvest()?;
-                        }
-                        if slot.attached.ws().tree().has_pending_delta() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "agentvfs: fan-in requires a clean target workspace; commit first",
-                            ));
-                        }
+                if !existing {
+                    self.limits.check_fan_in_sources(sources.len())?;
+                }
+                let (branch, mut registry) = if !existing {
+                    let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
+                    self.apply_harvest(&mut registry, workspace, scan)?;
+                    if registry
+                        .slot(workspace)?
+                        .attached
+                        .ws()
+                        .tree()
+                        .has_pending_delta()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "agentvfs: fan-in requires a clean target workspace; commit first",
+                        ));
                     }
-                    slot.attached.branch().to_string()
+                    let branch = registry.slot(workspace)?.attached.branch().to_string();
+                    (branch, registry)
+                } else {
+                    let branch = registry.slot(workspace)?.attached.branch().to_string();
+                    (branch, registry)
                 };
                 let request = crate::repository::FanInRequest {
                     operation_id: operation_id.clone(),
@@ -1313,6 +1388,8 @@ impl Authority {
                         "refresh_error": Value::Null,
                     }));
                 }
+                let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
+                self.apply_harvest(&mut registry, workspace, scan)?;
                 let slot = registry.slot_mut(workspace)?;
                 if slot.attached.branch() != existing.target_branch {
                     return Err(invalid(format!(
@@ -1322,10 +1399,6 @@ impl Authority {
                         operation_id,
                         existing.target_branch
                     )));
-                }
-                if let Attached::Host(host) = &mut slot.attached {
-                    host.ensure_current()?;
-                    host.harvest()?;
                 }
                 if slot.attached.ws().tree().has_pending_delta() {
                     return Err(io::Error::new(
@@ -1431,6 +1504,8 @@ impl Authority {
                                     .into(),
                             ));
                         };
+                        let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
+                        self.apply_harvest(&mut registry, workspace, scan)?;
                         let entry =
                             self.workspace_resolution_entry(&mut registry, workspace, &raw_path)?;
                         MergeResolution::Entry(entry)
@@ -1569,6 +1644,46 @@ impl Authority {
         }
     }
 
+    fn scan_workspace(
+        &self,
+        registry: std::sync::MutexGuard<'_, Registry>,
+        workspace: &str,
+    ) -> io::Result<(std::sync::MutexGuard<'_, Registry>, Option<DirScan>)> {
+        let snapshot = {
+            let slot = registry.slot(workspace)?;
+            match &slot.attached {
+                Attached::Host(host) => Some(host.harvest_prepare()?),
+                Attached::Api(_) => None,
+            }
+        };
+        drop(registry);
+        let scan = match snapshot {
+            Some(snapshot) => Some(HostWorkspace::harvest_scan(snapshot)?),
+            None => None,
+        };
+        let registry = self.registry.lock().expect("authority registry poisoned");
+        Ok((registry, scan))
+    }
+
+    fn apply_harvest(
+        &self,
+        registry: &mut Registry,
+        workspace: &str,
+        scan: Option<DirScan>,
+    ) -> io::Result<()> {
+        let Some(scan) = scan else {
+            return Ok(());
+        };
+        let slot = registry.slot_mut(workspace)?;
+        match &mut slot.attached {
+            Attached::Host(host) => {
+                host.harvest_apply_with_limits(scan, Some(&self.limits))?;
+                Ok(())
+            }
+            Attached::Api(_) => Err(Attached::needs_host_dir("harvest")),
+        }
+    }
+
     fn watch(
         &self,
         mut registry: std::sync::MutexGuard<'_, Registry>,
@@ -1622,6 +1737,7 @@ impl Authority {
                 "workspace '{id}' is already attached to this authority"
             )));
         }
+        self.limits.check_workspace_count(registry.slots.len())?;
         let from = match from {
             Some(from) => Some(parse_hash_field("from", from)?),
             None => None,
@@ -1660,6 +1776,7 @@ impl Authority {
                 "workspace '{id}' is already attached to this authority"
             )));
         }
+        self.limits.check_workspace_count(registry.slots.len())?;
         let attached = match (root, branch) {
             (Some(root), None) if allow_stale => Attached::Host(HostWorkspace::attach_stale(
                 self.repo.clone(),
@@ -1707,14 +1824,13 @@ impl Authority {
         raw_path: &[u8],
     ) -> io::Result<Entry> {
         let slot = registry.slot_mut(workspace)?;
-        let Attached::Host(host) = &mut slot.attached else {
+        let Attached::Host(_) = &mut slot.attached else {
             return Err(Attached::needs_host_dir(
                 "merge-resolve --resolution workspace",
             ));
         };
-        host.harvest()?;
         let tree = slot.attached.ws().tree();
-        let entry = tree.lookup(raw_path).ok_or_else(|| {
+        let entry = tree.try_lookup(raw_path)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -2060,13 +2176,13 @@ fn workspace_subtree_root(
     let mut prefix = path.to_vec();
     prefix.push(b'/');
     let subtree = WorkingTree::new();
-    tree.for_each(&mut |descendant, entry| {
+    tree.try_for_each(&mut |descendant, entry| {
         if let Some(suffix) = descendant.strip_prefix(prefix.as_slice()) {
             let mut relative = b"/".to_vec();
             relative.extend_from_slice(suffix);
             subtree.upsert(&relative, *entry);
         }
-    });
+    })?;
     let mut written = Vec::new();
     crate::tree_serialize::serialize_working_tree_v2(&subtree, store, &mut written, None)
         .map_err(map_cas)
@@ -2574,6 +2690,25 @@ fn handle_http_connection(
     }
 }
 
+fn wait_listener_readable(listener: &impl AsRawFd) -> io::Result<()> {
+    let mut descriptor = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let result = unsafe { libc::poll(&mut descriptor, 1, 100) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        return Ok(());
+    }
+}
+
 fn serve_http(listener: TcpListener, authority: Arc<Authority>, token: String) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let artifact_lock = Arc::new(Mutex::new(()));
@@ -2582,6 +2717,7 @@ fn serve_http(listener: TcpListener, authority: Arc<Authority>, token: String) -
         if authority.should_shutdown() {
             break;
         }
+        wait_listener_readable(&listener)?;
         match listener.accept() {
             Ok((stream, _)) => {
                 let authority = Arc::clone(&authority);
@@ -2592,7 +2728,7 @@ fn serve_http(listener: TcpListener, authority: Arc<Authority>, token: String) -
                 }));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
             Err(error) => return Err(error),
         }
@@ -2744,6 +2880,7 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
         if authority.should_shutdown() {
             break;
         }
+        wait_listener_readable(&listener)?;
         match listener.accept() {
             Ok((stream, _)) => {
                 let authority = Arc::clone(&authority);
@@ -2752,7 +2889,7 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
                 }));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
             Err(e) => {
                 serve_error = Some(e);

@@ -46,7 +46,7 @@ agentvfs-repo serve --store S --socket /path/to/authority.sock
 **Capabilities.** `ping()` caches the authority's advertised `capabilities`
 (`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`,
 `artifact-fetch-v1`, `remote-push-v1`, `merge-replan-v1`,
-`merge-resolve-entry-v1`, `edit-ops-v1`).
+`merge-resolve-entry-v1`, `edit-ops-v1`, `resource-limits-v1`).
 `require_capability(name)` raises `CapabilityMissing`; ops that would
 silently degrade on an old authority gate on it (structured turn/tool
 provenance → `commit-metadata-v2`, `fan_in`/`fan_in_status` → `fan-in`,
@@ -85,6 +85,31 @@ checks the exact side bytes before using them, so non-overlapping edits can
 merge without line diff, including binary files. Missing, stale, overlapping,
 or mismatched logs fall back to chunk/text/snapshot conflict handling.
 Ordinary snapshot commits and AVC1/AVC2 encoding are unchanged.
+
+**Lazy workspaces and harvest.** API workspace create/attach/refresh loads only
+the root page. Lookup and direct-children reads load uncached CAS tree pages on
+demand; full iteration/restore/serialization materializes on demand. The first
+lazy commit uses the full fallback, then complete reuse caches enable incremental
+commits. Host harvest runs prepare/scan/apply: registry and repository control
+are released during file reads, then base/delta, host stat, and staging objects
+are revalidated before applying. Changed inputs or reclaimed staging return
+`would_block` for an explicit retry. The accept loop uses `poll(2)` readiness
+waiting rather than a fixed 20 ms sleep.
+
+**Scale and control-plane quotas.** `scale_dogfood.py` measures cold
+create/attach, concurrent watch, clean+conflicted fan-in, restart, GC, RSS/HWM,
+and harvest-vs-ping latency at 10/32/100 workspaces. Set
+`AGENTVFS_SCALE_ENFORCE_BUDGET=1` to enforce the P146 latency budgets; without
+it, runs are measurements. `AGENTVFS_MAX_WORKSPACES` (default unlimited),
+`AGENTVFS_MAX_WATCHERS` (default 256), `AGENTVFS_FAN_IN_MAX_SOURCES` (default
+128), `AGENTVFS_MAX_DIRTY_ENTRIES`, and `AGENTVFS_MAX_DIRTY_BYTES` (both default
+unlimited) bound accepted work. Zero means unlimited. Excess work returns
+`would_block`; existing fan-in reports can always continue. `ping` reports
+unlimited limits as JSON `null`. Dirty harvests are checked on a cloned overlay
+before apply, so a rejected Status/Diff/Commit does not add its delta to the
+live overlay. Dirty bytes are the actual blob/chunk content bytes, not
+compressed record or manifest sizes. These are control-plane backpressure
+limits, not hard RSS or tenant-security limits.
 
 **Network distribution.** Start a remote authority with
 `agentvfs-repo serve --store S --socket X --listen 127.0.0.1:9000` and a

@@ -98,6 +98,85 @@ fn read_mtime_disk(path: &Path) -> (i64, i64) {
     (md.mtime(), md.mtime_nsec())
 }
 
+#[test]
+fn harvest_apply_rejects_host_and_workspace_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, mut ws) = create_in(tmp.path(), "host", "main");
+    write_disk(&root_of(&ws), "base.txt", b"base");
+    ws.commit(&CommitProvenance::default()).unwrap();
+
+    let snapshot = ws.harvest_prepare().unwrap();
+    let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+    write_disk(&root_of(&ws), "base.txt", b"changed-after-scan");
+    assert_eq!(
+        ws.harvest_apply(scan).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    let snapshot = ws.harvest_prepare().unwrap();
+    let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+    ws.workspace()
+        .write_blob(b"/other.txt", b"overlay")
+        .unwrap();
+    assert_eq!(
+        ws.harvest_apply(scan).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    ws.harvest().unwrap();
+}
+
+#[test]
+fn harvest_apply_rejects_unborn_delta_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, ws) = create_in(tmp.path(), "host", "main");
+    write_disk(&root_of(&ws), "base.txt", b"base");
+    let snapshot = ws.harvest_prepare().unwrap();
+    let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+    ws.workspace()
+        .write_blob(b"/other.txt", b"overlay")
+        .unwrap();
+    assert_eq!(
+        ws.harvest_apply(scan).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn harvest_apply_rejects_branch_advance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "host", "main");
+    write_disk(&root_of(&ws), "base.txt", b"base");
+    ws.commit(&CommitProvenance::default()).unwrap();
+    let snapshot = ws.harvest_prepare().unwrap();
+    let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+    let other = repo.workspace_attach("main", Deployment::Host).unwrap();
+    other.write_blob(b"/advanced.txt", b"advanced").unwrap();
+    other.commit(&CommitProvenance::default()).unwrap();
+    assert_eq!(
+        ws.harvest_apply(scan).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn harvest_apply_rejects_reclaimed_staging_and_retries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "host", "main");
+    write_disk(&root_of(&ws), "base.txt", b"base");
+    ws.commit(&CommitProvenance::default()).unwrap();
+
+    let snapshot = ws.harvest_prepare().unwrap();
+    let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+    let pending: Vec<_> = repo.store().drain_pending().into_iter().collect();
+    repo.store().fsync_pending(&pending).unwrap();
+    repo.store().gc(false).unwrap();
+    assert_eq!(
+        ws.harvest_apply(scan).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    ws.harvest().unwrap();
+}
+
 fn op_paths(ops: &[DeltaOp]) -> Vec<String> {
     let mut paths: Vec<String> = ops
         .iter()

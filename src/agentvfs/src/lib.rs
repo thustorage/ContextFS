@@ -36,6 +36,7 @@ pub mod object_store;
 pub mod pack_store;
 pub mod remote;
 pub mod repository;
+pub mod resource;
 pub mod retention;
 mod reuse_cache;
 pub mod transfer;

@@ -16,8 +16,19 @@
 //! authoritative (bootstrap walk folded, or rebuilt from a commit), removing
 //! a path absent from both the base and live source simply erases the delta
 //! entry.
+//!
+//! Lazy base (phase 1): the base may instead be a [`LazyBase`] — a CAS root
+//! plus a shared immutable page cache and a [`BasePageSource`] that decodes
+//! one tree object per page. Lookups/children walks load pages on demand
+//! (delta always wins, negatives are proven by the parent page), and
+//! `materialize_base` expands every page into a plain eager base. The base
+//! representation lives in two `Inner` slots with an XOR invariant: exactly
+//! one of `base` (eager map) and `lazy` is `Some`. Every eager publication
+//! (publish_base_with_reuse_locked) retires `lazy`; `attach_lazy` retires the
+//! eager map. The `try_*` APIs propagate lazy I/O errors, while the legacy
+//! eager wrappers materialize on demand and retain their historical shapes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -29,7 +40,7 @@ use crate::attrs::{
 };
 use crate::children_index::ChildrenIndex;
 use crate::error::{CasError, Result};
-use crate::hash::{Hash, ZERO_HASH};
+use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
 use crate::object_store::ObjectStore;
 pub(crate) use crate::reuse_cache::CachePrune;
 use crate::reuse_cache::ReuseCache;
@@ -140,6 +151,7 @@ pub(crate) fn ensure_working_tree_identities(
 
 struct Inner {
     base: Option<Arc<BTreeMap<Vec<u8>, Entry>>>,
+    lazy: Option<Arc<LazyBase>>,
     /// The explicit CAS root this base was rebuilt from, if any. Set only by
     /// the rebuild publishes (set_base_with_reuse / set_base_locked_with_reuse);
     /// set_base/fold_into_base republishes carry no root identity and clear it.
@@ -331,6 +343,196 @@ pub(crate) type MerkleSnapshot = (
     BTreeMap<Vec<u8>, Entry>,
 );
 
+/// One decoded CAS tree page: name → entry, ascending byte order. Pages are
+/// immutable once decoded (CAS objects are content-addressed), which is what
+/// makes caching and cross-clone sharing sound.
+pub(crate) type PageMap = BTreeMap<Vec<u8>, Entry>;
+
+/// The lazy base's page loader: decodes ONE CAS tree object (`hash` → its
+/// name→Entry map). Absence (`Missing`) and corruption (`Corrupt`) must come
+/// back as `Err` — an empty map means "the page exists and is empty", never
+/// "the page could not be read".
+///
+/// Lock contract: implementations are called while the WorkingTree's tree
+/// lock is held (lookups walk pages under the lock), so `load_page` must not
+/// re-enter the same WorkingTree or block on anything that does.
+pub(crate) trait BasePageSource: Send + Sync + 'static {
+    fn load_page(&self, hash: &Hash) -> std::io::Result<PageMap>;
+}
+
+/// Production [`BasePageSource`]: decodes CAS tree objects through the same
+/// `load_tree_entries` path the rebuild uses (the missing/unreadable/corrupt
+/// classification included), mapped to `io::Error` the way the control plane
+/// maps CAS errors (`repository::map_cas`).
+pub(crate) struct StorePageSource {
+    store: Arc<ObjectStore>,
+}
+
+impl StorePageSource {
+    pub fn new(store: Arc<ObjectStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl BasePageSource for StorePageSource {
+    fn load_page(&self, hash: &Hash) -> std::io::Result<PageMap> {
+        let (_, entries) = crate::tree_serialize::load_tree_entries(&self.store, hash)
+            .map_err(crate::repository::map_cas)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
+/// The lazy base's shared page cache. Loaded pages are immutable and cached
+/// forever (per-tree eviction is a later-phase concern); failed loads are
+/// never cached, so a transient I/O failure stays retryable and a load can
+/// never leave a half-decoded page behind. Clones share the cache via Arc —
+/// pages are content-addressed and immutable, so a clone may satisfy its
+/// lookups from the parent's reads.
+#[derive(Default)]
+struct LazyPageCache {
+    pages: Mutex<HashMap<Hash, Arc<PageMap>>>,
+}
+
+impl LazyPageCache {
+    /// Load-or-share: the first successful decode of `hash` wins the cache
+    /// slot; concurrent decodes of the same page are collapsed on insert
+    /// (either result is identical — pages are content-addressed).
+    fn page(&self, source: &dyn BasePageSource, hash: &Hash) -> std::io::Result<Arc<PageMap>> {
+        {
+            let pages = self.pages.lock().expect("lazy page cache poisoned");
+            if let Some(page) = pages.get(hash) {
+                return Ok(Arc::clone(page));
+            }
+        }
+        let decoded = Arc::new(source.load_page(hash)?);
+        let mut pages = self.pages.lock().expect("lazy page cache poisoned");
+        Ok(Arc::clone(pages.entry(*hash).or_insert(decoded)))
+    }
+}
+
+/// The lazy base representation: the CAS root this base stands for, the
+/// shared page cache, and the page source that decodes pages. Never mutated
+/// after `attach_lazy` installs it; `materialize_base` replaces the whole
+/// descriptor with an eager base.
+#[derive(Clone)]
+struct LazyBase {
+    root: Hash,
+    pages: Arc<LazyPageCache>,
+    source: Arc<dyn BasePageSource>,
+}
+
+impl LazyBase {
+    fn page(&self, hash: &Hash) -> std::io::Result<Arc<PageMap>> {
+        self.pages.page(self.source.as_ref(), hash)
+    }
+
+    /// Fallible base lookup along `path`: load the root page, descend one
+    /// page per Tree component, answer from the final page. Every `Ok(None)`
+    /// is proven by a parent page (name absent, or a non-Tree component
+    /// blocks the descent) — a failed page load is `Err`, never `None`.
+    fn lookup(&self, path: &[u8]) -> std::io::Result<Option<Entry>> {
+        let mut page = self.page(&self.root)?;
+        let components = split_vpath_components(path);
+        let last = components.len().saturating_sub(1);
+        for (index, name) in components.iter().enumerate() {
+            let Some(entry) = page.get(*name) else {
+                return Ok(None);
+            };
+            if index == last {
+                return Ok(Some(*entry));
+            }
+            if entry.kind != EntryKind::Tree {
+                // A non-directory blocks the descent; the deeper path cannot
+                // exist in the base (proven by this page).
+                return Ok(None);
+            }
+            page = self.page(&entry.hash)?;
+        }
+        // `path` split to zero components: the root itself, which is the
+        // tree, not an entry in it.
+        Ok(None)
+    }
+
+    /// The page holding `dir`'s direct children: the root page for `b"/"`,
+    /// otherwise the page reached by walking `dir`'s components (the dir
+    /// entry itself must be a live Tree). `Ok(None)` = `dir` does not exist,
+    /// or is not a Tree, in the base — the caller still merges delta
+    /// children. A failed page load on the way is `Err`.
+    fn resolve_dir_page(&self, dir: &[u8]) -> std::io::Result<Option<Arc<PageMap>>> {
+        if dir == b"/" {
+            return Ok(Some(self.page(&self.root)?));
+        }
+        let components = split_vpath_components(dir);
+        if components.is_empty() {
+            return Ok(None);
+        }
+        let last = components.len() - 1;
+        let mut page = self.page(&self.root)?;
+        for (index, name) in components.iter().enumerate() {
+            let Some(entry) = page.get(*name) else {
+                return Ok(None);
+            };
+            if index == last {
+                return Ok(if entry.kind == EntryKind::Tree {
+                    Some(self.page(&entry.hash)?)
+                } else {
+                    None
+                });
+            }
+            if entry.kind != EntryKind::Tree {
+                return Ok(None);
+            }
+            page = self.page(&entry.hash)?;
+        }
+        Ok(None)
+    }
+}
+
+/// `"/a/b/c"` → `["a", "b", "c"]`; `"/"` splits to zero components (the
+/// leading slash carries no name). Components are NOT validated here — a
+/// malformed path simply misses in the pages, matching the eager map-lookup
+/// behavior for the same input.
+fn split_vpath_components(path: &[u8]) -> Vec<&[u8]> {
+    path.strip_prefix(b"/")
+        .unwrap_or(path)
+        .split(|&byte| byte == b'/')
+        .filter(|component| !component.is_empty())
+        .collect()
+}
+
+/// The vpath join under `dir` (`tree_serialize`'s `child_vpath`).
+fn join_vpath(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = child_prefix(dir);
+    p.extend_from_slice(name);
+    p
+}
+
+/// Direct children of `dir` in one sorted map: the bucket-step split
+/// (`rsplit` at the last slash, parent == `dir`, non-empty name) with the
+/// tombstones included raw. Shared by the eager-base and delta sides of
+/// `children_lazy`.
+fn map_direct_children(map: &BTreeMap<Vec<u8>, Entry>, dir: &[u8]) -> BTreeMap<Vec<u8>, Entry> {
+    let prefix = child_prefix(dir);
+    let mut out = BTreeMap::new();
+    for (path, entry) in map
+        .range(prefix.clone()..)
+        .take_while(|(path, _)| path.starts_with(&prefix))
+    {
+        let (parent, name): (&[u8], &[u8]) = match path.iter().rposition(|&b| b == b'/') {
+            None => (b"/", path),
+            Some(0) => (b"/", path.get(1..).unwrap_or(&[])),
+            Some(i) => (
+                path.get(..i).unwrap_or(&[]),
+                path.get(i + 1..).unwrap_or(&[]),
+            ),
+        };
+        if !name.is_empty() && parent == dir {
+            out.insert(name.to_vec(), *entry);
+        }
+    }
+    out
+}
+
 pub struct WorkingTree {
     inner: Mutex<Inner>,
 }
@@ -340,6 +542,7 @@ impl WorkingTree {
         Self {
             inner: Mutex::new(Inner {
                 base: None,
+                lazy: None,
                 base_root: None,
                 base_index: ChildrenIndex::default(),
                 delta: BTreeMap::new(),
@@ -350,6 +553,124 @@ impl WorkingTree {
                 last_dir_hashes: None,
             }),
         }
+    }
+
+    pub(crate) fn attach_lazy(
+        &self,
+        root: Hash,
+        source: Arc<dyn BasePageSource>,
+    ) -> std::io::Result<()> {
+        let cache = LazyPageCache::default();
+        let root_page = source.load_page(&root)?;
+        cache
+            .pages
+            .lock()
+            .expect("lazy page cache poisoned")
+            .insert(root, Arc::new(root_page));
+        let lazy = Arc::new(LazyBase {
+            root,
+            pages: Arc::new(cache),
+            source,
+        });
+        let mut inner = self.lock();
+        inner.base = None;
+        inner.lazy = Some(lazy);
+        inner.base_root = Some(root);
+        inner.base_index = ChildrenIndex::default();
+        inner.delta.clear();
+        inner.delta_index.clear();
+        inner.source_origin_paths.clear();
+        inner.base_authoritative = true;
+        inner.dirty_dirs.clear();
+        inner.last_dir_hashes = None;
+        Ok(())
+    }
+
+    pub(crate) fn lookup_lazy(&self, path: &[u8]) -> std::io::Result<Option<Entry>> {
+        let inner = self.lock();
+        if let Some(entry) = inner.delta.get(path) {
+            return Ok(Some(*entry));
+        }
+        if let Some(base) = &inner.base {
+            return Ok(base.get(path).copied());
+        }
+        match &inner.lazy {
+            Some(lazy) => lazy.lookup(path),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn children_lazy(&self, dir: &[u8]) -> std::io::Result<BTreeMap<Vec<u8>, Entry>> {
+        let inner = self.lock();
+        let mut children = if let Some(base) = &inner.base {
+            map_direct_children(base, dir)
+        } else if let Some(lazy) = &inner.lazy {
+            match lazy.resolve_dir_page(dir)? {
+                Some(page) => (*page).clone(),
+                None => BTreeMap::new(),
+            }
+        } else {
+            BTreeMap::new()
+        };
+        for (name, entry) in map_direct_children(&inner.delta, dir) {
+            children.insert(name, entry);
+        }
+        Ok(children)
+    }
+
+    fn materialize_page(
+        lazy: &LazyBase,
+        hash: Hash,
+        prefix: Vec<u8>,
+        map: &mut BTreeMap<Vec<u8>, Entry>,
+        visiting: &mut BTreeSet<Hash>,
+    ) -> std::io::Result<()> {
+        if !visiting.insert(hash) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("lazy base contains a tree cycle at {}", hash_to_hex(&hash)),
+            ));
+        }
+        let page = lazy.page(&hash)?;
+        for (name, entry) in page.iter() {
+            let path = join_vpath(&prefix, name);
+            map.insert(path.clone(), *entry);
+            if entry.kind == EntryKind::Tree && entry.hash != ZERO_HASH {
+                Self::materialize_page(lazy, entry.hash, path, map, visiting)?;
+            }
+        }
+        visiting.remove(&hash);
+        Ok(())
+    }
+
+    pub(crate) fn materialize_base(&self) -> std::io::Result<()> {
+        let lazy = {
+            let inner = self.lock();
+            if inner.base.is_some() {
+                return Ok(());
+            }
+            match &inner.lazy {
+                Some(lazy) => lazy.clone(),
+                None => return Ok(()),
+            }
+        };
+        let mut map = BTreeMap::new();
+        let mut visiting = BTreeSet::new();
+        Self::materialize_page(&lazy, lazy.root, b"/".to_vec(), &mut map, &mut visiting)?;
+        let mut inner = self.lock();
+        if inner.base.is_some() {
+            return Ok(());
+        }
+        if !Arc::ptr_eq(inner.lazy.as_ref().expect("lazy base must remain"), &lazy) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "lazy base changed during materialization; retry",
+            ));
+        }
+        inner.base = Some(Arc::new(map));
+        inner.lazy = None;
+        inner.base_index = ChildrenIndex::default();
+        Ok(())
     }
 
     /// p111: mark `path`'s parent dir mutated (the incremental commit's
@@ -392,19 +713,25 @@ impl WorkingTree {
         None
     }
 
+    pub fn try_lookup(&self, path: &[u8]) -> std::io::Result<Option<Entry>> {
+        Ok(match self.lookup_lazy(path)? {
+            Some(entry) if entry.kind != EntryKind::Deleted => Some(entry),
+            _ => None,
+        })
+    }
+
     /// Visible lookup: a Deleted entry (whiteout) is treated as absent.
     pub fn lookup(&self, path: &[u8]) -> Option<Entry> {
-        let inner = self.lock();
-        match Self::lookup_raw_locked(&inner, path) {
-            Some(e) if e.kind != EntryKind::Deleted => Some(e),
-            _ => None,
-        }
+        self.try_lookup(path).expect("lazy base lookup failed")
+    }
+
+    pub fn try_lookup_raw(&self, path: &[u8]) -> std::io::Result<Option<Entry>> {
+        self.lookup_lazy(path)
     }
 
     /// Raw lookup, whiteouts included.
     pub fn lookup_raw(&self, path: &[u8]) -> Option<Entry> {
-        let inner = self.lock();
-        Self::lookup_raw_locked(&inner, path)
+        self.try_lookup_raw(path).expect("lazy base lookup failed")
     }
 
     /// Mirrors C++ `insert`: writes to the delta overlay.
@@ -428,9 +755,16 @@ impl WorkingTree {
         Self::mark_dirty_locked(&mut inner, path);
     }
 
-    pub fn remove(&self, path: &[u8]) {
+    pub fn try_remove(&self, path: &[u8]) -> std::io::Result<()> {
+        self.materialize_base()?;
         let mut inner = self.lock();
         Self::remove_locked(&mut inner, path);
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &[u8]) {
+        self.try_remove(path)
+            .expect("lazy base materialization failed");
     }
 
     /// Tombstone hygiene (working_tree.cpp:47-63): once the base is
@@ -529,7 +863,8 @@ impl WorkingTree {
         Ok(())
     }
 
-    pub fn rename_dir(&self, from: &[u8], to: &[u8]) {
+    pub fn try_rename_dir(&self, from: &[u8], to: &[u8]) -> std::io::Result<()> {
+        self.materialize_base()?;
         let mut inner = self.lock();
         let mut scan = from.to_vec();
         if !scan.is_empty() && *scan.last().unwrap() != b'/' {
@@ -578,6 +913,12 @@ impl WorkingTree {
                 Self::delta_insert_locked(&mut inner, new_path, entry);
             }
         }
+        Ok(())
+    }
+
+    pub fn rename_dir(&self, from: &[u8], to: &[u8]) {
+        self.try_rename_dir(from, to)
+            .expect("lazy base materialization failed");
     }
 
     /// Two-pointer merge over the sorted key-ascending iterators `bit`/`dit`.
@@ -634,11 +975,21 @@ impl WorkingTree {
         );
     }
 
+    pub fn try_for_each_including_deleted(
+        &self,
+        f: &mut dyn FnMut(&[u8], &Entry),
+    ) -> std::io::Result<()> {
+        self.materialize_base()?;
+        let inner = self.lock();
+        Self::merged_for_each_locked(&inner, f);
+        Ok(())
+    }
+
     /// Merged iteration including Deleted whiteouts, ascending byte order,
     /// delta wins per key.
     pub fn for_each_including_deleted(&self, f: &mut dyn FnMut(&[u8], &Entry)) {
-        let inner = self.lock();
-        Self::merged_for_each_locked(&inner, f);
+        self.try_for_each_including_deleted(f)
+            .expect("lazy base materialization failed");
     }
 
     /// p111 (incremental commit): one lock hold = the merged-view snapshot
@@ -979,7 +1330,19 @@ impl WorkingTree {
     /// reported). Same lock discipline as `for_each_including_deleted` (one
     /// tree-lock hold). `dir` is a full path; root `b"/"` ranges over the
     /// whole tree, as before.
-    pub fn for_each_child_including_deleted(&self, dir: &[u8], f: &mut dyn FnMut(&[u8], &Entry)) {
+    pub fn try_for_each_child_including_deleted(
+        &self,
+        dir: &[u8],
+        f: &mut dyn FnMut(&[u8], &Entry),
+    ) -> std::io::Result<()> {
+        if self.lock().lazy.is_some() {
+            for (name, entry) in self.children_lazy(dir)? {
+                let path = join_vpath(dir, &name);
+                f(&path, &entry);
+            }
+            return Ok(());
+        }
+        self.materialize_base()?;
         let prefix: Vec<u8> = if dir == b"/" {
             b"/".to_vec()
         } else {
@@ -994,7 +1357,7 @@ impl WorkingTree {
                     f(&record.raw, &record.entry);
                 }
             }
-            return;
+            return Ok(());
         }
         let bstart = prefix.clone();
         let dstart = prefix.clone();
@@ -1019,16 +1382,29 @@ impl WorkingTree {
                 .take_while(move |(p, _)| p.starts_with(&pd)),
             &mut direct,
         );
+        Ok(())
     }
 
-    /// Visible iteration: skips Deleted whiteouts.
-    pub fn for_each(&self, f: &mut dyn FnMut(&[u8], &Entry)) {
+    pub fn for_each_child_including_deleted(&self, dir: &[u8], f: &mut dyn FnMut(&[u8], &Entry)) {
+        self.try_for_each_child_including_deleted(dir, f)
+            .expect("lazy base children lookup failed");
+    }
+
+    pub fn try_for_each(&self, f: &mut dyn FnMut(&[u8], &Entry)) -> std::io::Result<()> {
+        self.materialize_base()?;
         let inner = self.lock();
         Self::merged_for_each_locked(&inner, &mut |p, e| {
             if e.kind != EntryKind::Deleted {
                 f(p, e);
             }
         });
+        Ok(())
+    }
+
+    /// Visible iteration: skips Deleted whiteouts.
+    pub fn for_each(&self, f: &mut dyn FnMut(&[u8], &Entry)) {
+        self.try_for_each(f)
+            .expect("lazy base materialization failed");
     }
 
     /// Phase 25 block-hybrid harvest: whether the authoritative base holds a
@@ -1037,14 +1413,24 @@ impl WorkingTree {
     /// must never be silently erased — that would resurface base content the
     /// guest deleted, which overlayfs semantics say cannot happen; the caller
     /// turns this into a loud failure).
-    pub(crate) fn base_contains(&self, path: &[u8]) -> bool {
+    pub(crate) fn try_base_contains(&self, path: &[u8]) -> std::io::Result<bool> {
         let inner = self.lock();
-        inner
-            .base
-            .as_ref()
-            .and_then(|b| b.get(path))
-            .map(|e| e.kind != EntryKind::Deleted)
-            .unwrap_or(false)
+        if let Some(base) = &inner.base {
+            return Ok(base
+                .get(path)
+                .is_some_and(|entry| entry.kind != EntryKind::Deleted));
+        }
+        if let Some(lazy) = &inner.lazy {
+            return Ok(lazy
+                .lookup(path)?
+                .is_some_and(|entry| entry.kind != EntryKind::Deleted));
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn base_contains(&self, path: &[u8]) -> bool {
+        self.try_base_contains(path)
+            .expect("lazy base lookup failed")
     }
 
     /// Phase 25 block-hybrid harvest: iterate DELTA entries only (whiteouts
@@ -1073,6 +1459,7 @@ impl WorkingTree {
     /// holds the repository control lock, so the verdict cannot be
     /// invalidated between the write path's conflict scan and this call.
     pub(crate) fn ensure_directory_entry(&self, path: &[u8], entry: Entry) -> std::io::Result<()> {
+        self.materialize_base()?;
         let mut inner = self.lock();
         match Self::lookup_raw_locked(&inner, path) {
             Some(existing) if existing.kind == EntryKind::Tree => Ok(()),
@@ -1106,6 +1493,7 @@ impl WorkingTree {
             &BTreeMap<Vec<u8>, Entry>,
         ) -> std::io::Result<(Vec<Vec<u8>>, Vec<(Vec<u8>, Entry)>, T)>,
     ) -> std::io::Result<T> {
+        self.materialize_base()?;
         let mut inner = self.lock();
         let mut view: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
         Self::merged_for_each_locked(&inner, &mut |path, entry| {
@@ -1221,6 +1609,7 @@ impl WorkingTree {
     ) {
         inner.base_index = ChildrenIndex::default();
         inner.base = Some(Arc::new(map));
+        inner.lazy = None;
         inner.base_root = root;
         inner.delta.clear();
         inner.delta_index.clear();
@@ -1240,14 +1629,24 @@ impl WorkingTree {
     /// snapshot is read-only state for the caller; serialize/commit never
     /// move the root. Production caller: the no-pack rollback's live-Merkle
     /// fast path (`AgentVfs::rollback_with_delta_opts`, pack_rb=false).
-    pub(crate) fn merkle_snapshot(&self) -> Option<MerkleSnapshot> {
+    pub(crate) fn try_merkle_snapshot(&self) -> std::io::Result<Option<MerkleSnapshot>> {
+        self.materialize_base()?;
         let inner = self.lock();
         if !inner.base_authoritative {
-            return None;
+            return Ok(None);
         }
-        let root = inner.base_root?;
-        let base = inner.base.as_ref()?.clone();
-        Some((root, base, inner.delta.clone()))
+        let Some(root) = inner.base_root else {
+            return Ok(None);
+        };
+        let Some(base) = inner.base.as_ref().cloned() else {
+            return Ok(None);
+        };
+        Ok(Some((root, base, inner.delta.clone())))
+    }
+
+    pub(crate) fn merkle_snapshot(&self) -> Option<MerkleSnapshot> {
+        self.try_merkle_snapshot()
+            .expect("lazy base materialization failed")
     }
 
     /// Raw base-origin root for stale-view checks (merkle_snapshot folds the
@@ -1262,10 +1661,16 @@ impl WorkingTree {
         self.base_root()
     }
 
+    #[cfg(test)]
+    pub(crate) fn lazy_is_materialized_for_test(&self) -> bool {
+        self.lock().base.is_some()
+    }
+
     /// Folds delta into the base and publishes the result as the new
     /// authoritative base. O(1) move when the base is empty (fresh mount);
     /// O(base + delta) merge otherwise (working_tree.cpp:237-249).
-    pub fn fold_into_base(&self) {
+    pub fn try_fold_into_base(&self) -> std::io::Result<()> {
+        self.materialize_base()?;
         let mut inner = self.lock();
         let needs_merge = match inner.base.as_deref() {
             None => false,
@@ -1281,6 +1686,12 @@ impl WorkingTree {
             merged
         };
         Self::publish_base_with_reuse_locked(&mut inner, None, map, None);
+        Ok(())
+    }
+
+    pub fn fold_into_base(&self) {
+        self.try_fold_into_base()
+            .expect("lazy base materialization failed");
     }
 
     /// A source walk makes base misses unsafe until the walk completes and
@@ -1374,6 +1785,7 @@ impl Clone for WorkingTree {
         Self {
             inner: Mutex::new(Inner {
                 base: inner.base.clone(),
+                lazy: inner.lazy.clone(),
                 base_root: inner.base_root,
                 base_index: inner.base_index.clone(),
                 delta: inner.delta.clone(),
@@ -2330,5 +2742,315 @@ mod link_tests {
         separate.rename_entry_with_store(&s, b"/a", b"/b").unwrap();
         assert!(separate.lookup(b"/a").is_none());
         assert!(separate.lookup(b"/b").is_some());
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+    use crate::hash::object_hash;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct MockLoader {
+        pages: Mutex<HashMap<Hash, PageMap>>,
+        calls: AtomicUsize,
+        corrupt: Mutex<Option<Hash>>,
+    }
+
+    impl MockLoader {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn reset_calls(&self) {
+            self.calls.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl BasePageSource for MockLoader {
+        fn load_page(&self, hash: &Hash) -> std::io::Result<PageMap> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.corrupt.lock().unwrap().as_ref() == Some(hash) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt page",
+                ));
+            }
+            self.pages
+                .lock()
+                .unwrap()
+                .get(hash)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing page"))
+        }
+    }
+
+    fn hash_for(name: &str) -> Hash {
+        object_hash(b"tree", name.as_bytes())
+    }
+
+    fn entry(kind: EntryKind, hash: Hash) -> Entry {
+        Entry {
+            kind,
+            hash,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        }
+    }
+
+    fn fixture() -> (Arc<MockLoader>, Hash, Hash, Hash, Entry) {
+        let loader = Arc::new(MockLoader::default());
+        let root = hash_for("root");
+        let dir = hash_for("dir");
+        let nested = hash_for("nested");
+        let leaf = entry(EntryKind::Blob, object_hash(b"blob", b"leaf"));
+        let root_file = entry(EntryKind::Blob, object_hash(b"blob", b"root-file"));
+        loader.pages.lock().unwrap().insert(
+            root,
+            BTreeMap::from([
+                (b"dir".to_vec(), entry(EntryKind::Tree, dir)),
+                (b"root-file".to_vec(), root_file),
+            ]),
+        );
+        loader.pages.lock().unwrap().insert(
+            dir,
+            BTreeMap::from([
+                (b"nested".to_vec(), entry(EntryKind::Tree, nested)),
+                (b"gone".to_vec(), entry(EntryKind::Deleted, ZERO_HASH)),
+            ]),
+        );
+        loader
+            .pages
+            .lock()
+            .unwrap()
+            .insert(nested, BTreeMap::from([(b"leaf".to_vec(), leaf)]));
+        (loader, root, dir, nested, leaf)
+    }
+
+    #[test]
+    fn lazy_lookup_loads_only_path_pages_and_negative_stops_at_parent() {
+        let (loader, root, _, _, leaf) = fixture();
+        let tree = WorkingTree::new();
+        tree.attach_lazy(root, loader.clone()).unwrap();
+        assert_eq!(loader.calls(), 1, "attach validates only the root page");
+        loader.reset_calls();
+
+        assert_eq!(tree.lookup_lazy(b"/dir/nested/leaf").unwrap(), Some(leaf));
+        assert_eq!(
+            loader.calls(),
+            2,
+            "dir and nested are loaded after the cached root"
+        );
+        assert_eq!(tree.lookup_lazy(b"/dir/nested/leaf").unwrap(), Some(leaf));
+        assert_eq!(loader.calls(), 2, "the second lookup is cached");
+
+        let negative = WorkingTree::new();
+        negative.attach_lazy(root, loader.clone()).unwrap();
+        loader.reset_calls();
+        assert_eq!(negative.lookup_lazy(b"/dir/missing").unwrap(), None);
+        assert_eq!(
+            loader.calls(),
+            1,
+            "a negative needs only its uncached parent page"
+        );
+        assert_eq!(negative.lookup_lazy(b"/dir/file/child").unwrap(), None);
+    }
+
+    #[test]
+    fn lazy_children_merge_one_page_with_delta() {
+        let (loader, root, _, _, _) = fixture();
+        let tree = WorkingTree::new();
+        tree.attach_lazy(root, loader.clone()).unwrap();
+        loader.reset_calls();
+        tree.upsert(b"/dir/local", entry(EntryKind::Blob, hash_for("local")));
+
+        let children = tree.children_lazy(b"/dir").unwrap();
+        assert_eq!(loader.calls(), 1, "only the uncached dir page, not nested");
+        assert_eq!(
+            children
+                .keys()
+                .map(|name| name.as_slice())
+                .collect::<Vec<_>>(),
+            vec![
+                b"gone".as_slice(),
+                b"local".as_slice(),
+                b"nested".as_slice()
+            ]
+        );
+        assert_eq!(
+            children.get(b"local".as_slice()).unwrap().kind,
+            EntryKind::Blob
+        );
+        assert_eq!(
+            children.get(b"gone".as_slice()).unwrap().kind,
+            EntryKind::Deleted
+        );
+        assert!(tree.children_lazy(b"/dir/nope/deeper").unwrap().is_empty());
+    }
+
+    #[test]
+    fn materialize_matches_eager_map_and_preserves_delta() {
+        let (loader, root, dir, nested, leaf) = fixture();
+        let tree = WorkingTree::new();
+        tree.attach_lazy(root, loader.clone()).unwrap();
+        tree.upsert(b"/pending", entry(EntryKind::Blob, hash_for("pending")));
+        loader.reset_calls();
+
+        tree.materialize_base().unwrap();
+        assert_eq!(loader.calls(), 2, "only the unopened dir and nested pages");
+        let Some((_, base, delta)) = tree.merkle_snapshot() else {
+            panic!("lazy materialization must install an eager base")
+        };
+        let expected = BTreeMap::from([
+            (b"/dir".to_vec(), entry(EntryKind::Tree, dir)),
+            (b"/dir/gone".to_vec(), entry(EntryKind::Deleted, ZERO_HASH)),
+            (b"/dir/nested".to_vec(), entry(EntryKind::Tree, nested)),
+            (b"/dir/nested/leaf".to_vec(), leaf),
+            (
+                b"/root-file".to_vec(),
+                entry(EntryKind::Blob, object_hash(b"blob", b"root-file")),
+            ),
+        ]);
+        assert_eq!(*base, expected);
+        assert!(delta.contains_key(b"/pending".as_slice()));
+        assert!(tree.lookup(b"/dir/nested/leaf").is_some());
+        tree.materialize_base().unwrap();
+        assert_eq!(loader.calls(), 2, "an eager base never re-materializes");
+
+        let clone = tree.clone();
+        clone.materialize_base().unwrap();
+        assert_eq!(loader.calls(), 2, "clones share immutable pages");
+    }
+
+    #[test]
+    fn missing_corrupt_and_cycle_fail_without_publishing_partial_state() {
+        let (loader, root, _, nested, _) = fixture();
+        let tree = WorkingTree::new();
+        tree.attach_lazy(root, loader.clone()).unwrap();
+        loader.pages.lock().unwrap().remove(&nested);
+        assert_eq!(
+            tree.lookup_lazy(b"/dir/nested/leaf").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            tree.materialize_base().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!tree.lazy_is_materialized_for_test());
+
+        *loader.corrupt.lock().unwrap() = Some(nested);
+        assert_eq!(
+            tree.materialize_base().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!tree.lazy_is_materialized_for_test());
+
+        *loader.corrupt.lock().unwrap() = None;
+        loader.pages.lock().unwrap().insert(
+            root,
+            BTreeMap::from([(b"loop".to_vec(), entry(EntryKind::Tree, root))]),
+        );
+        let cycle = WorkingTree::new();
+        cycle.attach_lazy(root, loader.clone()).unwrap();
+        let error = cycle.materialize_base().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error:?}");
+    }
+}
+
+#[cfg(test)]
+mod lazy_commit_tests {
+    use super::*;
+    use crate::repository::Repository;
+    use crate::tree_serialize::{rebuild_working_tree, serialize_working_tree_v2};
+    use crate::workspace::Deployment;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        source: StorePageSource,
+        calls: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new(store: Arc<ObjectStore>) -> Self {
+            Self {
+                source: StorePageSource::new(store),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn reset(&self) {
+            self.calls.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl BasePageSource for CountingStore {
+        fn load_page(&self, hash: &Hash) -> std::io::Result<PageMap> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.source.load_page(hash)
+        }
+    }
+
+    #[test]
+    fn first_lazy_commit_is_eager_and_second_reuses_the_complete_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let repo = Arc::new(Repository::new(store));
+        let workspace = repo
+            .workspace_create("main", None, Deployment::Host)
+            .unwrap();
+        workspace.write_blob(b"/dir/base", b"base").unwrap();
+        let base = workspace.commit(&Default::default()).unwrap().commit;
+        let root = repo.store().tree_root_for_ref(&base).unwrap();
+        let source = Arc::new(CountingStore::new(repo.store_arc()));
+        let lazy = WorkingTree::new();
+        lazy.attach_lazy(root, source.clone()).unwrap();
+
+        let entry = Entry {
+            kind: EntryKind::Blob,
+            hash: repo.store().write_blob(b"new").unwrap(),
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            attrs: None,
+        };
+        lazy.upsert(b"/new", entry);
+        source.reset();
+        let lazy_root = serialize_working_tree_v2(&lazy, repo.store(), &mut Vec::new(), None)
+            .expect("first lazy commit must use the full fallback");
+        let first_calls = source.calls();
+
+        let eager = WorkingTree::new();
+        rebuild_working_tree(&root, repo.store(), &eager).unwrap();
+        eager.upsert(b"/new", entry);
+        let eager_root = serialize_working_tree_v2(&eager, repo.store(), &mut Vec::new(), None)
+            .expect("eager oracle");
+        assert_eq!(lazy_root, eager_root);
+        assert!(first_calls > 0, "the first lazy commit must walk the base");
+
+        let second = Entry {
+            hash: repo.store().write_blob(b"second").unwrap(),
+            ..entry
+        };
+        lazy.upsert(b"/second", second);
+        source.reset();
+        let second_root = serialize_working_tree_v2(&lazy, repo.store(), &mut Vec::new(), None)
+            .expect("second lazy commit must use the complete reuse cache");
+        let second_calls = source.calls();
+        assert!(
+            second_calls < first_calls,
+            "second commit must not re-read the whole base"
+        );
+        eager.upsert(b"/second", second);
+        let eager_second = serialize_working_tree_v2(&eager, repo.store(), &mut Vec::new(), None)
+            .expect("second eager oracle");
+        assert_eq!(second_root, eager_second);
     }
 }

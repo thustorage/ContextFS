@@ -345,6 +345,10 @@ impl Repository {
         &self.store
     }
 
+    pub(crate) fn store_arc(&self) -> Arc<ObjectStore> {
+        self.store.clone()
+    }
+
     /// Register a live workspace so GC can see its uncommitted delta. Called
     /// with the control lock held (workspace_create/workspace_attach), so the
     /// workspaces mutex is taken in the documented order. The tree is held

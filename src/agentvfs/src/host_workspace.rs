@@ -17,9 +17,12 @@
 //! - `harvest` merges into the existing tree overlay (`upsert`/`remove`
 //!   only). It never calls the ingest walks, `fold_into_base`, or
 //!   `begin_source_walk`, so `base_root` — and with it the commit CAS —
-//!   survives untouched. It holds the repository control lock for its whole
-//!   run, serializing against GC/commit/checkpoint, and calls no `Workspace`
-//!   method (they would re-take that lock) — tree and store directly.
+//!   survives untouched. `harvest_prepare` holds the repository control lock
+//!   only for the snapshot; `harvest_scan` releases registry/control while
+//!   reading files, and `harvest_apply` reacquires control to revalidate the
+//!   base/delta fingerprint, host stat, and staged objects before applying.
+//!   No `Workspace` method is called (they would re-take that lock) — tree and
+//!   store are driven directly.
 //! - `materialize` first refuses a stale working tree (the tree's
 //!   `base_root` must be the current branch head's tree; otherwise the run
 //!   would record a head the directory does not mirror), then validates the
@@ -71,6 +74,7 @@ use crate::hash::{object_hash, Hash, ZERO_HASH};
 use crate::inspection::RepositoryStatus;
 use crate::object_store::ObjectStore;
 use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
+use crate::resource::{dirty_usage, ResourceLimits};
 use crate::tree_delta::DeltaOp;
 use crate::vfs::set_attrs_mtime;
 use crate::working_tree::{Entry, EntryKind, WorkingTree};
@@ -111,6 +115,32 @@ pub struct WorkspaceMeta {
 pub struct HarvestReport {
     pub upserted: usize,
     pub removed: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanStat {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+}
+
+pub struct HarvestSnapshot {
+    root: PathBuf,
+    store: Arc<ObjectStore>,
+    snapshot: Option<crate::working_tree::MerkleSnapshot>,
+    delta: BTreeMap<Vec<u8>, Entry>,
+    entries: BTreeMap<Vec<u8>, Entry>,
+}
+
+pub struct DirScan {
+    snapshot: HarvestSnapshot,
+    stats: BTreeMap<Vec<u8>, ScanStat>,
+    upserts: Vec<(Vec<u8>, Entry)>,
+    removes: Vec<Vec<u8>>,
+    report: HarvestReport,
 }
 
 /// Read-only workspace state. `tree.dirty` covers the tree overlay only;
@@ -281,9 +311,9 @@ impl HostWorkspace {
         let head = self.head()?;
         self.precheck_tree(self.ws.tree())?;
         let mut entries: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
-        self.ws.tree().for_each(&mut |path, entry| {
+        self.ws.tree().try_for_each(&mut |path, entry| {
             entries.insert(path.to_vec(), *entry);
-        });
+        })?;
         materialize_tree(&self.root, self.ws.store(), &entries)?;
         self.meta.materialized_head = head;
         self.meta.committed_head = head.or(self.meta.committed_head);
@@ -323,9 +353,9 @@ impl HostWorkspace {
 
     fn precheck_tree(&self, tree: &WorkingTree) -> io::Result<()> {
         let mut entries: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
-        tree.for_each(&mut |path, entry| {
+        tree.try_for_each(&mut |path, entry| {
             entries.insert(path.to_vec(), *entry);
-        });
+        })?;
         precheck_materialize(self.ws.store(), &self.root, &entries)
     }
 
@@ -348,36 +378,63 @@ impl HostWorkspace {
     /// Merge the directory's full state into the tree overlay: upsert new or
     /// changed entries, remove tree paths the directory no longer has, keep
     /// everything else (and `base_root`) untouched. Regular files, dirs, and
-    /// symlinks are supported; special files fail loudly. Holds the
-    /// repository control lock for the whole run — GC/commit/checkpoint on
-    /// this repository serialize behind it — and calls no `Workspace`
-    /// method (they would re-take the lock); the tree and store are driven
-    /// directly.
-    pub fn harvest(&mut self) -> io::Result<HarvestReport> {
+    /// symlinks are supported; special files fail loudly. `harvest_prepare`
+    /// holds repository control only for its snapshot, `harvest_scan` reads
+    /// files without registry/control, and `harvest_apply` revalidates under
+    /// control before changing the overlay. GC/commit/checkpoint serialize
+    /// with snapshot/apply rather than the directory scan. No `Workspace`
+    /// method is called while control is held (they would re-take that lock);
+    /// the tree and store are driven directly.
+    pub fn harvest_prepare(&self) -> io::Result<HarvestSnapshot> {
         let _control = self.ws.repository().lock();
         self.ensure_current_control_held()?;
-        let store = self.ws.store();
-        let tree = self.ws.tree();
-        let mut scanned = scan_directory(&self.root)?;
+        let snapshot = self.ws.tree().try_merkle_snapshot()?;
+        let entries = crate::tree_delta::try_overlay_map(self.ws.tree())?;
+        let mut delta = BTreeMap::new();
+        self.ws.tree().for_each_delta(&mut |path, entry| {
+            delta.insert(path.to_vec(), *entry);
+        });
+        Ok(HarvestSnapshot {
+            root: self.root.clone(),
+            store: self.ws.repository().store_arc(),
+            snapshot,
+            delta,
+            entries,
+        })
+    }
+
+    pub fn harvest_scan(snapshot: HarvestSnapshot) -> io::Result<DirScan> {
+        let store = &snapshot.store;
+        let mut scanned = scan_directory(&snapshot.root)?;
         scanned.sort_by(|a, b| a.vpath.cmp(&b.vpath));
-
-        // Hardlink groups by on-disk inode: the first (byte-order) sighting
-        // carries the canonical entry; later members clone it wholesale
-        // (ingest_v2 semantics) so one inode never carries two identities.
-        let mut inodes: HashMap<(u64, u64), HarvestedInode> = HashMap::new();
+        let present: BTreeSet<Vec<u8>> = scanned.iter().map(|item| item.vpath.clone()).collect();
+        let mut stats = BTreeMap::new();
+        let mut upserts = Vec::new();
         let mut report = HarvestReport::default();
+        let mut inodes: HashMap<(u64, u64), HarvestedInode> = HashMap::new();
 
-        for item in &scanned {
-            let existing = tree.lookup_raw(&item.vpath);
+        for item in scanned {
+            stats.insert(
+                item.vpath.clone(),
+                ScanStat {
+                    dev: item.dev,
+                    ino: item.ino,
+                    mode: item.mode,
+                    size: item.content.len() as u64,
+                    mtime_sec: item.mtime_sec,
+                    mtime_nsec: item.mtime_nsec,
+                },
+            );
+            let existing = snapshot.entries.get(&item.vpath).copied();
             let candidate = if item.kind == EntryKind::Tree {
-                build_scanned_entry(store, item, existing)?
+                build_scanned_entry(store, &item, existing)?
             } else {
                 let key = (item.dev, item.ino);
                 if let Some(seen) = inodes.get_mut(&key) {
                     seen.members.push(item.vpath.clone());
                     seen.entry
                 } else {
-                    let entry = build_scanned_entry(store, item, existing)?;
+                    let entry = build_scanned_entry(store, &item, existing)?;
                     inodes.insert(
                         key,
                         HarvestedInode {
@@ -390,14 +447,11 @@ impl HostWorkspace {
                 }
             };
             if existing != Some(candidate) {
-                tree.upsert(&item.vpath, candidate);
+                upserts.push((item.vpath.clone(), candidate));
                 report.upserted += 1;
             }
         }
 
-        // Finalize hardlink groups: >1 member seen AND the first lstat's
-        // nlink > 1 — add the `agentvfs.shared` marker so the runtime group
-        // scans discriminate members from plain files.
         for inode in inodes.values() {
             if inode.members.len() < 2 || inode.nlink < 2 {
                 continue;
@@ -416,26 +470,144 @@ impl HostWorkspace {
                 ..inode.entry
             };
             for path in &inode.members {
-                let existing = tree.lookup_raw(path);
+                let existing = snapshot.entries.get(path).copied();
                 if existing != Some(marked) {
-                    tree.upsert(path, marked);
+                    upserts.push((path.clone(), marked));
                     report.upserted += 1;
                 }
             }
         }
 
-        // Every live tree path absent from the directory is a removal; the
-        // tombstone-hygiene rules inside remove() decide whiteout vs erase.
-        let present: BTreeSet<&[u8]> = scanned.iter().map(|i| i.vpath.as_slice()).collect();
-        let mut live: Vec<Vec<u8>> = Vec::new();
-        tree.for_each(&mut |path, _| live.push(path.to_vec()));
-        for path in live {
-            if !present.contains(path.as_slice()) {
-                tree.remove(&path);
+        let mut removes = Vec::new();
+        for (path, entry) in &snapshot.entries {
+            if entry.kind != EntryKind::Deleted && !present.contains(path.as_slice()) {
+                removes.push(path.clone());
                 report.removed += 1;
             }
         }
-        Ok(report)
+        Ok(DirScan {
+            snapshot,
+            stats,
+            upserts,
+            removes,
+            report,
+        })
+    }
+
+    pub fn harvest_apply_with_limits(
+        &self,
+        scan: DirScan,
+        limits: Option<&ResourceLimits>,
+    ) -> io::Result<HarvestReport> {
+        let _control = self.ws.repository().lock();
+        self.ensure_current_control_held()?;
+        let current = self.ws.tree().try_merkle_snapshot()?;
+        let mut current_delta = BTreeMap::new();
+        self.ws.tree().for_each_delta(&mut |path, entry| {
+            current_delta.insert(path.to_vec(), *entry);
+        });
+        let unchanged = match (&scan.snapshot.snapshot, &current) {
+            (Some((_, expected_base, expected_delta)), Some((_, current_base, current_delta))) => {
+                Arc::ptr_eq(expected_base, current_base) && expected_delta == current_delta
+            }
+            (None, None) => scan.snapshot.delta == current_delta,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "agentvfs: workspace changed during harvest; retry",
+            ));
+        }
+        for (path, expected) in &scan.stats {
+            let components = vpath_components(path)?;
+            let host_path = resolve_host_path(&self.root, &components, false)?;
+            let metadata = std::fs::symlink_metadata(&host_path).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "agentvfs: host path {:?} changed during harvest: {error}; retry",
+                        String::from_utf8_lossy(path)
+                    ),
+                )
+            })?;
+            let actual = ScanStat {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                size: if metadata.is_dir() { 0 } else { metadata.len() },
+                mtime_sec: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec() as u32,
+            };
+            if actual != *expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "agentvfs: host path {:?} changed during harvest; retry",
+                        String::from_utf8_lossy(path)
+                    ),
+                ));
+            }
+        }
+
+        let store = self.ws.store();
+        for (_, entry) in &scan.upserts {
+            if let Some(attrs) = entry.attrs {
+                read_attrs_block(store, &attrs).map_err(|error| {
+                    let error = map_cas(error);
+                    if error.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "agentvfs: harvest staging was reclaimed; retry",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+            }
+            if matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
+                store.open_blob(&entry.hash).map_err(|error| {
+                    let error = map_cas(error);
+                    if error.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "agentvfs: harvest staging was reclaimed; retry",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+            }
+        }
+        if let Some(limits) = limits {
+            let planned = self.ws.tree().clone();
+            for (path, entry) in &scan.upserts {
+                planned.upsert(path, *entry);
+            }
+            for path in &scan.removes {
+                planned.try_remove(path)?;
+            }
+            let (entries, bytes) = dirty_usage(store, &planned)?;
+            limits.check_dirty(entries, bytes)?;
+        }
+        let tree = self.ws.tree();
+        for (path, entry) in scan.upserts {
+            tree.upsert(&path, entry);
+        }
+        for path in scan.removes {
+            tree.try_remove(&path)?;
+        }
+        Ok(scan.report)
+    }
+
+    pub fn harvest_apply(&self, scan: DirScan) -> io::Result<HarvestReport> {
+        self.harvest_apply_with_limits(scan, None)
+    }
+
+    pub fn harvest(&mut self) -> io::Result<HarvestReport> {
+        let snapshot = self.harvest_prepare()?;
+        let scan = Self::harvest_scan(snapshot)?;
+        self.harvest_apply(scan)
     }
 
     /// Commit the harvested tree overlay to the branch and record the new

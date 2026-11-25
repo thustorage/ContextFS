@@ -18,6 +18,7 @@ use agentvfs::hash::{hash_to_hex, hex_to_hash_strict};
 use agentvfs::merge_state::{MergePlanStatus, MergeResolution};
 use agentvfs::object_store::ObjectStore;
 use agentvfs::repository::{CommitProvenance, Repository};
+use agentvfs::resource::ResourceLimits;
 use agentvfs::working_tree::WorkingTree;
 use agentvfs::workspace::Deployment;
 use serde_json::{json, Value};
@@ -97,12 +98,54 @@ fn provenanced_commit(authority: &Authority, id: &str) -> Value {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn dirty_byte_limit_counts_chunked_content_not_manifest_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let authority = Authority::open_with_limits(
+        &tmp.path().join("store"),
+        ResourceLimits {
+            max_dirty_bytes: Some(1024),
+            ..ResourceLimits::default()
+        },
+    )
+    .unwrap();
+    let root = tmp.path().join("main");
+    host(&authority, "main", "main", &root);
+    std::fs::write(root.join("large.bin"), vec![7u8; 1024 * 1024 + 17]).unwrap();
+    expect_error(
+        &authority,
+        json!({"op": "commit", "workspace": "main"}),
+        "would_block",
+    );
+    std::fs::remove_file(root.join("large.bin")).unwrap();
+    write_file(&root, "small.txt", "small");
+    ok(&authority, json!({"op": "commit", "workspace": "main"}));
+}
+
+#[test]
 fn ping_and_shutdown_set_the_flag() {
     let (_tmp, authority) = open_authority();
     let pong = ok(&authority, json!({"op": "ping"}));
     assert_eq!(pong["pong"], json!(true));
     assert_eq!(pong["protocol"], json!(PROTOCOL_VERSION));
     assert_eq!(pong["service"], json!("agentvfs-repo"));
+    assert_eq!(pong["resource_limits"]["max_watchers"], json!(256));
+    assert_eq!(pong["resource_limits"]["fan_in_max_sources"], json!(128));
+    let unlimited_tmp = tempfile::tempdir().unwrap();
+    let unlimited = Authority::open_with_limits(
+        &unlimited_tmp.path().join("store"),
+        ResourceLimits {
+            max_watchers: usize::MAX,
+            fan_in_max_sources: usize::MAX,
+            ..ResourceLimits::default()
+        },
+    )
+    .unwrap();
+    let pong = ok(&unlimited, json!({"op": "ping"}));
+    assert_eq!(pong["resource_limits"]["max_workspaces"], Value::Null);
+    assert_eq!(pong["resource_limits"]["max_watchers"], Value::Null);
+    assert_eq!(pong["resource_limits"]["fan_in_max_sources"], Value::Null);
+    assert_eq!(pong["resource_limits"]["max_dirty_entries"], Value::Null);
+    assert_eq!(pong["resource_limits"]["max_dirty_bytes"], Value::Null);
     for capability in [
         "fan-in",
         "remote-lifecycle",
@@ -113,6 +156,7 @@ fn ping_and_shutdown_set_the_flag() {
         "merge-replan-v1",
         "edit-ops-v1",
         "merge-resolve-entry-v1",
+        "resource-limits-v1",
     ] {
         assert!(pong["capabilities"]
             .as_array()
@@ -1651,6 +1695,38 @@ fn fan_in_and_remote_wire_validation() {
         }),
     );
     assert_eq!(missing["pruned"], json!(false));
+}
+
+#[test]
+fn long_harvest_allows_ping_progress() {
+    let (tmp, authority) = open_authority();
+    let dir = tmp.path().join("host");
+    host(&authority, "main", "main", &dir);
+    for index in 0..2048 {
+        write_file(&dir, &format!("file-{index}.txt"), &"x".repeat(65_536));
+    }
+    let authority = Arc::new(authority);
+    let worker = {
+        let authority = Arc::clone(&authority);
+        thread::spawn(move || {
+            ok(
+                &authority,
+                json!({"op": "status", "workspace": "main", "harvest": true}),
+            )
+        })
+    };
+    let started = std::time::Instant::now();
+    let mut pings = 0;
+    while !worker.is_finished() {
+        ok(&authority, json!({"op": "ping"}));
+        pings += 1;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "harvest did not let ping make progress"
+        );
+    }
+    assert!(pings > 0, "harvest blocked every ping until completion");
+    worker.join().unwrap();
 }
 
 #[test]

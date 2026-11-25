@@ -9,7 +9,7 @@ use crate::commit::{encode_commit, Commit, COMMIT_TAG};
 use crate::error::{CasError, Result};
 use crate::hash::{object_hash, Hash};
 use crate::object_store::ObjectStore;
-use crate::tree_delta::{delta_of, effective, overlay_map, DeltaOp};
+use crate::tree_delta::{delta_of, effective, try_overlay_map, DeltaOp};
 use crate::working_tree::{Entry, WorkingTree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub fn live_diff(store: &ObjectStore, branch: &str, tree: &WorkingTree) -> Resul
         Some(target) => effective(store, &store.tree_root_for_ref(&target)?).map_err(io)?,
         None => BTreeMap::new(),
     };
-    let live = overlay_map(tree);
+    let live = try_overlay_map(tree)?;
     delta_of(store, &committed, &live, &mut |_| Ok(None)).map_err(io)
 }
 

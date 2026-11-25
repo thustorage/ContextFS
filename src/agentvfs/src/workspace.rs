@@ -12,8 +12,9 @@ use crate::inspection::{CommitDetails, CommitSummary, RepositoryStatus};
 use crate::object_store::ObjectStore;
 use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
 use crate::tree_delta::DeltaOp;
-use crate::tree_serialize::rebuild_working_tree;
-use crate::working_tree::{validate_vpath, vpath_ancestors, Entry, EntryKind, WorkingTree};
+use crate::working_tree::{
+    validate_vpath, vpath_ancestors, Entry, EntryKind, StorePageSource, WorkingTree,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deployment {
@@ -106,7 +107,7 @@ impl Workspace {
         // the scan passes.
         let mut missing: Vec<Vec<u8>> = Vec::new();
         for ancestor in vpath_ancestors(path) {
-            match self.tree.lookup_raw(&ancestor) {
+            match self.tree.try_lookup_raw(&ancestor)? {
                 None => missing.push(ancestor),
                 Some(entry) if entry.kind == EntryKind::Deleted => missing.push(ancestor),
                 Some(entry) if entry.kind != EntryKind::Tree => {
@@ -123,7 +124,7 @@ impl Workspace {
                 Some(_) => {}
             }
         }
-        if let Some(entry) = self.tree.lookup_raw(path) {
+        if let Some(entry) = self.tree.try_lookup_raw(path)? {
             if entry.kind == EntryKind::Tree {
                 return Err(io::Error::new(
                     io::ErrorKind::IsADirectory,
@@ -189,21 +190,26 @@ impl Workspace {
 
     /// Remove a path from the overlay, serialized against GC and commit
     /// under the repository control lock.
-    pub fn remove(&self, path: &[u8]) {
+    pub fn try_remove(&self, path: &[u8]) -> io::Result<()> {
         let _control = self.repo.lock();
-        self.remove_control_held(path);
+        self.remove_control_held(path)
+    }
+
+    pub fn remove(&self, path: &[u8]) {
+        self.try_remove(path)
+            .expect("lazy base materialization failed");
     }
 
     /// `remove` for callers already holding the repository control lock
     /// (daemon harvest paths).
-    pub(crate) fn remove_control_held(&self, path: &[u8]) {
-        self.tree.remove(path);
+    pub(crate) fn remove_control_held(&self, path: &[u8]) -> io::Result<()> {
+        self.tree.try_remove(path)
     }
 
     pub fn read(&self, path: &[u8]) -> io::Result<Vec<u8>> {
         let entry = self
             .tree
-            .lookup(path)
+            .try_lookup(path)?
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
         self.store().read_blob(&entry.hash).map_err(map_cas)
     }
@@ -348,7 +354,7 @@ impl Repository {
         if let Some(from) = from {
             self.store().read_commit(&from).map_err(map_cas)?;
             let root = self.store().tree_root_for_ref(&from).map_err(map_cas)?;
-            rebuild_working_tree(&root, self.store(), &tree).map_err(map_cas)?;
+            tree.attach_lazy(root, Arc::new(StorePageSource::new(self.store_arc())))?;
             if !self
                 .store()
                 .compare_and_swap_ref(branch, None, &from)
@@ -390,7 +396,7 @@ impl Repository {
             })?;
         let root = self.store().tree_root_for_ref(&target).map_err(map_cas)?;
         let tree = Arc::new(WorkingTree::new());
-        rebuild_working_tree(&root, self.store(), &tree).map_err(map_cas)?;
+        tree.attach_lazy(root, Arc::new(StorePageSource::new(self.store_arc())))?;
         let id = self.register_workspace(branch, &tree);
         Ok(Workspace::new(
             self.clone(),
@@ -409,7 +415,9 @@ impl Repository {
         match target {
             Some(target) => {
                 let root = self.store().tree_root_for_ref(&target).map_err(map_cas)?;
-                rebuild_working_tree(&root, self.store(), &workspace.tree).map_err(map_cas)?;
+                workspace
+                    .tree
+                    .attach_lazy(root, Arc::new(StorePageSource::new(self.store_arc())))?;
                 Ok(Some(target))
             }
             None => {
@@ -493,7 +501,7 @@ mod control_serialization_tests {
         let control = repo.lock();
         ws.write_blob_control_held(b"/d/f", b"x").unwrap();
         assert_eq!(ws.read(b"/d/f").unwrap(), b"x");
-        ws.remove_control_held(b"/d/f");
+        ws.remove_control_held(b"/d/f").unwrap();
         assert!(ws.read(b"/d/f").is_err());
         drop(control);
         // The delta still carries the tombstone: one serialized mutation.

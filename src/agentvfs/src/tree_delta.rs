@@ -81,7 +81,10 @@ pub enum DeltaOp {
 }
 
 fn invalid(msg: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("agentvfs tree_delta: {msg}"))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("agentvfs tree_delta: {msg}"),
+    )
 }
 
 /// The committed overlay tree at `root`, tombstones included, as one flat
@@ -95,11 +98,11 @@ pub fn effective(store: &ObjectStore, root: &Hash) -> io::Result<BTreeMap<Vec<u8
 
 /// The tree's current overlay entries as a flat map, TOMBSTONES INCLUDED
 /// (the delete-vs-base-restore rule needs them) — the in-memory half of
-/// `AgentVfs::rollback_with_delta` (no store reads: the live working tree
-/// already holds the pre-swap overlay, and the swapped-in one right
-/// after). This is the CAS overlay over the immutable RAFS base, NOT the
-/// effective tree: effective(P) for P absent here = the base entry at P,
-/// probed per path (`BaseMeta`).
+/// `AgentVfs::rollback_with_delta`. A lazy base is materialized through
+/// fallible page loads first, so this is not necessarily IO-free. This is the
+/// CAS overlay over the immutable RAFS base, NOT the effective tree:
+/// effective(P) for P absent here = the base entry at P, probed per path
+/// (`BaseMeta`).
 ///
 /// The ROOT vpath is excluded: "/" is the tree itself, not an entry in it —
 /// the serializer skips it by the same rule (tree_serialize.rs pass 1,
@@ -109,15 +112,19 @@ pub fn effective(store: &ObjectStore, root: &Hash) -> io::Result<BTreeMap<Vec<u8
 /// root setattr reached this state before that), and letting it into a
 /// delta fabricated a phantom `Mkdir "/"` replay op that broke every
 /// rollback across it.
-pub fn overlay_map(wt: &WorkingTree) -> BTreeMap<Vec<u8>, Entry> {
+pub fn try_overlay_map(wt: &WorkingTree) -> io::Result<BTreeMap<Vec<u8>, Entry>> {
     let mut m = BTreeMap::new();
-    wt.for_each_including_deleted(&mut |p, e| {
+    wt.try_for_each_including_deleted(&mut |p, e| {
         if p == b"/" {
             return;
         }
         m.insert(p.to_vec(), *e);
-    });
-    m
+    })?;
+    Ok(m)
+}
+
+pub fn overlay_map(wt: &WorkingTree) -> BTreeMap<Vec<u8>, Entry> {
+    try_overlay_map(wt).expect("lazy base materialization failed")
 }
 
 /// The committed BASE map's DIRECT children of `dir`, keyed by full vpath,
@@ -485,9 +492,7 @@ pub(crate) fn sparse_delta_live(
         }
         let recertified = match snapshot.base.get(p) {
             None => false,
-            Some(be) => {
-                be.kind == de.kind && (de.kind != EntryKind::Tree || be.hash == de.hash)
-            }
+            Some(be) => be.kind == de.kind && (de.kind != EntryKind::Tree || be.hash == de.hash),
         };
         if !recertified && (de.kind == EntryKind::Tree || base_has_entries_below(&snapshot.base, p))
         {
@@ -501,7 +506,11 @@ pub(crate) fn sparse_delta_live(
     // overlay), or a prune blocker (recreated/kind-changed over committed
     // base children). Equal-hash metadata-only changes collect themselves
     // only.
-    let mut stack: Vec<Work> = vec![Work { path: b"/".to_vec(), before: None, target: None }];
+    let mut stack: Vec<Work> = vec![Work {
+        path: b"/".to_vec(),
+        before: None,
+        target: None,
+    }];
     while let Some(w) = stack.pop() {
         let is_root = w.path.as_slice() == b"/";
         if !is_root {
@@ -818,7 +827,9 @@ pub struct BaseMeta {
 /// `agentvfs.*` names filtered — the serve path hides them too). `None`
 /// attrs == the empty set.
 fn guest_xattrs(store: &ObjectStore, e: &Entry) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let Some(h) = e.attrs else { return Ok(Vec::new()) };
+    let Some(h) = e.attrs else {
+        return Ok(Vec::new());
+    };
     let blk = crate::attrs::read_attrs_block(store, &h).map_err(map_cas)?;
     let mut v: Vec<(Vec<u8>, Vec<u8>)> = blk
         .xattrs
@@ -852,7 +863,10 @@ fn same(store: &ObjectStore, a: &Entry, b: &Entry) -> io::Result<bool> {
 }
 
 fn special(kind: EntryKind) -> bool {
-    matches!(kind, EntryKind::Device | EntryKind::Fifo | EntryKind::Socket)
+    matches!(
+        kind,
+        EntryKind::Device | EntryKind::Fifo | EntryKind::Socket
+    )
 }
 
 fn utf8(p: &[u8]) -> io::Result<String> {
@@ -899,10 +913,11 @@ pub fn tree_delta_with_base(
 
 fn hex(b: &[u8]) -> String {
     use std::fmt::Write;
-    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
-        let _ = write!(s, "{x:02x}");
-        s
-    })
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
 }
 
 /// The create op's xattr payload: the entry's guest-visible set as
@@ -1081,9 +1096,26 @@ pub fn delta_of(
             }
         };
         ops.push(match kind {
-            0o040000 => DeltaOp::Mkdir { path, mode, uid, gid, xattrs },
-            0o100000 => DeltaOp::File { path, mode, uid, gid, xattrs },
-            0o120000 => DeltaOp::Symlink { path, uid, gid, xattrs },
+            0o040000 => DeltaOp::Mkdir {
+                path,
+                mode,
+                uid,
+                gid,
+                xattrs,
+            },
+            0o100000 => DeltaOp::File {
+                path,
+                mode,
+                uid,
+                gid,
+                xattrs,
+            },
+            0o120000 => DeltaOp::Symlink {
+                path,
+                uid,
+                gid,
+                xattrs,
+            },
             other => unreachable!("kind masked to the three op kinds: {other:o}"),
         });
     }
@@ -1158,7 +1190,10 @@ mod base_direct_children_tests {
             vec![b"/a".as_slice(), b"/a+x", b"/a-b", b"/a0", b"/b"]
         );
         assert_eq!(base_direct_children(&m, b"/"), naive(&m, b"/"));
-        assert_eq!(paths(&base_direct_children(&m, b"/a")), vec![b"/a/x".as_slice()]);
+        assert_eq!(
+            paths(&base_direct_children(&m, b"/a")),
+            vec![b"/a/x".as_slice()]
+        );
         assert_eq!(base_direct_children(&m, b"/a"), naive(&m, b"/a"));
         // `dir` itself is never its own child, and a childless / non-existent
         // dir yields nothing.
@@ -1185,7 +1220,10 @@ mod base_direct_children_tests {
             vec![b"/a/b".as_slice(), b"/a/b-c", b"/a/b0", b"/a/c"]
         );
         assert_eq!(base_direct_children(&m, b"/a"), naive(&m, b"/a"));
-        assert_eq!(paths(&base_direct_children(&m, b"/a/b")), vec![b"/a/b/e".as_slice()]);
+        assert_eq!(
+            paths(&base_direct_children(&m, b"/a/b")),
+            vec![b"/a/b/e".as_slice()]
+        );
         assert_eq!(base_direct_children(&m, b"/a/b"), naive(&m, b"/a/b"));
         assert_eq!(
             paths(&base_direct_children(&m, b"/a/b-c")),
@@ -1218,14 +1256,20 @@ mod base_direct_children_tests {
         ]);
         let root = base_direct_children(&m, b"/");
         assert_eq!(paths(&root), vec![b"/a".as_slice(), b"/kept-tombstone"]);
-        assert_eq!(root.get(b"/kept-tombstone".as_slice()).map(|x| x.kind), Some(EntryKind::Deleted));
+        assert_eq!(
+            root.get(b"/kept-tombstone".as_slice()).map(|x| x.kind),
+            Some(EntryKind::Deleted)
+        );
         assert_eq!(root, naive(&m, b"/"));
         let a = base_direct_children(&m, b"/a");
         assert_eq!(
             paths(&a),
             vec![b"/a/gone".as_slice(), b"/a/live", b"/a/sub"]
         );
-        assert_eq!(a.get(b"/a/gone".as_slice()).map(|x| x.kind), Some(EntryKind::Deleted));
+        assert_eq!(
+            a.get(b"/a/gone".as_slice()).map(|x| x.kind),
+            Some(EntryKind::Deleted)
+        );
         assert!(!a.contains_key(b"/a/sub/inner".as_slice()));
         assert_eq!(a, naive(&m, b"/a"));
     }
@@ -1306,15 +1350,24 @@ mod base_direct_children_tests {
         let mut owned: Vec<(Vec<u8>, Entry)> = Vec::new();
         for i in 0..600u32 {
             let tag = (i % 240) as u8 + 7;
-            owned.push((format!("/hot/f{i:04}").into_bytes(), e(EntryKind::Tree, tag)));
-            owned.push((format!("/hot/f{i:04}/g").into_bytes(), e(EntryKind::Blob, tag)));
+            owned.push((
+                format!("/hot/f{i:04}").into_bytes(),
+                e(EntryKind::Tree, tag),
+            ));
+            owned.push((
+                format!("/hot/f{i:04}/g").into_bytes(),
+                e(EntryKind::Blob, tag),
+            ));
             owned.push((
                 format!("/hot/f{i:04}/g/h").into_bytes(),
                 e(EntryKind::Blob, tag),
             ));
         }
         for d in b'0'..=b'9' {
-            owned.push((format!("/hot{}", d as char).into_bytes(), e(EntryKind::Blob, 9)));
+            owned.push((
+                format!("/hot{}", d as char).into_bytes(),
+                e(EntryKind::Blob, 9),
+            ));
         }
         let m: BTreeMap<Vec<u8>, Entry> = pairs
             .iter()
@@ -1351,10 +1404,7 @@ mod base_direct_children_tests {
         let f0 = base_direct_children(&m, b"/hot/f0000");
         assert_eq!(paths(&f0), vec![b"/hot/f0000/g".as_slice()]);
         assert_eq!(f0, naive(&m, b"/hot/f0000"));
-        assert_eq!(
-            base_direct_children(&m, b"/hot-b"),
-            naive(&m, b"/hot-b")
-        );
+        assert_eq!(base_direct_children(&m, b"/hot-b"), naive(&m, b"/hot-b"));
     }
 }
 
@@ -1408,7 +1458,9 @@ mod sparse_delta_live_tests {
 
     fn write_tree(store: &ObjectStore, kids: &[(Vec<u8>, Entry)]) -> Hash {
         // v2 bodies keep uid/gid/attrs — v1 would strip them on reload.
-        store.write_tree(&serialize_tree_v2(kids)).expect("write tree")
+        store
+            .write_tree(&serialize_tree_v2(kids))
+            .expect("write tree")
     }
 
     /// The legacy oracle's after-map: full target DFS (build_base_map's
@@ -1460,15 +1512,18 @@ mod sparse_delta_live_tests {
         base: &BTreeMap<Vec<u8>, Entry>,
     ) -> impl FnMut(&[u8]) -> io::Result<Option<BaseMeta>> + '_ {
         move |p: &[u8]| {
-            Ok(base.get(p).filter(|e| e.kind != EntryKind::Deleted).map(|e| BaseMeta {
-                mode: match e.kind {
-                    EntryKind::Tree => 0o040000 | (e.mode & 0o7777),
-                    EntryKind::Symlink => 0o120000 | (e.mode & 0o7777),
-                    _ => 0o100000 | (e.mode & 0o7777),
-                },
-                uid: e.uid,
-                gid: e.gid,
-            }))
+            Ok(base
+                .get(p)
+                .filter(|e| e.kind != EntryKind::Deleted)
+                .map(|e| BaseMeta {
+                    mode: match e.kind {
+                        EntryKind::Tree => 0o040000 | (e.mode & 0o7777),
+                        EntryKind::Symlink => 0o120000 | (e.mode & 0o7777),
+                        _ => 0o100000 | (e.mode & 0o7777),
+                    },
+                    uid: e.uid,
+                    gid: e.gid,
+                }))
         }
     }
 
@@ -1500,7 +1555,10 @@ mod sparse_delta_live_tests {
             .expect("same root + empty delta must not read the target");
         assert!(out.before.is_empty());
         assert!(out.after.is_empty());
-        assert_eq!(out.target_dir_hashes, BTreeMap::from([(b"/".to_vec(), root)]));
+        assert_eq!(
+            out.target_dir_hashes,
+            BTreeMap::from([(b"/".to_vec(), root)])
+        );
         assert!(out.visited_paths.is_empty());
         assert!(out.before_dirs.is_empty());
     }
@@ -1537,8 +1595,7 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta: BTreeMap::new(),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         // exactly the changed leaf's ancestors — /b's target subtree unread
         assert_eq!(
             out.target_dir_hashes,
@@ -1593,12 +1650,14 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta: delta.clone(),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(out.before, delta_merges(&base, &delta), "full-depth before");
         assert!(out.after.is_empty());
         assert_eq!(out.visited_paths, set(&[b"/a", b"/a/sub", b"/a/sub/g"]));
-        assert_eq!(out.target_dir_hashes, BTreeMap::from([(b"/".to_vec(), target_root)]));
+        assert_eq!(
+            out.target_dir_hashes,
+            BTreeMap::from([(b"/".to_vec(), target_root)])
+        );
         assert_eq!(out.before_dirs, set(&[b"/", b"/a", b"/a/sub"]));
         assert_eq!(
             out.before.get(b"/a".as_slice()).map(|e| (e.kind, e.hash)),
@@ -1612,9 +1671,13 @@ mod sparse_delta_live_tests {
             delta_of(&store, &out.before, &out.after, &mut none_probe).expect("none probe");
         assert_eq!(sig(&sparse_ops), vec!["delete /a/sub"]);
         // RAFS form: the control plane serves the base entries — restores.
-        let sparse_rafs =
-            delta_of(&store, &out.before, &out.after, &mut rafs_probe(snapshot.base.as_ref()))
-                .expect("rafs");
+        let sparse_rafs = delta_of(
+            &store,
+            &out.before,
+            &out.after,
+            &mut rafs_probe(snapshot.base.as_ref()),
+        )
+        .expect("rafs");
         assert_eq!(
             sig(&sparse_rafs),
             vec!["mkdir /a 755", "mkdir /a/sub 755", "file /a/sub/g 644"]
@@ -1628,14 +1691,20 @@ mod sparse_delta_live_tests {
             sig(&delta_of(&store, &full_before, &full_after, &mut none_probe).expect("l2")),
         );
         assert_eq!(
-            sig(
-                &delta_of(&store, &out.before, &out.after, &mut rafs_probe(snapshot.base.as_ref()))
-                    .expect("s3")
-            ),
-            sig(
-                &delta_of(&store, &full_before, &full_after, &mut rafs_probe(snapshot.base.as_ref()))
-                    .expect("l3")
-            ),
+            sig(&delta_of(
+                &store,
+                &out.before,
+                &out.after,
+                &mut rafs_probe(snapshot.base.as_ref())
+            )
+            .expect("s3")),
+            sig(&delta_of(
+                &store,
+                &full_before,
+                &full_after,
+                &mut rafs_probe(snapshot.base.as_ref())
+            )
+            .expect("l3")),
         );
     }
 
@@ -1665,10 +1734,7 @@ mod sparse_delta_live_tests {
         let bad = LiveTreeSnapshot {
             base_root: root,
             base: Arc::new(BTreeMap::new()),
-            delta: BTreeMap::from([
-                (b"//f0".to_vec(), b),
-                (b"/f0".to_vec(), b),
-            ]),
+            delta: BTreeMap::from([(b"//f0".to_vec(), b), (b"/f0".to_vec(), b)]),
         };
         let e = sparse_delta_live(&bad, &root, &store).expect_err("//f0 refused");
         assert!(matches!(e, CasError::InvalidInput(_)), "{e}");
@@ -1731,23 +1797,15 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta: BTreeMap::new(),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(
             out.target_dir_hashes,
             BTreeMap::from([(b"/".to_vec(), target_root)]),
             "a leaf change never descends"
         );
-        assert_eq!(
-            out.before,
-            BTreeMap::from([(b"/m".to_vec(), m644)])
-        );
-        assert_eq!(
-            out.after,
-            BTreeMap::from([(b"/m".to_vec(), m600)])
-        );
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        assert_eq!(out.before, BTreeMap::from([(b"/m".to_vec(), m644)]));
+        assert_eq!(out.after, BTreeMap::from([(b"/m".to_vec(), m600)]));
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
             &base,
@@ -1779,8 +1837,14 @@ mod sparse_delta_live_tests {
             },
         )
         .expect("attrs 2");
-        let x1 = Entry { attrs: Some(a1), ..blob(b"x", 0o644) };
-        let x2 = Entry { attrs: Some(a2), ..blob(b"x", 0o644) };
+        let x1 = Entry {
+            attrs: Some(a1),
+            ..blob(b"x", 0o644)
+        };
+        let x2 = Entry {
+            attrs: Some(a2),
+            ..blob(b"x", 0o644)
+        };
         let base_root = write_tree(&store, &[(b"x".to_vec(), x1)]);
         let target_root = write_tree(&store, &[(b"x".to_vec(), x2)]);
         let base = BTreeMap::from([(b"/x".to_vec(), x1)]);
@@ -1789,8 +1853,7 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta: BTreeMap::new(),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(out.before, BTreeMap::from([(b"/x".to_vec(), x1)]));
         assert_eq!(out.after, BTreeMap::from([(b"/x".to_vec(), x2)]));
         assert!(
@@ -1812,12 +1875,13 @@ mod sparse_delta_live_tests {
         let out = sparse_delta_live(&snapshot, &base_root, &store).expect("root key");
         assert!(out.before.is_empty());
         assert!(out.after.is_empty());
-        assert_eq!(out.target_dir_hashes, BTreeMap::from([(b"/".to_vec(), base_root)]));
-        assert!(
-            delta_of(&store, &out.before, &out.after, &mut none_probe)
-                .expect("root-key ops")
-                .is_empty()
+        assert_eq!(
+            out.target_dir_hashes,
+            BTreeMap::from([(b"/".to_vec(), base_root)])
         );
+        assert!(delta_of(&store, &out.before, &out.after, &mut none_probe)
+            .expect("root-key ops")
+            .is_empty());
     }
 
     /// base `/a{sub{g}}` overwritten by a delta Blob: the committed base
@@ -1848,34 +1912,25 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta: delta.clone(),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(
             out.before, full_before,
             "/a/sub/g must appear full-depth, not just /a"
         );
         assert!(out.after.is_empty());
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
-        let legacy_ops = delta_of(
-            &store,
-            &full_before,
-            &BTreeMap::new(),
-            &mut none_probe,
-        )
-        .expect("legacy ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let legacy_ops =
+            delta_of(&store, &full_before, &BTreeMap::new(), &mut none_probe).expect("legacy ops");
         assert_eq!(sig(&sparse_ops), sig(&legacy_ops));
         assert_eq!(sig(&sparse_ops), vec!["delete /a"]);
 
         // target shows the very same blob: the equal pair must not prune —
         // the hidden base children still delete (under the new /a blob)
         let target_root = write_tree(&store, &[(b"a".to_vec(), repl)]);
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(out.before, full_before);
         assert_eq!(out.after, BTreeMap::from([(b"/a".to_vec(), repl)]));
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
             &full_before,
@@ -1912,14 +1967,10 @@ mod sparse_delta_live_tests {
             base: Arc::new(base),
             delta,
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(
             out.before,
-            BTreeMap::from([
-                (b"/a/sub".to_vec(), dir(hs)),
-                (b"/a/sub/g".to_vec(), g),
-            ]),
+            BTreeMap::from([(b"/a/sub".to_vec(), dir(hs)), (b"/a/sub/g".to_vec(), g),]),
             "old children survive the equal-looking pair"
         );
         assert!(out.after.is_empty());
@@ -1927,8 +1978,7 @@ mod sparse_delta_live_tests {
             out.target_dir_hashes,
             BTreeMap::from([(b"/".to_vec(), target_root), (b"/a".to_vec(), h_empty)])
         );
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
             &delta_merges(
@@ -1957,7 +2007,10 @@ mod sparse_delta_live_tests {
         let fblob = blob(b"f", 0o644);
         let h_d = write_tree(&store, &[(b"f".to_vec(), fblob)]);
         let d755 = dir(h_d);
-        let d700 = Entry { mode: 0o40700, ..d755 };
+        let d700 = Entry {
+            mode: 0o40700,
+            ..d755
+        };
         let base = BTreeMap::from([(b"/d".to_vec(), d755), (b"/d/f".to_vec(), fblob)]);
         let base_root = write_tree(&store, &[(b"d".to_vec(), d755)]);
         let target_root = write_tree(&store, &[(b"d".to_vec(), d700)]);
@@ -1967,8 +2020,7 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta: BTreeMap::new(),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(
             out.target_dir_hashes,
             BTreeMap::from([(b"/".to_vec(), target_root), (b"/d".to_vec(), h_d)]),
@@ -1976,8 +2028,7 @@ mod sparse_delta_live_tests {
         );
         assert_eq!(out.before, BTreeMap::from([(b"/d".to_vec(), d755)]));
         assert_eq!(out.after, BTreeMap::from([(b"/d".to_vec(), d700)]));
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
             &base,
@@ -1994,15 +2045,12 @@ mod sparse_delta_live_tests {
             base: Arc::new(base),
             delta: BTreeMap::from([(b"/d".to_vec(), d700)]),
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert!(out.before.is_empty());
         assert!(out.after.is_empty());
-        assert!(
-            delta_of(&store, &out.before, &out.after, &mut none_probe)
-                .expect("ops")
-                .is_empty()
-        );
+        assert!(delta_of(&store, &out.before, &out.after, &mut none_probe)
+            .expect("ops")
+            .is_empty());
     }
 
     /// A delta Tree revived over a (deliberately malformed) base Blob that
@@ -2014,10 +2062,7 @@ mod sparse_delta_live_tests {
         let h_empty = write_tree(&store, &[]);
         let junk = blob(b"junk", 0o644);
         let junk2 = blob(b"junk2", 0o644);
-        let base = BTreeMap::from([
-            (b"/d".to_vec(), junk),
-            (b"/d/f".to_vec(), junk2),
-        ]);
+        let base = BTreeMap::from([(b"/d".to_vec(), junk), (b"/d/f".to_vec(), junk2)]);
         let delta = BTreeMap::from([(b"/d".to_vec(), dir(h_empty))]);
         let base_root = write_tree(&store, &[]);
         let target_root = write_tree(&store, &[(b"d".to_vec(), dir(h_empty))]);
@@ -2026,19 +2071,14 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta,
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(out.before, BTreeMap::from([(b"/d/f".to_vec(), junk2)]));
         assert!(out.after.is_empty());
         assert_eq!(out.visited_paths, set(&[b"/d", b"/d/f"]));
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
-            &delta_merges(
-                &base,
-                &BTreeMap::from([(b"/d".to_vec(), dir(h_empty))]),
-            ),
+            &delta_merges(&base, &BTreeMap::from([(b"/d".to_vec(), dir(h_empty))])),
             &full_target_map(&store, &target_root),
             &mut none_probe,
         )
@@ -2073,8 +2113,7 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta,
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(
             out.before,
             BTreeMap::from([
@@ -2088,14 +2127,10 @@ mod sparse_delta_live_tests {
             out.after,
             BTreeMap::from([(b"/a".to_vec(), dir(h_t)), (b"/a/new".to_vec(), new)])
         );
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
-            &delta_merges(
-                &base,
-                &BTreeMap::from([(b"/a".to_vec(), repl)]),
-            ),
+            &delta_merges(&base, &BTreeMap::from([(b"/a".to_vec(), repl)])),
             &full_target_map(&store, &target_root),
             &mut none_probe,
         )
@@ -2132,8 +2167,7 @@ mod sparse_delta_live_tests {
             base: Arc::new(base.clone()),
             delta,
         };
-        let out =
-            sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
+        let out = sparse_delta_live(&snapshot, &target_root, &store).expect("sparse delta");
         assert_eq!(
             out.before,
             BTreeMap::from([
@@ -2143,14 +2177,10 @@ mod sparse_delta_live_tests {
             ])
         );
         assert_eq!(out.after, BTreeMap::from([(b"/a".to_vec(), repl2)]));
-        let sparse_ops =
-            delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
+        let sparse_ops = delta_of(&store, &out.before, &out.after, &mut none_probe).expect("ops");
         let legacy_ops = delta_of(
             &store,
-            &delta_merges(
-                &base,
-                &BTreeMap::from([(b"/a".to_vec(), repl)]),
-            ),
+            &delta_merges(&base, &BTreeMap::from([(b"/a".to_vec(), repl)])),
             &full_target_map(&store, &target_root),
             &mut none_probe,
         )
@@ -2191,7 +2221,10 @@ mod sparse_delta_live_tests {
             delta_of(store, &sparse.before, &sparse.after, &mut none_probe).expect("sparse ops");
         let l_ops =
             delta_of(store, before_full, &legacy_after, &mut none_probe).expect("legacy ops");
-        assert_eq!(s_ops, l_ops, "{ctx}: ordered ops must match the full-map pipeline");
+        assert_eq!(
+            s_ops, l_ops,
+            "{ctx}: ordered ops must match the full-map pipeline"
+        );
         let mut applied = before_full.clone();
         for k in sparse.before.keys() {
             applied.remove(k);
@@ -2328,7 +2361,13 @@ mod sparse_delta_live_tests {
     /// and erase delta-only ones) so the sparse walk can never legitimately
     /// refuse a case.
     #[allow(clippy::panic)]
-    fn apply_random_op(wt: &WorkingTree, rng: &mut Lcg, mirror: &mut Mirror, salt: &mut u32, seed: u64) {
+    fn apply_random_op(
+        wt: &WorkingTree,
+        rng: &mut Lcg,
+        mirror: &mut Mirror,
+        salt: &mut u32,
+        seed: u64,
+    ) {
         *salt += 1;
         match rng.below(9) {
             // create file
@@ -2435,7 +2474,9 @@ mod sparse_delta_live_tests {
                 } else {
                     mirror.dirs.remove(j);
                 }
-                mirror.dirs.retain(|(d, base, _)| !d.starts_with(&prefix) || *base);
+                mirror
+                    .dirs
+                    .retain(|(d, base, _)| !d.starts_with(&prefix) || *base);
                 for (d, _, s) in mirror.dirs.iter_mut() {
                     if d.starts_with(&prefix) {
                         *s = DirState::Hidden;
@@ -2558,7 +2599,11 @@ mod sparse_delta_live_tests {
                 apply_random_op(&wt, &mut rng, &mut mirror, &mut salt, seed);
             }
             let (base_root, base, delta) = wt.merkle_snapshot().expect("merkle snapshot");
-            let snapshot = LiveTreeSnapshot { base_root, base, delta };
+            let snapshot = LiveTreeSnapshot {
+                base_root,
+                base,
+                delta,
+            };
             let before_full = overlay_map(&wt);
 
             let wt2 = WorkingTree::new();
@@ -2569,8 +2614,8 @@ mod sparse_delta_live_tests {
             for _ in 0..n_ops {
                 apply_random_op(&wt2, &mut rng2, &mut mirror2, &mut salt2, seed);
             }
-            let target_root =
-                serialize_working_tree_v2(&wt2, &store, &mut Vec::new(), None).expect("commit target");
+            let target_root = serialize_working_tree_v2(&wt2, &store, &mut Vec::new(), None)
+                .expect("commit target");
 
             assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, &ctx);
         }
@@ -2584,12 +2629,20 @@ mod sparse_delta_live_tests {
         use crate::attrs::{write_attrs_block, AttrsBlock};
         let shared = write_attrs_block(
             &store,
-            &AttrsBlock { xattrs: Vec::new(), device: None, inode_id: Some(Hash([9; 32])) },
+            &AttrsBlock {
+                xattrs: Vec::new(),
+                device: None,
+                inode_id: Some(Hash([9; 32])),
+            },
         )
         .expect("shared inode attrs");
         let fresh = write_attrs_block(
             &store,
-            &AttrsBlock { xattrs: Vec::new(), device: None, inode_id: Some(Hash([10; 32])) },
+            &AttrsBlock {
+                xattrs: Vec::new(),
+                device: None,
+                inode_id: Some(Hash([10; 32])),
+            },
         )
         .expect("new inode attrs");
         let member = Entry {
@@ -2600,7 +2653,11 @@ mod sparse_delta_live_tests {
             gid: 2,
             attrs: Some(shared),
         };
-        let rewritten = Entry { hash: object_hash(b"blob", b"inode-v2"), attrs: Some(fresh), ..member };
+        let rewritten = Entry {
+            hash: object_hash(b"blob", b"inode-v2"),
+            attrs: Some(fresh),
+            ..member
+        };
         let keep = blob(b"keep", 0o644);
         let base = BTreeMap::from([
             (b"/h1".to_vec(), member),
@@ -2608,22 +2665,41 @@ mod sparse_delta_live_tests {
             (b"/keep".to_vec(), keep),
         ]);
         let delta = BTreeMap::from([(b"/h1".to_vec(), rewritten)]);
-        let base_root = write_tree(&store, &[(b"h1".to_vec(), member), (b"h2".to_vec(), member), (b"keep".to_vec(), keep)]);
+        let base_root = write_tree(
+            &store,
+            &[
+                (b"h1".to_vec(), member),
+                (b"h2".to_vec(), member),
+                (b"keep".to_vec(), keep),
+            ],
+        );
         // the target predates the rewrite: both members still carry the
         // old shared-inode entry
         let target_root = write_tree(
             &store,
-            &[(b"h1".to_vec(), member), (b"h2".to_vec(), member), (b"keep".to_vec(), keep)],
+            &[
+                (b"h1".to_vec(), member),
+                (b"h2".to_vec(), member),
+                (b"keep".to_vec(), keep),
+            ],
         );
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base.clone()), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base.clone()),
+            delta,
+        };
         assert_eq!(
             snapshot.base.get(b"/h1".as_slice()).map(|e| e.attrs),
             snapshot.base.get(b"/h2".as_slice()).map(|e| e.attrs),
             "hardlink members share the inode's attrs block"
         );
-        let sparse = assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "hardlink");
-        assert_eq!(sparse.before, BTreeMap::from([(b"/h1".to_vec(), rewritten)]));
+        let sparse =
+            assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "hardlink");
+        assert_eq!(
+            sparse.before,
+            BTreeMap::from([(b"/h1".to_vec(), rewritten)])
+        );
         assert_eq!(sparse.after, BTreeMap::from([(b"/h1".to_vec(), member)]));
     }
 
@@ -2650,13 +2726,24 @@ mod sparse_delta_live_tests {
             (b"/nd/sub/x".to_vec(), x),
             (b"/od".to_vec(), tomb()),
         ]);
-        let base_root = write_tree(&store, &[(b"od".to_vec(), dir(hs)), (b"stay".to_vec(), stay)]);
+        let base_root = write_tree(
+            &store,
+            &[(b"od".to_vec(), dir(hs)), (b"stay".to_vec(), stay)],
+        );
         let n1 = blob(b"n1", 0o644);
         let h_n2 = write_tree(&store, &[(b"n1".to_vec(), n1)]);
-        let target_root = write_tree(&store, &[(b"n2".to_vec(), dir(h_n2)), (b"stay".to_vec(), stay)]);
+        let target_root = write_tree(
+            &store,
+            &[(b"n2".to_vec(), dir(h_n2)), (b"stay".to_vec(), stay)],
+        );
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base.clone()), delta };
-        let sparse = assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "dirs");
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base.clone()),
+            delta,
+        };
+        let sparse =
+            assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "dirs");
         assert_eq!(
             sparse.before,
             BTreeMap::from([
@@ -2684,7 +2771,8 @@ mod sparse_delta_live_tests {
         ingest_fixture(&fixture);
         let (wt, _root0) = production_tree(&store, &fixture);
         wt.remove(b"/d1/f2");
-        let root_t = serialize_working_tree_v2(&wt, &store, &mut Vec::new(), None).expect("recommit");
+        let root_t =
+            serialize_working_tree_v2(&wt, &store, &mut Vec::new(), None).expect("recommit");
         rebuild_working_tree(&root_t, &store, &wt).expect("rebuild");
         let (_, base, _) = wt.merkle_snapshot().expect("snapshot");
         assert_eq!(
@@ -2695,16 +2783,27 @@ mod sparse_delta_live_tests {
         let b2 = blob(b"b2", 0o644);
         wt.upsert(b"/b2", b2);
         let (base_root, base, delta) = wt.merkle_snapshot().expect("snapshot");
-        let snapshot = LiveTreeSnapshot { base_root, base, delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base,
+            delta,
+        };
 
         let wt2 = WorkingTree::new();
         rebuild_working_tree(&root_t, &store, &wt2).expect("rebuild target side");
         let b1 = blob(b"b1", 0o644);
         wt2.upsert(b"/b1", b1);
-        let target_root = serialize_working_tree_v2(&wt2, &store, &mut Vec::new(), None).expect("commit target");
+        let target_root =
+            serialize_working_tree_v2(&wt2, &store, &mut Vec::new(), None).expect("commit target");
 
         let before_full = overlay_map(&wt);
-        let sparse = assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "tombstone base");
+        let sparse = assert_sparse_equals_legacy(
+            &store,
+            &snapshot,
+            &target_root,
+            &before_full,
+            "tombstone base",
+        );
         assert_eq!(sparse.before, BTreeMap::from([(b"/b2".to_vec(), b2)]));
         assert_eq!(sparse.after, BTreeMap::from([(b"/b1".to_vec(), b1)]));
     }
@@ -2737,13 +2836,23 @@ mod sparse_delta_live_tests {
         serialize_working_tree_v2(&wt, &store, &mut Vec::new(), None).expect("commit r2");
 
         let (base_root, base, delta) = wt.merkle_snapshot().expect("snapshot");
-        for k in [b"/a1".as_slice(), b"/d1/f2", b"/nd", b"/nd/deep", b"/d2/keep"] {
+        for k in [
+            b"/a1".as_slice(),
+            b"/d1/f2",
+            b"/nd",
+            b"/nd/deep",
+            b"/d2/keep",
+        ] {
             assert!(
                 delta.keys().any(|k2| k2 == k),
                 "unfolded delta must still carry {k:?} across both commit batches"
             );
         }
-        let snapshot = LiveTreeSnapshot { base_root, base, delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base,
+            delta,
+        };
 
         let wt2 = WorkingTree::new();
         rebuild_working_tree(&base_root, &store, &wt2).expect("rebuild target side");
@@ -2754,7 +2863,13 @@ mod sparse_delta_live_tests {
             serialize_working_tree_v2(&wt2, &store, &mut Vec::new(), None).expect("commit target");
 
         let before_full = overlay_map(&wt);
-        assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "unfolded commits");
+        assert_sparse_equals_legacy(
+            &store,
+            &snapshot,
+            &target_root,
+            &before_full,
+            "unfolded commits",
+        );
     }
 
     /// A whole subtree deleted in the delta (tombstoned root: the hidden
@@ -2796,15 +2911,29 @@ mod sparse_delta_live_tests {
             (b"/keep".to_vec(), keep),
         ]);
         let delta = BTreeMap::from([(b"/big".to_vec(), tomb())]);
-        let base_root = write_tree(&store, &[(b"big".to_vec(), dir(h_big)), (b"keep".to_vec(), keep)]);
+        let base_root = write_tree(
+            &store,
+            &[(b"big".to_vec(), dir(h_big)), (b"keep".to_vec(), keep)],
+        );
         let a = blob(b"a", 0o644);
         let b = blob(b"b", 0o644);
         let c = blob(b"c", 0o644);
-        let h_fresh = write_tree(&store, &[(b"a".to_vec(), a), (b"b".to_vec(), b), (b"c".to_vec(), c)]);
-        let target_root = write_tree(&store, &[(b"fresh".to_vec(), dir(h_fresh)), (b"keep".to_vec(), keep)]);
+        let h_fresh = write_tree(
+            &store,
+            &[(b"a".to_vec(), a), (b"b".to_vec(), b), (b"c".to_vec(), c)],
+        );
+        let target_root = write_tree(
+            &store,
+            &[(b"fresh".to_vec(), dir(h_fresh)), (b"keep".to_vec(), keep)],
+        );
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base.clone()), delta };
-        let sparse = assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "subtrees");
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base.clone()),
+            delta,
+        };
+        let sparse =
+            assert_sparse_equals_legacy(&store, &snapshot, &target_root, &before_full, "subtrees");
         assert_eq!(
             paths(&sparse.before),
             vec![
@@ -2832,14 +2961,26 @@ mod sparse_delta_live_tests {
     fn zero_blob_delta_entry_flows_through() {
         let (_d, store) = store_tmp();
         let keep = blob(b"keep", 0o644);
-        let zero = Entry { kind: EntryKind::Blob, hash: ZERO_HASH, mode: 0o644, uid: 1, gid: 2, attrs: None };
+        let zero = Entry {
+            kind: EntryKind::Blob,
+            hash: ZERO_HASH,
+            mode: 0o644,
+            uid: 1,
+            gid: 2,
+            attrs: None,
+        };
         let base = BTreeMap::from([(b"/keep".to_vec(), keep)]);
         let delta = BTreeMap::from([(b"/zb".to_vec(), zero)]);
         let base_root = write_tree(&store, &[(b"keep".to_vec(), keep)]);
         // same root but a non-empty delta: no shortcut, the walk runs
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base.clone()), delta };
-        let sparse = assert_sparse_equals_legacy(&store, &snapshot, &base_root, &before_full, "zero blob");
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base.clone()),
+            delta,
+        };
+        let sparse =
+            assert_sparse_equals_legacy(&store, &snapshot, &base_root, &before_full, "zero blob");
         assert_eq!(
             sparse.before.get(b"/zb".as_slice()).map(|e| e.hash),
             Some(ZERO_HASH),
@@ -2862,17 +3003,21 @@ mod sparse_delta_live_tests {
         let base_root = write_tree(&store, &[]);
         let target_root = write_tree(&store, &[(b"a".to_vec(), dir(h_sub))]);
         let after_full = full_target_map(&store, &target_root);
-        assert_eq!(after_full, BTreeMap::from([
-            (b"/a".to_vec(), dir(h_sub)),
-            (b"/a/g".to_vec(), g),
-        ]));
+        assert_eq!(
+            after_full,
+            BTreeMap::from([(b"/a".to_vec(), dir(h_sub)), (b"/a/g".to_vec(), g),])
+        );
 
         // identical pair: the equal entry stays out of the maps (absent
         // from both = identical, same verdict as legacy's same()), while
         // /a/g becomes an after-only create
         let delta = BTreeMap::from([(b"/a".to_vec(), dir(h_sub))]);
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base.clone()), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base.clone()),
+            delta,
+        };
         let sparse = assert_sparse_equals_legacy(
             &store,
             &snapshot,
@@ -2889,9 +3034,16 @@ mod sparse_delta_live_tests {
         );
 
         // metadata-only: the dir entries differ, the subtree still descends
-        let d700 = Entry { mode: 0o40700, ..dir(h_sub) };
+        let d700 = Entry {
+            mode: 0o40700,
+            ..dir(h_sub)
+        };
         let delta = BTreeMap::from([(b"/a".to_vec(), d700)]);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base),
+            delta,
+        };
         let before_full = BTreeMap::from([(b"/a".to_vec(), d700)]);
         let sparse = assert_sparse_equals_legacy(
             &store,
@@ -2920,7 +3072,11 @@ mod sparse_delta_live_tests {
         // equal pair: /d/f identical on both sides — pruned, but VISITED
         let delta = BTreeMap::from([(b"/d/f".to_vec(), f)]);
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base.clone()), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base.clone()),
+            delta,
+        };
         let sparse = assert_sparse_equals_legacy(
             &store,
             &snapshot,
@@ -2938,7 +3094,11 @@ mod sparse_delta_live_tests {
         // differing pair: both sides collect, ops replay the target entry
         let fx = blob(b"fx", 0o600);
         let delta = BTreeMap::from([(b"/d/f".to_vec(), fx)]);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base),
+            delta,
+        };
         let before_full = BTreeMap::from([(b"/d/f".to_vec(), fx)]);
         let sparse = assert_sparse_equals_legacy(
             &store,
@@ -2966,7 +3126,11 @@ mod sparse_delta_live_tests {
         let delta = BTreeMap::from([(b"/p/gone".to_vec(), tomb())]);
         let base_root = write_tree(&store, &[]);
         let target_root = write_tree(&store, &[(b"p".to_vec(), p)]);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base),
+            delta,
+        };
         let before_full = BTreeMap::from([(b"/p/gone".to_vec(), tomb())]);
         let sparse = assert_sparse_equals_legacy(
             &store,
@@ -2992,18 +3156,16 @@ mod sparse_delta_live_tests {
         let h_p = write_tree(&store, &[(b"gone".to_vec(), gone_old)]);
         let repl = blob(b"repl", 0o644);
         let repl2 = blob(b"repl2", 0o600);
-        let base = BTreeMap::from([
-            (b"/p".to_vec(), dir(h_p)),
-            (b"/p/gone".to_vec(), gone_old),
-        ]);
-        let delta = BTreeMap::from([
-            (b"/p".to_vec(), repl),
-            (b"/p/gone".to_vec(), tomb()),
-        ]);
+        let base = BTreeMap::from([(b"/p".to_vec(), dir(h_p)), (b"/p/gone".to_vec(), gone_old)]);
+        let delta = BTreeMap::from([(b"/p".to_vec(), repl), (b"/p/gone".to_vec(), tomb())]);
         let base_root = write_tree(&store, &[(b"p".to_vec(), dir(h_p))]);
         let target_root = write_tree(&store, &[(b"p".to_vec(), repl2)]);
         let before_full = delta_merges(&base, &delta);
-        let snapshot = LiveTreeSnapshot { base_root, base: Arc::new(base), delta };
+        let snapshot = LiveTreeSnapshot {
+            base_root,
+            base: Arc::new(base),
+            delta,
+        };
         let sparse = assert_sparse_equals_legacy(
             &store,
             &snapshot,

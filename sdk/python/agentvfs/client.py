@@ -12,8 +12,8 @@ Transport contract (mirrors the authority's fixed protocol):
   ``protocol``, and ``capability``.
 
 Method results are the authority's JSON ``result`` payloads passed through
-as dicts, with two unwraps called out in the docstrings: ``fan_in`` /
-``fan_in_status`` return ``result.report``, and the list-shaped ops
+as dicts, with these unwraps called out in the docstrings: ``fan_in`` /
+``fan_in_status`` / ``fan_in_continue`` return ``result.report``, and the list-shaped ops
 (``workspace_list``, ``remote_list``) return the list directly.
 
 Capability gating: ``ping`` caches the authority's advertised
@@ -522,6 +522,18 @@ class RepoClient:
         self.require_capability("fan-in")
         return self.call("fan-in-status", operation_id=operation_id)["report"]
 
+    def fan_in_continue(self, workspace: str, operation_id: str) -> Dict[str, Any]:
+        """Resume an operation after its conflict resolutions are recorded.
+
+        Ordinary ``fan_in`` retries only replay a terminal report. This
+        explicit operation adopts ready plans, replans stale resolutions, and
+        writes the resulting progress back to the same durable report.
+        """
+        self.require_capability("fan-in")
+        return self.call(
+            "fan-in-continue", workspace=workspace, operation_id=operation_id
+        )["report"]
+
     # ------------------------------------------------------------------
     # watch
     # ------------------------------------------------------------------
@@ -572,6 +584,10 @@ class RepoClient:
         """
         return self.call("merge-plan", workspace=workspace, source=source)
 
+    def merge_status(self, plan: str) -> Dict[str, Any]:
+        """Fetch one durable merge plan, including conflicts and resolutions."""
+        return self.call("merge-status", plan=plan)
+
     def merge_replan(self, plan: str) -> Dict[str, Any]:
         """Rebuild a stale plan against the current target head.
 
@@ -587,19 +603,35 @@ class RepoClient:
         path: Optional[str] = None,
         path_hex: Optional[str] = None,
         resolution: str = "",
+        workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Resolve one conflicted path of a durable plan.
 
         Exactly one of ``path`` (UTF-8) / ``path_hex`` (lowercase hex bytes).
-        ``resolution`` is one of ``ours|theirs|base|delete``. Returns the
-        updated PlanDto (``ready`` once every conflict is resolved).
+        ``resolution`` is one of ``ours|theirs|base|delete|workspace``.
+        ``workspace`` resolution harvests the same path from that host
+        workspace and uses its live entry as custom merged content. Returns
+        the updated PlanDto (``ready`` once every conflict is resolved).
         """
+        if resolution == "workspace":
+            if not workspace:
+                raise AgentVfsError(
+                    "invalid_input",
+                    "resolution='workspace' requires a host workspace id",
+                )
+            self.require_capability("merge-resolve-entry-v1")
+        elif workspace is not None:
+            raise AgentVfsError(
+                "invalid_input",
+                "workspace is only valid with resolution='workspace'",
+            )
         return self.call(
             "merge-resolve",
             plan=plan,
             path=path,
             path_hex=path_hex,
             resolution=resolution,
+            workspace=workspace,
         )
 
     def merge_abort(self, plan: str) -> Dict[str, Any]:

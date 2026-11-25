@@ -713,6 +713,20 @@ impl Repository {
         crate::fan_in_run::run(self, request)
     }
 
+    /// Resume a stored fan-in operation by id through the same single-writer
+    /// operation lock as `fan_in`. Terminal reports (Complete/Aborted) are
+    /// returned untouched and an unknown id is NotFound. A conflicted step
+    /// publishes once its durable plan is fully resolved; a stale resolved
+    /// plan is replanned against the current head while keeping compatible
+    /// resolutions.
+    pub fn fan_in_continue(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
+        let _operation = self
+            .fan_in_operations
+            .lock()
+            .expect("fan-in operation mutex poisoned");
+        crate::fan_in_run::continue_run(self, operation_id)
+    }
+
     pub fn fan_in_status(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
         let _control = self.lock();
         Ok(self

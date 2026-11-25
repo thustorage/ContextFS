@@ -206,6 +206,12 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "fan-in-continue",
+        values: &["workspace", "operation-id"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "fan-in-list",
         values: &[],
         multi: &[],
@@ -248,6 +254,12 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "merge-status",
+        values: &["plan"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "merge-replan",
         values: &["plan"],
         multi: &[],
@@ -255,7 +267,7 @@ const OPS: &[Spec] = &[
     },
     Spec {
         op: "merge-resolve",
-        values: &["plan", "path", "path-hex", "resolution"],
+        values: &["plan", "path", "path-hex", "resolution", "workspace"],
         multi: &[],
         switches: &[],
     },
@@ -539,6 +551,10 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             );
             insert_provenance(map, &mut request)?;
         }
+        "fan-in-continue" => {
+            require(map, spec, "workspace", "workspace", &mut request)?;
+            require(map, spec, "operation-id", "operation_id", &mut request)?;
+        }
         "fan-in-status" | "fan-in-abort" | "fan-in-forget" => {
             require(map, spec, "operation-id", "operation_id", &mut request)?;
         }
@@ -559,7 +575,7 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             require(map, spec, "workspace", "workspace", &mut request)?;
             require(map, spec, "source", "source", &mut request)?;
         }
-        "merge-replan" => {
+        "merge-status" | "merge-replan" => {
             require(map, spec, "plan", "plan", &mut request)?;
         }
         "merge-resolve" => {
@@ -572,8 +588,25 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
                     "op 'merge-resolve' requires exactly one of --path or --path-hex",
                 ));
             }
+            // --workspace pairs only with --resolution workspace.
+            let wants_workspace = map
+                .values
+                .get("resolution")
+                .is_some_and(|r| r == "workspace");
+            let has_workspace = map.values.contains_key("workspace");
+            if wants_workspace && !has_workspace {
+                return Err(String::from(
+                    "op 'merge-resolve' --resolution workspace requires --workspace",
+                ));
+            }
+            if has_workspace && !wants_workspace {
+                return Err(String::from(
+                    "op 'merge-resolve' --workspace requires --resolution workspace",
+                ));
+            }
             optional(map, "path", "path", &mut request);
             optional(map, "path-hex", "path_hex", &mut request);
+            optional(map, "workspace", "workspace", &mut request);
         }
         "merge-abort" => {
             require(map, spec, "plan", "plan", &mut request)?;

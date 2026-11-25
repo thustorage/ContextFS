@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # gate34: existing Pi harness on the agentvfs-repo authority, with legacy
-# fallback preserved. Real sidecar + real extension modules, no LLM required.
+# fallback preserved. Real sidecar + extension modules, plus an optional
+# vendored AgentSession/faux-provider cell. No external LLM is required.
 
 set -u -o pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,8 +42,8 @@ run_cell pi_repo_backend env \
   npm test --prefix extensions/pi
 
 say "SCOPE: Pi /tree rewind + undo, nonempty-directory bootstrap, watch,"
-say "SCOPE: fan-in, and kill -9/restart. No LLM, network, live merge-back,"
-say "SCOPE: or performance/scale claim."
+say "SCOPE: fan-in/continue, custom resolution, and kill -9/restart. Faux-provider"
+say "SCOPE: AgentSessions only; no external LLM, network, live merge-back, or scale claim."
 
 if (( fail > 0 )); then
   say "GATE34_FAIL ($fail checks)"

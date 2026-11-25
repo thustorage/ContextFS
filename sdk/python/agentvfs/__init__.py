@@ -20,12 +20,16 @@ from .client import (
     RepoClient,
     Turn,
 )
+from .coordinator import ConflictTask, IntegrationCoordinator, Member
 
 __all__ = [
     "AgentVfsError",
     "CapabilityMissing",
+    "ConflictTask",
     "DEFAULT_TIMEOUT",
+    "IntegrationCoordinator",
     "MAX_WATCH_TIMEOUT_MS",
+    "Member",
     "ProtocolError",
     "RepoClient",
     "Turn",

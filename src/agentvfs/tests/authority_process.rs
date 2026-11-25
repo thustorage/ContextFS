@@ -428,6 +428,26 @@ impl Authority {
         ])
     }
 
+    /// `merge-resolve --plan H --path P --resolution workspace --workspace W`.
+    fn merge_resolve_workspace(
+        &self,
+        plan: &str,
+        path: &str,
+        workspace: &str,
+    ) -> serde_json::Value {
+        self.ok(&[
+            "merge-resolve",
+            "--plan",
+            plan,
+            "--path",
+            path,
+            "--resolution",
+            "workspace",
+            "--workspace",
+            workspace,
+        ])
+    }
+
     fn merge_abort(&self, plan: &str) -> bool {
         let result = self.ok(&["merge-abort", "--plan", plan]);
         result["aborted"].as_bool().expect("aborted flag")
@@ -1036,6 +1056,123 @@ fn conflicted_replan_preserves_compatible_resolutions_across_restart_and_gc() {
     assert_eq!(read_host_file(&verify, "/reuse.txt"), "source-reuse");
     assert_eq!(read_host_file(&verify, "/changed.txt"), "source-changed");
     assert_eq!(read_host_file(&verify, "/concurrent.txt"), "concurrent");
+    authority.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 3b. workspace resolution: a custom-entry plan rides checkpoint + GC +
+// kill -9 + restart, and the resolution harvest keeps GC's dirty gate intact
+// ---------------------------------------------------------------------------
+
+#[test]
+fn workspace_resolution_custom_plan_survives_restart_and_gc() {
+    let mut authority = Authority::launch("wsr");
+    seed_branch(
+        &mut authority,
+        "main",
+        "main",
+        "/shared.txt",
+        "base-content",
+    );
+
+    let dir_a = fork_branch(&mut authority, "main", "ws-a", "agents/a/wsr");
+    let dir_b = fork_branch(&mut authority, "main", "ws-b", "agents/b/wsr");
+    write_host_file(&dir_a, "/shared.txt", "a-side-edit");
+    let head_a = authority.commit("ws-a", "agent-a", "task-a");
+    write_host_file(&dir_b, "/shared.txt", "b-side-edit");
+    let head_b = authority.commit("ws-b", "agent-b", "task-b");
+
+    let plan = authority.merge_plan("ws-a", "agents/b/wsr");
+    let plan_id = plan["id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan["status"], "open");
+    assert_eq!(
+        delta_paths(&plan["conflicts"]),
+        vec!["/shared.txt".to_string()]
+    );
+
+    // CLI pairing validation is client-side: neither malformed request
+    // reaches the authority, and both are usage errors.
+    let missing = authority.err(&[
+        "merge-resolve",
+        "--plan",
+        &plan_id,
+        "--path",
+        "/shared.txt",
+        "--resolution",
+        "workspace",
+    ]);
+    assert_eq!(err_kind(&missing), "invalid_input");
+    let paired = authority.err(&[
+        "merge-resolve",
+        "--plan",
+        &plan_id,
+        "--path",
+        "/shared.txt",
+        "--resolution",
+        "theirs",
+        "--workspace",
+        "ws-a",
+    ]);
+    assert_eq!(err_kind(&paired), "invalid_input");
+
+    // the resolver workspace holds a THIRD content — neither committed side.
+    // The workspace resolution harvests it into a custom entry and the plan
+    // turns ready.
+    write_host_file(&dir_a, "/shared.txt", "workspace-third-content");
+    let resolved = authority.merge_resolve_workspace(&plan_id, "/shared.txt", "ws-a");
+    assert_eq!(resolved["status"], "ready");
+    assert_eq!(resolved["conflicts"][0]["resolution"], "custom");
+
+    // the harvest left ws-a dirty: the dirty-workspace GC gate is intact
+    authority.checkpoint();
+    let refused = authority
+        .gc()
+        .expect_err("gc refuses the harvested workspace");
+    assert_eq!(err_kind(&refused), "invalid_input");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("uncommitted delta"),
+        "gc refusal names the uncommitted delta: {refused}"
+    );
+
+    // discarding ws-a's delta (the third content now lives only in the plan)
+    // lets GC compact — the plan body must keep the custom entry's objects
+    authority.ok(&["refresh", "--workspace", "ws-a"]);
+    assert_eq!(read_host_file(&dir_a, "/shared.txt"), "a-side-edit");
+    authority.checkpoint();
+    authority.gc().expect("gc retains the plan's custom entry");
+
+    // crash point: kill -9 with the resolved custom plan durable
+    authority.kill9("custom plan crash");
+    authority.restart_same_store("wsr");
+
+    // a fresh process still sees the custom resolution on the durable plan
+    let replanned = authority.merge_replan(&plan_id);
+    assert_eq!(
+        replanned["id"], plan["id"],
+        "unchanged head replans to the same durable plan"
+    );
+    assert_eq!(replanned["conflicts"][0]["resolution"], "custom");
+
+    // and publishes it: the materialized content is the third content the
+    // directory itself has since discarded — proof the custom entry's blobs
+    // survived checkpoint, GC, and the crash
+    let merge = authority
+        .merge_commit(&plan_id)
+        .expect("custom plan publishes after restart");
+    let mut parents = parents_of(&authority, &merge);
+    parents.sort();
+    let mut expected = vec![head_a, head_b];
+    expected.sort();
+    assert_eq!(parents, expected, "custom merge keeps two-parent ancestry");
+    let dir_verify = materialize_for_verify(&mut authority, "verify-wsr", "agents/a/wsr", &merge);
+    assert_eq!(
+        read_host_file(&dir_verify, "/shared.txt"),
+        "workspace-third-content"
+    );
+
     authority.shutdown();
 }
 

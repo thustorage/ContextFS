@@ -136,6 +136,15 @@ For direct AgentVFS operations:
 `/rewind` remains available as an alias for direct filesystem rewind when you do
 not want to navigate the Pi conversation tree.
 
+For resumable multi-agent integration, the Python SDK's
+`IntegrationCoordinator` adds watch resync, custom conflict assignment, and
+`fan-in-continue`. A resolver writes new content in a separate host workspace;
+`merge-resolve --resolution workspace --workspace <slot>` publishes that
+content as one merge commit rather than selecting a side. A stale host target
+must be detached or explicitly refreshed before continue; an API-only
+integration slot can carry the operation while the host directory remains
+stale until its explicit refresh.
+
 ### Manual checkpoint / rollback
 
 The extension handles checkpoints automatically, but you can also drive the daemon directly:
@@ -163,7 +172,7 @@ nothing.
 │  Pi agent   │ ─────────────────► │ pi-agentvfs-     │
 │  (extension)│                    │ rewind           │
 └─────────────┘                    └────────┬─────────┘
-       ▲                                    │ commit/reset/watch/fan-in
+       ▲                                    │ commit/reset/watch/fan-in/continue
        │ select & restore                   │ via Unix socket
        └────────────────────────────────────┘
                               ┌─────────────┴─────────────┐
@@ -178,7 +187,7 @@ nothing.
 |------|---------|
 | `src/index.ts` | Extension entry point — event listeners |
 | `src/core.ts` | `agentvfs-ctl` wrapper, socket discovery |
-| `src/repo_backend.ts` | `agentvfs-repo` client, workspace bootstrap, commit/reset/watch/fan-in |
+| `src/repo_backend.ts` | `agentvfs-repo` client, workspace bootstrap, commit/reset/watch/fan-in/continue/custom resolve |
 | `src/state.ts` | Shared mutable state |
 | `src/commands.ts` | `/rewind`, `/agentvfs`, and fork/tree workspace alignment handlers |
 | `src/ui.ts` | Footer status updates |

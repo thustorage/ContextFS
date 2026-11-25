@@ -33,6 +33,7 @@ FULL_CAPABILITIES = [
     "artifact-fetch-v1",
     "remote-push-v1",
     "merge-replan-v1",
+    "merge-resolve-entry-v1",
     "edit-ops-v1",
 ]
 
@@ -83,6 +84,11 @@ class PingCapabilityTest(ClientTestCase):
         with self.assertRaises(CapabilityMissing) as caught:
             self.client.merge_replan(HEX_A)
         self.assertEqual(caught.exception.capability, "merge-replan-v1")
+        with self.assertRaises(CapabilityMissing) as caught:
+            self.client.merge_resolve(
+                HEX_A, path="/p", resolution="workspace", workspace="resolve"
+            )
+        self.assertEqual(caught.exception.capability, "merge-resolve-entry-v1")
         with self.assertRaises(CapabilityMissing) as caught:
             self.client.commit("ws", edit_ops=[{"path_hex": "2f66"}])
         self.assertEqual(caught.exception.capability, "edit-ops-v1")
@@ -177,6 +183,12 @@ class WireShapeTest(ClientTestCase):
             json.loads(self.last_line()),
             {"op": "fan-in-status", "operation_id": "op-1"},
         )
+        self.authority.result_for("fan-in-continue", {"report": report})
+        self.assertEqual(self.client.fan_in_continue("ws", "op-1"), report)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {"op": "fan-in-continue", "workspace": "ws", "operation_id": "op-1"},
+        )
 
     def test_merge_replan_wire_shape(self):
         self.authority.result_for("merge-replan", {"id": HEX_B, "status": "ready"})
@@ -184,6 +196,39 @@ class WireShapeTest(ClientTestCase):
         self.assertEqual(result["id"], HEX_B)
         self.assertEqual(
             json.loads(self.last_line()), {"op": "merge-replan", "plan": HEX_A}
+        )
+
+    def test_workspace_merge_resolution_wire_shape(self):
+        self.authority.result_for("merge-resolve", {"id": HEX_A, "status": "ready"})
+        result = self.client.merge_resolve(
+            HEX_A,
+            path="/shared.txt",
+            resolution="workspace",
+            workspace="resolve-b",
+        )
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "merge-resolve",
+                "plan": HEX_A,
+                "path": "/shared.txt",
+                "resolution": "workspace",
+                "workspace": "resolve-b",
+            },
+        )
+
+    def test_workspace_merge_resolution_rejects_invalid_combinations(self):
+        for kwargs in (
+            {"path": "/p", "resolution": "workspace"},
+            {"path": "/p", "resolution": "ours", "workspace": "resolve"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(AgentVfsError) as caught:
+                self.client.merge_resolve(HEX_A, **kwargs)
+            self.assertEqual(caught.exception.kind, "invalid_input")
+        self.assertEqual(
+            [request["op"] for request in self.authority.requests],
+            ["ping"],
         )
 
     def test_oversized_request_fails_locally(self):

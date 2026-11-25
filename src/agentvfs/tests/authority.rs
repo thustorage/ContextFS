@@ -14,9 +14,11 @@ use std::thread;
 use std::time::Duration;
 
 use agentvfs::authority::{Authority, MAX_REQUEST_BYTES, PROTOCOL_VERSION};
-use agentvfs::hash::hash_to_hex;
+use agentvfs::hash::{hash_to_hex, hex_to_hash_strict};
+use agentvfs::merge_state::{MergePlanStatus, MergeResolution};
 use agentvfs::object_store::ObjectStore;
 use agentvfs::repository::{CommitProvenance, Repository};
+use agentvfs::working_tree::WorkingTree;
 use agentvfs::workspace::Deployment;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -110,6 +112,7 @@ fn ping_and_shutdown_set_the_flag() {
         "remote-push-v1",
         "merge-replan-v1",
         "edit-ops-v1",
+        "merge-resolve-entry-v1",
     ] {
         assert!(pong["capabilities"]
             .as_array()
@@ -555,6 +558,301 @@ fn merge_plan_rejects_self_and_unknown_sources() {
         &authority,
         json!({"op": "merge-resolve", "plan": &"0".repeat(64), "path": "/p", "resolution": "both"}),
         "invalid_input",
+    );
+}
+
+/// P145: `resolution: "workspace"` harvests a host slot and turns the
+/// conflict path's live directory state into a custom `MergeResolution::Entry`.
+/// Files carry the unharvested third content; directories are re-serialized
+/// from the live descendants (the overlay's tree hash must not be trusted —
+/// it is stale after an in-place file edit and ZERO after metadata changes).
+/// A missing path refuses without touching the plan, an advanced head refuses
+/// publication, and identical-input replans migrate the custom entries.
+#[test]
+fn workspace_resolution_materializes_custom_entries_from_host_directory() {
+    let (tmp, authority) = open_authority();
+    let dir1 = tmp.path().join("dir1");
+    let dir2 = tmp.path().join("dir2");
+    host(&authority, "w1", "main", &dir1);
+    write_file(&dir1, "hello.txt", "hi");
+    let c1 = provenanced_commit(&authority, "w1")["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    ok(
+        &authority,
+        json!({
+            "op": "workspace-create",
+            "workspace": "w2",
+            "branch": "feat",
+            "from": c1,
+            "root": dir2.to_string_lossy(),
+        }),
+    );
+    // theirs: plain files where ours has directories
+    write_file(&dir2, "q1", "theirs-q1");
+    write_file(&dir2, "q2", "theirs-q2");
+    write_file(&dir2, "q3", "theirs-q3");
+    write_file(&dir2, "shared.txt", "theirs-shared");
+    let _c2 = provenanced_commit(&authority, "w2");
+
+    // ours: file/dir swaps at q1/q2/q3 (q2 carries a descendant destined to
+    // disappear from the custom subtree; q3 is emptied before resolution)
+    std::fs::create_dir_all(dir1.join("q1")).unwrap();
+    write_file(&dir1, "q1/x", "ours-q1");
+    std::fs::create_dir_all(dir1.join("q2")).unwrap();
+    write_file(&dir1, "q2/y", "ours-q2");
+    write_file(&dir1, "q2/stale.txt", "doomed");
+    std::fs::create_dir_all(dir1.join("q3")).unwrap();
+    write_file(&dir1, "q3/z", "ours-q3");
+    write_file(&dir1, "shared.txt", "ours-shared");
+    let _c3 = provenanced_commit(&authority, "w1");
+
+    let plan = ok(
+        &authority,
+        json!({"op": "merge-plan", "workspace": "w1", "source": "feat"}),
+    );
+    assert_eq!(plan["status"], json!("open"));
+    let conflicts = plan["conflicts"].as_array().unwrap();
+    let paths: Vec<&str> = conflicts
+        .iter()
+        .map(|conflict| conflict["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["/q1", "/q2", "/q3", "/shared.txt"]);
+    assert_eq!(conflicts[0]["kind"], json!("structural"));
+    assert_eq!(conflicts[1]["kind"], json!("structural"));
+    assert_eq!(conflicts[2]["kind"], json!("structural"));
+    assert_eq!(conflicts[3]["kind"], json!("add_add"));
+    let plan_id = plan["id"].as_str().unwrap().to_string();
+    let plan_hash = hex_to_hash_strict(&plan_id).unwrap();
+
+    // --workspace pairs only with resolution "workspace" (both directions)
+    let message = expect_error(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/q1", "resolution": "workspace"}),
+        "invalid_input",
+    );
+    assert!(message.contains("--workspace"), "message: {message}");
+    let message = expect_error(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/q1", "resolution": "theirs", "workspace": "w1"}),
+        "invalid_input",
+    );
+    assert!(message.contains("combined"), "message: {message}");
+
+    // API-only slots cannot back a workspace resolution
+    ok(
+        &authority,
+        json!({"op": "workspace-create", "workspace": "api", "branch": "api-only"}),
+    );
+    let message = expect_error(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/q1", "resolution": "workspace", "workspace": "api"}),
+        "invalid_input",
+    );
+    assert!(message.contains("host directory"), "message: {message}");
+
+    // a path the directory no longer has: not_found with the delete hint,
+    // and the durable plan is not modified
+    std::fs::remove_file(dir1.join("shared.txt")).unwrap();
+    let message = expect_error(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/shared.txt", "resolution": "workspace", "workspace": "w1"}),
+        "not_found",
+    );
+    assert!(message.contains("delete"), "message: {message}");
+    let stored = authority.repository().merge_status(&plan_hash).unwrap();
+    assert_eq!(stored.id, plan_hash);
+    assert_eq!(stored.status, MergePlanStatus::Open);
+    assert!(stored
+        .conflicts
+        .iter()
+        .all(|conflict| conflict.resolution.is_none()));
+
+    // the file resolution harvests the unharvested THIRD content — neither
+    // ours' nor theirs' committed blob
+    write_file(&dir1, "shared.txt", "workspace-shared");
+    let resolved = ok(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/shared.txt", "resolution": "workspace", "workspace": "w1"}),
+    );
+    assert_eq!(resolved["conflicts"][3]["resolution"], json!("custom"));
+    assert_eq!(
+        resolved["status"],
+        json!("open"),
+        "q1/q2/q3 still unresolved"
+    );
+    let stored = authority.repository().merge_status(&plan_hash).unwrap();
+    let MergeResolution::Entry(file_entry) =
+        stored.conflicts[3].resolution.as_ref().expect("resolved")
+    else {
+        panic!("file resolution must be a custom entry");
+    };
+    assert_eq!(file_entry.kind, agentvfs::working_tree::EntryKind::Blob);
+    assert_eq!(
+        authority
+            .repository()
+            .store()
+            .read_blob(&file_entry.hash)
+            .unwrap(),
+        b"workspace-shared"
+    );
+
+    // dir mtime/hash trap (stale face): q1's own metadata is untouched, only
+    // the file below it changed in place, so the overlay still carries q1's
+    // committed subtree hash. The resolver must re-serialize anyway.
+    write_file(&dir1, "q1/x", "workspace-q1");
+    let resolved = ok(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/q1", "resolution": "workspace", "workspace": "w1"}),
+    );
+    assert_eq!(resolved["conflicts"][0]["resolution"], json!("custom"));
+    assert_eq!(resolved["status"], json!("open"));
+
+    // dir mtime/hash trap (ZERO face) plus descendant disappearance: removing
+    // stale.txt changes q2's metadata, and the old descendant must not leak
+    // into the custom subtree even though ours' commit still has it.
+    std::fs::remove_file(dir1.join("q2/stale.txt")).unwrap();
+    write_file(&dir1, "q2/y", "workspace-q2");
+    let resolved = ok(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path_hex": "2f7132", "resolution": "workspace", "workspace": "w1"}),
+    );
+    assert_eq!(resolved["conflicts"][1]["resolution"], json!("custom"));
+    assert_eq!(resolved["status"], json!("open"));
+
+    // empty directory support: q3 is emptied in the workspace (the harvest
+    // leaves a ZERO-hash Tree), and the custom entry must serialize to the
+    // explicit empty root tree, not to ours' committed {z}
+    std::fs::remove_file(dir1.join("q3/z")).unwrap();
+    let resolved = ok(
+        &authority,
+        json!({"op": "merge-resolve", "plan": plan_id, "path": "/q3", "resolution": "workspace", "workspace": "w1"}),
+    );
+    assert_eq!(resolved["conflicts"][2]["resolution"], json!("custom"));
+    assert_eq!(resolved["status"], json!("ready"), "all conflicts resolved");
+
+    // the custom tree entries carry exactly the live workspace subtrees:
+    // one child each, and q2's old descendant is gone
+    let stored = authority.repository().merge_status(&plan_hash).unwrap();
+    let custom_subtree = |conflict: &agentvfs::merge::MergeConflict, name: &str, content: &str| {
+        let MergeResolution::Entry(entry) = conflict.resolution.as_ref().expect("resolved") else {
+            panic!("tree resolution must be a custom entry");
+        };
+        assert_eq!(entry.kind, agentvfs::working_tree::EntryKind::Tree);
+        let subtree = WorkingTree::new();
+        agentvfs::tree_serialize::rebuild_working_tree(
+            &entry.hash,
+            authority.repository().store(),
+            &subtree,
+        )
+        .expect("custom tree rebuilds");
+        let child = subtree
+            .lookup(format!("/{name}").as_bytes())
+            .unwrap_or_else(|| panic!("custom subtree must carry /{name}"));
+        assert_eq!(
+            authority
+                .repository()
+                .store()
+                .read_blob(&child.hash)
+                .unwrap(),
+            content.as_bytes()
+        );
+        let mut descendants: Vec<Vec<u8>> = Vec::new();
+        subtree.for_each(&mut |path, _| descendants.push(path.to_vec()));
+        assert_eq!(
+            descendants,
+            vec![format!("/{name}").into_bytes()],
+            "the custom subtree is exactly the live workspace state"
+        );
+    };
+    custom_subtree(&stored.conflicts[0], "x", "workspace-q1");
+    custom_subtree(&stored.conflicts[1], "y", "workspace-q2");
+    {
+        let MergeResolution::Entry(entry) =
+            stored.conflicts[2].resolution.as_ref().expect("resolved")
+        else {
+            panic!("q3 resolution must be a custom entry");
+        };
+        assert_eq!(entry.kind, agentvfs::working_tree::EntryKind::Tree);
+        let subtree = WorkingTree::new();
+        agentvfs::tree_serialize::rebuild_working_tree(
+            &entry.hash,
+            authority.repository().store(),
+            &subtree,
+        )
+        .expect("custom tree rebuilds");
+        let mut descendants: Vec<Vec<u8>> = Vec::new();
+        subtree.for_each(&mut |path, _| descendants.push(path.to_vec()));
+        assert_eq!(
+            descendants,
+            Vec::<Vec<u8>>::new(),
+            "the emptied directory resolves to an empty custom subtree"
+        );
+        assert_ne!(
+            entry.hash,
+            agentvfs::hash::ZERO_HASH,
+            "empty tree is explicit"
+        );
+    }
+
+    // advancing main makes the fully-resolved plan stale: publication refuses.
+    // The advance goes through a second host slot on main (an empty-delta
+    // commit is a no-op that returns the current head), adding an
+    // out-of-conflict file so ours' tree moves without touching q1/q2.
+    let dir3 = tmp.path().join("dir3");
+    host(&authority, "w3", "main", &dir3);
+    write_file(&dir3, "main-extra.txt", "advanced");
+    let advanced = provenanced_commit(&authority, "w3");
+    let advanced_id = advanced["commit"].as_str().unwrap().to_string();
+    let stale = call(&authority, json!({"op": "merge-commit", "plan": plan_id}));
+    assert_eq!(stale["ok"], json!(false));
+    assert_eq!(stale["error"]["kind"], json!("would_block"));
+
+    // replanning against the advanced head: the conflict inputs are unchanged
+    // (same tree content), so the custom entries migrate and the plan is
+    // ready again; publication then lands the workspace content
+    let replanned = ok(&authority, json!({"op": "merge-replan", "plan": plan_id}));
+    let replanned_id = replanned["id"].as_str().unwrap().to_string();
+    assert_ne!(replanned_id, plan_id);
+    assert_eq!(replanned["status"], json!("ready"));
+    assert_eq!(replanned["ours"], json!(advanced_id));
+    assert_eq!(replanned["conflicts"][0]["resolution"], json!("custom"));
+    assert_eq!(replanned["conflicts"][1]["resolution"], json!("custom"));
+    assert_eq!(replanned["conflicts"][2]["resolution"], json!("custom"));
+    assert_eq!(replanned["conflicts"][3]["resolution"], json!("custom"));
+    ok(
+        &authority,
+        json!({"op": "merge-commit", "plan": replanned_id}),
+    );
+    ok(&authority, json!({"op": "refresh", "workspace": "w1"}));
+    assert_eq!(
+        std::fs::read_to_string(dir1.join("q1/x")).unwrap(),
+        "workspace-q1",
+        "the re-serialized directory won, not ours' stale subtree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir1.join("q2/y")).unwrap(),
+        "workspace-q2"
+    );
+    assert!(
+        !dir1.join("q2/stale.txt").exists(),
+        "the old descendant disappeared with the subtree replacement"
+    );
+    assert!(
+        dir1.join("q3").is_dir() && std::fs::read_dir(dir1.join("q3")).unwrap().count() == 0,
+        "the emptied directory materializes as an empty directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir1.join("shared.txt")).unwrap(),
+        "workspace-shared",
+        "the third content won over both sides"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir1.join("main-extra.txt")).unwrap(),
+        "advanced",
+        "the concurrent main advance merged in alongside the custom entries"
     );
 }
 
@@ -1275,6 +1573,75 @@ fn fan_in_and_remote_wire_validation() {
         json!({"op": "fan-in-forget", "operation_id": "wire-running"}),
         "would_block",
     );
+    ok(
+        &authority,
+        json!({"op": "workspace-create", "workspace": "other", "branch": "other"}),
+    );
+    expect_error(
+        &authority,
+        json!({
+            "op": "fan-in-continue",
+            "workspace": "other",
+            "operation_id": "wire-running",
+        }),
+        "invalid_input",
+    );
+    expect_error(
+        &authority,
+        json!({
+            "op": "fan-in-continue",
+            "workspace": "main",
+            "operation_id": "missing-operation",
+        }),
+        "not_found",
+    );
+    expect_error(
+        &authority,
+        json!({
+            "op": "fan-in-continue",
+            "workspace": "main",
+            "operation_id": "wire-running",
+        }),
+        "would_block",
+    );
+    ok(&authority, json!({"op": "refresh", "workspace": "main"}));
+    write_file(&main_dir, "dirty.txt", "unharvested");
+    let dirty = expect_error(
+        &authority,
+        json!({
+            "op": "fan-in-continue",
+            "workspace": "main",
+            "operation_id": "wire-running",
+        }),
+        "would_block",
+    );
+    assert!(dirty.contains("clean target"), "message: {dirty}");
+    ok(
+        &authority,
+        json!({"op": "workspace-detach", "workspace": "main"}),
+    );
+    ok(
+        &authority,
+        json!({"op": "workspace-attach", "workspace": "main-api", "branch": "main"}),
+    );
+    let continued = ok(
+        &authority,
+        json!({
+            "op": "fan-in-continue",
+            "workspace": "main-api",
+            "operation_id": "wire-running",
+        }),
+    );
+    assert_eq!(continued["report"]["status"], json!("Complete"));
+    let noop = ok(
+        &authority,
+        json!({
+            "op": "fan-in-continue",
+            "workspace": "other",
+            "operation_id": "wire-running",
+        }),
+    );
+    assert_eq!(noop["report"], continued["report"]);
     let missing = ok(
         &authority,
         json!({

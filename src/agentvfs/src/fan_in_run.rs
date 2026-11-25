@@ -185,6 +185,132 @@ fn blocked(repo: &Repository, report: &mut FanInReport, index: usize) -> io::Res
     Ok(report.clone())
 }
 
+/// Outcome of resuming one conflicted step under continue semantics.
+enum ResumedConflict {
+    /// The plan's durable copy exists: drive it (the stored plan is
+    /// authoritative — resolutions land in the store, not the report).
+    Drive,
+    /// Recovery completed the step: adopt the publication, move on.
+    NextStep,
+    /// Recovery reset the step to Pending: rebuild from the pinned source.
+    Rebuild,
+}
+
+/// A conflicted step resumes from its durable plan. If the plan pointer is
+/// gone it was either published and removed elsewhere (adopt that commit via
+/// `find_publication`) or removed without publishing (reset to Pending and
+/// rebuild from the pinned source commit — a missing plan never fabricates a
+/// publication).
+fn resume_conflicted(
+    repo: &Repository,
+    report: &mut FanInReport,
+    index: usize,
+    plan: &MergePlan,
+) -> io::Result<ResumedConflict> {
+    match repo.store().read_merge_plan(&plan.id) {
+        Ok(_) => Ok(ResumedConflict::Drive),
+        Err(CasError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            let current = match target_head(repo, &report.target_branch) {
+                Ok(head) => Some(head),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(head) = current {
+                if let Some(commit) = find_publication(repo, plan, head)? {
+                    report.steps[index].status = FanInStepStatus::Integrated {
+                        commit,
+                        kind: plan.kind,
+                    };
+                    report.final_head = head;
+                    write_report(repo, report)?;
+                    return Ok(ResumedConflict::NextStep);
+                }
+            }
+            report.steps[index].status = FanInStepStatus::Pending;
+            write_report(repo, report)?;
+            Ok(ResumedConflict::Rebuild)
+        }
+        Err(error) => Err(map_cas(error)),
+    }
+}
+
+/// Replace a stale, fully resolved conflict plan via `merge_replan`, which
+/// keeps resolutions whose conflict inputs are unchanged. Report-first: the
+/// replacement is persisted in the step report before the old plan is
+/// aborted, so a crash between the two can never lose the carried
+/// resolutions — the next resume replans to the very same plan id and moves
+/// on. Returns true when the replacement still waits on resolutions (a
+/// changed conflict dropped its resolution).
+fn replan_resolved(
+    repo: &Repository,
+    report: &mut FanInReport,
+    index: usize,
+    plan: &MergePlan,
+) -> io::Result<bool> {
+    let replanned = repo.merge_replan(&plan.id)?;
+    report.steps[index].status = if replanned.unresolved() {
+        FanInStepStatus::Conflicted {
+            plan: replanned.clone(),
+        }
+    } else {
+        FanInStepStatus::Planned {
+            plan: replanned.clone(),
+        }
+    };
+    write_report(repo, report)?;
+    if replanned.id != plan.id {
+        repo.merge_abort(&plan.id)?;
+    }
+    Ok(replanned.unresolved())
+}
+
+/// Retry exhaustion for a plan that carries resolutions: the plan stays
+/// durable and the step stays Conflicted so a later continue can publish it.
+/// The plain Blocked path resets the step to Pending, which would drop them.
+fn blocked_with_plan(
+    repo: &Repository,
+    report: &mut FanInReport,
+    index: usize,
+    plan: &MergePlan,
+) -> io::Result<FanInReport> {
+    report.steps[index].status = FanInStepStatus::Conflicted { plan: plan.clone() };
+    report.status = FanInReportStatus::Blocked;
+    report.final_head = target_head(repo, &report.target_branch)?;
+    write_report(repo, report)?;
+    Ok(report.clone())
+}
+
+/// Shared transition after a stale plan or publication CAS miss during resume.
+enum ResumePlanAction {
+    Retry,
+    NextStep,
+    Return,
+}
+
+fn replan_resolved_after_miss(
+    repo: &Repository,
+    report: &mut FanInReport,
+    index: usize,
+    plan: &MergePlan,
+    attempts: &mut usize,
+) -> io::Result<ResumePlanAction> {
+    *attempts += 1;
+    if *attempts >= MAX_PLAN_ATTEMPTS {
+        blocked_with_plan(repo, report, index, plan)?;
+        return Ok(ResumePlanAction::Return);
+    }
+    if !replan_resolved(repo, report, index, plan)? {
+        return Ok(ResumePlanAction::Retry);
+    }
+    if report.conflict_policy == FanInConflictPolicy::Stop {
+        report.status = FanInReportStatus::Conflicted;
+        report.final_head = target_head(repo, &report.target_branch)?;
+        write_report(repo, report)?;
+        return Ok(ResumePlanAction::Return);
+    }
+    Ok(ResumePlanAction::NextStep)
+}
+
 fn repair_terminal_plans(repo: &Repository, report: &mut FanInReport) -> io::Result<()> {
     for index in 0..report.steps.len() {
         let FanInStepStatus::Conflicted { plan } = &report.steps[index].status else {
@@ -230,6 +356,40 @@ pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanIn
         repair_terminal_plans(repo, &mut report)?;
         return Ok(report);
     }
+    drive_steps(repo, report, false)
+}
+
+/// Resume a stored operation: Running, Blocked, Conflicted, and
+/// CompletedWithIssues reports are driven through the same step engine as the
+/// initial run; Complete and Aborted reports come back untouched and an
+/// unknown id is NotFound. Unlike a plain replay, a conflicted step re-reads
+/// its durable plan and publishes once every conflict is resolved; a stale
+/// resolved plan is replanned with `merge_replan`, which keeps resolutions
+/// whose conflict inputs are unchanged.
+pub(crate) fn continue_run(repo: &Repository, operation_id: &str) -> io::Result<FanInReport> {
+    let report = read_report(repo, operation_id)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("agentvfs: fan-in operation '{operation_id}' not found"),
+        )
+    })?;
+    if matches!(
+        report.status,
+        FanInReportStatus::Complete | FanInReportStatus::Aborted
+    ) {
+        return Ok(report);
+    }
+    drive_steps(repo, report, true)
+}
+
+/// Branch-clean gate, explicit Running, then the shared step engine. With
+/// `resume` unset (initial run and replays) conflicted steps are left as
+/// they are; with it set, continue semantics apply.
+fn drive_steps(
+    repo: &Repository,
+    mut report: FanInReport,
+    resume: bool,
+) -> io::Result<FanInReport> {
     repo.assert_branch_clean(&report.target_branch)?;
     report.status = FanInReportStatus::Running;
     write_report(repo, &report)?;
@@ -264,7 +424,15 @@ pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanIn
                     }
                 }
                 FanInStepStatus::Planned { plan } => plan,
-                FanInStepStatus::Conflicted { .. } | FanInStepStatus::Failed { .. } => break,
+                FanInStepStatus::Conflicted { .. } if !resume => break,
+                FanInStepStatus::Conflicted { plan } => {
+                    match resume_conflicted(repo, &mut report, index, &plan)? {
+                        ResumedConflict::Drive => plan,
+                        ResumedConflict::NextStep => break,
+                        ResumedConflict::Rebuild => continue,
+                    }
+                }
+                FanInStepStatus::Failed { .. } => break,
                 FanInStepStatus::Integrated { .. } => break,
             };
             let plan = match repo.store().read_merge_plan(&plan.id) {
@@ -299,6 +467,19 @@ pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanIn
             }
 
             if current != plan.ours {
+                if resume && !plan.conflicts.is_empty() {
+                    match replan_resolved_after_miss(
+                        repo,
+                        &mut report,
+                        index,
+                        &plan,
+                        &mut attempts,
+                    )? {
+                        ResumePlanAction::Retry => continue,
+                        ResumePlanAction::NextStep => break,
+                        ResumePlanAction::Return => return Ok(report),
+                    }
+                }
                 repo.merge_abort(&plan.id)?;
                 attempts += 1;
                 if attempts >= MAX_PLAN_ATTEMPTS {
@@ -316,6 +497,19 @@ pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanIn
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if resume && !plan.conflicts.is_empty() {
+                        match replan_resolved_after_miss(
+                            repo,
+                            &mut report,
+                            index,
+                            &plan,
+                            &mut attempts,
+                        )? {
+                            ResumePlanAction::Retry => continue,
+                            ResumePlanAction::NextStep => break,
+                            ResumePlanAction::Return => return Ok(report),
+                        }
+                    }
                     repo.merge_abort(&plan.id)?;
                     attempts += 1;
                     if attempts >= MAX_PLAN_ATTEMPTS {

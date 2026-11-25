@@ -30,8 +30,13 @@
 //! every DTO that can face a non-UTF-8 path reports it losslessly as
 //! `path_hex` alongside a `String::from_utf8_lossy` `path` rendering. Merge
 //! resolutions exposed over the wire are the named policies
-//! (`ours|theirs|base|delete`); raw `MergeResolution::Entry` closures stay a
-//! library-level capability.
+//! (`ours|theirs|base|delete`) plus `workspace`: with `workspace` naming an
+//! attached host directory, the authority harvests that slot and
+//! materializes a custom `MergeResolution::Entry` from the conflict path's
+//! live state (capability `merge-resolve-entry-v1`; directories are
+//! re-serialized because the overlay's tree hash may be stale or ZERO).
+//! Other raw `MergeResolution::Entry` closures stay a library-level
+//! capability.
 //!
 //! # Watch
 //!
@@ -70,7 +75,7 @@ use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
 use crate::object_store::ObjectStore;
 use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
 use crate::tree_delta::DeltaOp;
-use crate::working_tree::{Entry, EntryKind};
+use crate::working_tree::{Entry, EntryKind, WorkingTree};
 use crate::workspace::{Deployment, Workspace, WorkspaceStatus};
 
 /// Wire protocol version (bumped on incompatible request/result changes).
@@ -519,6 +524,10 @@ pub enum Request {
     FanInStatus {
         operation_id: String,
     },
+    FanInContinue {
+        workspace: String,
+        operation_id: String,
+    },
     FanInList,
     FanInAbort {
         operation_id: String,
@@ -541,6 +550,9 @@ pub enum Request {
         workspace: String,
         source: String,
     },
+    MergeStatus {
+        plan: String,
+    },
     MergeReplan {
         plan: String,
     },
@@ -552,6 +564,11 @@ pub enum Request {
         /// UTF-8 JSON surface cannot spell. Exactly one of `path` / `path_hex`.
         path_hex: Option<String>,
         resolution: String,
+        /// Host workspace slot for `resolution: "workspace"`: the slot is
+        /// harvested and the conflict path's live entry becomes a custom
+        /// `MergeResolution::Entry`. Required by — and only valid with — the
+        /// `workspace` resolution.
+        workspace: Option<String>,
     },
     MergeAbort {
         plan: String,
@@ -597,14 +614,22 @@ fn parse_hash_field(field: &str, value: &str) -> io::Result<Hash> {
         .ok_or_else(|| invalid(format!("{field} '{value}' is not a 64-hex-digit hash")))
 }
 
-fn parse_resolution(value: &str) -> io::Result<MergeResolution> {
+/// The wire form of a merge resolution: the four named policies, or the
+/// workspace-backed custom entry (`"workspace"` + a `workspace` slot).
+enum WireResolution {
+    Named(MergeResolution),
+    Workspace,
+}
+
+fn parse_resolution(value: &str) -> io::Result<WireResolution> {
     match value {
-        "ours" => Ok(MergeResolution::Ours),
-        "theirs" => Ok(MergeResolution::Theirs),
-        "base" => Ok(MergeResolution::Base),
-        "delete" => Ok(MergeResolution::Delete),
+        "ours" => Ok(WireResolution::Named(MergeResolution::Ours)),
+        "theirs" => Ok(WireResolution::Named(MergeResolution::Theirs)),
+        "base" => Ok(WireResolution::Named(MergeResolution::Base)),
+        "delete" => Ok(WireResolution::Named(MergeResolution::Delete)),
+        "workspace" => Ok(WireResolution::Workspace),
         other => Err(invalid(format!(
-            "resolution '{other}' must be one of ours|theirs|base|delete"
+            "resolution '{other}' must be one of ours|theirs|base|delete|workspace"
         ))),
     }
 }
@@ -955,6 +980,7 @@ impl Authority {
                 | Request::Commit { .. }
                 | Request::Fetch { .. }
                 | Request::FanIn { .. }
+                | Request::FanInContinue { .. }
                 | Request::RemotePrune { .. }
                 | Request::MergeCommit { .. }
                 | Request::Reset { .. }
@@ -986,6 +1012,7 @@ impl Authority {
                     "remote-push-v1",
                     "merge-replan-v1",
                     "edit-ops-v1",
+                    "merge-resolve-entry-v1",
                 ],
             })),
             Request::Shutdown => {
@@ -1270,6 +1297,54 @@ impl Authority {
                     "refresh_error": refresh_error,
                 }))
             }
+            Request::FanInContinue {
+                workspace,
+                operation_id,
+            } => {
+                let existing = self.repo.fan_in_status(operation_id)?;
+                if matches!(
+                    existing.status,
+                    crate::fan_in::FanInReportStatus::Complete
+                        | crate::fan_in::FanInReportStatus::Aborted
+                ) {
+                    return Ok(json!({
+                        "report": existing,
+                        "refreshed": [],
+                        "refresh_error": Value::Null,
+                    }));
+                }
+                let slot = registry.slot_mut(workspace)?;
+                if slot.attached.branch() != existing.target_branch {
+                    return Err(invalid(format!(
+                        "fan-in continue workspace '{}' is on branch '{}', but operation '{}' targets '{}'",
+                        workspace,
+                        slot.attached.branch(),
+                        operation_id,
+                        existing.target_branch
+                    )));
+                }
+                if let Attached::Host(host) = &mut slot.attached {
+                    host.ensure_current()?;
+                    host.harvest()?;
+                }
+                if slot.attached.ws().tree().has_pending_delta() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: fan-in continue requires a clean target workspace; commit first",
+                    ));
+                }
+                let report = self.repo.fan_in_continue(operation_id)?;
+                let (refreshed, refresh_error) =
+                    match registry.refresh_branch_slots(&self.repo, &report.target_branch, None) {
+                        Ok(refreshed) => (refreshed, Value::Null),
+                        Err(error) => (Vec::new(), json!(error.to_string())),
+                    };
+                Ok(json!({
+                    "report": report,
+                    "refreshed": refreshed,
+                    "refresh_error": refresh_error,
+                }))
+            }
             Request::FanInStatus { operation_id } => Ok(json!({
                 "report": self.repo.fan_in_status(operation_id)?,
             })),
@@ -1308,6 +1383,11 @@ impl Authority {
                 let plan = slot.attached.ws().merge_plan(source)?;
                 Ok(serde_json::to_value(plan_dto(&plan))?)
             }
+            Request::MergeStatus { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                let plan = self.repo.merge_status(&id)?;
+                Ok(serde_json::to_value(plan_dto(&plan))?)
+            }
             Request::MergeReplan { plan } => {
                 let id = parse_hash_field("plan", plan)?;
                 let plan = self.repo.merge_replan(&id)?;
@@ -1318,9 +1398,9 @@ impl Authority {
                 path,
                 path_hex,
                 resolution,
+                workspace,
             } => {
                 let id = parse_hash_field("plan", plan)?;
-                let resolution = parse_resolution(resolution)?;
                 let raw_path = match (path, path_hex) {
                     (Some(path), None) => path.as_bytes().to_vec(),
                     (None, Some(hex)) => decode_hex_bytes("path_hex", hex)?,
@@ -1331,6 +1411,29 @@ impl Authority {
                     }
                     (None, None) => {
                         return Err(invalid("merge-resolve requires path or path_hex".into()))
+                    }
+                };
+                let resolution = match parse_resolution(resolution)? {
+                    WireResolution::Named(named) => {
+                        if workspace.is_some() {
+                            return Err(invalid(format!(
+                                "resolution '{resolution}' cannot be combined with --workspace; \
+                                 only resolution 'workspace' takes a workspace"
+                            )));
+                        }
+                        named
+                    }
+                    WireResolution::Workspace => {
+                        let Some(workspace) = workspace.as_deref() else {
+                            return Err(invalid(
+                                "resolution 'workspace' requires --workspace naming an \
+                                 attached host workspace"
+                                    .into(),
+                            ));
+                        };
+                        let entry =
+                            self.workspace_resolution_entry(&mut registry, workspace, &raw_path)?;
+                        MergeResolution::Entry(entry)
                     }
                 };
                 let updated = self.repo.merge_resolve(&id, &raw_path, resolution)?;
@@ -1588,6 +1691,54 @@ impl Authority {
         let info = registry.info_dto(&slot)?;
         registry.slots.push(slot);
         Ok(serde_json::to_value(info)?)
+    }
+
+    /// Build the custom-entry payload for `resolution: "workspace"`: harvest
+    /// the named host slot, then read the conflict path's live entry from the
+    /// workspace overlay. Blob/Symlink ride the harvested entry verbatim; a
+    /// Tree is re-rooted through [`workspace_subtree_root`] because the
+    /// overlay's tree hash may be stale or ZERO. A path the directory no
+    /// longer has (absent or whiteout) is a `not_found` pointing at the
+    /// `delete` resolution; API-only slots and special files are rejected.
+    fn workspace_resolution_entry(
+        &self,
+        registry: &mut Registry,
+        workspace: &str,
+        raw_path: &[u8],
+    ) -> io::Result<Entry> {
+        let slot = registry.slot_mut(workspace)?;
+        let Attached::Host(host) = &mut slot.attached else {
+            return Err(Attached::needs_host_dir(
+                "merge-resolve --resolution workspace",
+            ));
+        };
+        host.harvest()?;
+        let tree = slot.attached.ws().tree();
+        let entry = tree.lookup(raw_path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "agentvfs: workspace '{}' has no live entry at {:?}; \
+                     use resolution 'delete' to drop the conflict path",
+                    workspace,
+                    String::from_utf8_lossy(raw_path)
+                ),
+            )
+        })?;
+        match entry.kind {
+            EntryKind::Blob | EntryKind::Symlink => Ok(entry),
+            EntryKind::Tree => {
+                let hash = workspace_subtree_root(self.repo.store(), tree, raw_path)?;
+                Ok(Entry { hash, ..entry })
+            }
+            EntryKind::Deleted | EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+                Err(invalid(format!(
+                    "workspace entry at {:?} has kind {:?}, which cannot become a merge resolution",
+                    String::from_utf8_lossy(raw_path),
+                    entry.kind
+                )))
+            }
+        }
     }
 
     /// Fetch `source_ref` into `remotes/...` without modifying source objects
@@ -1889,6 +2040,36 @@ fn show_value(details: &CommitDetails) -> io::Result<Value> {
         "entries": entries,
         "diff": DirtyOps(details.diff.clone()),
     }))
+}
+
+/// Recompute the subtree hash at `path` from the workspace overlay's live
+/// entries. The overlay's Tree entry hash must never be trusted here:
+/// harvest carries an unchanged directory's hash forward even when a file
+/// below it was edited in place (the directory's own mtime is part of its
+/// attrs, file content is not), so the hash can be genuinely stale, and new
+/// or metadata-changed directories carry ZERO_HASH until the next
+/// serialize. The live descendants are therefore re-rooted into a fresh
+/// temporary WorkingTree and `serialize_working_tree_v2` recomputes every
+/// directory hash bottom-up; a childless directory serializes to the
+/// explicit empty root tree.
+fn workspace_subtree_root(
+    store: &ObjectStore,
+    tree: &WorkingTree,
+    path: &[u8],
+) -> io::Result<Hash> {
+    let mut prefix = path.to_vec();
+    prefix.push(b'/');
+    let subtree = WorkingTree::new();
+    tree.for_each(&mut |descendant, entry| {
+        if let Some(suffix) = descendant.strip_prefix(prefix.as_slice()) {
+            let mut relative = b"/".to_vec();
+            relative.extend_from_slice(suffix);
+            subtree.upsert(&relative, *entry);
+        }
+    });
+    let mut written = Vec::new();
+    crate::tree_serialize::serialize_working_tree_v2(&subtree, store, &mut written, None)
+        .map_err(map_cas)
 }
 
 // ---------------------------------------------------------------------------

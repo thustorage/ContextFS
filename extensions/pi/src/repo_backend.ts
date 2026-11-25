@@ -263,12 +263,66 @@ export async function repoCreateWorkspace(
   return { id, branch: attached.branch ?? branch, root };
 }
 
+export async function repoAttachBranch(
+  socket: string,
+  workspace: string,
+  branch: string,
+): Promise<RepoWorkspace> {
+  await runRepo(socket, ["workspace-attach", "--workspace", workspace, "--branch", branch]);
+  return { id: workspace, branch, root: "" };
+}
+
+export async function repoAttachStaleRoot(socket: string, workspace: RepoWorkspace): Promise<any> {
+  return runRepo(socket, [
+    "workspace-attach",
+    "--workspace", workspace.id,
+    "--root", workspace.root,
+    "--allow-stale",
+  ]);
+}
+
+export async function repoDetachWorkspace(socket: string, workspace: RepoWorkspace): Promise<any> {
+  return runRepo(socket, ["workspace-detach", "--workspace", workspace.id]);
+}
+
 export async function repoRefresh(socket: string, workspace: RepoWorkspace): Promise<any> {
   return runRepo(socket, ["refresh", "--workspace", workspace.id]);
 }
 
 export async function repoFanInStatus(socket: string, operationId: string): Promise<any> {
   return runRepo(socket, ["fan-in-status", "--operation-id", operationId]);
+}
+
+export async function repoFanInContinue(
+  socket: string,
+  workspace: RepoWorkspace,
+  operationId: string,
+): Promise<any> {
+  const result = await runRepo(socket, [
+    "fan-in-continue",
+    "--workspace", workspace.id,
+    "--operation-id", operationId,
+  ]);
+  return result.report;
+}
+
+export async function repoMergeStatus(socket: string, plan: string): Promise<any> {
+  return runRepo(socket, ["merge-status", "--plan", plan]);
+}
+
+export async function repoMergeResolveWorkspace(
+  socket: string,
+  plan: string,
+  path: string,
+  workspace: RepoWorkspace,
+): Promise<any> {
+  return runRepo(socket, [
+    "merge-resolve",
+    "--plan", plan,
+    "--path", path,
+    "--resolution", "workspace",
+    "--workspace", workspace.id,
+  ]);
 }
 
 export async function repoShow(socket: string, target: string): Promise<any> {

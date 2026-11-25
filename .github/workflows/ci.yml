@@ -217,6 +217,12 @@ jobs:
           CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
           NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
           OUT: ${{ runner.temp }}/gate33-watch
+      - name: Resumable collaboration loop gate
+        run: bash scripts/gate36-collaboration-loop.sh
+        env:
+          CAS_DIGEST_CPP: ${{ github.workspace }}/build/cas-digest
+          NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
+          OUT: ${{ runner.temp }}/gate36-collaboration-loop
       - name: Pi harness collaboration gate
         run: bash scripts/gate34-pi-harness.sh
         env:

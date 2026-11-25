@@ -14,6 +14,7 @@ One connection per request; the authority answers one line and closes.
 ## Layout
 
 - `agentvfs/client.py` — `RepoClient`, `Turn`, error types
+- `agentvfs/coordinator.py` — resumable watch/fan-in/custom-resolution coordination
 - `agentvfs/__init__.py` — public exports
 - `dogfood.py` — three-agent, edit-operation, and two-authority network
   scenarios against real sidecars (see below)
@@ -44,12 +45,14 @@ agentvfs-repo serve --store S --socket /path/to/authority.sock
 
 **Capabilities.** `ping()` caches the authority's advertised `capabilities`
 (`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`,
-`artifact-fetch-v1`, `remote-push-v1`, `merge-replan-v1`, `edit-ops-v1`).
+`artifact-fetch-v1`, `remote-push-v1`, `merge-replan-v1`,
+`merge-resolve-entry-v1`, `edit-ops-v1`).
 `require_capability(name)` raises `CapabilityMissing`; ops that would
 silently degrade on an old authority gate on it (structured turn/tool
 provenance → `commit-metadata-v2`, `fan_in`/`fan_in_status` → `fan-in`,
 `remote_*` → `remote-lifecycle`, `watch` → `watch-v1`, `merge_replan` →
-`merge-replan-v1`, `replace_bytes`/nonempty `edit_ops` → `edit-ops-v1`).
+`merge-replan-v1`, `replace_bytes`/nonempty `edit_ops` → `edit-ops-v1`, workspace-backed custom
+resolutions → `merge-resolve-entry-v1`).
 Agent/task/label provenance remains available through the older AVC1 fields.
 
 **Workspace lifecycle.** `workspace_create(workspace, branch, from_head,
@@ -109,7 +112,24 @@ idempotency and restart key: re-sending the **identical request** replays
 the stored report; a different request under the same id refuses with
 `invalid_input`. Reports are durable objects — after an authority crash,
 `fan_in_status(operation_id)` recovers the report on the restarted
-authority. A conflicted step keeps an open plan in the store.
+authority. A conflicted step keeps an open plan in the store. Ordinary `fan_in` retries
+replay terminal reports; after recording resolutions, `fan_in_continue(workspace,
+operation_id)` explicitly adopts ready plans, replans stale resolutions, and
+writes integrated steps back to the same report.
+
+**Resumable coordination.** `IntegrationCoordinator` composes these operations
+without a private database: `enroll` creates explicit members, `wait_heads`
+resumes coalescing watches, `integrate` starts a pinned fan-in, and
+`resolve_conflicts(report, resolver)` drives ready plans through continue. The
+resolver receives a `ConflictTask`, prepares every unresolved path in a host
+workspace, and returns its slot id. `resolution_workspace(task, workspace,
+root)` creates or reattaches that workspace at the plan's exact `ours` commit;
+use `client.turn(...)` there to retain resolver provenance. Recovery requires
+an attached clean target workspace. A ready plan is continued without calling
+the resolver again, so a new coordinator can take over after `kill -9`. A
+changed conflict produces a new plan id: allocate a fresh resolution slot/root
+(the default branch includes the plan id), rather than reusing the old plan's
+resolution slot.
 
 **Watch.** `watch(workspace, known_head=None, timeout_ms=None)` waits for
 the workspace branch head to move past `known_head` (`None`/omitted =
@@ -125,8 +145,13 @@ releases its registry while waiting).
 against the workspace branch; the result is the PlanDto (`id` handle,
 `status` `open` while conflicts are unresolved / `ready` once publishable,
 `conflicts` with base/ours/theirs snapshots). `merge_resolve(plan, path,
-resolution)` records `ours|theirs|base|delete` per path; `merge_commit`
-publishes. Plans **fail closed**: if the target branch advanced after the
+resolution)` records `ours|theirs|base|delete` per path. With
+`resolution="workspace", workspace="resolution-slot"`, the authority harvests
+the same conflict path from that host workspace and stores its live
+blob/symlink/tree as a custom resolution; trees are re-serialized instead of
+trusting overlay hashes. This supports merged content different from every
+input side. `merge_commit` publishes. Plans **fail closed**: if the target
+branch advanced after the
 plan was built, `merge_commit` returns `would_block`. `merge_replan(plan)`
 pins the original source commit, reads the current target head, and carries
 a resolution only when the conflict's path, kind, and all three input Entries
@@ -183,9 +208,16 @@ verifies every file and the full two-parent DAG. `EditOperationDogfood`
 uses two `replace_bytes` agents on a NUL-containing file, kills and restarts
 the authority, publishes their durable merge plan, and verifies exact binary
 content and GC. `NetworkDogfood` covers the two-authority remote lifecycle.
+`coordinator_dogfood.py` adds P145: three agent processes produce a conflict,
+the authority restarts, a separate resolver coordinator commits custom content
+and is killed before continue, and a fresh coordinator closes the report. The
+final checks cover exact custom content, DAG, resolver provenance, idempotent
+replay, GC, and another restart.
 
 ```sh
 AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" python3 sdk/python/dogfood.py -v
+AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" \
+  python3 -m unittest coordinator_dogfood.CoordinatorDogfood -v
 ```
 
 `AGENTVFS_REPO_BIN` defaults to `target/debug/agentvfs-repo` relative to the

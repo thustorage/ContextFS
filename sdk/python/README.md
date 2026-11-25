@@ -94,7 +94,11 @@ commits. Host harvest runs prepare/scan/apply: registry and repository control
 are released during file reads, then base/delta, host stat, and staging objects
 are revalidated before applying. Changed inputs or reclaimed staging return
 `would_block` for an explicit retry. The accept loop uses `poll(2)` readiness
-waiting rather than a fixed 20 ms sleep.
+waiting rather than a fixed 20 ms sleep. Each lazy base's decoded-page cache
+uses a bounded LRU: `AGENTVFS_LAZY_PAGE_CACHE_PAGES` defaults to 1024 pages per
+tree and zero means unlimited. Evicted pages are reloaded from CAS and failed
+loads are not cached. This does not bound eager materialized bases, large
+individual pages, aggregate workspaces, or process RSS.
 
 **Scale and control-plane quotas.** `scale_dogfood.py` measures cold
 create/attach, concurrent watch, clean+conflicted fan-in, restart, GC, RSS/HWM,
@@ -109,7 +113,12 @@ unlimited limits as JSON `null`. Dirty harvests are checked on a cloned overlay
 before apply, so a rejected Status/Diff/Commit does not add its delta to the
 live overlay. Dirty bytes are the actual blob/chunk content bytes, not
 compressed record or manifest sizes. These are control-plane backpressure
-limits, not hard RSS or tenant-security limits.
+limits, not hard RSS or tenant-security limits. The separate opt-in
+`bash scripts/gate38-real-sandbox-scale.sh` KVM gate runs real 2/4/8 guests
+with independent stores, conflict continue, guest/authority SIGKILL recovery,
+fresh-guest verification, and sampled aggregate process RSS. It uses a
+two-page lazy cache to exercise eviction; it is not a 100-sandbox or hard
+memory-bound claim.
 
 **Network distribution.** Start a remote authority with
 `agentvfs-repo serve --store S --socket X --listen 127.0.0.1:9000` and a

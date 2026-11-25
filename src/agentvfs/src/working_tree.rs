@@ -382,31 +382,106 @@ impl BasePageSource for StorePageSource {
     }
 }
 
-/// The lazy base's shared page cache. Loaded pages are immutable and cached
-/// forever (per-tree eviction is a later-phase concern); failed loads are
-/// never cached, so a transient I/O failure stays retryable and a load can
-/// never leave a half-decoded page behind. Clones share the cache via Arc —
-/// pages are content-addressed and immutable, so a clone may satisfy its
-/// lookups from the parent's reads.
-#[derive(Default)]
+/// `AGENTVFS_LAZY_PAGE_CACHE_PAGES=0` removes this per-tree bound.
+const DEFAULT_LAZY_PAGE_CACHE_PAGES: usize = 1024;
+
+struct LazyPages {
+    entries: HashMap<Hash, (Arc<PageMap>, u64)>,
+    clock: u64,
+}
+
+/// The lazy base's shared, page-count-bounded LRU cache. Pages are immutable
+/// and content-addressed, so eviction only makes a later lookup decode the
+/// same object again; an Arc already returned to a lookup remains valid.
+/// Failed loads are never cached. This bounds decoded-page residency between
+/// eager materializations, not the eager base or the process's RSS.
 struct LazyPageCache {
-    pages: Mutex<HashMap<Hash, Arc<PageMap>>>,
+    pages: Mutex<LazyPages>,
+    capacity: Option<usize>,
 }
 
 impl LazyPageCache {
-    /// Load-or-share: the first successful decode of `hash` wins the cache
-    /// slot; concurrent decodes of the same page are collapsed on insert
-    /// (either result is identical — pages are content-addressed).
+    fn new(capacity: Option<usize>) -> Self {
+        Self {
+            pages: Mutex::new(LazyPages {
+                entries: HashMap::new(),
+                clock: 0,
+            }),
+            capacity,
+        }
+    }
+
+    fn from_env() -> std::io::Result<Self> {
+        let capacity = match std::env::var_os("AGENTVFS_LAZY_PAGE_CACHE_PAGES") {
+            Some(value) => {
+                let text = value.to_string_lossy().into_owned();
+                let parsed = text.parse::<usize>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "agentvfs: AGENTVFS_LAZY_PAGE_CACHE_PAGES must be a nonnegative integer, got '{text}'"
+                        ),
+                    )
+                })?;
+                (parsed != 0).then_some(parsed)
+            }
+            None => Some(DEFAULT_LAZY_PAGE_CACHE_PAGES),
+        };
+        Ok(Self::new(capacity))
+    }
+
+    fn next_stamp(pages: &mut LazyPages) -> u64 {
+        pages.clock = pages.clock.saturating_add(1);
+        pages.clock
+    }
+
+    fn insert(&self, hash: Hash, decoded: Arc<PageMap>) -> Arc<PageMap> {
+        let mut pages = self.pages.lock().expect("lazy page cache poisoned");
+        let stamp = Self::next_stamp(&mut pages);
+        if let Some((page, last_use)) = pages.entries.get_mut(&hash) {
+            *last_use = stamp;
+            return Arc::clone(page);
+        }
+        if self
+            .capacity
+            .is_some_and(|capacity| pages.entries.len() >= capacity)
+        {
+            let oldest = pages
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_use))| *last_use)
+                .map(|(hash, _)| *hash);
+            if let Some(oldest) = oldest {
+                pages.entries.remove(&oldest);
+            }
+        }
+        pages.entries.insert(hash, (Arc::clone(&decoded), stamp));
+        decoded
+    }
+
+    /// Decode outside the cache lock; concurrent decodes collapse on insert.
+    /// Eviction and insertion share one lock hold, so readers never observe a
+    /// cache above its configured page capacity.
     fn page(&self, source: &dyn BasePageSource, hash: &Hash) -> std::io::Result<Arc<PageMap>> {
         {
-            let pages = self.pages.lock().expect("lazy page cache poisoned");
-            if let Some(page) = pages.get(hash) {
+            let mut pages = self.pages.lock().expect("lazy page cache poisoned");
+            let stamp = Self::next_stamp(&mut pages);
+            if let Some((page, last_use)) = pages.entries.get_mut(hash) {
+                *last_use = stamp;
                 return Ok(Arc::clone(page));
             }
         }
         let decoded = Arc::new(source.load_page(hash)?);
-        let mut pages = self.pages.lock().expect("lazy page cache poisoned");
-        Ok(Arc::clone(pages.entry(*hash).or_insert(decoded)))
+        Ok(self.insert(*hash, decoded))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.pages
+            .lock()
+            .expect("lazy page cache poisoned")
+            .entries
+            .len()
     }
 }
 
@@ -560,13 +635,17 @@ impl WorkingTree {
         root: Hash,
         source: Arc<dyn BasePageSource>,
     ) -> std::io::Result<()> {
-        let cache = LazyPageCache::default();
+        self.attach_lazy_with_cache(root, source, LazyPageCache::from_env()?)
+    }
+
+    fn attach_lazy_with_cache(
+        &self,
+        root: Hash,
+        source: Arc<dyn BasePageSource>,
+        cache: LazyPageCache,
+    ) -> std::io::Result<()> {
         let root_page = source.load_page(&root)?;
-        cache
-            .pages
-            .lock()
-            .expect("lazy page cache poisoned")
-            .insert(root, Arc::new(root_page));
+        cache.insert(root, Arc::new(root_page));
         let lazy = Arc::new(LazyBase {
             root,
             pages: Arc::new(cache),
@@ -584,6 +663,17 @@ impl WorkingTree {
         inner.dirty_dirs.clear();
         inner.last_dir_hashes = None;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn attach_lazy_with_capacity(
+        &self,
+        root: Hash,
+        source: Arc<dyn BasePageSource>,
+        capacity: usize,
+    ) -> std::io::Result<()> {
+        assert!(capacity > 0);
+        self.attach_lazy_with_cache(root, source, LazyPageCache::new(Some(capacity)))
     }
 
     pub(crate) fn lookup_lazy(&self, path: &[u8]) -> std::io::Result<Option<Entry>> {
@@ -1664,6 +1754,11 @@ impl WorkingTree {
     #[cfg(test)]
     pub(crate) fn lazy_is_materialized_for_test(&self) -> bool {
         self.lock().base.is_some()
+    }
+
+    #[cfg(test)]
+    fn lazy_page_cache_len_for_test(&self) -> Option<usize> {
+        self.lock().lazy.as_ref().map(|lazy| lazy.pages.len())
     }
 
     /// Folds delta into the base and publishes the result as the new
@@ -2834,7 +2929,8 @@ mod lazy_tests {
     fn lazy_lookup_loads_only_path_pages_and_negative_stops_at_parent() {
         let (loader, root, _, _, leaf) = fixture();
         let tree = WorkingTree::new();
-        tree.attach_lazy(root, loader.clone()).unwrap();
+        tree.attach_lazy_with_capacity(root, loader.clone(), 1024)
+            .unwrap();
         assert_eq!(loader.calls(), 1, "attach validates only the root page");
         loader.reset_calls();
 
@@ -2848,7 +2944,9 @@ mod lazy_tests {
         assert_eq!(loader.calls(), 2, "the second lookup is cached");
 
         let negative = WorkingTree::new();
-        negative.attach_lazy(root, loader.clone()).unwrap();
+        negative
+            .attach_lazy_with_capacity(root, loader.clone(), 1024)
+            .unwrap();
         loader.reset_calls();
         assert_eq!(negative.lookup_lazy(b"/dir/missing").unwrap(), None);
         assert_eq!(
@@ -2863,7 +2961,8 @@ mod lazy_tests {
     fn lazy_children_merge_one_page_with_delta() {
         let (loader, root, _, _, _) = fixture();
         let tree = WorkingTree::new();
-        tree.attach_lazy(root, loader.clone()).unwrap();
+        tree.attach_lazy_with_capacity(root, loader.clone(), 1024)
+            .unwrap();
         loader.reset_calls();
         tree.upsert(b"/dir/local", entry(EntryKind::Blob, hash_for("local")));
 
@@ -2895,7 +2994,8 @@ mod lazy_tests {
     fn materialize_matches_eager_map_and_preserves_delta() {
         let (loader, root, dir, nested, leaf) = fixture();
         let tree = WorkingTree::new();
-        tree.attach_lazy(root, loader.clone()).unwrap();
+        tree.attach_lazy_with_capacity(root, loader.clone(), 1024)
+            .unwrap();
         tree.upsert(b"/pending", entry(EntryKind::Blob, hash_for("pending")));
         loader.reset_calls();
 
@@ -2929,7 +3029,8 @@ mod lazy_tests {
     fn missing_corrupt_and_cycle_fail_without_publishing_partial_state() {
         let (loader, root, _, nested, _) = fixture();
         let tree = WorkingTree::new();
-        tree.attach_lazy(root, loader.clone()).unwrap();
+        tree.attach_lazy_with_capacity(root, loader.clone(), 1024)
+            .unwrap();
         loader.pages.lock().unwrap().remove(&nested);
         assert_eq!(
             tree.lookup_lazy(b"/dir/nested/leaf").unwrap_err().kind(),
@@ -2954,9 +3055,73 @@ mod lazy_tests {
             BTreeMap::from([(b"loop".to_vec(), entry(EntryKind::Tree, root))]),
         );
         let cycle = WorkingTree::new();
-        cycle.attach_lazy(root, loader.clone()).unwrap();
+        cycle
+            .attach_lazy_with_capacity(root, loader.clone(), 1024)
+            .unwrap();
         let error = cycle.materialize_base().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error:?}");
+    }
+
+    #[test]
+    fn lazy_bounded_cache_evicts_lru_and_reloads_correctly() {
+        let (loader, root, _, _, leaf) = fixture();
+        let tree = WorkingTree::new();
+        tree.attach_lazy_with_capacity(root, loader.clone(), 2)
+            .unwrap();
+        loader.reset_calls();
+
+        assert_eq!(tree.lookup_lazy(b"/dir/nested/leaf").unwrap(), Some(leaf));
+        assert_eq!(loader.calls(), 2);
+        assert_eq!(tree.lazy_page_cache_len_for_test(), Some(2));
+        assert_eq!(
+            tree.lookup_lazy(b"/root-file").unwrap().unwrap().kind,
+            EntryKind::Blob
+        );
+        assert_eq!(loader.calls(), 3, "the three-page path evicted the root");
+        assert_eq!(tree.lazy_page_cache_len_for_test(), Some(2));
+        assert!(tree.lookup_lazy(b"/root-file").unwrap().is_some());
+        assert_eq!(loader.calls(), 3, "a cache hit does not reload the root");
+
+        assert_eq!(tree.lookup_lazy(b"/dir/nested/leaf").unwrap(), Some(leaf));
+        assert_eq!(
+            loader.calls(),
+            5,
+            "evicted dir and nested pages reload exactly once"
+        );
+        assert_eq!(tree.lazy_page_cache_len_for_test(), Some(2));
+    }
+
+    #[test]
+    fn lazy_cap_one_retries_failures_and_materializes_with_pending_delta() {
+        let (loader, root, _, nested, leaf) = fixture();
+        let tree = WorkingTree::new();
+        tree.attach_lazy_with_capacity(root, loader.clone(), 1)
+            .unwrap();
+        *loader.corrupt.lock().unwrap() = Some(nested);
+        loader.reset_calls();
+
+        assert_eq!(
+            tree.lookup_lazy(b"/dir/nested/leaf").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(tree.lazy_page_cache_len_for_test(), Some(1));
+        let failed_calls = loader.calls();
+        *loader.corrupt.lock().unwrap() = None;
+        assert_eq!(tree.lookup_lazy(b"/dir/nested/leaf").unwrap(), Some(leaf));
+        assert!(
+            loader.calls() > failed_calls,
+            "a failed page load is never cached"
+        );
+        assert_eq!(tree.lazy_page_cache_len_for_test(), Some(1));
+
+        tree.upsert(b"/pending", entry(EntryKind::Blob, hash_for("pending")));
+        loader.reset_calls();
+        tree.materialize_base().unwrap();
+        assert_eq!(loader.calls(), 3, "cap one reloads each uncached ancestor");
+        assert!(tree.lazy_is_materialized_for_test());
+        assert_eq!(tree.lookup_lazy(b"/dir/nested/leaf").unwrap(), Some(leaf));
+        let (_, _, delta) = tree.merkle_snapshot().unwrap();
+        assert!(delta.contains_key(b"/pending".as_slice()));
     }
 }
 
@@ -3011,7 +3176,8 @@ mod lazy_commit_tests {
         let root = repo.store().tree_root_for_ref(&base).unwrap();
         let source = Arc::new(CountingStore::new(repo.store_arc()));
         let lazy = WorkingTree::new();
-        lazy.attach_lazy(root, source.clone()).unwrap();
+        lazy.attach_lazy_with_capacity(root, source.clone(), 1024)
+            .unwrap();
 
         let entry = Entry {
             kind: EntryKind::Blob,

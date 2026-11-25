@@ -41,6 +41,25 @@ def summarize_reports(reports, failures):
             "generation_rc_pairs": sum(report["replay"]["generation_rc_pairs"] for report in reports),
             "generation_rc_mismatches": sum(report["replay"]["generation_rc_mismatches"] for report in reports),
             "commits": sum(report["replay"]["commits"] for report in reports),
+            "operation_capture": {
+                "captured_commits": sum(
+                    report["replay"].get("operation_capture", {}).get("captured_commits", 0)
+                    for report in reports
+                ),
+                "operations": sum(
+                    report["replay"].get("operation_capture", {}).get("operations", 0)
+                    for report in reports
+                ),
+                "replacement_bytes": sum(
+                    report["replay"].get("operation_capture", {}).get("replacement_bytes", 0)
+                    for report in reports
+                ),
+                "fallbacks": [
+                    {"instance": report["instance"], **fallback}
+                    for report in reports
+                    for fallback in report["replay"].get("operation_capture", {}).get("fallbacks", [])
+                ],
+            },
             "distinct_commit_heads": sum(report["replay"]["distinct_commit_heads"] for report in reports),
             "commit_latency_ms_total": sum(report["replay"]["commit_latency_ms_total"] for report in reports),
             "fresh_materialization_verified_paths": sum(report["replay"]["verified_paths"] for report in reports),

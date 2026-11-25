@@ -362,6 +362,36 @@ fn host_workspace_harvest_commit_show_log() {
 }
 
 #[test]
+fn show_exposes_edit_operations_for_read_only_inspection() {
+    let (tmp, authority) = open_authority();
+    let dir = tmp.path().join("dir");
+    host(&authority, "w1", "main", &dir);
+    write_file(&dir, "f", "aOOdef");
+    let published = ok(
+        &authority,
+        json!({
+            "op": "commit",
+            "workspace": "w1",
+            "agent": "agent-a",
+            "task": "task-1",
+            "turn": 7,
+            "tool_call": "tc-9",
+            "edit_ops": [{
+                "path_hex": "2f66",
+                "start": 1,
+                "end": 3,
+                "replacement_hex": "4f4f",
+            }],
+        }),
+    );
+    let shown = ok(&authority, json!({"op": "show", "target": published["commit"]}));
+    assert_eq!(
+        shown["commit"]["commit"]["edit_ops"],
+        json!([{"path_hex": "2f66", "start": 1, "end": 3, "replacement_hex": "4f4f"}])
+    );
+}
+
+#[test]
 fn raw_byte_paths_survive_via_path_hex_and_lossy() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;

@@ -263,3 +263,30 @@ verifies the final B/C/integration-parent digests in a fresh guest after conflic
 resolution, authority recovery, and GC. The default p147 Gate38 behavior remains
 a separate regression arm. All Gate40 collaboration topologies are derived from
 single-agent trajectories; no natural multi-agent or live-model claim is made.
+
+## AVC3 capture and multi-commit folding (Gate41)
+
+Gate41 saves a pre-image immediately before each original Pi `edit` step. The
+collaboration adapter constructs byte-range operations only when every old string
+is unique in that pre-image, original-coordinate ranges do not overlap, all AVC3
+size/count caps hold, and the operations exactly reproduce the checkpoint
+post-image. Each operation is also compared with the read-only commit DTO after
+persistence. Failures become explicit snapshot fallbacks in the replay metrics;
+write/exec-derived effects are never guessed into operations.
+
+The Rust merge path accepts direct single-parent operation chains of bounded
+length. Every changed link must satisfy `parent tree + operations == current
+tree`; neutral commits are allowed, while missing/tampered logs, merge commits,
+unsupported shapes, oversized inputs, and failed replay fail closed. Multi-commit
+chains are normalized into base-coordinate byte ranges and then use the existing
+three-way operation merge and expected-old CAS publication. The commit DAG is not
+rewritten.
+
+```bash
+bash scripts/gate41-multi-commit-folding.sh
+```
+
+The real matrix uses Django's turn 18/20/24 write/write/edit chain and Astropy's
+turn 12/23/30 edit/edit/edit chain. Reports count captured operations and
+fallbacks separately from automatic-merge outcomes. Real operation capture does
+not by itself prove a merge-rate improvement.

@@ -239,7 +239,8 @@ pub fn plan_dto(plan: &MergePlan) -> PlanDto {
 /// Commit metadata for the wire. `session_id`/`label` keep the original AVC1
 /// provenance encoding; `turn_id`/`tool_call_id` carry the structured AVC2
 /// fields when present, and the p135-derived values (or null) for old AVC1
-/// commits.
+/// commits. `edit_ops` exposes the verified AVC3 operations for read-only
+/// inspection; absent operations serialize as an empty list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CommitDto {
     pub tree: String,
@@ -254,6 +255,7 @@ pub struct CommitDto {
     pub runtime_snapshot_ref: Option<String>,
     pub turn_id: Option<u64>,
     pub tool_call_id: Option<String>,
+    pub edit_ops: Vec<EditOpDto>,
 }
 
 fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
@@ -270,6 +272,16 @@ fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
         runtime_snapshot_ref: hex_opt(commit.runtime_snapshot_ref.as_ref()),
         turn_id: commit.turn_id,
         tool_call_id: commit.tool_call_id.clone(),
+        edit_ops: commit
+            .edit_ops
+            .iter()
+            .map(|op| EditOpDto {
+                path_hex: path_hex(&op.path),
+                start: op.start,
+                end: op.end,
+                replacement_hex: path_hex(&op.replacement),
+            })
+            .collect(),
     }
 }
 
@@ -396,7 +408,7 @@ pub fn error_kind(err: &io::Error) -> &'static str {
 // requests
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditOpDto {
     pub path_hex: String,
     pub start: u64,

@@ -74,7 +74,9 @@ the commit is labeled with the most recently entered tool call (derived
 inside a turn. Commit DTOs expose matching optional `turn_id` and
 `tool_call_id` fields; provenance-free commits retain their AVC1 encoding.
 
-**Atomic edit operations.** Inside a turn,
+**Atomic edit operations.** `show(target)` exposes persisted operations as an
+`edit_ops` list of `{path_hex, start, end, replacement_hex}` on the commit DTO;
+commits without operations return an empty list. Inside a turn,
 `turn.replace_bytes(root, path, start, end, replacement)` edits a host file
 and records the operation for AVC3. `start`/`end` always address the file at
 its first edit in that turn; multiple edits must use increasing,

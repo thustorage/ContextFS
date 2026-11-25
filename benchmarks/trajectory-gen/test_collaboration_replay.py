@@ -18,9 +18,11 @@ from collaboration_replay import (  # noqa: E402
     attach_seeded_workspace,
     corpus_census,
     directory_manifest,
+    pi_edit_operations,
     run_derived_collaboration,
     select_derived_effects,
 )
+from replay_driver import Driver  # noqa: E402
 from session_trace_to_replay import merge  # noqa: E402
 from test_converter import build_session  # noqa: E402
 from test_trace_merge import build_trace  # noqa: E402
@@ -53,6 +55,9 @@ def annotation_test(tmp):
     assert len(checkpoints) == 5, checkpoints
     assert [step["turn"] for step in checkpoints] == [1, 3, 3, 4, 6]
     assert [step["tool_call"] for step in checkpoints] == ["c1", "c3", "c4", "c5", "c10"]
+    assert [step["source_orig"] for step in checkpoints] == [4, 10, 12, 14, 16]
+    captures = [step for step in annotated if step["kind"] == "capture"]
+    assert [step["orig"] for step in captures] == [12, 14]
     generated = next(step for step in annotated if step.get("path") == "/testbed/generated.py")
     assert generated["source"] == "trace"
     assert generated["turn"] == 1 and generated["tool_call"] == "c1"
@@ -97,6 +102,38 @@ def selection_test(tmp):
         pass
     else:
         raise AssertionError("unsafe derived path was accepted")
+
+
+def operation_capture_test(tmp):
+    tmp.mkdir(parents=True)
+    workspace = tmp / "workspace"
+    workspace.mkdir()
+    (workspace / "x.py").write_bytes(b"a = 1\nb = 2\n")
+    run = tmp / "run"
+    run.mkdir()
+    rc = Driver.step_capture(
+        __import__("types").SimpleNamespace(workspace=str(workspace), run_dir=run),
+        {"path": "x.py", "orig": 42},
+    )
+    assert rc == 0
+    assert (run / "edit-preimages/orig-42.bin").read_bytes() == b"a = 1\nb = 2\n"
+    step = {
+        "path": "/testbed/x.py",
+        "edits": [{"oldText": "a = 1", "newText": "a = 2"}],
+    }
+    operations, capture = pi_edit_operations(
+        b"a = 1\nb = 2\n", b"a = 2\nb = 2\n", step
+    )
+    assert capture == {"status": "captured", "operations": 1, "replacement_bytes": 5}
+    assert operations[0]["start"] == 0 and operations[0]["end"] == 5
+    assert bytes.fromhex(operations[0]["replacement_hex"]) == b"a = 2"
+    _, fallback = pi_edit_operations(b"a = 1\n", b"a = 2\n", {
+        "path": "/testbed/x.py",
+        "edits": [{"oldText": "missing", "newText": "x"}],
+    })
+    assert fallback["status"] == "fallback"
+    _, mismatch = pi_edit_operations(b"a = 1\nb = 2\n", b"wrong\n", step)
+    assert mismatch["status"] == "fallback"
 
 
 def census_test(tmp):
@@ -190,6 +227,7 @@ def main():
         tmp = Path(directory)
         annotation_test(tmp / "annotation")
         selection_test(tmp / "selection")
+        operation_capture_test(tmp / "operation-capture")
         census_test(tmp / "census")
     with tempfile.TemporaryDirectory(prefix="agentvfs-g39-authority-") as directory:
         authority_test(Path(directory))

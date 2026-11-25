@@ -87,7 +87,7 @@ def checkpoint_for(step, boundary, remaining):
     return not later_tools or later_tools[0]["turn"] != turn
 
 
-def make_checkpoint(step, instance, sequence):
+def make_checkpoint(step, instance, sequence, source_orig):
     return {
         "kind": "verb",
         "verb": "checkpoint",
@@ -96,6 +96,7 @@ def make_checkpoint(step, instance, sequence):
         "tool_call": step["tool_call"],
         "tool": step["tool"],
         "checkpoint_sequence": sequence,
+        "source_orig": source_orig,
     }
 
 
@@ -136,6 +137,13 @@ def annotate_trajectory(instance, frozen_dir, generation_dir, out_dir):
         for key in ("turn", "tool_call", "tool"):
             if key in converted_step:
                 step[key] = converted_step[key]
+        if step["kind"] == "edit" and step.get("source") != "trace":
+            annotated.append({
+                "kind": "capture",
+                "name": "edit-preimage",
+                "path": step["path"],
+                "orig": frozen_index,
+            })
         annotated.append(step)
         trace = []
         next_index = frozen_index + 1
@@ -152,7 +160,7 @@ def annotate_trajectory(instance, frozen_dir, generation_dir, out_dir):
             converted_step, "tool", schedule[schedule_index:]
         ):
             checkpoints += 1
-            annotated.append(make_checkpoint(converted_step, instance, checkpoints))
+            annotated.append(make_checkpoint(converted_step, instance, checkpoints, frozen_index))
         frozen_index = next_index
         schedule_index += 1
     if schedule_index != len(schedule):
@@ -388,12 +396,90 @@ def seed_testbed(image, root):
             handle.write("\n.agentvfs/\n")
 
 
+def operation_fallback(reason):
+    return [], {"status": "fallback", "reason": reason, "operations": 0, "replacement_bytes": 0}
+
+
+def pi_edit_operations(preimage, postimage, step):
+    edits = step.get("edits")
+    if not edits:
+        return operation_fallback("not-a-pi-text-edit")
+    replacements = []
+    for edit in edits:
+        old = edit["oldText"].encode("utf-8", "surrogateescape")
+        new = edit["newText"].encode("utf-8", "surrogateescape")
+        if not old or preimage.count(old) != 1:
+            return operation_fallback("oldText is empty or not unique in the pre-image")
+        if len(new) > 256 * 1024:
+            return operation_fallback("replacement exceeds the AVC3 per-operation cap")
+        start = preimage.index(old)
+        replacements.append((start, start + len(old), new))
+    replacements.sort(key=lambda item: (item[0], item[1]))
+    if len(replacements) > 64 or sum(len(new) for _, _, new in replacements) > 512 * 1024:
+        return operation_fallback("operation count or total replacement bytes exceeds AVC3 caps")
+    output = bytearray()
+    cursor = 0
+    for start, end, new in replacements:
+        if start < cursor or end > len(preimage):
+            return operation_fallback("operations overlap in original-file coordinates")
+        output.extend(preimage[cursor:start])
+        output.extend(new)
+        cursor = end
+    output.extend(preimage[cursor:])
+    if bytes(output) != postimage:
+        return operation_fallback("operations do not reproduce the checkpoint post-image")
+    raw_path = step["path"]
+    if not raw_path.startswith("/testbed/"):
+        return operation_fallback("edit path is outside /testbed")
+    vpath = raw_path.removeprefix("/testbed").encode()
+    operations = [
+        {
+            "path_hex": vpath.hex(),
+            "start": start,
+            "end": end,
+            "replacement_hex": new.hex(),
+        }
+        for start, end, new in replacements
+    ]
+    return operations, {
+        "status": "captured",
+        "operations": len(operations),
+        "replacement_bytes": sum(len(new) for _, _, new in replacements),
+    }
+
+
+def capture_checkpoint_operations(run_dir, root, request, annotated):
+    source_orig = request.get("source_orig")
+    source = next(
+        (
+            step for step in annotated
+            if step["kind"] == "edit" and step.get("orig") == source_orig
+            and step.get("source") != "trace"
+        ),
+        None,
+    )
+    if source is None:
+        return operation_fallback(f"missing Pi edit source for orig {source_orig}")
+    preimage_path = Path(run_dir) / "run/edit-preimages" / f"orig-{source_orig}.bin"
+    try:
+        preimage = preimage_path.read_bytes()
+    except OSError as error:
+        return operation_fallback(f"pre-image unavailable: {error}")
+    _, postimage_path = host_effect_path(root, source)
+    try:
+        postimage = postimage_path.read_bytes()
+    except OSError as error:
+        return operation_fallback(f"post-image unavailable: {error}")
+    return pi_edit_operations(preimage, postimage, source)
+
+
 def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
     """Replay as root for system-path fidelity, normalizing only /testbed ownership
     at each quiescent checkpoint so the host authority can harvest it. Git's
     safe.directory exception is scoped to this known workspace through the
     driver's environment, never a global config mutation.
     """
+    annotated = load_jsonl(annotated_path)
     root = Path(root)
     run_dir = Path(run_dir)
     (run_dir / "run").mkdir(parents=True, exist_ok=True)
@@ -435,6 +521,8 @@ def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
                 except (json.JSONDecodeError, FileNotFoundError):
                     continue
                 started = time.perf_counter()
+                edit_ops = []
+                operation_capture = {"status": "not_applicable", "operations": 0, "replacement_bytes": 0}
                 try:
                     if request["verb"] != "checkpoint":
                         raise ValueError(f"unsupported Gate39 verb: {request['verb']}")
@@ -444,13 +532,24 @@ def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
                         check=True,
                         capture_output=True,
                     )
+                    if request["tool"] == "edit":
+                        edit_ops, operation_capture = capture_checkpoint_operations(
+                            run_dir, root, request, annotated
+                        )
                     result = client.commit(
                         "trajectory",
                         agent=f"pi:{info['model']}",
                         task=info["instance"],
                         turn=request["turn"],
                         tool_call=request["tool_call"],
+                        edit_ops=edit_ops,
                     )
+                    if operation_capture["status"] == "captured":
+                        persisted = client.show(result["commit"])["commit"]["commit"]["edit_ops"]
+                        if persisted != edit_ops:
+                            raise AssertionError(
+                                f"edit operations changed during persistence: {persisted} != {edit_ops}"
+                            )
                     error = None
                     ok = True
                 except Exception as caught:
@@ -460,9 +559,11 @@ def docker_replay(client, info, annotated_path, root, run_dir, repo_root):
                 metrics.append({
                     "seq": request["seq"],
                     "pc": request.get("pc"),
+                    "source_orig": request.get("source_orig"),
                     "turn": request["turn"],
                     "tool_call": request["tool_call"],
                     "tool": request["tool"],
+                    "operation_capture": operation_capture,
                     "commit": result.get("commit") if result else None,
                     "latency_ms": (time.perf_counter() - started) * 1000,
                     "ok": ok,
@@ -504,7 +605,7 @@ def validate_replay(run_dir, metrics, driver_rc, tool_results):
         record = json.loads(line.split("STEP ", 1)[1])
         if record.get("kind") in EXECUTABLE_KINDS and record.get("orig") is not None:
             executed.add(record["orig"])
-        if record.get("orig") is not None:
+        if record.get("orig") is not None and record.get("kind") != "capture":
             actual_rc.setdefault(record["orig"], record["rc"])
         if record.get("kind") == "verb" and record.get("rc") != 0:
             verb_failures.append(record)
@@ -542,6 +643,29 @@ def validate_replay(run_dir, metrics, driver_rc, tool_results):
         "missing_steps": 0,
         "generation_rc_pairs": compared,
         "generation_rc_mismatches": 0,
+    }
+
+
+def operation_capture_summary(metrics):
+    captures = [
+        metric.get(
+            "operation_capture",
+            {"status": "not_applicable", "operations": 0, "replacement_bytes": 0},
+        )
+        for metric in metrics
+    ]
+    fallbacks = [
+        {"source_orig": metric.get("source_orig"), **capture}
+        for metric, capture in zip(metrics, captures)
+        if capture["status"] == "fallback"
+    ]
+    return {
+        "captured_commits": sum(
+            capture["status"] == "captured" for capture in captures
+        ),
+        "operations": sum(capture["operations"] for capture in captures),
+        "replacement_bytes": sum(capture["replacement_bytes"] for capture in captures),
+        "fallbacks": fallbacks,
     }
 
 
@@ -948,6 +1072,7 @@ def run_gate39(args):
                 "container_execution": "root; /testbed ownership normalized to the host uid at each quiescent checkpoint",
                 **replay_validation,
                 "commits": len(replay_metrics),
+                "operation_capture": operation_capture_summary(replay_metrics),
                 "distinct_commit_heads": len({m["commit"] for m in replay_metrics}),
                 "commit_latency_ms_total": sum(m["latency_ms"] for m in replay_metrics),
                 "all_repository_commits_succeeded": all(m["ok"] for m in replay_metrics),

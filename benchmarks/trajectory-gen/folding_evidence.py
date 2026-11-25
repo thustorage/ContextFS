@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-from collaboration_replay import effect_steps, load_jsonl
+from collaboration_replay import effect_steps, load_jsonl, operation_capture_summary
 
 
 def analyze_chains(annotated, replay_metrics):
@@ -41,6 +41,7 @@ def analyze_chains(annotated, replay_metrics):
         "max_session_effects_per_path": max((chain["effects"] for chain in chains), default=0),
         "multi_head_turns": sum(1 for heads in heads_by_turn.values() if len(heads) > 1),
         "multi_head_tool_calls": sum(1 for heads in heads_by_tool.values() if len(heads) > 1),
+        "operation_capture": operation_capture_summary(replay_metrics),
         "chains": chains,
     }
 
@@ -74,8 +75,11 @@ def find_latest_runs(matrix_dir, instances):
 
 def summarize_runs(runs):
     details = [analyze_run(run_dir) for run_dir in runs]
+    captured_operations = sum(
+        detail["operation_capture"]["operations"] for detail in details
+    )
     return {
-        "schema": "gate40-folding-evidence-v1",
+        "schema": "gate41-folding-evidence-v1",
         "episodes": len(details),
         "paths_with_multiple_session_effects": sum(
             detail["paths_with_multiple_session_effects"] for detail in details
@@ -88,9 +92,27 @@ def summarize_runs(runs):
         ),
         "multi_head_turns": sum(detail["multi_head_turns"] for detail in details),
         "multi_head_tool_calls": sum(detail["multi_head_tool_calls"] for detail in details),
+        "operation_capture": {
+            "captured_commits": sum(
+                detail["operation_capture"]["captured_commits"] for detail in details
+            ),
+            "operations": captured_operations,
+            "replacement_bytes": sum(
+                detail["operation_capture"]["replacement_bytes"] for detail in details
+            ),
+            "fallbacks": [
+                {"instance": detail["instance"], **fallback}
+                for detail in details
+                for fallback in detail["operation_capture"]["fallbacks"]
+            ],
+        },
         "episodes_detail": details,
         "scope": "real Pi session edit chains and actual replay commit heads",
-        "limitation": "Gate39 replay commits carry provenance but no AVC3 edit_ops; these are folding candidates, not measured operation compatibility or automatic-merge gains",
+        "limitation": (
+            "real Pi edits produce verified AVC3 operations; write/exec effects remain snapshots and folding gains require separate merge evaluation"
+            if captured_operations
+            else "no AVC3 edit_ops were captured; these are folding candidates, not measured operation compatibility or automatic-merge gains"
+        ),
     }
 
 

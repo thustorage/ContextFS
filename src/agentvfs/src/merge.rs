@@ -27,6 +27,11 @@
 //! v4 chunks, or bounded non-overlapping text edits may merge cleanly; every
 //! other case conflicts, classified per [`MergeConflictKind`].
 //!
+//! Direct single-parent operation chains are accepted only when every changed
+//! link replays exactly to its recorded tree. Multi-commit chains are normalized
+//! into base-coordinate byte ranges; missing/tampered operations, merge links,
+//! excessive depth, and failed replay fall back without changing the DAG.
+//!
 //! Beyond the per-path decision, an ancestry pass reports
 //! [`MergeConflictKind::Structural`] at a path that resolved to a non-tree
 //! entry or a deletion while some path below it (`p/...`) still resolves to
@@ -616,6 +621,7 @@ fn sides_equal(store: &ObjectStore, a: Option<&Entry>, b: Option<&Entry>) -> Res
 const MAX_TEXT_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEXT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT_DIFF_DISTANCE: usize = 256;
+const MAX_OPERATION_CHAIN_COMMITS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TextChange<'a> {
@@ -790,6 +796,12 @@ fn diff_text<'a>(base: &[&'a [u8]], side: &[&'a [u8]], side_id: u8) -> Option<Ve
     Some(changes_from_matches(base, side, matches, side_id))
 }
 
+fn diff_bytes<'a>(base: &'a [u8], side: &'a [u8], side_id: u8) -> Option<Vec<TextChange<'a>>> {
+    let base_parts: Vec<&[u8]> = base.iter().map(std::slice::from_ref).collect();
+    let side_parts: Vec<&[u8]> = side.iter().map(std::slice::from_ref).collect();
+    diff_text(&base_parts, &side_parts, side_id)
+}
+
 fn changes_conflict(a: &TextChange<'_>, b: &TextChange<'_>) -> bool {
     if a.side == b.side {
         return false;
@@ -931,6 +943,19 @@ fn open_merge_blob(
     }
 }
 
+fn read_bounded_blob(store: &ObjectStore, entry: &Entry) -> Result<Option<Vec<u8>>> {
+    if entry.kind != EntryKind::Blob {
+        return Ok(None);
+    }
+    let Some(view) = open_merge_blob(store, &entry.hash)? else {
+        return Ok(None);
+    };
+    if view.payload_size > MAX_TEXT_BLOB_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(store.read_blob(&entry.hash)?))
+}
+
 fn operation_changes<'a>(
     commit: &'a crate::commit::Commit,
     path: &[u8],
@@ -956,6 +981,67 @@ fn operation_changes<'a>(
     Some(changes)
 }
 
+fn operation_chain_changes<'a>(
+    store: &ObjectStore,
+    commits: MergeCommits,
+    path: &[u8],
+    base_bytes: &'a [u8],
+    head_bytes: &'a [u8],
+    head_commit: &'a crate::commit::Commit,
+    side: u8,
+) -> Result<Option<Vec<TextChange<'a>>>> {
+    let head = if side == 0 { commits.ours } else { commits.theirs };
+    let mut current = head;
+    let mut chain_len = 0usize;
+    while current != commits.base {
+        chain_len += 1;
+        if chain_len > MAX_OPERATION_CHAIN_COMMITS {
+            return Ok(None);
+        }
+        let commit = store.read_commit(&current)?;
+        if commit.parents.len() != 1 {
+            return Ok(None);
+        }
+        let parent = commit.parents[0];
+        let current_root = store.tree_root_for_ref(&current)?;
+        let Some(current_entry) = lookup_path(store, &current_root, path)? else {
+            return Ok(None);
+        };
+        let parent_root = store.tree_root_for_ref(&parent)?;
+        let Some(parent_entry) = lookup_path(store, &parent_root, path)? else {
+            return Ok(None);
+        };
+        if current_entry.kind != parent_entry.kind {
+            return Ok(None);
+        }
+        if current_entry.hash != parent_entry.hash {
+            let Some(current_bytes) = read_bounded_blob(store, &current_entry)? else {
+                return Ok(None);
+            };
+            let Some(parent_bytes) = read_bounded_blob(store, &parent_entry)? else {
+                return Ok(None);
+            };
+            let Some(changes) = operation_changes(&commit, path, side) else {
+                return Ok(None);
+            };
+            if apply_byte_changes(&parent_bytes, &changes).as_ref() != Some(&current_bytes) {
+                return Ok(None);
+            }
+        }
+        current = parent;
+    }
+    if chain_len == 1 {
+        return Ok(operation_changes(head_commit, path, side));
+    }
+    let Some(changes) = diff_bytes(base_bytes, head_bytes, side) else {
+        return Ok(None);
+    };
+    if apply_byte_changes(base_bytes, &changes).as_deref() != Some(head_bytes) {
+        return Ok(None);
+    }
+    Ok(Some(changes))
+}
+
 fn try_merge_operations(
     store: &ObjectStore,
     commits: MergeCommits,
@@ -978,15 +1064,6 @@ fn try_merge_operations(
     };
     let ours_commit = store.read_commit(&commits.ours)?;
     let theirs_commit = store.read_commit(&commits.theirs)?;
-    if ours_commit.parents != vec![commits.base] || theirs_commit.parents != vec![commits.base] {
-        return Ok(None);
-    }
-    let Some(mut ours_changes) = operation_changes(&ours_commit, path, 0) else {
-        return Ok(None);
-    };
-    let Some(theirs_changes) = operation_changes(&theirs_commit, path, 1) else {
-        return Ok(None);
-    };
     let Some(base_view) = open_merge_blob(store, &base.hash)? else {
         return Ok(None);
     };
@@ -1005,11 +1082,28 @@ fn try_merge_operations(
     let base_bytes = store.read_blob(&base.hash)?;
     let ours_bytes = store.read_blob(&ours.hash)?;
     let theirs_bytes = store.read_blob(&theirs.hash)?;
-    if apply_byte_changes(&base_bytes, &ours_changes).as_ref() != Some(&ours_bytes)
-        || apply_byte_changes(&base_bytes, &theirs_changes).as_ref() != Some(&theirs_bytes)
-    {
+    let Some(mut ours_changes) = operation_chain_changes(
+        store,
+        commits,
+        path,
+        &base_bytes,
+        &ours_bytes,
+        &ours_commit,
+        0,
+    )? else {
         return Ok(None);
-    }
+    };
+    let Some(theirs_changes) = operation_chain_changes(
+        store,
+        commits,
+        path,
+        &base_bytes,
+        &theirs_bytes,
+        &theirs_commit,
+        1,
+    )? else {
+        return Ok(None);
+    };
     ours_changes.extend(theirs_changes);
     let Some(content) = merge_byte_changes(&base_bytes, ours_changes) else {
         return Ok(None);
@@ -1625,6 +1719,152 @@ mod tests {
         );
         let conflicts =
             expect_conflicts(three_way_merge(&s, &base, &overlapping, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
+    }
+
+    #[test]
+    fn multi_commit_operation_chains_fold_and_merge() {
+        let (_dir, s) = tmp_store();
+        let op = |start, end, replacement: &[u8]| crate::commit::EditOp {
+            path: b"/f".to_vec(),
+            start,
+            end,
+            replacement: replacement.to_vec(),
+        };
+        let base = commit_entries(&s, &[("/f", blob(&s, b"abcdefgh"))], vec![]);
+        let ours_1 = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aOOdefgh"))],
+            vec![base],
+            vec![op(1, 3, b"OO")],
+        );
+        let ours_neutral = commit_entries(
+            &s,
+            &[("/f", blob(&s, b"aOOdefgh")), ("/other", f(b"neutral"))],
+            vec![ours_1],
+        );
+        let ours_2 = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aOOdefZh"))],
+            vec![ours_neutral],
+            vec![op(6, 7, b"Z")],
+        );
+        let theirs = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abcdeTgh"))],
+            vec![base],
+            vec![op(5, 6, b"T")],
+        );
+        let wt = expect_merged(three_way_merge(&s, &base, &ours_2, &theirs).unwrap());
+        assert_eq!(s.read_blob(&wt.lookup(b"/f").unwrap().hash).unwrap(), b"aOOdeTZh");
+        assert_eq!(s.read_commit(&ours_2).unwrap().parents, vec![ours_neutral]);
+    }
+
+    #[test]
+    fn multi_commit_folding_normalizes_insertions_and_deletions() {
+        let (_dir, s) = tmp_store();
+        let op = |start, end, replacement: &[u8]| crate::commit::EditOp {
+            path: b"/f".to_vec(),
+            start,
+            end,
+            replacement: replacement.to_vec(),
+        };
+        let base = commit_entries(&s, &[("/f", blob(&s, b"abcdef"))], vec![]);
+        let ours_1 = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abXXcdef"))],
+            vec![base],
+            vec![op(2, 2, b"XX")],
+        );
+        let ours_2 = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abXXef"))],
+            vec![ours_1],
+            vec![op(4, 6, b"")],
+        );
+        let theirs = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"Tbcdef"))],
+            vec![base],
+            vec![op(0, 1, b"T")],
+        );
+        let wt = expect_merged(three_way_merge(&s, &base, &ours_2, &theirs).unwrap());
+        assert_eq!(s.read_blob(&wt.lookup(b"/f").unwrap().hash).unwrap(), b"TbXXef");
+    }
+
+    #[test]
+    fn operation_chain_depth_is_bounded() {
+        let (_dir, s) = tmp_store();
+        let op = |start, end, replacement: &[u8]| crate::commit::EditOp {
+            path: b"/f".to_vec(),
+            start,
+            end,
+            replacement: replacement.to_vec(),
+        };
+        let base = commit_entries(&s, &[("/f", blob(&s, b"abcdefgh"))], vec![]);
+        let mut head = base;
+        for index in 0..=MAX_OPERATION_CHAIN_COMMITS {
+            let content = if index % 2 == 0 { b"Xbcdefgh" } else { b"abcdefgh" };
+            let replacement = if index % 2 == 0 { b"X" } else { b"a" };
+            head = commit_entries_with_ops(
+                &s,
+                &[("/f", blob(&s, content))],
+                vec![head],
+                vec![op(0, 1, replacement)],
+            );
+        }
+        let theirs = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abcdeTgh"))],
+            vec![base],
+            vec![op(5, 6, b"T")],
+        );
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &head, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
+    }
+
+    #[test]
+    fn multi_commit_operation_chains_fail_closed_on_bad_links() {
+        let (_dir, s) = tmp_store();
+        let op = |start, end, replacement: &[u8]| crate::commit::EditOp {
+            path: b"/f".to_vec(),
+            start,
+            end,
+            replacement: replacement.to_vec(),
+        };
+        let base = commit_entries(&s, &[("/f", blob(&s, b"abcdefgh"))], vec![]);
+        let ours_1 = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aOOdefgh"))],
+            vec![base],
+            vec![op(1, 3, b"OO")],
+        );
+        let theirs = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abcdeTgh"))],
+            vec![base],
+            vec![op(5, 6, b"T")],
+        );
+        let missing_ops = commit_entries(&s, &[("/f", blob(&s, b"aOOdefZh"))], vec![ours_1]);
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &missing_ops, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
+
+        let tampered = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aXXdefgh"))],
+            vec![ours_1],
+            vec![op(6, 7, b"Z")],
+        );
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &tampered, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
+
+        let merge_link = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aOOdefZh"))],
+            vec![ours_1, base],
+            vec![op(6, 7, b"Z")],
+        );
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &merge_link, &theirs).unwrap());
         assert_eq!(conflicts.len(), 1);
     }
 

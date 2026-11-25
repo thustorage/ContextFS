@@ -20,7 +20,8 @@ def main():
          "tool_call": "call-3", "edits": []},
     ]
     metrics = [
-        {"turn": 1, "tool_call": "call-1", "commit": "c1"},
+        {"turn": 1, "tool_call": "call-1", "commit": "c1",
+         "operation_capture": {"status": "captured", "operations": 2, "replacement_bytes": 10}},
         {"turn": 1, "tool_call": "call-2", "commit": "c2"},
         {"turn": 2, "tool_call": "call-3", "commit": "c2"},
         {"turn": 2, "tool_call": "call-3", "commit": "c3"},
@@ -32,6 +33,10 @@ def main():
     assert result["multi_head_turns"] == 2
     assert result["multi_head_tool_calls"] == 1
     assert result["chains"][0]["origs"] == [1, 2]
+    assert result["operation_capture"]["operations"] == 2
+    assert result["operation_capture"]["captured_commits"] == 1
+    assert result["operation_capture"]["replacement_bytes"] == 10
+    assert result["operation_capture"]["fallbacks"] == []
     print("test_folding_evidence: all assertions passed")
 
 

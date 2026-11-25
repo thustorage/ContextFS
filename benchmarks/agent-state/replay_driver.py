@@ -10,6 +10,8 @@ steps deterministically:
            the mounted mirror
   write  — write file (pi write-tool semantics)
   edit   — unique oldText->newText replacement (pi edit-tool semantics)
+  capture — save an edit's pre-image under run-dir for optional AVC3 operation
+           construction (Gate40+ only; ordinary annotated trajectories omit it)
   toolcall — replay one recorded SaaS tool call against the in-guest
            AutomationBench episode world (heap-state family; JSONL to the
            ab_playback serve process — see step_toolcall)
@@ -1138,6 +1140,26 @@ class Driver:
         self._exec_log(self.pc, s["command"], rc, out)
         return rc
 
+    def step_capture(self, s):
+        p = Path(s["path"])
+        if not p.is_absolute():
+            p = Path(self.workspace) / p
+        out = self.run_dir / "edit-preimages"
+        out.mkdir(parents=True, exist_ok=True)
+        try:
+            content = p.read_bytes()
+        except OSError as error:
+            print(f"capture edit preimage {p}: {error}", file=sys.stderr)
+            return 1
+        orig = s["orig"]
+        (out / f"orig-{orig}.bin").write_bytes(content)
+        (out / f"orig-{orig}.json").write_text(json.dumps({
+            "orig": orig,
+            "path": s["path"],
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }))
+        return 0
+
     def step_write(self, s):
         p = Path(s["path"])
         if not p.is_absolute():
@@ -1856,6 +1878,9 @@ class Driver:
                 finally:
                     self._census_marker(f"end {i}:{orig}")
                 detail = s["command"][:80]
+            elif kind == "capture":
+                rc = self.step_capture(s)
+                detail = s["path"]
             elif kind == "write":
                 rc = self.step_write(s)
                 detail = s["path"]

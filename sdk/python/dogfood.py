@@ -35,6 +35,10 @@ Run it with the binary env var:
 
 or through unittest discovery, which picks it up via
 ``sdk/python/tests/test_dogfood.py`` (skipped unless the binary exists).
+
+``NetworkDogfood`` below adds the p142 two-authority scenario: direct-HTTP
+clone, exact-commit push, stale-push rejection, pull merge, and remote restart.
+It uses the same SDK without introducing a second remote client protocol.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -67,6 +72,7 @@ REQUIRED_CAPABILITIES = (
 )
 WATCH_TIMEOUT_MS = 30000
 READY_TIMEOUT_SECS = 120.0
+REMOTE_TOKEN = "agentvfs-p142-sdk-token"
 
 
 def repo_bin() -> str:
@@ -125,17 +131,30 @@ class Sidecar:
         self.store = os.path.join(directory, "store")
         self.socket = os.path.join(directory, f"repo-{tag}.sock")
         self.process: subprocess.Popen | None = None
+        self.remote_url: str | None = None
+        self.listen = False
         self._logs: list = []
 
-    def start(self) -> None:
+    def start(self, listen=None) -> None:
+        if listen is not None:
+            self.listen = listen
         try:
             out = open(os.path.join(self.directory, f"serve-{self.tag}.out"), "wb")
             err = open(os.path.join(self.directory, f"serve-{self.tag}.err"), "wb")
             self._logs = [out, err]
+            command = [repo_bin(), "serve", "--store", self.store, "--socket", self.socket]
+            if self.listen:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    port = probe.getsockname()[1]
+                command += ["--listen", f"127.0.0.1:{port}"]
+                self.remote_url = f"http://127.0.0.1:{port}"
+            env = dict(os.environ, AGENTVFS_REMOTE_TOKEN=REMOTE_TOKEN)
             self.process = subprocess.Popen(
-                [repo_bin(), "serve", "--store", self.store, "--socket", self.socket],
+                command,
                 stdout=out,
                 stderr=err,
+                env=env,
             )
             deadline = time.monotonic() + 30.0
             last = "socket never appeared"
@@ -609,6 +628,108 @@ class ThreeAgentDogfood(unittest.TestCase):
         self.assertTrue(forgotten["forgotten"])
         recovered_client.checkpoint()
         recovered_client.gc()
+
+
+@unittest.skipUnless(os.path.exists(repo_bin()), "agentvfs-repo binary is unavailable")
+class NetworkDogfood(unittest.TestCase):
+    def test_clone_push_pull_and_remote_restart(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="agentvfs-network-dogfood-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        source_dir = os.path.join(tmp, "source")
+        destination_dir = os.path.join(tmp, "destination")
+        os.makedirs(source_dir)
+        os.makedirs(destination_dir)
+        source = Sidecar(source_dir, "source")
+        destination = Sidecar(destination_dir, "destination")
+        source.start(listen=True)
+        destination.start()
+        self.addCleanup(source.shutdown)
+        self.addCleanup(destination.shutdown)
+        source_client = RepoClient(source.socket, timeout=60.0)
+        destination_client = RepoClient(destination.socket, timeout=60.0)
+        for client in (source_client, destination_client):
+            capabilities = client.ping()["capabilities"]
+            self.assertIn("artifact-fetch-v1", capabilities)
+            self.assertIn("remote-push-v1", capabilities)
+
+        source_root = os.path.join(source_dir, "root")
+        destination_root = os.path.join(destination_dir, "root")
+        source_client.workspace_create("main", "main", root=source_root)
+        with source_client.turn("main", agent="source", task="seed", turn=1) as turn:
+            with turn.tool_call("write-base"):
+                write_host_file(source_root, "/base.txt", "base")
+        c1 = turn.commit_id
+
+        cloned = destination_client.clone(source.remote_url, "main")
+        self.assertEqual(cloned["commit"], c1)
+        self.assertGreater(cloned["bytes_fetched"], 0)
+        destination_client.workspace_create("main", "main", from_head=c1, root=destination_root)
+        self.assertEqual(read_host_file(destination_root, "/base.txt"), "base")
+
+        with destination_client.turn("main", agent="destination", task="edit", turn=1) as turn:
+            with turn.tool_call("write-destination"):
+                write_host_file(destination_root, "/destination.txt", "destination")
+        c2 = turn.commit_id
+        pushed = destination_client.push(
+            source.remote_url,
+            "main",
+            "main",
+            "sdk-c2",
+            expected_old=c1,
+        )
+        self.assertEqual(pushed["commit"], c2)
+        source_client.refresh("main")
+        self.assertEqual(read_host_file(source_root, "/destination.txt"), "destination")
+
+        with source_client.turn("main", agent="source", task="advance", turn=2) as turn:
+            with turn.tool_call("write-source"):
+                write_host_file(source_root, "/source.txt", "source")
+        c3 = turn.commit_id
+        with destination_client.turn("main", agent="destination", task="advance", turn=2) as turn:
+            with turn.tool_call("write-divergent"):
+                write_host_file(destination_root, "/divergent.txt", "divergent")
+        c4 = turn.commit_id
+        with self.assertRaises(AgentVfsError) as rejected:
+            destination_client.push(
+                source.remote_url,
+                "main",
+                "main",
+                "sdk-c4-rejected",
+                expected_old=c2,
+            )
+        self.assertEqual(rejected.exception.kind, "would_block")
+        self.assertEqual(source_client.status("main")["head"], c3)
+
+        pulled = destination_client.pull(
+            "main",
+            source.remote_url,
+            "main",
+            agent="destination",
+            task="network-pull",
+            turn=3,
+            tool_call="pull",
+        )
+        self.assertTrue(pulled["merged"])
+        merge = pulled["merge"]["commit"]
+        self.assertEqual(
+            destination_client.show(merge)["commit"]["commit"]["parents"],
+            [c4, c3],
+        )
+        destination_client.refresh("main")
+        self.assertEqual(read_host_file(destination_root, "/source.txt"), "source")
+        self.assertEqual(read_host_file(destination_root, "/divergent.txt"), "divergent")
+
+        source.kill9()
+        source.start()
+        recovered_source = RepoClient(source.socket, timeout=60.0)
+        recovered_source.workspace_attach("main", root=source_root)
+        fetched = destination_client.fetch_remote(source.remote_url, "main")
+        self.assertEqual(fetched["commit"], c3)
+        self.assertEqual(fetched["ranges_fetched"], 0)
+        destination_client.checkpoint()
+        destination_client.gc()
+        recovered_source.checkpoint()
+        recovered_source.gc()
 
 
 def main(argv: list[str]) -> int:

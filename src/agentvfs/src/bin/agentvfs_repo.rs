@@ -139,6 +139,61 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "fetch-remote",
+        values: &[
+            "url",
+            "source-ref",
+            "remote-ref",
+            "expected-old",
+            "proxy",
+            "min-run-bytes",
+            "scheduling-policy",
+        ],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "clone",
+        values: &[
+            "url",
+            "source-ref",
+            "remote-ref",
+            "expected-old",
+            "proxy",
+            "min-run-bytes",
+            "scheduling-policy",
+        ],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "push",
+        values: &[
+            "url",
+            "source-ref",
+            "target-ref",
+            "expected-old",
+            "operation-id",
+        ],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "pull",
+        values: &[
+            "workspace",
+            "url",
+            "source-ref",
+            "remote-ref",
+            "expected-old",
+            "proxy",
+            "min-run-bytes",
+            "scheduling-policy",
+        ],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "fan-in",
         values: &["workspace", "operation-id"],
         multi: &["source"],
@@ -233,7 +288,7 @@ const OPS: &[Spec] = &[
 // Commit/merge-commit/revert all accept provenance flags.
 fn provenance_values(op: &str) -> &'static [&'static str] {
     match op {
-        "commit" | "merge-commit" | "revert" | "fan-in" => PROVENANCE,
+        "commit" | "merge-commit" | "revert" | "fan-in" | "pull" => PROVENANCE,
         _ => &[],
     }
 }
@@ -433,6 +488,37 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             }
             optional_hex(map, "expected-old", "expected_old", &mut request)?;
         }
+        "fetch-remote" | "clone" | "pull" => {
+            require(map, spec, "url", "url", &mut request)?;
+            require(map, spec, "source-ref", "source_ref", &mut request)?;
+            let source_ref = map.values.get("source-ref").expect("required source ref");
+            request.insert(
+                "remote_ref".into(),
+                json!(map
+                    .values
+                    .get("remote-ref")
+                    .cloned()
+                    .unwrap_or_else(|| format!("remotes/origin/{source_ref}"))),
+            );
+            optional_hex(map, "expected-old", "expected_old", &mut request)?;
+            optional(map, "proxy", "proxy", &mut request);
+            optional_u64(map, "min-run-bytes", "min_run_bytes", &mut request)?;
+            optional(map, "scheduling-policy", "scheduling_policy", &mut request);
+            if spec.op == "clone" {
+                request.insert("op".into(), json!("fetch-remote"));
+            }
+            if spec.op == "pull" {
+                require(map, spec, "workspace", "workspace", &mut request)?;
+                insert_provenance(map, &mut request)?;
+            }
+        }
+        "push" => {
+            require(map, spec, "url", "url", &mut request)?;
+            require(map, spec, "source-ref", "source_ref", &mut request)?;
+            require(map, spec, "target-ref", "target_ref", &mut request)?;
+            require(map, spec, "operation-id", "operation_id", &mut request)?;
+            optional_hex(map, "expected-old", "expected_old", &mut request)?;
+        }
         "fan-in" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
             require(map, spec, "operation-id", "operation_id", &mut request)?;
@@ -587,6 +673,7 @@ fn client_main(socket: &str, args: &[String]) -> ExitCode {
 fn serve_main(args: &[String]) -> ExitCode {
     let mut store = None;
     let mut socket = None;
+    let mut http_listen = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -598,10 +685,18 @@ fn serve_main(args: &[String]) -> ExitCode {
                 socket = args.get(index + 1).map(PathBuf::from);
                 index += 2;
             }
+            "--listen" => {
+                http_listen = args.get(index + 1).and_then(|value| value.parse().ok());
+                if http_listen.is_none() {
+                    emit_error("invalid_input", "--listen requires an IP:PORT address");
+                    return usage_exit();
+                }
+                index += 2;
+            }
             other => {
                 emit_error(
                     "invalid_input",
-                    &format!("serve takes only --store and --socket, got '{other}'"),
+                    &format!("serve takes only --store, --socket, and --listen, got '{other}'"),
                 );
                 return usage_exit();
             }
@@ -625,9 +720,13 @@ fn serve_main(args: &[String]) -> ExitCode {
         store.display(),
         socket.display()
     );
+    let remote_token =
+        http_listen.map(|_| std::env::var("AGENTVFS_REMOTE_TOKEN").unwrap_or_default());
     match authority::serve(ServeConfig {
         store_root: store,
         socket_path: socket,
+        http_listen,
+        remote_token,
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -642,7 +741,7 @@ fn serve_main(args: &[String]) -> ExitCode {
 
 fn usage_exit() -> ExitCode {
     eprintln!(
-        "usage: agentvfs-repo serve --store DIR --socket PATH\n       agentvfs-repo --socket PATH <op> [flags...]\nops: {}",
+        "usage: agentvfs-repo serve --store DIR --socket PATH [--listen IP:PORT]\n       agentvfs-repo --socket PATH <op> [flags...]\nops: {}",
         OPS.iter()
             .map(|spec| spec.op)
             .collect::<Vec<_>>()

@@ -9,6 +9,11 @@
 //! in a separate MemStore and are outside this filesystem closure protocol.
 //! Agent-state links are copied only when they name one of the supported
 //! filesystem object tags; other state representations fail loudly.
+//!
+//! AVPA artifacts wrap the same canonical records in a deterministic indexed
+//! envelope for direct-HTTP or Dragonfly-proxy Range fetch. The destination
+//! computes the missing set locally, verifies every object and the complete
+//! closure, and publishes refs only after fsync and expected-old checks.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -414,6 +419,575 @@ pub fn import_commit_closure(
     })
 }
 
+pub struct FileArtifactSource {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl FileArtifactSource {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+}
+
+impl crate::memsnap::RangeSource for FileArtifactSource {
+    fn get_all(&self, _path: &str) -> Result<Vec<u8>> {
+        let len = usize::try_from(self.len).map_err(|_| {
+            CasError::InvalidInput("artifact is too large for this platform".into())
+        })?;
+        let mut bytes = vec![0u8; len];
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut bytes, 0)?;
+        Ok(bytes)
+    }
+
+    fn get_range(&self, _path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| CasError::InvalidInput("artifact range overflow".into()))?;
+        if end > self.len {
+            return Err(CasError::Corrupt(format!(
+                "artifact range {offset}..{end} exceeds file length {}",
+                self.len
+            )));
+        }
+        let len = usize::try_from(len)
+            .map_err(|_| CasError::InvalidInput("artifact range is too large".into()))?;
+        let mut bytes = vec![0u8; len];
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut bytes, offset)?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HttpArtifactSource {
+    pub base: String,
+    pub proxy: Option<String>,
+    pub token: Option<String>,
+    pub task_id: Option<String>,
+    pub scheduling_policy: Option<String>,
+}
+
+impl HttpArtifactSource {
+    fn curl(&self, path: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>> {
+        let url = if path.is_empty() {
+            self.base.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/{}", self.base.trim_end_matches('/'), path)
+        };
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-sfS")
+            .arg("--max-time")
+            .arg("300")
+            .arg("--config")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(proxy) = &self.proxy {
+            cmd.arg("--proxy").arg(proxy);
+        } else {
+            cmd.arg("--noproxy").arg("*");
+        }
+        if let Some((offset, len)) = range {
+            if len == 0 {
+                return Err(CasError::InvalidInput(format!(
+                    "artifact range fetch {url}: zero-length range"
+                )));
+            }
+            let end = offset.checked_add(len - 1).ok_or_else(|| {
+                CasError::InvalidInput(format!("artifact range end overflows u64: {url}"))
+            })?;
+            cmd.arg("-r")
+                .arg(format!("{offset}-{end}"))
+                .arg("--max-filesize")
+                .arg(len.to_string());
+        }
+        cmd.arg(&url);
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| CasError::InvalidInput(format!("curl: {error}")))?;
+        let mut config = String::new();
+        for (name, value) in [
+            ("X-AgentVFS-Token", self.token.as_ref()),
+            (
+                "X-Dragonfly-Content-For-Calculating-Task-ID",
+                self.task_id.as_ref(),
+            ),
+            (
+                "X-Dragonfly-Scheduling-Policy",
+                self.scheduling_policy.as_ref(),
+            ),
+        ] {
+            if let Some(value) = value {
+                if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+                    return Err(CasError::InvalidInput(format!(
+                        "HTTP header {name} contains a non-printable character"
+                    )));
+                }
+                let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+                config.push_str(&format!("header = \"{name}: {escaped}\"\n"));
+            }
+        }
+        child
+            .stdin
+            .take()
+            .expect("curl stdin")
+            .write_all(config.as_bytes())?;
+        let output = child
+            .wait_with_output()
+            .map_err(|error| CasError::InvalidInput(format!("curl: {error}")))?;
+        if !output.status.success() {
+            return Err(CasError::Missing(format!(
+                "curl {url}: exit {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        if let Some((_, len)) = range {
+            if output.stdout.len() as u64 != len {
+                return Err(CasError::Corrupt(format!(
+                    "artifact range {url} returned {} bytes, expected {len}",
+                    output.stdout.len()
+                )));
+            }
+        }
+        Ok(output.stdout)
+    }
+}
+
+impl crate::memsnap::RangeSource for HttpArtifactSource {
+    fn get_all(&self, path: &str) -> Result<Vec<u8>> {
+        self.curl(path, None)
+    }
+
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.curl(path, Some((offset, len)))
+    }
+}
+
+const ARTIFACT_MAGIC: &[u8; 8] = b"AVPA0001";
+const ARTIFACT_HEADER_LEN: u64 = 96;
+const ARTIFACT_INDEX_ENTRY_LEN: u64 = 81;
+const MAX_ARTIFACT_OBJECTS: u64 = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactExportOutcome {
+    pub commit: Hash,
+    pub stats: TransferStats,
+    pub artifact_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactFetchOutcome {
+    pub transfer: FetchOutcome,
+    pub bytes_fetched: u64,
+    pub ranges_fetched: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArtifactFetchOptions {
+    min_run_bytes: u64,
+    require_fast_forward: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtifactEntry {
+    key: Hash,
+    tag: Vec<u8>,
+    record_offset: u64,
+    record_len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtifactIndex {
+    root: Hash,
+    entries: Vec<ArtifactEntry>,
+    total_len: u64,
+}
+
+fn artifact_record_len(tag_len: usize, body_len: u64) -> Result<u64> {
+    (1u64 + 32 + 8)
+        .checked_add(tag_len as u64)
+        .and_then(|value| value.checked_add(body_len))
+        .ok_or_else(|| CasError::InvalidInput("artifact record length overflow".into()))
+}
+
+fn put_u64(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn get_u64(input: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(
+        input[offset..offset + 8]
+            .try_into()
+            .expect("fixed u64 field"),
+    )
+}
+
+/// Export a deterministic, range-addressable filesystem commit artifact.
+/// Object records use the canonical AVCL encoding; the prefix makes each
+/// record independently fetchable without changing the object identities.
+pub fn export_commit_artifact(
+    source: &ObjectStore,
+    root: &Hash,
+    writer: &mut dyn Write,
+) -> Result<ArtifactExportOutcome> {
+    let _pins = TransferPin::acquire(source, &transfer_id("artifact-export"), Some(root))?;
+    let mut exported = Vec::new();
+    let (stats, manifests) = visit_commit_closure(source, root, &mut |key, tag, body| {
+        if exported.len() as u64 >= MAX_ARTIFACT_OBJECTS {
+            return Err(CasError::InvalidInput(format!(
+                "artifact exceeds the {MAX_ARTIFACT_OBJECTS}-object limit"
+            )));
+        }
+        exported.push((*key, tag.to_vec(), body.len() as u64));
+        Ok(())
+    })?;
+    verify_manifests(source, &manifests)?;
+
+    let count = exported.len() as u64;
+    let index_len = count
+        .checked_mul(ARTIFACT_INDEX_ENTRY_LEN)
+        .ok_or_else(|| CasError::InvalidInput("artifact index length overflow".into()))?;
+    let data_start = ARTIFACT_HEADER_LEN
+        .checked_add(index_len)
+        .ok_or_else(|| CasError::InvalidInput("artifact data offset overflow".into()))?;
+    let mut index = Vec::with_capacity(index_len as usize);
+    let mut offset = data_start;
+    let mut expected = Vec::with_capacity(exported.len());
+    for (key, tag, body_len) in exported {
+        let record_len = artifact_record_len(tag.len(), body_len)?;
+        index.extend_from_slice(&key.0);
+        index.push(tag.len() as u8);
+        index.extend_from_slice(&tag);
+        index.resize(index.len() + (MAX_TAG_LEN - tag.len()), 0);
+        put_u64(&mut index, offset);
+        put_u64(&mut index, record_len);
+        expected.push((key, tag, body_len, offset));
+        offset = offset
+            .checked_add(record_len)
+            .ok_or_else(|| CasError::InvalidInput("artifact length overflow".into()))?;
+    }
+    let index_hash = blake3::hash(&index);
+
+    writer.write_all(ARTIFACT_MAGIC)?;
+    writer.write_all(&root.0)?;
+    writer.write_all(&count.to_le_bytes())?;
+    writer.write_all(&index_len.to_le_bytes())?;
+    writer.write_all(index_hash.as_bytes())?;
+    writer.write_all(&offset.to_le_bytes())?;
+    writer.write_all(&index)?;
+
+    let mut position = 0usize;
+    let mut write_offset = data_start;
+    visit_commit_closure(source, root, &mut |key, tag, body| {
+        let (expected_key, expected_tag, expected_len, expected_offset) = &expected[position];
+        if expected_key != key
+            || expected_tag.as_slice() != tag
+            || *expected_len != body.len() as u64
+            || *expected_offset != write_offset
+        {
+            return Err(CasError::Corrupt(
+                "source object changed while exporting an immutable artifact".into(),
+            ));
+        }
+        position += 1;
+        write_offset += artifact_record_len(tag.len(), body.len() as u64)?;
+        writer.write_all(&(tag.len() as u8).to_le_bytes())?;
+        writer.write_all(&key.0)?;
+        writer.write_all(&(body.len() as u64).to_le_bytes())?;
+        writer.write_all(tag)?;
+        writer.write_all(body)?;
+        Ok(())
+    })?;
+    writer.flush()?;
+    Ok(ArtifactExportOutcome {
+        commit: *root,
+        stats,
+        artifact_bytes: offset,
+    })
+}
+
+fn read_artifact_index(
+    source: &dyn crate::memsnap::RangeSource,
+    path: &str,
+    expected_root: &Hash,
+) -> Result<(ArtifactIndex, u64)> {
+    let header = source.get_range(path, 0, ARTIFACT_HEADER_LEN)?;
+    if header.len() != ARTIFACT_HEADER_LEN as usize || &header[..8] != ARTIFACT_MAGIC {
+        return Err(CasError::InvalidInput(
+            "invalid commit artifact header".into(),
+        ));
+    }
+    let root = Hash(header[8..40].try_into().expect("artifact root"));
+    if root != *expected_root {
+        return Err(CasError::InvalidInput(format!(
+            "artifact root {root} does not match requested commit {expected_root}"
+        )));
+    }
+    let count = get_u64(&header, 40);
+    let index_len = get_u64(&header, 48);
+    if count == 0 || count > MAX_ARTIFACT_OBJECTS {
+        return Err(CasError::InvalidInput(format!(
+            "artifact object count {count} is outside 1..={MAX_ARTIFACT_OBJECTS}"
+        )));
+    }
+    let expected_index_len = count
+        .checked_mul(ARTIFACT_INDEX_ENTRY_LEN)
+        .ok_or_else(|| CasError::InvalidInput("artifact index length overflow".into()))?;
+    if index_len != expected_index_len {
+        return Err(CasError::InvalidInput(
+            "artifact index length does not match its object count".into(),
+        ));
+    }
+    let total_len = get_u64(&header, 88);
+    let data_start = ARTIFACT_HEADER_LEN + index_len;
+    if total_len < data_start {
+        return Err(CasError::InvalidInput(
+            "artifact total length precedes its object data".into(),
+        ));
+    }
+    let index_bytes = source.get_range(path, ARTIFACT_HEADER_LEN, index_len)?;
+    if index_bytes.len() != index_len as usize
+        || blake3::hash(&index_bytes).as_bytes() != &header[56..88]
+    {
+        return Err(CasError::Corrupt(
+            "artifact index hash or length mismatch".into(),
+        ));
+    }
+
+    let mut entries = Vec::with_capacity(count as usize);
+    let mut seen = BTreeSet::new();
+    let mut expected_offset = data_start;
+    let mut root_seen = false;
+    for raw in index_bytes.chunks_exact(ARTIFACT_INDEX_ENTRY_LEN as usize) {
+        let key = Hash(raw[..32].try_into().expect("artifact index key"));
+        let tag_len = raw[32] as usize;
+        if !(1..=MAX_TAG_LEN).contains(&tag_len)
+            || raw[33 + tag_len..33 + MAX_TAG_LEN]
+                .iter()
+                .any(|byte| *byte != 0)
+        {
+            return Err(CasError::InvalidInput(
+                "artifact index contains a non-canonical object tag".into(),
+            ));
+        }
+        let tag = raw[33..33 + tag_len].to_vec();
+        let record_offset = get_u64(raw, 65);
+        let record_len = get_u64(raw, 73);
+        if record_offset != expected_offset || record_len < 1 + 32 + 8 + tag_len as u64 {
+            return Err(CasError::InvalidInput(
+                "artifact index has a gap, overlap, or invalid record length".into(),
+            ));
+        }
+        let body_len = record_len - (1 + 32 + 8 + tag_len as u64);
+        validate_object_header(&tag, body_len)?;
+        if !seen.insert(key) {
+            return Err(CasError::InvalidInput(format!(
+                "duplicate artifact object {key}"
+            )));
+        }
+        if key == root {
+            if tag != COMMIT_TAG {
+                return Err(CasError::InvalidInput(
+                    "artifact root does not name a commit object".into(),
+                ));
+            }
+            root_seen = true;
+        }
+        expected_offset = expected_offset
+            .checked_add(record_len)
+            .ok_or_else(|| CasError::InvalidInput("artifact length overflow".into()))?;
+        entries.push(ArtifactEntry {
+            key,
+            tag,
+            record_offset,
+            record_len,
+        });
+    }
+    if !root_seen || expected_offset != total_len {
+        return Err(CasError::InvalidInput(
+            "artifact is missing its root or has an inconsistent total length".into(),
+        ));
+    }
+    Ok((
+        ArtifactIndex {
+            root,
+            entries,
+            total_len,
+        },
+        ARTIFACT_HEADER_LEN + index_len,
+    ))
+}
+
+fn parse_artifact_record<'a>(entry: &ArtifactEntry, bytes: &'a [u8]) -> Result<&'a [u8]> {
+    if bytes.len() as u64 != entry.record_len || bytes.is_empty() {
+        return Err(CasError::Corrupt(format!(
+            "artifact record {} has an invalid length",
+            entry.key
+        )));
+    }
+    let tag_len = bytes[0] as usize;
+    if tag_len != entry.tag.len() || bytes.len() < 1 + 32 + 8 + tag_len {
+        return Err(CasError::Corrupt(format!(
+            "artifact record {} has an invalid tag",
+            entry.key
+        )));
+    }
+    let key = Hash(bytes[1..33].try_into().expect("artifact record key"));
+    let body_len = get_u64(bytes, 33);
+    let tag = &bytes[41..41 + tag_len];
+    let body = &bytes[41 + tag_len..];
+    if key != entry.key || tag != entry.tag || body.len() as u64 != body_len {
+        return Err(CasError::Corrupt(format!(
+            "artifact record {} does not match its index",
+            entry.key
+        )));
+    }
+    validate_object(tag, &key, body)?;
+    Ok(body)
+}
+
+/// Fetch only missing objects from an immutable artifact. Completed ranges
+/// are durable before this returns, so retrying after a transport failure
+/// resumes at object/run granularity rather than replaying the whole closure.
+pub fn fetch_commit_artifact(
+    destination: &ObjectStore,
+    source: &dyn crate::memsnap::RangeSource,
+    path: &str,
+    root: &Hash,
+    remote_ref: &str,
+    expected_old: Option<Hash>,
+    min_run_bytes: u64,
+) -> Result<ArtifactFetchOutcome> {
+    fetch_commit_artifact_impl(
+        destination,
+        source,
+        path,
+        root,
+        remote_ref,
+        expected_old,
+        ArtifactFetchOptions {
+            min_run_bytes,
+            require_fast_forward: false,
+        },
+    )
+}
+
+pub fn push_commit_artifact(
+    destination: &ObjectStore,
+    source: &dyn crate::memsnap::RangeSource,
+    path: &str,
+    root: &Hash,
+    target_ref: &str,
+    expected_old: Option<Hash>,
+) -> Result<ArtifactFetchOutcome> {
+    fetch_commit_artifact_impl(
+        destination,
+        source,
+        path,
+        root,
+        target_ref,
+        expected_old,
+        ArtifactFetchOptions {
+            min_run_bytes: 1,
+            require_fast_forward: true,
+        },
+    )
+}
+
+fn fetch_commit_artifact_impl(
+    destination: &ObjectStore,
+    source: &dyn crate::memsnap::RangeSource,
+    path: &str,
+    root: &Hash,
+    remote_ref: &str,
+    expected_old: Option<Hash>,
+    options: ArtifactFetchOptions,
+) -> Result<ArtifactFetchOutcome> {
+    let (index, mut bytes_fetched) = read_artifact_index(source, path, root)?;
+    assert_expected_ref(destination, remote_ref, expected_old)?;
+    let _pins = TransferPin::acquire(destination, &transfer_id("artifact-import"), Some(root))?;
+    let mut stats = TransferStats::default();
+    let mut ranges_fetched = 0u64;
+    let mut position = 0usize;
+    while position < index.entries.len() {
+        if destination.object_exists(&index.entries[position].key) {
+            stats.objects_present += 1;
+            position += 1;
+            continue;
+        }
+        let start = position;
+        let start_offset = index.entries[start].record_offset;
+        let mut end = start + 1;
+        let mut span = index.entries[start].record_len;
+        while span < options.min_run_bytes && end < index.entries.len() {
+            span = span
+                .checked_add(index.entries[end].record_len)
+                .ok_or_else(|| CasError::InvalidInput("artifact range length overflow".into()))?;
+            end += 1;
+        }
+        let bytes = source.get_range(path, start_offset, span)?;
+        if bytes.len() as u64 != span {
+            return Err(CasError::Corrupt(format!(
+                "artifact range returned {} bytes, expected {span}",
+                bytes.len()
+            )));
+        }
+        bytes_fetched = bytes_fetched
+            .checked_add(span)
+            .ok_or_else(|| CasError::InvalidInput("artifact fetch byte count overflow".into()))?;
+        ranges_fetched += 1;
+        let mut record_start = 0usize;
+        for entry in &index.entries[start..end] {
+            let record_end = record_start + entry.record_len as usize;
+            let body = parse_artifact_record(entry, &bytes[record_start..record_end])?;
+            record_start = record_end;
+            if destination.object_exists(&entry.key) {
+                stats.objects_present += 1;
+                continue;
+            }
+            destination.write_transfer_object_keyed(&entry.tag, body, &entry.key)?;
+            stats.objects += 1;
+            stats.bytes = stats
+                .bytes
+                .checked_add(body.len() as u64)
+                .ok_or_else(|| CasError::InvalidInput("transfer byte count overflow".into()))?;
+        }
+        position = end;
+    }
+    verify_destination(destination, &index.root)?;
+    if options.require_fast_forward {
+        if let Some(old) = expected_old {
+            if !crate::merge::is_ancestor(destination, &old, &index.root)? {
+                return Err(CasError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("push to '{remote_ref}' is not a fast-forward"),
+                )));
+            }
+        }
+    }
+    publish_ref(destination, &index.root, remote_ref, expected_old)?;
+    debug_assert_eq!(
+        index.total_len,
+        index
+            .entries
+            .last()
+            .map_or(0, |entry| { entry.record_offset + entry.record_len })
+    );
+    Ok(ArtifactFetchOutcome {
+        transfer: FetchOutcome {
+            commit: index.root,
+            remote_ref: remote_ref.to_string(),
+            stats,
+        },
+        bytes_fetched,
+        ranges_fetched,
+    })
+}
+
 fn fetch_commit_with_source_pins(
     source: &ObjectStore,
     root: &Hash,
@@ -813,6 +1387,328 @@ mod tests {
         std::fs::remove_file(source.object_path(&history.blob)).unwrap();
         assert!(fetch_commit(&source, &history.head, &destination, "child", None).is_err());
         assert_eq!(destination.read_ref("child").unwrap(), None);
+    }
+
+    struct MemoryArtifact {
+        bytes: Vec<u8>,
+        ranges: std::cell::RefCell<Vec<(u64, u64)>>,
+        calls: std::cell::Cell<u64>,
+        fail_call: std::cell::Cell<Option<u64>>,
+    }
+
+    impl MemoryArtifact {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes,
+                ranges: std::cell::RefCell::new(Vec::new()),
+                calls: std::cell::Cell::new(0),
+                fail_call: std::cell::Cell::new(None),
+            }
+        }
+    }
+
+    impl crate::memsnap::RangeSource for MemoryArtifact {
+        fn get_all(&self, _path: &str) -> Result<Vec<u8>> {
+            Ok(self.bytes.clone())
+        }
+
+        fn get_range(&self, _path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+            let call = self.calls.get() + 1;
+            self.calls.set(call);
+            self.ranges.borrow_mut().push((offset, len));
+            if self.fail_call.get() == Some(call) {
+                self.fail_call.set(None);
+                return Err(CasError::InvalidInput(
+                    "injected artifact transport interruption".into(),
+                ));
+            }
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| CasError::InvalidInput("range overflow".into()))?;
+            if end > self.bytes.len() as u64 {
+                return Err(CasError::Corrupt("range exceeds artifact".into()));
+            }
+            Ok(self.bytes[offset as usize..end as usize].to_vec())
+        }
+    }
+
+    fn artifact(source: &ObjectStore, root: &Hash) -> (ArtifactExportOutcome, Vec<u8>) {
+        let mut bytes = Vec::new();
+        let outcome = export_commit_artifact(source, root, &mut bytes).unwrap();
+        assert_eq!(outcome.artifact_bytes, bytes.len() as u64);
+        (outcome, bytes)
+    }
+
+    #[test]
+    fn artifact_roundtrip_is_deterministic_and_thin() {
+        let (_source_dir, source) = pack_store(5);
+        let history = history(&source);
+        let (exported, bytes) = artifact(&source, &history.head);
+        let mut second = Vec::new();
+        export_commit_artifact(&source, &history.head, &mut second).unwrap();
+        assert_eq!(bytes, second);
+
+        let (_full_dir, full) = pack_store(4);
+        let full_outcome = fetch_commit_artifact(
+            &full,
+            &MemoryArtifact::new(bytes.clone()),
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(full_outcome.transfer.stats.objects, exported.stats.objects);
+        assert_eq!(full_outcome.transfer.stats.objects_present, 0);
+        assert_eq!(full.read_blob(&history.blob).unwrap(), history.content);
+        assert_eq!(
+            full.read_commit(&history.head).unwrap().parents,
+            vec![history.base]
+        );
+
+        let (_thin_dir, thin) = pack_store(5);
+        fetch_commit(&source, &history.base, &thin, "seed", None).unwrap();
+        let transport = MemoryArtifact::new(bytes.clone());
+        let thin_outcome = fetch_commit_artifact(
+            &thin,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(thin_outcome.transfer.stats.objects < exported.stats.objects);
+        assert!(thin_outcome.transfer.stats.objects_present > 0);
+        assert!(thin_outcome.bytes_fetched < full_outcome.bytes_fetched);
+        assert_eq!(thin.read_blob(&history.blob).unwrap(), history.content);
+
+        let before_ranges = transport.calls.get();
+        let retry = fetch_commit_artifact(
+            &thin,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            Some(history.head),
+            1,
+        )
+        .unwrap();
+        assert_eq!(retry.transfer.stats.objects, 0);
+        assert_eq!(retry.ranges_fetched, 0);
+        assert_eq!(transport.calls.get(), before_ranges + 2);
+        assert!(fetch_commit_artifact(
+            &thin,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            1,
+        )
+        .is_err());
+        checkpoint(&thin);
+        thin.gc(false).unwrap();
+        assert_eq!(thin.read_blob(&history.blob).unwrap(), history.content);
+    }
+
+    #[test]
+    fn artifact_range_coalescing_fetches_one_complete_data_span() {
+        let (_source_dir, source) = pack_store(5);
+        let (_destination_dir, destination) = pack_store(5);
+        let history = history(&source);
+        let (exported, bytes) = artifact(&source, &history.head);
+        let transport = MemoryArtifact::new(bytes);
+        let outcome = fetch_commit_artifact(
+            &destination,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            exported.artifact_bytes,
+        )
+        .unwrap();
+        assert_eq!(outcome.ranges_fetched, 1);
+        assert_eq!(outcome.bytes_fetched, exported.artifact_bytes);
+        assert_eq!(transport.ranges.borrow().len(), 3);
+        assert_eq!(
+            destination.read_blob(&history.blob).unwrap(),
+            history.content
+        );
+    }
+
+    #[test]
+    fn artifact_transport_failure_resumes_and_corruption_never_publishes() {
+        let (_source_dir, source) = pack_store(5);
+        let history = history(&source);
+        let (exported, bytes) = artifact(&source, &history.head);
+
+        let (_destination_dir, destination) = pack_store(5);
+        let transport = MemoryArtifact::new(bytes.clone());
+        transport.fail_call.set(Some(5));
+        assert!(fetch_commit_artifact(
+            &destination,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            1,
+        )
+        .is_err());
+        assert_eq!(destination.read_ref("remotes/agent/main").unwrap(), None);
+        let resumed = fetch_commit_artifact(
+            &destination,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(resumed.transfer.stats.objects < exported.stats.objects);
+        assert!(resumed.transfer.stats.objects_present > 0);
+        assert_eq!(
+            destination.read_ref("remotes/agent/main").unwrap(),
+            Some(history.head)
+        );
+
+        let (_corrupt_dir, corrupt_destination) = pack_store(5);
+        let mut corrupt = bytes;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(fetch_commit_artifact(
+            &corrupt_destination,
+            &MemoryArtifact::new(corrupt),
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            1,
+        )
+        .is_err());
+        assert_eq!(
+            corrupt_destination.read_ref("remotes/agent/main").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn artifact_push_requires_fast_forward_and_expected_old() {
+        let (_source_dir, source) = pack_store(5);
+        let (_destination_dir, destination) = pack_store(5);
+        let history = history(&source);
+        fetch_commit(&source, &history.base, &destination, "main", None).unwrap();
+        let (_, head_artifact) = artifact(&source, &history.head);
+        let outcome = push_commit_artifact(
+            &destination,
+            &MemoryArtifact::new(head_artifact),
+            "",
+            &history.head,
+            "main",
+            Some(history.base),
+        )
+        .unwrap();
+        assert_eq!(outcome.transfer.commit, history.head);
+        assert_eq!(destination.read_ref("main").unwrap(), Some(history.head));
+
+        let (_, base_artifact) = artifact(&source, &history.base);
+        let error = push_commit_artifact(
+            &destination,
+            &MemoryArtifact::new(base_artifact),
+            "",
+            &history.base,
+            "main",
+            Some(history.head),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not a fast-forward"), "{error}");
+        assert_eq!(destination.read_ref("main").unwrap(), Some(history.head));
+    }
+
+    #[test]
+    fn http_artifact_source_fetches_ranges_with_explicit_headers() {
+        let (_source_dir, source) = pack_store(5);
+        let (_destination_dir, destination) = pack_store(5);
+        let history = history(&source);
+        let (exported, bytes) = artifact(&source, &history.head);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_requests = std::sync::Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = std::io::Read::read(&mut stream, &mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                server_requests.lock().unwrap().push(request.clone());
+                let range = request
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().strip_prefix("bytes="))
+                            .flatten()
+                    })
+                    .unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start = start.parse::<usize>().unwrap();
+                let end = end.parse::<usize>().unwrap();
+                let body = &bytes[start..=end];
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    start,
+                    end,
+                    bytes.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        let transport = HttpArtifactSource {
+            base: format!("http://{address}/artifact"),
+            proxy: None,
+            token: Some("secret-token".into()),
+            task_id: Some(format!("agentvfs:avpa1:{}", history.head)),
+            scheduling_policy: Some("always".into()),
+        };
+        let outcome = fetch_commit_artifact(
+            &destination,
+            &transport,
+            "",
+            &history.head,
+            "remotes/agent/main",
+            None,
+            exported.artifact_bytes,
+        )
+        .unwrap();
+        assert_eq!(outcome.ranges_fetched, 1);
+        assert_eq!(
+            destination.read_blob(&history.blob).unwrap(),
+            history.content
+        );
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            assert!(request.contains("X-AgentVFS-Token: secret-token"));
+            assert!(request.contains("X-Dragonfly-Scheduling-Policy: always"));
+            assert!(request.contains(&format!(
+                "X-Dragonfly-Content-For-Calculating-Task-ID: agentvfs:avpa1:{}",
+                history.head
+            )));
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# gate33: resumable head watch, structured commit metadata, and SDK dogfood.
-# No network protocol, scale, or performance claim. Running-guest merge-back
-# evidence is separate: scripts/gate35-live-merge-back.sh.
+# gate33: resumable head watch, structured metadata, SDK dogfood, and the
+# direct-HTTP/Dragonfly-proxy-compatible repository artifact data plane.
+# No actual P2P fabric, TLS, scale, or performance claim. Running-guest
+# merge-back evidence is separate: scripts/gate35-live-merge-back.sh.
 
 set -u -o pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,14 +39,16 @@ fi
 run_cell full_suite cargo test -p agentvfs --locked
 run_cell watch_semantics cargo test -p agentvfs --locked --test authority watch_
 run_cell commit_metadata cargo test -p agentvfs --locked --test commit_metadata
+run_cell network_distribution cargo test -p agentvfs --locked --test authority_process p142_remote_clone_push_pull_and_recovery
 run_cell python_sdk env \
   AGENTVFS_REPO_BIN="$REPO/target/debug/agentvfs-repo" \
   PYTHONPATH="$REPO/sdk/python${PYTHONPATH:+:$PYTHONPATH}" \
   python3 -m unittest discover -s sdk/python/tests -v
 
-say "SCOPE: long-poll watch with reconnect resync, AVC1/AVC2 metadata,"
-say "SCOPE: and three independent SDK agent processes + authority restart."
-say "SCOPE: no network, scale, or performance claim; live merge-back is gate35."
+say "SCOPE: long-poll watch, AVC1/AVC2 metadata, immutable AVC artifacts,"
+say "SCOPE: direct-HTTP clone/fetch/push/pull, thin ranges, CAS, restart + GC,"
+say "SCOPE: three local SDK agents and a two-authority network SDK dogfood."
+say "SCOPE: no actual P2P fabric, TLS, scale, or performance claim; gate35 owns live merge-back."
 
 if (( fail > 0 )); then
   say "GATE33_FAIL ($fail checks)"

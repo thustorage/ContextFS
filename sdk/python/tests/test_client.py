@@ -25,7 +25,14 @@ import fake_authority  # noqa: E402
 HEX_A = "aa" * 32
 HEX_B = "bb" * 32
 HEX_C = "cc" * 32
-FULL_CAPABILITIES = ["fan-in", "remote-lifecycle", "watch-v1", "commit-metadata-v2"]
+FULL_CAPABILITIES = [
+    "fan-in",
+    "remote-lifecycle",
+    "watch-v1",
+    "commit-metadata-v2",
+    "artifact-fetch-v1",
+    "remote-push-v1",
+]
 
 
 class ClientTestCase(unittest.TestCase):
@@ -171,6 +178,82 @@ class WireShapeTest(ClientTestCase):
             [request["op"] for request in self.authority.requests],
             ["ping"],
             "the oversized request never reaches the authority",
+        )
+
+
+class RemoteOperationTest(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.authority.result_for(
+            "ping", {"pong": True, "capabilities": FULL_CAPABILITIES}
+        )
+        self.client.ping()
+
+    def test_clone_push_and_pull_wire_shapes(self):
+        self.authority.result_for("fetch-remote", {"commit": HEX_A})
+        cloned = self.client.clone(
+            "http://repo.example",
+            "main",
+            expected_old=HEX_B,
+            proxy="http://127.0.0.1:4001",
+            min_run_bytes=4194304,
+            scheduling_policy="always",
+        )
+        self.assertEqual(cloned["commit"], HEX_A)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "fetch-remote",
+                "url": "http://repo.example",
+                "source_ref": "main",
+                "remote_ref": "remotes/origin/main",
+                "expected_old": HEX_B,
+                "proxy": "http://127.0.0.1:4001",
+                "min_run_bytes": 4194304,
+                "scheduling_policy": "always",
+            },
+        )
+
+        self.authority.result_for("push", {"commit": HEX_B})
+        self.client.push(
+            "http://repo.example", "main", "main", "push-1", expected_old=HEX_A
+        )
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "push",
+                "url": "http://repo.example",
+                "source_ref": "main",
+                "target_ref": "main",
+                "expected_old": HEX_A,
+                "operation_id": "push-1",
+            },
+        )
+
+        self.authority.result_for("pull", {"merged": False, "plan": {"id": HEX_C}})
+        pulled = self.client.pull(
+            "ws",
+            "http://repo.example",
+            "main",
+            agent="agent-a",
+            task="task-1",
+            turn=3,
+            tool_call="pull",
+        )
+        self.assertFalse(pulled["merged"])
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "pull",
+                "workspace": "ws",
+                "url": "http://repo.example",
+                "source_ref": "main",
+                "remote_ref": "remotes/origin/main",
+                "agent": "agent-a",
+                "task": "task-1",
+                "turn": 3,
+                "tool_call": "pull",
+            },
         )
 
 

@@ -350,6 +350,127 @@ class RepoClient:
         return self.call("show", target=target)
 
     # ------------------------------------------------------------------
+    # network distribution
+    # ------------------------------------------------------------------
+
+    def fetch_remote(
+        self,
+        url: str,
+        source_ref: str,
+        remote_ref: Optional[str] = None,
+        expected_old: Optional[str] = None,
+        proxy: Optional[str] = None,
+        min_run_bytes: Optional[int] = None,
+        scheduling_policy: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Fetch a remote branch into a remote-tracking ref.
+
+        The local authority performs the HTTP/Dragonfly artifact transfer;
+        this client still talks only to its Unix socket. ``proxy`` is the
+        optional dfdaemon HTTP proxy. The remote-tracking ref advances by
+        expected-old CAS and never moves a workspace branch implicitly.
+        """
+        self.require_capability("artifact-fetch-v1")
+        return self.call(
+            "fetch-remote",
+            timeout=300.0 if timeout is None else timeout,
+            url=url,
+            source_ref=source_ref,
+            remote_ref=remote_ref or f"remotes/origin/{source_ref}",
+            expected_old=expected_old,
+            proxy=proxy,
+            min_run_bytes=min_run_bytes,
+            scheduling_policy=scheduling_policy,
+        )
+
+    def clone(
+        self,
+        url: str,
+        source_ref: str,
+        remote_ref: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Clone history into a remote-tracking ref (no workspace checkout).
+
+        Create or attach a workspace separately from the returned commit.
+        Keyword arguments match :meth:`fetch_remote`.
+        """
+        return self.fetch_remote(url, source_ref, remote_ref, **kwargs)
+
+    def push(
+        self,
+        url: str,
+        source_ref: str,
+        target_ref: str,
+        operation_id: str,
+        expected_old: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Upload one exact commit and CAS-publish it on the remote branch.
+
+        The remote verifies the complete closure and rejects non-fast-forward
+        updates. Omitting ``expected_old`` snapshots the remote head first;
+        final publication is still CAS-checked. Repeating an already applied
+        commit is idempotent. Requires ``remote-push-v1``.
+        """
+        self.require_capability("remote-push-v1")
+        return self.call(
+            "push",
+            timeout=300.0 if timeout is None else timeout,
+            url=url,
+            source_ref=source_ref,
+            target_ref=target_ref,
+            expected_old=expected_old,
+            operation_id=operation_id,
+        )
+
+    def pull(
+        self,
+        workspace: str,
+        url: str,
+        source_ref: str,
+        remote_ref: Optional[str] = None,
+        expected_old: Optional[str] = None,
+        proxy: Optional[str] = None,
+        min_run_bytes: Optional[int] = None,
+        scheduling_policy: Optional[str] = None,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        tool_call: Optional[str] = None,
+        label: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Fetch then run the existing merge-plan/commit lifecycle.
+
+        A clean plan publishes a merge commit. Conflicts return ``merged:
+        false`` plus a durable open plan and leave the target head unchanged.
+        Host directories still require an explicit :meth:`refresh` before
+        their materialized contents may be discarded and rebuilt.
+        """
+        self.require_capability("artifact-fetch-v1")
+        if turn is not None or tool_call is not None:
+            self.require_capability("commit-metadata-v2")
+        return self.call(
+            "pull",
+            timeout=300.0 if timeout is None else timeout,
+            workspace=workspace,
+            url=url,
+            source_ref=source_ref,
+            remote_ref=remote_ref or f"remotes/origin/{source_ref}",
+            expected_old=expected_old,
+            proxy=proxy,
+            min_run_bytes=min_run_bytes,
+            scheduling_policy=scheduling_policy,
+            agent=agent,
+            task=task,
+            turn=turn,
+            tool_call=tool_call,
+            label=label,
+        )
+
+    # ------------------------------------------------------------------
     # fan-in
     # ------------------------------------------------------------------
 

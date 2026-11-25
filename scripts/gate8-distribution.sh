@@ -35,6 +35,10 @@
 #   B6 fork latency (stop→last child verified) ≤ 5250 ms (3× Gate 6 envelope)
 #   B7 per-child resume-to-first-useful-work ≤ 1000 ms
 #
+# P142 mode: `P142_ONLY=1 OUT=/tmp/agentvfs-p142-gate8 bash ...` skips all VM
+# arms and certifies immutable AVC artifact clone + thin cross-peer fetch on
+# the same fabric. It writes origin body-byte and REMOTE_PEER evidence.
+#
 # Idempotent: store8*/cache8*/hostb/torn8 recreated per run; gate8-suffixed
 # processes swept at start; docker infra left running between runs (bring-up
 # is idempotent and self-healing). Logs: $OUT/gate8-guest-*.log,
@@ -44,6 +48,7 @@ set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-/tmp/p0}
 WORK=$OUT/workbench
+mkdir -p "$OUT"
 KVER=$(uname -r)
 INFRA=$OUT/gate8-infra
 REG=http://127.0.0.1:5008
@@ -75,7 +80,11 @@ kill_pid() { # SIGTERM, 3 s, then SIGKILL (gate5/6 idiom)
 }
 
 PIDS=()
-cleanup() { for p in "${PIDS[@]:-}"; do kill_pid "$p"; done; PIDS=(); }
+cleanup() {
+  for p in "${PIDS[@]:-}"; do kill_pid "$p"; done
+  PIDS=()
+  docker rm -f gate8-p142-origin >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
@@ -83,6 +92,9 @@ now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 # --- pass/fail machinery -----------------------------------------------------
 pass=0; fail=0; seen=""
 CHECKS="d0_anchor d1_cold_pull d2_warm_same_host d3_cross_peer tree_sha_consistent d4_parent_snapshot d4_children_resume d4_consistency d4_branch_isolation d4_physical_bytes d4_fork_latency d4_resume fail_origin_down_warm fail_origin_down_cold fail_dfdaemon_down_fallback fail_scheduler_down_warm fail_torn_bundle"
+if [[ ${P142_ONLY:-0} = 1 ]]; then
+  CHECKS="p142_avc_cold_clone p142_avc_thin_cross_peer"
+fi
 ok()  { pass=$((pass+1)); seen="$seen $1"; echo "GATE8_PASS $1${2:+ $2}"; }
 bad() { fail=$((fail+1)); seen="$seen $1"; echo "GATE8_FAIL $1${2:+ $2}"; }
 
@@ -95,6 +107,10 @@ summary() {
   echo "guest logs:  $OUT/gate8-guest-*.log"
   echo "nydusd logs: $OUT/gate8-nydusd-*.log"
   echo "infra:       $INFRA (docker: gate8-registry/-scheduler/-peer-a/-peer-b)"
+  if [[ ${P142_ONLY:-0} = 1 && $fail = 0 && $pass -gt 0 ]]; then
+    echo "GATE8_PASS ($pass checks; P142 AVC artifact distribution)"
+    return 0
+  fi
   if [[ $fail = 0 && $pass -gt 0 ]]; then
     echo "GATE8_PASS ($pass checks; boots D0=${B_D0}ms D1=${B_D1}ms D2=${B_D2}ms D3=${B_D3}ms; origin bytes D1=${O_D1} D2=${O_D2} D3=${O_D3}; fork=${FORK_MS}ms)"
     return 0
@@ -245,6 +261,7 @@ proxy:
   server: { port: 4001 }
   rules:
     - regex: 'blobs/sha256.*'       # nydus blob GETs route via P2P
+    - regex: '/v1/artifacts/.*'     # P142 immutable AVC artifacts route via P2P
   registryMirror: { addr: 'http://172.31.8.253:5000' }
   disableBackToSource: false
   prefetch: true                    # range-only clients (nydusd) need whole-task P2P sharing
@@ -309,10 +326,12 @@ YAML
       --health-interval 2s --health-timeout 2s --health-retries 30 \
       "$CLIENT_IMAGE" >/dev/null
   done
-  fabric_wait
+  fabric_wait "$@"
 }
 
 fabric_wait() { # healthy containers + proxy answering a plain-forward request
+  local probe_url=${1:-http://$REG_NET/v2/_catalog}
+  local probe_token=${2:-}
   local i h
   for i in $(seq 45); do
     h=0
@@ -323,9 +342,11 @@ fabric_wait() { # healthy containers + proxy answering a plain-forward request
     sleep 2
   done
   [[ $h = 3 ]] || abort_run "dragonfly fabric never became healthy"
+  local auth=()
+  [[ -n $probe_token ]] && auth=( -H "X-AgentVFS-Token: $probe_token" )
   for i in $(seq 30); do
-    curl -s -o /dev/null --max-time 5 -x http://127.0.0.1:4101 "http://$REG_NET/v2/_catalog" && \
-    curl -s -o /dev/null --max-time 5 -x http://127.0.0.1:4201 "http://$REG_NET/v2/_catalog" && return 0
+    curl -s -o /dev/null --max-time 5 -x http://127.0.0.1:4101 "${auth[@]}" "$probe_url" && \
+    curl -s -o /dev/null --max-time 5 -x http://127.0.0.1:4201 "${auth[@]}" "$probe_url" && return 0
     sleep 2
   done
   abort_run "dfdaemon proxies never answered plain-forward requests"
@@ -624,6 +645,137 @@ boot_arm() {
   kill_pid "$qpid"
   [[ $ok = 1 ]]
 }
+
+p142_result_field() { # <json> <field>
+  python3 -c 'import json,sys
+v=json.loads(sys.argv[1])["result"]
+print(v[sys.argv[2]] if v.get(sys.argv[2]) is not None else "")' "$1" "$2"
+}
+
+p142_origin_bytes_since() { # <line-count snapshot>
+  docker logs gate8-p142-origin 2>&1 | tail -n +$(($1 + 1)) \
+    | awk '/AVC_ARTIFACT_SERVE/ {for (i=1;i<=NF;i++) if ($i ~ /^body_bytes=/) {split($i,a,"="); s+=a[2]}} END {print s+0}'
+}
+
+p142_dragonfly() {
+  log "P142: immutable AVC artifact through the real Dragonfly fabric"
+  command -v docker >/dev/null && docker ps >/dev/null 2>&1 \
+    || abort_run "docker unusable (P142 needs scheduler + two dfdaemon peers)"
+  cargo build -p agentvfs --locked --bin agentvfs-repo
+  local repo=$ROOT/target/debug/agentvfs-repo
+  local token=agentvfs-p142-gate8-token
+  local origin_url=http://172.31.8.20:9000
+  local work=$OUT/p142-dragonfly
+  docker run --rm -v "$work:/work" --entrypoint /bin/bash ubuntu:24.04 \
+    -c 'rm -rf /work/source /work/peer-a /work/peer-b' >/dev/null 2>&1 || true
+  rm -rf "$work"
+  mkdir -p "$work"/{source,peer-a,peer-b}
+  docker network inspect gate8-dfnet >/dev/null 2>&1 \
+    || docker network create --subnet 172.31.8.0/24 gate8-dfnet >/dev/null
+
+  "$repo" serve --store "$work/source/store" --socket "$work/source/repo.sock" \
+    >"$work/source/serve.out" 2>"$work/source/serve.err" &
+  local source_pid=$!; PIDS+=("$source_pid")
+  local ready=0
+  for _ in $(seq 100); do
+    if "$repo" --socket "$work/source/repo.sock" ping >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.1
+  done
+  [[ $ready = 1 ]] || abort_run "P142 seed authority did not start"
+  "$repo" --socket "$work/source/repo.sock" workspace-create \
+    --workspace main --branch main --root "$work/source/root" >/dev/null \
+    || abort_run "P142 workspace-create failed"
+  python3 -c 'import pathlib,sys
+root=pathlib.Path(sys.argv[1])
+(root/"base.txt").write_text("base")' "$work/source/root"
+  local c1 c2 c1_json c2_json
+  c1_json=$("$repo" --socket "$work/source/repo.sock" commit --workspace main \
+    --agent gate8 --task p142-base)
+  c1=$(p142_result_field "$c1_json" commit)
+  [[ -n $c1 ]] || abort_run "P142 base commit did not return an id"
+  "$repo" --socket "$work/source/repo.sock" workspace-create \
+    --workspace base --branch base --from "$c1" >/dev/null \
+    || abort_run "P142 base branch creation failed"
+  python3 -c 'import pathlib,sys
+root=pathlib.Path(sys.argv[1])
+with (root/"big.bin").open("wb") as f:
+    import random
+    f.write(random.Random(142).randbytes(12*1024*1024))' "$work/source/root"
+  c2_json=$("$repo" --socket "$work/source/repo.sock" commit --workspace main \
+    --agent gate8 --task p142-big)
+  c2=$(p142_result_field "$c2_json" commit)
+  [[ -n $c2 && $c2 != "$c1" ]] || abort_run "P142 big commit did not return a new id"
+  "$repo" --socket "$work/source/repo.sock" shutdown >/dev/null \
+    || abort_run "P142 seed authority did not shut down"
+  wait "$source_pid" 2>/dev/null || true
+
+  docker rm -f gate8-p142-origin >/dev/null 2>&1 || true
+  docker run -d --name gate8-p142-origin --network gate8-dfnet --ip 172.31.8.20 \
+    --user "$(id -u):$(id -g)" \
+    -e AGENTVFS_REMOTE_TOKEN="$token" \
+    -v "$repo:/usr/local/bin/agentvfs-repo:ro" \
+    -v "$work/source:/work" \
+    --entrypoint /usr/local/bin/agentvfs-repo ubuntu:24.04 \
+    serve --store /work/store --socket /work/repo.sock --listen 0.0.0.0:9000 >/dev/null \
+    || abort_run "P142 origin container failed to start"
+  fabric_reset "$origin_url/v1/refs/main" "$token"
+
+  AGENTVFS_REMOTE_TOKEN="$token" "$repo" serve --store "$work/peer-a/store" --socket "$work/peer-a/repo.sock" \
+    >"$work/peer-a/serve.out" 2>"$work/peer-a/serve.err" &
+  local pa_pid=$!; PIDS+=("$pa_pid")
+  AGENTVFS_REMOTE_TOKEN="$token" "$repo" serve --store "$work/peer-b/store" --socket "$work/peer-b/repo.sock" \
+    >"$work/peer-b/serve.out" 2>"$work/peer-b/serve.err" &
+  local pb_pid=$!; PIDS+=("$pb_pid")
+  for peer in peer-a peer-b; do
+    ready=0
+    for _ in $(seq 100); do
+      if "$repo" --socket "$work/$peer/repo.sock" ping >/dev/null 2>&1; then ready=1; break; fi
+      sleep 0.1
+    done
+    [[ $ready = 1 ]] || abort_run "P142 $peer authority did not start"
+  done
+  local a_mark a_json a_commit
+  a_mark=$(docker logs gate8-p142-origin 2>&1 | wc -l)
+  a_json=$(AGENTVFS_REMOTE_TOKEN="$token" "$repo" --socket "$work/peer-a/repo.sock" clone \
+    --url "$origin_url" --source-ref main --proxy http://127.0.0.1:4101 \
+    --min-run-bytes 5242880) || abort_run "P142 peer A clone transport failed"
+  a_commit=$(p142_result_field "$a_json" commit)
+  [[ $a_commit = "$c2" ]] || abort_run "P142 peer A cloned $a_commit instead of $c2"
+  ok p142_avc_cold_clone "(peer A cloned exact $c2 through dfdaemon; origin body bytes $(p142_origin_bytes_since "$a_mark"))"
+
+  # Let the old client's peer-availability announce window elapse before B.
+  sleep 12
+  local b_base b_mark b_remote_before b_json b_commit b_origin b_p2p b_remote_after artifact_bytes
+  b_base=$(AGENTVFS_REMOTE_TOKEN="$token" "$repo" --socket "$work/peer-b/repo.sock" clone \
+    --url "$origin_url" --source-ref base --proxy http://127.0.0.1:4201 \
+    --min-run-bytes 5242880) || abort_run "P142 peer B base clone failed"
+  [[ $(p142_result_field "$b_base" commit) = "$c1" ]] \
+    || abort_run "P142 peer B cloned the wrong base"
+  b_mark=$(docker logs gate8-p142-origin 2>&1 | wc -l)
+  b_remote_before=$(peer_metric 4202 REMOTE_PEER); b_remote_before=${b_remote_before:-0}
+  b_json=$(AGENTVFS_REMOTE_TOKEN="$token" "$repo" --socket "$work/peer-b/repo.sock" fetch-remote \
+    --url "$origin_url" --source-ref main --proxy http://127.0.0.1:4201 \
+    --min-run-bytes 5242880) || abort_run "P142 peer B thin fetch failed"
+  b_commit=$(p142_result_field "$b_json" commit)
+  [[ $b_commit = "$c2" ]] || abort_run "P142 peer B fetched $b_commit instead of $c2"
+  [[ $(p142_result_field "$b_json" objects_present) -gt 0 ]] \
+    || abort_run "P142 peer B did not reuse its existing base objects"
+  b_origin=$(p142_origin_bytes_since "$b_mark")
+  b_remote_after=$(peer_metric 4202 REMOTE_PEER); b_remote_after=${b_remote_after:-0}
+  b_p2p=$((b_remote_after - b_remote_before))
+  artifact_bytes=$(stat -c %s "$work/source/store/artifacts/$c2.avpa")
+  if (( b_origin * 2 <= artifact_bytes && b_p2p >= 4194304 )); then
+    ok p142_avc_thin_cross_peer "(peer B reused base; origin body $b_origin ≤ 50% artifact $artifact_bytes; REMOTE_PEER delta $b_p2p ≥ 4 MiB)"
+  else
+    bad p142_avc_thin_cross_peer "(origin body $b_origin vs artifact $artifact_bytes; REMOTE_PEER delta $b_p2p; expected origin ≤ 50% and P2P ≥ 4 MiB)"
+  fi
+}
+
+if [[ ${P142_ONLY:-0} = 1 ]]; then
+  p142_dragonfly
+  summary
+  exit $?
+fi
 
 # --- 1. builds + fixture + kernel + sweep ----------------------------------------
 log "building vendored nydusd + store_dump"

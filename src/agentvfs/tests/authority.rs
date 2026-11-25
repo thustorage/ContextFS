@@ -106,6 +106,8 @@ fn ping_and_shutdown_set_the_flag() {
         "remote-lifecycle",
         "watch-v1",
         "commit-metadata-v2",
+        "artifact-fetch-v1",
+        "remote-push-v1",
     ] {
         assert!(pong["capabilities"]
             .as_array()

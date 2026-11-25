@@ -9,13 +9,17 @@
 //! ([`ObjectStore::new_pack`] + `init_layout`), which takes and holds the
 //! store's `writer.lock` flock for the authority's whole lifetime. Clients
 //! never touch the store directly; every mutation is a request through the
-//! socket and the authority's global request mutex serializes them
-//! (correctness first; fine-grained concurrency is future work).
+//! socket and the authority's local request mutex serializes them. Network
+//! I/O runs outside that registry lock; local CAS and follower refresh keep
+//! the same serialization (fine-grained concurrency remains future work).
 //!
 //! # Wire protocol
 //!
-//! Unix socket, one line-JSON request per connection, one line-JSON response:
-//! success `{"ok":true,"result":...}`, failure
+//! Local clients use a Unix socket, one line-JSON request per connection and
+//! one line-JSON response. Remote clone/fetch/push/pull leaves this local API
+//! unchanged: mutable refs and uploads use authenticated direct HTTP, while
+//! immutable AVPA artifacts support Range GET through direct HTTP or dfdaemon.
+//! Success `{"ok":true,"result":...}`, failure
 //! `{"ok":false,"error":{"kind":...,"message":...}}`. Request bodies are
 //! bounded by [`MAX_REQUEST_BYTES`]. Error kinds are stable strings mapped
 //! from `io::ErrorKind` (`would_block`, `not_found`, `invalid_input`,
@@ -46,11 +50,13 @@
 //! their unharvested edits may be discarded; they become stale after another
 //! slot advances the same branch and their next commit fails loudly.
 
-use std::io::{self, Read, Write};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -296,6 +302,34 @@ pub struct FetchDto {
     pub objects_present: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ArtifactFetchDto {
+    pub commit: String,
+    pub remote_ref: String,
+    pub objects: u64,
+    pub bytes: u64,
+    pub objects_present: u64,
+    pub bytes_fetched: u64,
+    pub ranges_fetched: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent: Option<bool>,
+}
+
+impl ArtifactFetchDto {
+    fn new(outcome: crate::transfer::ArtifactFetchOutcome) -> Self {
+        Self {
+            commit: hex(&outcome.transfer.commit),
+            remote_ref: outcome.transfer.remote_ref,
+            objects: outcome.transfer.stats.objects,
+            bytes: outcome.transfer.stats.bytes,
+            objects_present: outcome.transfer.stats.objects_present,
+            bytes_fetched: outcome.bytes_fetched,
+            ranges_fetched: outcome.ranges_fetched,
+            idempotent: None,
+        }
+    }
+}
+
 /// Response envelope. `result` rides only on success, `error` only on failure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Response {
@@ -428,6 +462,37 @@ pub enum Request {
         #[serde(default)]
         source_parents: Vec<String>,
         expected_old: Option<String>,
+    },
+    FetchRemote {
+        url: String,
+        source_ref: String,
+        remote_ref: String,
+        proxy: Option<String>,
+        expected_old: Option<String>,
+        min_run_bytes: Option<u64>,
+        scheduling_policy: Option<String>,
+    },
+    Push {
+        url: String,
+        source_ref: String,
+        target_ref: String,
+        expected_old: Option<String>,
+        operation_id: String,
+    },
+    Pull {
+        workspace: String,
+        url: String,
+        source_ref: String,
+        remote_ref: String,
+        proxy: Option<String>,
+        expected_old: Option<String>,
+        min_run_bytes: Option<u64>,
+        scheduling_policy: Option<String>,
+        agent: Option<String>,
+        task: Option<String>,
+        turn: Option<u64>,
+        tool_call: Option<String>,
+        label: Option<String>,
     },
     FanIn {
         workspace: String,
@@ -726,6 +791,17 @@ impl Registry {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RemoteFetch {
+    url: String,
+    source_ref: String,
+    remote_ref: String,
+    proxy: Option<String>,
+    expected_old: Option<String>,
+    min_run_bytes: Option<u64>,
+    scheduling_policy: Option<String>,
+}
+
 /// The resident authority for one integration pack store.
 pub struct Authority {
     repo: Arc<Repository>,
@@ -782,6 +858,76 @@ impl Authority {
     /// operation (including read-only ones) so all clients observe one
     /// mutation order.
     pub fn handle(&self, request: &Request) -> io::Result<Value> {
+        let remote = match request {
+            Request::FetchRemote {
+                url,
+                source_ref,
+                remote_ref,
+                proxy,
+                expected_old,
+                min_run_bytes,
+                scheduling_policy,
+            } => Some(self.fetch_remote(RemoteFetch {
+                url: url.clone(),
+                source_ref: source_ref.clone(),
+                remote_ref: remote_ref.clone(),
+                proxy: proxy.clone(),
+                expected_old: expected_old.clone(),
+                min_run_bytes: *min_run_bytes,
+                scheduling_policy: scheduling_policy.clone(),
+            })),
+            Request::Push {
+                url,
+                source_ref,
+                target_ref,
+                expected_old,
+                operation_id,
+            } => Some(self.push_remote(
+                url,
+                source_ref,
+                target_ref,
+                expected_old.as_deref(),
+                operation_id,
+            )),
+            Request::Pull {
+                workspace,
+                url,
+                source_ref,
+                remote_ref,
+                proxy,
+                expected_old,
+                min_run_bytes,
+                scheduling_policy,
+                agent,
+                task,
+                turn,
+                tool_call,
+                label,
+            } => Some(self.pull_remote(
+                workspace,
+                RemoteFetch {
+                    url: url.clone(),
+                    source_ref: source_ref.clone(),
+                    remote_ref: remote_ref.clone(),
+                    proxy: proxy.clone(),
+                    expected_old: expected_old.clone(),
+                    min_run_bytes: *min_run_bytes,
+                    scheduling_policy: scheduling_policy.clone(),
+                },
+                provenance_from(
+                    agent.clone(),
+                    task.clone(),
+                    *turn,
+                    tool_call.clone(),
+                    label.clone(),
+                )?,
+            )),
+            _ => None,
+        };
+        if let Some(result) = remote {
+            self.watchers.notify_all();
+            return result;
+        }
         let registry = self
             .registry
             .lock()
@@ -820,6 +966,8 @@ impl Authority {
                     "remote-lifecycle",
                     "watch-v1",
                     "commit-metadata-v2",
+                    "artifact-fetch-v1",
+                    "remote-push-v1",
                 ],
             })),
             Request::Shutdown => {
@@ -1025,6 +1173,9 @@ impl Authority {
                 source_parents,
                 expected_old.as_deref(),
             ),
+            Request::FetchRemote { .. } | Request::Push { .. } | Request::Pull { .. } => {
+                unreachable!("remote operations are handled before taking the registry lock")
+            }
             Request::FanIn {
                 workspace,
                 operation_id,
@@ -1443,6 +1594,213 @@ impl Authority {
             objects_present: outcome.stats.objects_present,
         })?)
     }
+    fn fetch_remote(&self, options: RemoteFetch) -> io::Result<Value> {
+        validate_remote_url(&options.url)?;
+        self.repo
+            .store()
+            .read_ref(&options.source_ref)
+            .map_err(map_cas)?;
+        crate::remote::validate_remote_ref(&options.remote_ref).map_err(map_cas)?;
+        let expected_old = match &options.expected_old {
+            Some(value) => Some(parse_hash_field("expected_old", value)?),
+            None => self
+                .repo
+                .store()
+                .read_ref(&options.remote_ref)
+                .map_err(map_cas)?,
+        };
+        let root = remote_ref_head(&options.url, &options.source_ref)?.ok_or_else(|| {
+            invalid(format!(
+                "remote ref '{}' does not exist at {}",
+                options.source_ref, options.url
+            ))
+        })?;
+        let artifact_url = format!(
+            "{}/v1/artifacts/{}",
+            options.url.trim_end_matches('/'),
+            hex(&root)
+        );
+        let transport = crate::transfer::HttpArtifactSource {
+            base: artifact_url,
+            proxy: options.proxy,
+            token: remote_token(),
+            task_id: Some(format!("agentvfs:avpa1:{}", hex(&root))),
+            scheduling_policy: options.scheduling_policy,
+        };
+        let outcome = crate::transfer::fetch_commit_artifact(
+            self.repo.store(),
+            &transport,
+            "",
+            &root,
+            &options.remote_ref,
+            expected_old,
+            options.min_run_bytes.unwrap_or(1),
+        )
+        .map_err(map_cas)?;
+        Ok(serde_json::to_value(ArtifactFetchDto::new(outcome))?)
+    }
+
+    fn pull_remote(
+        &self,
+        workspace: &str,
+        options: RemoteFetch,
+        provenance: CommitProvenance,
+    ) -> io::Result<Value> {
+        let remote_ref = options.remote_ref.clone();
+        let fetch = self.fetch_remote(options)?;
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("agentvfs: authority registry poisoned");
+        let plan = {
+            let slot = registry.slot_mut(workspace)?;
+            if let Attached::Host(host) = &mut slot.attached {
+                host.ensure_current()?;
+                host.harvest()?;
+            }
+            if slot.attached.ws().tree().has_pending_delta() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "agentvfs: pull requires a clean target workspace; commit first",
+                ));
+            }
+            slot.attached.ws().merge_plan(&remote_ref)?
+        };
+        let plan_value = serde_json::to_value(plan_dto(&plan))?;
+        if plan.status == MergePlanStatus::Open {
+            return Ok(json!({
+                "fetch": fetch,
+                "plan": plan_value,
+                "merged": false,
+            }));
+        }
+        let published = self
+            .repo
+            .merge_commit_with_provenance(&plan.id, &provenance)?;
+        let (refreshed, refresh_error) =
+            match registry.refresh_branch_slots(&self.repo, &plan.target_branch, None) {
+                Ok(refreshed) => (refreshed, Value::Null),
+                Err(error) => (Vec::new(), json!(error.to_string())),
+            };
+        Ok(json!({
+            "fetch": fetch,
+            "plan": plan_value,
+            "merged": true,
+            "merge": {
+                "root": hex(&published.root),
+                "commit": hex(&published.commit),
+                "branch": plan.target_branch,
+                "refreshed": refreshed,
+                "refresh_error": refresh_error,
+            },
+        }))
+    }
+
+    fn push_remote(
+        &self,
+        url: &str,
+        source_ref: &str,
+        target_ref: &str,
+        expected_old: Option<&str>,
+        operation_id: &str,
+    ) -> io::Result<Value> {
+        validate_remote_url(url)?;
+        if operation_id.is_empty() || operation_id.len() > 128 {
+            return Err(invalid(
+                "push operation_id must contain 1..=128 bytes".into(),
+            ));
+        }
+        let root = self
+            .repo
+            .store()
+            .read_ref(source_ref)
+            .map_err(map_cas)?
+            .ok_or_else(|| invalid(format!("source ref '{source_ref}' does not exist")))?;
+        validate_push_target_ref(target_ref)?;
+        self.repo.store().read_ref(target_ref).map_err(map_cas)?;
+        let expected_old = match expected_old {
+            Some(value) => Some(parse_hash_field("expected_old", value)?),
+            None => remote_ref_head(url, target_ref)?,
+        };
+        let (temporary, mut file) = RemoteTempFile::create(self.repo.store().root(), "push")?;
+        let exported = crate::transfer::export_commit_artifact(self.repo.store(), &root, &mut file)
+            .map_err(map_cas)?;
+        file.sync_all()?;
+        drop(file);
+        let response = http_json_request(
+            "POST",
+            &format!("{}/v1/push", url.trim_end_matches('/')),
+            &[
+                ("X-AgentVFS-Root".into(), hex(&root)),
+                ("X-AgentVFS-Target-Ref".into(), target_ref.into()),
+                (
+                    "X-AgentVFS-Expected-Old".into(),
+                    expected_old.map(|value| hex(&value)).unwrap_or_default(),
+                ),
+                ("X-AgentVFS-Operation-Id".into(), operation_id.into()),
+            ],
+            Some(temporary.path()),
+        )?;
+        drop(temporary);
+        Ok(json!({
+            "source_ref": source_ref,
+            "target_ref": target_ref,
+            "commit": hex(&root),
+            "operation_id": operation_id,
+            "export": {
+                "objects": exported.stats.objects,
+                "bytes": exported.stats.bytes,
+                "artifact_bytes": exported.artifact_bytes,
+            },
+            "remote": response,
+        }))
+    }
+
+    fn import_pushed_artifact(
+        &self,
+        root: &Hash,
+        target_ref: &str,
+        expected_old: Option<Hash>,
+        path: &Path,
+    ) -> io::Result<Value> {
+        validate_push_target_ref(target_ref)?;
+        self.repo.store().read_ref(target_ref).map_err(map_cas)?;
+        if self.repo.store().read_ref(target_ref).map_err(map_cas)? == Some(*root) {
+            return Ok(serde_json::to_value(ArtifactFetchDto {
+                commit: hex(root),
+                remote_ref: target_ref.into(),
+                objects: 0,
+                bytes: 0,
+                objects_present: 0,
+                bytes_fetched: 0,
+                ranges_fetched: 0,
+                idempotent: Some(true),
+            })?);
+        }
+        let transport = crate::transfer::FileArtifactSource::open(path).map_err(map_cas)?;
+        let outcome = crate::transfer::push_commit_artifact(
+            self.repo.store(),
+            &transport,
+            "",
+            root,
+            target_ref,
+            expected_old,
+        )
+        .map_err(map_cas)?;
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("agentvfs: authority registry poisoned");
+        let (refreshed, refresh_error) =
+            match registry.refresh_branch_slots(&self.repo, target_ref, None) {
+                Ok(refreshed) => (refreshed, Value::Null),
+                Err(error) => (Vec::new(), json!(error.to_string())),
+            };
+        let mut value = serde_json::to_value(ArtifactFetchDto::new(outcome))?;
+        value["refreshed"] = json!(refreshed);
+        value["refresh_error"] = refresh_error;
+        Ok(value)
+    }
 }
 
 fn status_value(attached: &mut Attached, harvest: bool) -> io::Result<Value> {
@@ -1499,9 +1857,531 @@ fn show_value(details: &CommitDetails) -> io::Result<Value> {
 // socket serving
 // ---------------------------------------------------------------------------
 
+static NEXT_REMOTE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct RemoteTempFile {
+    path: PathBuf,
+}
+
+impl RemoteTempFile {
+    fn create(store_root: &Path, kind: &str) -> io::Result<(Self, std::fs::File)> {
+        let directory = store_root.join("artifacts");
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join(format!(
+            ".{kind}-{}-{}.tmp",
+            std::process::id(),
+            NEXT_REMOTE_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((Self { path }, file))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RemoteTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn remote_token() -> Option<String> {
+    std::env::var("AGENTVFS_REMOTE_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+fn validate_remote_url(url: &str) -> io::Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || !url.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(invalid(
+            "remote URL must be an absolute HTTP(S) URL without whitespace".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn wire_error_kind(kind: &str) -> io::ErrorKind {
+    match kind {
+        "would_block" | "conflict" => io::ErrorKind::WouldBlock,
+        "not_found" => io::ErrorKind::NotFound,
+        "invalid_input" => io::ErrorKind::InvalidInput,
+        "permission_denied" => io::ErrorKind::PermissionDenied,
+        _ => io::ErrorKind::Other,
+    }
+}
+
+fn response_result(status: u16, body: &str) -> io::Result<Value> {
+    let value = serde_json::from_str::<Value>(body)
+        .unwrap_or_else(|_| json!({"ok": false, "error": {"kind": "io", "message": body}}));
+    if !(200..300).contains(&status) || value["ok"] != Value::Bool(true) {
+        let kind = value["error"]["kind"].as_str().unwrap_or("io");
+        let message = value["error"]["message"]
+            .as_str()
+            .unwrap_or("remote request failed");
+        return Err(io::Error::new(
+            wire_error_kind(kind),
+            format!("remote HTTP {status}: {message}"),
+        ));
+    }
+    Ok(value["result"].clone())
+}
+
+fn http_json_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&Path>,
+) -> io::Result<Value> {
+    validate_remote_url(url)?;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sS")
+        .arg("--max-time")
+        .arg("300")
+        .arg("--config")
+        .arg("-")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("--request")
+        .arg(method)
+        .arg("--write-out")
+        .arg("\n%{http_code}")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(path) = body {
+        cmd.arg("--data-binary").arg(format!("@{}", path.display()));
+    }
+    cmd.arg(url);
+    let mut child = cmd.spawn()?;
+    let mut config = String::new();
+    let token = remote_token();
+    if token
+        .as_ref()
+        .is_some_and(|token| !token.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
+    {
+        return Err(invalid(
+            "AGENTVFS_REMOTE_TOKEN must be printable ASCII".into(),
+        ));
+    }
+    if let Some(token) = &token {
+        config.push_str(&format!(
+            "header = \"X-AgentVFS-Token: {}\"\n",
+            token.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    if body.is_some() {
+        config.push_str("header = \"Content-Type: application/octet-stream\"\n");
+    }
+    for (name, value) in headers {
+        if !name.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+            || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        {
+            return Err(invalid(
+                "remote HTTP headers must be printable ASCII".into(),
+            ));
+        }
+        config.push_str(&format!(
+            "header = \"{name}: {}\"\n",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    child
+        .stdin
+        .take()
+        .expect("curl stdin")
+        .write_all(config.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "curl {method} {url}: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| invalid("remote control response is not UTF-8".into()))?;
+    let (body, status) = text
+        .rsplit_once('\n')
+        .ok_or_else(|| invalid("remote control response has no HTTP status".into()))?;
+    let status = status
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| invalid("remote returned an invalid HTTP status".into()))?;
+    response_result(status, body)
+}
+
+fn validate_push_target_ref(target_ref: &str) -> io::Result<()> {
+    if target_ref.starts_with("history/") || target_ref.starts_with("remotes/") {
+        return Err(invalid(
+            "push target must be a branch, not a reserved retention/tracking ref".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn remote_ref_head(url: &str, source_ref: &str) -> io::Result<Option<Hash>> {
+    let result = http_json_request(
+        "GET",
+        &format!("{}/v1/refs/{source_ref}", url.trim_end_matches('/')),
+        &[],
+        None,
+    )?;
+    match result["head"].as_str() {
+        Some(value) => parse_hash_field("remote head", value).map(Some),
+        None => Ok(None),
+    }
+}
+
 pub struct ServeConfig {
     pub store_root: PathBuf,
     pub socket_path: PathBuf,
+    pub http_listen: Option<SocketAddr>,
+    pub remote_token: Option<String>,
+}
+
+const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
+const MAX_REMOTE_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+fn constant_time_token_eq(actual: &[u8], expected: &[u8]) -> bool {
+    let mut difference = actual.len() ^ expected.len();
+    let length = actual.len().max(expected.len());
+    for index in 0..length {
+        let a = actual.get(index).copied().unwrap_or(0);
+        let b = expected.get(index).copied().unwrap_or(0);
+        difference |= (a ^ b) as usize;
+    }
+    difference == 0
+}
+
+fn read_http_head(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            return Err(invalid("HTTP client closed before its headers".into()));
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head_end = position + 4;
+            let head = String::from_utf8(bytes[..head_end].to_vec())
+                .map_err(|_| invalid("HTTP headers are not UTF-8".into()))?;
+            return Ok((head, bytes[head_end..].to_vec()));
+        }
+        if bytes.len() > MAX_HTTP_HEAD_BYTES {
+            return Err(invalid("HTTP request headers exceed 64 KiB".into()));
+        }
+    }
+}
+
+fn http_status_for_error(error: &io::Error) -> u16 {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => 403,
+        io::ErrorKind::NotFound => 404,
+        io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists => 409,
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => 400,
+        _ => 500,
+    }
+}
+
+fn write_http_json<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    status: u16,
+    value: T,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(&value)?;
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        416 => "Range Not Satisfiable",
+        _ => "Internal Server Error",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
+fn write_http_error(stream: &mut TcpStream, error: &io::Error) {
+    let status = http_status_for_error(error);
+    let _ = write_http_json(
+        stream,
+        status,
+        Response::err(error_kind(error), &error.to_string()),
+    );
+}
+
+fn ensure_remote_artifact(
+    authority: &Authority,
+    artifact_lock: &Mutex<()>,
+    root: &Hash,
+) -> io::Result<PathBuf> {
+    let directory = authority.repo.store().root().join("artifacts");
+    std::fs::create_dir_all(&directory)?;
+    let final_path = directory.join(format!("{}.avpa", hex(root)));
+    if final_path.exists() {
+        return Ok(final_path);
+    }
+    let _guard = artifact_lock
+        .lock()
+        .expect("agentvfs: artifact export mutex poisoned");
+    if final_path.exists() {
+        return Ok(final_path);
+    }
+    let (temporary, mut file) = RemoteTempFile::create(authority.repo.store().root(), "origin")?;
+    crate::transfer::export_commit_artifact(authority.repo.store(), root, &mut file)
+        .map_err(map_cas)?;
+    file.sync_all()?;
+    drop(file);
+    match std::fs::hard_link(temporary.path(), &final_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && final_path.exists() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(final_path)
+}
+
+fn parse_http_range(value: &str, total: u64) -> io::Result<(u64, u64)> {
+    let range = value
+        .trim()
+        .strip_prefix("bytes=")
+        .ok_or_else(|| invalid("only a single bytes= Range is supported".into()))?;
+    let (start, end) = range
+        .split_once('-')
+        .ok_or_else(|| invalid("invalid HTTP Range".into()))?;
+    let start = start
+        .parse::<u64>()
+        .map_err(|_| invalid("invalid HTTP Range start".into()))?;
+    let end = if end.is_empty() {
+        total.saturating_sub(1)
+    } else {
+        end.parse::<u64>()
+            .map_err(|_| invalid("invalid HTTP Range end".into()))?
+    };
+    if start >= total || end < start || end >= total {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP Range is outside the artifact",
+        ));
+    }
+    Ok((start, end - start + 1))
+}
+
+fn write_artifact_response(
+    stream: &mut TcpStream,
+    path: &Path,
+    range: Option<&str>,
+    head_only: bool,
+) -> io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let (status, offset, length) = match range {
+        Some(value) => {
+            let (offset, length) = parse_http_range(value, total)?;
+            (206, offset, length)
+        }
+        None => (200, 0, total),
+    };
+    let reason = if status == 206 {
+        "Partial Content"
+    } else {
+        "OK"
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {length}\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=31536000, immutable\r\nConnection: close\r\n"
+    )?;
+    if status == 206 {
+        let end = offset + length - 1;
+        write!(stream, "Content-Range: bytes {offset}-{end}/{total}\r\n")?;
+    }
+    write!(stream, "\r\n")?;
+    if !head_only {
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        std::io::copy(&mut file.take(length), stream)?;
+    }
+    eprintln!(
+        "AVC_ARTIFACT_SERVE path={} offset={offset} length={length} body_bytes={} total={total}",
+        path.display(),
+        if head_only { 0 } else { length },
+    );
+    stream.flush()
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    authority: &Authority,
+    token: &str,
+    artifact_lock: &Mutex<()>,
+) {
+    let result = (|| -> io::Result<()> {
+        stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
+        stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
+        let (head, initial_body) = read_http_head(&mut stream)?;
+        let mut lines = head.lines();
+        let request = lines
+            .next()
+            .ok_or_else(|| invalid("empty HTTP request".into()))?;
+        let mut request_parts = request.split_whitespace();
+        let method = request_parts.next().unwrap_or_default();
+        let target = request_parts.next().unwrap_or_default();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| invalid("invalid HTTP header".into()))?;
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+        let supplied = headers
+            .get("x-agentvfs-token")
+            .map(String::as_bytes)
+            .unwrap_or_default();
+        if !constant_time_token_eq(supplied, token.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "remote authentication failed",
+            ));
+        }
+        let target = target.split('?').next().unwrap_or(target);
+        if let Some(source_ref) = target.strip_prefix("/v1/refs/") {
+            if method != "GET" {
+                return Err(invalid("remote refs require GET".into()));
+            }
+            let head = authority
+                .repo
+                .store()
+                .read_ref(source_ref)
+                .map_err(map_cas)?;
+            return write_http_json(
+                &mut stream,
+                200,
+                Response::ok(json!({
+                    "ref": source_ref,
+                    "head": hex_opt(head.as_ref()),
+                })),
+            );
+        }
+        if let Some(root) = target.strip_prefix("/v1/artifacts/") {
+            if method != "GET" && method != "HEAD" {
+                return Err(invalid("artifacts require GET or HEAD".into()));
+            }
+            let root = parse_hash_field("artifact root", root)?;
+            let path = ensure_remote_artifact(authority, artifact_lock, &root)?;
+            return write_artifact_response(
+                &mut stream,
+                &path,
+                headers.get("range").map(String::as_str),
+                method == "HEAD",
+            );
+        }
+        if target == "/v1/push" {
+            if method != "POST" {
+                return Err(invalid("push requires POST".into()));
+            }
+            let content_length = headers
+                .get("content-length")
+                .ok_or_else(|| invalid("push requires Content-Length".into()))?
+                .parse::<u64>()
+                .map_err(|_| invalid("invalid push Content-Length".into()))?;
+            if content_length == 0 || content_length > MAX_REMOTE_ARTIFACT_BYTES {
+                return Err(invalid(format!(
+                    "push artifact length is outside 1..={MAX_REMOTE_ARTIFACT_BYTES}"
+                )));
+            }
+            let root = parse_hash_field(
+                "push root",
+                headers
+                    .get("x-agentvfs-root")
+                    .ok_or_else(|| invalid("push requires X-AgentVFS-Root".into()))?,
+            )?;
+            let target_ref = headers
+                .get("x-agentvfs-target-ref")
+                .ok_or_else(|| invalid("push requires X-AgentVFS-Target-Ref".into()))?;
+            let expected_old = match headers.get("x-agentvfs-expected-old") {
+                Some(value) if !value.is_empty() => Some(parse_hash_field("expected_old", value)?),
+                _ => None,
+            };
+            let operation_id = headers
+                .get("x-agentvfs-operation-id")
+                .cloned()
+                .unwrap_or_default();
+            let (temporary, mut file) =
+                RemoteTempFile::create(authority.repo.store().root(), "upload")?;
+            if initial_body.len() as u64 > content_length {
+                return Err(invalid("push body exceeds Content-Length".into()));
+            }
+            file.write_all(&initial_body)?;
+            let remaining = content_length - initial_body.len() as u64;
+            std::io::copy(&mut (&mut stream).take(remaining), &mut file)?;
+            let received = file.metadata()?.len();
+            if received != content_length {
+                return Err(invalid(format!(
+                    "push body ended at {received} bytes, expected {content_length}"
+                )));
+            }
+            file.sync_all()?;
+            drop(file);
+            let result =
+                authority.import_pushed_artifact(&root, target_ref, expected_old, temporary.path());
+            authority.watchers.notify_all();
+            let mut result = result?;
+            result["operation_id"] = json!(operation_id);
+            return write_http_json(&mut stream, 200, Response::ok(result));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "unknown remote endpoint",
+        ))
+    })();
+    if let Err(error) = result {
+        write_http_error(&mut stream, &error);
+    }
+}
+
+fn serve_http(listener: TcpListener, authority: Arc<Authority>, token: String) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let artifact_lock = Arc::new(Mutex::new(()));
+    let mut handles = Vec::new();
+    loop {
+        if authority.should_shutdown() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let authority = Arc::clone(&authority);
+                let token = token.clone();
+                let artifact_lock = Arc::clone(&artifact_lock);
+                handles.push(std::thread::spawn(move || {
+                    handle_http_connection(stream, &authority, &token, &artifact_lock);
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    Ok(())
 }
 
 /// Bind the authority socket. A live authority on the same path is a `conflict`
@@ -1612,8 +2492,35 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
     let listener = bind_socket(&config.socket_path)?;
     std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    let http = match config.http_listen {
+        Some(address) => {
+            let token = config
+                .remote_token
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    invalid("--listen requires a nonempty AGENTVFS_REMOTE_TOKEN".into())
+                })?;
+            if !token.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+                return Err(invalid(
+                    "AGENTVFS_REMOTE_TOKEN must be printable ASCII".into(),
+                ));
+            }
+            let listener = TcpListener::bind(address)?;
+            eprintln!(
+                "agentvfs-repo: remote HTTP listening on {}",
+                listener.local_addr()?
+            );
+            Some((listener, token))
+        }
+        None => None,
+    };
+    let http_handle = http.map(|(listener, token)| {
+        let authority = Arc::clone(&authority);
+        std::thread::spawn(move || serve_http(listener, authority, token))
+    });
 
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut serve_error = None;
     loop {
         if authority.should_shutdown() {
             break;
@@ -1629,14 +2536,29 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&config.socket_path);
-                return Err(e);
+                serve_error = Some(e);
+                break;
             }
         }
     }
+    authority.shutdown.store(true, Ordering::SeqCst);
     for handle in handles {
         let _ = handle.join();
     }
+    if let Some(handle) = http_handle {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if serve_error.is_none() => serve_error = Some(error),
+            Ok(Err(_)) => {}
+            Err(_) if serve_error.is_none() => {
+                serve_error = Some(io::Error::other("remote HTTP thread panicked"));
+            }
+            Err(_) => {}
+        }
+    }
     let _ = std::fs::remove_file(&config.socket_path);
-    Ok(())
+    match serve_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }

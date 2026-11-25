@@ -21,6 +21,10 @@
 //! that a later commit+checkpoint clears, and a kill -9 crash whose locks the
 //! kernel releases for a restart on the same store. VM/virtiofs sandbox cells
 //! are NOT this file's evidence (see scripts/gate31-repository-process.sh).
+//! P142 adds a two-authority HTTP remote cell: immutable AVPA Range fetch,
+//! clone/push/pull, authentication, non-fast-forward refusal, conflict-plan
+//! preservation, remote restart, and GC. Its direct-HTTP evidence does not
+//! claim an actual Dragonfly P2P fabric, TLS, or multi-tenant authorization.
 //!
 //! Process hygiene: every authority is killed by its tracked pid only (no
 //! global kill), sockets live under the test's own unique temp directory (no
@@ -28,6 +32,7 @@
 //! assertion failure.
 
 use std::io::Write as _;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const REPO_BIN: &str = env!("CARGO_BIN_EXE_agentvfs-repo");
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const OP_TIMEOUT: Duration = Duration::from_secs(120);
+const REMOTE_TOKEN: &str = "agentvfs-p142-test-token";
 
 // ---------------------------------------------------------------------------
 // authority sidecar process
@@ -44,6 +50,7 @@ struct Authority {
     dir: PathBuf,
     socket: PathBuf,
     store: PathBuf,
+    remote_url: Option<String>,
     child: Child,
     /// True only for the creator of `dir`; restarts share the predecessor's
     /// directory and must not delete it out from under the running sidecar.
@@ -73,23 +80,37 @@ impl Authority {
     }
 
     fn spawn_at(dir: &Path, socket: &Path, store: &Path) -> Authority {
+        Authority::spawn_at_with_remote(dir, socket, store, None)
+    }
+
+    fn spawn_at_with_remote(
+        dir: &Path,
+        socket: &Path,
+        store: &Path,
+        listen: Option<SocketAddr>,
+    ) -> Authority {
         // Sidecar output goes to files, not pipes: an unread pipe fills at
         // 64 KiB and would silently block the authority mid-test.
         let out = std::fs::File::create(dir.join("serve.out")).expect("create serve.out");
         let err = std::fs::File::create(dir.join("serve.err")).expect("create serve.err");
-        let child = Command::new(REPO_BIN)
+        let mut command = Command::new(REPO_BIN);
+        command
             .args(["serve", "--store"])
             .arg(store)
             .args(["--socket"])
             .arg(socket)
+            .env("AGENTVFS_REMOTE_TOKEN", REMOTE_TOKEN)
             .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err))
-            .spawn()
-            .expect("spawn agentvfs-repo serve");
+            .stderr(Stdio::from(err));
+        if let Some(listen) = listen {
+            command.arg("--listen").arg(listen.to_string());
+        }
+        let child = command.spawn().expect("spawn agentvfs-repo serve");
         let mut authority = Authority {
             dir: dir.to_path_buf(),
             socket: socket.to_path_buf(),
             store: store.to_path_buf(),
+            remote_url: listen.map(|address| format!("http://{address}")),
             child,
             owns_dir: false,
         };
@@ -97,12 +118,40 @@ impl Authority {
         authority
     }
 
+    fn launch_remote(tag: &str) -> Authority {
+        let dir = unique_dir(tag);
+        std::fs::create_dir_all(&dir).expect("create remote authority dir");
+        let listen = TcpListener::bind("127.0.0.1:0")
+            .expect("bind remote test port")
+            .local_addr()
+            .unwrap();
+        let mut authority = Authority::spawn_at_with_remote(
+            &dir,
+            &dir.join("repo.sock"),
+            &dir.join("store"),
+            Some(listen),
+        );
+        authority.owns_dir = true;
+        authority
+    }
+
+    fn remote_url(&self) -> &str {
+        self.remote_url.as_deref().expect("remote HTTP URL")
+    }
+
     /// Restart on the SAME store after a crash: fresh socket path, same
     /// store directory. Reaching ready at all proves the crashed writer's
     /// locks died with the process (kernel-released flocks).
     fn restart_same_store(&mut self, tag: &str) {
         let socket = self.dir.join(format!("repo-restart-{tag}.sock"));
-        let mut replacement = Authority::spawn_at(&self.dir, &socket, &self.store);
+        let listen = self.remote_url.as_ref().map(|_| {
+            TcpListener::bind("127.0.0.1:0")
+                .expect("bind restarted remote test port")
+                .local_addr()
+                .unwrap()
+        });
+        let mut replacement =
+            Authority::spawn_at_with_remote(&self.dir, &socket, &self.store, listen);
         std::mem::swap(self, &mut replacement);
         // After the swap `replacement` holds the dead pre-crash child AND the
         // old dir-ownership flag: keep ownership with the restarted authority
@@ -1299,4 +1348,192 @@ fn fan_in_partial_success_remote_lifecycle_and_restart() {
         .gc()
         .expect("aborted fan-in and clean workspaces permit GC");
     authority.shutdown();
+}
+
+#[test]
+fn p142_remote_clone_push_pull_and_recovery() {
+    let mut source = Authority::launch_remote("p142-source");
+    let mut destination = Authority::launch("p142-destination");
+    let source_root = source.dir.join("root");
+    let destination_root = destination.dir.join("root");
+
+    let unauthenticated = Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}"])
+        .arg(format!("{}/v1/refs/main", source.remote_url()))
+        .output()
+        .expect("probe unauthenticated remote ref");
+    assert_eq!(String::from_utf8_lossy(&unauthenticated.stdout), "403");
+
+    source.workspace_create("main", "main", None, Some(&source_root));
+    write_host_file(&source_root, "/base.txt", "base");
+    write_host_file(&source_root, "/shared.txt", "base");
+    let c1 = source.commit("main", "agent-source", "p142");
+
+    let cloned = destination.ok(&[
+        "clone",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+    ]);
+    assert_eq!(cloned["commit"], c1);
+    assert!(cloned["bytes_fetched"].as_u64().unwrap() > 0);
+    assert!(cloned["ranges_fetched"].as_u64().unwrap() > 0);
+    destination.workspace_create("main", "main", Some(&c1), Some(&destination_root));
+    assert_eq!(read_host_file(&destination_root, "/base.txt"), "base");
+
+    write_host_file(&destination_root, "/from-destination.txt", "destination");
+    let c2 = destination.commit("main", "agent-destination", "p142");
+    let pushed = destination.ok(&[
+        "push",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--target-ref",
+        "main",
+        "--expected-old",
+        &c1,
+        "--operation-id",
+        "p142-c2",
+    ]);
+    assert_eq!(pushed["commit"], c2);
+    assert_eq!(source.head_of("main"), Some(c2.clone()));
+    source.ok(&["refresh", "--workspace", "main"]);
+    assert_eq!(
+        read_host_file(&source_root, "/from-destination.txt"),
+        "destination"
+    );
+
+    let retried = destination.ok(&[
+        "push",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--target-ref",
+        "main",
+        "--expected-old",
+        &c1,
+        "--operation-id",
+        "p142-c2",
+    ]);
+    assert_eq!(retried["remote"]["idempotent"], true);
+    assert_eq!(source.head_of("main"), Some(c2.clone()));
+
+    write_host_file(&source_root, "/source-only.txt", "source");
+    let c3 = source.commit("main", "agent-source", "p142");
+    write_host_file(&destination_root, "/destination-only.txt", "destination");
+    let c4 = destination.commit("main", "agent-destination", "p142");
+    let rejected = destination.err(&[
+        "push",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--target-ref",
+        "main",
+        "--expected-old",
+        &c2,
+        "--operation-id",
+        "p142-c4-rejected",
+    ]);
+    assert_eq!(err_kind(&rejected), "would_block");
+    assert_eq!(source.head_of("main"), Some(c3.clone()));
+
+    let pulled = destination.ok(&[
+        "pull",
+        "--workspace",
+        "main",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--agent",
+        "agent-destination",
+        "--task",
+        "p142-pull",
+    ]);
+    assert_eq!(pulled["merged"], true);
+    let merge = pulled["merge"]["commit"].as_str().unwrap().to_string();
+    assert_eq!(
+        parents_of(&destination, &merge),
+        vec![c4.clone(), c3.clone()]
+    );
+    destination.ok(&["refresh", "--workspace", "main"]);
+    assert_eq!(
+        read_host_file(&destination_root, "/source-only.txt"),
+        "source"
+    );
+    assert_eq!(
+        read_host_file(&destination_root, "/destination-only.txt"),
+        "destination"
+    );
+
+    let merged_push = destination.ok(&[
+        "push",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--target-ref",
+        "main",
+        "--expected-old",
+        &c3,
+        "--operation-id",
+        "p142-merge",
+    ]);
+    assert_eq!(merged_push["commit"], merge);
+    assert_eq!(source.head_of("main"), Some(merge.clone()));
+    source.ok(&["refresh", "--workspace", "main"]);
+
+    write_host_file(&source_root, "/shared.txt", "source-wins");
+    let c5 = source.commit("main", "agent-source", "p142-conflict");
+    write_host_file(&destination_root, "/shared.txt", "destination-keeps");
+    let c6 = destination.commit("main", "agent-destination", "p142-conflict");
+    let conflicted = destination.ok(&[
+        "pull",
+        "--workspace",
+        "main",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+    ]);
+    assert_eq!(conflicted["merged"], false);
+    assert_eq!(conflicted["plan"]["status"], "open");
+    assert_eq!(destination.head_of("main"), Some(c6.clone()));
+    assert_eq!(
+        read_host_file(&destination_root, "/shared.txt"),
+        "destination-keeps"
+    );
+    let plan = conflicted["plan"]["id"].as_str().unwrap();
+    let resolved = destination.merge_resolve_theirs(plan, "/shared.txt");
+    assert_eq!(resolved["status"], "ready");
+    let resolved_commit = destination.merge_commit(plan).unwrap();
+    assert_eq!(
+        parents_of(&destination, &resolved_commit),
+        vec![c6, c5.clone()]
+    );
+
+    source.kill9("remote authority restart with cached artifacts");
+    source.restart_same_store("p142");
+    source.workspace_attach_root("main", &source_root);
+    let fetched = destination.ok(&[
+        "fetch-remote",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+    ]);
+    assert_eq!(fetched["commit"], c5);
+    destination.checkpoint();
+    destination
+        .gc()
+        .expect("resolved history survives destination GC");
+    source.checkpoint();
+    source.gc().expect("pushed history survives source GC");
+    assert_eq!(source.head_of("main"), Some(c5));
+    destination.shutdown();
+    source.shutdown();
 }

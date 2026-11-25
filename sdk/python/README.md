@@ -43,7 +43,8 @@ agentvfs-repo serve --store S --socket /path/to/authority.sock
 ## API and semantics
 
 **Capabilities.** `ping()` caches the authority's advertised `capabilities`
-(`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`).
+(`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`,
+`artifact-fetch-v1`, `remote-push-v1`).
 `require_capability(name)` raises `CapabilityMissing`; ops that would
 silently degrade on an old authority gate on it (structured turn/tool
 provenance → `commit-metadata-v2`, `fan_in`/`fan_in_status` → `fan-in`,
@@ -68,6 +69,22 @@ the commit is labeled with the most recently entered tool call (derived
 `turn=N tool_call=X` label unless `label=` overrides). Don't call `commit`
 inside a turn. Commit DTOs expose matching optional `turn_id` and
 `tool_call_id` fields; provenance-free commits retain their AVC1 encoding.
+
+**Network distribution.** Start a remote authority with
+`agentvfs-repo serve --store S --socket X --listen 127.0.0.1:9000` and a
+nonempty `AGENTVFS_REMOTE_TOKEN` in its environment. Set the same token in
+every authority that serves or calls these remote endpoints (the SDK process
+itself does not need it). The current HTTP listener is a trusted-network
+research surface, not TLS or multi-tenant authorization.
+`clone(url, source_ref)` / `fetch_remote(...)` fetch an immutable, indexed AVC
+artifact into a remote-tracking ref, downloading only missing objects through
+direct HTTP or an optional dfdaemon `proxy`. `push(url, source_ref,
+target_ref, operation_id, expected_old=...)` uploads an exact commit for remote
+closure verification, fast-forward checking, and CAS publication. `pull(...)`
+is fetch plus the existing merge lifecycle; conflicts return a durable plan
+and `merged: false`. These are authority-side operations, so the Python client
+continues to use only the local Unix socket. Network methods default to a
+300-second request timeout.
 
 **Fan-in.** `fan_in(workspace, operation_id, sources,
 continue_on_conflict, ...)` integrates source branches in order and returns

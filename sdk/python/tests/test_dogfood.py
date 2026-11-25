@@ -13,4 +13,4 @@ for _path in (os.path.dirname(_HERE), _HERE):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from dogfood import ThreeAgentDogfood  # noqa: E402,F401
+from dogfood import NetworkDogfood, ThreeAgentDogfood  # noqa: E402,F401

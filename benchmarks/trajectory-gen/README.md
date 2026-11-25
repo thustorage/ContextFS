@@ -290,3 +290,29 @@ The real matrix uses Django's turn 18/20/24 write/write/edit chain and Astropy's
 turn 12/23/30 edit/edit/edit chain. Reports count captured operations and
 fallbacks separately from automatic-merge outcomes. Real operation capture does
 not by itself prove a merge-rate improvement.
+
+## Independent folded/direct-only evaluation (Gate42)
+
+Gate42 finds a pivot in a real Pi edit sequence where two different later edits
+can independently apply to the same pivot state. It publishes the full pivot plus
+alternative history for the folded arm, then publishes the same final trees with
+only the final operation and a direct parent at the original base for the
+direct-only arm. This makes the P144 assumption—only the head operation is
+available—an explicit baseline instead of disabling validation or inventing
+conflicts.
+
+The evaluation compares merge outcomes, resolver work, exact merged bytes, merge
+parents, restart recovery, and GC. The fixed matrix includes scikit-learn-11310
+and sympy-21847; unsupported sequences are retained as `supported=false` rather
+than hidden or forced into an improvement result. The independent oracle
+de-duplicates identical operations by range and replacement bytes, not by side identity.
+
+```bash
+bash scripts/gate42-operation-merge-evaluation.sh
+```
+
+Current evidence: both supported cases produce `both_modified` conflicts under
+folding and direct-only, so folding changes no outcome. This is a correctness
+and measurement result, not evidence of a general merge improvement. The next
+analysis should explain the overlapping edits and discover useful independent
+alternatives rather than assume folding helps.

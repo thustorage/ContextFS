@@ -442,8 +442,16 @@ impl HostWorkspace {
     /// head as both the committed and the materialized head (the directory
     /// mirrored the overlay it was harvested from).
     pub fn commit(&mut self, provenance: &CommitProvenance) -> io::Result<CommitPublication> {
+        self.commit_with_edit_ops(provenance, &[])
+    }
+
+    pub fn commit_with_edit_ops(
+        &mut self,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<CommitPublication> {
         self.ensure_current()?;
-        let published = self.ws.commit(provenance)?;
+        let published = self.ws.commit_with_edit_ops(provenance, edit_ops)?;
         self.meta.materialized_head = Some(published.commit);
         self.meta.committed_head = Some(published.commit);
         self.store_meta()?;

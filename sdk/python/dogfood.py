@@ -492,7 +492,7 @@ class ThreeAgentDogfood(unittest.TestCase):
             [bytes(conflict["path"]).decode() for conflict in plan_b["conflicts"]],
             ["/shared/plan.json"],
         )
-        self.assertEqual(plan_b["conflicts"][0]["kind"], "BothModified")
+        self.assertEqual(plan_b["conflicts"][0]["kind"], "BothModified", plan_b)
         self.assertEqual(report["final_head"], merge_c)
         self.assertEqual(coordinator.status("main")["head"], merge_c)
         # A's merge is a real two-parent merge commit.
@@ -623,6 +623,61 @@ class ThreeAgentDogfood(unittest.TestCase):
         self.assertTrue(forgotten["forgotten"])
         recovered_client.checkpoint()
         recovered_client.gc()
+
+
+@unittest.skipUnless(os.path.exists(repo_bin()), "agentvfs-repo binary is unavailable")
+class EditOperationDogfood(unittest.TestCase):
+    def test_avc3_operations_merge_binary_bytes_after_restart(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="agentvfs-edit-ops-dogfood-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sidecar = Sidecar(tmp, "initial")
+        sidecar.start()
+        self.addCleanup(sidecar.shutdown)
+        client = RepoClient(sidecar.socket, timeout=60.0)
+        self.assertIn("edit-ops-v1", client.ping()["capabilities"])
+
+        main_root = os.path.join(tmp, "main")
+        client.workspace_create("main", "main", root=main_root)
+        with client.turn("main", agent="coordinator", task="seed", turn=1):
+            with open(host_path(main_root, "/f"), "wb") as stream:
+                stream.write(b"abcdef\x00gh")
+        base = client.status("main")["head"]
+
+        roots = {}
+        heads = {}
+        for name in ("a", "b"):
+            root = os.path.join(tmp, name)
+            branch = f"agents/{name}/main"
+            roots[name] = root
+            client.workspace_create(name, branch, from_head=base, root=root)
+        with client.turn("a", agent="agent-a", task="edit", turn=1) as turn:
+            turn.replace_bytes(roots["a"], "/f", 1, 3, b"OO")
+        heads["a"] = turn.commit_id
+        with client.turn("b", agent="agent-b", task="edit", turn=1) as turn:
+            turn.replace_bytes(roots["b"], "/f", 5, 6, b"T")
+        heads["b"] = turn.commit_id
+
+        plan = client.merge_plan("a", "agents/b/main")
+        self.assertEqual(plan["status"], "ready", plan)
+        client.checkpoint()
+        sidecar.kill9()
+        restarted = Sidecar(tmp, "restart")
+        restarted.start()
+        self.addCleanup(restarted.shutdown)
+        recovered = RepoClient(restarted.socket, timeout=60.0)
+        published = recovered.merge_commit(plan["id"])
+        self.assertEqual(published["branch"], "agents/a/main")
+        self.assertEqual(
+            sorted(recovered.show(published["commit"])["commit"]["commit"]["parents"]),
+            sorted([heads["a"], heads["b"]]),
+        )
+
+        recovered.workspace_attach("a-host", root=roots["a"], allow_stale=True)
+        recovered.refresh("a-host")
+        with open(host_path(roots["a"], "/f"), "rb") as stream:
+            self.assertEqual(stream.read(), b"aOOdeT\x00gh")
+        recovered.checkpoint()
+        recovered.gc()
 
 
 @unittest.skipUnless(os.path.exists(repo_bin()), "agentvfs-repo binary is unavailable")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# gate33: resumable head watch, structured metadata, SDK dogfood, and the
-# direct-HTTP/Dragonfly-proxy-compatible repository artifact data plane.
+# gate33: resumable head watch, structured metadata, layered merge/edit ops,
+# SDK dogfood, and the direct-HTTP/Dragonfly-proxy artifact data plane.
 # No actual P2P fabric, TLS, scale, or performance claim. Running-guest
 # merge-back evidence is separate: scripts/gate35-live-merge-back.sh.
 
@@ -45,9 +45,9 @@ run_cell python_sdk env \
   PYTHONPATH="$REPO/sdk/python${PYTHONPATH:+:$PYTHONPATH}" \
   python3 -m unittest discover -s sdk/python/tests -v
 
-say "SCOPE: long-poll watch, AVC1/AVC2 metadata, immutable AVC artifacts,"
+say "SCOPE: long-poll watch, AVC1/AVC2/AVC3 metadata, verified edit operations,"
 say "SCOPE: direct-HTTP clone/fetch/push/pull, thin ranges, CAS, restart + GC,"
-say "SCOPE: three local SDK agents and a two-authority network SDK dogfood."
+say "SCOPE: three local SDK agents, binary edit ops, and a network SDK dogfood."
 say "SCOPE: no actual P2P fabric, TLS, scale, or performance claim; gate35 owns live merge-back."
 
 if (( fail > 0 )); then

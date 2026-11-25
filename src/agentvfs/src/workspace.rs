@@ -213,6 +213,15 @@ impl Workspace {
             .commit_working_tree_with_provenance(&self.branch, &self.tree, provenance)
     }
 
+    pub fn commit_with_edit_ops(
+        &self,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<CommitPublication> {
+        self.repo
+            .commit_working_tree_with_edit_ops(&self.branch, &self.tree, provenance, edit_ops)
+    }
+
     pub fn merge_plan(&self, source: &str) -> io::Result<crate::merge_state::MergePlan> {
         self.repo.merge_plan(source, &self.branch)
     }

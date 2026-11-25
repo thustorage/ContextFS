@@ -385,6 +385,14 @@ pub fn error_kind(err: &io::Error) -> &'static str {
 // requests
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct EditOpDto {
+    pub path_hex: String,
+    pub start: u64,
+    pub end: u64,
+    pub replacement_hex: String,
+}
+
 /// One authority request, tagged by `"op"`. Optional fields follow the CLI
 /// flag surface; all strings are UTF-8 JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -431,6 +439,8 @@ pub enum Request {
         turn: Option<u64>,
         tool_call: Option<String>,
         label: Option<String>,
+        #[serde(default)]
+        edit_ops: Vec<EditOpDto>,
     },
     Diff {
         workspace: String,
@@ -695,15 +705,18 @@ impl Attached {
         }
     }
 
-    /// Commit with provenance. Host workspaces harvest first — the directory
-    /// is the editing surface, so its state must land in the overlay before
-    /// publication.
-    fn commit(&mut self, provenance: &CommitProvenance) -> io::Result<CommitPublication> {
+    /// Commit with provenance and optional atomic edit operations. Host
+    /// workspaces harvest first so the directory lands before publication.
+    fn commit(
+        &mut self,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<CommitPublication> {
         match self {
-            Attached::Api(ws) => ws.commit(provenance),
+            Attached::Api(ws) => ws.commit_with_edit_ops(provenance, edit_ops),
             Attached::Host(host) => {
                 host.harvest()?;
-                host.commit(provenance)
+                host.commit_with_edit_ops(provenance, edit_ops)
             }
         }
     }
@@ -972,6 +985,7 @@ impl Authority {
                     "artifact-fetch-v1",
                     "remote-push-v1",
                     "merge-replan-v1",
+                    "edit-ops-v1",
                 ],
             })),
             Request::Shutdown => {
@@ -1078,6 +1092,7 @@ impl Authority {
                 turn,
                 tool_call,
                 label,
+                edit_ops,
             } => {
                 let provenance = provenance_from(
                     agent.clone(),
@@ -1086,9 +1101,23 @@ impl Authority {
                     tool_call.clone(),
                     label.clone(),
                 )?;
+                let edit_ops = edit_ops
+                    .iter()
+                    .map(|op| {
+                        Ok(crate::commit::EditOp {
+                            path: decode_hex_bytes("edit_ops.path_hex", &op.path_hex)?,
+                            start: op.start,
+                            end: op.end,
+                            replacement: decode_hex_bytes(
+                                "edit_ops.replacement_hex",
+                                &op.replacement_hex,
+                            )?,
+                        })
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
-                let published = slot.attached.commit(&provenance)?;
+                let published = slot.attached.commit(&provenance, &edit_ops)?;
                 let (refreshed, refresh_error) =
                     match registry.refresh_branch_slots(&self.repo, &branch, Some(workspace)) {
                         Ok(refreshed) => (refreshed, Value::Null),

@@ -1220,6 +1220,37 @@ mod tests {
     }
 
     #[test]
+    fn avc3_edit_operations_survive_artifact_fetch_and_gc() {
+        for (source_version, destination_version) in [(3, 4), (4, 3)] {
+            let (_source_dir, source) = pack_store(source_version);
+            let (_destination_dir, destination) = pack_store(destination_version);
+            let history = history(&source);
+            let mut commit = source.read_commit(&history.head).unwrap();
+            commit.edit_ops = vec![crate::commit::EditOp {
+                path: b"/child".to_vec(),
+                start: 0,
+                end: 5,
+                replacement: b"edited".to_vec(),
+            }];
+            let head = source.write_commit(&commit).unwrap();
+            source.write_ref("avc3", &head).unwrap();
+            let outcome = fetch_ref(&source, "avc3", &destination, "remotes/avc3/main", None)
+                .expect("fetch AVC3 history");
+            assert_eq!(outcome.commit, head);
+            assert_eq!(
+                destination.read_commit(&head).unwrap().edit_ops,
+                commit.edit_ops
+            );
+            checkpoint(&destination);
+            destination.gc(false).unwrap();
+            assert_eq!(
+                destination.read_commit(&head).unwrap().edit_ops,
+                commit.edit_ops
+            );
+        }
+    }
+
+    #[test]
     fn layered_destination_owns_fetched_objects_after_parent_gc() {
         let (_source_dir, source) = pack_store(5);
         let (_parent_dir, parent) = pack_store(5);

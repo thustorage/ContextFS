@@ -1,8 +1,8 @@
-//! P132: pure merge core — merge-base discovery and three-way tree merge
-//! over the CAS. Strictly read-only over the [`ObjectStore`]: no refs, no
-//! CAS writes, no merge-plan persistence (that is `merge_state` and the ctl
-//! layer). The outcome is a fresh in-memory [`WorkingTree`] ready for
-//! `serialize_working_tree_v2`, or the conflict list.
+//! P132: merge-base discovery and three-way tree merge over the CAS. No refs
+//! or merge-plan pointers are mutated (that is `merge_state` and the ctl
+//! layer). Unchanged subtrees are compared without expansion; cleanly merged
+//! content may append idempotent blob/manifest objects before the fresh
+//! in-memory [`WorkingTree`] is returned for `serialize_working_tree_v2`.
 //!
 //! # Equality / change semantics
 //!
@@ -23,8 +23,9 @@
 //! # Three-way decision (per path)
 //!
 //! `ours == theirs` → take ours; `ours == base` → take theirs;
-//! `theirs == base` → take ours; otherwise conflict, classified per
-//! [`MergeConflictKind`].
+//! `theirs == base` → take ours. Otherwise verified edit operations, disjoint
+//! v4 chunks, or bounded non-overlapping text edits may merge cleanly; every
+//! other case conflicts, classified per [`MergeConflictKind`].
 //!
 //! Beyond the per-path decision, an ancestry pass reports
 //! [`MergeConflictKind::Structural`] at a path that resolved to a non-tree
@@ -192,9 +193,9 @@ pub fn merge_base(store: &ObjectStore, ours: &Hash, theirs: &Hash) -> Result<Opt
 
 /// Three-way tree merge of `base`, `ours` and `theirs`. Each argument may
 /// name a commit (P131 refs) or a legacy tree ref; the tree roots are
-/// resolved via [`ObjectStore::tree_root_for_ref`]. Pure: reads the store,
-/// returns either the merged in-memory [`WorkingTree`] or the conflicts
-/// sorted by raw path bytes.
+/// resolved via [`ObjectStore::tree_root_for_ref`]. Refs and plans are not
+/// mutated. Returns either the merged in-memory [`WorkingTree`] or conflicts
+/// sorted by raw path bytes; automatic content merges append CAS objects.
 pub fn three_way_merge(
     store: &ObjectStore,
     base: &Hash,
@@ -204,29 +205,20 @@ pub fn three_way_merge(
     let base_root = store.tree_root_for_ref(base)?;
     let ours_root = store.tree_root_for_ref(ours)?;
     let theirs_root = store.tree_root_for_ref(theirs)?;
-    let base_map = flatten_tree(store, &base_root)?;
-    let ours_map = flatten_tree(store, &ours_root)?;
-    let theirs_map = flatten_tree(store, &theirs_root)?;
-
-    let mut paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for key in base_map
-        .keys()
-        .chain(ours_map.keys())
-        .chain(theirs_map.keys())
-    {
-        paths.insert(key.clone());
-    }
-    let mut decided: BTreeMap<Vec<u8>, Decision> = BTreeMap::new();
-    for path in &paths {
-        let decision = decide(
-            store,
-            path,
-            view(&base_map, path),
-            view(&ours_map, path),
-            view(&theirs_map, path),
-        )?;
-        decided.insert(path.clone(), decision);
-    }
+    let commits = MergeCommits {
+        base: *base,
+        ours: *ours,
+        theirs: *theirs,
+    };
+    let mut decided = BTreeMap::new();
+    merge_decisions(
+        store,
+        &base_root,
+        &ours_root,
+        &theirs_root,
+        commits,
+        &mut decided,
+    )?;
 
     // Preserve every per-path conflict before checking whether an ancestor's
     // resolution also leaves live descendants under a non-tree entry.
@@ -264,9 +256,9 @@ pub fn three_way_merge(
             conflicts.push(MergeConflict {
                 path: path.clone(),
                 kind: MergeConflictKind::Structural,
-                base: view(&base_map, path),
-                ours: view(&ours_map, path),
-                theirs: view(&theirs_map, path),
+                base: lookup_path(store, &base_root, path)?,
+                ours: lookup_path(store, &ours_root, path)?,
+                theirs: lookup_path(store, &theirs_root, path)?,
                 resolution: None,
             });
         }
@@ -277,10 +269,37 @@ pub fn three_way_merge(
         return Ok(MergeTreeOutcome::Conflicts(conflicts));
     }
 
+    let expand_subtrees: BTreeSet<Vec<u8>> = decided
+        .iter()
+        .filter_map(|(path, decision)| {
+            let Decision::Take(entry) = decision else {
+                return None;
+            };
+            if entry.kind != EntryKind::Tree || entry.hash == ZERO_HASH {
+                return None;
+            }
+            let mut prefix = path.clone();
+            prefix.push(b'/');
+            decided
+                .range(prefix.clone()..)
+                .take_while(|(candidate, _)| candidate.starts_with(&prefix))
+                .next()
+                .is_none()
+                .then(|| path.clone())
+        })
+        .collect();
     let merged = WorkingTree::new();
     for (path, decision) in decided {
         if let Decision::Take(entry) = decision {
-            merged.upsert(&path, entry);
+            if expand_subtrees.contains(&path) {
+                let mut entries = BTreeMap::new();
+                flatten_entry(store, &path, Some(entry), &mut entries)?;
+                for (path, entry) in entries {
+                    merged.upsert(&path, entry);
+                }
+            } else {
+                merged.upsert(&path, entry);
+            }
         }
     }
     Ok(MergeTreeOutcome::Merged(merged))
@@ -307,6 +326,7 @@ fn commit_ancestors(store: &ObjectStore, start: &Hash) -> Result<HashSet<Hash>> 
 /// Flattens a tree DAG into path → entry (raw vpaths). Tombstones are kept
 /// as keys (they normalize to absent in [`view`]); Tree entries are
 /// descended except the ZERO_HASH empty-dir sentinel, which stays a leaf.
+#[cfg(test)]
 fn flatten_tree(store: &ObjectStore, root: &Hash) -> Result<BTreeMap<Vec<u8>, Entry>> {
     let mut out: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
     let mut stack: Vec<(Hash, Vec<u8>)> = vec![(*root, b"/".to_vec())];
@@ -332,6 +352,199 @@ fn flatten_tree(store: &ObjectStore, root: &Hash) -> Result<BTreeMap<Vec<u8>, En
     Ok(out)
 }
 
+fn entry_map(store: &ObjectStore, root: &Hash) -> Result<BTreeMap<Vec<u8>, Entry>> {
+    let (_, entries) = load_tree_entries(store, root)?;
+    Ok(entries.into_iter().collect())
+}
+
+fn lookup_path(store: &ObjectStore, root: &Hash, path: &[u8]) -> Result<Option<Entry>> {
+    let names: Vec<&[u8]> = path
+        .split(|byte| *byte == b'/')
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut entries = entry_map(store, root)?;
+    for (index, name) in names.iter().enumerate() {
+        let Some(entry) = live_entry(entries.get(*name)) else {
+            return Ok(None);
+        };
+        if index + 1 == names.len() {
+            return Ok(Some(entry));
+        }
+        if entry.kind != EntryKind::Tree || entry.hash == ZERO_HASH {
+            return Ok(None);
+        }
+        entries = entry_map(store, &entry.hash)?;
+    }
+    Ok(None)
+}
+
+fn child_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = parent.to_vec();
+    if parent != b"/" {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+fn live_entry(entry: Option<&Entry>) -> Option<Entry> {
+    match entry {
+        Some(entry) if entry.kind != EntryKind::Deleted => Some(*entry),
+        _ => None,
+    }
+}
+
+fn same_subtree(store: &ObjectStore, a: Option<Entry>, b: Option<Entry>) -> Result<bool> {
+    if !sides_equal(store, a.as_ref(), b.as_ref())? {
+        return Ok(false);
+    }
+    Ok(match (a, b) {
+        (Some(a), Some(b)) if a.kind == EntryKind::Tree => a.hash == b.hash,
+        _ => true,
+    })
+}
+
+fn take_path(entry: Option<Entry>) -> Decision {
+    match entry {
+        Some(entry) => Decision::Take(entry),
+        None => Decision::Drop,
+    }
+}
+
+fn flatten_entry(
+    store: &ObjectStore,
+    path: &[u8],
+    entry: Option<Entry>,
+    out: &mut BTreeMap<Vec<u8>, Entry>,
+) -> Result<()> {
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    out.insert(path.to_vec(), entry);
+    if entry.kind == EntryKind::Tree && entry.hash != ZERO_HASH {
+        for (name, child) in entry_map(store, &entry.hash)? {
+            flatten_entry(store, &child_path(path, &name), Some(child), out)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_decisions(
+    store: &ObjectStore,
+    base_root: &Hash,
+    ours_root: &Hash,
+    theirs_root: &Hash,
+    commits: MergeCommits,
+    decided: &mut BTreeMap<Vec<u8>, Decision>,
+) -> Result<()> {
+    merge_directories(
+        store,
+        b"/",
+        &entry_map(store, base_root)?,
+        &entry_map(store, ours_root)?,
+        &entry_map(store, theirs_root)?,
+        commits,
+        decided,
+    )
+}
+
+fn merge_directories(
+    store: &ObjectStore,
+    directory: &[u8],
+    base: &BTreeMap<Vec<u8>, Entry>,
+    ours: &BTreeMap<Vec<u8>, Entry>,
+    theirs: &BTreeMap<Vec<u8>, Entry>,
+    commits: MergeCommits,
+    decided: &mut BTreeMap<Vec<u8>, Decision>,
+) -> Result<()> {
+    let names: BTreeSet<Vec<u8>> = base
+        .keys()
+        .chain(ours.keys())
+        .chain(theirs.keys())
+        .cloned()
+        .collect();
+    for name in names {
+        let path = child_path(directory, &name);
+        let base_entry = live_entry(base.get(&name));
+        let ours_entry = live_entry(ours.get(&name));
+        let theirs_entry = live_entry(theirs.get(&name));
+        if same_subtree(store, ours_entry, theirs_entry)? {
+            decided.insert(path, take_path(ours_entry));
+            continue;
+        }
+        if same_subtree(store, ours_entry, base_entry)? {
+            decided.insert(path, take_path(theirs_entry));
+            continue;
+        }
+        if same_subtree(store, theirs_entry, base_entry)? {
+            decided.insert(path, take_path(ours_entry));
+            continue;
+        }
+
+        let merge_children = ours_entry.is_some_and(|entry| entry.kind == EntryKind::Tree)
+            && theirs_entry.is_some_and(|entry| entry.kind == EntryKind::Tree)
+            && base_entry.is_none_or(|entry| entry.kind == EntryKind::Tree);
+        if merge_children {
+            decided.insert(
+                path.clone(),
+                decide(store, &path, base_entry, ours_entry, theirs_entry, commits)?,
+            );
+            let children = |entry: Option<Entry>| -> Result<BTreeMap<Vec<u8>, Entry>> {
+                match entry {
+                    Some(entry) if entry.kind == EntryKind::Tree && entry.hash != ZERO_HASH => {
+                        entry_map(store, &entry.hash)
+                    }
+                    _ => Ok(BTreeMap::new()),
+                }
+            };
+            merge_directories(
+                store,
+                &path,
+                &children(base_entry)?,
+                &children(ours_entry)?,
+                &children(theirs_entry)?,
+                commits,
+                decided,
+            )?;
+            continue;
+        }
+
+        let mut base_map = BTreeMap::new();
+        let mut ours_map = BTreeMap::new();
+        let mut theirs_map = BTreeMap::new();
+        flatten_entry(store, &path, base_entry, &mut base_map)?;
+        flatten_entry(store, &path, ours_entry, &mut ours_map)?;
+        flatten_entry(store, &path, theirs_entry, &mut theirs_map)?;
+        let paths: BTreeSet<Vec<u8>> = base_map
+            .keys()
+            .chain(ours_map.keys())
+            .chain(theirs_map.keys())
+            .cloned()
+            .collect();
+        for path in paths {
+            decided.insert(
+                path.clone(),
+                decide(
+                    store,
+                    &path,
+                    view(&base_map, &path),
+                    view(&ours_map, &path),
+                    view(&theirs_map, &path),
+                    commits,
+                )?,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct MergeCommits {
+    base: Hash,
+    ours: Hash,
+    theirs: Hash,
+}
+
 /// One path's merged resolution.
 enum Decision {
     /// This entry goes into the merged tree.
@@ -355,14 +568,8 @@ type SemanticAttrs = (Vec<(Vec<u8>, Vec<u8>)>, Option<Hash>, Option<(u32, u32)>)
 /// object hash compared for non-Tree kinds only. Internal `agentvfs.*`
 /// attributes (including directory mtimes used for guest cache coherence)
 /// are excluded, while hardlink group identity remains significant.
-fn entries_equal(store: &ObjectStore, a: &Entry, b: &Entry) -> Result<bool> {
-    if a.kind != b.kind {
-        return Ok(false);
-    }
-    if a.mode != b.mode || a.uid != b.uid || a.gid != b.gid {
-        return Ok(false);
-    }
-    if a.kind != EntryKind::Tree && a.hash != b.hash {
+fn metadata_equal(store: &ObjectStore, a: &Entry, b: &Entry) -> Result<bool> {
+    if a.kind != b.kind || a.mode != b.mode || a.uid != b.uid || a.gid != b.gid {
         return Ok(false);
     }
     if a.attrs == b.attrs {
@@ -391,6 +598,13 @@ fn entries_equal(store: &ObjectStore, a: &Entry, b: &Entry) -> Result<bool> {
     Ok(a_xattrs == b_xattrs && a_shared == b_shared && a_device == b_device)
 }
 
+fn entries_equal(store: &ObjectStore, a: &Entry, b: &Entry) -> Result<bool> {
+    if a.kind != b.kind || (a.kind != EntryKind::Tree && a.hash != b.hash) {
+        return Ok(false);
+    }
+    metadata_equal(store, a, b)
+}
+
 fn sides_equal(store: &ObjectStore, a: Option<&Entry>, b: Option<&Entry>) -> Result<bool> {
     match (a, b) {
         (None, None) => Ok(true),
@@ -399,13 +613,546 @@ fn sides_equal(store: &ObjectStore, a: Option<&Entry>, b: Option<&Entry>) -> Res
     }
 }
 
-/// Standard three-way decision per path, then conflict classification.
+const MAX_TEXT_BLOB_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TEXT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXT_DIFF_DISTANCE: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextChange<'a> {
+    side: u8,
+    start: usize,
+    end: usize,
+    replacement: Vec<&'a [u8]>,
+}
+
+fn split_text_lines(data: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in data.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(&data[start..=index]);
+            start = index + 1;
+        }
+    }
+    if start < data.len() {
+        lines.push(&data[start..]);
+    }
+    lines
+}
+
+fn changes_from_matches<'a>(
+    base: &[&'a [u8]],
+    side: &[&'a [u8]],
+    matches: Vec<(usize, usize)>,
+    side_id: u8,
+) -> Vec<TextChange<'a>> {
+    let mut changes = Vec::new();
+    let mut base_cursor = 0;
+    let mut side_cursor = 0;
+    for (base_match, side_match) in matches {
+        if base_match > base_cursor || side_match > side_cursor {
+            changes.push(TextChange {
+                side: side_id,
+                start: base_cursor,
+                end: base_match,
+                replacement: side[side_cursor..side_match].to_vec(),
+            });
+        }
+        base_cursor = base_match + 1;
+        side_cursor = side_match + 1;
+    }
+    if base_cursor < base.len() || side_cursor < side.len() {
+        changes.push(TextChange {
+            side: side_id,
+            start: base_cursor,
+            end: base.len(),
+            replacement: side[side_cursor..].to_vec(),
+        });
+    }
+    changes
+}
+
+fn backtrack_matches(
+    base: &[&[u8]],
+    side: &[&[u8]],
+    trace: &[Vec<isize>],
+    offset: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let distance = trace.len() - 1;
+    let mut x = base.len() as isize;
+    let mut y = side.len() as isize;
+    let mut matches = Vec::new();
+    for d in (1..=distance).rev() {
+        let previous = &trace[d - 1];
+        let k = x - y;
+        let d = d as isize;
+        let previous_k = if k == -d
+            || (k != d
+                && previous[(offset as isize + k - 1) as usize]
+                    < previous[(offset as isize + k + 1) as usize])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let previous_x = previous[(offset as isize + previous_k) as usize];
+        let previous_y = previous_x - previous_k;
+        let (snake_x, snake_y) = if k == previous_k + 1 {
+            (previous_x, previous_y + 1)
+        } else {
+            (previous_x + 1, previous_y)
+        };
+        while x > snake_x && y > snake_y {
+            matches.push(((x - 1) as usize, (y - 1) as usize));
+            x -= 1;
+            y -= 1;
+        }
+        x = previous_x;
+        y = previous_y;
+    }
+    while x > 0 && y > 0 {
+        matches.push(((x - 1) as usize, (y - 1) as usize));
+        x -= 1;
+        y -= 1;
+    }
+    if x != 0 || y != 0 {
+        return None;
+    }
+    Some(matches)
+}
+
+fn myers_matches(
+    base: &[&[u8]],
+    side: &[&[u8]],
+    max_distance: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if base.is_empty() && side.is_empty() {
+        return Some(Vec::new());
+    }
+    let max_distance = max_distance.min(base.len() + side.len());
+    let offset = max_distance + 1;
+    let mut v = vec![0isize; 2 * max_distance + 3];
+    let mut trace = Vec::with_capacity(max_distance + 1);
+    for distance in 0..=max_distance {
+        let distance = distance as isize;
+        let mut k = -distance;
+        while k <= distance {
+            let index = (offset as isize + k) as usize;
+            let mut x = if k == -distance || (k != distance && v[index - 1] < v[index + 1]) {
+                v[index + 1]
+            } else {
+                v[index - 1] + 1
+            };
+            let mut y = x - k;
+            while x < base.len() as isize
+                && y < side.len() as isize
+                && base[x as usize] == side[y as usize]
+            {
+                x += 1;
+                y += 1;
+            }
+            v[index] = x;
+            if x == base.len() as isize && y == side.len() as isize {
+                trace.push(v.clone());
+                return backtrack_matches(base, side, &trace, offset);
+            }
+            k += 2;
+        }
+        trace.push(v.clone());
+    }
+    None
+}
+
+fn diff_text<'a>(base: &[&'a [u8]], side: &[&'a [u8]], side_id: u8) -> Option<Vec<TextChange<'a>>> {
+    let mut prefix = 0;
+    while prefix < base.len() && prefix < side.len() && base[prefix] == side[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < base.len() - prefix
+        && suffix < side.len() - prefix
+        && base[base.len() - 1 - suffix] == side[side.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let base_middle = &base[prefix..base.len() - suffix];
+    let side_middle = &side[prefix..side.len() - suffix];
+    let mut matches: Vec<(usize, usize)> = (0..prefix).map(|index| (index, index)).collect();
+    matches.extend(
+        myers_matches(base_middle, side_middle, MAX_TEXT_DIFF_DISTANCE)?
+            .into_iter()
+            .rev()
+            .map(|(base, side)| (base + prefix, side + prefix)),
+    );
+    matches.extend(
+        (0..suffix).map(|index| (base.len() - suffix + index, side.len() - suffix + index)),
+    );
+    Some(changes_from_matches(base, side, matches, side_id))
+}
+
+fn changes_conflict(a: &TextChange<'_>, b: &TextChange<'_>) -> bool {
+    if a.side == b.side {
+        return false;
+    }
+    if a.start == a.end && b.start == b.end {
+        return true;
+    }
+    if a.start == a.end {
+        return b.start <= a.start && a.start < b.end;
+    }
+    if b.start == b.end {
+        return a.start <= b.start && b.start < a.end;
+    }
+    a.start < b.end && b.start < a.end
+}
+
+fn apply_text_changes(base: &[&[u8]], changes: &[TextChange<'_>]) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    for change in changes {
+        if change.start < cursor || change.end > base.len() {
+            return None;
+        }
+        for line in &base[cursor..change.start] {
+            output.extend_from_slice(line);
+        }
+        for line in &change.replacement {
+            output.extend_from_slice(line);
+        }
+        if output.len() > MAX_TEXT_OUTPUT_BYTES {
+            return None;
+        }
+        cursor = change.end;
+    }
+    for line in &base[cursor..] {
+        output.extend_from_slice(line);
+    }
+    if output.len() > MAX_TEXT_OUTPUT_BYTES {
+        return None;
+    }
+    Some(output)
+}
+
+fn coalesce_range_changes<'a>(mut changes: Vec<TextChange<'a>>) -> Option<Vec<TextChange<'a>>> {
+    changes.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then(a.end.cmp(&b.end))
+            .then(a.side.cmp(&b.side))
+    });
+    let mut merged: Vec<TextChange<'_>> = Vec::with_capacity(changes.len());
+    for change in changes {
+        if let Some(previous) = merged.last() {
+            if previous.side != change.side
+                && previous.start == change.start
+                && previous.end == change.end
+                && previous.replacement == change.replacement
+            {
+                continue;
+            }
+            if changes_conflict(previous, &change) {
+                return None;
+            }
+        }
+        merged.push(change);
+    }
+    Some(merged)
+}
+
+fn merge_range_changes<'a>(base: &[&'a [u8]], changes: Vec<TextChange<'a>>) -> Option<Vec<u8>> {
+    apply_text_changes(base, &coalesce_range_changes(changes)?)
+}
+
+fn apply_byte_changes(base: &[u8], changes: &[TextChange<'_>]) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    for change in changes {
+        if change.start < cursor || change.end > base.len() {
+            return None;
+        }
+        output.extend_from_slice(&base[cursor..change.start]);
+        for replacement in &change.replacement {
+            output.extend_from_slice(replacement);
+        }
+        if output.len() > MAX_TEXT_OUTPUT_BYTES {
+            return None;
+        }
+        cursor = change.end;
+    }
+    output.extend_from_slice(&base[cursor..]);
+    if output.len() > MAX_TEXT_OUTPUT_BYTES {
+        return None;
+    }
+    Some(output)
+}
+
+fn merge_byte_changes(base: &[u8], changes: Vec<TextChange<'_>>) -> Option<Vec<u8>> {
+    apply_byte_changes(base, &coalesce_range_changes(changes)?)
+}
+
+fn merge_text_content(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    let base_lines = split_text_lines(base);
+    let ours_lines = split_text_lines(ours);
+    let theirs_lines = split_text_lines(theirs);
+    let mut changes = diff_text(&base_lines, &ours_lines, 0)?;
+    changes.extend(diff_text(&base_lines, &theirs_lines, 1)?);
+    merge_range_changes(&base_lines, changes)
+}
+
+fn merged_blob_metadata(
+    store: &ObjectStore,
+    base: &Entry,
+    ours: &Entry,
+    theirs: &Entry,
+) -> Result<Option<Entry>> {
+    if metadata_equal(store, ours, theirs)? {
+        return Ok(Some(*ours));
+    }
+    if metadata_equal(store, ours, base)? {
+        return Ok(Some(*theirs));
+    }
+    if metadata_equal(store, theirs, base)? {
+        return Ok(Some(*ours));
+    }
+    Ok(None)
+}
+
+fn open_merge_blob(
+    store: &ObjectStore,
+    hash: &Hash,
+) -> Result<Option<crate::object_store::BlobHandle>> {
+    match store.open_blob(hash) {
+        Ok(handle) => Ok(Some(handle)),
+        Err(crate::error::CasError::Missing(_)) => Ok(None),
+        Err(crate::error::CasError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn operation_changes<'a>(
+    commit: &'a crate::commit::Commit,
+    path: &[u8],
+    side: u8,
+) -> Option<Vec<TextChange<'a>>> {
+    let mut changes = commit
+        .edit_ops
+        .iter()
+        .filter(|op| op.path == path)
+        .map(|op| {
+            Some(TextChange {
+                side,
+                start: usize::try_from(op.start).ok()?,
+                end: usize::try_from(op.end).ok()?,
+                replacement: vec![op.replacement.as_slice()],
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if changes.is_empty() {
+        return None;
+    }
+    changes.sort_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+    Some(changes)
+}
+
+fn try_merge_operations(
+    store: &ObjectStore,
+    commits: MergeCommits,
+    path: &[u8],
+    base: Option<Entry>,
+    ours: Option<Entry>,
+    theirs: Option<Entry>,
+) -> Result<Option<Entry>> {
+    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+        return Ok(None);
+    };
+    if base.kind != EntryKind::Blob
+        || ours.kind != EntryKind::Blob
+        || theirs.kind != EntryKind::Blob
+    {
+        return Ok(None);
+    }
+    let Some(mut merged) = merged_blob_metadata(store, &base, &ours, &theirs)? else {
+        return Ok(None);
+    };
+    let ours_commit = store.read_commit(&commits.ours)?;
+    let theirs_commit = store.read_commit(&commits.theirs)?;
+    if ours_commit.parents != vec![commits.base] || theirs_commit.parents != vec![commits.base] {
+        return Ok(None);
+    }
+    let Some(mut ours_changes) = operation_changes(&ours_commit, path, 0) else {
+        return Ok(None);
+    };
+    let Some(theirs_changes) = operation_changes(&theirs_commit, path, 1) else {
+        return Ok(None);
+    };
+    let Some(base_view) = open_merge_blob(store, &base.hash)? else {
+        return Ok(None);
+    };
+    let Some(ours_view) = open_merge_blob(store, &ours.hash)? else {
+        return Ok(None);
+    };
+    let Some(theirs_view) = open_merge_blob(store, &theirs.hash)? else {
+        return Ok(None);
+    };
+    if [&base_view, &ours_view, &theirs_view]
+        .iter()
+        .any(|view| view.payload_size > MAX_TEXT_BLOB_BYTES)
+    {
+        return Ok(None);
+    }
+    let base_bytes = store.read_blob(&base.hash)?;
+    let ours_bytes = store.read_blob(&ours.hash)?;
+    let theirs_bytes = store.read_blob(&theirs.hash)?;
+    if apply_byte_changes(&base_bytes, &ours_changes).as_ref() != Some(&ours_bytes)
+        || apply_byte_changes(&base_bytes, &theirs_changes).as_ref() != Some(&theirs_bytes)
+    {
+        return Ok(None);
+    }
+    ours_changes.extend(theirs_changes);
+    let Some(content) = merge_byte_changes(&base_bytes, ours_changes) else {
+        return Ok(None);
+    };
+    merged.hash = store.write_blob(&content)?;
+    Ok(Some(merged))
+}
+
+fn try_merge_chunks(
+    store: &ObjectStore,
+    base: Option<Entry>,
+    ours: Option<Entry>,
+    theirs: Option<Entry>,
+) -> Result<Option<Entry>> {
+    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+        return Ok(None);
+    };
+    if base.kind != EntryKind::Blob
+        || ours.kind != EntryKind::Blob
+        || theirs.kind != EntryKind::Blob
+        || !store.identity_v4()
+    {
+        return Ok(None);
+    }
+    let Some(mut merged) = merged_blob_metadata(store, &base, &ours, &theirs)? else {
+        return Ok(None);
+    };
+    let Some(base_view) = open_merge_blob(store, &base.hash)? else {
+        return Ok(None);
+    };
+    let Some(ours_view) = open_merge_blob(store, &ours.hash)? else {
+        return Ok(None);
+    };
+    let Some(theirs_view) = open_merge_blob(store, &theirs.hash)? else {
+        return Ok(None);
+    };
+    if base_view.payload_size != ours_view.payload_size
+        || base_view.payload_size != theirs_view.payload_size
+    {
+        return Ok(None);
+    }
+    let (Some(base_chunks), Some(ours_chunks), Some(theirs_chunks)) =
+        (&base_view.chunks, &ours_view.chunks, &theirs_view.chunks)
+    else {
+        return Ok(None);
+    };
+    if base_chunks.len() != ours_chunks.len() || base_chunks.len() != theirs_chunks.len() {
+        return Ok(None);
+    }
+    let mut merged_chunks = Vec::with_capacity(base_chunks.len());
+    for (index, ((base, ours), theirs)) in base_chunks
+        .iter()
+        .zip(ours_chunks)
+        .zip(theirs_chunks)
+        .enumerate()
+    {
+        let selected = if ours == theirs {
+            ours
+        } else if ours == base {
+            theirs
+        } else if theirs == base {
+            ours
+        } else {
+            return Ok(None);
+        };
+        let expected = crate::object_store::chunk_len_at(base_view.payload_size, index as u64);
+        if store.chunk_len(selected)? != expected {
+            return Ok(None);
+        }
+        merged_chunks.push(*selected);
+    }
+    if merged_chunks.as_slice() == base_chunks.as_slice() {
+        merged.hash = base.hash;
+    } else if merged_chunks.as_slice() == ours_chunks.as_slice() {
+        merged.hash = ours.hash;
+    } else if merged_chunks.as_slice() == theirs_chunks.as_slice() {
+        merged.hash = theirs.hash;
+    } else {
+        merged.hash = store.manifest_identity(base_view.payload_size, &merged_chunks, ZERO_HASH);
+        store.write_manifest(base_view.payload_size, &merged_chunks, &merged.hash)?;
+    }
+    Ok(Some(merged))
+}
+
+fn try_merge_text(
+    store: &ObjectStore,
+    base: Option<Entry>,
+    ours: Option<Entry>,
+    theirs: Option<Entry>,
+) -> Result<Option<Entry>> {
+    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+        return Ok(None);
+    };
+    if base.kind != EntryKind::Blob
+        || ours.kind != EntryKind::Blob
+        || theirs.kind != EntryKind::Blob
+    {
+        return Ok(None);
+    }
+    let Some(mut merged) = merged_blob_metadata(store, &base, &ours, &theirs)? else {
+        return Ok(None);
+    };
+    let Some(base_view) = open_merge_blob(store, &base.hash)? else {
+        return Ok(None);
+    };
+    let Some(ours_view) = open_merge_blob(store, &ours.hash)? else {
+        return Ok(None);
+    };
+    let Some(theirs_view) = open_merge_blob(store, &theirs.hash)? else {
+        return Ok(None);
+    };
+    if [&base_view, &ours_view, &theirs_view]
+        .iter()
+        .any(|view| view.payload_size > MAX_TEXT_BLOB_BYTES)
+    {
+        return Ok(None);
+    }
+    let base_bytes = store.read_blob(&base.hash)?;
+    let ours_bytes = store.read_blob(&ours.hash)?;
+    let theirs_bytes = store.read_blob(&theirs.hash)?;
+    if [&base_bytes, &ours_bytes, &theirs_bytes]
+        .iter()
+        .any(|bytes| bytes.contains(&0) || std::str::from_utf8(bytes).is_err())
+    {
+        return Ok(None);
+    }
+    let Some(content) = merge_text_content(&base_bytes, &ours_bytes, &theirs_bytes) else {
+        return Ok(None);
+    };
+    merged.hash = store.write_blob(&content)?;
+    Ok(Some(merged))
+}
+
+/// Standard three-way decision per path, then bounded content merges and
+/// conflict classification. Every automatic merge falls back to this path's
+/// original snapshots when its inputs or budget are not provably compatible.
 fn decide(
     store: &ObjectStore,
     path: &[u8],
     base: Option<Entry>,
     ours: Option<Entry>,
     theirs: Option<Entry>,
+    commits: MergeCommits,
 ) -> Result<Decision> {
     if sides_equal(store, ours.as_ref(), theirs.as_ref())? {
         return Ok(match ours {
@@ -424,6 +1171,15 @@ fn decide(
             Some(entry) => Decision::Take(entry),
             None => Decision::Drop,
         });
+    }
+    if let Some(merged) = try_merge_operations(store, commits, path, base, ours, theirs)? {
+        return Ok(Decision::Take(merged));
+    }
+    if let Some(merged) = try_merge_chunks(store, base, ours, theirs)? {
+        return Ok(Decision::Take(merged));
+    }
+    if let Some(merged) = try_merge_text(store, base, ours, theirs)? {
+        return Ok(Decision::Take(merged));
     }
     Ok(Decision::Conflict(Box::new(MergeConflict {
         path: path.to_vec(),
@@ -492,6 +1248,12 @@ mod tests {
         }
     }
 
+    fn blob(store: &ObjectStore, content: &[u8]) -> Entry {
+        let mut entry = f(content);
+        entry.hash = store.write_blob(content).expect("write blob");
+        entry
+    }
+
     fn d() -> Entry {
         Entry {
             kind: EntryKind::Tree,
@@ -529,6 +1291,23 @@ mod tests {
         store
             .write_commit(&Commit::new(root, parents, 0))
             .expect("write commit")
+    }
+
+    fn commit_entries_with_ops(
+        store: &ObjectStore,
+        entries: &[(&str, Entry)],
+        parents: Vec<Hash>,
+        edit_ops: Vec<crate::commit::EditOp>,
+    ) -> Hash {
+        let wt = WorkingTree::new();
+        for (path, entry) in entries {
+            wt.upsert(path.as_bytes(), *entry);
+        }
+        let mut written = Vec::new();
+        let root = serialize_working_tree_v2(&wt, store, &mut written, None).expect("serialize v2");
+        let mut commit = Commit::new(root, parents, 0);
+        commit.edit_ops = edit_ops;
+        store.write_commit(&commit).expect("write commit")
     }
 
     fn expect_merged(outcome: MergeTreeOutcome) -> WorkingTree {
@@ -642,6 +1421,256 @@ mod tests {
         rebuild_working_tree(&root, &s, &rebuilt).expect("rebuild");
         assert_eq!(rebuilt.lookup(b"/d/a").unwrap().hash, f(b"ours-a").hash);
         assert_eq!(rebuilt.lookup(b"/d/b").unwrap().hash, f(b"theirs-b").hash);
+    }
+
+    #[test]
+    fn unchanged_subtrees_are_not_expanded() {
+        let (_dir, s) = tmp_store();
+        let base = commit_entries(
+            &s,
+            &[
+                ("/u", d()),
+                ("/u/a", f(b"a")),
+                ("/u/b", f(b"b")),
+                ("/d", d()),
+                ("/d/x", f(b"base")),
+            ],
+            vec![],
+        );
+        let ours = commit_entries(
+            &s,
+            &[
+                ("/u", d()),
+                ("/u/a", f(b"a")),
+                ("/u/b", f(b"b")),
+                ("/d", d()),
+                ("/d/x", f(b"ours")),
+            ],
+            vec![base],
+        );
+        let theirs = commit_entries(
+            &s,
+            &[
+                ("/u", d()),
+                ("/u/a", f(b"a")),
+                ("/u/b", f(b"b")),
+                ("/d", d()),
+                ("/d/x", f(b"base")),
+                ("/d/y", f(b"theirs")),
+            ],
+            vec![base],
+        );
+        let mut decided = BTreeMap::new();
+        merge_decisions(
+            &s,
+            &s.tree_root_for_ref(&base).unwrap(),
+            &s.tree_root_for_ref(&ours).unwrap(),
+            &s.tree_root_for_ref(&theirs).unwrap(),
+            MergeCommits { base, ours, theirs },
+            &mut decided,
+        )
+        .unwrap();
+        assert!(matches!(
+            decided.get(b"/u".as_slice()),
+            Some(Decision::Take(_))
+        ));
+        assert!(!decided.contains_key(b"/u/a".as_slice()));
+        assert!(!decided.contains_key(b"/u/b".as_slice()));
+        assert!(decided.contains_key(b"/d/x".as_slice()));
+        assert!(decided.contains_key(b"/d/y".as_slice()));
+    }
+
+    #[test]
+    fn myers_scripts_rebuild_every_small_input() {
+        let alphabet = [b"a".as_slice(), b"b".as_slice()];
+        let mut sequences = vec![Vec::new()];
+        for len in 1..=4 {
+            for bits in 0..(1usize << len) {
+                sequences.push(
+                    (0..len)
+                        .map(|index| alphabet[(bits >> index) & 1])
+                        .collect(),
+                );
+            }
+        }
+        for base in &sequences {
+            for side in &sequences {
+                let changes = diff_text(base, side, 0).expect("small diff within budget");
+                let rebuilt = apply_text_changes(base, &changes).expect("apply edit script");
+                assert_eq!(rebuilt, side.concat(), "base={base:?} side={side:?}");
+                if base == side {
+                    assert!(changes.is_empty(), "identical input produced {changes:?}");
+                }
+            }
+        }
+        let base = [b"a".as_slice(), b"a", b"a"];
+        let side = [b"a".as_slice(), b"b", b"a"];
+        let changes = diff_text(&base, &side, 0).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].start, changes[0].end), (1, 2));
+        assert_eq!(changes[0].replacement, vec![b"b".as_slice()]);
+    }
+
+    #[test]
+    fn text_merge_handles_disjoint_adjacent_and_deleted_lines() {
+        let (_dir, s) = tmp_store();
+        let base_bytes = b"a\nb\nc\nd\n";
+        let ours_bytes = b"a\nours\nc\nd\n";
+        let theirs_bytes = b"a\nb\ntheirs\nd\n";
+        let base = commit_entries(&s, &[("/f", blob(&s, base_bytes))], vec![]);
+        let ours = commit_entries(&s, &[("/f", blob(&s, ours_bytes))], vec![base]);
+        let theirs = commit_entries(&s, &[("/f", blob(&s, theirs_bytes))], vec![base]);
+        let wt = expect_merged(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        let expected = s.write_blob(b"a\nours\ntheirs\nd\n").unwrap();
+        assert_eq!(wt.lookup(b"/f").unwrap().hash, expected);
+
+        let theirs_delete = commit_entries(&s, &[("/f", blob(&s, b"a\nb\nd\n"))], vec![base]);
+        let wt = expect_merged(three_way_merge(&s, &base, &ours, &theirs_delete).unwrap());
+        let expected = s.write_blob(b"a\nours\nd\n").unwrap();
+        assert_eq!(wt.lookup(b"/f").unwrap().hash, expected);
+
+        let crlf = merge_text_content(b"a\r\nb\r\n", b"x\r\nb\r\n", b"a\r\ny\r\n").unwrap();
+        assert_eq!(crlf, b"x\r\ny\r\n");
+    }
+
+    #[test]
+    fn text_merge_combines_independent_metadata_and_content() {
+        let (_dir, s) = tmp_store();
+        let base_entry = blob(&s, b"a\nb\n");
+        let ours_entry = with_uid(base_entry, 1001);
+        let theirs_entry = blob(&s, b"a\ntheirs\n");
+        let base = commit_entries(&s, &[("/f", base_entry)], vec![]);
+        let ours = commit_entries(&s, &[("/f", ours_entry)], vec![base]);
+        let theirs = commit_entries(&s, &[("/f", theirs_entry)], vec![base]);
+        let wt = expect_merged(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        let merged = wt.lookup(b"/f").unwrap();
+        assert_eq!(merged.uid, 1001);
+        assert_eq!(merged.hash, theirs_entry.hash);
+    }
+
+    #[test]
+    fn text_merge_falls_back_for_overlap_binary_and_budget() {
+        let (_dir, s) = tmp_store();
+        assert_eq!(
+            merge_text_content(b"a\nb\n", b"a\nours\n", b"a\ntheirs\n"),
+            None
+        );
+        assert_eq!(
+            merge_text_content(b"a\n", b"ours\na\n", b"theirs\na\n"),
+            None
+        );
+
+        let base = commit_entries(&s, &[("/f", blob(&s, b"a\0b\n"))], vec![]);
+        let ours = commit_entries(&s, &[("/f", blob(&s, b"ours\0b\n"))], vec![base]);
+        let theirs = commit_entries(&s, &[("/f", blob(&s, b"a\0theirs\n"))], vec![base]);
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
+
+        let base: Vec<u8> = (0..300)
+            .map(|_| b"base\n".as_slice())
+            .flatten()
+            .copied()
+            .collect();
+        let ours: Vec<u8> = (0..300)
+            .map(|_| b"ours\n".as_slice())
+            .flatten()
+            .copied()
+            .collect();
+        let theirs = [base.as_slice(), b"theirs\n".as_slice()].concat();
+        assert!(merge_text_content(&base, &ours, &theirs).is_none());
+    }
+
+    #[test]
+    fn verified_edit_operations_merge_without_line_diff() {
+        let (_dir, s) = tmp_store();
+        let op = |start, end, replacement: &[u8]| crate::commit::EditOp {
+            path: b"/f".to_vec(),
+            start,
+            end,
+            replacement: replacement.to_vec(),
+        };
+        let base = commit_entries(&s, &[("/f", blob(&s, b"abcdefgh"))], vec![]);
+        let ours = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aOOdefgh"))],
+            vec![base],
+            vec![op(1, 3, b"OO")],
+        );
+        let theirs = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abcdeTgh"))],
+            vec![base],
+            vec![op(5, 6, b"T")],
+        );
+        let wt = expect_merged(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        assert_eq!(
+            s.read_blob(&wt.lookup(b"/f").unwrap().hash).unwrap(),
+            b"aOOdeTgh"
+        );
+
+        let tampered = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"aXXdefgh"))],
+            vec![base],
+            vec![op(1, 3, b"OO")],
+        );
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &tampered, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1, "a tampered log must not be trusted");
+
+        let overlapping = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abcdXXXh"))],
+            vec![base],
+            vec![op(4, 7, b"XXX")],
+        );
+        let conflicts =
+            expect_conflicts(three_way_merge(&s, &base, &overlapping, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
+    }
+
+    #[test]
+    fn disjoint_chunk_changes_reuse_existing_manifest_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("version"), b"4\n").unwrap();
+        let s = ObjectStore::new_pack(&root);
+        s.init_layout().unwrap();
+        assert!(s.identity_v4());
+        let mut base_bytes = vec![b'a'; crate::object_store::CHUNK_SIZE];
+        base_bytes.extend(vec![b'b'; crate::object_store::CHUNK_SIZE]);
+        let mut ours_bytes = base_bytes.clone();
+        ours_bytes[17] = b'x';
+        let mut theirs_bytes = base_bytes.clone();
+        theirs_bytes[crate::object_store::CHUNK_SIZE + 23] = b'y';
+        let base_entry = blob(&s, &base_bytes);
+        let ours_entry = blob(&s, &ours_bytes);
+        let theirs_entry = blob(&s, &theirs_bytes);
+        let base = commit_entries(&s, &[("/f", base_entry)], vec![]);
+        let ours = commit_entries(&s, &[("/f", ours_entry)], vec![base]);
+        let theirs = commit_entries(&s, &[("/f", theirs_entry)], vec![base]);
+        let wt = expect_merged(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        let merged = wt.lookup(b"/f").unwrap();
+        let expected = [
+            &ours_bytes[..crate::object_store::CHUNK_SIZE],
+            &theirs_bytes[crate::object_store::CHUNK_SIZE..],
+        ]
+        .concat();
+        assert_eq!(s.read_blob(&merged.hash).unwrap(), expected);
+        let merged_chunks = s.open_blob(&merged.hash).unwrap().chunks.unwrap();
+        let ours_chunks = s.open_blob(&ours_entry.hash).unwrap().chunks.unwrap();
+        let theirs_chunks = s.open_blob(&theirs_entry.hash).unwrap().chunks.unwrap();
+        assert_eq!(merged_chunks[0], ours_chunks[0]);
+        assert_eq!(merged_chunks[1], theirs_chunks[1]);
+
+        let mut ours_same = base_bytes.clone();
+        ours_same[11] = b'o';
+        let mut theirs_same = base_bytes.clone();
+        theirs_same[13] = b't';
+        let ours = commit_entries(&s, &[("/f", blob(&s, &ours_same))], vec![base]);
+        let theirs = commit_entries(&s, &[("/f", blob(&s, &theirs_same))], vec![base]);
+        let conflicts = expect_conflicts(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        assert_eq!(conflicts.len(), 1);
     }
 
     #[test]

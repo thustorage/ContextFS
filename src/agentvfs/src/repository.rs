@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commit::{derive_turn_tool, encode_commit, Commit, COMMIT_TAG};
+use crate::commit::{derive_turn_tool, encode_commit, Commit, EditOp, COMMIT_TAG};
 use crate::error::CasError;
 use crate::hash::{object_hash, Hash, ZERO_HASH};
 use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
@@ -151,6 +151,26 @@ fn publish_tree_commit_expected_with_provenance(
     provenance: &CommitProvenance,
     structured_label: Option<&str>,
 ) -> io::Result<CommitPublication> {
+    publish_tree_commit_expected_with_edit_ops(
+        store,
+        branch,
+        root,
+        expected,
+        provenance,
+        structured_label,
+        &[],
+    )
+}
+
+fn publish_tree_commit_expected_with_edit_ops(
+    store: &ObjectStore,
+    branch: &str,
+    root: Hash,
+    expected: Option<Hash>,
+    provenance: &CommitProvenance,
+    structured_label: Option<&str>,
+    edit_ops: &[EditOp],
+) -> io::Result<CommitPublication> {
     let timestamp_ns = commit_timestamp_ns();
     let mut parents = Vec::new();
     let mut migrated_legacy: Option<Hash> = None;
@@ -210,6 +230,7 @@ fn publish_tree_commit_expected_with_provenance(
     );
     commit.turn_id = turn_id;
     commit.tool_call_id = tool_call_id;
+    commit.edit_ops = edit_ops.to_vec();
     let commit = store.write_commit(&commit).map_err(map_cas)?;
     if !store
         .compare_and_swap_ref(branch, expected, &commit)
@@ -497,6 +518,16 @@ impl Repository {
         tree: &WorkingTree,
         provenance: &CommitProvenance,
     ) -> io::Result<CommitPublication> {
+        self.commit_working_tree_with_edit_ops(branch, tree, provenance, &[])
+    }
+
+    pub fn commit_working_tree_with_edit_ops(
+        &self,
+        branch: &str,
+        tree: &WorkingTree,
+        provenance: &CommitProvenance,
+        edit_ops: &[EditOp],
+    ) -> io::Result<CommitPublication> {
         let _control = self.control.lock().expect("repository mutex poisoned");
         let expected = self.store.read_ref(branch).map_err(map_cas)?;
         let expected_root = match expected {
@@ -518,13 +549,14 @@ impl Repository {
             None,
         )
         .map_err(map_cas)?;
-        let published = publish_tree_commit_expected_with_provenance(
+        let published = publish_tree_commit_expected_with_edit_ops(
             &self.store,
             branch,
             root,
             expected,
             provenance,
             None,
+            edit_ops,
         )?;
         rebuild_working_tree(&root, &self.store, tree).map_err(map_cas)?;
         Ok(published)

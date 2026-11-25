@@ -324,6 +324,7 @@ class RepoClient:
         turn: Optional[int] = None,
         tool_call: Optional[str] = None,
         label: Optional[str] = None,
+        edit_ops: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Harvest (host) and publish the workspace delta as one commit.
 
@@ -331,13 +332,21 @@ class RepoClient:
         ``session_id`` and the label derives ``turn=N tool_call=X``. When
         structured turn/tool fields are requested, the authority also writes
         AVC2 metadata and exposes it through the DTO; those requests require
-        the ``commit-metadata-v2`` capability.
+        the ``commit-metadata-v2`` capability. Non-empty ``edit_ops`` uses
+        AVC3 and requires ``edit-ops-v1``.
         """
         params = dict(
-            agent=agent, task=task, turn=turn, tool_call=tool_call, label=label
+            agent=agent,
+            task=task,
+            turn=turn,
+            tool_call=tool_call,
+            label=label,
+            edit_ops=edit_ops,
         )
         if turn is not None or tool_call is not None:
             self.require_capability("commit-metadata-v2")
+        if edit_ops:
+            self.require_capability("edit-ops-v1")
         return self.call("commit", workspace=workspace, **params)
 
     def log(self, workspace: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -701,6 +710,8 @@ class Turn:
         self.commit_id: Optional[str] = None
         self._last_tool_call: Optional[str] = None
         self._committed = False
+        self._edit_ops: List[Dict[str, Any]] = []
+        self._edit_originals: Dict[str, bytes] = {}
 
     def __enter__(self) -> "Turn":
         return self
@@ -714,10 +725,87 @@ class Turn:
                 turn=self.turn,
                 tool_call=self._last_tool_call,
                 label=self.label,
+                edit_ops=self._edit_ops or None,
             )
             self.commit_id = self.result.get("commit")
             self._committed = True
         return False
+
+    def replace_bytes(
+        self,
+        root: str,
+        path: str,
+        start: int,
+        end: int,
+        replacement: bytes,
+    ) -> Dict[str, Any]:
+        """Replace an original-file byte range and record it for AVC3.
+
+        ``start``/``end`` always address the file as it was at this turn's
+        first edit of ``path``. Multiple edits must use increasing,
+        non-overlapping original ranges; the on-disk offsets are adjusted
+        automatically. The merge authority still verifies the replay against
+        both commits and falls back to snapshot merging on any mismatch.
+        """
+        self.client.require_capability("edit-ops-v1")
+        if (
+            not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(end, int)
+            or isinstance(end, bool)
+            or start < 0
+            or end < start
+        ):
+            raise AgentVfsError("invalid_input", "invalid byte range")
+        if not isinstance(replacement, (bytes, bytearray, memoryview)):
+            raise AgentVfsError("invalid_input", "replacement must be bytes-like")
+        replacement = bytes(replacement)
+        components = path.split("/")[1:] if path.startswith("/") else []
+        if (
+            path == "/"
+            or not components
+            or "\x00" in path
+            or any(part in ("", ".", "..", ".agentvfs") for part in components)
+        ):
+            raise AgentVfsError("invalid_input", "unsafe workspace path")
+        path_hex = path.encode("utf-8").hex()
+        original = self._edit_originals.get(path)
+        filename = os.path.join(os.path.abspath(root), *components)
+        with open(filename, "rb") as stream:
+            current = stream.read()
+        if original is None:
+            original = current
+            self._edit_originals[path] = original
+        if end > len(original):
+            raise AgentVfsError("invalid_input", "byte range exceeds original file")
+        previous = [op for op in self._edit_ops if op["path_hex"] == path_hex]
+        if any(op["end"] > start for op in previous):
+            raise AgentVfsError(
+                "invalid_input", "edit ranges must increase and not overlap"
+            )
+        delta = sum(
+            len(bytes.fromhex(op["replacement_hex"])) - (op["end"] - op["start"])
+            for op in previous
+        )
+        adjusted_start = start + delta
+        adjusted_end = end + delta
+        if adjusted_end > len(current):
+            raise AgentVfsError("invalid_input", "byte range exceeds current file")
+        updated = current[:adjusted_start] + replacement + current[adjusted_end:]
+        with open(filename, "r+b") as stream:
+            stream.seek(0)
+            stream.write(updated)
+            stream.truncate()
+            stream.flush()
+            os.fsync(stream.fileno())
+        op = {
+            "path_hex": path_hex,
+            "start": start,
+            "end": end,
+            "replacement_hex": replacement.hex(),
+        }
+        self._edit_ops.append(op)
+        return dict(op)
 
     @contextlib.contextmanager
     def tool_call(self, name: str) -> Iterator["Turn"]:

@@ -1,6 +1,7 @@
 //! Versioned filesystem commits. A commit names one tree and its ancestry;
 //! optional links connect semantic agent state and sandbox runtime snapshots
-//! without making either a requirement for a filesystem-only commit.
+//! without making either a requirement for a filesystem-only commit. AVC3 can
+//! additionally carry bounded inline edit operations for verified merging.
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
@@ -8,14 +9,27 @@ use crate::hash::Hash;
 pub const COMMIT_TAG: &[u8; 6] = b"commit";
 const COMMIT_MAGIC: &[u8; 4] = b"AVC1";
 /// AVC2 = AVC1 plus optional structured `turn_id`/`tool_call_id` fields.
-/// Old readers reject the magic outright, so the upgrade is loud.
+/// AVC3 additionally carries bounded, inline atomic edit operations.
+/// Old readers reject either new magic outright, so upgrades are loud.
 const COMMIT_MAGIC_V2: &[u8; 4] = b"AVC2";
+const COMMIT_MAGIC_V3: &[u8; 4] = b"AVC3";
+pub const MAX_EDIT_OPS: usize = 64;
+pub const MAX_EDIT_REPLACEMENT_BYTES: usize = 256 * 1024;
+pub const MAX_EDIT_TOTAL_BYTES: usize = 512 * 1024;
 const FLAG_AGENT_STATE: u32 = 1 << 0;
 const FLAG_RUNTIME_SNAPSHOT: u32 = 1 << 1;
 const FLAG_TURN_ID: u32 = 1 << 2;
 const FLAG_TOOL_CALL_ID: u32 = 1 << 3;
 const KNOWN_FLAGS: u32 = FLAG_AGENT_STATE | FLAG_RUNTIME_SNAPSHOT;
 const KNOWN_FLAGS_V2: u32 = KNOWN_FLAGS | FLAG_TURN_ID | FLAG_TOOL_CALL_ID;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditOp {
+    pub path: Vec<u8>,
+    pub start: u64,
+    pub end: u64,
+    pub replacement: Vec<u8>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
@@ -34,6 +48,9 @@ pub struct Commit {
     /// present field switches the encoding to AVC2.
     pub turn_id: Option<u64>,
     pub tool_call_id: Option<String>,
+    /// Original-file byte-range replacements recorded at the editing boundary.
+    /// Presence selects AVC3; absence preserves AVC1/AVC2 encoding.
+    pub edit_ops: Vec<EditOp>,
 }
 
 impl Commit {
@@ -51,6 +68,7 @@ impl Commit {
             runtime_snapshot_ref: None,
             turn_id: None,
             tool_call_id: None,
+            edit_ops: Vec::new(),
         }
     }
 }
@@ -63,15 +81,56 @@ fn put_u32(out: &mut Vec<u8>, value: usize, field: &str) -> Result<()> {
 }
 
 fn put_string(out: &mut Vec<u8>, value: &str, field: &str) -> Result<()> {
+    put_bytes(out, value.as_bytes(), field)
+}
+
+fn put_bytes(out: &mut Vec<u8>, value: &[u8], field: &str) -> Result<()> {
     put_u32(out, value.len(), field)?;
-    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn validate_edit_ops(ops: &[EditOp]) -> Result<()> {
+    if ops.len() > MAX_EDIT_OPS {
+        return Err(CasError::InvalidInput(format!(
+            "edit operation count {} exceeds {MAX_EDIT_OPS}",
+            ops.len()
+        )));
+    }
+    let mut total = 0usize;
+    for op in ops {
+        crate::working_tree::validate_vpath(&op.path)
+            .map_err(|error| CasError::InvalidInput(error.to_string()))?;
+        if op.start > op.end {
+            return Err(CasError::InvalidInput(
+                "edit operation start exceeds end".into(),
+            ));
+        }
+        if op.replacement.len() > MAX_EDIT_REPLACEMENT_BYTES {
+            return Err(CasError::InvalidInput(format!(
+                "edit replacement exceeds {MAX_EDIT_REPLACEMENT_BYTES} bytes"
+            )));
+        }
+        total = total
+            .checked_add(op.replacement.len())
+            .ok_or_else(|| CasError::InvalidInput("edit replacement length overflow".into()))?;
+    }
+    if total > MAX_EDIT_TOTAL_BYTES {
+        return Err(CasError::InvalidInput(format!(
+            "edit replacements exceed {MAX_EDIT_TOTAL_BYTES} bytes"
+        )));
+    }
     Ok(())
 }
 
 pub fn encode_commit(commit: &Commit) -> Result<Vec<u8>> {
+    validate_edit_ops(&commit.edit_ops)?;
     let structured = commit.turn_id.is_some() || commit.tool_call_id.is_some();
+    let has_edit_ops = !commit.edit_ops.is_empty();
     let mut out = Vec::new();
-    out.extend_from_slice(if structured {
+    out.extend_from_slice(if has_edit_ops {
+        COMMIT_MAGIC_V3
+    } else if structured {
         COMMIT_MAGIC_V2
     } else {
         COMMIT_MAGIC
@@ -116,6 +175,15 @@ pub fn encode_commit(commit: &Commit) -> Result<Vec<u8>> {
     if let Some(tool_call_id) = &commit.tool_call_id {
         put_string(&mut out, tool_call_id, "tool_call_id")?;
     }
+    if has_edit_ops {
+        put_u32(&mut out, commit.edit_ops.len(), "edit operation count")?;
+        for op in &commit.edit_ops {
+            out.extend_from_slice(&op.start.to_le_bytes());
+            out.extend_from_slice(&op.end.to_le_bytes());
+            put_bytes(&mut out, &op.path, "edit path")?;
+            put_bytes(&mut out, &op.replacement, "edit replacement")?;
+        }
+    }
     Ok(out)
 }
 
@@ -157,10 +225,16 @@ impl<'a> Decoder<'a> {
     }
 
     fn string(&mut self, field: &str) -> Result<String> {
-        let len = self.u32()? as usize;
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec())
+        String::from_utf8(self.bytes(field)?.to_vec())
             .map_err(|_| CasError::Corrupt(format!("commit {field} is not UTF-8")))
+    }
+
+    fn bytes(&mut self, field: &str) -> Result<&'a [u8]> {
+        let len = self.u32()? as usize;
+        self.take(len).map_err(|error| match error {
+            CasError::Corrupt(message) => CasError::Corrupt(format!("commit {field}: {message}")),
+            other => other,
+        })
     }
 
     fn remaining(&self) -> usize {
@@ -206,10 +280,12 @@ fn parse_turn_label(segment: &str) -> Option<(u64, &str)> {
 pub fn decode_commit(body: &[u8]) -> Result<Commit> {
     let mut decoder = Decoder { body, pos: 0 };
     let magic = decoder.take(4)?;
-    let structured = if magic == COMMIT_MAGIC {
-        false
+    let (structured, has_edit_ops) = if magic == COMMIT_MAGIC {
+        (false, false)
     } else if magic == COMMIT_MAGIC_V2 {
-        true
+        (true, false)
+    } else if magic == COMMIT_MAGIC_V3 {
+        (true, true)
     } else {
         return Err(CasError::Corrupt("unsupported commit version".into()));
     };
@@ -266,6 +342,32 @@ pub fn decode_commit(body: &[u8]) -> Result<Commit> {
         // provenance when the session_id/label pair reads cleanly.
         derive_turn_tool(session_id, &label)
     };
+    let edit_ops = if has_edit_ops {
+        let count = decoder.u32()? as usize;
+        if count == 0 || count > MAX_EDIT_OPS {
+            return Err(CasError::Corrupt(format!(
+                "invalid edit operation count {count}"
+            )));
+        }
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = decoder.u64()?;
+            let end = decoder.u64()?;
+            let path = decoder.bytes("edit path")?.to_vec();
+            let replacement = decoder.bytes("edit replacement")?.to_vec();
+            ops.push(EditOp {
+                path,
+                start,
+                end,
+                replacement,
+            });
+        }
+        validate_edit_ops(&ops)
+            .map_err(|error| CasError::Corrupt(format!("invalid AVC3 edit operations: {error}")))?;
+        ops
+    } else {
+        Vec::new()
+    };
     if decoder.remaining() != 0 {
         return Err(CasError::Corrupt("trailing bytes in commit".into()));
     }
@@ -282,6 +384,7 @@ pub fn decode_commit(body: &[u8]) -> Result<Commit> {
         runtime_snapshot_ref,
         turn_id,
         tool_call_id,
+        edit_ops,
     })
 }
 
@@ -307,6 +410,7 @@ mod tests {
             runtime_snapshot_ref: Some(h(8)),
             turn_id: None,
             tool_call_id: None,
+            edit_ops: Vec::new(),
         }
     }
 
@@ -430,6 +534,35 @@ mod tests {
             decode_commit(&disguised_plain),
             Err(CasError::Corrupt(message)) if message.contains("trailing")
         ));
+    }
+
+    #[test]
+    fn avc3_edit_operations_roundtrip_and_fail_closed() {
+        let mut commit = structured_commit();
+        commit.edit_ops = vec![EditOp {
+            path: b"/raw/\xff".to_vec(),
+            start: 12,
+            end: 34,
+            replacement: vec![0, 0xff, 42],
+        }];
+        let body = encode_commit(&commit).unwrap();
+        assert_eq!(&body[..4], b"AVC3");
+        assert_eq!(decode_commit(&body).unwrap(), commit);
+        assert_eq!(
+            body.len(),
+            encode_commit(&structured_commit()).unwrap().len() + 4 + 16 + 4 + 6 + 4 + 3
+        );
+        assert!(decode_commit(&body[..body.len() - 1]).is_err());
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(decode_commit(&trailing).is_err());
+
+        let mut invalid = commit.clone();
+        invalid.edit_ops[0].start = 35;
+        assert!(encode_commit(&invalid).is_err());
+        invalid = commit;
+        invalid.edit_ops[0].replacement = vec![0; MAX_EDIT_REPLACEMENT_BYTES + 1];
+        assert!(encode_commit(&invalid).is_err());
     }
 
     #[test]

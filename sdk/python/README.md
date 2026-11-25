@@ -15,8 +15,8 @@ One connection per request; the authority answers one line and closes.
 
 - `agentvfs/client.py` — `RepoClient`, `Turn`, error types
 - `agentvfs/__init__.py` — public exports
-- `dogfood.py` — three independent agent processes + coordinator against a
-  real sidecar (see below)
+- `dogfood.py` — three-agent, edit-operation, and two-authority network
+  scenarios against real sidecars (see below)
 - `tests/` — unit tests against a scripted fake authority
 
 ## Quickstart
@@ -44,13 +44,13 @@ agentvfs-repo serve --store S --socket /path/to/authority.sock
 
 **Capabilities.** `ping()` caches the authority's advertised `capabilities`
 (`fan-in`, `remote-lifecycle`, `watch-v1`, `commit-metadata-v2`,
-`artifact-fetch-v1`, `remote-push-v1`, `merge-replan-v1`).
+`artifact-fetch-v1`, `remote-push-v1`, `merge-replan-v1`, `edit-ops-v1`).
 `require_capability(name)` raises `CapabilityMissing`; ops that would
 silently degrade on an old authority gate on it (structured turn/tool
 provenance → `commit-metadata-v2`, `fan_in`/`fan_in_status` → `fan-in`,
 `remote_*` → `remote-lifecycle`, `watch` → `watch-v1`, `merge_replan` →
-`merge-replan-v1`). Agent/task/label provenance remains available through
-the older AVC1 fields.
+`merge-replan-v1`, `replace_bytes`/nonempty `edit_ops` → `edit-ops-v1`).
+Agent/task/label provenance remains available through the older AVC1 fields.
 
 **Workspace lifecycle.** `workspace_create(workspace, branch, from_head,
 root)` forks an unborn branch (CAS-published at `from_head`); `root` makes a
@@ -70,6 +70,18 @@ the commit is labeled with the most recently entered tool call (derived
 `turn=N tool_call=X` label unless `label=` overrides). Don't call `commit`
 inside a turn. Commit DTOs expose matching optional `turn_id` and
 `tool_call_id` fields; provenance-free commits retain their AVC1 encoding.
+
+**Atomic edit operations.** Inside a turn,
+`turn.replace_bytes(root, path, start, end, replacement)` edits a host file
+and records the operation for AVC3. `start`/`end` always address the file at
+its first edit in that turn; multiple edits must use increasing,
+non-overlapping original ranges, while the client adjusts current disk
+offsets automatically. Nonempty operations require `edit-ops-v1`. During a
+merge, Pando replays each side's operations against the direct parent and
+checks the exact side bytes before using them, so non-overlapping edits can
+merge without line diff, including binary files. Missing, stale, overlapping,
+or mismatched logs fall back to chunk/text/snapshot conflict handling.
+Ordinary snapshot commits and AVC1/AVC2 encoding are unchanged.
 
 **Network distribution.** Start a remote authority with
 `agentvfs-repo serve --store S --socket X --listen 127.0.0.1:9000` and a
@@ -120,7 +132,10 @@ pins the original source commit, reads the current target head, and carries
 a resolution only when the conflict's path, kind, and all three input Entries
 are unchanged. Changed conflicts must be resolved again; both the old and new
 plans remain durable until explicitly committed or aborted, and publication
-still uses expected-old CAS. `merge_abort` deletes a plan.
+still uses expected-old CAS. Verified edit operations, disjoint v4 chunks,
+and bounded non-overlapping UTF-8 text edits may produce a ready plan without
+manual resolution; every other input keeps the explicit conflict lifecycle.
+`merge_abort` deletes a plan.
 
 **Remote lifecycle.** `remote_list(prefix)`, `remote_prune(remote_ref,
 expected_old)` and `remote_forget(remote_ref, head)` are compare-and-swap
@@ -164,7 +179,10 @@ integrates, B conflicts, C integrates), `kill -9`s and restarts the
 authority, recovers the fan-in report via `fan_in_status`, replans B against
 the current target and reuses its still-compatible `theirs` resolution (the
 pre-crash plan fails closed), then refreshes the stale host directory and
-verifies every file and the full two-parent DAG.
+verifies every file and the full two-parent DAG. `EditOperationDogfood`
+uses two `replace_bytes` agents on a NUL-containing file, kills and restarts
+the authority, publishes their durable merge plan, and verifies exact binary
+content and GC. `NetworkDogfood` covers the two-authority remote lifecycle.
 
 ```sh
 AGENTVFS_REPO_BIN="$PWD/target/debug/agentvfs-repo" python3 sdk/python/dogfood.py -v

@@ -33,6 +33,7 @@ FULL_CAPABILITIES = [
     "artifact-fetch-v1",
     "remote-push-v1",
     "merge-replan-v1",
+    "edit-ops-v1",
 ]
 
 
@@ -82,6 +83,9 @@ class PingCapabilityTest(ClientTestCase):
         with self.assertRaises(CapabilityMissing) as caught:
             self.client.merge_replan(HEX_A)
         self.assertEqual(caught.exception.capability, "merge-replan-v1")
+        with self.assertRaises(CapabilityMissing) as caught:
+            self.client.commit("ws", edit_ops=[{"path_hex": "2f66"}])
+        self.assertEqual(caught.exception.capability, "edit-ops-v1")
 
     def test_capability_check_pings_lazily(self):
         self.authority.result_for("ping", {"pong": True, "capabilities": ["watch-v1"]})
@@ -531,6 +535,35 @@ class TurnContextTest(ClientTestCase):
             {"op": "commit", "workspace": "ws", "agent": "a"},
         )
         self.assertEqual(turn.commit_id, HEX_B)
+
+    def test_replace_bytes_records_original_ranges_and_adjusts_disk_offsets(self):
+        root = self.tmp.name
+        with open(os.path.join(root, "f"), "wb") as stream:
+            stream.write(b"abcdefgh")
+        with self.client.turn("ws") as turn:
+            turn.replace_bytes(root, "/f", 1, 3, b"O")
+            turn.replace_bytes(root, "/f", 5, 6, b"T")
+        with open(os.path.join(root, "f"), "rb") as stream:
+            self.assertEqual(stream.read(), b"aOdeTgh")
+        self.assertEqual(
+            self.last_request()["edit_ops"],
+            [
+                {"path_hex": "2f66", "start": 1, "end": 3, "replacement_hex": "4f"},
+                {"path_hex": "2f66", "start": 5, "end": 6, "replacement_hex": "54"},
+            ],
+        )
+
+    def test_replace_bytes_rejects_overlapping_original_ranges(self):
+        root = self.tmp.name
+        with open(os.path.join(root, "f"), "wb") as stream:
+            stream.write(b"abcdefgh")
+        with self.assertRaises(AgentVfsError) as caught:
+            with self.client.turn("ws") as turn:
+                turn.replace_bytes(root, "/f", 1, 3, b"O")
+                turn.replace_bytes(root, "/f", 2, 4, b"X")
+        self.assertEqual(caught.exception.kind, "invalid_input")
+        with open(os.path.join(root, "f"), "rb") as stream:
+            self.assertEqual(stream.read(), b"aOdefgh")
 
     def test_turn_body_error_commits_nothing(self):
         with self.assertRaises(RuntimeError):

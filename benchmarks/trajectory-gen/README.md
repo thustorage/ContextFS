@@ -302,17 +302,31 @@ available—an explicit baseline instead of disabling validation or inventing
 conflicts.
 
 The evaluation compares merge outcomes, resolver work, exact merged bytes, merge
-parents, restart recovery, and GC. The fixed matrix includes scikit-learn-11310
-and sympy-21847; unsupported sequences are retained as `supported=false` rather
-than hidden or forced into an improvement result. The independent oracle
-de-duplicates identical operations by range and replacement bytes, not by side identity.
+parents, restart recovery, and GC. The fixed matrix retains scikit-learn-11310
+and sympy-21847 and adds sympy-19954, sympy-13480, django-16667, and
+matplotlib-26113. Unsupported sequences are retained as `supported=false` rather
+than hidden or forced into an improvement result. Reports include independent
+base-coordinate byte ranges and conflicting range pairs; identical shared-pivot
+changes are de-duplicated by range and replacement bytes, not by side identity.
+Both folded and direct-only automatic merges must match the independent content
+oracle and have the expected two parents.
 
 ```bash
 bash scripts/gate42-operation-merge-evaluation.sh
 ```
 
-Current evidence: both supported cases produce `both_modified` conflicts under
-folding and direct-only, so folding changes no outcome. This is a correctness
-and measurement result, not evidence of a general merge improvement. The next
-analysis should explain the overlapping edits and discover useful independent
-alternatives rather than assume folding helps.
+Original p151 evidence: both supported cases produced `both_modified` conflicts
+under folding and direct-only, so folding changed no outcome. That result did
+not isolate the implementation cause. P152 fixes the overly broad rule that
+treated two zero-length insertions at different base positions as conflicts,
+while equal-position different insertions still conflict. The next implementation must compose
+verified per-link operations in base coordinates instead of losing their
+boundaries in a final-tree diff, then rerun this unchanged matrix.
+
+Formal p152 evidence is in `out/gate42-operation-merge-evaluation-final-r3/`:
+six fixed episodes produce four supported cases and two retained unsupported
+cases. Django-16667 merges cleanly in both arms with exact content and ancestry.
+The other three supported cases conflict in both arms even though the
+independent oracle merges all four supported final-tree pairs. Thus
+`folding_changes_outcome=0`: there are three measured missed-merge opportunities,
+but still no demonstrated folded-versus-direct improvement.

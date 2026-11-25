@@ -807,7 +807,7 @@ fn changes_conflict(a: &TextChange<'_>, b: &TextChange<'_>) -> bool {
         return false;
     }
     if a.start == a.end && b.start == b.end {
-        return true;
+        return a.start == b.start;
     }
     if a.start == a.end {
         return b.start <= a.start && a.start < b.end;
@@ -1628,6 +1628,18 @@ mod tests {
     }
 
     #[test]
+    fn insertions_at_distinct_positions_merge_cleanly() {
+        assert_eq!(
+            merge_text_content(b"a\nb\n", b"ours\na\nb\n", b"a\nb\ntheirs\n"),
+            Some(b"ours\na\nb\ntheirs\n".to_vec())
+        );
+        assert_eq!(
+            merge_text_content(b"a\n", b"ours\na\n", b"theirs\na\n"),
+            None
+        );
+    }
+
+    #[test]
     fn text_merge_combines_independent_metadata_and_content() {
         let (_dir, s) = tmp_store();
         let base_entry = blob(&s, b"a\nb\n");
@@ -1720,6 +1732,24 @@ mod tests {
         let conflicts =
             expect_conflicts(three_way_merge(&s, &base, &overlapping, &theirs).unwrap());
         assert_eq!(conflicts.len(), 1);
+
+        let ours_insert = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abOOcdefgh"))],
+            vec![base],
+            vec![op(2, 2, b"OO")],
+        );
+        let theirs_insert = commit_entries_with_ops(
+            &s,
+            &[("/f", blob(&s, b"abcdeTfgh"))],
+            vec![base],
+            vec![op(5, 5, b"T")],
+        );
+        let wt = expect_merged(three_way_merge(&s, &base, &ours_insert, &theirs_insert).unwrap());
+        assert_eq!(
+            s.read_blob(&wt.lookup(b"/f").unwrap().hash).unwrap(),
+            b"abOOcdeTfgh"
+        );
     }
 
     #[test]

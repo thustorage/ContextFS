@@ -119,7 +119,7 @@ def changes_conflict(a, b):
     a_start, a_end = a[0], a[1]
     b_start, b_end = b[0], b[1]
     if a_start == a_end and b_start == b_end:
-        return True
+        return a_start == b_start
     if a_start == a_end:
         return b_start <= a_start < b_end
     if b_start == b_end:
@@ -149,6 +149,31 @@ def merge_byte_changes(base, changes):
             return None
         unique.append(change)
     return apply_byte_changes(base, unique)
+
+
+def change_analysis(base, left, right):
+    changes = {
+        "left": byte_changes(base, left, 0),
+        "right": byte_changes(base, right, 1),
+    }
+    result = {
+        side: [
+            {"start": start, "end": end, "replacement_bytes": len(replacement)}
+            for start, end, replacement, _ in side_changes
+        ]
+        for side, side_changes in changes.items()
+    }
+    result["conflicting_ranges"] = [
+        {
+            "left": {"start": left_change[0], "end": left_change[1]},
+            "right": {"start": right_change[0], "end": right_change[1]},
+        }
+        for left_change in changes["left"]
+        for right_change in changes["right"]
+        if left_change[:3] != right_change[:3]
+        and changes_conflict(left_change, right_change)
+    ]
+    return result
 
 
 def load_alternative(instance, frozen, generation, seed_root, path):
@@ -259,6 +284,7 @@ def run_evaluation(authority, client, info, alternative, run_dir):
         byte_changes(alternative.base, alternative.left, 0)
         + byte_changes(alternative.base, alternative.right, 1),
     )
+    direct_expected = folded_expected
     client.checkpoint()
     authority.kill9()
     client = authority.start()
@@ -321,6 +347,10 @@ def run_evaluation(authority, client, info, alternative, run_dir):
             ],
         },
         "folding_changes_outcome": folded_outcome == "ready" and direct_outcome != "ready",
+        "independent_oracle_ready": folded_expected is not None,
+        "independent_byte_ranges": change_analysis(
+            alternative.base, alternative.left, alternative.right
+        ),
         "topology": "independent real alternative edits from one pivot; flattened direct-only heads share final trees but not history",
         "natural_multi_agent_trace": False,
         "live_llm_calls": 0,
@@ -339,6 +369,19 @@ def run_evaluation(authority, client, info, alternative, run_dir):
             raise AssertionError(f"folded merge parents mismatch: {details['parents']}")
         report["folded"]["content_verified"] = True
         report["folded"]["ancestry_verified"] = True
+    if direct_outcome == "ready":
+        if direct_expected is None:
+            raise AssertionError("direct merge was ready but the independent operation oracle conflicted")
+        verify_root = run_dir / "verify-direct"
+        client.workspace_create("verify-direct", "verify/direct", from_head=direct_merge, root=str(verify_root))
+        _, target = host_effect_path(verify_root, {"path": alternative.path})
+        if target.read_bytes() != direct_expected:
+            raise AssertionError("direct merge content differs from independent operation oracle")
+        details = client.show(direct_merge)["commit"]["commit"]
+        if details["parents"] != [left_direct_head, right_direct_head]:
+            raise AssertionError(f"direct merge parents mismatch: {details['parents']}")
+        report["direct_commit_only"]["content_verified"] = True
+        report["direct_commit_only"]["ancestry_verified"] = True
     if direct_merge is not None:
         report["direct_commit_only"]["final_content"] = "right alternative selected by resolver" if direct_outcome != "ready" else "automatic merge"
     return report

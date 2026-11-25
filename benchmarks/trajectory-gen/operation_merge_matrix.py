@@ -14,6 +14,10 @@ REPO = HERE.parents[1]
 DEFAULT_CASES = (
     ("scikit-learn__scikit-learn-11310", "/testbed/sklearn/model_selection/_search.py"),
     ("sympy__sympy-21847", "/testbed/sympy/polys/tests/test_monomials.py"),
+    ("sympy__sympy-19954", "/testbed/sympy/combinatorics/tests/test_perm_groups.py"),
+    ("sympy__sympy-13480", "/testbed/sympy/functions/elementary/tests/test_hyperbolic.py"),
+    ("django__django-16667", "/testbed/django/forms/widgets.py"),
+    ("matplotlib__matplotlib-26113", "/testbed/lib/matplotlib/tests/test_axes.py"),
 )
 
 
@@ -29,6 +33,15 @@ def summarize(reports, failures):
         "folded_conflicted": sum(report["folded"]["outcome"] != "ready" for report in supported),
         "direct_conflicted": sum(report["direct_commit_only"]["outcome"] != "ready" for report in supported),
         "folding_changes_outcome": sum(report["folding_changes_outcome"] for report in supported),
+        "independent_oracle_ready": sum(report["independent_oracle_ready"] for report in supported),
+        "folded_oracle_ready_but_conflicted": sum(
+            report["independent_oracle_ready"] and report["folded"]["outcome"] != "ready"
+            for report in supported
+        ),
+        "direct_oracle_ready_but_conflicted": sum(
+            report["independent_oracle_ready"] and report["direct_commit_only"]["outcome"] != "ready"
+            for report in supported
+        ),
         "folded_resolver_interventions": sum(report["folded"]["resolver_interventions"] for report in supported),
         "direct_resolver_interventions": sum(report["direct_commit_only"]["resolver_interventions"] for report in supported),
         "reports": reports,

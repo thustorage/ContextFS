@@ -31,7 +31,8 @@ use nydus::{
     agentvfs_api_block_capture, agentvfs_api_block_ensure_image, agentvfs_api_block_gc_images,
     agentvfs_api_block_land, agentvfs_api_block_restore_path, agentvfs_api_branch_create,
     agentvfs_api_branch_delete, agentvfs_api_branch_select, agentvfs_api_checkpoint,
-    agentvfs_api_gc, agentvfs_api_merge_back, agentvfs_api_rollback, agentvfs_api_status,
+    agentvfs_api_gc, agentvfs_api_merge_back, agentvfs_api_rollback,
+    agentvfs_api_runtime_prepare, agentvfs_api_runtime_publish, agentvfs_api_status,
     agentvfs_api_tree_delta,
 };
 
@@ -80,6 +81,26 @@ impl ApiServer {
             ApiRequest::DeleteBlobFile(blob_id) => self.blob_cache_gc(blob_id),
             // === AGENTVFS LOCAL CHANGE BEGIN: AgentVfs control verbs (Phase 5) ===
             ApiRequest::AgentVfsCheckpoint => self.agentvfs_checkpoint(),
+            ApiRequest::AgentVfsRuntimePrepare => self.agentvfs_runtime_prepare(),
+            ApiRequest::AgentVfsRuntimePublish(
+                tree,
+                expected_old,
+                manifest,
+                vmm,
+                vmm_version,
+                mem_bytes,
+                vcpus,
+                machine,
+            ) => self.agentvfs_runtime_publish(
+                &tree,
+                expected_old.as_deref(),
+                &manifest,
+                &vmm,
+                &vmm_version,
+                mem_bytes,
+                vcpus,
+                &machine,
+            ),
             ApiRequest::AgentVfsBlockCapture => self.agentvfs_block_capture(),
             ApiRequest::AgentVfsBlockLand => self.agentvfs_block_land(),
             ApiRequest::AgentVfsRollback(root, include_delta, include_rb_pack) => {
@@ -401,6 +422,38 @@ impl ApiServer {
     fn agentvfs_checkpoint(&self) -> ApiResponse {
         let fs = self.get_default_fs_service()?;
         agentvfs_api_checkpoint(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    fn agentvfs_runtime_prepare(&self) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_runtime_prepare(&fs).map(ApiResponsePayload::AgentVfsInfo)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agentvfs_runtime_publish(
+        &self,
+        tree: &str,
+        expected_old: Option<&str>,
+        manifest: &str,
+        vmm: &str,
+        vmm_version: &str,
+        mem_bytes: u64,
+        vcpus: u32,
+        machine: &str,
+    ) -> ApiResponse {
+        let fs = self.get_default_fs_service()?;
+        agentvfs_api_runtime_publish(
+            &fs,
+            tree,
+            expected_old,
+            manifest,
+            vmm,
+            vmm_version,
+            mem_bytes,
+            vcpus,
+            machine,
+        )
+        .map(ApiResponsePayload::AgentVfsInfo)
     }
 
     fn agentvfs_block_capture(&self) -> ApiResponse {

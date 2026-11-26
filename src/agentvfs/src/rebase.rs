@@ -57,9 +57,15 @@ fn build_step(repo: &Repository, step: RebaseStep<'_>) -> io::Result<RebasePlan>
     let [parent] = original.parents.as_slice() else {
         return Err(invalid("rebase accepts only direct single-parent chains"));
     };
-    let (tree, conflicts) = match crate::merge::three_way_merge(repo.store(), parent, &new_head, &current)
-        .map_err(map_cas)?
-    {
+    let run = crate::merge::three_way_merge_ctx(
+        repo.store(),
+        parent,
+        &new_head,
+        &current,
+        &repo.merge_context(),
+    )
+    .map_err(map_cas)?;
+    let (tree, conflicts) = match run.outcome {
         MergeTreeOutcome::Merged(tree) => {
             crate::working_tree::ensure_working_tree_identities(repo.store(), &tree).map_err(map_cas)?;
             (Some(crate::merge_state::serialize_merge_tree(&tree, repo.store()).map_err(map_cas)?), Vec::new())

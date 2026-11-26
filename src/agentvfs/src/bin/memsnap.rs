@@ -234,7 +234,15 @@ fn usage() -> ! {
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --firecracker --manifest <hex> --store <dir> (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] [--echo [--echo-queue N]] (repeat --sock/--backend-sock per child for the p119 family serve; --echo needs >=2 children)\n\
          \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]\n\
-         \x20      memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]"
+         \x20      memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]\n\
+         \x20      memsnap bundle-export <commit-hex> <store-root> <out-file>\n\
+         \x20          -> writes the AVPB0001 FS+Mem commit bundle (the filesystem closure artifact\n\
+         \x20             plus the identity-preserving memory closure for every runtime ref the\n\
+         \x20             commit history names); prints BUNDLE bytes/fs_objects/mem_records/refs\n\
+         \x20      memsnap bundle-fetch <commit-hex> <artifact-path|url> <store-root> <ref> [--expected-old <hex>] [--proxy <url>] [--min-run <bytes>]\n\
+         \x20          -> range-fetches a bundle into the store pair (pack + mem share the root),\n\
+         \x20             verifies the complete FS+Mem closure, commits the memory before the ref\n\
+         \x20             CAS, then publishes; prints FETCHED stats"
     );
     std::process::exit(2)
 }
@@ -2283,13 +2291,132 @@ fn compact_meta_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `memsnap bundle-export <commit-hex> <store-root> <out-file>` — the
+/// AVPB0001 FS+Mem commit bundle (Phase: runtime-linked transfer). The
+/// store root must hold BOTH the pack layout (commits/trees/blobs) and the
+/// mem layout (mem.pack) — they share one root by construction. Prints
+/// `BUNDLE bytes=... fs_objects=... mem_records=... refs=<n>`.
+fn bundle_export_cmd(args: &[String]) -> Result<()> {
+    let [commit_hex, root, out_path] = match args.get(2..5) {
+        Some(slice) => [slice[0].as_str(), slice[1].as_str(), slice[2].as_str()],
+        None => usage(),
+    };
+    let root_hash = hex_to_hash_strict(commit_hex)
+        .ok_or_else(|| CasError::InvalidInput("memsnap bundle-export: invalid commit hash hex".into()))?;
+    let out = std::fs::File::create(out_path)
+        .map_err(|e| CasError::InvalidInput(format!("create {out_path}: {e}")))?;
+    let mut w = BufWriter::new(out);
+    let store = ObjectStore::new_pack(Path::new(root));
+    let mem = MemStore::open(Path::new(root))?;
+    let outcome = agentvfs::transfer::export_commit_bundle(&store, &mem, &root_hash, &mut w)?;
+    println!(
+        "BUNDLE bytes={} fs_objects={} mem_records={} refs={}",
+        outcome.bundle_bytes, outcome.fs.stats.objects, outcome.mem_records, outcome.runtime_refs.len()
+    );
+    Ok(())
+}
+
+/// `memsnap bundle-fetch <commit-hex> <artifact-path|url> <store-root> <ref>
+/// [--expected-old <hex>] [--proxy <url>] [--min-run <bytes>]` — Range fetch
+/// of an AVPB bundle into the store pair (pack + mem share the root), the
+/// full FS+Mem closure verified and the memory committed before the ref CAS.
+/// Prints `FETCHED objects=... present=... ranges=... bytes=... refs=<n>`.
+fn bundle_fetch_cmd(args: &[String]) -> Result<()> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut expected_old: Option<Hash> = None;
+    let mut proxy: Option<String> = None;
+    let mut min_run = 1u64;
+    let mut i = 2;
+    while i < args.len() {
+        let val = |i: usize| -> Result<&String> {
+            args.get(i + 1)
+                .ok_or_else(|| CasError::InvalidInput("memsnap bundle-fetch: flag missing its value".into()))
+        };
+        match args[i].as_str() {
+            "--expected-old" => {
+                let v = val(i)?.clone();
+                expected_old = Some(hex_to_hash_strict(&v).ok_or_else(|| {
+                    CasError::InvalidInput("memsnap bundle-fetch: --expected-old: invalid hash hex".into())
+                })?);
+                i += 2;
+            }
+            "--proxy" => {
+                proxy = Some(val(i)?.clone());
+                i += 2;
+            }
+            "--min-run" => {
+                min_run = val(i)?.parse().map_err(|_| {
+                    CasError::InvalidInput("memsnap bundle-fetch: --min-run: not a number".into())
+                })?;
+                i += 2;
+            }
+            other => {
+                positional.push(other);
+                i += 1;
+            }
+        }
+    }
+    let [commit_hex, location, root, remote_ref] = match positional.as_slice() {
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => usage(),
+    };
+    let root_hash = hex_to_hash_strict(commit_hex)
+        .ok_or_else(|| CasError::InvalidInput("memsnap bundle-fetch: invalid commit hash hex".into()))?;
+    let store = ObjectStore::new_pack(Path::new(root));
+    let mut mem = MemStore::open(Path::new(root))?;
+    let outcome = if location.contains("://") {
+        let (base, name) = location
+            .rsplit_once('/')
+            .ok_or_else(|| CasError::InvalidInput("memsnap bundle-fetch: URL has no '/'".into()))?;
+        if name.is_empty() {
+            return Err(CasError::InvalidInput(
+                "memsnap bundle-fetch: URL ends in '/'".into(),
+            ));
+        }
+        let src = agentvfs::memsnap::CurlSource {
+            base: base.to_string(),
+            proxy,
+        };
+        agentvfs::transfer::fetch_commit_bundle(
+            &store,
+            &mut mem,
+            &src,
+            name,
+            &root_hash,
+            remote_ref,
+            expected_old,
+            min_run,
+        )?
+    } else {
+        let src = agentvfs::transfer::FileArtifactSource::open(Path::new(location))?;
+        agentvfs::transfer::fetch_commit_bundle(
+            &store,
+            &mut mem,
+            &src,
+            "",
+            &root_hash,
+            remote_ref,
+            expected_old,
+            min_run,
+        )?
+    };
+    println!(
+        "FETCHED objects={} present={} ranges={} bytes={} refs={}",
+        outcome.transfer.stats.objects,
+        outcome.transfer.stats.objects_present,
+        outcome.ranges_fetched,
+        outcome.bytes_fetched,
+        outcome.runtime_refs.len()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         usage();
     }
-    let result = match args[1].as_str() {
-        "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
+    let result = match args[1].as_str() {        "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
         "prefault-plan" if args.len() > 2 && args[2] == "--firecracker" => {
             prefault_plan_cmd(&args)
         }
@@ -2463,6 +2590,8 @@ fn main() -> ExitCode {
         "serve" if args.len() > 2 && args[2] == "--pool" => serve_pool_cmd(&args),
         "serve" => serve_cmd(&args),
         "compact-meta" => compact_meta_cmd(&args),
+        "bundle-export" if args.len() == 5 => bundle_export_cmd(&args),
+        "bundle-fetch" => bundle_fetch_cmd(&args),
         _ => usage(),
     };
     match result {

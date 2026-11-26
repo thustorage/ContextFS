@@ -8,6 +8,7 @@
 
 pub mod attrs;
 pub mod authority;
+pub mod binary_format;
 pub mod census;
 pub mod census_detail;
 mod children_index;
@@ -30,6 +31,8 @@ pub mod memsnap_prefault;
 pub mod memserve;
 pub mod memserve_fc;
 pub mod merge;
+pub mod merge_plugins;
+pub mod merge_policy;
 pub mod merge_state;
 pub mod notify;
 pub mod object_store;
@@ -37,9 +40,11 @@ pub mod pack_store;
 pub mod rebase;
 pub mod rebase_state;
 pub mod remote;
+pub mod rename_detect;
 pub mod repository;
 pub mod resource;
 pub mod retention;
+pub mod session_state;
 pub mod structured_merge;
 mod reuse_cache;
 pub mod transfer;
@@ -50,6 +55,7 @@ pub mod upper_restore;
 pub mod vfs;
 pub mod working_tree;
 pub mod workspace;
+pub mod workspace_session;
 
 pub use attrs::{
     attrs_shared, decode_attrs_block, derive_inode_id, encode_attrs_block,

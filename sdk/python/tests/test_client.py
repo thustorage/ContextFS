@@ -35,6 +35,9 @@ FULL_CAPABILITIES = [
     "merge-replan-v1",
     "merge-resolve-entry-v1",
     "edit-ops-v1",
+    "workspace-session-v1",
+    "merge-report-v1",
+    "runtime-bundle-v1",
 ]
 
 
@@ -129,6 +132,53 @@ class WireShapeTest(ClientTestCase):
         self.assertEqual(
             json.loads(self.last_line()), {"op": "commit", "workspace": "ws"}
         )
+
+    def test_workspace_session_and_merge_report_wire_shapes(self):
+        self.authority.result_for("workspace-prepare", {"prepared": HEX_B})
+        self.client.workspace_prepare("ws", agent="a", turn=7)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "workspace-prepare",
+                "workspace": "ws",
+                "agent": "a",
+                "turn": 7,
+            },
+        )
+        for method, op in (
+            (self.client.workspace_publish, "workspace-publish"),
+            (self.client.workspace_adopt, "workspace-adopt"),
+            (self.client.workspace_recover, "workspace-recover"),
+        ):
+            self.authority.result_for(op, {"status": "completed"})
+            method("ws")
+            self.assertEqual(
+                json.loads(self.last_line()), {"op": op, "workspace": "ws"}
+            )
+        self.authority.result_for("merge-report", {"plan": HEX_A, "entries": []})
+        self.assertEqual(
+            self.client.merge_report(HEX_A)["plan"], HEX_A
+        )
+        self.assertEqual(
+            json.loads(self.last_line()), {"op": "merge-report", "plan": HEX_A}
+        )
+
+    def test_runtime_bundle_opt_in_crosses_without_changing_default(self):
+        self.authority.result_for("fetch-remote", {"commit": HEX_B})
+        self.client.fetch_remote("http://127.0.0.1:9999", "main", bundle=True)
+        self.assertEqual(
+            json.loads(self.last_line()),
+            {
+                "op": "fetch-remote",
+                "url": "http://127.0.0.1:9999",
+                "source_ref": "main",
+                "remote_ref": "remotes/origin/main",
+                "bundle": True,
+            },
+        )
+        self.authority.result_for("push", {"commit": HEX_B})
+        self.client.push("http://127.0.0.1:9999", "main", "main", "op-1", bundle=True)
+        self.assertEqual(json.loads(self.last_line())["bundle"], True)
 
     def test_boolean_flags_cross_explicitly(self):
         self.authority.result_for("workspace-detach", {"detached": True})

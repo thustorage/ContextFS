@@ -177,6 +177,7 @@ the serial transport (ATVERB/GO lines on the console FIFO).
 """
 import json
 import os
+import platform
 import re
 import subprocess
 import threading
@@ -821,6 +822,41 @@ class FcAgentvfsAdapter:
         r = subprocess.run(cmd + [f"http://localhost{path}"],
                            capture_output=True, text=True)
         return r.stdout
+
+    def _runtime_prepare(self):
+        resp = json.loads(self.api("POST", "/api/v2/agentvfs/runtime/prepare") or "{}")
+        if not resp.get("tree"):
+            raise RuntimeError(f"runtime prepare failed: {resp}")
+        return resp
+
+    def _runtime_compat(self):
+        cfg = self._machine_cfg()
+        version = subprocess.run([FC, "--version"], capture_output=True, text=True)
+        if version.returncode != 0 or not version.stdout.strip():
+            raise RuntimeError(f"firecracker --version failed: {version.stderr.strip()}")
+        return {
+            "vmm": "firecracker",
+            "vmm_version": version.stdout.strip(),
+            "mem_bytes": cfg["mem_size_mib"] * 1024 * 1024,
+            "vcpus": cfg["vcpu_count"],
+            "machine": json.dumps(
+                {"arch": platform.machine(), "config": cfg},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        }
+
+    def _runtime_publish(self, prepared, manifest):
+        body = {
+            "tree": prepared["tree"],
+            "expected_old": prepared.get("expected_old"),
+            "manifest": manifest,
+            **self._runtime_compat(),
+        }
+        resp = json.loads(self.api("POST", "/api/v2/agentvfs/runtime/publish", body) or "{}")
+        if not resp.get("commit"):
+            raise RuntimeError(f"runtime publish failed: {resp}")
+        return resp
 
     def _write_cfg(self, dir, store=None):
         capture_dir = self._capture_dir()
@@ -2192,7 +2228,7 @@ class FcAgentvfsAdapter:
         # the 4th slot is the CAPTURE-time depth (full/flatten/knob-off 0,
         # sparse Diff parent+1) — the land promotes it directly, no
         # manifest-head spawn on this path
-        label, mhash, proc, capture_depth = self.pending_mem_land
+        label, mhash, proc, capture_depth, runtime_prepared = self.pending_mem_land
         t0 = time.perf_counter()
         try:
             self._trigger_land_mem()  # idempotent; p109 may have fired it at resume
@@ -2226,6 +2262,8 @@ class FcAgentvfsAdapter:
             if reason:
                 out["mem_land_reason"] = reason
             return out
+        if runtime_prepared is not None:
+            self._runtime_publish(runtime_prepared, mhash)
         self.ckpt_manifest[label] = mhash
         self.mem_base = mhash
         # manifest v4: the landed Diff's depth is the capture-time one —
@@ -2586,6 +2624,9 @@ class FcAgentvfsAdapter:
         # consistent image; p46: 845 ms). The vmstate still comes from FC
         # — it embeds DEVICE_STATE (the memory/fs pairing) and cannot be
         # read live. Stock mode keeps mem_file_path exactly as before.
+        runtime_prepared = None
+        if not self._block():
+            runtime_prepared = self._runtime_prepare()
         create_body = {"snapshot_path": str(self.sandbox / f"snap-{label}.vmstate")}
         m_fadv = 0   # p51: set by the live arm after resume (see _live_fadv)
         m_rewarm = 0  # p52: set by the live BLOCK arm (see _live_rewarm)
@@ -2655,9 +2696,13 @@ class FcAgentvfsAdapter:
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
-        # fs root comes from the committed store (DEVICE_STATE save commits)
-        fs_root = sh_out([STORE_DUMP, str(self._store()), "--branch", self._branch(), "--list"])
-        fs_root = re.sub(r"^branch=\S+ root=", "", fs_root.splitlines()[0])
+        # fs root comes from the prepared runtime tree. The block arm keeps
+        # its existing checkpoint/land pairing protocol.
+        if runtime_prepared is not None:
+            fs_root = runtime_prepared["tree"]
+        else:
+            fs_root = sh_out([STORE_DUMP, str(self._store()), "--branch", self._branch(), "--list"])
+            fs_root = re.sub(r"^branch=\S+ root=", "", fs_root.splitlines()[0])
         # p57 async harvest (spec Q1, option a): the only root at split time
         # is the PRIOR committed root — the verb's own root exists only at
         # land. The manifest's fs_root is pairing metadata (grep found no
@@ -2769,7 +2814,7 @@ class FcAgentvfsAdapter:
                     # promotes ONLY at LANDED (see _land_pending_mem); the
                     # capture-time depth rides the tracker so the land
                     # promotes without a manifest-head spawn
-                    self.pending_mem_land = (label, manifest, proc, capture_depth)
+                    self.pending_mem_land = (label, manifest, proc, capture_depth, runtime_prepared)
                 else:
                     r = subprocess.run(split_cmd, pass_fds=(memfd,),
                                        capture_output=True, text=True,
@@ -2819,6 +2864,8 @@ class FcAgentvfsAdapter:
             t_split = (time.perf_counter() - t2) * 1e6
             self.fc("PATCH", "/vm", {"state": "Resumed"})
             self.ckpt_paused = False   # the fence's window closes (success)
+        if runtime_prepared is not None and self.pending_mem_land is None:
+            self._runtime_publish(runtime_prepared, manifest.strip())
         if self.pending_mem_land is not None \
                 and self.pending_mem_land[0] == label:
             # --defer-land: the fs root committed at the DEVICE_STATE

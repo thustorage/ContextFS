@@ -192,6 +192,64 @@ impl EndpointHandler for AgentVfsCheckpointHandlerV2 {
     }
 }
 
+#[derive(Deserialize)]
+struct AgentVfsRuntimePublishCmd {
+    tree: String,
+    expected_old: Option<String>,
+    manifest: String,
+    vmm: String,
+    vmm_version: String,
+    mem_bytes: u64,
+    vcpus: u32,
+    machine: String,
+}
+
+/// Serialize a runtime checkpoint's filesystem tree without publishing it.
+pub struct AgentVfsRuntimePrepareHandlerV2 {}
+impl EndpointHandler for AgentVfsRuntimePrepareHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, None) => {
+                let r = kicker(ApiRequest::AgentVfsRuntimePrepare);
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
+/// Publish a runtime checkpoint after its memory manifest has landed.
+pub struct AgentVfsRuntimePublishHandlerV2 {}
+impl EndpointHandler for AgentVfsRuntimePublishHandlerV2 {
+    fn handle_request(
+        &self,
+        req: &Request,
+        kicker: &dyn Fn(ApiRequest) -> ApiResponse,
+    ) -> HttpResult {
+        match (req.method(), req.body.as_ref()) {
+            (Method::Post, Some(body)) => {
+                let cmd: AgentVfsRuntimePublishCmd = parse_body(body)?;
+                let r = kicker(ApiRequest::AgentVfsRuntimePublish(
+                    cmd.tree,
+                    cmd.expected_old,
+                    cmd.manifest,
+                    cmd.vmm,
+                    cmd.vmm_version,
+                    cmd.mem_bytes,
+                    cmd.vcpus,
+                    cmd.machine,
+                ));
+                Ok(convert_to_response(r, HttpError::AgentVfsControl))
+            }
+            _ => Err(HttpError::BadRequest),
+        }
+    }
+}
+
 /// Phase 57 block mode: the async-harvest capture half — the freeze-point
 /// sparse copy of the paused upper (the CAPTURED watermark).
 pub struct AgentVfsBlockCaptureHandlerV2 {}
@@ -683,6 +741,45 @@ mod agentvfs_tests {
         let req = Request::try_from(raw.as_slice(), None).unwrap();
         let (result, captured) = kick_capturing(&AgentVfsCheckpointHandlerV2 {}, &req);
         assert!(matches!(captured, Some(ApiRequest::AgentVfsCheckpoint)));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_agentvfs_runtime_handlers() {
+        let raw = b"POST http://localhost/api/v2/agentvfs/runtime/prepare HTTP/1.0\r\n\r\n";
+        let req = Request::try_from(raw.as_slice(), None).unwrap();
+        let (result, captured) = kick_capturing(&AgentVfsRuntimePrepareHandlerV2 {}, &req);
+        assert!(matches!(captured, Some(ApiRequest::AgentVfsRuntimePrepare)));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+
+        let body = format!(
+            r#"{{"tree":"{root}","expected_old":"{root}","manifest":"{root}","vmm":"firecracker","vmm_version":"1.8.0","mem_bytes":4096,"vcpus":1,"machine":"test"}}"#,
+            root = ROOT_HEX
+        );
+        let req = post_req_body("http://localhost/api/v2/agentvfs/runtime/publish", &body);
+        let (result, captured) = kick_capturing(&AgentVfsRuntimePublishHandlerV2 {}, &req);
+        match captured {
+            Some(ApiRequest::AgentVfsRuntimePublish(
+                tree,
+                expected_old,
+                manifest,
+                vmm,
+                vmm_version,
+                mem_bytes,
+                vcpus,
+                machine,
+            )) => {
+                assert_eq!(tree, ROOT_HEX);
+                assert_eq!(expected_old.as_deref(), Some(ROOT_HEX));
+                assert_eq!(manifest, ROOT_HEX);
+                assert_eq!(vmm, "firecracker");
+                assert_eq!(vmm_version, "1.8.0");
+                assert_eq!(mem_bytes, 4096);
+                assert_eq!(vcpus, 1);
+                assert_eq!(machine, "test");
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
         assert_eq!(result.unwrap().status(), StatusCode::OK);
     }
 

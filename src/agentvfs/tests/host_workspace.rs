@@ -128,7 +128,7 @@ fn harvest_apply_rejects_host_and_workspace_changes() {
 #[test]
 fn harvest_apply_rejects_unborn_delta_change() {
     let tmp = tempfile::tempdir().unwrap();
-    let (_repo, ws) = create_in(tmp.path(), "host", "main");
+    let (_repo, mut ws) = create_in(tmp.path(), "host", "main");
     write_disk(&root_of(&ws), "base.txt", b"base");
     let snapshot = ws.harvest_prepare().unwrap();
     let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
@@ -270,6 +270,7 @@ fn roundtrip_shell_edit_harvest_commit_and_restart() {
             branch: branch.to_string(),
             materialized_head: None,
             committed_head: None,
+            inode_origins: Vec::new(),
         }
     );
     let st = ws.status().unwrap();
@@ -1066,4 +1067,34 @@ fn status_is_read_only_and_harvest_status_says_so() {
         ws.workspace().store().pending_snapshot().len() > pending_before,
         "harvest_status wrote new objects (it is not a zero-write status)"
     );
+}
+
+#[test]
+fn rename_and_edit_preserves_inode_identity_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "rename-identity", "main");
+    let root = root_of(&ws);
+    write_disk(&root, "old.txt", b"before");
+    ws.harvest_commit(&CommitProvenance::default()).unwrap();
+    let old_entry = tree_lookup(&ws, b"/old.txt").unwrap();
+    let old_inode = read_inode_id(ws.workspace().store(), &old_entry)
+        .unwrap()
+        .unwrap();
+    drop(ws);
+
+    let mut ws = HostWorkspace::attach(repo.clone(), &root).unwrap();
+    std::fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+    write_disk(&root, "new.txt", b"after");
+    ws.harvest().unwrap();
+    let new_entry = tree_lookup(&ws, b"/new.txt").unwrap();
+    let new_inode = read_inode_id(ws.workspace().store(), &new_entry)
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_inode, old_inode);
+    assert!(!ws.metadata().inode_origins.is_empty());
+    let origins = ws.metadata().inode_origins.clone();
+    drop(ws);
+
+    let ws = HostWorkspace::attach(repo, &root).unwrap();
+    assert_eq!(ws.metadata().inode_origins, origins);
 }

@@ -39,7 +39,8 @@ use crate::http_endpoint_v2::{
     AgentVfsBlockGcImagesHandlerV2, AgentVfsBlockLandHandlerV2, AgentVfsBlockRestorePathHandlerV2,
     AgentVfsBranchDeleteHandlerV2, AgentVfsBranchSelectHandlerV2, AgentVfsCheckpointHandlerV2,
     AgentVfsGcHandlerV2, AgentVfsMergeBackHandlerV2, AgentVfsRollbackHandlerV2,
-    AgentVfsStatusHandlerV2, AgentVfsTreeDeltaHandlerV2,
+    AgentVfsRuntimePrepareHandlerV2, AgentVfsRuntimePublishHandlerV2, AgentVfsStatusHandlerV2,
+    AgentVfsTreeDeltaHandlerV2,
 };
 // === AGENTVFS LOCAL CHANGE END ===
 
@@ -182,6 +183,14 @@ lazy_static! {
         r.routes.insert(
             endpoint_v2!("/agentvfs/checkpoint"),
             Box::new(AgentVfsCheckpointHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/runtime/prepare"),
+            Box::new(AgentVfsRuntimePrepareHandlerV2{}),
+        );
+        r.routes.insert(
+            endpoint_v2!("/agentvfs/runtime/publish"),
+            Box::new(AgentVfsRuntimePublishHandlerV2{}),
         );
         // Phase 57: the async-harvest verb pair (block arm).
         r.routes.insert(
@@ -458,6 +467,12 @@ mod tests {
         assert!(HTTP_ROUTES
             .routes
             .contains_key("/api/v2/agentvfs/checkpoint"));
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/runtime/prepare"));
+        assert!(HTTP_ROUTES
+            .routes
+            .contains_key("/api/v2/agentvfs/runtime/publish"));
         assert!(HTTP_ROUTES
             .routes
             .contains_key("/api/v2/agentvfs/block/capture"));

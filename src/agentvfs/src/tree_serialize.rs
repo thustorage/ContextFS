@@ -886,6 +886,14 @@ pub fn rebuild_working_tree_locked(
     wt.set_base_locked_with_reuse(root, || build_base_map(root, store))
 }
 
+pub(crate) fn rebase_working_tree_locked(
+    root: &Hash,
+    store: &ObjectStore,
+    wt: &WorkingTree,
+) -> Result<()> {
+    wt.rebase_locked(root, || build_base_map(root, store))
+}
+
 pub(crate) fn rebuild_working_tree_locked_checked(
     root: &Hash,
     store: &ObjectStore,

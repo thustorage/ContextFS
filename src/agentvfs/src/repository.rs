@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commit::{derive_turn_tool, encode_commit, Commit, EditOp, COMMIT_TAG};
+use crate::commit::{
+    derive_turn_tool, encode_commit, runtime_reuse, Commit, EditOp, RuntimeCompat,
+    RuntimeReuseDecision, RuntimeReuseInputs, COMMIT_TAG,
+};
 use crate::error::CasError;
 use crate::hash::{object_hash, Hash, ZERO_HASH};
 use crate::merge_state::{MergePlan, MergePlanStatus, MergeResolution};
@@ -46,6 +49,49 @@ impl CommitProvenance {
         }
     }
 }
+
+/// Which side of a merge may donate its runtime snapshot to the published
+/// merge commit. The selection NEVER merges memory: at most one side's
+/// existing snapshot (manifest reference) is attached to the new commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeSelection {
+    /// Never attach a runtime link — the historical link-free merge shape.
+    None,
+    /// Try `ours`, then `theirs`, in that fixed order: the first side whose
+    /// snapshot is VALID for the merge tree is reused. Sides without a
+    /// runtime link are skipped, and so is a linked-but-invalid side — a
+    /// search, never an error.
+    #[default]
+    Automatic,
+    /// Reuse `ours`' snapshot. A linked-but-invalid `ours` is a loud error;
+    /// an unlinked `ours` simply carries no runtime link.
+    Ours,
+    /// Same discipline as `Ours`, for `theirs`.
+    Theirs,
+}
+
+/// One side's runtime snapshot cleared for attachment to a merge commit:
+/// the manifest reference plus the compatibility block the new commit
+/// carries (the source's own — reuse never invents one).
+#[derive(Clone, Debug)]
+struct SelectedRuntime {
+    mman: Hash,
+    compat: Option<RuntimeCompat>,
+}
+
+/// The internal runtime-choice parameters of a merge publication.
+#[derive(Clone, Copy, Debug)]
+struct MergeRuntimeChoice {
+    selection: RuntimeSelection,
+    allow_legacy_unsafe: bool,
+}
+
+/// `merge_commit_with_provenance`'s default: search ours-then-theirs for a
+/// reusable snapshot, fail closed on unknown compatibility.
+const MERGE_RUNTIME_AUTOMATIC: MergeRuntimeChoice = MergeRuntimeChoice {
+    selection: RuntimeSelection::Automatic,
+    allow_legacy_unsafe: false,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FanInRequest {
@@ -109,7 +155,11 @@ fn find_commit_by_tree(store: &ObjectStore, tree: &Hash) -> io::Result<Option<Ha
     Ok(best)
 }
 
-fn canonical_legacy_commit(store: &ObjectStore, tree: &Hash) -> io::Result<Hash> {
+/// The commit a ref whose target is a legacy tree must be migrated to:
+/// the lowest commit already naming that tree, or a freshly minted
+/// "legacy tree root" commit. Shared by the legacy-migration paths and the
+/// workspace-session prepared-commit mint.
+pub(crate) fn canonical_legacy_commit(store: &ObjectStore, tree: &Hash) -> io::Result<Hash> {
     if let Some(commit) = find_commit_by_tree(store, tree)? {
         return Ok(commit);
     }
@@ -319,6 +369,9 @@ pub struct Repository {
     /// while holding the workspaces mutex (that would invert the order).
     workspaces: Mutex<Vec<WorkspaceRegistration>>,
     next_workspace_id: AtomicU64,
+    merge_options: crate::merge::MergeOptions,
+    merge_registry: Option<crate::merge_plugins::PluginRegistry>,
+    merge_extended: bool,
 }
 
 impl Repository {
@@ -334,6 +387,28 @@ impl Repository {
             fan_in_replan_hook: Mutex::new(None),
             workspaces: Mutex::new(Vec::new()),
             next_workspace_id: AtomicU64::new(1),
+            merge_options: crate::merge::MergeOptions::default(),
+            merge_registry: None,
+            merge_extended: false,
+        }
+    }
+
+    pub fn configure_merge(
+        &mut self,
+        options: crate::merge::MergeOptions,
+        registry: Option<crate::merge_plugins::PluginRegistry>,
+    ) -> crate::error::Result<()> {
+        options.validate(registry.as_ref())?;
+        self.merge_options = options;
+        self.merge_registry = registry;
+        self.merge_extended = true;
+        Ok(())
+    }
+
+    pub fn merge_context(&self) -> crate::merge::MergeContext<'_> {
+        crate::merge::MergeContext {
+            options: self.merge_options.clone(),
+            registry: self.merge_registry.as_ref(),
         }
     }
 
@@ -847,6 +922,12 @@ impl Repository {
     }
 
     fn build_merge_plan(&self, ours: Hash, theirs: Hash, target: &str) -> io::Result<MergePlan> {
+        if self.merge_extended {
+            let ctx = self.merge_context();
+            let (plan, report) = self.build_merge_plan_ctx(ours, theirs, target, &ctx)?;
+            self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
+            return Ok(plan);
+        }
         let base = crate::merge::merge_base(&self.store, &ours, &theirs)
             .map_err(map_cas)?
             .ok_or_else(|| {
@@ -912,11 +993,164 @@ impl Repository {
         Ok(plan)
     }
 
+    fn build_merge_plan_ctx(
+        &self,
+        ours: Hash,
+        theirs: Hash,
+        target: &str,
+        ctx: &crate::merge::MergeContext<'_>,
+    ) -> io::Result<(MergePlan, crate::merge::MergeReport)> {
+        ctx.options.validate(ctx.registry).map_err(map_cas)?;
+        let base = crate::merge::merge_base(&self.store, &ours, &theirs)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "agentvfs: no common ancestor")
+            })?;
+        let options_digest = ctx.options.digest();
+        let mut report = crate::merge::MergeReport {
+            version: crate::merge::MERGE_REPORT_VERSION,
+            engine: crate::merge::MergeEngineKind::Legacy,
+            base,
+            ours,
+            theirs,
+            options_digest,
+            renames: Vec::new(),
+            events: Vec::new(),
+            paths: Vec::new(),
+        };
+        let (kind, tree, conflicts) = if ours == theirs {
+            (
+                crate::merge::MergeKind::UpToDate,
+                Some(store_commit(&self.store, &ours)?.tree),
+                Vec::new(),
+            )
+        } else if base == ours {
+            (
+                crate::merge::MergeKind::FastForward,
+                Some(store_commit(&self.store, &theirs)?.tree),
+                Vec::new(),
+            )
+        } else if base == theirs {
+            (
+                crate::merge::MergeKind::UpToDate,
+                Some(store_commit(&self.store, &ours)?.tree),
+                Vec::new(),
+            )
+        } else {
+            let run = crate::merge::three_way_merge_ctx(&self.store, &base, &ours, &theirs, ctx)
+                .map_err(map_cas)?;
+            report = run.report;
+            match run.outcome {
+                crate::merge::MergeTreeOutcome::Merged(tree) => {
+                    crate::working_tree::ensure_working_tree_identities(&self.store, &tree)
+                        .map_err(map_cas)?;
+                    (
+                        crate::merge::MergeKind::Merge,
+                        Some(
+                            crate::merge_state::serialize_merge_tree(&tree, &self.store)
+                                .map_err(map_cas)?,
+                        ),
+                        Vec::new(),
+                    )
+                }
+                crate::merge::MergeTreeOutcome::Conflicts(conflicts) => {
+                    (crate::merge::MergeKind::Merge, None, conflicts)
+                }
+            }
+        };
+        let status = if conflicts.is_empty() {
+            MergePlanStatus::Ready
+        } else {
+            MergePlanStatus::Open
+        };
+        let mut plan = MergePlan {
+            id: ZERO_HASH,
+            target_branch: target.to_string(),
+            base,
+            ours,
+            theirs,
+            kind,
+            tree,
+            prepared_commit: None,
+            status,
+            conflicts,
+        };
+        plan.id = crate::merge_state::merge_plan_id_with_options(&plan, &options_digest)
+            .map_err(map_cas)?;
+        Ok((plan, report))
+    }
+
+    fn write_merge_plan_ctx(
+        &self,
+        plan: &MergePlan,
+        report: crate::merge::MergeReport,
+        options: &crate::merge::MergeOptions,
+    ) -> io::Result<()> {
+        self.store.write_merge_plan(plan).map_err(map_cas)?;
+        self.store
+            .write_merge_plan_extras(
+                &plan.id,
+                &crate::merge_state::MergePlanExtras::with_options(
+                    plan.id,
+                    report,
+                    options.clone(),
+                ),
+            )
+            .map_err(map_cas)
+    }
+
+    pub fn merge_plan_with_context(
+        &self,
+        source: &str,
+        target: &str,
+        ctx: &crate::merge::MergeContext<'_>,
+    ) -> io::Result<MergePlan> {
+        if source == target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: cannot merge a branch into itself",
+            ));
+        }
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        let ours = self
+            .store
+            .read_ref(target)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: target branch '{target}' has no head"),
+                )
+            })?;
+        let theirs = self
+            .store
+            .read_ref(source)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: source branch '{source}' has no head"),
+                )
+            })?;
+        let ours = self.normalize_merge_ref(target, ours)?;
+        let theirs = self.normalize_merge_ref(source, theirs)?;
+        let (plan, report) = self.build_merge_plan_ctx(ours, theirs, target, ctx)?;
+        self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
+        Ok(plan)
+    }
+
     pub(crate) fn prepare_merge_plan_from_commit(
         &self,
         source: Hash,
         target: &str,
     ) -> io::Result<MergePlan> {
+        if self.merge_extended {
+            return self.prepare_merge_plan_from_commit_with_context(
+                source,
+                target,
+                &self.merge_context(),
+            );
+        }
         let _control = self.lock();
         let ours = self
             .store
@@ -936,6 +1170,35 @@ impl Repository {
         }
         let ours = self.normalize_merge_ref(target, ours)?;
         self.build_merge_plan(ours, source, target)
+    }
+
+    pub(crate) fn prepare_merge_plan_from_commit_with_context(
+        &self,
+        source: Hash,
+        target: &str,
+        ctx: &crate::merge::MergeContext<'_>,
+    ) -> io::Result<MergePlan> {
+        let _control = self.lock();
+        let ours = self
+            .store
+            .read_ref(target)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: target branch '{target}' has no head"),
+                )
+            })?;
+        if self.store.object_tag(&source).map_err(map_cas)?.as_slice() != COMMIT_TAG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: fan-in source must name a commit",
+            ));
+        }
+        let ours = self.normalize_merge_ref(target, ours)?;
+        let (plan, report) = self.build_merge_plan_ctx(ours, source, target, ctx)?;
+        self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
+        Ok(plan)
     }
 
     pub fn merge_plan(&self, source: &str, target: &str) -> io::Result<MergePlan> {
@@ -1013,10 +1276,59 @@ impl Repository {
         }
     }
 
+    fn finish_resolution_pass_with_context(
+        &self,
+        plan: &mut MergePlan,
+        ctx: &crate::merge::MergeContext<'_>,
+    ) -> io::Result<()> {
+        let base =
+            crate::merge_state::load_commit_tree(&self.store, &plan.base).map_err(map_cas)?;
+        let ours =
+            crate::merge_state::load_commit_tree(&self.store, &plan.ours).map_err(map_cas)?;
+        let theirs =
+            crate::merge_state::load_commit_tree(&self.store, &plan.theirs).map_err(map_cas)?;
+        crate::merge_state::apply_merge_resolutions(
+            &self.store,
+            &base,
+            &ours,
+            &theirs,
+            &plan.conflicts,
+        )
+        .map_err(map_cas)?;
+        let base = crate::merge_state::commit_merge_tree(&base, &self.store).map_err(map_cas)?;
+        let ours = crate::merge_state::commit_merge_tree(&ours, &self.store).map_err(map_cas)?;
+        let theirs =
+            crate::merge_state::commit_merge_tree(&theirs, &self.store).map_err(map_cas)?;
+        let run = crate::merge::three_way_merge_ctx(&self.store, &base, &ours, &theirs, ctx)
+            .map_err(map_cas)?;
+        match run.outcome {
+            crate::merge::MergeTreeOutcome::Merged(tree) => {
+                crate::working_tree::ensure_working_tree_identities(&self.store, &tree)
+                    .map_err(map_cas)?;
+                plan.tree = Some(
+                    crate::merge_state::serialize_merge_tree(&tree, &self.store)
+                        .map_err(map_cas)?,
+                );
+                plan.status = MergePlanStatus::Ready;
+                self.write_merge_plan_ctx(plan, run.report, &ctx.options)
+            }
+            crate::merge::MergeTreeOutcome::Conflicts(conflicts) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "agentvfs: resolutions leave {} structural conflicts",
+                    conflicts.len()
+                ),
+            )),
+        }
+    }
+
     /// Replan against the current target head while pinning the original
     /// source commit. Resolutions migrate only when every conflict input is
     /// unchanged; the old plan remains durable and publication still uses CAS.
     pub fn merge_replan(&self, id: &Hash) -> io::Result<MergePlan> {
+        if self.merge_extended {
+            return self.merge_replan_with_context(id, &self.merge_context());
+        }
         let _control = self.control.lock().expect("repository mutex poisoned");
         if self.read_rebase_if_present(id)?.is_some() {
             return Err(io::Error::new(
@@ -1062,12 +1374,176 @@ impl Repository {
         Ok(plan)
     }
 
+    pub fn merge_replan_with_context(
+        &self,
+        id: &Hash,
+        ctx: &crate::merge::MergeContext<'_>,
+    ) -> io::Result<MergePlan> {
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        if self.read_rebase_if_present(id)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: merge-replan does not apply to rebase; continue or abort the rebase",
+            ));
+        }
+        let previous = self.store.read_merge_plan(id).map_err(map_cas)?.plan;
+        let previous_extras = self.store.read_merge_plan_extras(id).map_err(map_cas)?;
+        if let Some(options) = previous_extras.as_ref().and_then(|extras| extras.options.as_ref()) {
+            if options.digest() != ctx.options.digest() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: merge options changed between plan and replan",
+                ));
+            }
+        }
+        let target = previous.target_branch.clone();
+        let current = self
+            .store
+            .read_ref(&target)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("agentvfs: target branch '{target}' has no head"),
+                )
+            })?;
+        let ours = self.normalize_merge_ref(&target, current)?;
+        if ours == previous.ours {
+            return Ok(previous);
+        }
+
+        let (mut plan, report) = self.build_merge_plan_ctx(ours, previous.theirs, &target, ctx)?;
+        let next_extras = crate::merge_state::MergePlanExtras::with_options(
+            plan.id,
+            report.clone(),
+            ctx.options.clone(),
+        );
+        fn rename_identity(
+            extras: &Option<crate::merge_state::MergePlanExtras>,
+            path: &[u8],
+        ) -> Option<crate::merge::PathRename> {
+            extras.as_ref()?.report.paths.iter().find(|trace| {
+                trace.path == path && trace.rename.is_some()
+            })?.rename.clone()
+        }
+        for conflict in &mut plan.conflicts {
+            conflict.resolution = previous
+                .conflicts
+                .iter()
+                .find(|old| {
+                    let same_inputs = old.kind == conflict.kind
+                        && old.base == conflict.base
+                        && old.ours == conflict.ours
+                        && old.theirs == conflict.theirs;
+                    let same_unit = if old.path == conflict.path {
+                        true
+                    } else {
+                        match (
+                            rename_identity(&previous_extras, &old.path),
+                            rename_identity(&Some(next_extras.clone()), &conflict.path),
+                        ) {
+                            (Some(old_identity), Some(new_identity)) => old_identity == new_identity,
+                            _ => false,
+                        }
+                    };
+                    same_inputs && same_unit
+                })
+                .and_then(|old| old.resolution);
+        }
+        if !plan.conflicts.is_empty() && !plan.unresolved() {
+            self.finish_resolution_pass_with_context(&mut plan, ctx)?;
+        } else {
+            self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
+        }
+        Ok(plan)
+    }
+
+    pub fn merge_resolve_with_context(
+        &self,
+        id: &Hash,
+        path: &[u8],
+        resolution: crate::merge_state::MergeResolution,
+        ctx: &crate::merge::MergeContext<'_>,
+    ) -> io::Result<MergePlan> {
+        let _control = self.control.lock().expect("repository mutex poisoned");
+        if let Some(mut rebase) = self.read_rebase_if_present(id)? {
+            crate::merge_state::validate_merge_resolution(&self.store, &resolution).map_err(map_cas)?;
+            let conflict = rebase
+                .merge
+                .conflicts
+                .iter_mut()
+                .find(|conflict| conflict.path == path)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("merge conflict path {:?} not found", String::from_utf8_lossy(path)),
+                    )
+                })?;
+            conflict.resolution = Some(resolution);
+            if !rebase.unresolved() {
+                self.finish_resolution_pass(&mut rebase.merge)?;
+            }
+            self.store.write_rebase_plan(&rebase).map_err(map_cas)?;
+            return Ok(rebase.merge);
+        }
+        let mut stored = self.store.read_merge_plan(id).map_err(map_cas)?;
+        if let Some(options) = self
+            .store
+            .read_merge_plan_extras(id)
+            .map_err(map_cas)?
+            .and_then(|extras| extras.options)
+        {
+            if options.digest() != ctx.options.digest() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: merge options changed between plan and resolution",
+                ));
+            }
+        }
+        if stored.plan.prepared_commit.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: a merge with a prepared commit cannot be re-resolved",
+            ));
+        }
+        crate::merge_state::validate_merge_resolution(&self.store, &resolution).map_err(map_cas)?;
+        let conflict = stored
+            .plan
+            .conflicts
+            .iter_mut()
+            .find(|conflict| conflict.path == path)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("merge conflict path {:?} not found", String::from_utf8_lossy(path)),
+                )
+            })?;
+        conflict.resolution = Some(resolution);
+        if !stored.plan.unresolved() {
+            self.finish_resolution_pass_with_context(&mut stored.plan, ctx)?;
+        } else {
+            self.store.write_merge_plan(&stored.plan).map_err(map_cas)?;
+        }
+        Ok(stored.plan)
+    }
+
+    pub fn merge_report(&self, id: &Hash) -> io::Result<Option<crate::merge::MergeReport>> {
+        Ok(self
+            .store
+            .read_merge_plan_extras(id)
+            .map_err(map_cas)?
+            .map(|extras| extras.report))
+    }
+
     pub fn merge_resolve(
         &self,
         id: &Hash,
         path: &[u8],
         resolution: MergeResolution,
     ) -> io::Result<MergePlan> {
+        if self.merge_extended {
+            return self.merge_resolve_with_context(id, path, resolution, &self.merge_context());
+        }
         let _control = self.control.lock().expect("repository mutex poisoned");
         if let Some(mut rebase) = self.read_rebase_if_present(id)? {
             if rebase.prepared_commit.is_some() {
@@ -1148,12 +1624,41 @@ impl Repository {
 
     /// Publish a merge with agent metadata. Fast-forward and up-to-date plans
     /// reuse an existing commit, so provenance does not alter that commit.
+    /// The two-parent merge arm searches `ours`-then-`theirs` for a reusable
+    /// runtime snapshot (`RuntimeSelection::Automatic`).
     pub fn merge_commit_with_provenance(
         &self,
         id: &Hash,
         provenance: &CommitProvenance,
     ) -> io::Result<CommitPublication> {
-        self.merge_commit_with_prov(id, provenance, |_, _| Ok(()))
+        self.merge_commit_with_prov(id, provenance, MERGE_RUNTIME_AUTOMATIC, |_, _| Ok(()))
+    }
+
+    /// Publish a merge with an explicit runtime-snapshot selection. Only the
+    /// two-parent merge arm honors it — fast-forward and up-to-date plans
+    /// keep their existing commits verbatim. `RuntimeSelection::Automatic`
+    /// searches ours-then-theirs and skips unusable candidates; an explicit
+    /// `Ours`/`Theirs` whose side carries a runtime link that fails
+    /// validation (tree mismatch, incomplete memory, fs_root mismatch, or a
+    /// compatibility block the fail-closed reuse check refuses) is a loud
+    /// error. `allow_legacy_unsafe` is the explicit opt-in that lets a
+    /// pre-compat (compat-less) snapshot lineage be reused anyway.
+    pub fn merge_commit_with_provenance_and_runtime(
+        &self,
+        id: &Hash,
+        provenance: &CommitProvenance,
+        selection: RuntimeSelection,
+        allow_legacy_unsafe: bool,
+    ) -> io::Result<CommitPublication> {
+        self.merge_commit_with_prov(
+            id,
+            provenance,
+            MergeRuntimeChoice {
+                selection,
+                allow_legacy_unsafe,
+            },
+            |_, _| Ok(()),
+        )
     }
 
     pub(crate) fn merge_commit_with<F>(
@@ -1164,13 +1669,14 @@ impl Repository {
     where
         F: FnOnce(&Hash, &Hash) -> io::Result<()>,
     {
-        self.merge_commit_with_prov(id, &CommitProvenance::default(), after_publish)
+        self.merge_commit_with_prov(id, &CommitProvenance::default(), MERGE_RUNTIME_AUTOMATIC, after_publish)
     }
 
     fn merge_commit_with_prov<F>(
         &self,
         id: &Hash,
         provenance: &CommitProvenance,
+        runtime: MergeRuntimeChoice,
         after_publish: F,
     ) -> io::Result<CommitPublication>
     where
@@ -1206,12 +1712,30 @@ impl Repository {
                         "agentvfs: merge plan is ready but has no tree",
                     )
                 })?;
+                // The runtime snapshot rides the NEW merge commit only: a
+                // deterministic function of the plan and the stores, so a
+                // prepared-commit retry must land on exactly the same link.
+                let selected = self.select_merge_runtime(&plan, root, runtime)?;
                 let commit = if let Some(commit) = plan.prepared_commit {
                     let prepared = store_commit(&self.store, &commit)?;
                     if prepared.tree != root || prepared.parents != vec![plan.ours, plan.theirs] {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "agentvfs: prepared merge commit does not match its plan",
+                        ));
+                    }
+                    let expected_ref = selected.as_ref().map(|selected| selected.mman);
+                    if prepared.runtime_snapshot_ref != expected_ref {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "agentvfs: prepared merge commit's runtime link does not match its selection",
+                        ));
+                    }
+                    let expected_compat = selected.as_ref().and_then(|s| s.compat.as_ref());
+                    if prepared.runtime_compat.as_ref() != expected_compat {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "agentvfs: prepared merge commit's runtime compat does not match its selection",
                         ));
                     }
                     commit
@@ -1234,11 +1758,23 @@ impl Repository {
                         derive_turn_tool(provenance.session_id, &provenance.label);
                     commit.turn_id = turn_id;
                     commit.tool_call_id = tool_call_id;
+                    if let Some(selected) = &selected {
+                        commit.runtime_snapshot_ref = Some(selected.mman);
+                        commit.runtime_compat = selected.compat.clone();
+                    }
                     let commit = self.store.write_commit(&commit).map_err(map_cas)?;
                     plan.prepared_commit = Some(commit);
                     self.store.write_merge_plan(&plan).map_err(map_cas)?;
                     commit
                 };
+                // A published merge commit must never name memory that is
+                // not durable: fsync the memory half before the ref CAS
+                // (the FS commit object rides the CAS's own fsync ordering).
+                if selected.is_some() {
+                    let mut own_mem =
+                        crate::pack_store::MemStore::open(self.store.root()).map_err(map_cas)?;
+                    own_mem.commit().map_err(map_cas)?;
+                }
                 (root, commit)
             }
         };
@@ -1305,6 +1841,282 @@ impl Repository {
         after_publish(&root, &commit)?;
         self.store.delete_merge_plan(id).map_err(map_cas)?;
         Ok(CommitPublication { root, commit })
+    }
+
+    /// The memory layers for runtime reads, nearest-first: this store's own
+    /// root, then the FS parent chain's roots (a fork child may read memory
+    /// its parent holds). `None` when the root is not a pack-layout store —
+    /// the directory layout has no memory half.
+    fn open_memory_layers(&self) -> io::Result<Option<Vec<crate::pack_store::MemStore>>> {
+        crate::memsnap::open_memory_layers(&self.store).map_err(map_cas)
+    }
+
+    /// Decide whether one merge parent's runtime snapshot may stand in for
+    /// the merge commit. Every gate is structural: the source tree must
+    /// equal the merge tree, the runtime link must exist, the memory
+    /// closure must verify completely in this store's memory layers, the
+    /// manifest's recorded fs_root must equal the merge tree, and the
+    /// compatibility evidence must pass the fail-closed reuse check.
+    /// Memory is never merged — reuse attaches a reference or nothing.
+    fn evaluate_runtime_candidate(
+        reader: &crate::memsnap::LayeredMemoryReader<'_>,
+        source: &Commit,
+        final_root: Hash,
+        allow_legacy_unsafe: bool,
+    ) -> Result<SelectedRuntime, String> {
+        let Some(mman) = source.runtime_snapshot_ref else {
+            return Err("source commit carries no runtime link".to_string());
+        };
+        if source.tree != final_root {
+            return Err(format!(
+                "source tree {} does not equal the merge tree {}",
+                crate::hash::hash_to_hex(&source.tree),
+                crate::hash::hash_to_hex(&final_root)
+            ));
+        }
+        crate::memsnap::verify_memory_closure(reader, &[mman])
+            .map_err(|error| format!("memory closure incomplete for {mman}: {error}"))?;
+        let manifest = crate::memsnap::load_manifest_from_reader(reader, &mman)
+            .map_err(|error| format!("manifest {mman} does not resolve: {error}"))?;
+        if manifest.fs_root != final_root {
+            return Err(format!(
+                "manifest fs_root {} does not equal the merge tree {}",
+                crate::hash::hash_to_hex(&manifest.fs_root),
+                crate::hash::hash_to_hex(&final_root)
+            ));
+        }
+        let compat = source.runtime_compat.as_ref();
+        let decision = runtime_reuse(RuntimeReuseInputs {
+            base_tree: source.tree,
+            candidate_tree: final_root,
+            manifest_fs_root: manifest.fs_root,
+            base_compat: compat,
+            candidate_compat: compat,
+            allow_legacy_unsafe,
+        });
+        match decision {
+            RuntimeReuseDecision::Reuse => Ok(SelectedRuntime {
+                mman,
+                compat: compat.cloned(),
+            }),
+            RuntimeReuseDecision::Recapture(block) => {
+                Err(format!("runtime reuse refused ({block:?})"))
+            }
+        }
+    }
+
+    /// Resolve the runtime selection for a merge publication. `Automatic`
+    /// searches ours-then-theirs and skips every unusable candidate; an
+    /// explicit `Ours`/`Theirs` whose side carries a runtime link that
+    /// fails validation fails loudly. A selection that names an unlinked
+    /// side, and `RuntimeSelection::None`, attach nothing. Link-free
+    /// histories never open the memory half at all, so link-free merges
+    /// behave exactly as they did before runtime selection existed.
+    fn select_merge_runtime(
+        &self,
+        plan: &MergePlan,
+        root: Hash,
+        choice: MergeRuntimeChoice,
+    ) -> io::Result<Option<SelectedRuntime>> {
+        if choice.selection == RuntimeSelection::None {
+            return Ok(None);
+        }
+        let automatic = choice.selection == RuntimeSelection::Automatic;
+        let sides: Vec<Hash> = match choice.selection {
+            RuntimeSelection::Ours => vec![plan.ours],
+            RuntimeSelection::Theirs => vec![plan.theirs],
+            _ => vec![plan.ours, plan.theirs],
+        };
+        let mut linked: Vec<Commit> = Vec::new();
+        for side in &sides {
+            let commit = store_commit(&self.store, side)?;
+            if commit.runtime_snapshot_ref.is_some() {
+                linked.push(commit);
+            } else if !automatic {
+                // An explicit selection of an unlinked side carries no
+                // runtime: there is nothing to reuse.
+                return Ok(None);
+            }
+        }
+        if linked.is_empty() {
+            return Ok(None);
+        }
+        // Some side carries a link: the memory half must be readable here.
+        let Some(layers) = self.open_memory_layers()? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agentvfs: a merge parent carries a runtime link but this store has no pack-layout memory half",
+            ));
+        };
+        let reader = crate::memsnap::LayeredMemoryReader::new(
+            layers
+                .iter()
+                .map(|store| store as &dyn crate::memsnap::MemoryRecordReader)
+                .collect(),
+        )
+        .map_err(map_cas)?;
+        for commit in &linked {
+            match Self::evaluate_runtime_candidate(&reader, commit, root, choice.allow_legacy_unsafe)
+            {
+                Ok(selected) => return Ok(Some(selected)),
+                Err(reason) => {
+                    if !automatic {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("agentvfs: selected runtime snapshot is not reusable: {reason}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Publish a runtime checkpoint: a commit that pairs `tree` with a
+    /// memory snapshot (`manifest`, a record in this store's memory half)
+    /// and the AVC4 runtime-compatibility block. The full discipline:
+    ///
+    /// * `tree` must be a stored tree object;
+    /// * the memory closure must verify completely (own memory root first,
+    ///   then the FS parent chain) — missing or corrupt memory never
+    ///   publishes;
+    /// * the manifest's recorded `fs_root` must equal `tree`;
+    /// * identical current state (head commit with exactly this tree,
+    ///   manifest and compatibility, and the expected-old still matching)
+    ///   is idempotently reused — no new commit;
+    /// * the SAME tree with a DIFFERENT manifest or compatibility is a
+    ///   RECAPTURE: a new single-parent commit is minted, never swallowed
+    ///   by a same-tree no-op;
+    /// * a legacy-tree head is canonically migrated for the parent;
+    /// * provenance, turn/tool encoding and the AVC4 shape follow the
+    ///   standard publication paths;
+    /// * the memory half is fsynced (and its anchor recorded) BEFORE the
+    ///   expected-old CAS, so a published ref never names memory that is
+    ///   not durable; a lost CAS moves nothing.
+    pub fn publish_runtime_checkpoint(
+        &self,
+        branch: &str,
+        tree: Hash,
+        expected_old: Option<Hash>,
+        manifest: Hash,
+        compat: &RuntimeCompat,
+        provenance: &CommitProvenance,
+    ) -> io::Result<CommitPublication> {
+        let _control = self.lock();
+        match self.store.object_tag(&tree).map_err(map_cas)?.as_slice() {
+            b"tree" => {}
+            tag => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "agentvfs: runtime checkpoint tree {} is not a tree object ({:?})",
+                        crate::hash::hash_to_hex(&tree),
+                        String::from_utf8_lossy(tag)
+                    ),
+                ));
+            }
+        }
+        let current = self.store.read_ref(branch).map_err(map_cas)?;
+
+        // Fail-closed validation before anything is minted.
+        {
+            let Some(layers) = self.open_memory_layers()? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agentvfs: a runtime checkpoint requires a pack-layout memory half",
+                ));
+            };
+            let reader = crate::memsnap::LayeredMemoryReader::new(
+                layers
+                    .iter()
+                    .map(|store| store as &dyn crate::memsnap::MemoryRecordReader)
+                    .collect(),
+            )
+            .map_err(map_cas)?;
+            crate::memsnap::verify_memory_closure(&reader, &[manifest]).map_err(map_cas)?;
+            let loaded = crate::memsnap::load_manifest_from_reader(&reader, &manifest)
+                .map_err(map_cas)?;
+            if loaded.fs_root != tree {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "agentvfs: runtime checkpoint manifest fs_root {} does not pair with tree {}",
+                        crate::hash::hash_to_hex(&loaded.fs_root),
+                        crate::hash::hash_to_hex(&tree)
+                    ),
+                ));
+            }
+        }
+
+        // Idempotent reuse is allowed only after the complete closure has
+        // been verified, so a missing manifest cannot masquerade as success.
+        if current == expected_old {
+            if let Some(head) = current {
+                if self.store.object_tag(&head).map_err(map_cas)?.as_slice() == COMMIT_TAG {
+                    let head_commit = store_commit(&self.store, &head)?;
+                    if head_commit.tree == tree
+                        && head_commit.runtime_snapshot_ref == Some(manifest)
+                        && head_commit.runtime_compat.as_ref() == Some(compat)
+                    {
+                        return Ok(CommitPublication {
+                            root: tree,
+                            commit: head,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Mint the (possibly recapture) commit: single parent, the current
+        // head canonically migrated when it is a legacy tree.
+        let mut parents = Vec::new();
+        if let Some(head) = current {
+            match self.store.object_tag(&head).map_err(map_cas)?.as_slice() {
+                tag if tag == COMMIT_TAG => parents.push(head),
+                b"tree" => parents.push(canonical_legacy_commit(&self.store, &head)?),
+                tag => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "agentvfs: branch '{branch}' has unsupported ref object tag {:?}",
+                            String::from_utf8_lossy(tag)
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut commit = Commit::new(tree, parents, commit_timestamp_ns());
+        commit.session_id = provenance.session_id;
+        commit.policy_version = provenance.policy_version;
+        commit.label = provenance.label.clone();
+        commit.agent_id = provenance.agent_id.clone();
+        commit.task_id = provenance.task_id.clone();
+        let (turn_id, tool_call_id) = derive_turn_tool(provenance.session_id, &provenance.label);
+        commit.turn_id = turn_id;
+        commit.tool_call_id = tool_call_id;
+        commit.runtime_snapshot_ref = Some(manifest);
+        commit.runtime_compat = Some(compat.clone());
+        let commit = self.store.write_commit(&commit).map_err(map_cas)?;
+
+        // Memory durability first: the anchor pairing, then the memory
+        // half's fsync; the FS commit object rides the CAS's own
+        // data-before-metadata fsync.
+        let mut own_mem =
+            crate::pack_store::MemStore::open(self.store.root()).map_err(map_cas)?;
+        own_mem.note_mem_anchor(&tree, &manifest).map_err(map_cas)?;
+        own_mem.commit().map_err(map_cas)?;
+
+        if !self
+            .store
+            .compare_and_swap_ref(branch, expected_old, &commit)
+            .map_err(map_cas)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("agentvfs: branch '{branch}' changed during runtime checkpoint"),
+            ));
+        }
+        Ok(CommitPublication { root: tree, commit })
     }
 }
 

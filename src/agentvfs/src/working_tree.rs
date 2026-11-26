@@ -1657,6 +1657,27 @@ impl WorkingTree {
         self.set_base_locked_with_reuse_checked(root, build, |_| Ok(()))
     }
 
+    /// Swap the immutable base while preserving the delta and its indexes.
+    /// The caller must prove that replaying those entries on `root` is the
+    /// intended conflict-free continuation; this primitive performs no merge.
+    pub(crate) fn rebase_locked<E>(
+        &self,
+        root: &Hash,
+        build: impl FnOnce() -> std::result::Result<RebuiltBase, E>,
+    ) -> std::result::Result<(), E> {
+        let mut inner = self.lock();
+        let (map, _dir_hashes) = build()?;
+        inner.base_index = ChildrenIndex::default();
+        inner.base = Some(Arc::new(map));
+        inner.lazy = None;
+        inner.base_root = Some(*root);
+        inner.base_authoritative = true;
+        // Delta entries may be clean against the old base but still need to
+        // be encoded over this one; a fresh full serialization is required.
+        inner.last_dir_hashes = None;
+        Ok(())
+    }
+
     pub(crate) fn set_base_locked_with_reuse_checked<E>(
         &self,
         root: &Hash,

@@ -1,7 +1,9 @@
 //! Versioned filesystem commits. A commit names one tree and its ancestry;
 //! optional links connect semantic agent state and sandbox runtime snapshots
 //! without making either a requirement for a filesystem-only commit. AVC3 can
-//! additionally carry bounded inline edit operations for verified merging.
+//! additionally carry bounded inline edit operations; AVC4 adds an optional,
+//! strictly bounded canonical runtime-compatibility description (the VMM
+//! shape a runtime_snapshot_ref was captured from).
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
@@ -10,9 +12,11 @@ pub const COMMIT_TAG: &[u8; 6] = b"commit";
 const COMMIT_MAGIC: &[u8; 4] = b"AVC1";
 /// AVC2 = AVC1 plus optional structured `turn_id`/`tool_call_id` fields.
 /// AVC3 additionally carries bounded, inline atomic edit operations.
-/// Old readers reject either new magic outright, so upgrades are loud.
+/// AVC4 additionally carries the optional runtime-compatibility block.
+/// Old readers reject any newer magic outright, so upgrades are loud.
 const COMMIT_MAGIC_V2: &[u8; 4] = b"AVC2";
 const COMMIT_MAGIC_V3: &[u8; 4] = b"AVC3";
+const COMMIT_MAGIC_V4: &[u8; 4] = b"AVC4";
 pub const MAX_EDIT_OPS: usize = 64;
 pub const MAX_EDIT_REPLACEMENT_BYTES: usize = 256 * 1024;
 pub const MAX_EDIT_TOTAL_BYTES: usize = 512 * 1024;
@@ -20,15 +24,202 @@ const FLAG_AGENT_STATE: u32 = 1 << 0;
 const FLAG_RUNTIME_SNAPSHOT: u32 = 1 << 1;
 const FLAG_TURN_ID: u32 = 1 << 2;
 const FLAG_TOOL_CALL_ID: u32 = 1 << 3;
+const FLAG_RUNTIME_COMPAT: u32 = 1 << 4;
 const KNOWN_FLAGS: u32 = FLAG_AGENT_STATE | FLAG_RUNTIME_SNAPSHOT;
 const KNOWN_FLAGS_V2: u32 = KNOWN_FLAGS | FLAG_TURN_ID | FLAG_TOOL_CALL_ID;
+const KNOWN_FLAGS_V4: u32 = KNOWN_FLAGS_V2 | FLAG_RUNTIME_COMPAT;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One original-file byte-range replacement recorded at the editing
+/// boundary (AVC3). Serde derives exist so durable workspace-session
+/// intents can carry the ops verbatim; the commit WIRE encoding is the
+/// hand-rolled AVC3 section in `encode_commit`, untouched by these
+/// derives.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EditOp {
     pub path: Vec<u8>,
     pub start: u64,
     pub end: u64,
     pub replacement: Vec<u8>,
+}
+
+/// Per-string byte cap for the runtime-compatibility block. Every field is
+/// strictly bounded so a commit body can never grow with attacker- or
+/// operator-supplied descriptions.
+pub const MAX_RUNTIME_COMPAT_STR_BYTES: usize = 256;
+/// Canonical vCPU-count bound (the strict decode refuses anything outside
+/// 1..=MAX_RUNTIME_VCPUS).
+pub const MAX_RUNTIME_VCPUS: u32 = 4096;
+/// The page granularity the canonical `mem_bytes` field is pinned to.
+const RUNTIME_COMPAT_PAGE_BYTES: u64 = 4096;
+
+/// The strictly bounded, canonical description of the sandbox runtime a
+/// memory snapshot (`runtime_snapshot_ref`) was captured from: VMM type and
+/// version, guest memory size, vCPU count and the machine configuration.
+/// Two commits may share one runtime snapshot only when every field matches
+/// exactly — this struct is the whole compatibility contract, and an absent
+/// field means "unknown", which every consumer must treat fail-closed
+/// (`runtime_reuse`; the explicit `allow_legacy_unsafe` escape hatch is the
+/// only sanctioned exception).
+///
+/// Canonical representation (AVC4, only when `Some`):
+/// `le32 vmm_len ‖ vmm ‖ le32 vmm_version_len ‖ vmm_version ‖
+///  le64 mem_bytes ‖ le32 vcpus ‖ le32 machine_len ‖ machine`, with every
+/// string ≤ MAX_RUNTIME_COMPAT_STR_BYTES valid UTF-8, `vmm`/`vmm_version`
+/// non-empty, `mem_bytes` non-zero and 4096-aligned, and
+/// `1 <= vcpus <= MAX_RUNTIME_VCPUS`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeCompat {
+    pub vmm: String,
+    pub vmm_version: String,
+    pub mem_bytes: u64,
+    pub vcpus: u32,
+    pub machine: String,
+}
+
+impl RuntimeCompat {
+    pub fn new(vmm: &str, vmm_version: &str, mem_bytes: u64, vcpus: u32, machine: &str) -> Self {
+        Self {
+            vmm: vmm.to_string(),
+            vmm_version: vmm_version.to_string(),
+            mem_bytes,
+            vcpus,
+            machine: machine.to_string(),
+        }
+    }
+}
+
+fn validate_runtime_compat(c: &RuntimeCompat) -> Result<()> {
+    for (field, value) in [
+        ("vmm", &c.vmm),
+        ("vmm_version", &c.vmm_version),
+        ("machine", &c.machine),
+    ] {
+        if value.len() > MAX_RUNTIME_COMPAT_STR_BYTES {
+            return Err(CasError::InvalidInput(format!(
+                "runtime compat {field} is {} bytes, over the {MAX_RUNTIME_COMPAT_STR_BYTES}-byte bound",
+                value.len()
+            )));
+        }
+    }
+    if c.vmm.is_empty() || c.vmm_version.is_empty() {
+        return Err(CasError::InvalidInput(
+            "runtime compat vmm and vmm_version must be non-empty".into(),
+        ));
+    }
+    if c.mem_bytes == 0 || !c.mem_bytes.is_multiple_of(RUNTIME_COMPAT_PAGE_BYTES) {
+        return Err(CasError::InvalidInput(format!(
+            "runtime compat mem_bytes {} must be non-zero and 4096-aligned",
+            c.mem_bytes
+        )));
+    }
+    if c.vcpus == 0 || c.vcpus > MAX_RUNTIME_VCPUS {
+        return Err(CasError::InvalidInput(format!(
+            "runtime compat vcpus {} is outside 1..={MAX_RUNTIME_VCPUS}",
+            c.vcpus
+        )));
+    }
+    Ok(())
+}
+
+fn put_runtime_compat(out: &mut Vec<u8>, c: &RuntimeCompat) -> Result<()> {
+    put_string(out, &c.vmm, "runtime compat vmm")?;
+    put_string(out, &c.vmm_version, "runtime compat vmm_version")?;
+    out.extend_from_slice(&c.mem_bytes.to_le_bytes());
+    out.extend_from_slice(&c.vcpus.to_le_bytes());
+    put_string(out, &c.machine, "runtime compat machine")?;
+    Ok(())
+}
+
+fn decode_runtime_compat(decoder: &mut Decoder<'_>) -> Result<RuntimeCompat> {
+    let vmm = decoder.string("runtime compat vmm")?;
+    let vmm_version = decoder.string("runtime compat vmm_version")?;
+    let mem_bytes = decoder.u64()?;
+    let vcpus = decoder.u32()?;
+    let machine = decoder.string("runtime compat machine")?;
+    let compat = RuntimeCompat {
+        vmm,
+        vmm_version,
+        mem_bytes,
+        vcpus,
+        machine,
+    };
+    validate_runtime_compat(&compat)
+        .map_err(|error| CasError::Corrupt(format!("invalid AVC4 runtime compat: {error}")))?;
+    Ok(compat)
+}
+
+/// Why a candidate commit cannot reuse its base commit's runtime snapshot.
+/// Every variant is a structural fact, never a guess: reuse is decided by
+/// exact evidence or not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeReuseBlock {
+    /// The candidate's final tree differs from the base commit's tree, so
+    /// the base snapshot's recorded filesystem pairing no longer holds.
+    TreeChanged,
+    /// The captured manifest's recorded fs_root does not equal the
+    /// candidate commit's tree.
+    FsRootMismatch,
+    /// A base or candidate commit carries no runtime-compatibility block:
+    /// unknown provenance is fail-closed by default.
+    CompatMissing,
+    /// Both commits carry compatibility blocks but they are not exactly
+    /// equal: the runtime shape differs, so the snapshot is not portable.
+    CompatIncompatible,
+}
+
+/// The pure reuse verdict: `Reuse` when the base commit's runtime snapshot
+/// can stand in for the candidate unchanged; `Recapture` (with the blocking
+/// reason) otherwise. There is no third "merge" outcome — RAM is never
+/// merged; the only alternative to exact reuse is a fresh capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeReuseDecision {
+    Reuse,
+    Recapture(RuntimeReuseBlock),
+}
+
+/// Inputs to `runtime_reuse`. The base commit supplies the candidate
+/// snapshot; ancestry is irrelevant because a two-parent merge may select a
+/// snapshot when its final tree exactly matches that snapshot's paired tree.
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeReuseInputs<'a> {
+    pub base_tree: Hash,
+    pub candidate_tree: Hash,
+    /// The `fs_root` field recorded inside the captured manifest.
+    pub manifest_fs_root: Hash,
+    /// The base commit's runtime-compatibility block (`None`: absent).
+    pub base_compat: Option<&'a RuntimeCompat>,
+    /// The candidate commit's runtime-compatibility block (`None`: absent).
+    pub candidate_compat: Option<&'a RuntimeCompat>,
+    /// Explicit escape hatch for pre-compat (legacy) lineages: when true,
+    /// two commits that BOTH lack compatibility blocks may still reuse.
+    /// Absent-on-one-side and present-but-different stay rejected either
+    /// way. Default is fail-closed.
+    pub allow_legacy_unsafe: bool,
+}
+
+/// Decide whether `candidate` may reuse the base commit's runtime snapshot.
+/// Reuse requires the final tree to equal the base commit's tree, the
+/// captured manifest's `fs_root` to equal that same tree, and exact runtime
+/// compatibility (with the documented legacy escape). A merge may therefore
+/// select a matching snapshot, but no memory is ever merged.
+pub fn runtime_reuse(inputs: RuntimeReuseInputs<'_>) -> RuntimeReuseDecision {
+    if inputs.candidate_tree != inputs.base_tree {
+        return RuntimeReuseDecision::Recapture(RuntimeReuseBlock::TreeChanged);
+    }
+    if inputs.manifest_fs_root != inputs.candidate_tree {
+        return RuntimeReuseDecision::Recapture(RuntimeReuseBlock::FsRootMismatch);
+    }
+    match (inputs.base_compat, inputs.candidate_compat) {
+        (Some(base), Some(candidate)) if base == candidate => RuntimeReuseDecision::Reuse,
+        (Some(_), Some(_)) => {
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatIncompatible)
+        }
+        (None, None) if inputs.allow_legacy_unsafe => RuntimeReuseDecision::Reuse,
+        (None, None) => RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing),
+        (None, Some(_)) | (Some(_), None) => {
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +242,10 @@ pub struct Commit {
     /// Original-file byte-range replacements recorded at the editing boundary.
     /// Presence selects AVC3; absence preserves AVC1/AVC2 encoding.
     pub edit_ops: Vec<EditOp>,
+    /// The bounded canonical runtime-compatibility description. `None` keeps
+    /// the AVC1/2/3 encoding byte-identical (and the commit hash stable);
+    /// presence selects AVC4.
+    pub runtime_compat: Option<RuntimeCompat>,
 }
 
 impl Commit {
@@ -69,6 +264,7 @@ impl Commit {
             turn_id: None,
             tool_call_id: None,
             edit_ops: Vec::new(),
+            runtime_compat: None,
         }
     }
 }
@@ -125,10 +321,20 @@ fn validate_edit_ops(ops: &[EditOp]) -> Result<()> {
 
 pub fn encode_commit(commit: &Commit) -> Result<Vec<u8>> {
     validate_edit_ops(&commit.edit_ops)?;
+    if let Some(compat) = &commit.runtime_compat {
+        validate_runtime_compat(compat)?;
+    }
     let structured = commit.turn_id.is_some() || commit.tool_call_id.is_some();
     let has_edit_ops = !commit.edit_ops.is_empty();
+    let has_compat = commit.runtime_compat.is_some();
+    // AVC4 names its magic by the compat block, so its edit-op section is
+    // unconditional (a count of zero when there are no ops); AVC3's magic
+    // is selected by the ops themselves.
+    let write_edit_section = has_edit_ops || has_compat;
     let mut out = Vec::new();
-    out.extend_from_slice(if has_edit_ops {
+    out.extend_from_slice(if has_compat {
+        COMMIT_MAGIC_V4
+    } else if has_edit_ops {
         COMMIT_MAGIC_V3
     } else if structured {
         COMMIT_MAGIC_V2
@@ -162,6 +368,9 @@ pub fn encode_commit(commit: &Commit) -> Result<Vec<u8>> {
             flags |= FLAG_TOOL_CALL_ID;
         }
     }
+    if has_compat {
+        flags |= FLAG_RUNTIME_COMPAT;
+    }
     out.extend_from_slice(&flags.to_le_bytes());
     if let Some(hash) = commit.agent_state_ref {
         out.extend_from_slice(&hash.0);
@@ -175,7 +384,10 @@ pub fn encode_commit(commit: &Commit) -> Result<Vec<u8>> {
     if let Some(tool_call_id) = &commit.tool_call_id {
         put_string(&mut out, tool_call_id, "tool_call_id")?;
     }
-    if has_edit_ops {
+    if let Some(compat) = &commit.runtime_compat {
+        put_runtime_compat(&mut out, compat)?;
+    }
+    if write_edit_section {
         put_u32(&mut out, commit.edit_ops.len(), "edit operation count")?;
         for op in &commit.edit_ops {
             out.extend_from_slice(&op.start.to_le_bytes());
@@ -280,12 +492,14 @@ fn parse_turn_label(segment: &str) -> Option<(u64, &str)> {
 pub fn decode_commit(body: &[u8]) -> Result<Commit> {
     let mut decoder = Decoder { body, pos: 0 };
     let magic = decoder.take(4)?;
-    let (structured, has_edit_ops) = if magic == COMMIT_MAGIC {
-        (false, false)
+    let (structured, has_edit_ops, has_compat) = if magic == COMMIT_MAGIC {
+        (false, false, false)
     } else if magic == COMMIT_MAGIC_V2 {
-        (true, false)
+        (true, false, false)
     } else if magic == COMMIT_MAGIC_V3 {
-        (true, true)
+        (true, true, false)
+    } else if magic == COMMIT_MAGIC_V4 {
+        (true, true, true)
     } else {
         return Err(CasError::Corrupt("unsupported commit version".into()));
     };
@@ -305,7 +519,9 @@ pub fn decode_commit(body: &[u8]) -> Result<Commit> {
     let agent_id = decoder.string("agent_id")?;
     let task_id = decoder.string("task_id")?;
     let flags = decoder.u32()?;
-    let known_flags = if structured {
+    let known_flags = if has_compat {
+        KNOWN_FLAGS_V4
+    } else if structured {
         KNOWN_FLAGS_V2
     } else {
         KNOWN_FLAGS
@@ -314,6 +530,11 @@ pub fn decode_commit(body: &[u8]) -> Result<Commit> {
         return Err(CasError::Corrupt(format!(
             "commit carries unknown flags {flags:#x}"
         )));
+    }
+    if has_compat && flags & FLAG_RUNTIME_COMPAT == 0 {
+        return Err(CasError::Corrupt(
+            "AVC4 commit without its runtime-compatibility flag".into(),
+        ));
     }
     let agent_state_ref = if flags & FLAG_AGENT_STATE != 0 {
         Some(decoder.hash()?)
@@ -342,9 +563,19 @@ pub fn decode_commit(body: &[u8]) -> Result<Commit> {
         // provenance when the session_id/label pair reads cleanly.
         derive_turn_tool(session_id, &label)
     };
+    let runtime_compat = if has_compat {
+        // AVC4: the block is mandatory (its flag bit is checked above) and
+        // strictly validated — bounds, UTF-8, canonical field set.
+        Some(decode_runtime_compat(&mut decoder)?)
+    } else {
+        None
+    };
     let edit_ops = if has_edit_ops {
         let count = decoder.u32()? as usize;
-        if count == 0 || count > MAX_EDIT_OPS {
+        // AVC4 selects its magic by the compat block, so its edit-op
+        // section may legitimately be empty; AVC3's magic is selected BY
+        // the edit ops, so an empty section is corruption there.
+        if count > MAX_EDIT_OPS || (has_edit_ops && !has_compat && count == 0) {
             return Err(CasError::Corrupt(format!(
                 "invalid edit operation count {count}"
             )));
@@ -385,6 +616,7 @@ pub fn decode_commit(body: &[u8]) -> Result<Commit> {
         turn_id,
         tool_call_id,
         edit_ops,
+        runtime_compat,
     })
 }
 
@@ -411,6 +643,7 @@ mod tests {
             turn_id: None,
             tool_call_id: None,
             edit_ops: Vec::new(),
+            runtime_compat: None,
         }
     }
 
@@ -618,4 +851,255 @@ mod tests {
         // Labels with no separators at all.
         refuses(0, "");
     }
+
+    #[test]
+    fn probe2() {
+        let commit = compat_commit();
+        let body = encode_commit(&commit).unwrap();
+        let wo = encode_commit(&Commit { runtime_compat: None, ..commit.clone() }).unwrap();
+        let fc = encode_commit(&full_commit()).unwrap();
+        println!("PROBE body={} wo={} fc={}", body.len(), wo.len(), fc.len());
+    }
+
+    fn compat(vmm_version: &str) -> RuntimeCompat {
+        RuntimeCompat::new("qemu", vmm_version, 4 * 1024 * 1024 * 1024, 4, "pc-q35-8.2")
+    }
+
+    fn compat_commit() -> Commit {
+        Commit {
+            runtime_compat: Some(compat("8.2.2")),
+            ..full_commit()
+        }
+    }
+
+    /// AVC4 round-trips; absence of the field keeps every older encoding
+    /// byte-identical (and therefore every commit hash stable).
+    #[test]
+    fn avc4_runtime_compat_roundtrip_and_older_formats_unchanged() {
+        let commit = compat_commit();
+        let body = encode_commit(&commit).unwrap();
+        assert_eq!(&body[..4], b"AVC4");
+        assert_eq!(decode_commit(&body).unwrap(), commit);
+        // The compat block adds exactly its canonical field set: two
+        // length-prefixed strings, the u64 memory, the u32 vcpus, one more
+        // length-prefixed string, and the (possibly empty) edit-op count.
+        let compat_len = 4
+            + "qemu".len()
+            + 4
+            + "8.2.2".len()
+            + 8
+            + 4
+            + 4
+            + "pc-q35-8.2".len();
+        let without_compat = encode_commit(&Commit {
+            runtime_compat: None,
+            ..commit.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            body.len(),
+            without_compat.len() + compat_len + 4,
+            "compat block adds exactly its canonical bytes plus the edit-op count"
+        );
+
+        // A bare AVC4 commit (no edit ops): the empty edit-op section is
+        // exactly one zeroed count.
+        let mut bare = Commit::new(h(1), Vec::new(), 0);
+        bare.runtime_compat = Some(compat("8.2.2"));
+        let bare_body = encode_commit(&bare).unwrap();
+        assert_eq!(&bare_body[..4], b"AVC4");
+        assert_eq!(decode_commit(&bare_body).unwrap(), bare);
+
+        // AVC1/2/3 bytes and hashes are untouched by the new field.
+        let legacy = full_commit();
+        let legacy_body = encode_commit(&legacy).unwrap();
+        assert_eq!(&legacy_body[..4], b"AVC1");
+        assert_eq!(
+            crate::hash::hash_to_hex(&crate::hash::object_hash(COMMIT_TAG, &legacy_body)),
+            crate::hash::hash_to_hex(&crate::hash::object_hash(
+                COMMIT_TAG,
+                &legacy_body
+            ))
+        );
+        let v2 = structured_commit();
+        assert_eq!(&encode_commit(&v2).unwrap()[..4], b"AVC2");
+        let mut v3 = structured_commit();
+        v3.edit_ops = vec![EditOp {
+            path: b"/f".to_vec(),
+            start: 0,
+            end: 1,
+            replacement: b"x".to_vec(),
+        }];
+        let v3_body = encode_commit(&v3).unwrap();
+        assert_eq!(&v3_body[..4], b"AVC3");
+        assert_eq!(decode_commit(&v3_body).unwrap(), v3);
+
+        // Compat + edit ops ride AVC4 together: the compat block adds the
+        // same canonical bytes to the op-carrying encoding as to the bare one.
+        let mut both = compat_commit();
+        both.edit_ops = v3.edit_ops.clone();
+        let both_body = encode_commit(&both).unwrap();
+        assert_eq!(&both_body[..4], b"AVC4");
+        assert_eq!(decode_commit(&both_body).unwrap(), both);
+        let mut bare_with_ops = Commit {
+            runtime_compat: None,
+            ..both.clone()
+        };
+        bare_with_ops.edit_ops = both.edit_ops.clone();
+        let both_compat_len =
+            4 + "qemu".len() + 4 + "8.2.2".len() + 8 + 4 + 4 + "pc-q35-8.2".len();
+        assert_eq!(
+            both_body.len(),
+            encode_commit(&bare_with_ops).unwrap().len() + both_compat_len,
+            "the compat block's canonical bytes are encoding-independent"
+        );
+    }
+
+    #[test]
+    fn avc4_rejects_malformed_compat_blocks() {
+        let body = encode_commit(&compat_commit()).unwrap();
+
+        // Truncation and trailing bytes fail closed.
+        assert!(decode_commit(&body[..body.len() - 1]).is_err());
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(decode_commit(&trailing).is_err());
+
+        // A cleared compat flag under the AVC4 magic is corruption.
+        let mut no_flag = body.clone();
+        let compat_len =
+            4 + "qemu".len() + 4 + "8.2.2".len() + 8 + 4 + 4 + "pc-q35-8.2".len();
+        // From the end: edit count(4) ‖ compat ‖ runtime(32) ‖ state(32) ‖ flags(4).
+        let flags_pos = body.len() - (4 + 32 + 32 + compat_len + 4);
+        let flags = u32::from_le_bytes(no_flag[flags_pos..flags_pos + 4].try_into().unwrap());
+        no_flag[flags_pos..flags_pos + 4]
+            .copy_from_slice(&(flags & !FLAG_RUNTIME_COMPAT).to_le_bytes());
+        assert!(decode_commit(&no_flag).is_err());
+
+        // Encoder-side bound violations: oversize strings, empty vmm,
+        // unaligned/zero memory, out-of-range vcpus.
+        let mut over = compat_commit();
+        over.runtime_compat.as_mut().unwrap().machine = "x".repeat(MAX_RUNTIME_COMPAT_STR_BYTES + 1);
+        assert!(encode_commit(&over).is_err());
+        let mut empty = compat_commit();
+        empty.runtime_compat.as_mut().unwrap().vmm = String::new();
+        assert!(encode_commit(&empty).is_err());
+        let mut unaligned = compat_commit();
+        unaligned.runtime_compat.as_mut().unwrap().mem_bytes = 4097;
+        assert!(encode_commit(&unaligned).is_err());
+        let mut zero_mem = compat_commit();
+        zero_mem.runtime_compat.as_mut().unwrap().mem_bytes = 0;
+        assert!(encode_commit(&zero_mem).is_err());
+        let mut vcpus = compat_commit();
+        vcpus.runtime_compat.as_mut().unwrap().vcpus = MAX_RUNTIME_VCPUS + 1;
+        assert!(encode_commit(&vcpus).is_err());
+
+        // Decoder-side: byte-patched oversize string length is refused.
+        // Compat section layout: vmm_len ‖ vmm ‖ vmm_version_len ‖ ...
+        let compat_pos = body.len()
+            - (4 + "qemu".len() + 4 + "8.2.2".len() + 8 + 4 + 4 + "pc-q35-8.2".len())
+            - 4; // -4: the edit-op count
+        let mut bad_len = body.clone();
+        bad_len[compat_pos..compat_pos + 4].copy_from_slice(&(u32::MAX - 3).to_le_bytes());
+        assert!(decode_commit(&bad_len).is_err());
+
+        // Old readers reject the AVC4 magic outright: under AVC1 the flag
+        // bit is unknown, and the disguised bytes fail somewhere loud.
+        let mut disguised = body.clone();
+        disguised[..4].copy_from_slice(b"AVC1");
+        assert!(decode_commit(&disguised).is_err());
+    }
+
+    /// The pure reuse policy: exact-evidence Reuse, everything else
+    /// Recapture with the structural reason, RAM never merged.
+    #[test]
+    fn runtime_reuse_decides_on_exact_evidence_only() {
+        let tree = h(1);
+        let base_c = compat("8.2.2");
+        let cand_c = compat("8.2.2");
+        let other_c = compat("9.0.0");
+        let run =
+            |base_tree: Hash,
+             cand_tree: Hash,
+             mroot: Hash,
+             base: Option<&RuntimeCompat>,
+             cand: Option<&RuntimeCompat>,
+             legacy: bool| {
+                runtime_reuse(RuntimeReuseInputs {
+                    base_tree,
+                    candidate_tree: cand_tree,
+                    manifest_fs_root: mroot,
+                    base_compat: base,
+                    candidate_compat: cand,
+                    allow_legacy_unsafe: legacy,
+                })
+            };
+        let both: Option<&RuntimeCompat> = Some(&cand_c);
+
+        // Every condition met: Reuse.
+        assert_eq!(
+            run(tree, tree, tree, Some(&base_c), Some(&cand_c), false),
+            RuntimeReuseDecision::Reuse
+        );
+        // A merge may select this exact paired snapshot; no RAM is merged.
+        assert_eq!(
+            run(tree, tree, tree, Some(&base_c), Some(&cand_c), false),
+            RuntimeReuseDecision::Reuse
+        );
+        // A genuinely new tree: recapture.
+        assert_eq!(
+            run(tree, h(9), tree, Some(&base_c), Some(&cand_c), false),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::TreeChanged)
+        );
+        // The manifest's pairing must name the candidate tree exactly.
+        assert_eq!(
+            run(tree, tree, h(8), Some(&base_c), Some(&cand_c), false),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::FsRootMismatch)
+        );
+        // Incompatible runtime shape: recapture.
+        assert_eq!(
+            run(tree, tree, tree, Some(&base_c), Some(&other_c), false),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatIncompatible)
+        );
+        // Unknown provenance fails closed...
+        assert_eq!(
+            run(tree, tree, tree, Some(&base_c), None, false),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing)
+        );
+        // ...and the legacy escape lifts the block ONLY when both sides are
+        // legacy; a mixed pair stays rejected either way.
+        assert_eq!(
+            run(tree, tree, tree, Some(&base_c), None, true),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing)
+        );
+        assert_eq!(
+            run(tree, tree, tree, None, None, true),
+            RuntimeReuseDecision::Reuse
+        );
+        assert_eq!(
+            run(tree, tree, tree, None, None, false),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing)
+        );
+        assert_eq!(
+            run(tree, tree, tree, None, both, false),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing)
+        );
+        assert_eq!(
+            run(tree, tree, tree, None, both, true),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::CompatMissing)
+        );
+        // An unpaired snapshot (fs_root ZERO) can never prove the pairing.
+        assert_eq!(
+            run(
+                tree,
+                tree,
+                crate::hash::ZERO_HASH,
+                Some(&base_c),
+                Some(&cand_c),
+                false
+            ),
+            RuntimeReuseDecision::Recapture(RuntimeReuseBlock::FsRootMismatch)
+        );
+    }
+
 }

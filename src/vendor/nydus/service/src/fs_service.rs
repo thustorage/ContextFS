@@ -448,6 +448,74 @@ fn agentvfs_checkpoint_json(
 /// host reboot, the same lifetime class as the paused VM whose upper it
 /// snapshots; CAS not advanced; not rollback-able until `/block/land`
 /// completes it). Block arm only.
+/// Serialize the filesystem half of a runtime checkpoint without advancing
+/// the branch. Memory capture/land and `/runtime/publish` complete the pair.
+pub fn agentvfs_api_runtime_prepare(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
+    with_agentvfs_root(fs, |vfs| {
+        vfs.flush_all_dirty().map_err(agentvfs_io_error)?;
+        let prepared = vfs
+            .checkpoint_handle()
+            .prepare_runtime_checkpoint()
+            .map_err(agentvfs_io_error)?;
+        serde_json::to_string(&serde_json::json!({
+            "branch": prepared.branch,
+            "tree": agentvfs::hash_to_hex(&prepared.tree),
+            "expected_old": prepared.expected_old.map(|head| agentvfs::hash_to_hex(&head)),
+            "objects": prepared.objects,
+            "ingested": prepared.ingest.ingested,
+            "dax_skipped_clean": prepared.ingest.skipped_clean,
+            "dax_tracked": prepared.ingest.tracked,
+            "dax_dirty_pages": prepared.ingest.dirty_pages,
+        }))
+        .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
+    })
+}
+
+/// Publish a runtime checkpoint after its exact memory manifest has landed.
+#[allow(clippy::too_many_arguments)]
+pub fn agentvfs_api_runtime_publish(
+    fs: &Arc<dyn FsService>,
+    tree: &str,
+    expected_old: Option<&str>,
+    manifest: &str,
+    vmm: &str,
+    vmm_version: &str,
+    mem_bytes: u64,
+    vcpus: u32,
+    machine: &str,
+) -> nydus_api::ApiResult<String> {
+    let tree = agentvfs_parse_root(tree)?;
+    let expected_old = expected_old.map(agentvfs_parse_root).transpose()?;
+    let manifest = agentvfs_parse_root(manifest)?;
+    let compat = agentvfs::commit::RuntimeCompat::new(
+        vmm,
+        vmm_version,
+        mem_bytes,
+        vcpus,
+        machine,
+    );
+    with_agentvfs_root(fs, |vfs| {
+        let prepared = agentvfs::vfs::PreparedRuntimeCheckpoint {
+            branch: vfs.branch(),
+            tree,
+            expected_old,
+            objects: 0,
+            ingest: Default::default(),
+            harvest: None,
+        };
+        let outcome = vfs
+            .checkpoint_handle()
+            .publish_runtime_checkpoint(
+                &prepared,
+                manifest,
+                &compat,
+                &agentvfs::repository::CommitProvenance::default(),
+            )
+            .map_err(agentvfs_io_error)?;
+        agentvfs_checkpoint_json(&outcome)
+    })
+}
+
 pub fn agentvfs_api_block_capture(fs: &Arc<dyn FsService>) -> nydus_api::ApiResult<String> {
     with_agentvfs_root(fs, |vfs| {
         vfs.flush_all_dirty().map_err(agentvfs_io_error)?;
@@ -638,6 +706,15 @@ pub fn agentvfs_api_merge_back(
                 &expected_old,
             )
             .map_err(agentvfs_io_error)?;
+        let runtime = match &outcome.runtime {
+            agentvfs::vfs::RuntimeMergeBack::None => serde_json::json!({"status": "none"}),
+            agentvfs::vfs::RuntimeMergeBack::Reused { manifest, compat } => {
+                serde_json::json!({"status": "reused", "manifest": agentvfs::hash_to_hex(manifest), "compat": compat})
+            }
+            agentvfs::vfs::RuntimeMergeBack::RecaptureRequired { reason } => {
+                serde_json::json!({"status": "recapture_required", "reason": reason})
+            }
+        };
         serde_json::to_string(&serde_json::json!({
             "branch": outcome.branch,
             "head": agentvfs::hash_to_hex(&outcome.commit),
@@ -648,6 +725,7 @@ pub fn agentvfs_api_merge_back(
             "bytes": outcome.transfer.bytes,
             "objects_present": outcome.transfer.objects_present,
             "already_applied": outcome.already_applied,
+            "runtime": runtime,
         }))
         .map_err(|e| nydus_api::ApiError::DaemonAbnormal(nydus_api::DaemonErrorKind::Serde(e)))
     })

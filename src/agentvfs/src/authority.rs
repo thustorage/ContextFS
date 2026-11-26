@@ -168,6 +168,12 @@ pub struct ConflictDto {
     pub ours: Option<EntryDto>,
     pub theirs: Option<EntryDto>,
     pub resolution: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename: Option<crate::merge::PathRename>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_details: Vec<crate::structured_merge::JsonConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_stages: Vec<crate::merge::StageTrace>,
 }
 
 fn side_entry(path: &[u8], side: &Option<Entry>) -> Option<EntryDto> {
@@ -231,8 +237,19 @@ fn resolution_hints(file_kind: &'static str) -> Vec<&'static str> {
     }
 }
 
-fn conflict_dto(store: &ObjectStore, conflict: &crate::merge::MergeConflict) -> ConflictDto {
+fn conflict_dto(
+    store: &ObjectStore,
+    conflict: &crate::merge::MergeConflict,
+    extras: &Option<crate::merge_state::MergePlanExtras>,
+) -> ConflictDto {
     let file_kind = conflict_file_kind(store, conflict);
+    let trace = extras.as_ref().and_then(|extras| {
+        extras
+            .report
+            .paths
+            .iter()
+            .find(|trace| trace.path == conflict.path)
+    });
     ConflictDto {
         path: String::from_utf8_lossy(&conflict.path).into_owned(),
         path_hex: path_hex(&conflict.path),
@@ -248,6 +265,17 @@ fn conflict_dto(store: &ObjectStore, conflict: &crate::merge::MergeConflict) -> 
         ours: side_entry(&conflict.path, &conflict.ours),
         theirs: side_entry(&conflict.path, &conflict.theirs),
         resolution: conflict.resolution.as_ref().map(resolution_str),
+        rename: trace.and_then(|trace| trace.rename.clone()),
+        json_details: trace
+            .map(|trace| {
+                trace
+                    .stages
+                    .iter()
+                    .flat_map(|stage| stage.json_conflicts.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        decision_stages: trace.map(|trace| trace.stages.clone()).unwrap_or_default(),
     }
 }
 
@@ -264,10 +292,13 @@ pub struct PlanDto {
     pub prepared_commit: Option<String>,
     pub status: &'static str,
     pub conflicts: Vec<ConflictDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options_digest: Option<String>,
 }
 
-pub fn plan_dto(store: &ObjectStore, plan: &MergePlan) -> PlanDto {
-    PlanDto {
+pub fn plan_dto(store: &ObjectStore, plan: &MergePlan) -> io::Result<PlanDto> {
+    let extras = store.read_merge_plan_extras(&plan.id).map_err(map_cas)?;
+    Ok(PlanDto {
         id: hex(&plan.id),
         target_branch: plan.target_branch.clone(),
         base: hex(&plan.base),
@@ -287,9 +318,12 @@ pub fn plan_dto(store: &ObjectStore, plan: &MergePlan) -> PlanDto {
         conflicts: plan
             .conflicts
             .iter()
-            .map(|conflict| conflict_dto(store, conflict))
+            .map(|conflict| conflict_dto(store, conflict, &extras))
             .collect(),
-    }
+        options_digest: extras
+            .as_ref()
+            .map(|extras| hex(&extras.report.options_digest)),
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -305,8 +339,11 @@ pub struct RebasePlanDto {
     pub plan: PlanDto,
 }
 
-pub fn rebase_plan_dto(store: &ObjectStore, plan: &crate::rebase_state::RebasePlan) -> RebasePlanDto {
-    RebasePlanDto {
+pub fn rebase_plan_dto(
+    store: &ObjectStore,
+    plan: &crate::rebase_state::RebasePlan,
+) -> io::Result<RebasePlanDto> {
+    Ok(RebasePlanDto {
         id: hex(&plan.id),
         branch: plan.branch.clone(),
         original_head: hex(&plan.original_head),
@@ -315,12 +352,15 @@ pub fn rebase_plan_dto(store: &ObjectStore, plan: &crate::rebase_state::RebasePl
         replayed: plan.replayed,
         total: plan.total,
         prepared_commit: hex_opt(plan.prepared_commit.as_ref()),
-        plan: plan_dto(store, &plan.merge),
-    }
+        plan: plan_dto(store, &plan.merge)?,
+    })
 }
 
-pub fn rebase_outcome_dto(store: &ObjectStore, outcome: &crate::rebase::RebaseOutcome) -> Value {
-    match outcome {
+pub fn rebase_outcome_dto(
+    store: &ObjectStore,
+    outcome: &crate::rebase::RebaseOutcome,
+) -> io::Result<Value> {
+    Ok(match outcome {
         crate::rebase::RebaseOutcome::Completed(completion) => json!({
             "status": "completed",
             "root": hex(&completion.root),
@@ -333,9 +373,9 @@ pub fn rebase_outcome_dto(store: &ObjectStore, outcome: &crate::rebase::RebaseOu
                 MergePlanStatus::Open => "open",
                 MergePlanStatus::Ready => "ready",
             };
-            json!({"status": status, "rebase": rebase_plan_dto(store, plan)})
+            json!({"status": status, "rebase": rebase_plan_dto(store, plan)?})
         }
-    }
+    })
 }
 
 /// Commit metadata for the wire. `session_id`/`label` keep the original AVC1
@@ -343,6 +383,15 @@ pub fn rebase_outcome_dto(store: &ObjectStore, outcome: &crate::rebase::RebaseOu
 /// fields when present, and the p135-derived values (or null) for old AVC1
 /// commits. `edit_ops` exposes the verified AVC3 operations for read-only
 /// inspection; absent operations serialize as an empty list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuntimeCompatDto {
+    pub vmm: String,
+    pub vmm_version: String,
+    pub mem_bytes: u64,
+    pub vcpus: u32,
+    pub machine: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CommitDto {
     pub tree: String,
@@ -358,6 +407,7 @@ pub struct CommitDto {
     pub turn_id: Option<u64>,
     pub tool_call_id: Option<String>,
     pub edit_ops: Vec<EditOpDto>,
+    pub runtime_compat: Option<RuntimeCompatDto>,
 }
 
 fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
@@ -384,6 +434,13 @@ fn commit_dto(commit: &crate::commit::Commit) -> CommitDto {
                 replacement_hex: path_hex(&op.replacement),
             })
             .collect(),
+        runtime_compat: commit.runtime_compat.as_ref().map(|compat| RuntimeCompatDto {
+            vmm: compat.vmm.clone(),
+            vmm_version: compat.vmm_version.clone(),
+            mem_bytes: compat.mem_bytes,
+            vcpus: compat.vcpus,
+            machine: compat.machine.clone(),
+        }),
     }
 }
 
@@ -425,6 +482,8 @@ pub struct FetchDto {
     pub objects: u64,
     pub bytes: u64,
     pub objects_present: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_refs: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -438,6 +497,8 @@ pub struct ArtifactFetchDto {
     pub ranges_fetched: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_refs: Option<Vec<String>>,
 }
 
 impl ArtifactFetchDto {
@@ -451,6 +512,7 @@ impl ArtifactFetchDto {
             bytes_fetched: outcome.bytes_fetched,
             ranges_fetched: outcome.ranges_fetched,
             idempotent: None,
+            runtime_refs: None,
         }
     }
 }
@@ -567,6 +629,31 @@ pub enum Request {
         #[serde(default)]
         edit_ops: Vec<EditOpDto>,
     },
+    WorkspacePrepare {
+        workspace: String,
+        agent: Option<String>,
+        task: Option<String>,
+        turn: Option<u64>,
+        tool_call: Option<String>,
+        label: Option<String>,
+        #[serde(default)]
+        edit_ops: Vec<EditOpDto>,
+    },
+    WorkspacePublish {
+        workspace: String,
+        intent: Option<String>,
+    },
+    WorkspaceAdopt {
+        workspace: String,
+        intent: Option<String>,
+    },
+    WorkspaceRecover {
+        workspace: String,
+    },
+    WorkspaceAbort {
+        workspace: String,
+        intent: String,
+    },
     Diff {
         workspace: String,
         #[serde(default)]
@@ -597,6 +684,8 @@ pub enum Request {
         #[serde(default)]
         source_parents: Vec<String>,
         expected_old: Option<String>,
+        #[serde(default)]
+        bundle: bool,
     },
     FetchRemote {
         url: String,
@@ -606,6 +695,8 @@ pub enum Request {
         expected_old: Option<String>,
         min_run_bytes: Option<u64>,
         scheduling_policy: Option<String>,
+        #[serde(default)]
+        bundle: bool,
     },
     Push {
         url: String,
@@ -613,6 +704,8 @@ pub enum Request {
         target_ref: String,
         expected_old: Option<String>,
         operation_id: String,
+        #[serde(default)]
+        bundle: bool,
     },
     Pull {
         workspace: String,
@@ -623,6 +716,8 @@ pub enum Request {
         expected_old: Option<String>,
         min_run_bytes: Option<u64>,
         scheduling_policy: Option<String>,
+        #[serde(default)]
+        bundle: bool,
         agent: Option<String>,
         task: Option<String>,
         turn: Option<u64>,
@@ -674,6 +769,9 @@ pub enum Request {
         plan: String,
     },
     MergeReplan {
+        plan: String,
+    },
+    MergeReport {
         plan: String,
     },
     MergeResolve {
@@ -821,34 +919,53 @@ fn provenance_from(
     })
 }
 
+fn edit_ops_from_dto(ops: &[EditOpDto]) -> io::Result<Vec<crate::commit::EditOp>> {
+    ops.iter()
+        .map(|op| {
+            Ok(crate::commit::EditOp {
+                path: decode_hex_bytes("edit_ops.path_hex", &op.path_hex)?,
+                start: op.start,
+                end: op.end,
+                replacement: decode_hex_bytes("edit_ops.replacement_hex", &op.replacement_hex)?,
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // authority state
 // ---------------------------------------------------------------------------
 
-/// One attached workspace. API-only slots carry the bare [`Workspace`];
-/// directory-backed slots own the [`HostWorkspace`] (which in turn owns its
-/// `Workspace`).
+/// One attached workspace session. API-only slots carry an overlay session;
+/// directory-backed slots own the host session and its mutex.
 enum Attached {
-    Api(Workspace),
-    Host(HostWorkspace),
+    Api(crate::workspace_session::ApiSession),
+    Host(crate::host_workspace::HostSession),
 }
 
 impl Attached {
-    fn ws(&self) -> &Workspace {
+    fn with_ws<T>(&self, f: impl FnOnce(&Workspace) -> T) -> T {
         match self {
-            Attached::Api(ws) => ws,
-            Attached::Host(host) => host.workspace(),
+            Attached::Api(session) => f(session.workspace()),
+            Attached::Host(session) => f(session.lock().workspace()),
         }
     }
 
-    fn branch(&self) -> &str {
-        self.ws().branch()
+    fn session(&self) -> &dyn crate::workspace_session::WorkspaceSession {
+        match self {
+            Attached::Api(session) => session,
+            Attached::Host(session) => session,
+        }
     }
 
-    fn root(&self) -> Option<&Path> {
+    fn branch(&self) -> String {
+        self.with_ws(|ws| ws.branch().to_string())
+    }
+
+    fn root(&self) -> Option<PathBuf> {
         match self {
             Attached::Api(_) => None,
-            Attached::Host(host) => Some(host.root()),
+            Attached::Host(session) => Some(session.lock().root().to_path_buf()),
         }
     }
 
@@ -858,21 +975,20 @@ impl Attached {
         ))
     }
 
-    /// Harvest the directory into the overlay (host workspaces only).
     fn harvest(&mut self, op: &str) -> io::Result<()> {
         match self {
             Attached::Api(_) => Err(Self::needs_host_dir(op)),
-            Attached::Host(host) => host.harvest().map(|_| ()),
+            Attached::Host(session) => session.lock().harvest().map(|_| ()),
         }
     }
 
     fn check_dirty_limits(&self, limits: &ResourceLimits) -> io::Result<()> {
-        let (entries, bytes) = dirty_usage(self.ws().store(), self.ws().tree())?;
-        limits.check_dirty(entries, bytes)
+        self.with_ws(|ws| {
+            let (entries, bytes) = dirty_usage(ws.store(), ws.tree())?;
+            limits.check_dirty(entries, bytes)
+        })
     }
 
-    /// Commit with provenance and optional atomic edit operations. Host
-    /// workspaces harvest first so the directory lands before publication.
     fn commit(
         &mut self,
         provenance: &CommitProvenance,
@@ -881,12 +997,14 @@ impl Attached {
         scan: Option<DirScan>,
     ) -> io::Result<CommitPublication> {
         match self {
-            Attached::Api(ws) => {
+            Attached::Api(session) => {
+                let ws = session.workspace();
                 let (entries, bytes) = dirty_usage(ws.store(), ws.tree())?;
                 limits.check_dirty(entries, bytes)?;
                 ws.commit_with_edit_ops(provenance, edit_ops)
             }
-            Attached::Host(host) => {
+            Attached::Host(session) => {
+                let mut host = session.lock();
                 if let Some(scan) = scan {
                     host.harvest_apply_with_limits(scan, Some(limits))?;
                 } else {
@@ -900,14 +1018,172 @@ impl Attached {
         }
     }
 
-    /// Discard-delta refresh from the branch head; host workspaces also
-    /// re-materialize the directory.
     fn refresh(&mut self, repo: &Repository) -> io::Result<Option<Hash>> {
         match self {
-            Attached::Api(ws) => repo.workspace_refresh(ws),
-            Attached::Host(host) => host.refresh(),
+            Attached::Api(session) => repo.workspace_refresh(session.workspace()),
+            Attached::Host(session) => session.lock().refresh(),
         }
     }
+
+    fn prepare(
+        &self,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<crate::session_state::PublishIntent> {
+        self.session().prepare_with_edit_ops(provenance, edit_ops)
+    }
+
+    fn publish(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<crate::workspace_session::PublishOutcome> {
+        self.session().publish(intent)
+    }
+
+    fn adopt(
+        &self,
+        outcome: &crate::workspace_session::PublishOutcome,
+    ) -> io::Result<crate::workspace_session::AdoptOutcome> {
+        self.session().adopt(outcome)
+    }
+
+    fn recover(&self) -> io::Result<crate::workspace_session::RecoveryReport> {
+        self.session().recover()
+    }
+
+    fn abort(&self, intent: &Hash) -> io::Result<bool> {
+        self.session().abort(intent)
+    }
+
+    fn intent_for_publication(
+        &self,
+        intent: Option<Hash>,
+    ) -> io::Result<crate::session_state::PublishIntent> {
+        let identity = self.session().identity();
+        let store = self.with_ws(|ws| ws.repository().store_arc());
+        if let Some(id) = intent {
+            let intent = store.read_publish_intent(&id).map_err(map_cas)?;
+            if intent.session_id != identity.session_id || intent.branch != identity.branch {
+                return Err(invalid(format!(
+                    "intent {id} does not belong to workspace session '{}'",
+                    identity.session_id
+                )));
+            }
+            return Ok(intent);
+        }
+        let intents = crate::workspace_session::session_intents(
+            &store,
+            &identity.session_id,
+            &identity.branch,
+        )?;
+        match intents.as_slice() {
+            [intent] => Ok(intent.clone()),
+            [] => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "agentvfs: workspace has no durable publication intent",
+            )),
+            _ => {
+                let mut unpublished = intents.iter().filter(|intent| !intent.published);
+                match (unpublished.next(), unpublished.next()) {
+                    (Some(intent), None) => Ok(intent.clone()),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: multiple publication intents exist; specify an intent id",
+                    )),
+                }
+            }
+        }
+    }
+}
+
+fn intent_value(intent: &crate::session_state::PublishIntent) -> Value {
+    json!({
+        "id": hex(&intent.id),
+        "operation_id": intent.operation_id,
+        "session_id": intent.session_id,
+        "branch": intent.branch,
+        "base": hex_opt(intent.base.as_ref()),
+        "tree": hex(&intent.tree),
+        "prepared_commit": hex_opt(intent.prepared_commit.as_ref()),
+        "provenance": intent.provenance,
+        "surface_fingerprint": hex(&intent.surface_fingerprint),
+        "published": intent.published,
+        "created_at_ns": intent.created_at_ns,
+        "edit_ops": intent.edit_ops.iter().map(|op| EditOpDto {
+            path_hex: path_hex(&op.path),
+            start: op.start,
+            end: op.end,
+            replacement_hex: path_hex(&op.replacement),
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn publish_value(outcome: &crate::workspace_session::PublishOutcome) -> Value {
+    use crate::workspace_session::PublishState;
+    let (status, root, commit, current) = match &outcome.state {
+        PublishState::Published { root, commit } => {
+            ("published", Some(hex(root)), Some(hex(commit)), None)
+        }
+        PublishState::AlreadyPublished { root, commit } => {
+            ("already_published", Some(hex(root)), Some(hex(commit)), None)
+        }
+        PublishState::Conflicted { current } => {
+            ("conflicted", None, None, hex_opt(current.as_ref()))
+        }
+    };
+    json!({
+        "status": status,
+        "root": root,
+        "commit": commit,
+        "current": current,
+        "intent": intent_value(&outcome.intent),
+    })
+}
+
+fn adopt_value(outcome: &crate::workspace_session::AdoptOutcome) -> Value {
+    use crate::workspace_session::AdoptOutcome;
+    match outcome {
+        AdoptOutcome::Adopted { head } => json!({"status": "adopted", "head": hex(head)}),
+        AdoptOutcome::AlreadyAdopted { head } => {
+            json!({"status": "already_adopted", "head": hex(head)})
+        }
+        AdoptOutcome::NeedsRecovery { reason } => {
+            json!({"status": "needs_recovery", "reason": reason})
+        }
+    }
+}
+
+fn recovery_value(report: &crate::workspace_session::RecoveryReport) -> Value {
+    use crate::workspace_session::RecoveryAction;
+    let settled = report
+        .settled
+        .iter()
+        .map(|settled| {
+            let (status, head, current, reason) = match &settled.action {
+                RecoveryAction::Completed { head } => {
+                    ("completed", Some(hex(head)), None, None)
+                }
+                RecoveryAction::SurfaceDrifted { reason } => {
+                    ("surface_drifted", None, None, Some(reason.clone()))
+                }
+                RecoveryAction::NeedsRecovery { head, reason } => {
+                    ("needs_recovery", Some(hex(head)), None, Some(reason.clone()))
+                }
+                RecoveryAction::Conflicted { current } => {
+                    ("conflicted", None, hex_opt(current.as_ref()), None)
+                }
+            };
+            json!({
+                "intent_id": hex(&settled.intent_id),
+                "status": status,
+                "head": head,
+                "current": current,
+                "reason": reason,
+                "adopt": settled.adopt.as_ref().map(adopt_value),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"settled": settled})
 }
 
 struct Slot {
@@ -947,7 +1223,7 @@ impl Registry {
     }
 
     fn info_dto(&self, slot: &Slot) -> io::Result<WorkspaceInfoDto> {
-        let head = slot.attached.ws().head()?;
+        let head = slot.attached.with_ws(|ws| ws.head())?;
         Ok(WorkspaceInfoDto {
             id: slot.id.clone(),
             branch: slot.attached.branch().to_string(),
@@ -975,7 +1251,7 @@ impl Registry {
                 continue;
             }
             if matches!(&slot.attached, Attached::Host(_))
-                || slot.attached.ws().tree().has_pending_delta()
+                || slot.attached.with_ws(|ws| ws.tree().has_pending_delta())
             {
                 continue;
             }
@@ -995,6 +1271,7 @@ struct RemoteFetch {
     expected_old: Option<String>,
     min_run_bytes: Option<u64>,
     scheduling_policy: Option<String>,
+    bundle: bool,
 }
 
 /// The resident authority for one integration pack store.
@@ -1005,6 +1282,56 @@ pub struct Authority {
     watch_quota: WatchQuota,
     limits: ResourceLimits,
     shutdown: AtomicBool,
+}
+
+fn load_merge_configuration(
+    store_root: &Path,
+) -> io::Result<(
+    crate::merge::MergeOptions,
+    Option<crate::merge_plugins::PluginRegistry>,
+)> {
+    fn read_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        const MAX_OPERATOR_CONFIG_BYTES: u64 = 1024 * 1024;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if bytes.len() as u64 > MAX_OPERATOR_CONFIG_BYTES {
+            return Err(invalid(format!(
+                "operator merge config '{}' exceeds {MAX_OPERATOR_CONFIG_BYTES} bytes",
+                path.display()
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    let options_path = store_root.join("merge-options.json");
+    let options = match read_bounded(&options_path)? {
+        Some(bytes) => serde_json::from_slice::<crate::merge::MergeOptions>(&bytes)
+            .map_err(|error| invalid(format!("invalid {}: {error}", options_path.display())))?,
+        None => crate::merge::MergeOptions {
+            rename: crate::rename_detect::RenameOptions {
+                enabled: true,
+                ..crate::rename_detect::RenameOptions::default()
+            },
+            ..crate::merge::MergeOptions::default()
+        },
+    };
+    let registry_path = store_root.join("merge-plugins.json");
+    let registry = match read_bounded(&registry_path)? {
+        Some(bytes) => {
+            let registry: crate::merge_plugins::PluginRegistry =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    invalid(format!("invalid {}: {error}", registry_path.display()))
+                })?;
+            registry.validate().map_err(map_cas)?;
+            Some(registry)
+        }
+        None => None,
+    };
+    options.validate(registry.as_ref()).map_err(map_cas)?;
+    Ok((options, registry))
 }
 
 impl Authority {
@@ -1018,8 +1345,13 @@ impl Authority {
     pub fn open_with_limits(store_root: &Path, limits: ResourceLimits) -> io::Result<Self> {
         let store = ObjectStore::new_pack(store_root);
         store.init_layout().map_err(map_cas)?;
+        let (merge_options, merge_registry) = load_merge_configuration(store_root)?;
+        let mut repository = Repository::from_arc(Arc::new(store));
+        repository
+            .configure_merge(merge_options.clone(), merge_registry.clone())
+            .map_err(map_cas)?;
         Ok(Self {
-            repo: Arc::new(Repository::from_arc(Arc::new(store))),
+            repo: Arc::new(repository),
             registry: Mutex::new(Registry::default()),
             watchers: Condvar::new(),
             watch_quota: WatchQuota::new(limits.max_watchers),
@@ -1030,6 +1362,10 @@ impl Authority {
 
     pub fn repository(&self) -> &Repository {
         &self.repo
+    }
+
+    fn merge_context(&self) -> crate::merge::MergeContext<'_> {
+        self.repo.merge_context()
     }
 
     pub fn should_shutdown(&self) -> bool {
@@ -1070,6 +1406,7 @@ impl Authority {
                 expected_old,
                 min_run_bytes,
                 scheduling_policy,
+                bundle,
             } => Some(self.fetch_remote(RemoteFetch {
                 url: url.clone(),
                 source_ref: source_ref.clone(),
@@ -1078,6 +1415,7 @@ impl Authority {
                 expected_old: expected_old.clone(),
                 min_run_bytes: *min_run_bytes,
                 scheduling_policy: scheduling_policy.clone(),
+                bundle: *bundle,
             })),
             Request::Push {
                 url,
@@ -1085,12 +1423,14 @@ impl Authority {
                 target_ref,
                 expected_old,
                 operation_id,
+                bundle,
             } => Some(self.push_remote(
                 url,
                 source_ref,
                 target_ref,
                 expected_old.as_deref(),
                 operation_id,
+                *bundle,
             )),
             Request::Pull {
                 workspace,
@@ -1101,6 +1441,7 @@ impl Authority {
                 expected_old,
                 min_run_bytes,
                 scheduling_policy,
+                bundle,
                 agent,
                 task,
                 turn,
@@ -1116,6 +1457,7 @@ impl Authority {
                     expected_old: expected_old.clone(),
                     min_run_bytes: *min_run_bytes,
                     scheduling_policy: scheduling_policy.clone(),
+                    bundle: *bundle,
                 },
                 provenance_from(
                     agent.clone(),
@@ -1140,6 +1482,8 @@ impl Authority {
             Request::Shutdown
                 | Request::WorkspaceCreate { .. }
                 | Request::Commit { .. }
+                | Request::WorkspacePublish { .. }
+                | Request::WorkspaceRecover { .. }
                 | Request::Fetch { .. }
                 | Request::FanIn { .. }
                 | Request::FanInContinue { .. }
@@ -1172,7 +1516,10 @@ impl Authority {
                     "commit-metadata-v2",
                     "artifact-fetch-v1",
                     "remote-push-v1",
+                    "runtime-bundle-v1",
+                    "workspace-session-v1",
                     "merge-replan-v1",
+                    "merge-report-v1",
                     "edit-ops-v1",
                     "merge-resolve-entry-v1",
                     "merge-file-kind-v1",
@@ -1231,7 +1578,7 @@ impl Authority {
                 })?;
                 let slot = &registry.slots[index];
                 let branch = slot.attached.branch().to_string();
-                let dirty = slot.attached.ws().tree().has_pending_delta();
+                let dirty = slot.attached.with_ws(|ws| ws.tree().has_pending_delta());
                 if dirty && !discard && matches!(&slot.attached, Attached::Api(_)) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
@@ -1310,20 +1657,7 @@ impl Authority {
                     tool_call.clone(),
                     label.clone(),
                 )?;
-                let edit_ops = edit_ops
-                    .iter()
-                    .map(|op| {
-                        Ok(crate::commit::EditOp {
-                            path: decode_hex_bytes("edit_ops.path_hex", &op.path_hex)?,
-                            start: op.start,
-                            end: op.end,
-                            replacement: decode_hex_bytes(
-                                "edit_ops.replacement_hex",
-                                &op.replacement_hex,
-                            )?,
-                        })
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
+                let edit_ops = edit_ops_from_dto(edit_ops)?;
                 let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
@@ -1344,6 +1678,61 @@ impl Authority {
                     "refresh_error": refresh_error,
                 }))
             }
+            Request::WorkspacePrepare {
+                workspace,
+                agent,
+                task,
+                turn,
+                tool_call,
+                label,
+                edit_ops,
+            } => {
+                let provenance = provenance_from(
+                    agent.clone(),
+                    task.clone(),
+                    *turn,
+                    tool_call.clone(),
+                    label.clone(),
+                )?;
+                let edit_ops = edit_ops_from_dto(edit_ops)?;
+                let slot = registry.slot(workspace)?;
+                let intent = slot.attached.prepare(&provenance, &edit_ops)?;
+                Ok(intent_value(&intent))
+            }
+            Request::WorkspacePublish { workspace, intent } => {
+                let intent = intent
+                    .as_deref()
+                    .map(|value| parse_hash_field("intent", value))
+                    .transpose()?;
+                let slot = registry.slot(workspace)?;
+                let intent = slot.attached.intent_for_publication(intent)?;
+                let outcome = slot.attached.publish(&intent)?;
+                Ok(publish_value(&outcome))
+            }
+            Request::WorkspaceAdopt { workspace, intent } => {
+                let intent = intent
+                    .as_deref()
+                    .map(|value| parse_hash_field("intent", value))
+                    .transpose()?;
+                let slot = registry.slot(workspace)?;
+                let intent = slot.attached.intent_for_publication(intent)?;
+                let outcome = slot.attached.publish(&intent)?;
+                let adopted = slot.attached.adopt(&outcome)?;
+                Ok(json!({
+                    "publication": publish_value(&outcome),
+                    "adopt": adopt_value(&adopted),
+                }))
+            }
+            Request::WorkspaceRecover { workspace } => {
+                let slot = registry.slot(workspace)?;
+                let report = slot.attached.recover()?;
+                Ok(recovery_value(&report))
+            }
+            Request::WorkspaceAbort { workspace, intent } => {
+                let id = parse_hash_field("intent", intent)?;
+                let slot = registry.slot(workspace)?;
+                Ok(json!({"aborted": slot.attached.abort(&id)?}))
+            }
             Request::Diff { workspace, harvest } => {
                 if *harvest {
                     let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
@@ -1355,7 +1744,7 @@ impl Authority {
                     }
                     slot.attached.check_dirty_limits(&self.limits)?;
                     let branch = slot.attached.branch().to_string();
-                    let dirty = slot.attached.ws().live_diff()?;
+                    let dirty = slot.attached.with_ws(|ws| ws.live_diff())?;
                     return Ok(json!({
                         "workspace": workspace,
                         "branch": branch,
@@ -1364,7 +1753,7 @@ impl Authority {
                 }
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
-                let dirty = slot.attached.ws().live_diff()?;
+                let dirty = slot.attached.with_ws(|ws| ws.live_diff())?;
                 Ok(json!({
                     "workspace": workspace,
                     "branch": branch,
@@ -1410,8 +1799,8 @@ impl Authority {
                 }
                 let path_slices: Vec<&[u8]> = raw_paths.iter().map(Vec::as_slice).collect();
                 let dirty = match &mut slot.attached {
-                    Attached::Api(ws) => ws.restore_paths(&source, &path_slices)?,
-                    Attached::Host(host) => host.restore_paths(&source, &path_slices)?,
+                    Attached::Api(session) => session.workspace().restore_paths(&source, &path_slices)?,
+                    Attached::Host(session) => session.lock().restore_paths(&source, &path_slices)?,
                 };
                 Ok(json!({
                     "workspace": workspace,
@@ -1425,12 +1814,14 @@ impl Authority {
                 remote_ref,
                 source_parents,
                 expected_old,
+                bundle,
             } => self.fetch(
                 source_store,
                 source_ref,
                 remote_ref,
                 source_parents,
                 expected_old.as_deref(),
+                *bundle,
             ),
             Request::FetchRemote { .. } | Request::Push { .. } | Request::Pull { .. } => {
                 unreachable!("remote operations are handled before taking the registry lock")
@@ -1460,9 +1851,7 @@ impl Authority {
                     if registry
                         .slot(workspace)?
                         .attached
-                        .ws()
-                        .tree()
-                        .has_pending_delta()
+                        .with_ws(|ws| ws.tree().has_pending_delta())
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
@@ -1532,7 +1921,7 @@ impl Authority {
                         existing.target_branch
                     )));
                 }
-                if slot.attached.ws().tree().has_pending_delta() {
+                if slot.attached.with_ws(|ws| ws.tree().has_pending_delta()) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "agentvfs: fan-in continue requires a clean target workspace; commit first",
@@ -1585,18 +1974,33 @@ impl Authority {
             }
             Request::MergePlan { workspace, source } => {
                 let slot = registry.slot(workspace)?;
-                let plan = slot.attached.ws().merge_plan(source)?;
-                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan))?)
+                let branch = slot.attached.branch();
+                let plan = self.repo.merge_plan_with_context(
+                    source,
+                    &branch,
+                    &self.merge_context(),
+                )?;
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan)?)?)
             }
             Request::MergeStatus { plan } => {
                 let id = parse_hash_field("plan", plan)?;
                 let plan = self.repo.merge_status(&id)?;
-                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan)?)?)
             }
             Request::MergeReplan { plan } => {
                 let id = parse_hash_field("plan", plan)?;
                 let plan = self.repo.merge_replan(&id)?;
-                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan)?)?)
+            }
+            Request::MergeReport { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                let report = self.repo.merge_report(&id)?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("merge plan {id} has no decision report"),
+                    )
+                })?;
+                Ok(serde_json::to_value(report)?)
             }
             Request::MergeResolve {
                 plan,
@@ -1644,7 +2048,7 @@ impl Authority {
                     }
                 };
                 let updated = self.repo.merge_resolve(&id, &raw_path, resolution)?;
-                Ok(serde_json::to_value(plan_dto(self.repo.store(), &updated))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &updated)?)?)
             }
             Request::MergeAbort { plan } => {
                 let id = parse_hash_field("plan", plan)?;
@@ -1696,10 +2100,10 @@ impl Authority {
                 let expected = parse_hash_field("expected_head", expected_head)?;
                 let slot = registry.slot_mut(workspace)?;
                 if let Attached::Host(host) = &mut slot.attached {
-                    host.ensure_current()?;
-                    host.harvest()?;
+                    host.lock().ensure_current()?;
+                    host.lock().harvest()?;
                 }
-                if slot.attached.ws().tree().has_pending_delta() {
+                if slot.attached.with_ws(|ws| ws.tree().has_pending_delta()) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "agentvfs: rebase requires a clean workspace; commit or refresh first",
@@ -1711,7 +2115,7 @@ impl Authority {
                     None => parse_hash_field("onto", onto)?,
                 };
                 let outcome = self.repo.rebase_start(&branch, onto, expected)?;
-                let result = rebase_outcome_dto(self.repo.store(), &outcome);
+                let result = rebase_outcome_dto(self.repo.store(), &outcome)?;
                 let refreshed = if matches!(outcome, crate::rebase::RebaseOutcome::Completed(_)) {
                     registry.refresh_branch_slots(&self.repo, &branch, None)?
                 } else {
@@ -1725,13 +2129,13 @@ impl Authority {
                 Ok(rebase_outcome_dto(
                     self.repo.store(),
                     &crate::rebase::RebaseOutcome::Planned(Box::new(plan)),
-                ))
+                )?)
             }
             Request::RebaseContinue { plan } => {
                 let id = parse_hash_field("plan", plan)?;
                 let branch = self.repo.rebase_status(&id)?.branch;
                 let outcome = self.repo.rebase_continue(&id)?;
-                let result = rebase_outcome_dto(self.repo.store(), &outcome);
+                let result = rebase_outcome_dto(self.repo.store(), &outcome)?;
                 let refreshed = if matches!(outcome, crate::rebase::RebaseOutcome::Completed(_)) {
                     registry.refresh_branch_slots(&self.repo, &branch, None)?
                 } else {
@@ -1748,16 +2152,16 @@ impl Authority {
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
                 match &mut slot.attached {
-                    Attached::Api(ws) => {
+                    Attached::Api(session) => {
                         let root = self
                             .repo
                             .store()
                             .tree_root_for_ref(&target)
                             .map_err(map_cas)?;
                         self.repo.reset_to_target(&branch, root, Some(target))?;
-                        self.repo.workspace_refresh(ws)?;
+                        self.repo.workspace_refresh(session.workspace())?;
                     }
-                    Attached::Host(host) => host.checkout(&target)?,
+                    Attached::Host(session) => session.lock().checkout(&target)?,
                 }
                 Ok(json!({
                     "workspace": workspace,
@@ -1785,18 +2189,19 @@ impl Authority {
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
                 if let Attached::Host(host) = &mut slot.attached {
-                    host.ensure_current()?;
-                    host.harvest()?;
+                    host.lock().ensure_current()?;
+                    host.lock().harvest()?;
                 }
-                if slot.attached.ws().tree().has_pending_delta() {
+                if slot.attached.with_ws(|ws| ws.tree().has_pending_delta()) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "agentvfs: revert requires a clean workspace; commit or refresh first",
                     ));
                 }
                 let published = match &mut slot.attached {
-                    Attached::Api(ws) => ws.revert(&target, &provenance)?,
-                    Attached::Host(host) => {
+                    Attached::Api(session) => session.workspace().revert(&target, &provenance)?,
+                    Attached::Host(session) => {
+                        let mut host = session.lock();
                         let published = host.workspace().revert(&target, &provenance)?;
                         host.refresh()?;
                         published
@@ -1845,7 +2250,7 @@ impl Authority {
         let snapshot = {
             let slot = registry.slot(workspace)?;
             match &slot.attached {
-                Attached::Host(host) => Some(host.harvest_prepare()?),
+                Attached::Host(session) => Some(session.lock().harvest_prepare()?),
                 Attached::Api(_) => None,
             }
         };
@@ -1869,8 +2274,8 @@ impl Authority {
         };
         let slot = registry.slot_mut(workspace)?;
         match &mut slot.attached {
-            Attached::Host(host) => {
-                host.harvest_apply_with_limits(scan, Some(&self.limits))?;
+            Attached::Host(session) => {
+                session.lock().harvest_apply_with_limits(scan, Some(&self.limits))?;
                 Ok(())
             }
             Attached::Api(_) => Err(Attached::needs_host_dir("harvest")),
@@ -1936,13 +2341,14 @@ impl Authority {
             None => None,
         };
         let attached = match root {
-            Some(root) => Attached::Host(HostWorkspace::create(
-                self.repo.clone(),
-                branch,
-                Path::new(root),
-                from,
-            )?),
-            None => Attached::Api(self.repo.workspace_create(branch, from, Deployment::Host)?),
+            Some(root) => Attached::Host(crate::host_workspace::HostSession::new(
+                HostWorkspace::create(self.repo.clone(), branch, Path::new(root), from)?,
+                id,
+            )),
+            None => Attached::Api(crate::workspace_session::ApiSession::new(
+                self.repo.workspace_create(branch, from, Deployment::Host)?,
+                id,
+            )),
         };
         let slot = Slot {
             id: id.to_string(),
@@ -1971,16 +2377,20 @@ impl Authority {
         }
         self.limits.check_workspace_count(registry.slots.len())?;
         let attached = match (root, branch) {
-            (Some(root), None) if allow_stale => Attached::Host(HostWorkspace::attach_stale(
-                self.repo.clone(),
-                Path::new(root),
-            )?),
-            (Some(root), None) => {
-                Attached::Host(HostWorkspace::attach(self.repo.clone(), Path::new(root))?)
-            }
-            (None, Some(branch)) => {
-                Attached::Api(self.repo.workspace_attach(branch, Deployment::Host)?)
-            }
+            (Some(root), None) if allow_stale => Attached::Host(
+                crate::host_workspace::HostSession::new(
+                    HostWorkspace::attach_stale(self.repo.clone(), Path::new(root))?,
+                    id,
+                ),
+            ),
+            (Some(root), None) => Attached::Host(crate::host_workspace::HostSession::new(
+                HostWorkspace::attach(self.repo.clone(), Path::new(root))?,
+                id,
+            )),
+            (None, Some(branch)) => Attached::Api(crate::workspace_session::ApiSession::new(
+                self.repo.workspace_attach(branch, Deployment::Host)?,
+                id,
+            )),
             (Some(_), Some(_)) => {
                 return Err(invalid(
                     "attach takes exactly one of root (branch comes from the directory metadata) or branch"
@@ -2022,32 +2432,34 @@ impl Authority {
                 "merge-resolve --resolution workspace",
             ));
         };
-        let tree = slot.attached.ws().tree();
-        let entry = tree.try_lookup(raw_path)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "agentvfs: workspace '{}' has no live entry at {:?}; \
-                     use resolution 'delete' to drop the conflict path",
-                    workspace,
-                    String::from_utf8_lossy(raw_path)
-                ),
-            )
-        })?;
-        match entry.kind {
-            EntryKind::Blob | EntryKind::Symlink => Ok(entry),
-            EntryKind::Tree => {
-                let hash = workspace_subtree_root(self.repo.store(), tree, raw_path)?;
-                Ok(Entry { hash, ..entry })
+        slot.attached.with_ws(|ws| {
+            let tree = ws.tree();
+            let entry = tree.try_lookup(raw_path)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "agentvfs: workspace '{}' has no live entry at {:?}; \
+                         use resolution 'delete' to drop the conflict path",
+                        workspace,
+                        String::from_utf8_lossy(raw_path)
+                    ),
+                )
+            })?;
+            match entry.kind {
+                EntryKind::Blob | EntryKind::Symlink => Ok(entry),
+                EntryKind::Tree => {
+                    let hash = workspace_subtree_root(self.repo.store(), tree, raw_path)?;
+                    Ok(Entry { hash, ..entry })
+                }
+                EntryKind::Deleted | EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+                    Err(invalid(format!(
+                        "workspace entry at {:?} has kind {:?}, which cannot become a merge resolution",
+                        String::from_utf8_lossy(raw_path),
+                        entry.kind
+                    )))
+                }
             }
-            EntryKind::Deleted | EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
-                Err(invalid(format!(
-                    "workspace entry at {:?} has kind {:?}, which cannot become a merge resolution",
-                    String::from_utf8_lossy(raw_path),
-                    entry.kind
-                )))
-            }
-        }
+        })
     }
 
     /// Fetch `source_ref` into `remotes/...` without modifying source objects
@@ -2061,6 +2473,7 @@ impl Authority {
         remote_ref: &str,
         source_parents: &[String],
         expected_old: Option<&str>,
+        bundle: bool,
     ) -> io::Result<Value> {
         crate::remote::validate_remote_ref(remote_ref).map_err(map_cas)?;
         let expected_old = match expected_old {
@@ -2081,6 +2494,52 @@ impl Authority {
             ObjectStore::new_pack_layered_read_only(Path::new(source_store), layer)
                 .map_err(map_cas)?
         };
+        if bundle {
+            let root = source
+                .read_ref(source_ref)
+                .map_err(map_cas)?
+                .ok_or_else(|| invalid(format!("source ref '{source_ref}' does not exist")))?;
+            let memory_stores = crate::memsnap::open_memory_layers(&source)
+                .map_err(map_cas)?
+                .ok_or_else(|| invalid("runtime bundle source requires a pack store".into()))?;
+            let source_mem = crate::memsnap::LayeredMemoryReader::new(
+                memory_stores
+                    .iter()
+                    .map(|store| store as &dyn crate::memsnap::MemoryRecordReader)
+                    .collect(),
+            )
+            .map_err(map_cas)?;
+            let (temporary, mut file) = RemoteTempFile::create(self.repo.store().root(), "fetch")?;
+            crate::transfer::export_commit_bundle(&source, &source_mem, &root, &mut file)
+                .map_err(map_cas)?;
+            file.sync_all()?;
+            drop(file);
+            let transport = crate::transfer::FileArtifactSource::open(temporary.path()).map_err(map_cas)?;
+            let mut destination_mem =
+                crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            let outcome = crate::transfer::fetch_commit_bundle(
+                self.repo.store(),
+                &mut destination_mem,
+                &transport,
+                "",
+                &root,
+                remote_ref,
+                expected_old,
+                1,
+            )
+            .map_err(map_cas)?;
+            drop(temporary);
+            return Ok(json!({
+                "commit": hex(&outcome.transfer.commit),
+                "remote_ref": outcome.transfer.remote_ref,
+                "objects": outcome.transfer.stats.objects,
+                "bytes": outcome.transfer.stats.bytes,
+                "objects_present": outcome.transfer.stats.objects_present,
+                "bytes_fetched": outcome.bytes_fetched,
+                "ranges_fetched": outcome.ranges_fetched,
+                "runtime_refs": outcome.runtime_refs.iter().map(hex).collect::<Vec<_>>(),
+            }));
+        }
         let outcome = self
             .repo
             .fetch_ref(&source, source_ref, remote_ref, expected_old)?;
@@ -2090,6 +2549,7 @@ impl Authority {
             objects: outcome.stats.objects,
             bytes: outcome.stats.bytes,
             objects_present: outcome.stats.objects_present,
+            runtime_refs: None,
         })?)
     }
     fn fetch_remote(&self, options: RemoteFetch) -> io::Result<Value> {
@@ -2114,17 +2574,47 @@ impl Authority {
             ))
         })?;
         let artifact_url = format!(
-            "{}/v1/artifacts/{}",
+            "{}/v1/{}/{}",
             options.url.trim_end_matches('/'),
+            if options.bundle { "bundles" } else { "artifacts" },
             hex(&root)
         );
         let transport = crate::transfer::HttpArtifactSource {
             base: artifact_url,
-            proxy: options.proxy,
+            proxy: options.proxy.clone(),
             token: remote_token(),
-            task_id: Some(format!("agentvfs:avpa1:{}", hex(&root))),
-            scheduling_policy: options.scheduling_policy,
+            task_id: Some(format!(
+                "agentvfs:{}:{}",
+                if options.bundle { "avpb1" } else { "avpa1" },
+                hex(&root)
+            )),
+            scheduling_policy: options.scheduling_policy.clone(),
         };
+        if options.bundle {
+            let mut destination_mem =
+                crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            let outcome = crate::transfer::fetch_commit_bundle(
+                self.repo.store(),
+                &mut destination_mem,
+                &transport,
+                "",
+                &root,
+                &options.remote_ref,
+                expected_old,
+                options.min_run_bytes.unwrap_or(1),
+            )
+            .map_err(map_cas)?;
+            return Ok(json!({
+                "commit": hex(&outcome.transfer.commit),
+                "remote_ref": outcome.transfer.remote_ref,
+                "objects": outcome.transfer.stats.objects,
+                "bytes": outcome.transfer.stats.bytes,
+                "objects_present": outcome.transfer.stats.objects_present,
+                "bytes_fetched": outcome.bytes_fetched,
+                "ranges_fetched": outcome.ranges_fetched,
+                "runtime_refs": outcome.runtime_refs.iter().map(hex).collect::<Vec<_>>(),
+            }));
+        }
         let outcome = crate::transfer::fetch_commit_artifact(
             self.repo.store(),
             &transport,
@@ -2153,18 +2643,23 @@ impl Authority {
         let plan = {
             let slot = registry.slot_mut(workspace)?;
             if let Attached::Host(host) = &mut slot.attached {
-                host.ensure_current()?;
-                host.harvest()?;
+                host.lock().ensure_current()?;
+                host.lock().harvest()?;
             }
-            if slot.attached.ws().tree().has_pending_delta() {
+            if slot.attached.with_ws(|ws| ws.tree().has_pending_delta()) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "agentvfs: pull requires a clean target workspace; commit first",
                 ));
             }
-            slot.attached.ws().merge_plan(&remote_ref)?
+            let branch = slot.attached.branch();
+            self.repo.merge_plan_with_context(
+                &remote_ref,
+                &branch,
+                &self.merge_context(),
+            )?
         };
-        let plan_value = serde_json::to_value(plan_dto(self.repo.store(), &plan))?;
+        let plan_value = serde_json::to_value(plan_dto(self.repo.store(), &plan)?)?;
         if plan.status == MergePlanStatus::Open {
             return Ok(json!({
                 "fetch": fetch,
@@ -2201,6 +2696,7 @@ impl Authority {
         target_ref: &str,
         expected_old: Option<&str>,
         operation_id: &str,
+        bundle: bool,
     ) -> io::Result<Value> {
         validate_remote_url(url)?;
         if operation_id.is_empty() || operation_id.len() > 128 {
@@ -2221,22 +2717,48 @@ impl Authority {
             None => remote_ref_head(url, target_ref)?,
         };
         let (temporary, mut file) = RemoteTempFile::create(self.repo.store().root(), "push")?;
-        let exported = crate::transfer::export_commit_artifact(self.repo.store(), &root, &mut file)
+        let export = if bundle {
+            let source_mem = crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            let outcome = crate::transfer::export_commit_bundle(
+                self.repo.store(),
+                &source_mem,
+                &root,
+                &mut file,
+            )
             .map_err(map_cas)?;
+            json!({
+                "objects": outcome.fs.stats.objects,
+                "bytes": outcome.fs.stats.bytes,
+                "artifact_bytes": outcome.bundle_bytes,
+                "runtime_refs": outcome.runtime_refs.iter().map(hex).collect::<Vec<_>>(),
+            })
+        } else {
+            let outcome = crate::transfer::export_commit_artifact(self.repo.store(), &root, &mut file)
+                .map_err(map_cas)?;
+            json!({
+                "objects": outcome.stats.objects,
+                "bytes": outcome.stats.bytes,
+                "artifact_bytes": outcome.artifact_bytes,
+            })
+        };
         file.sync_all()?;
         drop(file);
+        let mut headers = vec![
+            ("X-AgentVFS-Root".into(), hex(&root)),
+            ("X-AgentVFS-Target-Ref".into(), target_ref.into()),
+            (
+                "X-AgentVFS-Expected-Old".into(),
+                expected_old.map(|value| hex(&value)).unwrap_or_default(),
+            ),
+            ("X-AgentVFS-Operation-Id".into(), operation_id.into()),
+        ];
+        if bundle {
+            headers.push(("X-AgentVFS-Bundle".into(), "1".into()));
+        }
         let response = http_json_request(
             "POST",
             &format!("{}/v1/push", url.trim_end_matches('/')),
-            &[
-                ("X-AgentVFS-Root".into(), hex(&root)),
-                ("X-AgentVFS-Target-Ref".into(), target_ref.into()),
-                (
-                    "X-AgentVFS-Expected-Old".into(),
-                    expected_old.map(|value| hex(&value)).unwrap_or_default(),
-                ),
-                ("X-AgentVFS-Operation-Id".into(), operation_id.into()),
-            ],
+            &headers,
             Some(temporary.path()),
         )?;
         drop(temporary);
@@ -2245,11 +2767,7 @@ impl Authority {
             "target_ref": target_ref,
             "commit": hex(&root),
             "operation_id": operation_id,
-            "export": {
-                "objects": exported.stats.objects,
-                "bytes": exported.stats.bytes,
-                "artifact_bytes": exported.artifact_bytes,
-            },
+            "export": export,
             "remote": response,
         }))
     }
@@ -2260,6 +2778,7 @@ impl Authority {
         target_ref: &str,
         expected_old: Option<Hash>,
         path: &Path,
+        bundle: bool,
     ) -> io::Result<Value> {
         validate_push_target_ref(target_ref)?;
         self.repo.store().read_ref(target_ref).map_err(map_cas)?;
@@ -2273,18 +2792,53 @@ impl Authority {
                 bytes_fetched: 0,
                 ranges_fetched: 0,
                 idempotent: Some(true),
+                runtime_refs: None,
             })?);
         }
         let transport = crate::transfer::FileArtifactSource::open(path).map_err(map_cas)?;
-        let outcome = crate::transfer::push_commit_artifact(
-            self.repo.store(),
-            &transport,
-            "",
-            root,
-            target_ref,
-            expected_old,
-        )
-        .map_err(map_cas)?;
+        let mut value = if bundle {
+            if let Some(old) = expected_old {
+                if old != *root && !crate::merge::is_ancestor(self.repo.store(), &old, root).map_err(map_cas)? {
+                    return Err(conflict_err(format!(
+                        "push target '{target_ref}' is not a fast-forward from {old}"
+                    )));
+                }
+            }
+            let mut destination_mem =
+                crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            let outcome = crate::transfer::fetch_commit_bundle(
+                self.repo.store(),
+                &mut destination_mem,
+                &transport,
+                "",
+                root,
+                target_ref,
+                expected_old,
+                1,
+            )
+            .map_err(map_cas)?;
+            json!({
+                "commit": hex(&outcome.transfer.commit),
+                "remote_ref": outcome.transfer.remote_ref,
+                "objects": outcome.transfer.stats.objects,
+                "bytes": outcome.transfer.stats.bytes,
+                "objects_present": outcome.transfer.stats.objects_present,
+                "bytes_fetched": outcome.bytes_fetched,
+                "ranges_fetched": outcome.ranges_fetched,
+                "runtime_refs": outcome.runtime_refs.iter().map(hex).collect::<Vec<_>>(),
+            })
+        } else {
+            let outcome = crate::transfer::push_commit_artifact(
+                self.repo.store(),
+                &transport,
+                "",
+                root,
+                target_ref,
+                expected_old,
+            )
+            .map_err(map_cas)?;
+            serde_json::to_value(ArtifactFetchDto::new(outcome))?
+        };
         let mut registry = self
             .registry
             .lock()
@@ -2294,7 +2848,6 @@ impl Authority {
                 Ok(refreshed) => (refreshed, Value::Null),
                 Err(error) => (Vec::new(), json!(error.to_string())),
             };
-        let mut value = serde_json::to_value(ArtifactFetchDto::new(outcome))?;
         value["refreshed"] = json!(refreshed);
         value["refresh_error"] = refresh_error;
         Ok(value)
@@ -2303,11 +2856,11 @@ impl Authority {
 
 fn status_value(attached: &mut Attached, harvest: bool) -> io::Result<Value> {
     match attached {
-        Attached::Api(ws) => {
+        Attached::Api(session) => {
             if harvest {
                 return Err(Attached::needs_host_dir("status --harvest"));
             }
-            let WorkspaceStatus { status, .. } = ws.status()?;
+            let WorkspaceStatus { status, .. } = session.workspace().status()?;
             Ok(json!({
                 "deployment": "host",
                 "branch": status.branch,
@@ -2315,7 +2868,8 @@ fn status_value(attached: &mut Attached, harvest: bool) -> io::Result<Value> {
                 "dirty": DirtyOps(status.dirty),
             }))
         }
-        Attached::Host(host) => {
+        Attached::Host(session) => {
+            let mut host = session.lock();
             let status = if harvest {
                 host.harvest_status()?
             } else {
@@ -2682,6 +3236,37 @@ fn ensure_remote_artifact(
     Ok(final_path)
 }
 
+fn ensure_remote_bundle(
+    authority: &Authority,
+    artifact_lock: &Mutex<()>,
+    root: &Hash,
+) -> io::Result<PathBuf> {
+    let directory = authority.repo.store().root().join("artifacts").join("bundles");
+    std::fs::create_dir_all(&directory)?;
+    let final_path = directory.join(format!("{}.avpb", hex(root)));
+    if final_path.exists() {
+        return Ok(final_path);
+    }
+    let _guard = artifact_lock
+        .lock()
+        .expect("agentvfs: artifact export mutex poisoned");
+    if final_path.exists() {
+        return Ok(final_path);
+    }
+    let (temporary, mut file) = RemoteTempFile::create(authority.repo.store().root(), "bundle")?;
+    let source_mem = crate::pack_store::MemStore::open(authority.repo.store().root()).map_err(map_cas)?;
+    crate::transfer::export_commit_bundle(authority.repo.store(), &source_mem, root, &mut file)
+        .map_err(map_cas)?;
+    file.sync_all()?;
+    drop(file);
+    match std::fs::hard_link(temporary.path(), &final_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && final_path.exists() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(final_path)
+}
+
 fn parse_http_range(value: &str, total: u64) -> io::Result<(u64, u64)> {
     let range = value
         .trim()
@@ -2806,6 +3391,19 @@ fn handle_http_connection(
                 })),
             );
         }
+        if let Some(root) = target.strip_prefix("/v1/bundles/") {
+            if method != "GET" && method != "HEAD" {
+                return Err(invalid("bundles require GET or HEAD".into()));
+            }
+            let root = parse_hash_field("bundle root", root)?;
+            let path = ensure_remote_bundle(authority, artifact_lock, &root)?;
+            return write_artifact_response(
+                &mut stream,
+                &path,
+                headers.get("range").map(String::as_str),
+                method == "HEAD",
+            );
+        }
         if let Some(root) = target.strip_prefix("/v1/artifacts/") {
             if method != "GET" && method != "HEAD" {
                 return Err(invalid("artifacts require GET or HEAD".into()));
@@ -2866,8 +3464,18 @@ fn handle_http_connection(
             }
             file.sync_all()?;
             drop(file);
-            let result =
-                authority.import_pushed_artifact(&root, target_ref, expected_old, temporary.path());
+            let bundle = match headers.get("x-agentvfs-bundle").map(String::as_str) {
+                Some("1") => true,
+                Some("0") | None => false,
+                Some(_) => return Err(invalid("X-AgentVFS-Bundle must be 0 or 1".into())),
+            };
+            let result = authority.import_pushed_artifact(
+                &root,
+                target_ref,
+                expected_old,
+                temporary.path(),
+                bundle,
+            );
             authority.watchers.notify_all();
             let mut result = result?;
             result["operation_id"] = json!(operation_id);

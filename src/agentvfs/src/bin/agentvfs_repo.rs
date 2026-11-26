@@ -109,6 +109,36 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "workspace-prepare",
+        values: &["workspace"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "workspace-publish",
+        values: &["workspace", "intent"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "workspace-adopt",
+        values: &["workspace", "intent"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "workspace-recover",
+        values: &["workspace"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "workspace-abort",
+        values: &["workspace", "intent"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "diff",
         values: &["workspace"],
         multi: &[],
@@ -136,7 +166,7 @@ const OPS: &[Spec] = &[
         op: "fetch",
         values: &["source-store", "source-ref", "remote-ref", "expected-old"],
         multi: &["source-parent"],
-        switches: &[],
+        switches: &["bundle"],
     },
     Spec {
         op: "fetch-remote",
@@ -150,7 +180,7 @@ const OPS: &[Spec] = &[
             "scheduling-policy",
         ],
         multi: &[],
-        switches: &[],
+        switches: &["bundle"],
     },
     Spec {
         op: "clone",
@@ -164,7 +194,7 @@ const OPS: &[Spec] = &[
             "scheduling-policy",
         ],
         multi: &[],
-        switches: &[],
+        switches: &["bundle"],
     },
     Spec {
         op: "push",
@@ -176,7 +206,7 @@ const OPS: &[Spec] = &[
             "operation-id",
         ],
         multi: &[],
-        switches: &[],
+        switches: &["bundle"],
     },
     Spec {
         op: "pull",
@@ -191,7 +221,7 @@ const OPS: &[Spec] = &[
             "scheduling-policy",
         ],
         multi: &[],
-        switches: &[],
+        switches: &["bundle"],
     },
     Spec {
         op: "fan-in",
@@ -266,6 +296,12 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "merge-report",
+        values: &["plan"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "merge-resolve",
         values: &["plan", "path", "path-hex", "resolution", "workspace"],
         multi: &[],
@@ -330,7 +366,7 @@ const OPS: &[Spec] = &[
 // Commit/merge-commit/revert all accept provenance flags.
 fn provenance_values(op: &str) -> &'static [&'static str] {
     match op {
-        "commit" | "merge-commit" | "revert" | "fan-in" | "pull" => PROVENANCE,
+        "commit" | "workspace-prepare" | "merge-commit" | "revert" | "fan-in" | "pull" => PROVENANCE,
         _ => &[],
     }
 }
@@ -481,8 +517,17 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
                 json!(map.switches.contains(&"allow-stale")),
             );
         }
-        "refresh" => {
+        "refresh" | "workspace-recover" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
+        }
+        "workspace-publish" | "workspace-adopt" => {
+            require(map, spec, "workspace", "workspace", &mut request)?;
+            optional_hex(map, "intent", "intent", &mut request)?;
+        }
+        "workspace-abort" => {
+            require(map, spec, "workspace", "workspace", &mut request)?;
+            require(map, spec, "intent", "intent", &mut request)?;
+            optional_hex(map, "intent", "intent", &mut request)?;
         }
         "status" | "diff" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
@@ -493,7 +538,7 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             optional_hex(map, "known-head", "known_head", &mut request)?;
             optional_u64(map, "timeout-ms", "timeout_ms", &mut request)?;
         }
-        "commit" => {
+        "commit" | "workspace-prepare" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
             insert_provenance(map, &mut request)?;
         }
@@ -529,6 +574,9 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
                 request.insert("source_parents".into(), json!(parents));
             }
             optional_hex(map, "expected-old", "expected_old", &mut request)?;
+            if map.switches.contains(&"bundle") {
+                request.insert("bundle".into(), json!(true));
+            }
         }
         "fetch-remote" | "clone" | "pull" => {
             require(map, spec, "url", "url", &mut request)?;
@@ -546,6 +594,9 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             optional(map, "proxy", "proxy", &mut request);
             optional_u64(map, "min-run-bytes", "min_run_bytes", &mut request)?;
             optional(map, "scheduling-policy", "scheduling_policy", &mut request);
+            if map.switches.contains(&"bundle") {
+                request.insert("bundle".into(), json!(true));
+            }
             if spec.op == "clone" {
                 request.insert("op".into(), json!("fetch-remote"));
             }
@@ -560,6 +611,9 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             require(map, spec, "target-ref", "target_ref", &mut request)?;
             require(map, spec, "operation-id", "operation_id", &mut request)?;
             optional_hex(map, "expected-old", "expected_old", &mut request)?;
+            if map.switches.contains(&"bundle") {
+                request.insert("bundle".into(), json!(true));
+            }
         }
         "fan-in" => {
             require(map, spec, "workspace", "workspace", &mut request)?;
@@ -599,7 +653,7 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
             require(map, spec, "workspace", "workspace", &mut request)?;
             require(map, spec, "source", "source", &mut request)?;
         }
-        "merge-status" | "merge-replan" => {
+        "merge-status" | "merge-replan" | "merge-report" => {
             require(map, spec, "plan", "plan", &mut request)?;
         }
         "merge-resolve" => {

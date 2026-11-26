@@ -101,11 +101,20 @@ const XATTR_RETRY_LIMIT: usize = 8;
 /// directory contents mirror (the attach invariant); `committed_head` is the
 /// last head this handle committed, adopted, or checked out (informational).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InodeOrigin {
+    pub dev: u64,
+    pub ino: u64,
+    pub inode_id: Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMeta {
     pub format: u32,
     pub branch: String,
     pub materialized_head: Option<Hash>,
     pub committed_head: Option<Hash>,
+    #[serde(default)]
+    pub inode_origins: Vec<InodeOrigin>,
 }
 
 /// What a `harvest` changed: entry upserts (new or changed content or
@@ -133,6 +142,7 @@ pub struct HarvestSnapshot {
     snapshot: Option<crate::working_tree::MerkleSnapshot>,
     delta: BTreeMap<Vec<u8>, Entry>,
     entries: BTreeMap<Vec<u8>, Entry>,
+    inode_origins: HashMap<(u64, u64), Hash>,
 }
 
 pub struct DirScan {
@@ -141,6 +151,7 @@ pub struct DirScan {
     upserts: Vec<(Vec<u8>, Entry)>,
     removes: Vec<Vec<u8>>,
     report: HarvestReport,
+    inode_origins: HashMap<(u64, u64), Hash>,
 }
 
 /// Read-only workspace state. `tree.dirty` covers the tree overlay only;
@@ -228,6 +239,7 @@ impl HostWorkspace {
                         branch: branch.to_string(),
                         materialized_head: seeded,
                         committed_head: seeded,
+                        inode_origins: Vec::new(),
                     },
                     stale: false,
                 };
@@ -315,6 +327,7 @@ impl HostWorkspace {
             entries.insert(path.to_vec(), *entry);
         })?;
         materialize_tree(&self.root, self.ws.store(), &entries)?;
+        self.meta.inode_origins = inode_origins_from_disk(&self.root, self.ws.store(), &entries)?;
         self.meta.materialized_head = head;
         self.meta.committed_head = head.or(self.meta.committed_head);
         self.store_meta()
@@ -394,12 +407,25 @@ impl HostWorkspace {
         self.ws.tree().for_each_delta(&mut |path, entry| {
             delta.insert(path.to_vec(), *entry);
         });
+        let inode_origins = if self.meta.inode_origins.is_empty() {
+            inode_origins_from_disk(&self.root, self.ws.store(), &entries)?
+                .into_iter()
+                .map(|origin| ((origin.dev, origin.ino), origin.inode_id))
+                .collect()
+        } else {
+            self.meta
+                .inode_origins
+                .iter()
+                .map(|origin| ((origin.dev, origin.ino), origin.inode_id))
+                .collect()
+        };
         Ok(HarvestSnapshot {
             root: self.root.clone(),
             store: self.ws.repository().store_arc(),
             snapshot,
             delta,
             entries,
+            inode_origins,
         })
     }
 
@@ -412,6 +438,7 @@ impl HostWorkspace {
         let mut upserts = Vec::new();
         let mut report = HarvestReport::default();
         let mut inodes: HashMap<(u64, u64), HarvestedInode> = HashMap::new();
+        let mut previous_inode_ids = snapshot.inode_origins.clone();
 
         for item in scanned {
             stats.insert(
@@ -427,14 +454,24 @@ impl HostWorkspace {
             );
             let existing = snapshot.entries.get(&item.vpath).copied();
             let candidate = if item.kind == EntryKind::Tree {
-                build_scanned_entry(store, &item, existing)?
+                build_scanned_entry(
+                    store,
+                    &item,
+                    existing,
+                    previous_inode_ids.get(&(item.dev, item.ino)).copied(),
+                )?
             } else {
                 let key = (item.dev, item.ino);
                 if let Some(seen) = inodes.get_mut(&key) {
                     seen.members.push(item.vpath.clone());
                     seen.entry
                 } else {
-                    let entry = build_scanned_entry(store, &item, existing)?;
+                    let entry = build_scanned_entry(
+                        store,
+                        &item,
+                        existing,
+                        previous_inode_ids.get(&(item.dev, item.ino)).copied(),
+                    )?;
                     inodes.insert(
                         key,
                         HarvestedInode {
@@ -446,6 +483,11 @@ impl HostWorkspace {
                     entry
                 }
             };
+            if item.kind != EntryKind::Tree {
+                if let Some(id) = read_inode_id(store, &candidate).map_err(map_cas)? {
+                    previous_inode_ids.insert((item.dev, item.ino), id);
+                }
+            }
             if existing != Some(candidate) {
                 upserts.push((item.vpath.clone(), candidate));
                 report.upserted += 1;
@@ -491,11 +533,12 @@ impl HostWorkspace {
             upserts,
             removes,
             report,
+            inode_origins: previous_inode_ids,
         })
     }
 
     pub fn harvest_apply_with_limits(
-        &self,
+        &mut self,
         scan: DirScan,
         limits: Option<&ResourceLimits>,
     ) -> io::Result<HarvestReport> {
@@ -597,10 +640,16 @@ impl HostWorkspace {
         for path in scan.removes {
             tree.try_remove(&path)?;
         }
+        self.meta.inode_origins = scan
+            .inode_origins
+            .into_iter()
+            .map(|((dev, ino), inode_id)| InodeOrigin { dev, ino, inode_id })
+            .collect();
+        self.store_meta()?;
         Ok(scan.report)
     }
 
-    pub fn harvest_apply(&self, scan: DirScan) -> io::Result<HarvestReport> {
+    pub fn harvest_apply(&mut self, scan: DirScan) -> io::Result<HarvestReport> {
         self.harvest_apply_with_limits(scan, None)
     }
 
@@ -1251,6 +1300,33 @@ fn precheck_materialize(
 /// the tree does not name, then upsert every entry. The caller has already
 /// run [`precheck_materialize`] — this pass only fails on ordinary IO, and
 /// may leave partial state (not transactional).
+fn inode_origins_from_disk(
+    root: &Path,
+    store: &ObjectStore,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+) -> io::Result<Vec<InodeOrigin>> {
+    let mut origins = Vec::new();
+    for (vpath, host, is_dir) in scan_disk_paths(root)? {
+        if is_dir {
+            continue;
+        }
+        let Some(entry) = entries.get(&vpath) else {
+            continue;
+        };
+        let Some(inode_id) = read_inode_id(store, entry).map_err(map_cas)? else {
+            continue;
+        };
+        let metadata = std::fs::symlink_metadata(&host)?;
+        origins.push(InodeOrigin {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            inode_id,
+        });
+    }
+    origins.sort_by_key(|origin| (origin.dev, origin.ino, origin.inode_id));
+    Ok(origins)
+}
+
 fn materialize_tree(
     root: &Path,
     store: &ObjectStore,
@@ -1476,6 +1552,7 @@ fn build_scanned_entry(
     store: &ObjectStore,
     item: &Scanned,
     existing: Option<Entry>,
+    previous_inode_id: Option<Hash>,
 ) -> io::Result<Entry> {
     let hash = match item.kind {
         EntryKind::Tree => ZERO_HASH,
@@ -1495,7 +1572,7 @@ fn build_scanned_entry(
     };
     let id = match item.kind {
         EntryKind::Tree => derive_dir_inode_id(&item.vpath),
-        _ => derive_inode_id(&hash, &item.vpath),
+        _ => previous_inode_id.unwrap_or_else(|| derive_inode_id(&hash, &item.vpath)),
     };
     let mut block = AttrsBlock {
         xattrs: item.xattrs.clone(),
@@ -1601,4 +1678,335 @@ fn sized_xattr_bytes(f: impl Fn(*mut u8, usize) -> isize) -> io::Result<Vec<u8>>
         return Ok(buf);
     }
     Err(io::Error::other("xattr size probe retry limit exhausted"))
+}
+
+// ---------------------------------------------------------------------------
+// WorkspaceSession adapter: the host directory surface
+// ---------------------------------------------------------------------------
+
+/// [`crate::workspace_session::WorkspaceSession`] over a
+/// [`HostWorkspace`]. The directory is the editing surface: `prepare`
+/// harvests it first (module docs), `adopt` re-verifies the directory
+/// against the published tree and never discards edits, and `status`
+/// harvests and says so (a host status that claims cleanliness without
+/// scanning the directory would be a lie).
+///
+/// Lock order: session mutex → repository control. No other path takes the
+/// session mutex, so the ordering is safe.
+pub struct HostSession {
+    hw: std::sync::Mutex<HostWorkspace>,
+    session_id: String,
+}
+
+impl HostSession {
+    pub fn new(hw: HostWorkspace, session_id: impl Into<String>) -> Self {
+        Self {
+            hw: std::sync::Mutex::new(hw),
+            session_id: session_id.into(),
+        }
+    }
+
+    /// Exclusive access to the wrapped host workspace.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, HostWorkspace> {
+        self.hw.lock().expect("host session mutex poisoned")
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn serialized_view(hw: &HostWorkspace) -> io::Result<Hash> {
+        crate::tree_serialize::serialize_working_tree_v2(
+            hw.ws.tree(),
+            hw.ws.store(),
+            &mut Vec::new(),
+            None,
+        )
+        .map_err(map_cas)
+    }
+
+    /// The branch head's tree, or `None` for an unborn branch.
+    fn head_root(hw: &HostWorkspace) -> io::Result<Option<Hash>> {
+        match hw.head()? {
+            Some(head) => Ok(Some(hw.ws.store().tree_root_for_ref(&head).map_err(map_cas)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the view may be harvested right now. Mirrors
+    /// `ensure_current` without failing: the stale metadata flag blocks
+    /// first (a directory attached stale is never trusted until an explicit
+    /// refresh), then the tree base must be the current head's tree.
+    fn view_current(hw: &HostWorkspace) -> io::Result<bool> {
+        if hw.stale {
+            return Ok(false);
+        }
+        Ok(hw.ws.tree().base_root() == Self::head_root(hw)?)
+    }
+}
+
+impl crate::workspace_session::WorkspaceSession for HostSession {
+    fn identity(&self) -> crate::workspace_session::SessionIdentity {
+        let hw = self.lock();
+        crate::workspace_session::SessionIdentity {
+            session_id: self.session_id.clone(),
+            branch: hw.ws.branch().to_string(),
+            deployment: crate::workspace_session::SessionDeployment::HostDirectory,
+        }
+    }
+
+    fn capabilities(&self) -> crate::workspace_session::WorkspaceSessionCapabilities {
+        crate::workspace_session::WorkspaceSessionCapabilities {
+            directory_harvest: true,
+            mounted_view: false,
+            block_capture: false,
+            runtime_snapshot: false,
+            dirty_scope: crate::workspace_session::DirtyScope::OverlayAndSurface,
+        }
+    }
+
+    /// Harvests first and reports honestly: `surface_dirty` says whether
+    /// THIS call merged surface edits into the overlay. A stale view
+    /// (externally advanced branch) cannot be harvested, so the surface is
+    /// reported unobservable instead of guessed.
+    fn status(&self) -> io::Result<crate::workspace_session::SessionStatus> {
+        use crate::workspace_session::{
+            session_intents, DirtyScope, SessionDeployment, SessionIdentity, SessionStatus,
+            WorkspaceSessionCapabilities,
+        };
+        let mut hw = self.lock();
+        let store = hw.ws.repository().store_arc();
+        let head = hw.head()?;
+        let harvestable = Self::view_current(&hw)?;
+        let (surface_dirty, tree_status) = if harvestable {
+            let report = hw.harvest()?;
+            (
+                Some(report.upserted + report.removed > 0),
+                hw.status()?.tree,
+            )
+        } else {
+            (None, hw.status()?.tree)
+        };
+        let stale = hw.stale || hw.ws.tree().base_root() != Self::head_root(&hw)?;
+        Ok(SessionStatus {
+            identity: SessionIdentity {
+                session_id: self.session_id.clone(),
+                branch: hw.ws.branch().to_string(),
+                deployment: SessionDeployment::HostDirectory,
+            },
+            head,
+            overlay_dirty: !tree_status.dirty.is_empty(),
+            surface_dirty,
+            stale,
+            active_intents: session_intents(&store, &self.session_id, hw.ws.branch())?,
+            capabilities: WorkspaceSessionCapabilities {
+                directory_harvest: true,
+                mounted_view: false,
+                block_capture: false,
+                runtime_snapshot: false,
+                dirty_scope: DirtyScope::OverlayAndSurface,
+            },
+        })
+    }
+
+    fn live_diff(&self) -> io::Result<Vec<DeltaOp>> {
+        let hw = self.lock();
+        hw.ws.live_diff()
+    }
+
+    fn committed_diff(&self, from: &Hash, to: &Hash) -> io::Result<Vec<DeltaOp>> {
+        let hw = self.lock();
+        hw.ws.committed_diff(from, to)
+    }
+
+    fn sync_surface(&self) -> io::Result<()> {
+        let mut hw = self.lock();
+        hw.harvest()?;
+        Ok(())
+    }
+
+    /// Harvest the directory into the overlay, serialize the merged view,
+    /// and durably record the intent — BEFORE any publication. Carried AVC3
+    /// edit operations are part of the intent identity and land on the
+    /// prepared commit.
+    fn prepare_with_edit_ops(
+        &self,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<crate::session_state::PublishIntent> {
+        use crate::workspace_session::{prepare_intent, PrepareInputs};
+        let mut hw = self.lock();
+        hw.ensure_current()?;
+        hw.harvest()?;
+        let repo = hw.ws.repository();
+        let store = repo.store_arc();
+        let _control = repo.lock();
+        let expected = hw.head()?;
+        let expected_root = match expected {
+            Some(head) => Some(store.tree_root_for_ref(&head).map_err(map_cas)?),
+            None => None,
+        };
+        if hw.ws.tree().base_root() != expected_root {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "agentvfs: host workspace {} holds a stale working tree; \
+                     refresh() first",
+                    hw.root.display()
+                ),
+            ));
+        }
+        let tree = Self::serialized_view(&hw)?;
+        prepare_intent(
+            &store,
+            PrepareInputs {
+                session_id: &self.session_id,
+                branch: hw.ws.branch(),
+                operation_id: format!(
+                    "{}:{}:{}",
+                    self.session_id,
+                    hw.ws.branch(),
+                    crate::hash::hash_to_hex(&tree)
+                ),
+                base: expected,
+                tree,
+                provenance,
+                edit_ops,
+            },
+        )
+    }
+
+    fn publish(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<crate::workspace_session::PublishOutcome> {
+        let hw = self.lock();
+        let _control = hw.ws.repository().lock();
+        crate::workspace_session::publish_intent_core(hw.ws.store(), intent)
+    }
+
+    /// Convergent adoption that never discards content: analyze the
+    /// current overlay against {base, prepared tree}, rebuild the view ONLY
+    /// when the rebuild is provably lossless, then harvest the directory so
+    /// unharvested edits are SEEN before adoption is claimed. Extra edits
+    /// survive everywhere (overlay and directory) and are reported as
+    /// NeedsRecovery — never discarded, never silently re-committed.
+    fn adopt(
+        &self,
+        outcome: &crate::workspace_session::PublishOutcome,
+    ) -> io::Result<crate::workspace_session::AdoptOutcome> {
+        use crate::workspace_session::{settle_superseded_published_intents, AdoptOutcome};
+        let (intent, commit) = crate::workspace_session::require_published(outcome)?;
+        let mut hw = self.lock();
+        let store = hw.ws.repository().store_arc();
+        // Recorded convergence: an earlier adopt (or the legacy commit
+        // path) already settled this head.
+        if hw.meta.committed_head == Some(commit) && hw.meta.materialized_head == Some(commit) {
+            let _ = store.delete_publish_intent(&intent.id);
+            return Ok(AdoptOutcome::AlreadyAdopted { head: commit });
+        }
+        let head = hw.head()?;
+        let head_root = match head {
+            Some(head) => Some(store.tree_root_for_ref(&head).map_err(map_cas)?),
+            None => None,
+        };
+        if head_root != Some(intent.tree) {
+            // The branch moved past this publication: adoption is moot and
+            // the view is left as it stands.
+            return Ok(AdoptOutcome::AlreadyAdopted { head: commit });
+        }
+        // Content identity first, then the lossless interrupted-restart
+        // shape. Anything else is drift a rebuild would lose.
+        let view_root = Self::serialized_view(&hw)?;
+        let mut lossless = view_root == intent.tree;
+        if !lossless {
+            let view = crate::tree_delta::try_overlay_map(hw.ws.tree())?;
+            lossless = crate::workspace_session::view_rebuild_is_lossless(
+                &store,
+                intent.base,
+                intent.tree,
+                &view,
+            )?;
+        }
+        if !lossless {
+            return Ok(AdoptOutcome::NeedsRecovery {
+                reason: format!(
+                    "agentvfs: workspace view moved past the prepared tree of intent {};                      the newer edits are preserved in the overlay — prepare again to                      publish them, or discard them explicitly",
+                    crate::hash::hash_to_hex(&intent.id)
+                ),
+            });
+        }
+        // Proven lossless: land the published content as the view's base,
+        // then surface the directory so edits made after prepare are seen.
+        crate::tree_serialize::rebuild_working_tree(&intent.tree, &store, hw.ws.tree())
+            .map_err(map_cas)?;
+        hw.stale = false;
+        hw.harvest()?;
+        let view_root = Self::serialized_view(&hw)?;
+        if view_root != intent.tree {
+            return Ok(AdoptOutcome::NeedsRecovery {
+                reason: format!(
+                    "agentvfs: host directory holds edits beyond the prepared tree of                      intent {}; they are harvested into the overlay — prepare again to                      publish them, or discard them explicitly",
+                    crate::hash::hash_to_hex(&intent.id)
+                ),
+            });
+        }
+        hw.meta.materialized_head = Some(commit);
+        hw.meta.committed_head = Some(commit);
+        hw.store_meta()?;
+        let deleted = store.delete_publish_intent(&intent.id).map_err(map_cas)?;
+        settle_superseded_published_intents(&store, &intent.session_id, &intent.branch, &intent.id)?;
+        if deleted {
+            Ok(AdoptOutcome::Adopted { head: commit })
+        } else {
+            Ok(AdoptOutcome::AlreadyAdopted { head: commit })
+        }
+    }
+
+    fn recover(&self) -> io::Result<crate::workspace_session::RecoveryReport> {
+        let hw = self.lock();
+        let store = hw.ws.repository().store_arc();
+        drop(hw);
+        crate::workspace_session::session_recover(self, &store)
+    }
+
+    fn refresh_view(&self) -> io::Result<()> {
+        let mut hw = self.lock();
+        hw.refresh()?;
+        Ok(())
+    }
+
+    fn abort(&self, intent_id: &Hash) -> io::Result<bool> {
+        let hw = self.lock();
+        let store = hw.ws.store();
+        let intent = match store.read_publish_intent(intent_id) {
+            Ok(intent) => intent,
+            Err(error) if crate::workspace_session::intent_record_missing(&error) => {
+                return Ok(false)
+            }
+            Err(error) => return Err(map_cas(error)),
+        };
+        if intent.published {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "agentvfs: intent {} is already published; recover() settles it",
+                    crate::hash::hash_to_hex(intent_id)
+                ),
+            ));
+        }
+        store.delete_publish_intent(intent_id).map_err(map_cas)
+    }
+
+    /// Harvest then serialize-compare: the directory content must still
+    /// merge into exactly the prepared tree.
+    fn prepared_content_current(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<bool> {
+        let mut hw = self.lock();
+        hw.ensure_current()?;
+        hw.harvest()?;
+        Ok(Self::serialized_view(&hw)? == intent.tree)
+    }
 }

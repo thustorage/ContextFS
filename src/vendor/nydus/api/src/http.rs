@@ -129,6 +129,10 @@ pub enum ApiRequest {
 
     /// Checkpoint the mounted AgentVfs layer (Phase 5 control verb).
     AgentVfsCheckpoint,
+    /// Serialize a runtime checkpoint's filesystem tree without publishing.
+    AgentVfsRuntimePrepare,
+    /// Publish `(tree, expected_old, manifest, vmm, version, mem_bytes, vcpus, machine)`.
+    AgentVfsRuntimePublish(String, Option<String>, String, String, String, u64, u32, String),
     /// Phase 57 block mode: the async-harvest CAPTURE half — the
     /// freeze-point sparse copy of the paused upper, nothing else (the
     /// CAPTURED watermark; `/block/land` completes it).

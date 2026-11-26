@@ -2025,3 +2025,83 @@ fn custom_label_and_tool_call_are_rejected_together() {
     );
     assert!(error.contains("cannot be combined"), "message: {error}");
 }
+
+#[test]
+fn merge_report_and_rename_conflicts_cross_the_authority_wire() {
+    let (tmp, authority) = open_authority();
+    let base_root = tmp.path().join("base");
+    host(&authority, "base", "base", &base_root);
+    write_file(&base_root, "old", "payload");
+    let base = provenanced_commit(&authority, "base");
+    let base = base["commit"].as_str().unwrap().to_string();
+    let ours_root = tmp.path().join("ours");
+    let theirs_root = tmp.path().join("theirs");
+    ok(
+        &authority,
+        json!({
+            "op": "workspace-create",
+            "workspace": "ours",
+            "branch": "agents/ours",
+            "from": base.clone(),
+            "root": ours_root.to_string_lossy(),
+        }),
+    );
+    ok(
+        &authority,
+        json!({
+            "op": "workspace-create",
+            "workspace": "theirs",
+            "branch": "agents/theirs",
+            "from": base,
+            "root": theirs_root.to_string_lossy(),
+        }),
+    );
+    std::fs::rename(ours_root.join("old"), ours_root.join("na")).unwrap();
+    std::fs::rename(theirs_root.join("old"), theirs_root.join("nb")).unwrap();
+    provenanced_commit(&authority, "ours");
+    provenanced_commit(&authority, "theirs");
+
+    let plan = ok(
+        &authority,
+        json!({"op": "merge-plan", "workspace": "ours", "source": "agents/theirs"}),
+    );
+    assert_eq!(plan["conflicts"].as_array().unwrap().len(), 2);
+    assert!(plan["options_digest"].is_string());
+    let first_rename = &plan["conflicts"][0]["rename"];
+    let old_path: Vec<u8> = serde_json::from_value(first_rename["old_path"].clone()).unwrap();
+    assert_eq!(old_path, b"/old");
+    let report = ok(
+        &authority,
+        json!({"op": "merge-report", "plan": plan["id"]}),
+    );
+    assert_eq!(report["engine"], "RenameAware");
+    assert_eq!(report["renames"].as_array().unwrap().len(), 2);
+
+    let na = ok(
+        &authority,
+        json!({
+            "op": "merge-resolve",
+            "plan": plan["id"],
+            "path": "/na",
+            "resolution": "ours",
+        }),
+    );
+    assert_eq!(na["conflicts"][0]["resolution"], "ours");
+    ok(
+        &authority,
+        json!({
+            "op": "merge-resolve",
+            "plan": plan["id"],
+            "path": "/nb",
+            "resolution": "delete",
+        }),
+    );
+    ok(
+        &authority,
+        json!({"op": "merge-commit", "plan": plan["id"]}),
+    );
+    ok(&authority, json!({"op": "refresh", "workspace": "ours"}));
+    assert!(ours_root.join("na").exists());
+    assert!(!ours_root.join("nb").exists());
+    assert!(!ours_root.join("old").exists());
+}

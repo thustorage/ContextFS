@@ -349,6 +349,52 @@ class RepoClient:
             self.require_capability("edit-ops-v1")
         return self.call("commit", workspace=workspace, **params)
 
+    def workspace_prepare(
+        self,
+        workspace: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        tool_call: Optional[str] = None,
+        label: Optional[str] = None,
+        edit_ops: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Durably prepare one commit without advancing the branch ref."""
+        self.require_capability("workspace-session-v1")
+        params = dict(
+            agent=agent,
+            task=task,
+            turn=turn,
+            tool_call=tool_call,
+            label=label,
+            edit_ops=edit_ops,
+        )
+        if turn is not None or tool_call is not None:
+            self.require_capability("commit-metadata-v2")
+        if edit_ops:
+            self.require_capability("edit-ops-v1")
+        return self.call("workspace-prepare", workspace=workspace, **params)
+
+    def workspace_publish(self, workspace: str, intent: Optional[str] = None) -> Dict[str, Any]:
+        """CAS-publish a prepared intent, idempotently."""
+        self.require_capability("workspace-session-v1")
+        return self.call("workspace-publish", workspace=workspace, intent=intent)
+
+    def workspace_adopt(self, workspace: str, intent: Optional[str] = None) -> Dict[str, Any]:
+        """Adopt a published intent into the workspace surface, idempotently."""
+        self.require_capability("workspace-session-v1")
+        return self.call("workspace-adopt", workspace=workspace, intent=intent)
+
+    def workspace_abort(self, workspace: str, intent: str) -> Dict[str, Any]:
+        """Abort an unpublished durable intent."""
+        self.require_capability("workspace-session-v1")
+        return self.call("workspace-abort", workspace=workspace, intent=intent)
+
+    def workspace_recover(self, workspace: str) -> Dict[str, Any]:
+        """Settle an interrupted prepare/publish/adopt sequence."""
+        self.require_capability("workspace-session-v1")
+        return self.call("workspace-recover", workspace=workspace)
+
     def log(self, workspace: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """Recent commits of the workspace branch (unwrapped
         ``result.commits``): ``{"id", "commit"}`` entries."""
@@ -372,6 +418,7 @@ class RepoClient:
         min_run_bytes: Optional[int] = None,
         scheduling_policy: Optional[str] = None,
         timeout: Optional[float] = None,
+        bundle: bool = False,
     ) -> Dict[str, Any]:
         """Fetch a remote branch into a remote-tracking ref.
 
@@ -381,6 +428,8 @@ class RepoClient:
         expected-old CAS and never moves a workspace branch implicitly.
         """
         self.require_capability("artifact-fetch-v1")
+        if bundle:
+            self.require_capability("runtime-bundle-v1")
         return self.call(
             "fetch-remote",
             timeout=300.0 if timeout is None else timeout,
@@ -391,6 +440,7 @@ class RepoClient:
             proxy=proxy,
             min_run_bytes=min_run_bytes,
             scheduling_policy=scheduling_policy,
+            bundle=True if bundle else None,
         )
 
     def clone(
@@ -415,6 +465,7 @@ class RepoClient:
         operation_id: str,
         expected_old: Optional[str] = None,
         timeout: Optional[float] = None,
+        bundle: bool = False,
     ) -> Dict[str, Any]:
         """Upload one exact commit and CAS-publish it on the remote branch.
 
@@ -424,6 +475,8 @@ class RepoClient:
         commit is idempotent. Requires ``remote-push-v1``.
         """
         self.require_capability("remote-push-v1")
+        if bundle:
+            self.require_capability("runtime-bundle-v1")
         return self.call(
             "push",
             timeout=300.0 if timeout is None else timeout,
@@ -432,6 +485,7 @@ class RepoClient:
             target_ref=target_ref,
             expected_old=expected_old,
             operation_id=operation_id,
+            bundle=True if bundle else None,
         )
 
     def pull(
@@ -450,6 +504,7 @@ class RepoClient:
         tool_call: Optional[str] = None,
         label: Optional[str] = None,
         timeout: Optional[float] = None,
+        bundle: bool = False,
     ) -> Dict[str, Any]:
         """Fetch then run the existing merge-plan/commit lifecycle.
 
@@ -459,6 +514,8 @@ class RepoClient:
         their materialized contents may be discarded and rebuilt.
         """
         self.require_capability("artifact-fetch-v1")
+        if bundle:
+            self.require_capability("runtime-bundle-v1")
         if turn is not None or tool_call is not None:
             self.require_capability("commit-metadata-v2")
         return self.call(
@@ -477,6 +534,7 @@ class RepoClient:
             turn=turn,
             tool_call=tool_call,
             label=label,
+            bundle=True if bundle else None,
         )
 
     # ------------------------------------------------------------------
@@ -587,6 +645,11 @@ class RepoClient:
     def merge_status(self, plan: str) -> Dict[str, Any]:
         """Fetch one durable merge plan, including conflicts and resolutions."""
         return self.call("merge-status", plan=plan)
+
+    def merge_report(self, plan: str) -> Dict[str, Any]:
+        """Return the deterministic layer/policy/plugin decision report."""
+        self.require_capability("merge-report-v1")
+        return self.call("merge-report", plan=plan)
 
     def merge_replan(self, plan: str) -> Dict[str, Any]:
         """Rebuild a stale plan against the current target head.

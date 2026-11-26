@@ -311,6 +311,12 @@ pub struct AgentVfsStatus {
     /// Hex commit target for the mounted branch; absent for a legacy tree ref.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Exact runtime snapshot paired with the head commit, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_snapshot_ref: Option<String>,
+    /// VMM compatibility evidence required to reuse that snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_compat: Option<crate::commit::RuntimeCompat>,
     /// Every ref as `(name, hex tree root)`, resolved through commit objects.
     pub refs: Vec<(String, String)>,
     /// Every ref that names a commit, as `(name, hex commit id)`.
@@ -1427,6 +1433,16 @@ pub struct CommitOutcome {
 }
 
 #[derive(Clone, Debug)]
+pub struct PreparedRuntimeCheckpoint {
+    pub branch: String,
+    pub tree: Hash,
+    pub expected_old: Option<Hash>,
+    pub objects: usize,
+    pub ingest: IngestStats,
+    pub harvest: Option<crate::upper_harvest::HarvestStats>,
+}
+
+#[derive(Clone, Debug)]
 pub struct MergeBackOutcome {
     pub branch: String,
     pub root: Hash,
@@ -1434,6 +1450,27 @@ pub struct MergeBackOutcome {
     pub remote_ref: String,
     pub transfer: crate::transfer::TransferStats,
     pub already_applied: bool,
+    pub runtime: RuntimeMergeBack,
+}
+
+#[derive(Clone, Debug)]
+pub enum RuntimeMergeBack {
+    None,
+    Reused {
+        manifest: Hash,
+        compat: crate::commit::RuntimeCompat,
+    },
+    RecaptureRequired {
+        reason: String,
+    },
+}
+
+struct MergeBackBundle(PathBuf);
+
+impl Drop for MergeBackBundle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 type PublishedCommit = crate::repository::CommitPublication;
@@ -2162,6 +2199,91 @@ impl CheckpointHandle {
         self.commit_locked(&control.branch)
     }
 
+    /// Serialize the filesystem half of a runtime checkpoint without moving
+    /// the branch ref. The caller captures and lands memory against the
+    /// returned tree, then calls `publish_runtime_checkpoint`.
+    pub fn prepare_runtime_checkpoint(&self) -> io::Result<PreparedRuntimeCheckpoint> {
+        let control = self.control.lock().expect("control mutex poisoned");
+        if let Some(b) = &self.block {
+            if b.has_pending_capture() {
+                self.land_locked(&control.branch)?;
+            }
+        }
+        let harvest = match &self.block {
+            Some(b) => Some(b.harvest_checkpoint(
+                &self.wt,
+                &self.store,
+                &self.table,
+                &self.ingest_ctx,
+            )?),
+            None => None,
+        };
+        let ingest = ingest_dirty_dax_scratches(
+            &self.wt,
+            &self.store,
+            &self.table,
+            &self.dax_scratch,
+            &self.ingest_ctx,
+            &self.dax_maps,
+            self.fc_api_sock.as_deref(),
+        )?;
+        let mut written = Vec::new();
+        let tree = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
+            .map_err(map_cas)?;
+        let expected_old = self.store.read_ref(&control.branch).map_err(map_cas)?;
+        Ok(PreparedRuntimeCheckpoint {
+            branch: control.branch.clone(),
+            tree,
+            expected_old,
+            objects: written.len(),
+            ingest,
+            harvest,
+        })
+    }
+
+    /// Publish a previously serialized tree with its exact landed manifest.
+    /// The repository verifies the full memory closure and the fs_root
+    /// pairing, fsyncs memory, then performs the expected-old CAS.
+    pub fn publish_runtime_checkpoint(
+        &self,
+        prepared: &PreparedRuntimeCheckpoint,
+        manifest: Hash,
+        compat: &crate::commit::RuntimeCompat,
+        provenance: &crate::repository::CommitProvenance,
+    ) -> io::Result<CommitOutcome> {
+        {
+            let control = self.control.lock().expect("control mutex poisoned");
+            if control.branch != prepared.branch {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "agentvfs: runtime checkpoint prepared on '{}' but mounted branch is '{}'",
+                        prepared.branch, control.branch
+                    ),
+                ));
+            }
+        }
+        let published = crate::repository::Repository::from_arc(self.store.clone())
+            .publish_runtime_checkpoint(
+                &prepared.branch,
+                prepared.tree,
+                prepared.expected_old,
+                manifest,
+                compat,
+                provenance,
+            )?;
+        if let Some(b) = &self.block {
+            b.finish_checkpoint(&published.root)?;
+        }
+        Ok(CommitOutcome {
+            root: published.root,
+            commit: published.commit,
+            objects: prepared.objects,
+            ingest: prepared.ingest,
+            harvest: prepared.harvest,
+        })
+    }
+
     /// The commit/land shared tail (the sync path and the async land reach
     /// it from the same inputs, so the roots are byte-identical by
     /// construction). `finish == false` skips the block-arm triple naming
@@ -2252,13 +2374,354 @@ impl CheckpointHandle {
             .branch
             .clone()
     }
+
+    // -- WorkspaceSession support (sandbox fs arm; see SandboxSession) ----
+
+    /// The sandbox-arm prepare: under the control mutex, follow the
+    /// existing checkpoint discipline (force-land a pending block capture,
+    /// ingest dirty DAX scratches), serialize the working tree, and durably
+    /// record the publication intent BEFORE any CAS. The intent's base is
+    /// the ref read here, so publish later CASes from exactly this head.
+    pub fn prepare_publication(
+        &self,
+        session_id: &str,
+        provenance: &crate::repository::CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<crate::session_state::PublishIntent> {
+        let control = self.control.lock().expect("control mutex poisoned");
+        if let Some(b) = &self.block {
+            if b.has_pending_capture() {
+                self.land_locked(&control.branch)?;
+            }
+        }
+        ingest_dirty_dax_scratches(
+            &self.wt,
+            &self.store,
+            &self.table,
+            &self.dax_scratch,
+            &self.ingest_ctx,
+            &self.dax_maps,
+            self.fc_api_sock.as_deref(),
+        )?;
+        let mut written = Vec::new();
+        let tree = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
+            .map_err(map_cas)?;
+        let expected = self
+            .store
+            .read_ref(&control.branch)
+            .map_err(map_cas)?;
+        crate::workspace_session::prepare_intent(
+            &self.store,
+            crate::workspace_session::PrepareInputs {
+                session_id,
+                branch: &control.branch,
+                operation_id: format!(
+                    "{session_id}:{}:{}",
+                    control.branch,
+                    hash_to_hex(&tree)
+                ),
+                base: expected,
+                tree,
+                provenance,
+                edit_ops,
+            },
+        )
+    }
+
+    /// The sandbox-arm publish: the expected-old CAS under the control
+    /// mutex, nothing else. The mounted view is never rebuilt here.
+    pub fn publish_prepared(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<crate::workspace_session::PublishOutcome> {
+        let _control = self.control.lock().expect("control mutex poisoned");
+        crate::workspace_session::publish_intent_core(&self.store, intent)
+    }
+
+    /// The sandbox-arm adopt. The clean fs arm does NOT rebuild the view it
+    /// just published — the view already serializes to exactly the prepared
+    /// tree, so adoption is content verification plus record cleanup. A
+    /// view at the interrupted-restart shape (nothing beyond {base,
+    /// prepared tree} per path — e.g. the daemon restarted and remounted
+    /// from the base before adopting) IS rebuilt from the published head:
+    /// the rebuild provably restores exactly the prepared content. A view
+    /// with newer guest writes is NEVER rebuilt (that would discard writes
+    /// that exist nowhere else) and is reported NeedsRecovery; the owner
+    /// re-prepares (the next round checkpoints the newer content) or
+    /// aborts.
+    pub fn adopt_prepared(
+        &self,
+        outcome: &crate::workspace_session::PublishOutcome,
+    ) -> io::Result<crate::workspace_session::AdoptOutcome> {
+        use crate::workspace_session::{settle_superseded_published_intents, AdoptOutcome};
+        let (intent, commit) = crate::workspace_session::require_published(outcome)?;
+        let control = self.control.lock().expect("control mutex poisoned");
+        if self.store.read_ref(&control.branch).map_err(map_cas)? != Some(commit) {
+            return Ok(AdoptOutcome::AlreadyAdopted { head: commit });
+        }
+        let mut written = Vec::new();
+        let view_root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
+            .map_err(map_cas)?;
+        let mut lossless = view_root == intent.tree;
+        if !lossless {
+            let view = crate::tree_delta::try_overlay_map(&self.wt)?;
+            lossless = crate::workspace_session::view_rebuild_is_lossless(
+                &self.store,
+                intent.base,
+                intent.tree,
+                &view,
+            )?;
+        }
+        if !lossless {
+            return Ok(AdoptOutcome::NeedsRecovery {
+                reason: format!(
+                    "agentvfs: mounted view moved past the prepared tree of intent {}; \
+                     the newer guest writes are preserved in the view — prepare again \
+                     to checkpoint them, or abort the intent",
+                    hash_to_hex(&intent.id)
+                ),
+            });
+        }
+        if view_root != intent.tree {
+            // Interrupted mount: rebuild the view to the published content
+            // (proven lossless above).
+            rebuild_working_tree(&intent.tree, &self.store, &self.wt).map_err(map_cas)?;
+        }
+        let deleted = match self.store.read_publish_intent(&intent.id) {
+            Ok(_) => self
+                .store
+                .delete_publish_intent(&intent.id)
+                .map_err(map_cas)?,
+            Err(error) if crate::workspace_session::intent_record_missing(&error) => false,
+            Err(error) => return Err(map_cas(error)),
+        };
+        settle_superseded_published_intents(
+            &self.store,
+            &intent.session_id,
+            &intent.branch,
+            &intent.id,
+        )?;
+        if deleted {
+            Ok(AdoptOutcome::Adopted { head: commit })
+        } else {
+            Ok(AdoptOutcome::AlreadyAdopted { head: commit })
+        }
+    }
+
+    /// Drift check for recover: the view must serialize to the prepared
+    /// tree, or hold nothing beyond {base, prepared tree} (the lossless
+    /// interrupted-restart shape). Control-mutex hold, no publication.
+    pub fn prepared_content_matches(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<bool> {
+        let _control = self.control.lock().expect("control mutex poisoned");
+        let mut written = Vec::new();
+        let view_root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
+            .map_err(map_cas)?;
+        if view_root == intent.tree {
+            return Ok(true);
+        }
+        let view = crate::tree_delta::try_overlay_map(&self.wt)?;
+        crate::workspace_session::view_rebuild_is_lossless(
+            &self.store,
+            intent.base,
+            intent.tree,
+            &view,
+        )
+    }
+
+    /// Abort one durable intent (unpublished only — recover settles
+    /// published ones). Any session on this store may settle a dangling
+    /// foreign intent this way.
+    pub fn abort_publication(&self, intent_id: &Hash) -> io::Result<bool> {
+        let _control = self.control.lock().expect("control mutex poisoned");
+        let intent = match self.store.read_publish_intent(intent_id) {
+            Ok(intent) => intent,
+            Err(error) if crate::workspace_session::intent_record_missing(&error) => {
+                return Ok(false)
+            }
+            Err(error) => return Err(map_cas(error)),
+        };
+        if intent.published {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "agentvfs: intent {} is already published; recover() settles it",
+                    hash_to_hex(intent_id)
+                ),
+            ));
+        }
+        self.store.delete_publish_intent(intent_id).map_err(map_cas)
+    }
+
+    /// Whether this handle carries a block-mode arm (capture/land).
+    pub fn has_block_arm(&self) -> bool {
+        self.block.is_some()
+    }
+}
+
+/// [`crate::workspace_session::WorkspaceSession`] over a mounted
+/// [`AgentVfs`] (the sandbox arm — fs arm here, block-capable when the
+/// mount carries a block arm). Runs entirely without a VMM: the session
+/// verbs drive the same control mutex and capture/land discipline the
+/// in-guest daemon uses, so tests exercise them by constructing the mount
+/// directly.
+///
+/// Publication discipline: `prepare` follows the checkpoint pipeline
+/// (force-land pending captures, ingest dirty scratches, serialize) and
+/// records the intent; `publish` is the expected-old CAS; `adopt` on the
+/// clean fs arm does NOT rebuild the view it just published — a view that
+/// moved past the prepared tree is reported NeedsRecovery instead, because
+/// rebuilding it would discard guest writes that exist nowhere else.
+pub struct SandboxSession {
+    fs: Arc<AgentVfs>,
+    handle: CheckpointHandle,
+    session_id: String,
+}
+
+impl SandboxSession {
+    pub fn new(fs: Arc<AgentVfs>, session_id: impl Into<String>) -> Self {
+        let handle = fs.checkpoint_handle();
+        Self {
+            fs,
+            handle,
+            session_id: session_id.into(),
+        }
+    }
+
+    /// The mounted view this session publishes through.
+    pub fn mount(&self) -> &AgentVfs {
+        &self.fs
+    }
+
+    /// The checkpoint handle the session verbs run through.
+    pub fn handle(&self) -> &CheckpointHandle {
+        &self.handle
+    }
+}
+
+impl crate::workspace_session::WorkspaceSession for SandboxSession {
+    fn identity(&self) -> crate::workspace_session::SessionIdentity {
+        crate::workspace_session::SessionIdentity {
+            session_id: self.session_id.clone(),
+            branch: self.handle.branch(),
+            deployment: crate::workspace_session::SessionDeployment::SandboxMount,
+        }
+    }
+
+    fn capabilities(&self) -> crate::workspace_session::WorkspaceSessionCapabilities {
+        crate::workspace_session::WorkspaceSessionCapabilities {
+            directory_harvest: false,
+            mounted_view: true,
+            block_capture: self.handle.has_block_arm(),
+            runtime_snapshot: true,
+            dirty_scope: crate::workspace_session::DirtyScope::OverlayOnly,
+        }
+    }
+
+    /// Overlay-only by contract: guest surface writes are invisible until a
+    /// flush/checkpoint boundary, so `surface_dirty` is honestly `None`
+    /// rather than a guess, and the mount is never "stale" (it publishes
+    /// its view through the CAS; last-writer-wins is the checkpoint
+    /// machine's own semantics).
+    fn status(&self) -> io::Result<crate::workspace_session::SessionStatus> {
+        use crate::workspace_session::{
+            session_intents, DirtyScope, SessionDeployment, SessionIdentity, SessionStatus,
+            WorkspaceSessionCapabilities,
+        };
+        let store = &self.handle.store;
+        let branch = self.handle.branch();
+        let head = store.read_ref(&branch).map_err(map_cas)?;
+        Ok(SessionStatus {
+            identity: SessionIdentity {
+                session_id: self.session_id.clone(),
+                branch: branch.clone(),
+                deployment: SessionDeployment::SandboxMount,
+            },
+            head,
+            overlay_dirty: self.fs.overlay_dirty(),
+            surface_dirty: None,
+            stale: false,
+            active_intents: session_intents(store, &self.session_id, &branch)?,
+            capabilities: WorkspaceSessionCapabilities {
+                directory_harvest: false,
+                mounted_view: true,
+                block_capture: self.handle.has_block_arm(),
+                runtime_snapshot: true,
+                dirty_scope: DirtyScope::OverlayOnly,
+            },
+        })
+    }
+
+    fn live_diff(&self) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        self.fs.live_diff()
+    }
+
+    fn committed_diff(
+        &self,
+        from: &Hash,
+        to: &Hash,
+    ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
+        self.fs.committed_diff(from, to)
+    }
+
+    /// Flush staged guest writes into the working-tree view (the quiesce
+    /// half of the checkpoint boundary; ingestion happens in prepare).
+    fn sync_surface(&self) -> io::Result<()> {
+        self.fs.flush_all_dirty().map(|_| ())
+    }
+
+    fn prepare_with_edit_ops(
+        &self,
+        provenance: &crate::repository::CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<crate::session_state::PublishIntent> {
+        self.handle
+            .prepare_publication(&self.session_id, provenance, edit_ops)
+    }
+
+    fn publish(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<crate::workspace_session::PublishOutcome> {
+        self.handle.publish_prepared(intent)
+    }
+
+    fn adopt(
+        &self,
+        outcome: &crate::workspace_session::PublishOutcome,
+    ) -> io::Result<crate::workspace_session::AdoptOutcome> {
+        self.handle.adopt_prepared(outcome)
+    }
+
+    fn recover(&self) -> io::Result<crate::workspace_session::RecoveryReport> {
+        crate::workspace_session::session_recover(self, &self.handle.store)
+    }
+
+    fn refresh_view(&self) -> io::Result<()> {
+        // The mount is its own publication authority: it never sits behind
+        // the ref, so there is nothing to resolve. An external ref move is
+        // simply overwritten by the next checkpoint CAS (last-writer-wins).
+        Ok(())
+    }
+
+    fn abort(&self, intent_id: &Hash) -> io::Result<bool> {
+        self.handle.abort_publication(intent_id)
+    }
+
+    fn prepared_content_current(
+        &self,
+        intent: &crate::session_state::PublishIntent,
+    ) -> io::Result<bool> {
+        self.handle.prepared_content_matches(intent)
+    }
 }
 
 /// The auto-checkpoint thread handle (checkpoint_interval_secs > 0 only).
 /// Stopped — idempotently — by `destroy()` and by Drop. Also the 17-F2
 /// flusher's handle shape (same stop/join pair).
-struct CheckpointThread {
-    stop: Arc<AtomicBool>,
+struct CheckpointThread {    stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3959,6 +4422,20 @@ impl AgentVfs {
         }
     }
 
+    /// The store this mount owns (its single writer). Workspace-session
+    /// verbs and intent listing share it.
+    pub fn store_arc(&self) -> Arc<ObjectStore> {
+        self.store.clone()
+    }
+
+    /// Whether the working-tree view carries an uncommitted delta (the
+    /// sandbox's overlay-dirty signal; guest surface writes that have not
+    /// been flushed/ingested are NOT visible here — that is what a
+    /// checkpoint boundary is for).
+    pub fn overlay_dirty(&self) -> bool {
+        self.wt.has_pending_delta()
+    }
+
     /// Phase 25: the block-mode ensure-image verb (adapter, generation
     /// boundaries). Synchronously build-or-reuse the base image for `root`;
     /// `fresh_upper` also mints a new upper image. InvalidInput on the fs
@@ -5031,6 +5508,60 @@ impl AgentVfs {
             .map_err(map_cas)
     }
 
+    fn runtime_merge_back_state(
+        store: &ObjectStore,
+        expected_old: &Hash,
+        source_commit: &Hash,
+    ) -> io::Result<RuntimeMergeBack> {
+        let target = store.read_commit(source_commit).map_err(map_cas)?;
+        let Some(manifest) = target.runtime_snapshot_ref else {
+            return Ok(RuntimeMergeBack::None);
+        };
+        let old = store.read_commit(expected_old).map_err(map_cas)?;
+        let layers = crate::memsnap::open_memory_layers(store)
+            .map_err(map_cas)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agentvfs: runtime reuse requires a pack-layout memory half",
+                )
+            })?;
+        let reader = crate::memsnap::LayeredMemoryReader::new(
+            layers
+                .iter()
+                .map(|store| store as &dyn crate::memsnap::MemoryRecordReader)
+                .collect(),
+        )
+        .map_err(map_cas)?;
+        crate::memsnap::verify_memory_closure(&reader, &[manifest]).map_err(map_cas)?;
+        let manifest_body = crate::memsnap::load_manifest_from_reader(&reader, &manifest)
+            .map_err(map_cas)?;
+        let decision = crate::commit::runtime_reuse(crate::commit::RuntimeReuseInputs {
+            base_tree: target.tree,
+            candidate_tree: target.tree,
+            manifest_fs_root: manifest_body.fs_root,
+            base_compat: target.runtime_compat.as_ref(),
+            candidate_compat: old.runtime_compat.as_ref(),
+            allow_legacy_unsafe: false,
+        });
+        match decision {
+            crate::commit::RuntimeReuseDecision::Reuse => {
+                let compat = target.runtime_compat.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "agentvfs: reusable runtime snapshot lacks compatibility evidence",
+                    )
+                })?;
+                Ok(RuntimeMergeBack::Reused { manifest, compat })
+            }
+            crate::commit::RuntimeReuseDecision::Recapture(block) => {
+                Ok(RuntimeMergeBack::RecaptureRequired {
+                    reason: format!("{block:?}"),
+                })
+            }
+        }
+    }
+
     /// Open a source pack and its parents (oldest first) read-only, then
     /// merge back the exact commit without taking the source writer lock.
     pub fn merge_back_from_store(
@@ -5114,14 +5645,66 @@ impl AgentVfs {
                 ));
             }
         };
-        let fetched = crate::transfer::fetch_commit(
-            source,
-            source_commit,
-            &self.store,
-            remote_ref,
-            remote_expected,
-        )
-        .map_err(map_cas)?;
+        let bundle_required = crate::transfer::commit_closure_has_runtime(source, source_commit)
+            .map_err(map_cas)?;
+        let (remote_ref, transfer) = if bundle_required {
+            let layers = crate::memsnap::open_memory_layers(source)
+                .map_err(map_cas)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "agentvfs: runtime transfer requires a pack-layout memory half",
+                    )
+                })?;
+            let reader = crate::memsnap::LayeredMemoryReader::new(
+                layers
+                    .iter()
+                    .map(|store| store as &dyn crate::memsnap::MemoryRecordReader)
+                    .collect(),
+            )
+            .map_err(map_cas)?;
+            let path = self.store.root().join(format!(
+                ".merge-back-{}-{}.avpb",
+                std::process::id(),
+                source_commit
+            ));
+            let _ = std::fs::remove_file(&path);
+            let _temporary = MergeBackBundle(path.clone());
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            crate::transfer::export_commit_bundle(source, &reader, source_commit, &mut file)
+                .map_err(map_cas)?;
+            file.sync_all()?;
+            drop(file);
+            let transport = crate::transfer::FileArtifactSource::open(&path).map_err(map_cas)?;
+            let mut destination_mem =
+                crate::pack_store::MemStore::open(self.store.root()).map_err(map_cas)?;
+            let outcome = crate::transfer::fetch_commit_bundle(
+                &self.store,
+                &mut destination_mem,
+                &transport,
+                "",
+                source_commit,
+                remote_ref,
+                remote_expected,
+                1,
+            )
+            .map_err(map_cas)?;
+            (outcome.transfer.remote_ref, outcome.transfer.stats)
+        } else {
+            let fetched = crate::transfer::fetch_commit(
+                source,
+                source_commit,
+                &self.store,
+                remote_ref,
+                remote_expected,
+            )
+            .map_err(map_cas)?;
+            (fetched.remote_ref, fetched.stats)
+        };
+        let runtime = Self::runtime_merge_back_state(&self.store, expected_old, source_commit)?;
         let root = self.store.tree_root_for_ref(source_commit).map_err(map_cas)?;
         self.rollback_with_delta_impl(
             source_commit,
@@ -5133,9 +5716,10 @@ impl AgentVfs {
             branch,
             root,
             commit: *source_commit,
-            remote_ref: fetched.remote_ref,
-            transfer: fetched.stats,
+            remote_ref,
+            transfer,
             already_applied,
+            runtime,
         })
     }
 
@@ -5320,10 +5904,24 @@ impl AgentVfs {
             .as_ref()
             .and_then(|b| b.last_landed())
             .map_or((None, None), |(s, r)| (Some(s), Some(r)));
+        let (runtime_snapshot_ref, runtime_compat) = match head_target {
+            Some(target)
+                if self.store.object_tag(&target).map_err(map_cas)?.as_slice() == COMMIT_TAG =>
+            {
+                let commit = self.store.read_commit(&target).map_err(map_cas)?;
+                (
+                    commit.runtime_snapshot_ref.map(|hash| hash_to_hex(&hash)),
+                    commit.runtime_compat,
+                )
+            }
+            _ => (None, None),
+        };
         Ok(AgentVfsStatus {
             branch: control.branch.clone(),
             head,
             commit,
+            runtime_snapshot_ref,
+            runtime_compat,
             refs,
             commit_refs,
             live_nodes: self.table.len(),

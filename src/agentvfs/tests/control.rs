@@ -2192,3 +2192,216 @@ fn merge_back_pushes_invalidation_and_waits_for_apply_ack() {
     );
     assert_eq!(sink.waits.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+#[test]
+fn runtime_prepare_publish_and_recapture_use_exact_commit_pairing() {
+    use agentvfs::commit::RuntimeCompat;
+    use agentvfs::memsnap::{
+        encode_manifest, load_manifest, BlockManifest, Manifest, CHUNK_TAG, MANIFEST_VERSION_FC,
+        MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    };
+    use agentvfs::pack_store::MemStore;
+    use agentvfs::repository::CommitProvenance;
+
+    fn land_snapshot(store: &Path, tree: Hash, fill: u8) -> Hash {
+        let mut mem = MemStore::open(store).unwrap();
+        let mut zero = PAGE_SIZE.to_le_bytes().to_vec();
+        zero.extend_from_slice(&[0u8; PAGE_SIZE as usize]);
+        mem.write_record(CHUNK_TAG, &zero).unwrap();
+        let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+        body.extend_from_slice(&[fill; PAGE_SIZE as usize]);
+        let page = mem.write_record(CHUNK_TAG, &body).unwrap();
+        let tail = mem
+            .write_record(MTAIL_TAG, &4u64.to_le_bytes().into_iter().chain(*b"tail").collect::<Vec<_>>())
+            .unwrap();
+        let manifest = Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 1,
+            instance_id: 2,
+            version_id: 3,
+            blocks: vec![BlockManifest {
+                name: b"fc-mem".to_vec(),
+                used_length: PAGE_SIZE,
+                page_hashes: vec![page],
+            }],
+            tail_hash: tail,
+            branch: "main".into(),
+            fs_root: tree,
+        };
+        let body = encode_manifest(&manifest).unwrap();
+        let mman = agentvfs::object_hash(MMAN_TAG, &body);
+        mem.note_mem_anchor(&tree, &mman).unwrap();
+        mem.write_record(MMAN_TAG, &body).unwrap();
+        mem.commit().unwrap();
+        mman
+    }
+
+    let (tmp, fs) = mount("main");
+    write_file(&fs, "/runtime.txt", b"one").unwrap();
+    let before = fs.checkpoint_handle().commit().unwrap().commit;
+    write_file(&fs, "/runtime.txt", b"two").unwrap();
+    let prepared = fs.checkpoint_handle().prepare_runtime_checkpoint().unwrap();
+    assert_eq!(fs.status().unwrap().commit, Some(hash_to_hex(&before)));
+    let mman = land_snapshot(&tmp.path().join("store"), prepared.tree, 7);
+    let compat = RuntimeCompat::new("firecracker", "1.8.0", 4096, 1, "test");
+    let published = fs
+        .checkpoint_handle()
+        .publish_runtime_checkpoint(&prepared, mman, &compat, &CommitProvenance::default())
+        .unwrap();
+    let commit = fs.object_store().read_commit(&published.commit).unwrap();
+    assert_eq!(commit.runtime_snapshot_ref, Some(mman));
+    assert_eq!(commit.runtime_compat, Some(compat.clone()));
+    assert_eq!(commit.parents, vec![before]);
+    let status = fs.status().unwrap();
+    assert_eq!(status.runtime_snapshot_ref, Some(hash_to_hex(&mman)));
+    assert_eq!(status.runtime_compat, Some(compat.clone()));
+    assert_eq!(load_manifest(&MemStore::open(&tmp.path().join("store")).unwrap(), &mman)
+        .unwrap()
+        .fs_root, prepared.tree);
+
+    let prepared_again = fs.checkpoint_handle().prepare_runtime_checkpoint().unwrap();
+    assert_eq!(prepared_again.tree, prepared.tree);
+    let mman2 = land_snapshot(&tmp.path().join("store"), prepared_again.tree, 8);
+    let recaptured = fs
+        .checkpoint_handle()
+        .publish_runtime_checkpoint(&prepared_again, mman2, &compat, &CommitProvenance::default())
+        .unwrap();
+    assert_ne!(recaptured.commit, published.commit);
+    assert_eq!(recaptured.root, published.root);
+    assert_eq!(fs.object_store().read_commit(&recaptured.commit).unwrap().parents, vec![published.commit]);
+    let pending: Vec<_> = fs.object_store().drain_pending().into_iter().collect();
+    fs.object_store().fsync_pending(&pending).unwrap();
+    fs.gc_store(true).unwrap();
+    let mem = MemStore::open(&tmp.path().join("store")).unwrap();
+    assert_eq!(load_manifest(&mem, &mman2).unwrap().fs_root, recaptured.root);
+
+    let prepared_mismatch = fs.checkpoint_handle().prepare_runtime_checkpoint().unwrap();
+    fs.branch_create("other", Some(&recaptured.commit)).unwrap();
+    fs.branch_select("other").unwrap();
+    let error = fs
+        .checkpoint_handle()
+        .publish_runtime_checkpoint(&prepared_mismatch, mman2, &compat, &CommitProvenance::default())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+}
+
+fn land_merge_back_snapshot(store: &agentvfs::ObjectStore, tree: Hash, fill: u8) -> Hash {
+    use agentvfs::memsnap::{
+        encode_manifest, BlockManifest, Manifest, CHUNK_TAG, MANIFEST_VERSION_FC, MMAN_TAG,
+        MTAIL_TAG, PAGE_SIZE,
+    };
+    use agentvfs::pack_store::MemStore;
+
+    let mut mem = MemStore::open(store.root()).unwrap();
+    let mut zero = PAGE_SIZE.to_le_bytes().to_vec();
+    zero.extend_from_slice(&[0u8; PAGE_SIZE as usize]);
+    mem.write_record(CHUNK_TAG, &zero).unwrap();
+    let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+    body.extend_from_slice(&[fill; PAGE_SIZE as usize]);
+    let page = mem.write_record(CHUNK_TAG, &body).unwrap();
+    let tail = mem
+        .write_record(MTAIL_TAG, &4u64.to_le_bytes().into_iter().chain(*b"tail").collect::<Vec<_>>())
+        .unwrap();
+    let manifest = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 1,
+        instance_id: 2,
+        version_id: 3,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: PAGE_SIZE,
+            page_hashes: vec![page],
+        }],
+        tail_hash: tail,
+        branch: "main".into(),
+        fs_root: tree,
+    };
+    let body = encode_manifest(&manifest).unwrap();
+    let mman = agentvfs::object_hash(MMAN_TAG, &body);
+    mem.note_mem_anchor(&tree, &mman).unwrap();
+    mem.write_record(MMAN_TAG, &body).unwrap();
+    mem.commit().unwrap();
+    mman
+}
+
+#[test]
+fn merge_back_reuses_an_exact_compatible_runtime_snapshot() {
+    use agentvfs::commit::RuntimeCompat;
+    use agentvfs::vfs::RuntimeMergeBack;
+
+    let fixture = merge_back_fixture();
+    let compat = RuntimeCompat::new("firecracker", "1.8.0", 4096, 1, "test");
+    let mut old = fixture.source.object_store().read_commit(&fixture.cg).unwrap();
+    old.runtime_compat = Some(compat.clone());
+    let expected = fixture.source.object_store().write_commit(&old).unwrap();
+    let mut target = fixture.source.object_store().read_commit(&fixture.merged).unwrap();
+    let mman = land_merge_back_snapshot(fixture.source.object_store(), target.tree, 9);
+    target.parents = target
+        .parents
+        .into_iter()
+        .map(|parent| if parent == fixture.cg { expected } else { parent })
+        .collect();
+    target.runtime_snapshot_ref = Some(mman);
+    target.runtime_compat = Some(compat.clone());
+    let linked = fixture.source.object_store().write_commit(&target).unwrap();
+    fixture
+        .child
+        .object_store()
+        .compare_and_swap_ref("main", Some(fixture.cg), &expected)
+        .unwrap();
+
+    let outcome = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &linked,
+            "remotes/integration/main",
+            &expected,
+        )
+        .unwrap();
+    match outcome.runtime {
+        RuntimeMergeBack::Reused { manifest, compat: actual } => {
+            assert_eq!(manifest, mman);
+            assert_eq!(actual, compat);
+        }
+        other => panic!("expected exact runtime reuse, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.child.object_store().read_commit(&linked).unwrap().runtime_snapshot_ref,
+        Some(mman)
+    );
+    assert!(std::fs::read_dir(fixture.child_tmp.path().join("store"))
+        .unwrap()
+        .all(|entry| entry.unwrap().path().extension().is_none_or(|ext| ext != "avpb")));
+}
+
+#[test]
+fn merge_back_requires_recapture_when_runtime_compat_is_missing() {
+    use agentvfs::commit::RuntimeCompat;
+    use agentvfs::vfs::RuntimeMergeBack;
+
+    let fixture = merge_back_fixture();
+    let compat = RuntimeCompat::new("firecracker", "1.8.0", 4096, 1, "test");
+    let mut target = fixture.source.object_store().read_commit(&fixture.merged).unwrap();
+    let mman = land_merge_back_snapshot(fixture.source.object_store(), target.tree, 10);
+    target.runtime_snapshot_ref = Some(mman);
+    target.runtime_compat = Some(compat);
+    let linked = fixture.source.object_store().write_commit(&target).unwrap();
+    let outcome = fixture
+        .child
+        .merge_back(
+            fixture.source.object_store(),
+            &linked,
+            "remotes/integration/main",
+            &fixture.cg,
+        )
+        .unwrap();
+    match outcome.runtime {
+        RuntimeMergeBack::RecaptureRequired { reason } => {
+            assert!(reason.contains("CompatMissing"), "{reason}");
+        }
+        other => panic!("expected recapture requirement, got {other:?}"),
+    }
+}

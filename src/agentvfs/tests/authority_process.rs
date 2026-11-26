@@ -1760,3 +1760,266 @@ fn p142_remote_clone_push_pull_and_recovery() {
     destination.shutdown();
     source.shutdown();
 }
+
+#[test]
+fn workspace_session_prepare_publish_adopt_and_recover_end_to_end() {
+    let mut authority = Authority::launch("workspace-session");
+    let root = authority.dir.join("host");
+    authority.workspace_create("main", "main", None, Some(&root));
+    write_host_file(&root, "/f.txt", "one");
+
+    let first = authority.ok(&[
+        "workspace-prepare",
+        "--workspace",
+        "main",
+        "--agent",
+        "session-agent",
+        "--turn",
+        "1",
+    ]);
+    let first_id = first["id"].as_str().unwrap();
+    let first_commit = first["prepared_commit"].as_str().unwrap().to_string();
+    let repeated = authority.ok(&[
+        "workspace-prepare",
+        "--workspace",
+        "main",
+        "--agent",
+        "session-agent",
+        "--turn",
+        "1",
+    ]);
+    assert_eq!(repeated["id"], first_id);
+    assert_eq!(repeated["prepared_commit"], first_commit);
+    assert_eq!(authority.head_of("main"), None);
+
+    let published = authority.ok(&["workspace-publish", "--workspace", "main"]);
+    assert_eq!(published["status"], "published");
+    assert_eq!(published["commit"], first_commit);
+    let adopted = authority.ok(&["workspace-adopt", "--workspace", "main"]);
+    assert_eq!(adopted["adopt"]["status"], "adopted");
+    assert_eq!(authority.head_of("main"), Some(first_commit.clone()));
+    assert_eq!(read_host_file(&root, "/f.txt"), "one");
+
+    write_host_file(&root, "/f.txt", "two");
+    let second = authority.ok(&["workspace-prepare", "--workspace", "main"]);
+    let second_commit = second["prepared_commit"].as_str().unwrap().to_string();
+    authority.ok(&["workspace-publish", "--workspace", "main"]);
+    authority.kill9("crash after session CAS before adopt");
+    authority.restart_same_store("session");
+    authority.ok(&[
+        "workspace-attach",
+        "--workspace",
+        "main",
+        "--root",
+        root.to_str().unwrap(),
+        "--allow-stale",
+    ]);
+    let recovered = authority.ok(&["workspace-recover", "--workspace", "main"]);
+    assert_eq!(recovered["settled"][0]["status"], "completed");
+    assert_eq!(recovered["settled"][0]["head"], second_commit);
+    assert_eq!(authority.head_of("main"), Some(second_commit.clone()));
+    assert_eq!(read_host_file(&root, "/f.txt"), "two");
+
+    let third = authority.ok(&["workspace-prepare", "--workspace", "main"]);
+    assert!(authority.ok(&[
+        "workspace-abort",
+        "--workspace",
+        "main",
+        "--intent",
+        third["id"].as_str().unwrap(),
+    ])["aborted"]
+        .as_bool()
+        .unwrap());
+    assert_eq!(authority.head_of("main"), Some(second_commit));
+    authority.checkpoint();
+    authority.gc().expect("session records settled before GC");
+    authority.shutdown();
+}
+
+#[test]
+fn runtime_bundle_fetch_pull_push_and_gc_preserve_exact_pairing() {
+    use agentvfs::commit::{Commit, RuntimeCompat};
+    use agentvfs::hash::{hash_to_hex, object_hash};
+    use agentvfs::memsnap::{
+        encode_manifest, load_manifest, verify_memory_closure, BlockManifest, Manifest, CHUNK_TAG,
+        MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    };
+    use agentvfs::pack_store::MemStore;
+    use agentvfs::tree_serialize::serialize_working_tree_v2;
+    use agentvfs::working_tree::{Entry, EntryKind, WorkingTree};
+    use agentvfs::ObjectStore;
+
+    let dir = unique_dir("runtime-bundle-source");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store_root = dir.join("store");
+    let store = ObjectStore::new_pack(&store_root);
+    store.init_layout().unwrap();
+    let wt = WorkingTree::new();
+    let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let base_blob = store.write_blob(b"base").unwrap();
+    wt.upsert(
+        b"/base.txt",
+        Entry {
+            kind: EntryKind::Blob,
+            hash: base_blob,
+            mode: 0o100644,
+            uid,
+            gid,
+            attrs: None,
+        },
+    );
+    let base_tree = serialize_working_tree_v2(&wt, &store, &mut Vec::new(), None).unwrap();
+    let base = store.write_commit(&Commit::new(base_tree, Vec::new(), 1)).unwrap();
+    wt.upsert(
+        b"/runtime.txt",
+        Entry {
+            kind: EntryKind::Blob,
+            hash: store.write_blob(b"runtime").unwrap(),
+            mode: 0o100644,
+            uid,
+            gid,
+            attrs: None,
+        },
+    );
+    let runtime_tree = serialize_working_tree_v2(&wt, &store, &mut Vec::new(), None).unwrap();
+
+    let mut mem = MemStore::open(&store_root).unwrap();
+    let mut zero_body = PAGE_SIZE.to_le_bytes().to_vec();
+    zero_body.extend_from_slice(&[0u8; PAGE_SIZE as usize]);
+    mem.write_record(CHUNK_TAG, &zero_body).unwrap();
+    let mut page_body = PAGE_SIZE.to_le_bytes().to_vec();
+    page_body.extend_from_slice(&[7u8; PAGE_SIZE as usize]);
+    let page = mem.write_record(CHUNK_TAG, &page_body).unwrap();
+    let tail = mem
+        .write_record(MTAIL_TAG, &4u64.to_le_bytes().into_iter().chain(*b"tail").collect::<Vec<_>>())
+        .unwrap();
+    let manifest = Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 1,
+        instance_id: 2,
+        version_id: 3,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: PAGE_SIZE,
+            page_hashes: vec![page],
+        }],
+        tail_hash: tail,
+        branch: "main".into(),
+        fs_root: runtime_tree,
+    };
+    let manifest_body = encode_manifest(&manifest).unwrap();
+    let mman = object_hash(MMAN_TAG, &manifest_body);
+    mem.note_mem_anchor(&runtime_tree, &mman).unwrap();
+    mem.write_record(MMAN_TAG, &manifest_body).unwrap();
+    mem.commit().unwrap();
+
+    let mut runtime_commit = Commit::new(runtime_tree, vec![base], 2);
+    runtime_commit.runtime_snapshot_ref = Some(mman);
+    runtime_commit.runtime_compat = Some(RuntimeCompat::new(
+        "firecracker",
+        "1.8.0",
+        4096,
+        1,
+        "test-machine",
+    ));
+    let runtime_head = store.write_commit(&runtime_commit).unwrap();
+    store.write_ref("main", &runtime_head).unwrap();
+    let base_hex = hash_to_hex(&base);
+    let runtime_hex = hash_to_hex(&runtime_head);
+    drop(mem);
+    drop(store);
+
+    let listen = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut source = Authority::spawn_at_with_remote(
+        &dir,
+        &dir.join("repo.sock"),
+        &store_root,
+        Some(listen),
+    );
+    source.owns_dir = true;
+    let mut destination = Authority::launch("runtime-bundle-destination");
+    let probe = std::process::Command::new("curl")
+        .args(["-sS", "--noproxy", "*", "-H"])
+        .arg(format!("X-AgentVFS-Token: {REMOTE_TOKEN}"))
+        .arg(format!("{}/v1/artifacts/{runtime_hex}", source.remote_url()))
+        .output()
+        .unwrap();
+    let probe_body: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(probe_body["ok"], false);
+    assert_eq!(probe_body["error"]["kind"], "invalid_input");
+    let _refused = destination.err(&[
+        "fetch-remote",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+    ]);
+
+    let fetched = destination.ok(&[
+        "fetch-remote",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--bundle",
+    ]);
+    assert_eq!(fetched["commit"], runtime_hex);
+    assert_eq!(fetched["runtime_refs"][0], hash_to_hex(&mman));
+    let shown = destination.ok(&["show", "--target", &runtime_hex]);
+    assert_eq!(shown["commit"]["commit"]["runtime_snapshot_ref"], hash_to_hex(&mman));
+    assert_eq!(shown["commit"]["commit"]["runtime_compat"]["vmm"], "firecracker");
+
+    let host_root = destination.dir.join("host");
+    destination.workspace_create("main", "main", Some(&base_hex), Some(&host_root));
+    write_host_file(&host_root, "/local.txt", "local");
+    let local = destination.commit("main", "agent-local", "runtime-merge");
+    let pulled = destination.ok(&[
+        "pull",
+        "--workspace",
+        "main",
+        "--url",
+        source.remote_url(),
+        "--source-ref",
+        "main",
+        "--bundle",
+    ]);
+    assert_eq!(pulled["merged"], true);
+    let merged = pulled["merge"]["commit"].as_str().unwrap().to_string();
+    assert_eq!(parents_of(&destination, &merged), vec![local, runtime_hex.clone()]);
+    let merged_show = destination.ok(&["show", "--target", &merged]);
+    assert!(merged_show["commit"]["commit"]["runtime_snapshot_ref"].is_null());
+
+    let mut third = Authority::launch_remote("runtime-bundle-third");
+    let pushed = destination.ok(&[
+        "push",
+        "--url",
+        third.remote_url(),
+        "--source-ref",
+        "main",
+        "--target-ref",
+        "main",
+        "--operation-id",
+        "runtime-bundle-push",
+        "--bundle",
+    ]);
+    assert_eq!(pushed["commit"], merged);
+    let third_show = third.ok(&["show", "--target", &runtime_hex]);
+    assert_eq!(third_show["commit"]["commit"]["runtime_snapshot_ref"], hash_to_hex(&mman));
+
+    destination.shutdown();
+    third.shutdown();
+    source.shutdown();
+    let reopened = ObjectStore::new_pack(&third.store);
+    reopened.init_layout().unwrap();
+    let reopened_mem = MemStore::open(&third.store).unwrap();
+    reopened.gc(true).unwrap();
+    assert_eq!(hash_to_hex(&reopened.read_ref("main").unwrap().unwrap()), merged);
+    let resolved = load_manifest(&reopened_mem, &mman).unwrap();
+    assert_eq!(resolved.fs_root, runtime_tree);
+    assert_eq!(resolved.blocks[0].page_hashes, vec![page]);
+    verify_memory_closure(&reopened_mem, &[mman]).unwrap();
+}

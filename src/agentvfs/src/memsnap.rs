@@ -1025,13 +1025,106 @@ pub(crate) fn resolve_manifest(
     Ok(m)
 }
 
+/// Read-only access to a memory-record store or one layer of a layered store.
+pub trait MemoryRecordReader {
+    fn read_memory_record(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>>;
+    fn read_memory_record_raw(&self, hash: &Hash) -> Result<Vec<u8>>;
+    fn contains_memory_record(&self, hash: &Hash) -> bool;
+}
+
+impl MemoryRecordReader for MemStore {
+    fn read_memory_record(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
+        MemStore::read_record(self, tag, hash)
+    }
+
+    fn read_memory_record_raw(&self, hash: &Hash) -> Result<Vec<u8>> {
+        MemStore::read_record_raw(self, hash)
+    }
+
+    fn contains_memory_record(&self, hash: &Hash) -> bool {
+        self.contains(hash)
+    }
+}
+
+/// A nearest-first stack of memory stores. Missing records fall through to
+/// parent layers; corruption and I/O errors never do.
+pub struct LayeredMemoryReader<'a> {
+    layers: Vec<&'a dyn MemoryRecordReader>,
+}
+
+impl<'a> LayeredMemoryReader<'a> {
+    pub fn new(layers: Vec<&'a dyn MemoryRecordReader>) -> Result<Self> {
+        if layers.is_empty() {
+            return Err(CasError::InvalidInput(
+                "layered memory reader requires at least one layer".into(),
+            ));
+        }
+        Ok(Self { layers })
+    }
+}
+
+/// Open a store's memory half and every FS parent layer, nearest-first.
+/// Directory-layout stores have no memory half and return `None`.
+pub fn open_memory_layers(store: &crate::object_store::ObjectStore) -> Result<Option<Vec<MemStore>>> {
+    if !store.root().join(crate::pack_store::DATA_PACK_FILE).exists() {
+        return Ok(None);
+    }
+    let mut roots = vec![store.root().to_path_buf()];
+    let mut cursor = store.transfer_parent();
+    while let Some(parent) = cursor {
+        roots.push(parent.root().to_path_buf());
+        cursor = parent.transfer_parent();
+    }
+    let mut layers = Vec::with_capacity(roots.len());
+    for root in &roots {
+        layers.push(MemStore::open(root)?);
+    }
+    Ok(Some(layers))
+}
+
+impl MemoryRecordReader for LayeredMemoryReader<'_> {
+    fn read_memory_record(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
+        for layer in &self.layers {
+            match layer.read_memory_record(tag, hash) {
+                Ok(body) => return Ok(body),
+                Err(CasError::Missing(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CasError::Missing(format!(
+            "mem record missing: {}",
+            crate::hash::hash_to_hex(hash)
+        )))
+    }
+
+    fn read_memory_record_raw(&self, hash: &Hash) -> Result<Vec<u8>> {
+        for layer in &self.layers {
+            match layer.read_memory_record_raw(hash) {
+                Ok(raw) => return Ok(raw),
+                Err(CasError::Missing(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CasError::Missing(format!(
+            "mem record missing: {}",
+            crate::hash::hash_to_hex(hash)
+        )))
+    }
+
+    fn contains_memory_record(&self, hash: &Hash) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.contains_memory_record(hash))
+    }
+}
+
 /// Load a manifest by hash, resolving a v4 sparse chain to the dense form.
-/// v1–v3 decode directly; v4 resolves through the parent chain with the
-/// fail-closed discipline of `resolve_manifest`. The result is read-only
-/// material for consumers — it is never re-encoded or written back.
-pub fn load_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
+pub fn load_manifest_from_reader(
+    store: &dyn MemoryRecordReader,
+    manifest: &Hash,
+) -> Result<Manifest> {
     let mut read = |h: &Hash| -> Result<Vec<u8>> {
-        store.read_record(MMAN_TAG, h).map_err(|e| match e {
+        store.read_memory_record(MMAN_TAG, h).map_err(|e| match e {
             CasError::Missing(_) => CasError::Missing(format!(
                 "manifest: parent manifest missing: {}",
                 crate::hash::hash_to_hex(h)
@@ -1040,6 +1133,14 @@ pub fn load_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
         })
     };
     resolve_manifest(&mut read, manifest)
+}
+
+/// Load a manifest by hash, resolving a v4 sparse chain to the dense form.
+/// v1–v3 decode directly; v4 resolves through the parent chain with the
+/// fail-closed discipline of `resolve_manifest`. The result is read-only
+/// material for consumers — it is never re-encoded or written back.
+pub fn load_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
+    load_manifest_from_reader(store, manifest)
 }
 
 /// The mem-GC liveness walk for one anchor manifest: the anchor mman, its
@@ -1112,6 +1213,126 @@ pub fn manifest_gc_live(
         }
         return Ok(live);
     }
+}
+
+/// One memory-closure record: its identity hash, its record tag
+/// (`mman`/`mtail`/`chunk`) and its plaintext body. The bundle export
+/// carries exactly these — identity-preserving, so a destination that
+/// adopts them reproduces the source hashes byte for byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemClosureRecord {
+    pub hash: Hash,
+    pub tag: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// Whether `tag` names a memory-closure record (the only tags a runtime
+/// snapshot closure may contain — thint records are post-restore hints and
+/// never ride the closure).
+pub fn is_mem_closure_tag(tag: &[u8]) -> bool {
+    tag == MMAN_TAG || tag == MTAIL_TAG || tag == CHUNK_TAG
+}
+
+/// A stored record's plaintext (tag, body), whatever encoding the store
+/// keeps on the wire: a compressed-store c-record decodes exactly like the
+/// fetch paths' `adopt` (identity is the plaintext hash either way).
+fn closure_record_from_raw(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (tag, body) = crate::pack_store::parse_mem_record(raw)?;
+    match crate::compress::plain_tag(&tag) {
+        Some(plain) => Ok((plain.to_vec(), crate::compress::decode(&body)?)),
+        None => Ok((tag, body)),
+    }
+}
+
+/// Collect one snapshot's complete memory closure as identity-preserving
+/// records: the anchor mman, its mtail, its page chunks, and — through a
+/// v4 sparse parent chain — every ancestor layer's mman/mtail/chunks as
+/// well, plus the zero chunk every zero slot names. Records are deduped
+/// and ordered by hash, so the result is a deterministic function of the
+/// closure's content. Every record is read from the store, framed and
+/// checksum-verified (`parse_mem_record`), tag-checked against the closure
+/// whitelist, and re-hashed against its identity — a corrupted or
+/// mis-tagged source record is a loud error, never an exported one. The
+/// walk is `manifest_gc_live`'s, so the same fail-closed chain discipline
+/// applies (missing parent, cycle, broken depth, over-deep chain).
+pub fn memory_closure_records(
+    store: &dyn MemoryRecordReader,
+    anchor: &Hash,
+) -> Result<Vec<MemClosureRecord>> {
+    let mut live = manifest_gc_live(
+        &mut |h: &Hash| store.read_memory_record(MMAN_TAG, h),
+        anchor,
+    )?;
+    // The zero chunk is the caller's pre-inserted live entry: every zero
+    // slot in every manifest names it.
+    live.push(zero_chunk_hash());
+    let mut hashes = live;
+    hashes.sort_unstable();
+    hashes.dedup();
+    let mut out = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        let raw = store.read_memory_record_raw(&hash)?;
+        let (tag, body) = closure_record_from_raw(&raw)?;
+        if !is_mem_closure_tag(&tag) {
+            return Err(corrupt(format!(
+                "memory closure: record {} carries tag '{}' outside the closure whitelist",
+                crate::hash::hash_to_hex(&hash),
+                String::from_utf8_lossy(&tag)
+            )));
+        }
+        let identity = object_hash(&tag, &body);
+        if identity != hash {
+            return Err(corrupt(format!(
+                "memory closure: record {} re-hashes to {identity}",
+                crate::hash::hash_to_hex(&hash)
+            )));
+        }
+        out.push(MemClosureRecord {
+            hash,
+            tag,
+            body,
+        });
+    }
+    Ok(out)
+}
+
+/// Verify that `store` holds the complete memory closure for every anchor
+/// in `refs`: each anchor's chain resolves fail-closed (missing parent,
+/// cycle, broken depth, over-deep chain, non-FC root under a walked chain),
+/// every closure record — mman/mtail/chunk, plus the zero chunk — is
+/// present, tag-correct, checksum-clean and re-hashes to its identity.
+/// Returns the number of distinct records verified. A runtime snapshot
+/// whose memory is incomplete is a loud error: callers must never publish
+/// a commit naming it.
+pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> Result<usize> {
+    let mut all: std::collections::BTreeSet<Hash> = std::collections::BTreeSet::new();
+    for anchor in refs {
+        let live = manifest_gc_live(
+            &mut |h: &Hash| store.read_memory_record(MMAN_TAG, h),
+            anchor,
+        )?;
+        all.extend(live);
+    }
+    all.insert(zero_chunk_hash());
+    for hash in &all {
+        let raw = store.read_memory_record_raw(hash)?;
+        let (tag, body) = closure_record_from_raw(&raw)?;
+        if !is_mem_closure_tag(&tag) {
+            return Err(corrupt(format!(
+                "memory closure: record {} carries tag '{}' outside the closure whitelist",
+                crate::hash::hash_to_hex(hash),
+                String::from_utf8_lossy(&tag)
+            )));
+        }
+        let identity = object_hash(&tag, &body);
+        if identity != *hash {
+            return Err(corrupt(format!(
+                "memory closure: record {} re-hashes to {identity}",
+                crate::hash::hash_to_hex(hash)
+            )));
+        }
+    }
+    Ok(all.len())
 }
 
 /// The sparse capture's run builder: fold `(present, walked)` — the walk's

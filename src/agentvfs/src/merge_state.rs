@@ -2,6 +2,25 @@
 //! `merges/<id>` pointer makes the active plan discoverable by restart and GC.
 //! Updating a resolution appends a new body and atomically replaces only the
 //! pointer. Commit/abort removes the pointer, making old bodies collectable.
+//!
+//! # Decision-report extras (P-rename task, compatibility contract)
+//!
+//! The upgrade work (rename mappings, JSON pointer conflict details, plugin
+//! provenance) rides a SEPARATE sidecar file `merges/<id>.extras` — never a
+//! field on [`MergePlan`] or [`MergeConflict`], so the bincode layout of
+//! both is frozen and plans written by older builds stay readable (a body
+//! without extras reads the same; `read_merge_plan_extras` yields `None`).
+//! The sidecar is a plain file next to the pointer, deliberately NOT a CAS
+//! object: pack compaction never scans or reclaims `merges/`, so active
+//! extras survive GC as long as the plan does, and `delete_merge_plan`
+//! removes pointer and sidecar together. Extra records only reference
+//! hashes reachable from the pinned plan inputs (base/ours/theirs commits,
+//! resolved trees); report hashes are identity provenance and stay valid
+//! across GC for exactly those objects.
+//!
+//! Extras body format: `avmrgx01` magic + canonical JSON (a versioned
+//! wrapper) — deterministic bytes for a deterministic report, readable
+//! without bincode schema coupling.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -279,6 +298,12 @@ pub fn merge_plan_id(plan: &MergePlan) -> Result<Hash> {
     Ok(object_hash(MERGE_PLAN_TAG, &body))
 }
 
+pub fn merge_plan_id_with_options(plan: &MergePlan, options_digest: &Hash) -> Result<Hash> {
+    let mut body = bincode::serialize(plan).map_err(|e| CasError::InvalidInput(e.to_string()))?;
+    body.extend_from_slice(&options_digest.0);
+    Ok(object_hash(MERGE_PLAN_TAG, &body))
+}
+
 fn pointer_path(root: &Path, id: &Hash) -> PathBuf {
     root.join(MERGES_DIR).join(hash_to_hex(id))
 }
@@ -345,14 +370,22 @@ impl ObjectStore {
 
     pub fn delete_merge_plan(&self, id: &Hash) -> Result<bool> {
         let target = pointer_path(self.root(), id);
-        match std::fs::remove_file(&target) {
-            Ok(()) => {
-                std::fs::File::open(self.root().join(MERGES_DIR))?.sync_all()?;
-                Ok(true)
+        let removed = match std::fs::remove_file(&target) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        // Retire the pointer first: a crash can leave an orphan extras file,
+        // but never an active plan that has silently lost its metadata.
+        if let Err(e) = std::fs::remove_file(extras_path(self.root(), id)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
         }
+        if removed {
+            std::fs::File::open(self.root().join(MERGES_DIR))?.sync_all()?;
+        }
+        Ok(removed)
     }
 
     pub fn list_merge_plans(&self) -> Result<Vec<StoredMergePlan>> {
@@ -379,5 +412,153 @@ impl ObjectStore {
             plans.push(self.read_merge_plan(&id)?);
         }
         Ok(plans)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decision-report extras sidecar (P-rename compatibility contract)
+// ---------------------------------------------------------------------------
+
+/// The only supported [`MergePlanExtras`] wire version.
+pub const MERGE_EXTRAS_VERSION: u32 = 1;
+const MERGE_EXTRAS_MAGIC: &[u8; 8] = b"avmrgx01";
+
+fn extras_path(root: &Path, id: &Hash) -> PathBuf {
+    root.join(MERGES_DIR).join(format!("{}.extras", hash_to_hex(id)))
+}
+
+/// Versioned extras wrapper for one active merge plan. `plan_id` must
+/// match the plan the sidecar sits beside (checked on read, fail-closed).
+/// The embedded [`MergeReport`](crate::merge::MergeReport) carries rename
+/// identity and candidates, JSON pointer conflict details, plugin identity
+/// and input/output hashes — everything a resolution pass or replan needs
+/// after a restart, without re-running detection or plugins.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MergePlanExtras {
+    pub version: u32,
+    pub plan_id: Hash,
+    pub report: crate::merge::MergeReport,
+    #[serde(default)]
+    pub options: Option<crate::merge::MergeOptions>,
+}
+
+impl MergePlanExtras {
+    pub fn new(plan_id: Hash, report: crate::merge::MergeReport) -> Self {
+        MergePlanExtras {
+            version: MERGE_EXTRAS_VERSION,
+            plan_id,
+            report,
+            options: None,
+        }
+    }
+
+    pub fn with_options(
+        plan_id: Hash,
+        report: crate::merge::MergeReport,
+        options: crate::merge::MergeOptions,
+    ) -> Self {
+        MergePlanExtras {
+            version: MERGE_EXTRAS_VERSION,
+            plan_id,
+            report,
+            options: Some(options),
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        if self.version != MERGE_EXTRAS_VERSION {
+            return Err(CasError::InvalidInput(format!(
+                "merge extras version {} unsupported (expected {MERGE_EXTRAS_VERSION})",
+                self.version
+            )));
+        }
+        let mut bytes = MERGE_EXTRAS_MAGIC.to_vec();
+        bytes.extend_from_slice(
+            &serde_json::ser::to_vec(self)
+                .map_err(|e| CasError::InvalidInput(e.to_string()))?,
+        );
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let body = bytes
+            .get(MERGE_EXTRAS_MAGIC.len()..)
+            .ok_or_else(|| CasError::Corrupt("merge extras shorter than its magic".into()))?;
+        if &bytes[..MERGE_EXTRAS_MAGIC.len()] != MERGE_EXTRAS_MAGIC {
+            return Err(CasError::Corrupt("merge extras magic mismatch".into()));
+        }
+        let extras: MergePlanExtras = serde_json::de::from_slice(body)
+            .map_err(|e| CasError::Corrupt(format!("merge extras: {e}")))?;
+        if extras.version != MERGE_EXTRAS_VERSION {
+            return Err(CasError::Corrupt(format!(
+                "merge extras version {} unsupported",
+                extras.version
+            )));
+        }
+        Ok(extras)
+    }
+}
+
+impl ObjectStore {
+    /// Persist the decision-report extras for `id` as the sidecar file
+    /// `merges/<id>.extras` (tmp-then-rename, fsynced). Plain file, not a
+    /// CAS object, so pack GC never reclaims it while the plan is active.
+    pub fn write_merge_plan_extras(
+        &self,
+        id: &Hash,
+        extras: &MergePlanExtras,
+    ) -> Result<()> {
+        if extras.plan_id != *id {
+            return Err(CasError::InvalidInput(format!(
+                "merge extras name plan {} but are filed under {}",
+                hash_to_hex(&extras.plan_id),
+                hash_to_hex(id)
+            )));
+        }
+        let bytes = extras.encode()?;
+        let merges = self.root().join(MERGES_DIR);
+        std::fs::create_dir_all(&merges)?;
+        let target = extras_path(self.root(), id);
+        let tmp = merges.join(format!(
+            ".{}.extras.tmp.{}",
+            hash_to_hex(id),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        std::fs::rename(&tmp, &target)?;
+        std::fs::File::open(&merges)?.sync_all()?;
+        Ok(())
+    }
+
+    /// `Ok(None)` when the sidecar is absent (an old plan written before
+    /// extras existed reads the same as ever). A plan whose active pointer
+    /// is gone also reads `None`: commit/abort retires its extras too.
+    /// Corrupt or foreign-versioned bodies fail closed.
+    pub fn read_merge_plan_extras(&self, id: &Hash) -> Result<Option<MergePlanExtras>> {
+        match read_pointer(self.root(), id) {
+            Ok(_) => {}
+            Err(CasError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        }
+        let bytes = match std::fs::read(extras_path(self.root(), id)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let extras = MergePlanExtras::decode(&bytes)?;
+        if extras.plan_id != *id {
+            return Err(CasError::Corrupt(format!(
+                "merge extras file {} holds a report for plan {}",
+                hash_to_hex(id),
+                hash_to_hex(&extras.plan_id)
+            )));
+        }
+        Ok(Some(extras))
     }
 }

@@ -338,3 +338,28 @@ so operation metadata changes no outcome in this corpus. Django-16667 also shows
 why fallback matters: its exact operation oracle conflicts, but the operation
 arm still succeeds through final-state merging and matches the final-state
 oracle. No multi-commit folding is evaluated or required by these results.
+
+
+## Layered real-workload merge, resolution, and rebase (Gate45)
+
+`layered_workload_eval.py` reuses the real Django-14404 A/B full-write versions
+with the corrected shared-base topology. It verifies an agent-selected
+two-parent text merge, a single-parent rebase onto the recorded B commit, and
+binary regeneration by compiling the recorded Python source with deterministic
+`py_compile` settings. Fresh content, ancestry, old-head retention, GC, authority
+SIGKILL recovery, and fresh materialization are checked. The evaluation uses the
+recorded effects without repeating the full trajectory replay and makes no
+natural multi-agent or live-model claim.
+
+The frozen clean corpus has no JSON path with either two distinct full-write
+versions or an independent Pi edit alternative chain. The JSON scenario remains
+`supported=false` rather than being replaced with synthetic evidence. Binary
+`.pyc` files are regenerated from real source, not semantically merged.
+
+```bash
+bash scripts/gate45-layered-workload.sh
+```
+
+Formal evidence is under `out/gate45-layered-workload-final/`. Gate45 passes 3/3
+with real text merge/rebase, deterministic binary regeneration, and the
+unsupported JSON result retained.

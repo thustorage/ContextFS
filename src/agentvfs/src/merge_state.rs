@@ -495,6 +495,12 @@ impl MergePlanExtras {
                 extras.version
             )));
         }
+        if extras.report.version != crate::merge::MERGE_REPORT_VERSION {
+            return Err(CasError::Corrupt(format!(
+                "merge report version {} unsupported",
+                extras.report.version
+            )));
+        }
         Ok(extras)
     }
 }

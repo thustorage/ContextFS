@@ -51,7 +51,9 @@ use crate::binary_format::{validate_format, FormatRegistry, ZipValidationLimits}
 use crate::error::{CasError, Result};
 use crate::hash::{hash_to_hex, object_hash, Hash};
 
-/// Wire protocol version; responses from other versions fail closed.
+/// Wire protocol version. A response may declare it explicitly; an explicit
+/// foreign or non-numeric version fails closed. Version-less responses are
+/// accepted only as the legacy v1 shape.
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 /// Per-side edit count cap for semantic plugins.
 pub const MAX_PLUGIN_EDITS: usize = 10_000;
@@ -558,6 +560,15 @@ fn execute_plugin_in(
         .map_err(|error| format!("plugin {}: response: {error}", config.name))?;
     let response: serde_json::Value = serde_json::from_slice(&response_bytes)
         .map_err(|error| format!("plugin {}: response JSON: {error}", config.name))?;
+    if let Some(version) = response.get("protocol") {
+        if version.as_u64() != Some(u64::from(PLUGIN_PROTOCOL_VERSION)) {
+            return Err(format!(
+                "plugin {}: unsupported response protocol {}",
+                config.name,
+                version
+            ));
+        }
+    }
 
     // A plugin that declines (ok:false) owes no output artifact; hand the
     // response back so verification surfaces the plugin's own reason.
@@ -1218,6 +1229,30 @@ mod tests {
         let error = execute_plugin(&config, "semantic", None, &[("base", b"x")], false)
             .expect_err("must time out");
         assert!(error.contains("timed out"));
+    }
+
+    #[test]
+    fn response_protocol_is_checked_without_breaking_legacy_v1() {
+        for body in [
+            "{\"ok\":false,\"reason\":\"legacy\"}",
+            "{\"protocol\":1,\"ok\":false,\"reason\":\"current\"}",
+        ] {
+            let script = format!("printf '%s' '{body}' > \"$3\"");
+            let config = shell_config("versioned", &script, 2000);
+            let (response, _) = execute_plugin(&config, "semantic", None, &[("base", b"x")], false)
+                .expect("legacy and explicit v1 responses remain readable");
+            assert_eq!(response["ok"], false);
+        }
+        for body in [
+            "{\"protocol\":2,\"ok\":false}",
+            "{\"protocol\":\"1\",\"ok\":false}",
+        ] {
+            let script = format!("printf '%s' '{body}' > \"$3\"");
+            let config = shell_config("future", &script, 2000);
+            let error = execute_plugin(&config, "semantic", None, &[("base", b"x")], false)
+                .expect_err("foreign response protocol must fail closed");
+            assert!(error.contains("unsupported response protocol"), "{error}");
+        }
     }
 
     #[test]

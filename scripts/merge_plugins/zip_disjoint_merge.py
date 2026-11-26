@@ -128,6 +128,7 @@ def main():
     with open(options["response"], "w", encoding="utf-8") as handle:
         json.dump(
             {
+                "protocol": 1,
                 "ok": True,
                 "entries": len(merged),
                 "plugin_identity": request["identity_hash"],

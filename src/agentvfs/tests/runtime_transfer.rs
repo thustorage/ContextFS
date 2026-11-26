@@ -930,6 +930,40 @@ fn layered_source_bundle_collects_memory_from_every_layer() {
     verify_memory_closure(&reopened_mem, &[parent_mman, child_mman]).unwrap();
 }
 
+#[test]
+fn bundle_roundtrip_matrix_spans_store_format_versions() {
+    for (source_version, destination_version) in [
+        (b"2\n", b"3\n"),
+        (b"2\n", b"5\n"),
+        (b"3\n", b"2\n"),
+        (b"4\n", b"5\n"),
+        (b"5\n", b"4\n"),
+    ] {
+        let (_src_dir, source, mut src_mem) = pack_store(source_version);
+        let (_dst_dir, destination, mut dst_mem) = pack_store(destination_version);
+        let (base, head) = fs_history(&source);
+        let head_tree = source.read_commit(&head).unwrap().tree;
+        let mman = seed_dense_snapshot(&mut src_mem, head_tree, &[Some(page(1, 1)), None]).unwrap();
+        let linked = runtime_commit(&source, head_tree, vec![base], mman);
+        let mut bundle = Vec::new();
+        export_commit_bundle(&source, &src_mem, &linked, &mut bundle).unwrap();
+        fetch_commit_bundle(
+            &destination,
+            &mut dst_mem,
+            &MemSource::new(bundle),
+            "",
+            &linked,
+            "remotes/protocol/main",
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(destination.read_ref("remotes/protocol/main").unwrap(), Some(linked));
+        assert_eq!(load_manifest(&dst_mem, &mman).unwrap().fs_root, head_tree);
+        verify_memory_closure(&dst_mem, &[mman]).unwrap();
+    }
+}
+
 // -- RuntimeReusePolicy derived from real stores --------------------------------
 
 #[test]

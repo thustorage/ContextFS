@@ -116,7 +116,7 @@ def main():
         except (SyntaxError, UnicodeDecodeError) as error:
             fail(options["response"], "merged output does not parse: {}".format(error))
         with open(options["response"], "w", encoding="utf-8") as handle:
-            json.dump({"ok": True}, handle)
+            json.dump({"protocol": 1, "ok": True}, handle)
         sys.exit(0)
 
     sources = {}
@@ -331,6 +331,7 @@ def main():
     with open(options["response"], "w", encoding="utf-8") as handle:
         json.dump(
             {
+                "protocol": 1,
                 "ok": True,
                 "edits": edits,
                 "plugin_identity": request["identity_hash"],

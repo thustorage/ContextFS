@@ -1762,6 +1762,33 @@ fn p142_remote_clone_push_pull_and_recovery() {
 }
 
 #[test]
+fn workspace_session_kill9_after_prepare_recovers_before_cas() {
+    let mut authority = Authority::launch("workspace-prepare-crash");
+    let root = authority.dir.join("host");
+    authority.workspace_create("main", "main", None, Some(&root));
+    write_host_file(&root, "/f.txt", "prepared-before-crash");
+    let prepared = authority.ok(&["workspace-prepare", "--workspace", "main"]);
+    let prepared_commit = prepared["prepared_commit"].as_str().unwrap().to_string();
+    assert_eq!(authority.head_of("main"), None);
+
+    authority.kill9("crash after durable prepare before CAS");
+    authority.restart_same_store("prepare-crash");
+    authority.workspace_attach_root("main", &root);
+    let recovered = authority.ok(&["workspace-recover", "--workspace", "main"]);
+    assert_eq!(recovered["settled"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["settled"][0]["status"], "completed");
+    assert_eq!(recovered["settled"][0]["head"], prepared_commit);
+    assert_eq!(authority.head_of("main"), Some(prepared_commit));
+    assert_eq!(read_host_file(&root, "/f.txt"), "prepared-before-crash");
+
+    let repeated = authority.ok(&["workspace-recover", "--workspace", "main"]);
+    assert_eq!(repeated["settled"].as_array().unwrap().len(), 0);
+    authority.checkpoint();
+    authority.gc().expect("recovered session history survives GC");
+    authority.shutdown();
+}
+
+#[test]
 fn workspace_session_prepare_publish_adopt_and_recover_end_to_end() {
     let mut authority = Authority::launch("workspace-session");
     let root = authority.dir.join("host");

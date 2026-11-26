@@ -284,6 +284,30 @@ const OPS: &[Spec] = &[
         switches: &[],
     },
     Spec {
+        op: "rebase-start",
+        values: &["workspace", "onto", "expected-head"],
+        multi: &[],
+        switches: &["allow-rewrite"],
+    },
+    Spec {
+        op: "rebase-status",
+        values: &["plan"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "rebase-continue",
+        values: &["plan"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
+        op: "rebase-abort",
+        values: &["plan"],
+        multi: &[],
+        switches: &[],
+    },
+    Spec {
         op: "reset",
         values: &["workspace", "target"],
         multi: &[],
@@ -614,6 +638,15 @@ fn build_request(spec: &Spec, map: &Parsed) -> Result<Value, String> {
         "merge-commit" => {
             require(map, spec, "plan", "plan", &mut request)?;
             insert_provenance(map, &mut request)?;
+        }
+        "rebase-start" => {
+            require(map, spec, "workspace", "workspace", &mut request)?;
+            require(map, spec, "onto", "onto", &mut request)?;
+            require(map, spec, "expected-head", "expected_head", &mut request)?;
+            optional_hex(map, "expected-head", "expected_head", &mut request)?;
+        }
+        "rebase-status" | "rebase-continue" | "rebase-abort" => {
+            require(map, spec, "plan", "plan", &mut request)?;
         }
         "reset" => {
             require(map, spec, "workspace", "workspace", &mut request)?;

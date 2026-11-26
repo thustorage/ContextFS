@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare folded and direct-only operation chains on real independent edits."""
+"""Compare operation-bearing and snapshot merges from one shared pivot."""
 from __future__ import annotations
 
 import argparse
@@ -151,6 +151,19 @@ def merge_byte_changes(base, changes):
     return apply_byte_changes(base, unique)
 
 
+def operation_changes(operations, path, side):
+    expected_path = path.removeprefix("/testbed").encode()
+    changes = []
+    for operation in operations:
+        if bytes.fromhex(operation["path_hex"]) != expected_path:
+            raise ValueError("operation path differs from the evaluated file")
+        changes.append((
+            operation["start"], operation["end"],
+            bytes.fromhex(operation["replacement_hex"]), side,
+        ))
+    return changes
+
+
 def change_analysis(base, left, right):
     changes = {
         "left": byte_changes(base, left, 0),
@@ -220,36 +233,31 @@ def write_commit(client, workspace, branch, base, root, content, step, operation
     return result["commit"]
 
 
-def publish_chain(client, info, alternative, role, base, run_dir):
-    workspace = f"{role}-chain"
-    root = run_dir / workspace
+def publish_pivot(client, info, alternative, base, run_dir):
+    root = run_dir / "shared-pivot"
     head = base
     state = alternative.base
     for step, operations in alternative.pivot_chain:
         state = apply_pi_edits(state, step)
         head = write_commit(
-            client, workspace, f"agents/{role}/chain", head, root,
+            client, "shared-pivot", "agents/shared/pivot", head, root,
             state, step, operations, info, create=(head == base),
         )
+    if state != alternative.pivot:
+        raise AssertionError("shared pivot content differs from the recorded pivot")
+    return head
+
+
+def publish_alternative(client, info, alternative, role, pivot, with_operations, run_dir):
+    arm = "operations" if with_operations else "snapshot"
     state = alternative.left if role == "left" else alternative.right
     step = alternative.left_edit if role == "left" else alternative.right_edit
     operations = alternative.left_ops if role == "left" else alternative.right_ops
-    head = write_commit(
-        client, workspace, f"agents/{role}/chain", None, root,
-        state, step, operations, info,
-    )
-    return workspace, head
-
-
-def publish_direct(client, info, alternative, role, base, run_dir):
-    state = alternative.left if role == "left" else alternative.right
-    step = alternative.left_edit if role == "left" else alternative.right_edit
-    operations = alternative.left_ops if role == "left" else alternative.right_ops
-    workspace = f"{role}-direct"
+    workspace = f"{role}-{arm}"
     root = run_dir / workspace
     head = write_commit(
-        client, workspace, f"agents/{role}/direct", base, root,
-        state, step, operations, info, create=True,
+        client, workspace, f"agents/{role}/{arm}", pivot, root,
+        state, step, operations if with_operations else [], info, create=True,
     )
     return workspace, head
 
@@ -259,53 +267,95 @@ def merge_plan_outcome(client, workspace, source):
     return plan, "ready" if plan["status"] == "ready" else "conflicted"
 
 
+def complete_merge(client, plan):
+    for conflict in plan["conflicts"]:
+        client.merge_resolve(plan["id"], path_hex=conflict["path_hex"], resolution="theirs")
+    return client.merge_commit(plan["id"])["commit"]
+
+
+def verify_merge(client, run_dir, alternative, arm, report, merge, outcome, expected, parents):
+    details = client.show(merge)["commit"]["commit"]
+    if details["parents"] != parents:
+        raise AssertionError(f"{arm} merge parents mismatch: {details['parents']}")
+    verify_root = run_dir / f"verify-{arm}"
+    client.workspace_create(f"verify-{arm}", f"verify/{arm}", from_head=merge, root=str(verify_root))
+    _, target = host_effect_path(verify_root, {"path": alternative.path})
+    actual = target.read_bytes()
+    if outcome == "ready":
+        if expected is None:
+            raise AssertionError(f"{arm} merge was ready but its independent oracle conflicted")
+        if actual != expected:
+            raise AssertionError(f"{arm} merge content differs from its independent oracle")
+        report["final_content"] = "automatic merge"
+    else:
+        if actual != alternative.right:
+            raise AssertionError(f"{arm} resolution did not select the right alternative")
+        report["final_content"] = "right alternative selected by resolver"
+    report["content_verified"] = True
+    report["ancestry_verified"] = True
+
+
 def run_evaluation(authority, client, info, alternative, run_dir):
     seed = run_dir / "base"
     seed.mkdir()
-    relative, target = host_effect_path(seed, {"path": alternative.path})
+    _, target = host_effect_path(seed, {"path": alternative.path})
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(alternative.base)
     normalize_tree_mtime(seed)
     attach_seeded_workspace(client, "base", "base", seed)
     base = client.commit(
-        "base", agent="gate42-bootstrap", task=info["instance"], turn=0, tool_call="base"
+        "base", agent="gate43-bootstrap", task=info["instance"], turn=0, tool_call="base"
     )["commit"]
-    left_ws, left_head = publish_chain(client, info, alternative, "left", base, run_dir)
-    right_ws, right_head = publish_chain(client, info, alternative, "right", base, run_dir)
-    left_direct_ws, left_direct_head = publish_direct(client, info, alternative, "left", base, run_dir)
-    right_direct_ws, right_direct_head = publish_direct(client, info, alternative, "right", base, run_dir)
-    for folded, direct in ((left_head, left_direct_head), (right_head, right_direct_head)):
-        if client.show(folded)["commit"]["commit"]["tree"] != client.show(direct)["commit"]["commit"]["tree"]:
-            raise AssertionError("folded/direct final trees differ, invalid baseline")
-    folded_plan, folded_outcome = merge_plan_outcome(client, left_ws, "agents/right/chain")
-    direct_plan, direct_outcome = merge_plan_outcome(client, left_direct_ws, "agents/right/direct")
-    folded_expected = merge_byte_changes(
-        alternative.base,
-        byte_changes(alternative.base, alternative.left, 0)
-        + byte_changes(alternative.base, alternative.right, 1),
-    )
-    direct_expected = folded_expected
+    pivot = publish_pivot(client, info, alternative, base, run_dir)
+
+    published = {}
+    attachments = []
+    for arm, with_operations in (("operations", True), ("snapshot_only", False)):
+        left_ws, left_head = publish_alternative(
+            client, info, alternative, "left", pivot, with_operations, run_dir
+        )
+        right_ws, right_head = publish_alternative(
+            client, info, alternative, "right", pivot, with_operations, run_dir
+        )
+        plan, outcome = merge_plan_outcome(client, left_ws, f"agents/right/{'operations' if with_operations else 'snapshot'}")
+        if plan["base"] != pivot:
+            raise AssertionError(f"{arm} merge base {plan['base']} is not shared pivot {pivot}")
+        if plan["ours"] != left_head or plan["theirs"] != right_head:
+            raise AssertionError(f"{arm} plan does not merge the two published final heads")
+        published[arm] = {
+            "plan": plan, "outcome": outcome, "left_head": left_head, "right_head": right_head,
+        }
+        attachments.extend(((left_ws, f"agents/left/{'operations' if with_operations else 'snapshot'}"),
+                            (right_ws, f"agents/right/{'operations' if with_operations else 'snapshot'}")))
+
+    for role in ("left", "right"):
+        operation_tree = client.show(published["operations"][f"{role}_head"])["commit"]["commit"]["tree"]
+        snapshot_tree = client.show(published["snapshot_only"][f"{role}_head"])["commit"]["commit"]["tree"]
+        if operation_tree != snapshot_tree:
+            raise AssertionError(f"{role} operation/snapshot final trees differ")
+
+    expected = {
+        "operations": merge_byte_changes(
+            alternative.pivot,
+            operation_changes(alternative.left_ops, alternative.path, 0)
+            + operation_changes(alternative.right_ops, alternative.path, 1),
+        ),
+        "snapshot_only": merge_byte_changes(
+            alternative.pivot,
+            byte_changes(alternative.pivot, alternative.left, 0)
+            + byte_changes(alternative.pivot, alternative.right, 1),
+        ),
+    }
     client.checkpoint()
     authority.kill9()
     client = authority.start()
-    client.workspace_attach(left_ws, branch="agents/left/chain")
-    client.workspace_attach(right_ws, branch="agents/right/chain")
-    client.workspace_attach(left_direct_ws, branch="agents/left/direct")
-    client.workspace_attach(right_direct_ws, branch="agents/right/direct")
-    if client.merge_status(folded_plan["id"])["status"] != folded_plan["status"]:
-        raise AssertionError("folded plan changed across authority restart")
-    if client.merge_status(direct_plan["id"])["status"] != direct_plan["status"]:
-        raise AssertionError("direct plan changed across authority restart")
-    if folded_outcome == "ready":
-        folded_merge = client.merge_commit(folded_plan["id"])["commit"]
-    else:
-        folded_merge = None
-    if direct_outcome == "ready":
-        direct_merge = client.merge_commit(direct_plan["id"])["commit"]
-    else:
-        for conflict in direct_plan["conflicts"]:
-            client.merge_resolve(direct_plan["id"], path_hex=conflict["path_hex"], resolution="theirs")
-        direct_merge = client.merge_commit(direct_plan["id"])["commit"]
+    for workspace, branch in attachments:
+        client.workspace_attach(workspace, branch=branch)
+    for arm in published.values():
+        if client.merge_status(arm["plan"]["id"])["status"] != arm["plan"]["status"]:
+            raise AssertionError("merge plan changed across authority restart")
+
+    merges = {arm: complete_merge(client, values["plan"]) for arm, values in published.items()}
     client.checkpoint()
     client.gc()
     authority.kill9()
@@ -317,6 +367,7 @@ def run_evaluation(authority, client, info, alternative, run_dir):
         "session_id": info["session_id"],
         "path": alternative.path,
         "pivot": {
+            "commit": pivot,
             "turn": alternative.pivot_chain[-1][0]["turn"],
             "tool_call": alternative.pivot_chain[-1][0]["tool_call"],
         },
@@ -328,62 +379,36 @@ def run_evaluation(authority, client, info, alternative, run_dir):
             "turn": alternative.right_edit["turn"],
             "tool_call": alternative.right_edit["tool_call"],
         },
-        "folded": {
-            "outcome": folded_outcome,
-            "merge": folded_merge,
-            "resolver_interventions": 0,
-            "conflicts": [
-                {"path": conflict["path"], "kind": conflict["kind"]}
-                for conflict in folded_plan["conflicts"]
-            ],
-        },
-        "direct_commit_only": {
-            "outcome": direct_outcome,
-            "merge": direct_merge,
-            "resolver_interventions": 0 if direct_outcome == "ready" else 1,
-            "conflicts": [
-                {"path": conflict["path"], "kind": conflict["kind"]}
-                for conflict in direct_plan["conflicts"]
-            ],
-        },
-        "folding_changes_outcome": folded_outcome == "ready" and direct_outcome != "ready",
-        "independent_oracle_ready": folded_expected is not None,
-        "independent_byte_ranges": change_analysis(
-            alternative.base, alternative.left, alternative.right
+        "shared_merge_base_verified": True,
+        "same_final_trees_verified": True,
+        "multi_commit_folding_evaluated": False,
+        "operations_changes_outcome": (
+            published["operations"]["outcome"] == "ready"
+            and published["snapshot_only"]["outcome"] != "ready"
         ),
-        "topology": "independent real alternative edits from one pivot; flattened direct-only heads share final trees but not history",
+        "independent_byte_ranges": change_analysis(
+            alternative.pivot, alternative.left, alternative.right
+        ),
+        "topology": "one shared pivot commit; operation and snapshot arms have identical merge bases and final trees",
         "natural_multi_agent_trace": False,
         "live_llm_calls": 0,
     }
-    if folded_merge is not None:
-        if folded_expected is None:
-            raise AssertionError("folded merge was ready but the independent operation oracle conflicted")
-        verify_root = run_dir / "verify-folded"
-        client.workspace_create("verify-folded", "verify/folded", from_head=folded_merge, root=str(verify_root))
-        _, target = host_effect_path(verify_root, {"path": alternative.path})
-        actual = target.read_bytes()
-        if actual != folded_expected:
-            raise AssertionError("folded merge content differs from independent operation oracle")
-        details = client.show(folded_merge)["commit"]["commit"]
-        if details["parents"] != [left_head, right_head]:
-            raise AssertionError(f"folded merge parents mismatch: {details['parents']}")
-        report["folded"]["content_verified"] = True
-        report["folded"]["ancestry_verified"] = True
-    if direct_outcome == "ready":
-        if direct_expected is None:
-            raise AssertionError("direct merge was ready but the independent operation oracle conflicted")
-        verify_root = run_dir / "verify-direct"
-        client.workspace_create("verify-direct", "verify/direct", from_head=direct_merge, root=str(verify_root))
-        _, target = host_effect_path(verify_root, {"path": alternative.path})
-        if target.read_bytes() != direct_expected:
-            raise AssertionError("direct merge content differs from independent operation oracle")
-        details = client.show(direct_merge)["commit"]["commit"]
-        if details["parents"] != [left_direct_head, right_direct_head]:
-            raise AssertionError(f"direct merge parents mismatch: {details['parents']}")
-        report["direct_commit_only"]["content_verified"] = True
-        report["direct_commit_only"]["ancestry_verified"] = True
-    if direct_merge is not None:
-        report["direct_commit_only"]["final_content"] = "right alternative selected by resolver" if direct_outcome != "ready" else "automatic merge"
+    for arm, values in published.items():
+        plan = values["plan"]
+        report[arm] = {
+            "outcome": values["outcome"],
+            "merge": merges[arm],
+            "resolver_interventions": len(plan["conflicts"]) if values["outcome"] != "ready" else 0,
+            "oracle_ready": expected[arm] is not None,
+            "conflicts": [
+                {"path": conflict["path"], "kind": conflict["kind"]}
+                for conflict in plan["conflicts"]
+            ],
+        }
+        verify_merge(
+            client, run_dir, alternative, arm, report[arm], merges[arm], values["outcome"],
+            expected["snapshot_only"], [values["left_head"], values["right_head"]],
+        )
     return report
 
 
@@ -392,7 +417,7 @@ def main():
     parser.add_argument("--instance", default="scikit-learn__scikit-learn-11310")
     parser.add_argument("--frozen", default=str(HERE / "frozen500"))
     parser.add_argument("--generation", default=str(HERE / "out/qwen500-full-io"))
-    parser.add_argument("--out-dir", default=str(REPO / "out/gate42-operation-merge-evaluation"))
+    parser.add_argument("--out-dir", default=str(REPO / "out/gate43-shared-pivot-merge"))
     parser.add_argument("--repo-bin", default=os.environ.get("AGENTVFS_REPO_BIN", str(REPO / "target/debug/agentvfs-repo")))
     parser.add_argument("--path", default="/testbed/sklearn/model_selection/_search.py")
     args = parser.parse_args()
@@ -413,7 +438,7 @@ def main():
         }
         (run_dir / "evaluation.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         (out_parent / "latest-evaluation.json").write_text(json.dumps({"report": str(run_dir / "evaluation.json")}, indent=2) + "\n")
-        print(json.dumps({"gate42": "UNSUPPORTED", "report": report}, indent=2, sort_keys=True))
+        print(json.dumps({"gate43": "UNSUPPORTED", "report": report}, indent=2, sort_keys=True))
         return
     authority = Authority(run_dir / "authority", args.repo_bin)
     try:
@@ -421,7 +446,7 @@ def main():
         report = run_evaluation(authority, client, info, alternative, run_dir)
         (run_dir / "evaluation.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         (out_parent / "latest-evaluation.json").write_text(json.dumps({"report": str(run_dir / "evaluation.json")}, indent=2) + "\n")
-        print(json.dumps({"gate42": "PASS", "report": report}, indent=2, sort_keys=True))
+        print(json.dumps({"gate43": "PASS", "report": report}, indent=2, sort_keys=True))
     finally:
         authority.stop()
 

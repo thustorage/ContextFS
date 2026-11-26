@@ -1035,11 +1035,22 @@ impl ObjectStore {
                 }
                 let merge_plans = self.list_merge_plans()?;
                 let fan_in_reports = self.list_fan_in_reports()?;
+                let rebase_plans = self.list_rebase_plans()?;
                 let lk = self
                     .pending
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.compact_ext(&lk, &[], false, None, &merge_plans, &fan_in_reports)
+                p.compact_ext(
+                    &lk,
+                    &[],
+                    false,
+                    None,
+                    crate::pack_store::GcPlans {
+                        merge: &merge_plans,
+                        fan_in: &fan_in_reports,
+                        rebase: &rebase_plans,
+                    },
+                )
                     .map(|_| ())
             }
         }
@@ -1143,13 +1154,18 @@ impl ObjectStore {
                 });
                 let merge_plans = self.list_merge_plans()?;
                 let fan_in_reports = self.list_fan_in_reports()?;
+                let extra_roots = pin_roots;
+                let rebase_plans = self.list_rebase_plans()?;
                 p.compact_ext(
                     &lk,
-                    &pin_roots,
+                    &extra_roots,
                     reclaim_mem,
                     parent_pack,
-                    &merge_plans,
-                    &fan_in_reports,
+                    crate::pack_store::GcPlans {
+                        merge: &merge_plans,
+                        fan_in: &fan_in_reports,
+                        rebase: &rebase_plans,
+                    },
                 )
             }
         }

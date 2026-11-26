@@ -105,6 +105,12 @@ use crate::object_store::{manifest_chunk_count, BlobHandle};
 use crate::tree_serialize::deserialize_tree_entries;
 use crate::working_tree::EntryKind;
 
+pub(crate) struct GcPlans<'a> {
+    pub merge: &'a [StoredMergePlan],
+    pub fan_in: &'a [StoredFanInReport],
+    pub rebase: &'a [crate::rebase_state::StoredRebasePlan],
+}
+
 pub const DATA_PACK_FILE: &str = "data.pack";
 pub const META_LOG_FILE: &str = "meta.log";
 pub const MEM_PACK_FILE: &str = "mem.pack";
@@ -2381,7 +2387,13 @@ impl PackStore {
     /// GC 结果度量（p112c/d）。
     #[cfg(test)]
     pub(crate) fn compact(&self, pending: &BTreeSet<Hash>) -> Result<()> {
-        self.compact_ext(pending, &[], false, None, &[], &[])
+        self.compact_ext(
+            pending,
+            &[],
+            false,
+            None,
+            GcPlans { merge: &[], fan_in: &[], rebase: &[] },
+        )
             .map(|_| ())
     }
 
@@ -2398,8 +2410,7 @@ impl PackStore {
         extra_roots: &[Hash],
         reclaim_mem: bool,
         parent: Option<&PackStore>,
-        merge_plans: &[StoredMergePlan],
-        fan_in_reports: &[StoredFanInReport],
+        plans: GcPlans<'_>,
     ) -> Result<GcOutcome> {
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
@@ -2473,11 +2484,22 @@ impl PackStore {
         // Active merge plans are retention roots: their three commits and
         // any resolved tree keep the whole DAG alive. Custom resolutions may
         // also introduce blob/attrs objects not yet named by a commit.
-        for stored in merge_plans {
+        for stored in plans.merge {
             marked.insert(stored.object_hash);
             push_merge_plan_roots(&mut stack, &mut marked, &stored.plan);
         }
-        for stored in fan_in_reports {
+        for stored in plans.rebase {
+            marked.insert(stored.object_hash);
+            let plan = &stored.plan;
+            push_merge_plan_roots(&mut stack, &mut marked, &plan.merge);
+            stack.push(plan.original_head);
+            stack.push(plan.onto);
+            stack.extend_from_slice(&plan.remaining);
+            if let Some(commit) = plan.prepared_commit {
+                stack.push(commit);
+            }
+        }
+        for stored in plans.fan_in {
             marked.insert(stored.object_hash);
             stack.push(stored.report.initial_head);
             stack.push(stored.report.final_head);

@@ -162,6 +162,8 @@ pub struct ConflictDto {
     pub path: String,
     pub path_hex: String,
     pub kind: &'static str,
+    pub file_kind: &'static str,
+    pub resolution_hints: Vec<&'static str>,
     pub base: Option<EntryDto>,
     pub ours: Option<EntryDto>,
     pub theirs: Option<EntryDto>,
@@ -182,7 +184,55 @@ fn resolution_str(resolution: &MergeResolution) -> &'static str {
     }
 }
 
-fn conflict_dto(conflict: &crate::merge::MergeConflict) -> ConflictDto {
+fn conflict_file_kind(store: &ObjectStore, conflict: &crate::merge::MergeConflict) -> &'static str {
+    let entries = [&conflict.base, &conflict.ours, &conflict.theirs]
+        .into_iter()
+        .filter_map(|entry| entry.as_ref())
+        .collect::<Vec<_>>();
+    let Some(first) = entries.first() else {
+        return "structural";
+    };
+    if entries.iter().any(|entry| entry.kind != first.kind) {
+        return "structural";
+    }
+    match first.kind {
+        EntryKind::Tree => return "tree",
+        EntryKind::Symlink => return "symlink",
+        EntryKind::Device | EntryKind::Fifo | EntryKind::Socket | EntryKind::Deleted => {
+            return "special";
+        }
+        EntryKind::Blob => {}
+    }
+    let mut json = conflict.path.ends_with(b".json");
+    for entry in entries {
+        let Ok(view) = store.open_blob(&entry.hash) else {
+            return "unknown";
+        };
+        if view.payload_size > 4 * 1024 * 1024 {
+            return "binary";
+        }
+        let Ok(bytes) = store.read_blob(&entry.hash) else {
+            return "unknown";
+        };
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+            return "binary";
+        }
+        json &= crate::structured_merge::parse_json(&bytes)
+            .is_some_and(|value| value.is_object());
+    }
+    if json { "json" } else { "text" }
+}
+
+fn resolution_hints(file_kind: &'static str) -> Vec<&'static str> {
+    match file_kind {
+        "text" | "json" | "tree" => vec!["ours", "theirs", "base", "delete", "workspace"],
+        "binary" => vec!["ours", "theirs", "regenerate", "report"],
+        _ => vec!["ours", "theirs", "report"],
+    }
+}
+
+fn conflict_dto(store: &ObjectStore, conflict: &crate::merge::MergeConflict) -> ConflictDto {
+    let file_kind = conflict_file_kind(store, conflict);
     ConflictDto {
         path: String::from_utf8_lossy(&conflict.path).into_owned(),
         path_hex: path_hex(&conflict.path),
@@ -192,6 +242,8 @@ fn conflict_dto(conflict: &crate::merge::MergeConflict) -> ConflictDto {
             crate::merge::MergeConflictKind::AddAdd => "add_add",
             crate::merge::MergeConflictKind::Structural => "structural",
         },
+        file_kind,
+        resolution_hints: resolution_hints(file_kind),
         base: side_entry(&conflict.path, &conflict.base),
         ours: side_entry(&conflict.path, &conflict.ours),
         theirs: side_entry(&conflict.path, &conflict.theirs),
@@ -214,7 +266,7 @@ pub struct PlanDto {
     pub conflicts: Vec<ConflictDto>,
 }
 
-pub fn plan_dto(plan: &MergePlan) -> PlanDto {
+pub fn plan_dto(store: &ObjectStore, plan: &MergePlan) -> PlanDto {
     PlanDto {
         id: hex(&plan.id),
         target_branch: plan.target_branch.clone(),
@@ -232,7 +284,57 @@ pub fn plan_dto(plan: &MergePlan) -> PlanDto {
             MergePlanStatus::Open => "open",
             MergePlanStatus::Ready => "ready",
         },
-        conflicts: plan.conflicts.iter().map(conflict_dto).collect(),
+        conflicts: plan
+            .conflicts
+            .iter()
+            .map(|conflict| conflict_dto(store, conflict))
+            .collect(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RebasePlanDto {
+    pub id: String,
+    pub branch: String,
+    pub original_head: String,
+    pub onto: String,
+    pub remaining: Vec<String>,
+    pub replayed: usize,
+    pub total: usize,
+    pub prepared_commit: Option<String>,
+    pub plan: PlanDto,
+}
+
+pub fn rebase_plan_dto(store: &ObjectStore, plan: &crate::rebase_state::RebasePlan) -> RebasePlanDto {
+    RebasePlanDto {
+        id: hex(&plan.id),
+        branch: plan.branch.clone(),
+        original_head: hex(&plan.original_head),
+        onto: hex(&plan.onto),
+        remaining: plan.remaining.iter().map(hex).collect(),
+        replayed: plan.replayed,
+        total: plan.total,
+        prepared_commit: hex_opt(plan.prepared_commit.as_ref()),
+        plan: plan_dto(store, &plan.merge),
+    }
+}
+
+pub fn rebase_outcome_dto(store: &ObjectStore, outcome: &crate::rebase::RebaseOutcome) -> Value {
+    match outcome {
+        crate::rebase::RebaseOutcome::Completed(completion) => json!({
+            "status": "completed",
+            "root": hex(&completion.root),
+            "head": hex(&completion.head),
+            "original_head": hex(&completion.original_head),
+            "replayed": completion.replayed,
+        }),
+        crate::rebase::RebaseOutcome::Planned(plan) => {
+            let status = match plan.merge.status {
+                MergePlanStatus::Open => "open",
+                MergePlanStatus::Ready => "ready",
+            };
+            json!({"status": status, "rebase": rebase_plan_dto(store, plan)})
+        }
     }
 }
 
@@ -598,6 +700,22 @@ pub enum Request {
         turn: Option<u64>,
         tool_call: Option<String>,
         label: Option<String>,
+    },
+    RebaseStart {
+        workspace: String,
+        onto: String,
+        expected_head: String,
+        #[serde(default)]
+        allow_rewrite: bool,
+    },
+    RebaseStatus {
+        plan: String,
+    },
+    RebaseContinue {
+        plan: String,
+    },
+    RebaseAbort {
+        plan: String,
     },
     Reset {
         workspace: String,
@@ -1057,6 +1175,8 @@ impl Authority {
                     "merge-replan-v1",
                     "edit-ops-v1",
                     "merge-resolve-entry-v1",
+                    "merge-file-kind-v1",
+                    "rebase-linear-v1",
                     "resource-limits-v1",
                 ],
                 "resource_limits": {
@@ -1466,17 +1586,17 @@ impl Authority {
             Request::MergePlan { workspace, source } => {
                 let slot = registry.slot(workspace)?;
                 let plan = slot.attached.ws().merge_plan(source)?;
-                Ok(serde_json::to_value(plan_dto(&plan))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan))?)
             }
             Request::MergeStatus { plan } => {
                 let id = parse_hash_field("plan", plan)?;
                 let plan = self.repo.merge_status(&id)?;
-                Ok(serde_json::to_value(plan_dto(&plan))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan))?)
             }
             Request::MergeReplan { plan } => {
                 let id = parse_hash_field("plan", plan)?;
                 let plan = self.repo.merge_replan(&id)?;
-                Ok(serde_json::to_value(plan_dto(&plan))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &plan))?)
             }
             Request::MergeResolve {
                 plan,
@@ -1524,7 +1644,7 @@ impl Authority {
                     }
                 };
                 let updated = self.repo.merge_resolve(&id, &raw_path, resolution)?;
-                Ok(serde_json::to_value(plan_dto(&updated))?)
+                Ok(serde_json::to_value(plan_dto(self.repo.store(), &updated))?)
             }
             Request::MergeAbort { plan } => {
                 let id = parse_hash_field("plan", plan)?;
@@ -1561,6 +1681,67 @@ impl Authority {
                     "refreshed": refreshed,
                     "refresh_error": refresh_error,
                 }))
+            }
+            Request::RebaseStart {
+                workspace,
+                onto,
+                expected_head,
+                allow_rewrite,
+            } => {
+                if !allow_rewrite {
+                    return Err(invalid(
+                        "rebase requires explicit allow_rewrite; use merge for shared history".into(),
+                    ));
+                }
+                let expected = parse_hash_field("expected_head", expected_head)?;
+                let slot = registry.slot_mut(workspace)?;
+                if let Attached::Host(host) = &mut slot.attached {
+                    host.ensure_current()?;
+                    host.harvest()?;
+                }
+                if slot.attached.ws().tree().has_pending_delta() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "agentvfs: rebase requires a clean workspace; commit or refresh first",
+                    ));
+                }
+                let branch = slot.attached.branch().to_string();
+                let onto = match self.repo.store().read_ref(onto).map_err(map_cas)? {
+                    Some(head) => head,
+                    None => parse_hash_field("onto", onto)?,
+                };
+                let outcome = self.repo.rebase_start(&branch, onto, expected)?;
+                let result = rebase_outcome_dto(self.repo.store(), &outcome);
+                let refreshed = if matches!(outcome, crate::rebase::RebaseOutcome::Completed(_)) {
+                    registry.refresh_branch_slots(&self.repo, &branch, None)?
+                } else {
+                    Vec::new()
+                };
+                Ok(json!({"outcome": result, "refreshed": refreshed}))
+            }
+            Request::RebaseStatus { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                let plan = self.repo.rebase_status(&id)?;
+                Ok(rebase_outcome_dto(
+                    self.repo.store(),
+                    &crate::rebase::RebaseOutcome::Planned(Box::new(plan)),
+                ))
+            }
+            Request::RebaseContinue { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                let branch = self.repo.rebase_status(&id)?.branch;
+                let outcome = self.repo.rebase_continue(&id)?;
+                let result = rebase_outcome_dto(self.repo.store(), &outcome);
+                let refreshed = if matches!(outcome, crate::rebase::RebaseOutcome::Completed(_)) {
+                    registry.refresh_branch_slots(&self.repo, &branch, None)?
+                } else {
+                    Vec::new()
+                };
+                Ok(json!({"outcome": result, "refreshed": refreshed}))
+            }
+            Request::RebaseAbort { plan } => {
+                let id = parse_hash_field("plan", plan)?;
+                Ok(json!({"plan": plan, "aborted": self.repo.rebase_abort(&id)?}))
             }
             Request::Reset { workspace, target } => {
                 let target = parse_hash_field("target", target)?;
@@ -1983,7 +2164,7 @@ impl Authority {
             }
             slot.attached.ws().merge_plan(&remote_ref)?
         };
-        let plan_value = serde_json::to_value(plan_dto(&plan))?;
+        let plan_value = serde_json::to_value(plan_dto(self.repo.store(), &plan))?;
         if plan.status == MergePlanStatus::Open {
             return Ok(json!({
                 "fetch": fetch,

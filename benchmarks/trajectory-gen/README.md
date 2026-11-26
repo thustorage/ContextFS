@@ -291,42 +291,50 @@ turn 12/23/30 edit/edit/edit chain. Reports count captured operations and
 fallbacks separately from automatic-merge outcomes. Real operation capture does
 not by itself prove a merge-rate improvement.
 
-## Independent folded/direct-only evaluation (Gate42)
+## Shared-pivot final-state merge evaluation (Gate43)
 
-Gate42 finds a pivot in a real Pi edit sequence where two different later edits
-can independently apply to the same pivot state. It publishes the full pivot plus
-alternative history for the folded arm, then publishes the same final trees with
-only the final operation and a direct parent at the original base for the
-direct-only arm. This makes the P144 assumption—only the head operation is
-available—an explicit baseline instead of disabling validation or inventing
-conflicts.
+Gate43 finds a pivot in a real Pi edit sequence where two different later edits
+can independently apply to the same pivot state. It publishes the pivot chain
+once and creates both alternative heads from that exact commit. Every merge plan
+must name the shared pivot as `base` and the two published heads as `ours` and
+`theirs`.
 
-The evaluation compares merge outcomes, resolver work, exact merged bytes, merge
-parents, restart recovery, and GC. The fixed matrix retains scikit-learn-11310
-and sympy-21847 and adds sympy-19954, sympy-13480, django-16667, and
-matplotlib-26113. Unsupported sequences are retained as `supported=false` rather
-than hidden or forced into an improvement result. Reports include independent
-base-coordinate byte ranges and conflicting range pairs; identical shared-pivot
-changes are de-duplicated by range and replacement bytes, not by side identity.
-Both folded and direct-only automatic merges must match the independent content
-oracle and have the expected two parents.
+Two arms evaluate standard final-state three-way merging. The operation arm
+commits each alternative with its exact `edit_ops`; the snapshot arm commits the
+byte-identical final tree without operations. Both arms therefore have the same
+merge-base and final trees, and only operation metadata differs. This is not a
+multi-commit folding evaluation.
+
+Independent oracles start at the shared pivot. The operation oracle applies the
+recorded operations and diagnoses whether exact operation merging is possible;
+a conflict there may legitimately fall back to text or another final-state
+merge. Both automatic arms must match the independent final-state oracle derived
+from the pivot and final trees. Conflicted merges are explicitly resolved and
+checked against the selected alternative.
+Fresh materialization, two-parent ancestry, resolver work, restart recovery, and
+GC are verified for both arms.
+
+The fixed matrix retains scikit-learn-11310, sympy-21847, sympy-19954,
+sympy-13480, django-16667, and matplotlib-26113. Unsupported sequences remain
+`supported=false`; infrastructure errors remain failures rather than being
+hidden or reclassified.
 
 ```bash
-bash scripts/gate42-operation-merge-evaluation.sh
+bash scripts/gate43-shared-pivot-merge.sh
 ```
 
-Original p151 evidence: both supported cases produced `both_modified` conflicts
-under folding and direct-only, so folding changed no outcome. That result did
-not isolate the implementation cause. P152 fixes the overly broad rule that
-treated two zero-length insertions at different base positions as conflicts,
-while equal-position different insertions still conflict. The next implementation must compose
-verified per-link operations in base coordinates instead of losing their
-boundaries in a final-tree diff, then rerun this unchanged matrix.
+Gate42 is superseded. It republished the pivot separately in each arm with
+different timestamps and commit hashes, leaving the original base as merge-base.
+Its historical reports therefore do not establish shared-prefix semantics, a
+folding benefit, or a need for log-preserving normalization. P152's
+distinct-position insertion bugfix and the reusable operation/test infrastructure
+remain valid.
 
-Formal p152 evidence is in `out/gate42-operation-merge-evaluation-final-r3/`:
-six fixed episodes produce four supported cases and two retained unsupported
-cases. Django-16667 merges cleanly in both arms with exact content and ancestry.
-The other three supported cases conflict in both arms even though the
-independent oracle merges all four supported final-tree pairs. Thus
-`folding_changes_outcome=0`: there are three measured missed-merge opportunities,
-but still no demonstrated folded-versus-direct improvement.
+Formal Gate43 evidence is in `out/gate43-shared-pivot-merge-final-r2/`.
+Across six fixed episodes, four are supported and two remain unsupported. All
+four supported cases are `ready` in both arms, with all shared bases and final
+trees verified and zero resolver interventions. `operations_changes_outcome=0`,
+so operation metadata changes no outcome in this corpus. Django-16667 also shows
+why fallback matters: its exact operation oracle conflicts, but the operation
+arm still succeeds through final-state merging and matches the final-state
+oracle. No multi-commit folding is evaluated or required by these results.

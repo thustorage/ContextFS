@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregation tests for the operation baseline matrix."""
+"""Aggregation tests for the shared-pivot merge matrix."""
 import sys
 from pathlib import Path
 
@@ -24,31 +24,37 @@ def main():
     reports = [
         {
             "supported": True,
-            "folded": {"outcome": "ready", "resolver_interventions": 0},
-            "direct_commit_only": {"outcome": "conflicted", "resolver_interventions": 1},
-            "folding_changes_outcome": True,
-            "independent_oracle_ready": True,
+            "shared_merge_base_verified": True,
+            "same_final_trees_verified": True,
+            "operations": {"outcome": "ready", "resolver_interventions": 0, "oracle_ready": True},
+            "snapshot_only": {"outcome": "conflicted", "resolver_interventions": 1, "oracle_ready": True},
+            "operations_changes_outcome": True,
         },
         {
             "supported": True,
-            "folded": {"outcome": "conflicted", "resolver_interventions": 0},
-            "direct_commit_only": {"outcome": "conflicted", "resolver_interventions": 1},
-            "folding_changes_outcome": False,
-            "independent_oracle_ready": False,
+            "shared_merge_base_verified": True,
+            "same_final_trees_verified": True,
+            "operations": {"outcome": "conflicted", "resolver_interventions": 1, "oracle_ready": False},
+            "snapshot_only": {"outcome": "conflicted", "resolver_interventions": 1, "oracle_ready": False},
+            "operations_changes_outcome": False,
         },
         {"supported": False, "reason": "no independent alternative"},
     ]
     result = summarize(reports, [])
     assert result["episodes"] == 3
     assert result["supported"] == 2 and result["unsupported"] == 1
-    assert result["folded_ready"] == 1 and result["direct_ready"] == 0
-    assert result["folded_conflicted"] == 1 and result["direct_conflicted"] == 2
-    assert result["folding_changes_outcome"] == 1
-    assert result["independent_oracle_ready"] == 1
-    assert result["folded_oracle_ready_but_conflicted"] == 0
-    assert result["direct_oracle_ready_but_conflicted"] == 1
-    assert result["direct_resolver_interventions"] == 2
-    assert result["folded_resolver_interventions"] == 0
+    assert result["shared_merge_base_verified"] == 2
+    assert result["same_final_trees_verified"] == 2
+    assert result["operations_ready"] == 1 and result["snapshot_ready"] == 0
+    assert result["operations_conflicted"] == 1 and result["snapshot_conflicted"] == 2
+    assert result["operations_changes_outcome"] == 1
+    assert result["operations_oracle_ready"] == 1
+    assert result["snapshot_oracle_ready"] == 1
+    assert result["operations_oracle_ready_but_conflicted"] == 0
+    assert result["snapshot_oracle_ready_but_conflicted"] == 1
+    assert result["operations_resolver_interventions"] == 1
+    assert result["snapshot_resolver_interventions"] == 2
+    assert not result["multi_commit_folding_evaluated"]
     failure = {"instance": "infrastructure__failure-1", "returncode": 1, "tail": "digest mismatch"}
     with_failure = summarize(reports, [failure])
     assert with_failure["episodes"] == 4

@@ -181,6 +181,33 @@ fn orphans(store: &ObjectStore) -> Result<Vec<Hash>, String> {
             }
         }
     }
+    for stored in store.list_rebase_plans().map_err(|e| e.to_string())? {
+        marked.insert(stored.object_hash);
+        let plan = stored.plan;
+        stack.extend([plan.merge.base, plan.merge.ours, plan.merge.theirs, plan.original_head, plan.onto]);
+        stack.extend(plan.remaining);
+        if let Some(tree) = plan.merge.tree {
+            stack.push(tree);
+        }
+        if let Some(commit) = plan.merge.prepared_commit {
+            stack.push(commit);
+        }
+        if let Some(commit) = plan.prepared_commit {
+            stack.push(commit);
+        }
+        for conflict in plan.merge.conflicts {
+            if let Some(MergeResolution::Entry(entry)) = conflict.resolution {
+                if entry.kind == EntryKind::Tree && !entry.hash.is_zero() {
+                    stack.push(entry.hash);
+                } else if !entry.hash.is_zero() {
+                    marked.insert(entry.hash);
+                }
+                if let Some(attrs) = entry.attrs {
+                    marked.insert(attrs);
+                }
+            }
+        }
+    }
     let mut seen_versions: BTreeSet<Hash> = BTreeSet::new();
     while let Some(t) = stack.pop() {
         if !seen_versions.insert(t) {

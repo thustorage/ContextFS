@@ -21,8 +21,10 @@ from .client import (
     Turn,
 )
 from .coordinator import ConflictTask, IntegrationCoordinator, Member
+from .resolver import AgentResolutionLoop, ResolutionDecision
 
 __all__ = [
+    "AgentResolutionLoop",
     "AgentVfsError",
     "CapabilityMissing",
     "ConflictTask",
@@ -32,6 +34,7 @@ __all__ = [
     "Member",
     "ProtocolError",
     "RepoClient",
+    "ResolutionDecision",
     "Turn",
 ]
 

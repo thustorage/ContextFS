@@ -156,6 +156,8 @@ fn ping_and_shutdown_set_the_flag() {
         "merge-replan-v1",
         "edit-ops-v1",
         "merge-resolve-entry-v1",
+        "merge-file-kind-v1",
+        "rebase-linear-v1",
         "resource-limits-v1",
     ] {
         assert!(pong["capabilities"]
@@ -549,6 +551,11 @@ fn merge_lifecycle_conflict_and_cross_client_resolution() {
     // shared.txt does not exist in the merge base (both sides added it after
     // the common ancestor), so the deterministic kind is add_add
     assert_eq!(conflicts[0]["kind"], json!("add_add"));
+    assert_eq!(conflicts[0]["file_kind"], json!("text"));
+    assert!(conflicts[0]["resolution_hints"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("workspace")));
     let plan_id = plan["id"].as_str().unwrap().to_string();
 
     // an unresolved plan cannot publish and the heads stay put
@@ -608,6 +615,97 @@ fn merge_lifecycle_conflict_and_cross_client_resolution() {
         ok(&authority, json!({"op": "merge-abort", "plan": plan_id}))["aborted"],
         json!(false)
     );
+}
+
+#[test]
+fn authority_rebase_resolves_and_publishes_linear_history() {
+    let (tmp, authority) = open_authority();
+    let main_dir = tmp.path().join("main");
+    let feature_dir = tmp.path().join("feature");
+    host(&authority, "main", "main", &main_dir);
+    write_file(&main_dir, "shared.txt", "base");
+    let base = provenanced_commit(&authority, "main")["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(
+        &authority,
+        json!({
+            "op": "workspace-create", "workspace": "feature", "branch": "feature",
+            "from": base, "root": feature_dir.to_string_lossy(),
+        }),
+    );
+    write_file(&feature_dir, "shared.txt", "feature");
+    let original = provenanced_commit(&authority, "feature")["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    write_file(&main_dir, "shared.txt", "main");
+    let onto = provenanced_commit(&authority, "main")["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let denied = expect_error(
+        &authority,
+        json!({
+            "op": "rebase-start", "workspace": "feature", "onto": "main",
+            "expected_head": original, "allow_rewrite": false,
+        }),
+        "invalid_input",
+    );
+    assert!(denied.contains("allow_rewrite"));
+    write_file(&feature_dir, "dirty.txt", "uncommitted");
+    expect_error(
+        &authority,
+        json!({
+            "op": "rebase-start", "workspace": "feature", "onto": "main",
+            "expected_head": original, "allow_rewrite": true,
+        }),
+        "would_block",
+    );
+    std::fs::remove_file(feature_dir.join("dirty.txt")).unwrap();
+    let started = ok(
+        &authority,
+        json!({
+            "op": "rebase-start", "workspace": "feature", "onto": "main",
+            "expected_head": original, "allow_rewrite": true,
+        }),
+    );
+    let outcome = &started["outcome"];
+    assert_eq!(outcome["status"], json!("open"));
+    let plan_id = outcome["rebase"]["id"].as_str().unwrap().to_string();
+    assert_eq!(outcome["rebase"]["original_head"], json!(original));
+    assert_eq!(outcome["rebase"]["plan"]["base"], json!(base));
+    assert_eq!(outcome["rebase"]["plan"]["ours"], json!(onto));
+    assert_eq!(outcome["rebase"]["plan"]["theirs"], json!(original));
+    assert_eq!(outcome["rebase"]["plan"]["conflicts"][0]["file_kind"], json!("text"));
+
+    write_file(&feature_dir, "shared.txt", "combined");
+    let resolved = ok(
+        &authority,
+        json!({
+            "op": "merge-resolve", "plan": plan_id, "path": "/shared.txt",
+            "resolution": "workspace", "workspace": "feature",
+        }),
+    );
+    assert_eq!(resolved["status"], json!("ready"));
+    let continued = ok(&authority, json!({"op": "rebase-continue", "plan": plan_id}));
+    assert_eq!(continued["outcome"]["status"], json!("completed"));
+    assert_eq!(continued["outcome"]["replayed"], json!(1));
+    assert_eq!(
+        std::fs::read_to_string(feature_dir.join("shared.txt")).unwrap(),
+        "combined"
+    );
+    let log = ok(&authority, json!({"op": "log", "workspace": "feature", "limit": 1}));
+    let parents = log["commits"][0]["commit"]["parents"].as_array().unwrap();
+    assert_eq!(parents, &vec![json!(onto)]);
+    assert_eq!(log["commits"][0]["commit"]["edit_ops"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        ok(&authority, json!({"op": "show", "target": original}))["commit"]["id"],
+        json!(original)
+    );
+    expect_error(&authority, json!({"op": "rebase-status", "plan": plan_id}), "not_found");
 }
 
 #[test]

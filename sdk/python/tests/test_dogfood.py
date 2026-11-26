@@ -15,3 +15,4 @@ for _path in (os.path.dirname(_HERE), _HERE):
 
 from dogfood import EditOperationDogfood, NetworkDogfood, ThreeAgentDogfood  # noqa: E402,F401
 from coordinator_dogfood import CoordinatorDogfood  # noqa: E402,F401
+from resolver_dogfood import ResolverDogfood  # noqa: E402,F401

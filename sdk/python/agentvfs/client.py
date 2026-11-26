@@ -662,6 +662,41 @@ class RepoClient:
         return self.call("merge-commit", plan=plan, **params)
 
     # ------------------------------------------------------------------
+    # explicit linear rebase
+    # ------------------------------------------------------------------
+
+    def rebase_start(
+        self,
+        workspace: str,
+        onto: str,
+        expected_head: str,
+        allow_rewrite: bool = False,
+    ) -> Dict[str, Any]:
+        """Start an explicit linear rebase, preserving the branch on conflict."""
+        self.require_capability("rebase-linear-v1")
+        result = self.call(
+            "rebase-start",
+            workspace=workspace,
+            onto=onto,
+            expected_head=expected_head,
+            allow_rewrite=allow_rewrite,
+        )
+        return result["outcome"]
+
+    def rebase_status(self, plan: str) -> Dict[str, Any]:
+        self.require_capability("rebase-linear-v1")
+        return self.call("rebase-status", plan=plan)
+
+    def rebase_continue(self, plan: str) -> Dict[str, Any]:
+        self.require_capability("rebase-linear-v1")
+        result = self.call("rebase-continue", plan=plan)
+        return result["outcome"]
+
+    def rebase_abort(self, plan: str) -> Dict[str, Any]:
+        self.require_capability("rebase-linear-v1")
+        return self.call("rebase-abort", plan=plan)
+
+    # ------------------------------------------------------------------
     # remote refs
     # ------------------------------------------------------------------
 

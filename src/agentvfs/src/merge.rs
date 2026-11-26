@@ -24,8 +24,9 @@
 //!
 //! `ours == theirs` → take ours; `ours == base` → take theirs;
 //! `theirs == base` → take ours. Otherwise verified edit operations, disjoint
-//! v4 chunks, or bounded non-overlapping text edits may merge cleanly; every
-//! other case conflicts, classified per [`MergeConflictKind`].
+//! v4 chunks, strict JSON object merging, or bounded non-overlapping text edits
+//! may merge cleanly; every other case conflicts, classified per
+//! [`MergeConflictKind`].
 //!
 //! Direct single-parent operation chains are accepted only when every changed
 //! link replays exactly to its recorded tree. Multi-commit chains are normalized
@@ -1272,6 +1273,22 @@ fn decide(
     if let Some(merged) = try_merge_chunks(store, base, ours, theirs)? {
         return Ok(Decision::Take(merged));
     }
+    let structured_metadata = match (&base, &ours, &theirs) {
+        (Some(base), Some(ours), Some(theirs)) => {
+            merged_blob_metadata(store, base, ours, theirs)?
+        }
+        _ => None,
+    };
+    if let Some(merged) = crate::structured_merge::try_merge_json(
+        store,
+        path,
+        base,
+        ours,
+        theirs,
+        structured_metadata,
+    )? {
+        return Ok(Decision::Take(merged));
+    }
     if let Some(merged) = try_merge_text(store, base, ours, theirs)? {
         return Ok(Decision::Take(merged));
     }
@@ -1637,6 +1654,19 @@ mod tests {
             merge_text_content(b"a\n", b"ours\na\n", b"theirs\na\n"),
             None
         );
+    }
+
+    #[test]
+    fn json_object_merge_handles_same_line_field_changes() {
+        let (_dir, s) = tmp_store();
+        let base = commit_entries(&s, &[("/config.json", blob(&s, br#"{"a":1,"b":2}"#))], vec![]);
+        let ours = commit_entries(&s, &[("/config.json", blob(&s, br#"{"a":3,"b":2}"#))], vec![base]);
+        let theirs = commit_entries(&s, &[("/config.json", blob(&s, br#"{"a":1,"b":4}"#))], vec![base]);
+        let wt = expect_merged(three_way_merge(&s, &base, &ours, &theirs).unwrap());
+        let bytes = s.read_blob(&wt.lookup(b"/config.json").unwrap().hash).unwrap();
+        let merged = crate::structured_merge::parse_json(&bytes).unwrap();
+        assert_eq!(merged["a"], 3);
+        assert_eq!(merged["b"], 4);
     }
 
     #[test]

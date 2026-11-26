@@ -1018,6 +1018,12 @@ impl Repository {
     /// unchanged; the old plan remains durable and publication still uses CAS.
     pub fn merge_replan(&self, id: &Hash) -> io::Result<MergePlan> {
         let _control = self.control.lock().expect("repository mutex poisoned");
+        if self.read_rebase_if_present(id)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: merge-replan does not apply to rebase; continue or abort the rebase",
+            ));
+        }
         let previous = self.store.read_merge_plan(id).map_err(map_cas)?.plan;
         let target = previous.target_branch.clone();
         let current = self
@@ -1063,6 +1069,32 @@ impl Repository {
         resolution: MergeResolution,
     ) -> io::Result<MergePlan> {
         let _control = self.control.lock().expect("repository mutex poisoned");
+        if let Some(mut rebase) = self.read_rebase_if_present(id)? {
+            if rebase.prepared_commit.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "agentvfs: cannot resolve conflicts after a rebase commit is prepared",
+                ));
+            }
+            let conflict = rebase
+                .merge
+                .conflicts
+                .iter_mut()
+                .find(|conflict| conflict.path == path)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "agentvfs: rebase conflict path not found",
+                    )
+                })?;
+            crate::merge_state::validate_merge_resolution(&self.store, &resolution).map_err(map_cas)?;
+            conflict.resolution = Some(resolution);
+            if !rebase.unresolved() {
+                self.finish_resolution_pass(&mut rebase.merge)?;
+            }
+            self.store.write_rebase_plan(&rebase).map_err(map_cas)?;
+            return Ok(rebase.merge);
+        }
         let mut stored = self.store.read_merge_plan(id).map_err(map_cas)?;
         if stored.plan.prepared_commit.is_some() {
             return Err(io::Error::new(
@@ -1093,11 +1125,17 @@ impl Repository {
 
     pub fn merge_status(&self, id: &Hash) -> io::Result<MergePlan> {
         let _control = self.control.lock().expect("repository mutex poisoned");
+        if let Some(rebase) = self.read_rebase_if_present(id)? {
+            return Ok(rebase.merge);
+        }
         Ok(self.store.read_merge_plan(id).map_err(map_cas)?.plan)
     }
 
     pub fn merge_abort(&self, id: &Hash) -> io::Result<bool> {
         let _control = self.control.lock().expect("repository mutex poisoned");
+        if self.read_rebase_if_present(id)?.is_some() {
+            return self.store.delete_rebase_plan(id).map_err(map_cas);
+        }
         self.store.delete_merge_plan(id).map_err(map_cas)
     }
 
@@ -1139,6 +1177,12 @@ impl Repository {
         F: FnOnce(&Hash, &Hash) -> io::Result<()>,
     {
         let _control = self.control.lock().expect("repository mutex poisoned");
+        if self.read_rebase_if_present(id)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agentvfs: a rebase plan must use rebase-continue, not merge-commit",
+            ));
+        }
         let stored = self.store.read_merge_plan(id).map_err(map_cas)?;
         let mut plan = stored.plan;
         if plan.unresolved() {

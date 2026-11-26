@@ -22,10 +22,12 @@ from .client import (
 )
 from .coordinator import ConflictTask, IntegrationCoordinator, Member
 from .resolver import AgentResolutionLoop, ResolutionDecision
+from .boundary import AutoCommitSession
 
 __all__ = [
     "AgentResolutionLoop",
     "AgentVfsError",
+    "AutoCommitSession",
     "CapabilityMissing",
     "ConflictTask",
     "DEFAULT_TIMEOUT",

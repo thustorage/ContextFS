@@ -395,6 +395,57 @@ class RepoClient:
         self.require_capability("workspace-session-v1")
         return self.call("workspace-recover", workspace=workspace)
 
+    def _commit_workspace_session(
+        self,
+        workspace: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        tool_call: Optional[str] = None,
+        label: Optional[str] = None,
+        edit_ops: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        self.require_capability("workspace-session-v1")
+        for _ in range(4):
+            intent = self.workspace_prepare(
+                workspace,
+                agent=agent,
+                task=task,
+                turn=turn,
+                tool_call=tool_call,
+                label=label,
+                edit_ops=edit_ops,
+            )
+            publication = self.workspace_publish(workspace, intent=intent["id"])
+            if publication.get("status") == "conflicted":
+                raise AgentVfsError(
+                    "would_block",
+                    f"workspace '{workspace}' advanced before its prepared commit: "
+                    f"{publication.get('current')}",
+                )
+            adopted = self.workspace_adopt(workspace, intent=intent["id"])
+            publication = adopted["publication"]
+            if publication.get("status") == "conflicted":
+                raise AgentVfsError(
+                    "would_block",
+                    f"workspace '{workspace}' advanced during adoption: "
+                    f"{publication.get('current')}",
+                )
+            adoption = adopted["adopt"]
+            if adoption.get("status") in ("adopted", "already_adopted"):
+                result = dict(publication)
+                result["commit"] = publication.get("commit") or adoption.get("head")
+                result["adopt"] = adoption
+                return result
+            if adoption.get("status") != "needs_recovery":
+                raise ProtocolError(
+                    f"workspace-adopt returned an unknown status: {adoption.get('status')}"
+                )
+        raise AgentVfsError(
+            "would_block",
+            f"workspace '{workspace}' kept changing during four publication rounds",
+        )
+
     def log(self, workspace: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """Recent commits of the workspace branch (unwrapped
         ``result.commits``): ``{"id", "commit"}`` entries."""
@@ -791,13 +842,12 @@ class RepoClient:
         task: Optional[str] = None,
         turn: Optional[int] = None,
         label: Optional[str] = None,
+        boundary: str = "legacy",
     ) -> "Turn":
         """Context manager that auto-commits the workspace on clean exit.
 
-        Writes performed inside the ``with`` block are committed once at
-        exit with the given provenance (plus the most recently entered
-        ``tool_call`` name). If the body raises, nothing is committed.
-        Do not call :meth:`commit` manually inside a turn.
+        ``boundary="legacy"`` retains the original one-shot commit. ``"session"``
+        uses durable prepare→publish→adopt with drift recovery instead.
         """
         if turn is not None:
             self.require_capability("commit-metadata-v2")
@@ -808,6 +858,51 @@ class RepoClient:
             task=task,
             turn=turn,
             label=label,
+            boundary=boundary,
+        )
+
+    def tool_call(
+        self,
+        workspace: str,
+        name: str,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+        label: Optional[str] = None,
+        boundary: str = "session",
+    ) -> "Turn":
+        """Commit one explicitly named tool call on clean exit."""
+        self.require_capability("commit-metadata-v2")
+        context = self.turn(
+            workspace,
+            agent=agent,
+            task=task,
+            turn=turn,
+            label=label,
+            boundary=boundary,
+        )
+        context._last_tool_call = name
+        return context
+
+    def quiesce(
+        self,
+        workspace: str,
+        idle_ms: int = 250,
+        agent: Optional[str] = None,
+        task: Optional[str] = None,
+        turn: Optional[int] = None,
+    ) -> "AutoCommitSession":
+        """Commit after an idle window, with explicit flush/close boundaries."""
+        self.require_capability("workspace-session-v1")
+        from .boundary import AutoCommitSession
+
+        return AutoCommitSession(
+            self,
+            workspace,
+            idle_ms=idle_ms,
+            agent=agent,
+            task=task,
+            turn=turn,
         )
 
 
@@ -829,13 +924,19 @@ class Turn:
         task: Optional[str] = None,
         turn: Optional[int] = None,
         label: Optional[str] = None,
+        boundary: str = "legacy",
     ) -> None:
+        if boundary not in ("legacy", "session"):
+            raise AgentVfsError("invalid_input", f"unknown commit boundary {boundary!r}")
+        if boundary == "session":
+            client.require_capability("workspace-session-v1")
         self.client = client
         self.workspace = workspace
         self.agent = agent
         self.task = task
         self.turn = turn
         self.label = label
+        self.boundary = boundary
         self.result: Optional[Dict[str, Any]] = None
         self.commit_id: Optional[str] = None
         self._last_tool_call: Optional[str] = None
@@ -848,15 +949,26 @@ class Turn:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         if exc_type is None and not self._committed:
-            self.result = self.client.commit(
-                self.workspace,
-                agent=self.agent,
-                task=self.task,
-                turn=self.turn,
-                tool_call=self._last_tool_call,
-                label=self.label,
-                edit_ops=self._edit_ops or None,
-            )
+            if self.boundary == "session":
+                self.result = self.client._commit_workspace_session(
+                    self.workspace,
+                    agent=self.agent,
+                    task=self.task,
+                    turn=self.turn,
+                    tool_call=self._last_tool_call,
+                    label=self.label,
+                    edit_ops=self._edit_ops or None,
+                )
+            else:
+                self.result = self.client.commit(
+                    self.workspace,
+                    agent=self.agent,
+                    task=self.task,
+                    turn=self.turn,
+                    tool_call=self._last_tool_call,
+                    label=self.label,
+                    edit_ops=self._edit_ops or None,
+                )
             self.commit_id = self.result.get("commit")
             self._committed = True
         return False

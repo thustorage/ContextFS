@@ -46,7 +46,25 @@
 //!   skip: `lchown` that fails with EPERM only passes when the file already
 //!   carries exactly the target ownership (a verified no-op); an xattr set
 //!   failure only passes when the on-disk value already equals the entry's.
-//! - Special files (device/fifo/socket) fail loudly in both directions.
+//! - Socket nodes preserve their kind and metadata but no listener; other
+//!   special files (device/fifo) fail loudly in both directions.
+//! - Content/xattr cache: the metadata also carries a per-path stat
+//!   fingerprint ([`HostFingerprint`]) recorded at the last successful
+//!   harvest apply. A harvest reuses the recorded tree entry — skipping the
+//!   file read, symlink read, and xattr reads, while the O(N) lstat walk and
+//!   the apply revalidation stay — only when the current lstat equals the
+//!   fingerprint on EVERY field and the tree entry is still exactly the one
+//!   recorded with it (kind, mode, uid, gid, hash, attrs). This is a latency
+//!   cache over ordinary POSIX inode accounting, not an integrity check:
+//!   under normal kernel semantics any write (even one restoring size and
+//!   the old mtime), chmod/chown, xattr change, or link-count change moves
+//!   ctime or another recorded field and takes the full read path, but
+//!   modifications that bypass that accounting — raw-device edits, a
+//!   malicious kernel — are not detected, and timestamp granularity is the
+//!   filesystem's. Any mismatch, missing fingerprint, or missing entry falls
+//!   back to the full [`build_scanned_entry`] path. `materialize` clears the
+//!   fingerprints (the write pass rewrites file contents); harvest apply
+//!   re-records them only after the whole apply succeeded.
 //! - Hardlink identity: files sharing an on-disk inode inside one harvest
 //!   clone the first sighting's entry (one minted inode id, the
 //!   `agentvfs.shared` marker on multi-member groups), so a group never
@@ -97,9 +115,6 @@ const RESERVED_COMPONENT: &[u8] = b".agentvfs";
 const RESERVED_XATTR_PREFIX: &[u8] = b"agentvfs.";
 const XATTR_RETRY_LIMIT: usize = 8;
 
-/// `.agentvfs/workspace.json`. `materialized_head` is the branch head the
-/// directory contents mirror (the attach invariant); `committed_head` is the
-/// last head this handle committed, adopted, or checked out (informational).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InodeOrigin {
     pub dev: u64,
@@ -107,6 +122,9 @@ pub struct InodeOrigin {
     pub inode_id: Hash,
 }
 
+/// `.agentvfs/workspace.json`. `materialized_head` is the branch head the
+/// directory contents mirror (the attach invariant); `committed_head` is the
+/// last head this handle committed, adopted, or checked out (informational).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMeta {
     pub format: u32,
@@ -115,6 +133,227 @@ pub struct WorkspaceMeta {
     pub committed_head: Option<Hash>,
     #[serde(default)]
     pub inode_origins: Vec<InodeOrigin>,
+    /// Per-path stat fingerprints recorded at the last successful harvest
+    /// apply ([`HostFingerprint`]); `serde(default)` keeps metadata written
+    /// before the cache existed readable.
+    #[serde(default)]
+    pub fingerprints: Vec<HostFingerprint>,
+}
+
+/// Stat-shape identity of one host path, persisted in
+/// `.agentvfs/workspace.json` so a harvest may reuse the tree entry recorded
+/// at the last successful apply instead of re-reading the file bytes,
+/// symlink target, and xattrs. The `path` is raw vpath bytes (non-UTF-8
+/// safe); the stat fields must ALL match the current `lstat` for reuse.
+///
+/// Wire form (hand-rolled because a field-name object form measured
+/// ~920 bytes per entry — the 2048-file workspace metadata is rewritten on
+/// every apply and commit): a 14-element JSON array
+/// `[path_hex, dev, ino, mode, uid, gid, nlink, size, mtime_sec, mtime_nsec,
+/// ctime_sec, ctime_nsec, hash_hex, attrs_hex_or_null]`. `path`/`hash`/
+/// `attrs` are lowercase hex. Metadata written before this cache existed
+/// simply lacks the field (`WorkspaceMeta`'s `serde(default)`), and code
+/// that predates the field ignores it (serde drops unknown fields), so both
+/// directions stay readable.
+///
+/// Trust boundary, stated precisely: this is a latency cache over ordinary
+/// POSIX inode accounting, NOT an integrity check. Under normal kernel
+/// semantics every content write — including one that restores both size and
+/// the old mtime — plus chmod, chown, xattr set/remove, and hardlink
+/// create/remove updates ctime (or another recorded field), so any such
+/// change misses the cache and takes the full read-and-hash path. It does
+/// NOT detect modifications that bypass that accounting: raw-device edits, a
+/// hostile/malicious kernel, or (on filesystems with coarse timestamps) a
+/// change landing in the same timestamp tick as the recorded fingerprint;
+/// ctime comparisons also assume a roughly monotonic clock between the
+/// recording apply and the harvest. `hash`/`attrs` pin the tree entry the
+/// stat was recorded against, so an out-of-band overlay edit at the same
+/// path also misses and the full scan (directory wins) runs, exactly as it
+/// would have without the cache. Any mismatch, missing fingerprint, or
+/// missing tree entry takes the complete [`build_scanned_entry`] path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFingerprint {
+    pub path: Vec<u8>,
+    pub dev: u64,
+    pub ino: u64,
+    /// Full lstat type+permission bits (`st_mode & 0o177777`).
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u64,
+    /// Content length in bytes; 0 for directories.
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+    /// The reused entry's `hash` at record time (blob/symlink content hash,
+    /// or the dir's carried subtree hash — ZERO_HASH while it rides a delta).
+    pub hash: Hash,
+    /// The reused entry's `attrs` hash at record time.
+    pub attrs: Option<Hash>,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+impl serde::Serialize for HostFingerprint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(14)?;
+        tuple.serialize_element(&hex_encode(&self.path))?;
+        tuple.serialize_element(&self.dev)?;
+        tuple.serialize_element(&self.ino)?;
+        tuple.serialize_element(&self.mode)?;
+        tuple.serialize_element(&self.uid)?;
+        tuple.serialize_element(&self.gid)?;
+        tuple.serialize_element(&self.nlink)?;
+        tuple.serialize_element(&self.size)?;
+        tuple.serialize_element(&self.mtime_sec)?;
+        tuple.serialize_element(&self.mtime_nsec)?;
+        tuple.serialize_element(&self.ctime_sec)?;
+        tuple.serialize_element(&self.ctime_nsec)?;
+        tuple.serialize_element(&hex_encode(&self.hash.0))?;
+        tuple.serialize_element(&self.attrs.map(|h| hex_encode(&h.0)))?;
+        tuple.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for HostFingerprint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: usize = 14;
+        const SHAPE: &str = "a 14-element host fingerprint array \
+             [path_hex, dev, ino, mode, uid, gid, nlink, size, mtime_sec, \
+             mtime_nsec, ctime_sec, ctime_nsec, hash_hex, attrs_hex_or_null]";
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = HostFingerprint;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(SHAPE)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let missing = |index: usize| {
+                    serde::de::Error::custom(format!(
+                        "expected {SHAPE}; element {index} is missing"
+                    ))
+                };
+                let path_hex: String = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(0))?;
+                let dev: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(1))?;
+                let ino: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(2))?;
+                let mode: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(3))?;
+                let uid: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(4))?;
+                let gid: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(5))?;
+                let nlink: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(6))?;
+                let size: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(7))?;
+                let mtime_sec: i64 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(8))?;
+                let mtime_nsec: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(9))?;
+                let ctime_sec: i64 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(10))?;
+                let ctime_nsec: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(11))?;
+                let hash_hex: String = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(12))?;
+                let attrs_hex: Option<String> = seq
+                    .next_element()?
+                    .ok_or_else(|| missing(13))?;
+                let path = hex_decode(&path_hex)
+                    .ok_or_else(|| serde::de::Error::custom("fingerprint path is not hex"))?;
+                let hash = hex_decode(&hash_hex)
+                    .ok_or_else(|| serde::de::Error::custom("fingerprint hash is not hex"))?
+                    .try_into()
+                    .map_err(|_| {
+                        serde::de::Error::custom("fingerprint hash is not 32 bytes of hex")
+                    })?;
+                let attrs = attrs_hex
+                    .map(|s| {
+                        hex_decode(&s)
+                            .ok_or_else(|| {
+                                serde::de::Error::custom("fingerprint attrs is not hex")
+                            })?
+                            .try_into()
+                            .map(Hash)
+                            .map_err(|_| {
+                                serde::de::Error::custom(
+                                    "fingerprint attrs is not 32 bytes of hex",
+                                )
+                            })
+                    })
+                    .transpose()?;
+                Ok(HostFingerprint {
+                    path,
+                    dev,
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    nlink,
+                    size,
+                    mtime_sec,
+                    mtime_nsec,
+                    ctime_sec,
+                    ctime_nsec,
+                    hash: Hash(hash),
+                    attrs,
+                })
+            }
+        }
+        deserializer.deserialize_tuple(FIELDS, Visitor)
+    }
 }
 
 /// What a `harvest` changed: entry upserts (new or changed content or
@@ -131,9 +370,111 @@ struct ScanStat {
     dev: u64,
     ino: u64,
     mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
     size: u64,
     mtime_sec: i64,
     mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    /// The tree entry identity this stat was paired with at scan time: a
+    /// cache-hit path's reused entry, or the freshly built candidate. Carried
+    /// through to the fingerprint written back at apply.
+    hash: Hash,
+    attrs: Option<Hash>,
+}
+
+impl ScanStat {
+    /// The apply-time revalidation re-reads every field a cache-hit reuse
+    /// decision relied on: the comparison below covers exactly the
+    /// [`HostFingerprint`] stat set (dir sizes are 0 — the kernel-internal
+    /// value is not comparable across paths/filesystems).
+    fn from_metadata(md: &std::fs::Metadata) -> Self {
+        ScanStat {
+            dev: md.dev(),
+            ino: md.ino(),
+            mode: md.mode() & 0o177777,
+            uid: md.uid(),
+            gid: md.gid(),
+            nlink: md.nlink(),
+            size: if md.is_dir() { 0 } else { md.len() },
+            mtime_sec: md.mtime(),
+            mtime_nsec: md.mtime_nsec() as u32,
+            ctime_sec: md.ctime(),
+            ctime_nsec: md.ctime_nsec() as u32,
+            hash: ZERO_HASH,
+            attrs: None,
+        }
+    }
+
+    fn matches_fingerprint(&self, fp: &HostFingerprint) -> bool {
+        self.dev == fp.dev
+            && self.ino == fp.ino
+            && self.mode == fp.mode
+            && self.uid == fp.uid
+            && self.gid == fp.gid
+            && self.nlink == fp.nlink
+            && self.size == fp.size
+            && self.mtime_sec == fp.mtime_sec
+            && self.mtime_nsec == fp.mtime_nsec
+            && self.ctime_sec == fp.ctime_sec
+            && self.ctime_nsec == fp.ctime_nsec
+    }
+
+    /// Whether the tree entry may be reused verbatim under this stat: the
+    /// stat equals the recorded fingerprint AND the entry is still exactly
+    /// the one recorded with it (kind checked by the caller; stat-identity
+    /// fields, content hash, and attrs hash all equal). Any overlay-side
+    /// divergence — an out-of-band write, an attrs rewrite, a commit-time
+    /// dir-hash change on a delta entry — fails here and the full read path
+    /// runs, so reuse never overrides what a full scan would have upserted.
+    fn entry_matches_fingerprint(&self, entry: &Entry, fp: &HostFingerprint) -> bool {
+        self.matches_fingerprint(fp)
+            && entry.mode == self.mode
+            && entry.uid == self.uid
+            && entry.gid == self.gid
+            && entry.hash == fp.hash
+            && entry.attrs == fp.attrs
+    }
+
+    fn fingerprint(&self, path: Vec<u8>) -> HostFingerprint {
+        HostFingerprint {
+            path,
+            dev: self.dev,
+            ino: self.ino,
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            nlink: self.nlink,
+            size: self.size,
+            mtime_sec: self.mtime_sec,
+            mtime_nsec: self.mtime_nsec,
+            ctime_sec: self.ctime_sec,
+            ctime_nsec: self.ctime_nsec,
+            hash: self.hash,
+            attrs: self.attrs,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OriginFingerprints {
+    by_path: HashMap<Vec<u8>, HostFingerprint>,
+    by_inode: HashMap<(u64, u64), Vec<Vec<u8>>>,
+}
+
+impl OriginFingerprints {
+    fn new(by_path: HashMap<Vec<u8>, HostFingerprint>) -> Self {
+        let mut by_inode: HashMap<(u64, u64), Vec<Vec<u8>>> = HashMap::new();
+        for fingerprint in by_path.values() {
+            by_inode
+                .entry((fingerprint.dev, fingerprint.ino))
+                .or_default()
+                .push(fingerprint.path.clone());
+        }
+        Self { by_path, by_inode }
+    }
 }
 
 pub struct HarvestSnapshot {
@@ -143,6 +484,10 @@ pub struct HarvestSnapshot {
     delta: BTreeMap<Vec<u8>, Entry>,
     entries: BTreeMap<Vec<u8>, Entry>,
     inode_origins: HashMap<(u64, u64), Hash>,
+    origin_fingerprints: OriginFingerprints,
+    /// Persisted per-path fingerprints from the last successful apply
+    /// (empty for metadata written before the cache existed).
+    fingerprints: HashMap<Vec<u8>, HostFingerprint>,
 }
 
 pub struct DirScan {
@@ -240,6 +585,7 @@ impl HostWorkspace {
                         materialized_head: seeded,
                         committed_head: seeded,
                         inode_origins: Vec::new(),
+                        fingerprints: Vec::new(),
                     },
                     stale: false,
                 };
@@ -328,6 +674,10 @@ impl HostWorkspace {
         })?;
         materialize_tree(&self.root, self.ws.store(), &entries)?;
         self.meta.inode_origins = inode_origins_from_disk(&self.root, self.ws.store(), &entries)?;
+        // The write pass rewrote file contents (truncate-writes move
+        // ctime/mtime even when the inode survives), so every fingerprint is
+        // stale; the next harvest takes the full path and re-records them.
+        self.meta.fingerprints = Vec::new();
         self.meta.materialized_head = head;
         self.meta.committed_head = head.or(self.meta.committed_head);
         self.store_meta()
@@ -391,7 +741,7 @@ impl HostWorkspace {
     /// Merge the directory's full state into the tree overlay: upsert new or
     /// changed entries, remove tree paths the directory no longer has, keep
     /// everything else (and `base_root`) untouched. Regular files, dirs, and
-    /// symlinks are supported; special files fail loudly. `harvest_prepare`
+    /// symlinks and socket nodes are supported; other special files fail loudly. `harvest_prepare`
     /// holds repository control only for its snapshot, `harvest_scan` reads
     /// files without registry/control, and `harvest_apply` revalidates under
     /// control before changing the overlay. GC/commit/checkpoint serialize
@@ -419,6 +769,16 @@ impl HostWorkspace {
                 .map(|origin| ((origin.dev, origin.ino), origin.inode_id))
                 .collect()
         };
+        let mut fingerprints: HashMap<Vec<u8>, HostFingerprint> =
+            HashMap::with_capacity(self.meta.fingerprints.len());
+        for fp in &self.meta.fingerprints {
+            fingerprints.insert(fp.path.clone(), fp.clone());
+        }
+        let origin_fingerprints = if fingerprints.is_empty() {
+            baseline_fingerprints(&self.root, &entries, &inode_origins, self.ws.store())?
+        } else {
+            fingerprints.clone()
+        };
         Ok(HarvestSnapshot {
             root: self.root.clone(),
             store: self.ws.repository().store_arc(),
@@ -426,14 +786,24 @@ impl HostWorkspace {
             delta,
             entries,
             inode_origins,
+            origin_fingerprints: OriginFingerprints::new(origin_fingerprints),
+            fingerprints,
         })
     }
 
     pub fn harvest_scan(snapshot: HarvestSnapshot) -> io::Result<DirScan> {
         let store = &snapshot.store;
-        let mut scanned = scan_directory(&snapshot.root)?;
+        let mut scanned = scan_directory(
+            &snapshot.root,
+            &snapshot.fingerprints,
+            &snapshot.entries,
+        )?;
         scanned.sort_by(|a, b| a.vpath.cmp(&b.vpath));
         let present: BTreeSet<Vec<u8>> = scanned.iter().map(|item| item.vpath.clone()).collect();
+        let current_inodes: BTreeMap<Vec<u8>, (u64, u64)> = scanned
+            .iter()
+            .map(|item| (item.vpath.clone(), (item.dev, item.ino)))
+            .collect();
         let mut stats = BTreeMap::new();
         let mut upserts = Vec::new();
         let mut report = HarvestReport::default();
@@ -441,37 +811,53 @@ impl HostWorkspace {
         let mut previous_inode_ids = snapshot.inode_origins.clone();
 
         for item in scanned {
-            stats.insert(
-                item.vpath.clone(),
-                ScanStat {
-                    dev: item.dev,
-                    ino: item.ino,
-                    mode: item.mode,
-                    size: item.content.len() as u64,
-                    mtime_sec: item.mtime_sec,
-                    mtime_nsec: item.mtime_nsec,
-                },
-            );
             let existing = snapshot.entries.get(&item.vpath).copied();
+            // scan_directory marked `cached` only when the stat equaled the
+            // recorded fingerprint AND the tree entry was still exactly the
+            // one recorded with it; the kind filter below is belt-and-
+            // suspenders. Anything else takes the full build path.
+            let cached_entry = if item.cached {
+                existing.filter(|entry| entry.kind == item.kind)
+            } else {
+                None
+            };
             let candidate = if item.kind == EntryKind::Tree {
-                build_scanned_entry(
-                    store,
-                    &item,
-                    existing,
-                    previous_inode_ids.get(&(item.dev, item.ino)).copied(),
-                )?
+                match cached_entry {
+                    Some(entry) => entry,
+                    None => build_scanned_entry(
+                        store,
+                        &item,
+                        existing,
+                        previous_inode_id(
+                            &snapshot,
+                            &present,
+                            &current_inodes,
+                            &previous_inode_ids,
+                            &item,
+                        ),
+                    )?,
+                }
             } else {
                 let key = (item.dev, item.ino);
                 if let Some(seen) = inodes.get_mut(&key) {
                     seen.members.push(item.vpath.clone());
                     seen.entry
                 } else {
-                    let entry = build_scanned_entry(
-                        store,
-                        &item,
-                        existing,
-                        previous_inode_ids.get(&(item.dev, item.ino)).copied(),
-                    )?;
+                    let entry = match cached_entry {
+                        Some(entry) => entry,
+                        None => build_scanned_entry(
+                            store,
+                            &item,
+                            existing,
+                            previous_inode_id(
+                            &snapshot,
+                            &present,
+                            &current_inodes,
+                            &previous_inode_ids,
+                            &item,
+                        ),
+                        )?,
+                    };
                     inodes.insert(
                         key,
                         HarvestedInode {
@@ -483,6 +869,24 @@ impl HostWorkspace {
                     entry
                 }
             };
+            stats.insert(
+                item.vpath.clone(),
+                ScanStat {
+                    dev: item.dev,
+                    ino: item.ino,
+                    mode: item.mode,
+                    uid: item.uid,
+                    gid: item.gid,
+                    nlink: item.nlink,
+                    size: item.size,
+                    mtime_sec: item.mtime_sec,
+                    mtime_nsec: item.mtime_nsec,
+                    ctime_sec: item.ctime_sec,
+                    ctime_nsec: item.ctime_nsec,
+                    hash: candidate.hash,
+                    attrs: candidate.attrs,
+                },
+            );
             if item.kind != EntryKind::Tree {
                 if let Some(id) = read_inode_id(store, &candidate).map_err(map_cas)? {
                     previous_inode_ids.insert((item.dev, item.ino), id);
@@ -562,36 +966,8 @@ impl HostWorkspace {
                 "agentvfs: workspace changed during harvest; retry",
             ));
         }
-        for (path, expected) in &scan.stats {
-            let components = vpath_components(path)?;
-            let host_path = resolve_host_path(&self.root, &components, false)?;
-            let metadata = std::fs::symlink_metadata(&host_path).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "agentvfs: host path {:?} changed during harvest: {error}; retry",
-                        String::from_utf8_lossy(path)
-                    ),
-                )
-            })?;
-            let actual = ScanStat {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                mode: metadata.mode(),
-                size: if metadata.is_dir() { 0 } else { metadata.len() },
-                mtime_sec: metadata.mtime(),
-                mtime_nsec: metadata.mtime_nsec() as u32,
-            };
-            if actual != *expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "agentvfs: host path {:?} changed during harvest; retry",
-                        String::from_utf8_lossy(path)
-                    ),
-                ));
-            }
-        }
+        let stats = scan.stats;
+        validate_scan_stats(&self.root, &stats)?;
 
         let store = self.ws.store();
         for (_, entry) in &scan.upserts {
@@ -644,6 +1020,14 @@ impl HostWorkspace {
             .inode_origins
             .into_iter()
             .map(|((dev, ino), inode_id)| InodeOrigin { dev, ino, inode_id })
+            .collect();
+        // Full latest fingerprints, recorded only after every mutation above
+        // succeeded (any earlier failure leaves the previous metadata, and
+        // therefore any cached reuse, untouched). `stats` iterates in vpath
+        // order, so the persisted list is deterministic.
+        self.meta.fingerprints = stats
+            .iter()
+            .map(|(path, stat)| stat.fingerprint(path.clone()))
             .collect();
         self.store_meta()?;
         Ok(scan.report)
@@ -774,12 +1158,12 @@ impl HostWorkspace {
             }
             Err(e) => return Err(e),
         }
-        let body = serde_json::to_string_pretty(&self.meta)
+        let body = serde_json::to_vec(&self.meta)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let tmp = dir.join(format!("{META_FILE}.tmp"));
         {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(body.as_bytes())?;
+            f.write_all(&body)?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, dir.join(META_FILE))?;
@@ -804,16 +1188,27 @@ struct Scanned {
     dev: u64,
     ino: u64,
     nlink: u64,
-    /// Guest-visible xattrs (reserved `agentvfs.*` names filtered).
+    /// lstat size in bytes (0 for dirs — see [`ScanStat::from_metadata`]).
+    size: u64,
+    /// Guest-visible xattrs (reserved `agentvfs.*` names filtered). Empty
+    /// when `cached` skipped the read.
     xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     mtime_sec: i64,
     mtime_nsec: u32,
-    /// File bytes, or the symlink target; empty for dirs.
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    /// File bytes, or the symlink target; empty for dirs — and empty when
+    /// `cached` skipped the read.
     content: Vec<u8>,
     /// `blake3("blob" || le64(len) || bytes)` — the whole-blob identity
     /// `write_blob` uses for every non-chunked path, computable without a
-    /// store write so an unchanged re-harvest writes nothing.
+    /// store write so an unchanged re-harvest writes nothing. ZERO_HASH when
+    /// `cached` skipped the read.
     stream_hash: Hash,
+    /// The stat matched the recorded fingerprint exactly AND the tree entry
+    /// is still the one recorded with it, so the reads above were skipped and
+    /// harvest_scan may reuse that entry verbatim.
+    cached: bool,
 }
 
 fn attach_validated(
@@ -1238,13 +1633,21 @@ fn precheck_materialize(
                     String::from_utf8_lossy(vpath)
                 )));
             }
-            EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+            EntryKind::Device | EntryKind::Fifo => {
                 return Err(invalid(format!(
                     "special file ({:?}) at {} cannot round-trip a plain \
                      directory workspace",
                     entry.kind,
                     String::from_utf8_lossy(vpath)
                 )));
+            }
+            EntryKind::Socket => {
+                if !entry.hash.is_zero() {
+                    return Err(invalid(format!(
+                        "socket entry {} unexpectedly carries blob content",
+                        String::from_utf8_lossy(vpath)
+                    )));
+                }
             }
         }
         // A file (blob/symlink) entry must never be an ancestor of another
@@ -1410,9 +1813,14 @@ fn materialize_tree(
                 }
                 apply_entry_metadata(store, &host, entry, entry.kind == EntryKind::Symlink)?;
             }
+            EntryKind::Socket => {
+                clear_dest(&host)?;
+                drop(std::os::unix::net::UnixListener::bind(&host)?);
+                apply_entry_metadata(store, &host, entry, false)?;
+            }
             // The pre-check rejects these before any mutation; this arm is
             // belt-and-suspenders for direct callers of materialize_tree.
-            EntryKind::Deleted | EntryKind::Device | EntryKind::Fifo | EntryKind::Socket => {
+            EntryKind::Deleted | EntryKind::Device | EntryKind::Fifo => {
                 return Err(invalid(format!(
                     "entry of kind {:?} at {} cannot be materialized",
                     entry.kind,
@@ -1430,10 +1838,186 @@ fn materialize_tree(
     Ok(())
 }
 
+/// Worker count for the apply-time host revalidation:
+/// `AGENTVFS_HARVEST_VALIDATE_THREADS`, valid 1..=32, default 8. Any other
+/// value — unparsable, zero, negative, out of range, non-UTF-8 — silently
+/// falls back to 8.
+fn validate_threads_from_env() -> usize {
+    const DEFAULT_THREADS: usize = 8;
+    const MAX_THREADS: usize = 32;
+    match std::env::var_os("AGENTVFS_HARVEST_VALIDATE_THREADS") {
+        None => DEFAULT_THREADS,
+        Some(raw) => raw
+            .to_str()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|count| (1..=MAX_THREADS).contains(count))
+            .unwrap_or(DEFAULT_THREADS),
+    }
+}
+
+/// One path's apply-time revalidation: exactly the read set the sequential
+/// loop performed (vpath_components → resolve_host_path → symlink_metadata)
+/// and the full ScanStat comparison, with hash/attrs carried from `expected`
+/// (store-side identity; a disk write cannot move them). Any deviation is
+/// WouldBlock so the caller retries the harvest.
+fn validate_scan_stat(root: &Path, path: &[u8], expected: &ScanStat) -> io::Result<()> {
+    let components = vpath_components(path)?;
+    let host_path = resolve_host_path(root, &components, false)?;
+    let metadata = std::fs::symlink_metadata(&host_path).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "agentvfs: host path {:?} changed during harvest: {error}; retry",
+                String::from_utf8_lossy(path)
+            ),
+        )
+    })?;
+    let mut actual = ScanStat::from_metadata(&metadata);
+    actual.hash = expected.hash;
+    actual.attrs = expected.attrs;
+    if actual != *expected {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "agentvfs: host path {:?} changed during harvest; retry",
+                String::from_utf8_lossy(path)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Apply-time host revalidation of every scanned path, under the repository
+/// control lock and before any overlay mutation: every path recorded at scan
+/// time is `lstat`-re-checked (see [`validate_scan_stat`]). The checks touch
+/// only the filesystem — no tree/store interaction — so for large scans they
+/// fan out over `AGENTVFS_HARVEST_VALIDATE_THREADS` workers via
+/// `std::thread::scope`; small inputs (and an explicit `1`) take the plain
+/// sequential loop. Every path is validated even after a chunk hits an error
+/// (no early exit leaves a worker unjoined), all workers are joined before
+/// the result is examined, and the FIRST error in the stats' vpath order is
+/// returned — deterministically, the same error the sequential loop produced.
+fn validate_scan_stats(root: &Path, stats: &BTreeMap<Vec<u8>, ScanStat>) -> io::Result<()> {
+    /// Spawning costs more than a handful of stats; below this the
+    /// sequential loop wins.
+    const SEQUENTIAL_MIN_PATHS: usize = 32;
+    let threads = validate_threads_from_env();
+    if threads == 1 || stats.len() < SEQUENTIAL_MIN_PATHS {
+        for (path, expected) in stats {
+            validate_scan_stat(root, path, expected)?;
+        }
+        return Ok(());
+    }
+    let items: Vec<(&Vec<u8>, &ScanStat)> = stats.iter().collect();
+    let chunk_len = items.len().div_ceil(threads);
+    let chunk_results = std::thread::scope(|scope| {
+        items
+            .chunks(chunk_len)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut first = None;
+                    for (path, expected) in chunk {
+                        if let Err(error) = validate_scan_stat(root, path, expected) {
+                            if first.is_none() {
+                                first = Some(error);
+                            }
+                        }
+                    }
+                    match first {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| {
+                // A panicking worker becomes an error instead of unwinding
+                // through the scope while the control lock is held.
+                handle.join().unwrap_or_else(|_| {
+                    Err(invalid("agentvfs: harvest revalidation worker panicked".to_string()))
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    // Chunks tile the vpath-ordered map contiguously, so the first failing
+    // chunk holds the first error in path order — same as sequential.
+    for result in chunk_results {
+        result?;
+    }
+    Ok(())
+}
+
+/// dev/ino reuse after remove+recreate must not become a hardlink identity.
+/// Preserve same-path inodes, links whose origin still exists, and new-path
+/// renames (including edits). Existing-path replacements with a changed ctime
+/// and a vanished origin take a new identity instead of aliasing the old group.
+fn reusable_inode_origin(
+    fingerprints: &OriginFingerprints,
+    present: &BTreeSet<Vec<u8>>,
+    current_inodes: &BTreeMap<Vec<u8>, (u64, u64)>,
+    previous_entries: &BTreeMap<Vec<u8>, Entry>,
+    item: &Scanned,
+) -> bool {
+    if let Some(fingerprint) = fingerprints.by_path.get(&item.vpath) {
+        if fingerprint.dev == item.dev && fingerprint.ino == item.ino {
+            return true;
+        }
+    }
+    fingerprints
+        .by_inode
+        .get(&(item.dev, item.ino))
+        .into_iter()
+        .flatten()
+        .filter_map(|path| fingerprints.by_path.get(path))
+        .any(|fingerprint| {
+        let key = (fingerprint.dev, fingerprint.ino);
+        if key != (item.dev, item.ino) {
+            return false;
+        }
+        if present.contains(&fingerprint.path) {
+            return current_inodes.get(&fingerprint.path) == Some(&key);
+        }
+        !previous_entries.contains_key(&item.vpath)
+            || (fingerprint.ctime_sec == item.ctime_sec
+                && fingerprint.ctime_nsec == item.ctime_nsec)
+    })
+}
+
+fn previous_inode_id(
+    snapshot: &HarvestSnapshot,
+    present: &BTreeSet<Vec<u8>>,
+    current_inodes: &BTreeMap<Vec<u8>, (u64, u64)>,
+    origins: &HashMap<(u64, u64), Hash>,
+    item: &Scanned,
+) -> Option<Hash> {
+    if reusable_inode_origin(
+        &snapshot.origin_fingerprints,
+        present,
+        current_inodes,
+        &snapshot.entries,
+        item,
+    ) {
+        origins.get(&(item.dev, item.ino)).copied()
+    } else {
+        None
+    }
+}
+
 /// Harvest-side walk: every entry lstat'd (symlinks never followed, so a
 /// directory symlink is recorded but never descended — the harvest cannot
-/// leave the root through it), specials rejected loudly.
-fn scan_directory(root: &Path) -> io::Result<Vec<Scanned>> {
+/// leave the root through it). Socket nodes keep their kind and metadata but
+/// no listener state; other special files are rejected loudly. When `fingerprints`
+/// (from the last successful apply) matches the current lstat on every field
+/// AND `entries` still holds exactly the tree entry recorded with that
+/// fingerprint, the file read / symlink read / xattr reads are skipped and
+/// `Scanned::cached` lets [`HarvestSnapshot`]'s consumer reuse the recorded
+/// entry; the O(N) lstat itself always runs.
+fn scan_directory(
+    root: &Path,
+    fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+) -> io::Result<Vec<Scanned>> {
     let mut out = Vec::new();
     let mut queue: VecDeque<(Vec<u8>, PathBuf)> = VecDeque::new();
     queue.push_back((b"/".to_vec(), root.to_path_buf()));
@@ -1453,38 +2037,11 @@ fn scan_directory(root: &Path) -> io::Result<Vec<Scanned>> {
             let child_host = entry.path();
             let st = std::fs::symlink_metadata(&child_host)?;
             let type_bits = st.mode() & 0o170000;
-            let mut scanned = Scanned {
-                vpath: child_v,
-                kind: EntryKind::Tree,
-                mode: st.mode() & 0o177777,
-                uid: st.uid(),
-                gid: st.gid(),
-                dev: st.dev(),
-                ino: st.ino(),
-                nlink: st.nlink(),
-                xattrs: read_xattrs(&child_host)?,
-                mtime_sec: st.mtime(),
-                mtime_nsec: st.mtime_nsec() as u32,
-                content: Vec::new(),
-                stream_hash: ZERO_HASH,
-            };
-            match type_bits {
-                0o040000 => {
-                    queue.push_back((scanned.vpath.clone(), child_host));
-                }
-                0o100000 => {
-                    scanned.kind = EntryKind::Blob;
-                    scanned.content = std::fs::read(&child_host)?;
-                    scanned.stream_hash = blob_stream_hash(scanned.content.len(), &scanned.content);
-                }
-                0o120000 => {
-                    scanned.kind = EntryKind::Symlink;
-                    scanned.content = std::fs::read_link(&child_host)?
-                        .as_os_str()
-                        .as_bytes()
-                        .to_vec();
-                    scanned.stream_hash = blob_stream_hash(scanned.content.len(), &scanned.content);
-                }
+            let kind = match type_bits {
+                0o040000 => EntryKind::Tree,
+                0o100000 => EntryKind::Blob,
+                0o120000 => EntryKind::Symlink,
+                0o140000 => EntryKind::Socket,
                 _ => {
                     return Err(invalid(format!(
                         "host workspace harvest: unsupported special file at {} ({})",
@@ -1498,6 +2055,63 @@ fn scan_directory(root: &Path) -> io::Result<Vec<Scanned>> {
                         }
                     )));
                 }
+            };
+            let stat = ScanStat::from_metadata(&st);
+            // Reuse requires the entry to be present, live, of the same kind,
+            // and still the exact entry the fingerprint was recorded with —
+            // a stat-only match with no usable entry would fabricate a
+            // zero-length blob from the skipped read.
+            let cached = fingerprints
+                .get(&child_v)
+                .is_some_and(|fp| {
+                    entries
+                        .get(&child_v)
+                        .is_some_and(|entry| entry.kind == kind && stat.entry_matches_fingerprint(entry, fp))
+                });
+            let mut scanned = Scanned {
+                vpath: child_v,
+                kind,
+                mode: stat.mode,
+                uid: stat.uid,
+                gid: stat.gid,
+                dev: stat.dev,
+                ino: stat.ino,
+                nlink: stat.nlink,
+                size: stat.size,
+                xattrs: Vec::new(),
+                mtime_sec: stat.mtime_sec,
+                mtime_nsec: stat.mtime_nsec,
+                ctime_sec: stat.ctime_sec,
+                ctime_nsec: stat.ctime_nsec,
+                content: Vec::new(),
+                stream_hash: ZERO_HASH,
+                cached,
+            };
+            if !cached {
+                scanned.xattrs = read_xattrs(&child_host)?;
+            }
+            match kind {
+                EntryKind::Tree => {
+                    queue.push_back((scanned.vpath.clone(), child_host));
+                }
+                EntryKind::Blob => {
+                    if !cached {
+                        scanned.content = std::fs::read(&child_host)?;
+                        scanned.stream_hash =
+                            blob_stream_hash(scanned.content.len(), &scanned.content);
+                    }
+                }
+                EntryKind::Symlink => {
+                    if !cached {
+                        scanned.content = std::fs::read_link(&child_host)?
+                            .as_os_str()
+                            .as_bytes()
+                            .to_vec();
+                        scanned.stream_hash =
+                            blob_stream_hash(scanned.content.len(), &scanned.content);
+                    }
+                }
+                _ => {}
             }
             out.push(scanned);
         }
@@ -1535,6 +2149,50 @@ fn scan_disk_paths(root: &Path) -> io::Result<Vec<(Vec<u8>, PathBuf, bool)>> {
     Ok(out)
 }
 
+fn baseline_fingerprints(
+    root: &Path,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+    origins: &HashMap<(u64, u64), Hash>,
+    store: &ObjectStore,
+) -> io::Result<HashMap<Vec<u8>, HostFingerprint>> {
+    let mut disk = HashMap::new();
+    for (vpath, host, _) in scan_disk_paths(root)? {
+        let stat = ScanStat::from_metadata(&std::fs::symlink_metadata(&host)?);
+        disk.insert((stat.dev, stat.ino), (vpath, stat));
+    }
+    let mut old_inodes: HashMap<Hash, Vec<(&Vec<u8>, &Entry)>> = HashMap::new();
+    for (vpath, entry) in entries {
+        if let Some(inode_id) = read_inode_id(store, entry).map_err(map_cas)? {
+            old_inodes.entry(inode_id).or_default().push((vpath, entry));
+        }
+    }
+    let mut result = HashMap::new();
+    for (key, (disk_path, stat)) in disk {
+        let Some(inode_id) = origins.get(&key) else {
+            continue;
+        };
+        let old_entries = old_inodes.get(inode_id);
+        let current_entry = entries.get(&disk_path);
+        let identities: Vec<(&Vec<u8>, &Entry)> = match old_entries {
+            Some(group) if group.iter().any(|(path, _)| **path == disk_path) => {
+                vec![(&disk_path, current_entry.expect("origin path must have a tree entry"))]
+            }
+            Some(group) => group.clone(),
+            None => match current_entry {
+                Some(entry) => vec![(&disk_path, entry)],
+                None => continue,
+            },
+        };
+        for (path, entry) in identities {
+            let mut fingerprint = stat.fingerprint(path.clone());
+            fingerprint.hash = entry.hash;
+            fingerprint.attrs = entry.attrs;
+            result.insert(path.clone(), fingerprint);
+        }
+    }
+    Ok(result)
+}
+
 fn blob_stream_hash(len: usize, content: &[u8]) -> Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"blob");
@@ -1554,6 +2212,18 @@ fn build_scanned_entry(
     existing: Option<Entry>,
     previous_inode_id: Option<Hash>,
 ) -> io::Result<Entry> {
+    // A cached item reached this function only when its recorded entry
+    // vanished or changed kind between scan_directory's reuse decision and
+    // here — which cannot happen (both read the same snapshot maps). The
+    // reads were skipped, so the content is absent: refuse loudly rather
+    // than fabricate a zero-length blob.
+    if item.cached && !matches!(item.kind, EntryKind::Tree | EntryKind::Socket) {
+        return Err(invalid(format!(
+            "agentvfs: harvest cache hit at {} has no entry to reuse; \
+             refusing to build from a skipped read",
+            String::from_utf8_lossy(&item.vpath)
+        )));
+    }
     let hash = match item.kind {
         EntryKind::Tree => ZERO_HASH,
         EntryKind::Blob | EntryKind::Symlink => {
@@ -1563,6 +2233,7 @@ fn build_scanned_entry(
                 store.write_blob(&item.content).map_err(map_cas)?
             }
         }
+        EntryKind::Socket => ZERO_HASH,
         _ => {
             return Err(invalid(format!(
                 "special file at {} cannot be harvested",
@@ -2008,5 +2679,102 @@ impl crate::workspace_session::WorkspaceSession for HostSession {
         hw.ensure_current()?;
         hw.harvest()?;
         Ok(Self::serialized_view(&hw)? == intent.tree)
+    }
+}
+
+
+#[cfg(test)]
+mod inode_origin_tests {
+    use super::*;
+
+    fn reusable_with_current(
+        fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
+        present: &BTreeSet<Vec<u8>>,
+        current: &BTreeMap<Vec<u8>, (u64, u64)>,
+        previous: &BTreeMap<Vec<u8>, Entry>,
+        item: &Scanned,
+    ) -> bool {
+        reusable_inode_origin(
+            &OriginFingerprints::new(fingerprints.clone()),
+            present,
+            current,
+            previous,
+            item,
+        )
+    }
+
+    fn reusable(
+        fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
+        present: &BTreeSet<Vec<u8>>,
+        previous: &BTreeMap<Vec<u8>, Entry>,
+        item: &Scanned,
+    ) -> bool {
+        let current = present
+            .iter()
+            .filter_map(|path| {
+                fingerprints.get(path).map(|fingerprint| {
+                    (path.clone(), (fingerprint.dev, fingerprint.ino))
+                })
+            })
+            .collect();
+        reusable_with_current(fingerprints, present, &current, previous, item)
+    }
+
+    fn fingerprint(path: &[u8], dev: u64, ino: u64, ctime: i64) -> HostFingerprint {
+        HostFingerprint {
+            path: path.to_vec(), dev, ino, mode: 0o100644, uid: 0, gid: 0,
+            nlink: 1, size: 0, mtime_sec: 0, mtime_nsec: 0,
+            ctime_sec: ctime, ctime_nsec: 0, hash: ZERO_HASH, attrs: None,
+        }
+    }
+
+    fn scanned(path: &[u8], dev: u64, ino: u64, ctime: i64) -> Scanned {
+        Scanned {
+            vpath: path.to_vec(), kind: EntryKind::Blob, mode: 0o100644,
+            uid: 0, gid: 0, dev, ino, nlink: 1, size: 0, xattrs: vec![],
+            mtime_sec: 0, mtime_nsec: 0, ctime_sec: ctime, ctime_nsec: 0,
+            content: vec![], stream_hash: ZERO_HASH, cached: false,
+        }
+    }
+
+    #[test]
+    fn reused_inode_from_a_removed_path_gets_a_new_identity() {
+        let fingerprints = HashMap::from([(b"/old".to_vec(), fingerprint(b"/old", 1, 7, 4))]);
+        let present = BTreeSet::new();
+        let previous = BTreeMap::from([(b"/new".to_vec(), Entry {
+            kind: EntryKind::Blob, hash: ZERO_HASH, mode: 0o100644,
+            uid: 0, gid: 0, attrs: None,
+        })]);
+        assert!(!reusable(&fingerprints, &present, &previous, &scanned(b"/new", 1, 7, 5)));
+        assert!(reusable(&fingerprints, &present, &BTreeMap::new(), &scanned(b"/new", 1, 7, 5)));
+        let present = BTreeSet::from([b"/old".to_vec()]);
+        assert!(reusable(&fingerprints, &present, &previous, &scanned(b"/new", 1, 7, 5)));
+    }
+
+    #[test]
+    fn old_path_with_a_new_inode_does_not_validate_a_hardlink() {
+        let fingerprints = HashMap::from([
+            (b"/a".to_vec(), fingerprint(b"/a", 1, 7, 4)),
+            (b"/b".to_vec(), fingerprint(b"/b", 1, 9, 4)),
+        ]);
+        let present = BTreeSet::from([b"/a".to_vec(), b"/b".to_vec()]);
+        let current = BTreeMap::from([
+            (b"/a".to_vec(), (1, 8)),
+            (b"/b".to_vec(), (1, 7)),
+        ]);
+        let previous = BTreeMap::from([(b"/b".to_vec(), Entry {
+            kind: EntryKind::Blob, hash: ZERO_HASH, mode: 0o100644,
+            uid: 0, gid: 0, attrs: None,
+        })]);
+        assert!(!reusable_with_current(
+            &fingerprints, &present, &current, &previous, &scanned(b"/b", 1, 7, 5),
+        ));
+    }
+
+    #[test]
+    fn same_path_and_missing_origin_have_explicit_outcomes() {
+        let fingerprints = HashMap::from([(b"/same".to_vec(), fingerprint(b"/same", 1, 7, 4))]);
+        assert!(reusable(&fingerprints, &BTreeSet::new(), &BTreeMap::new(), &scanned(b"/same", 1, 7, 9)));
+        assert!(!reusable(&HashMap::new(), &BTreeSet::new(), &BTreeMap::new(), &scanned(b"/new", 1, 7, 4)));
     }
 }

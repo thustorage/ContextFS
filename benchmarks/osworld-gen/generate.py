@@ -166,6 +166,7 @@ def build_env_and_agent(cfg, osworld_repo):
         provider_name=cfg["vm_provider"],
         path_to_vm=cfg.get("path_to_vm") or None,
         snapshot_name=cfg["snapshot_name"],
+        volume_size=cfg.get("volume_size"),
         action_space=agent.action_space,
         screen_size=(cfg.get("screen_width", 1920), cfg.get("screen_height", 1080)),
         headless=cfg.get("headless", True),

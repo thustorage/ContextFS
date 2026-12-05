@@ -263,3 +263,450 @@ fn repository_semantic_plugin_uses_the_operator_registry() {
     assert!(String::from_utf8_lossy(&content).contains("return 20"));
     assert!(matches!(plan.kind, agentvfs::merge::MergeKind::Merge));
 }
+
+fn configure_text(repo: &mut Repository, text: agentvfs::merge::TextMergeOptions) {
+    repo.configure_merge(
+        agentvfs::merge::MergeOptions {
+            text,
+            ..agentvfs::merge::MergeOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+}
+
+/// Commit base/ours/theirs for one path and publish the `base`/`ours`/
+/// `theirs` refs merge_plan consumes.
+fn three_commits(
+    store: &ObjectStore,
+    path: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+) -> (Hash, Hash, Hash) {
+    let base_commit = commit(store, &[(path, blob(store, base))], Vec::new());
+    store.write_ref("base", &base_commit).unwrap();
+    let ours_commit = commit(store, &[(path, blob(store, ours))], vec![base_commit]);
+    store.write_ref("ours", &ours_commit).unwrap();
+    let theirs_commit = commit(store, &[(path, blob(store, theirs))], vec![base_commit]);
+    store.write_ref("theirs", &theirs_commit).unwrap();
+    (base_commit, ours_commit, theirs_commit)
+}
+
+fn path_stages<'a>(
+    report: &'a agentvfs::merge::MergeReport,
+    path: &[u8],
+) -> &'a [agentvfs::merge::StageTrace] {
+    &report
+        .paths
+        .iter()
+        .find(|trace| trace.path == path)
+        .expect("path traced")
+        .stages
+}
+
+fn text_stage<'a>(
+    report: &'a agentvfs::merge::MergeReport,
+    path: &[u8],
+) -> &'a agentvfs::merge::StageTrace {
+    path_stages(report, path)
+        .iter()
+        .find(|stage| matches!(stage.stage, agentvfs::merge::MergeStage::Text))
+        .expect("text stage traced")
+}
+
+fn merged_content(store: &ObjectStore, merged: Hash, path: &str) -> Vec<u8> {
+    let hash = entries(store, merged)[path.as_bytes()].hash;
+    store.read_blob(&hash).unwrap()
+}
+
+#[test]
+fn text_merge_options_default_is_the_historical_budget() {
+    assert_eq!(
+        agentvfs::merge::TextMergeOptions::default(),
+        agentvfs::merge::TextMergeOptions {
+            enabled: true,
+            max_blob_bytes: 4 * 1024 * 1024,
+            max_output_bytes: 8 * 1024 * 1024,
+            max_diff_distance: 256,
+        }
+    );
+    assert_eq!(
+        agentvfs::merge::MergeOptions::default().text,
+        agentvfs::merge::TextMergeOptions::default()
+    );
+    let mut disabled = agentvfs::merge::MergeOptions::default();
+    disabled.text.enabled = false;
+    assert_ne!(disabled.digest(), agentvfs::merge::MergeOptions::default().digest());
+}
+
+#[test]
+fn repository_text_merge_default_budgets_merge_and_trace_applied() {
+    let (_dir, mut repo) = store();
+    configure_text(&mut repo, agentvfs::merge::TextMergeOptions::default());
+    let store = repo.store();
+    three_commits(
+        store,
+        "/notes.txt",
+        b"a\nb\nc\nd\n",
+        b"a\nours\nc\nd\n",
+        b"a\nb\ntheirs\nd\n",
+    );
+
+    let plan = repo.merge_plan("theirs", "ours").unwrap();
+    assert!(plan.conflicts.is_empty());
+    let report = repo.merge_report(&plan.id).unwrap().unwrap();
+    // Fixed stage order preserved: Operations, Chunks, Json, Text.
+    let stages = path_stages(&report, b"/notes.txt");
+    assert_eq!(stages.len(), 4);
+    assert!(matches!(stages[0].stage, agentvfs::merge::MergeStage::Operations));
+    assert!(matches!(stages[1].stage, agentvfs::merge::MergeStage::Chunks));
+    assert!(matches!(stages[2].stage, agentvfs::merge::MergeStage::Json));
+    assert!(matches!(stages[3].stage, agentvfs::merge::MergeStage::Text));
+    let expected_hash = store.write_blob(b"a\nours\ntheirs\nd\n").unwrap();
+    assert!(matches!(
+        text_stage(&report, b"/notes.txt").outcome,
+        agentvfs::merge::StageOutcome::Applied
+    ));
+    assert_eq!(
+        text_stage(&report, b"/notes.txt").output_hash,
+        Some(expected_hash)
+    );
+
+    let merged = repo.merge_commit(&plan.id).unwrap().commit;
+    assert_eq!(
+        merged_content(store, merged, "/notes.txt"),
+        b"a\nours\ntheirs\nd\n"
+    );
+}
+
+#[test]
+fn repository_text_merge_disabled_fails_closed_with_audit_reason() {
+    let (_dir, mut repo) = store();
+    let (_dir2, mut repo2) = store();
+    configure_text(
+        &mut repo,
+        agentvfs::merge::TextMergeOptions {
+            enabled: false,
+            ..agentvfs::merge::TextMergeOptions::default()
+        },
+    );
+    let store = repo.store();
+    let base = commit(
+        store,
+        &[
+            ("/notes.txt", blob(store, b"a\nb\nc\nd\n")),
+            ("/config.json", blob(store, br#"{"a":1,"b":2}"#)),
+        ],
+        Vec::new(),
+    );
+    store.write_ref("base", &base).unwrap();
+    let ours = commit(
+        store,
+        &[
+            ("/notes.txt", blob(store, b"a\nours\nc\nd\n")),
+            ("/config.json", blob(store, br#"{"a":3,"b":2}"#)),
+        ],
+        vec![base],
+    );
+    store.write_ref("ours", &ours).unwrap();
+    let theirs = commit(
+        store,
+        &[
+            ("/notes.txt", blob(store, b"a\nb\ntheirs\nd\n")),
+            ("/config.json", blob(store, br#"{"a":1,"b":4}"#)),
+        ],
+        vec![base],
+    );
+    store.write_ref("theirs", &theirs).unwrap();
+
+    // Non-overlapping text edits become an explicit conflict; the JSON
+    // layer is untouched and still merges its disjoint keys.
+    let plan = repo.merge_plan("theirs", "ours").unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].path, b"/notes.txt".to_vec());
+    assert_eq!(
+        plan.conflicts[0].kind,
+        agentvfs::merge::MergeConflictKind::BothModified
+    );
+
+    let report = repo.merge_report(&plan.id).unwrap().unwrap();
+    let text = text_stage(&report, b"/notes.txt");
+    match &text.outcome {
+        agentvfs::merge::StageOutcome::NotApplicable { reason } => {
+            assert!(reason.contains("disabled"), "{reason}")
+        }
+        other => panic!("expected a disabled text stage, got {other:?}"),
+    }
+    // Every other layer kept its fixed order and decision.
+    let stages = path_stages(&report, b"/notes.txt");
+    assert_eq!(stages.len(), 4);
+    assert!(matches!(stages[2].outcome, agentvfs::merge::StageOutcome::NotApplicable { .. }));
+    let json_stage = path_stages(&report, b"/config.json")
+        .iter()
+        .find(|stage| matches!(stage.stage, agentvfs::merge::MergeStage::Json))
+        .expect("json stage traced");
+    assert!(matches!(json_stage.outcome, agentvfs::merge::StageOutcome::Applied));
+
+    // The identical input auto-merges under the default configuration:
+    // only the option flips the outcome.
+    configure_text(&mut repo2, agentvfs::merge::TextMergeOptions::default());
+    let store2 = repo2.store();
+    three_commits(store2, "/notes.txt", b"a\nb\nc\nd\n", b"a\nours\nc\nd\n", b"a\nb\ntheirs\nd\n");
+    let plan2 = repo2.merge_plan("theirs", "ours").unwrap();
+    assert!(plan2.conflicts.is_empty());
+    let merged = repo2.merge_commit(&plan2.id).unwrap().commit;
+    assert_eq!(
+        merged_content(store2, merged, "/notes.txt"),
+        b"a\nours\ntheirs\nd\n"
+    );
+}
+
+#[test]
+fn repository_text_merge_distance_budget_fails_closed_then_merges_with_oracle() {
+    let file = |first: &str, tenth: &str, last: &str| -> Vec<u8> {
+        (1..=20)
+            .map(|n| {
+                let content = match n {
+                    1 => first,
+                    10 => tenth,
+                    20 => last,
+                    _ => "filler",
+                };
+                format!("{content}-{n:02}\n")
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let base_bytes = file("base", "base", "base");
+    let ours_bytes = file("ours", "base", "ours");
+    let theirs_bytes = file("base", "theirs", "base");
+    // Independent oracle: ours' first/last lines with theirs' tenth line.
+    let oracle = file("ours", "theirs", "ours");
+
+    let (_dir2, mut repo2) = store();
+    // A distance budget of 3 is below ours' edit distance (4): the stage
+    // must fail conservative instead of guessing.
+    let (_dir, mut repo) = store();
+    configure_text(
+        &mut repo,
+        agentvfs::merge::TextMergeOptions {
+            max_diff_distance: 3,
+            ..agentvfs::merge::TextMergeOptions::default()
+        },
+    );
+    let store = repo.store();
+    three_commits(store, "/notes.txt", &base_bytes, &ours_bytes, &theirs_bytes);
+    let plan = repo.merge_plan("theirs", "ours").unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].path, b"/notes.txt".to_vec());
+    let report = repo.merge_report(&plan.id).unwrap().unwrap();
+    assert!(matches!(
+        text_stage(&report, b"/notes.txt").outcome,
+        agentvfs::merge::StageOutcome::Rejected { .. }
+    ));
+
+    // Enlarging the budget merges the same inputs to the byte-exact oracle.
+    configure_text(
+        &mut repo2,
+        agentvfs::merge::TextMergeOptions {
+            max_diff_distance: agentvfs::merge::TextMergeOptions::MAX_DIFF_DISTANCE_LIMIT,
+            ..agentvfs::merge::TextMergeOptions::default()
+        },
+    );
+    let store2 = repo2.store();
+    three_commits(store2, "/notes.txt", &base_bytes, &ours_bytes, &theirs_bytes);
+    let plan2 = repo2.merge_plan("theirs", "ours").unwrap();
+    assert!(plan2.conflicts.is_empty());
+    let merged = repo2.merge_commit(&plan2.id).unwrap().commit;
+    assert_eq!(merged_content(store2, merged, "/notes.txt"), oracle);
+}
+
+#[test]
+fn repository_text_merge_blob_budget_binds_each_side() {
+    let file = |first: &str, last: &str| -> Vec<u8> {
+        (1..=16384)
+            .map(|n| match n {
+                1 => format!("{first}\n"),
+                16384 => format!("{last}\n"),
+                _ => format!("filler line {n:05} padding\n"),
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let base_bytes = file("base-00001", "base-16384");
+    let ours_bytes = file("ours-00001", "base-16384");
+    let theirs_bytes = file("base-00001", "theirs-16384");
+    let oracle = file("ours-00001", "theirs-16384");
+    assert!(base_bytes.len() > 64 * 1024);
+    assert!(base_bytes.len() < 4 * 1024 * 1024);
+
+    let (_dir2, mut repo2) = store();
+    // 64 KiB per-side budget: every side is oversized → conservative
+    // conflict, never a partial read or a guess.
+    let (_dir, mut repo) = store();
+    configure_text(
+        &mut repo,
+        agentvfs::merge::TextMergeOptions {
+            max_blob_bytes: 64 * 1024,
+            ..agentvfs::merge::TextMergeOptions::default()
+        },
+    );
+    let store = repo.store();
+    three_commits(store, "/big.txt", &base_bytes, &ours_bytes, &theirs_bytes);
+    let plan = repo.merge_plan("theirs", "ours").unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    let report = repo.merge_report(&plan.id).unwrap().unwrap();
+    assert!(matches!(
+        text_stage(&report, b"/big.txt").outcome,
+        agentvfs::merge::StageOutcome::Rejected { .. }
+    ));
+
+    // The same inputs merge under the default 4 MiB budget.
+    configure_text(&mut repo2, agentvfs::merge::TextMergeOptions::default());
+    let store2 = repo2.store();
+    three_commits(store2, "/big.txt", &base_bytes, &ours_bytes, &theirs_bytes);
+    let plan2 = repo2.merge_plan("theirs", "ours").unwrap();
+    assert!(plan2.conflicts.is_empty());
+    let merged = repo2.merge_commit(&plan2.id).unwrap().commit;
+    assert_eq!(merged_content(store2, merged, "/big.txt"), oracle);
+}
+
+#[test]
+fn repository_text_merge_output_budget_bounds_generated_result() {
+    let tail_base = b"tail-base\n".as_slice();
+    let tail_theirs = b"tail-theirs\n".as_slice();
+    let mut base_bytes = vec![b'y'; 512 * 1024];
+    base_bytes.push(b'\n');
+    base_bytes.extend_from_slice(tail_base);
+    let mut ours_bytes = vec![b'z'; 512 * 1024];
+    ours_bytes.push(b'\n');
+    ours_bytes.extend_from_slice(&base_bytes);
+    let mut theirs_bytes = base_bytes.clone();
+    theirs_bytes.truncate(theirs_bytes.len() - tail_base.len());
+    theirs_bytes.extend_from_slice(tail_theirs);
+    let mut oracle = ours_bytes.clone();
+    oracle.truncate(oracle.len() - tail_base.len());
+    oracle.extend_from_slice(tail_theirs);
+
+    let (_dir2, mut repo2) = store();
+    // A 256 KiB output budget rejects the ~1 MiB merged result even though
+    // the diffs themselves are trivial (distance 1 and 2).
+    let (_dir, mut repo) = store();
+    configure_text(
+        &mut repo,
+        agentvfs::merge::TextMergeOptions {
+            max_output_bytes: 256 * 1024,
+            ..agentvfs::merge::TextMergeOptions::default()
+        },
+    );
+    let store = repo.store();
+    three_commits(store, "/huge.txt", &base_bytes, &ours_bytes, &theirs_bytes);
+    let plan = repo.merge_plan("theirs", "ours").unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    let report = repo.merge_report(&plan.id).unwrap().unwrap();
+    assert!(matches!(
+        text_stage(&report, b"/huge.txt").outcome,
+        agentvfs::merge::StageOutcome::Rejected { .. }
+    ));
+
+    // The default 8 MiB output budget merges the same inputs exactly.
+    configure_text(&mut repo2, agentvfs::merge::TextMergeOptions::default());
+    let store2 = repo2.store();
+    three_commits(store2, "/huge.txt", &base_bytes, &ours_bytes, &theirs_bytes);
+    let plan2 = repo2.merge_plan("theirs", "ours").unwrap();
+    assert!(plan2.conflicts.is_empty());
+    let merged = repo2.merge_commit(&plan2.id).unwrap().commit;
+    assert_eq!(merged_content(store2, merged, "/huge.txt"), oracle);
+}
+
+#[test]
+fn repository_text_merge_rejects_zero_and_over_limit_budgets() {
+    let cases = [
+        (
+            agentvfs::merge::TextMergeOptions {
+                max_blob_bytes: 0,
+                ..agentvfs::merge::TextMergeOptions::default()
+            },
+            "text.max_blob_bytes",
+        ),
+        (
+            agentvfs::merge::TextMergeOptions {
+                max_output_bytes: 0,
+                ..agentvfs::merge::TextMergeOptions::default()
+            },
+            "text.max_output_bytes",
+        ),
+        (
+            agentvfs::merge::TextMergeOptions {
+                max_diff_distance: 0,
+                ..agentvfs::merge::TextMergeOptions::default()
+            },
+            "text.max_diff_distance",
+        ),
+        (
+            agentvfs::merge::TextMergeOptions {
+                max_diff_distance: agentvfs::merge::TextMergeOptions::MAX_DIFF_DISTANCE_LIMIT + 1,
+                ..agentvfs::merge::TextMergeOptions::default()
+            },
+            "text.max_diff_distance",
+        ),
+        (
+            agentvfs::merge::TextMergeOptions {
+                max_blob_bytes: agentvfs::merge::TextMergeOptions::MAX_BLOB_BYTES_LIMIT + 1,
+                ..agentvfs::merge::TextMergeOptions::default()
+            },
+            "text.max_blob_bytes",
+        ),
+        (
+            agentvfs::merge::TextMergeOptions {
+                max_output_bytes: agentvfs::merge::TextMergeOptions::MAX_OUTPUT_BYTES_LIMIT + 1,
+                ..agentvfs::merge::TextMergeOptions::default()
+            },
+            "text.max_output_bytes",
+        ),
+    ];
+    for (text, field) in cases {
+        let (_dir, mut repo) = store();
+        let error = repo
+            .configure_merge(
+                agentvfs::merge::MergeOptions {
+                    text,
+                    ..agentvfs::merge::MergeOptions::default()
+                },
+                None,
+            )
+            .expect_err("invalid text budget must fail closed");
+        assert!(
+            error.to_string().contains(field),
+            "error {error:?} must name {field}"
+        );
+    }
+
+    // A rejected configure leaves the repository on its previous options:
+    // the follow-up merge keeps working instead of inheriting the bad
+    // configuration.
+    let (_dir, mut repo) = store();
+    let error = repo
+        .configure_merge(
+            agentvfs::merge::MergeOptions {
+                text: agentvfs::merge::TextMergeOptions {
+                    max_blob_bytes: 0,
+                    ..agentvfs::merge::TextMergeOptions::default()
+                },
+                ..agentvfs::merge::MergeOptions::default()
+            },
+            None,
+        )
+        .expect_err("zero blob budget must be rejected");
+    assert!(error.to_string().contains("text.max_blob_bytes"));
+    let store = repo.store();
+    three_commits(store, "/notes.txt", b"a\nb\nc\nd\n", b"a\nours\nc\nd\n", b"a\nb\ntheirs\nd\n");
+    let plan = repo.merge_plan("theirs", "ours").unwrap();
+    assert!(plan.conflicts.is_empty());
+    let merged = repo.merge_commit(&plan.id).unwrap().commit;
+    assert_eq!(
+        merged_content(store, merged, "/notes.txt"),
+        b"a\nours\ntheirs\nd\n"
+    );
+}

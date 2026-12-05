@@ -431,7 +431,10 @@ def default_respond(run_dir, req, ok, extra=None):
     payload = {"ok": ok}
     if extra:
         payload.update(extra)
-    (run_dir / "run" / f"go-{req['seq']}.json").write_text(json.dumps(payload))
+    destination = run_dir / "run" / f"go-{req['seq']}.json"
+    temporary = destination.with_name(f".{destination.name}.tmp-{threading.get_ident()}")
+    temporary.write_text(json.dumps(payload))
+    os.replace(temporary, destination)
 
 
 def _cumulative_join_store(out_dir):

@@ -38,7 +38,7 @@ from adapters_fc import FcAgentvfsAdapter  # noqa: E402
 
 PARENT = "2" * 64          # mem_base: the previous landed manifest
 MANIFEST = "b" * 64        # the fake split's stdout (the new mhash)
-FS_ROOT = "cafe1234"       # store_dump's branch root
+FS_ROOT = "cafe1234"       # runtime/prepare's workspace root
 
 
 @contextlib.contextmanager
@@ -99,6 +99,15 @@ class _FakeRuns:
                 argv, 0, f"branch=main root={FS_ROOT}", "")
         if exe == "du":
             return subprocess.CompletedProcess(argv, 0, "0\t/store", "")
+        if exe == "firecracker" and argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "Firecracker v1.17.0-dev\n", "")
+        if exe == "curl" and argv[-1].endswith("/runtime/prepare"):
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"tree": FS_ROOT, "expected_old": None}), "")
+        if exe == "curl" and argv[-1].endswith("/runtime/publish"):
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"commit": FS_ROOT}), "")
         if exe == "memsnap" and len(argv) > 1:
             if argv[1] == "prefault-plan":
                 rc, out, err = self.plan

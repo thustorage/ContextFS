@@ -183,6 +183,43 @@ def test_below_threshold_then_done(tmp):
     print("below-threshold completes: ok")
 
 
+def test_expected_fc_replacement_is_not_an_early_exit(tmp):
+    a = _fake_adapter(tmp)
+    original = a.fc_proc
+    original_wait = original.wait
+
+    def slow_wait(timeout=None):
+        time.sleep(2)
+        return original_wait(timeout)
+
+    original.wait = slow_wait
+    (a.sandbox / "guest.log").write_text("boot\n")
+    box = {}
+
+    def run():
+        try:
+            a.wait_done()
+            box["rc"] = "returned"
+        except Exception as error:  # noqa: BLE001
+            box["rc"] = f"raised {type(error).__name__}: {error}"
+
+    waiter = threading.Thread(target=run, daemon=True)
+    waiter.start()
+    try:
+        time.sleep(0.2)
+        a._kill_active()
+        a.fc_proc = subprocess.Popen(["sleep", "120"])
+        with open(a.sandbox / "guest.log", "a") as handle:
+            handle.write("ASRUN_DONE rc=0\n")
+        waiter.join(timeout=10)
+        assert box.get("rc") == "returned", box
+    finally:
+        if a.fc_proc is not None:
+            _stop(a)
+        waiter.join(timeout=10)
+    print("expected VM replacement: ok")
+
+
 def test_clean_done(tmp):
     a = _fake_adapter(tmp)
     try:
@@ -287,6 +324,8 @@ if __name__ == "__main__":
         test_below_threshold_then_done(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         test_clean_done(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_expected_fc_replacement_is_not_an_early_exit(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         test_serve_hint_collection_binds_actual_manifest(tmp)
     with tempfile.TemporaryDirectory() as tmp:

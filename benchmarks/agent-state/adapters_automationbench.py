@@ -248,6 +248,24 @@ class AbFcAdapter(FcAgentvfsAdapter):
 
     name = "ab-agentvfs-fc"
 
+    def prepare(self):
+        boot = self._fixture_dir() / ("boot-dax.rafs" if self._dax() else "boot.rafs")
+        sources = [
+            HERE / "replay_driver.py", HERE / "guest-init-automationbench.sh",
+            HERE / "annotate.py", HERE / "rbapply.c",
+            REPO / "benchmarks/automationbench-gen/ab_playback.py",
+            task_def_path(self.iid),
+            REPO / "benchmarks/automationbench-gen/frozen" / f"{self.iid}.steps.jsonl",
+        ]
+        expected = subprocess.check_output(["sha256sum", *map(str, sources)], text=True)
+        try:
+            actual = (boot.parent / ".input-sha256").read_text()
+        except OSError:
+            actual = None
+        if not boot.exists() or boot.stat().st_size == 0 or actual != expected:
+            self._build_fixture(self._dax())
+        super().prepare()
+
     def _fixture_dir(self):
         return FC_FIX / f"ab-{self.iid}"
 
@@ -268,20 +286,36 @@ class AbAgentenvAdapter(AgentenvFcAdapter):
 
     def prepare(self):
         t0 = time.perf_counter()
+        requested_memory_mb = int(os.environ.get(
+            "AGENTVFS_AB_AENV_MEM_MB", self.MEM_MB))
         sb = aenv_api("POST", "/sandboxes-cold",
                       {"image": registry_image(),
                        "timeout": AENV_TTL,
                        # heap payload is the ~250MB helper heap + guest
                        # basics; the class default covers it (env override
                        # for triage, the TB/TA precedent)
-                       "memoryMB": int(os.environ.get(
-                           "AGENTVFS_AB_AENV_MEM_MB", self.MEM_MB)),
+                       "memoryMB": requested_memory_mb,
                        "autoPause": False,
                        "allowInternetAccess": False},  # replay is network-off
                       timeout=3600)  # first use converts the OCI image
         self.sid = sb["sandboxID"]
+        self.envd_token = sb.get("envdAccessToken")
         self.prepare_s = round(time.perf_counter() - t0, 1)
         self._wait_envd(self.sid)
+        rc, out = self._exec("awk '/^MemTotal:/{print $2}' /proc/meminfo")
+        if rc != 0:
+            raise RuntimeError(f"guest memory probe failed: rc={rc} {out[:200]}")
+        guest_memory = {
+            "requested_memory_mb": requested_memory_mb,
+            "mem_total_kib": int(out.strip()),
+            "sandbox_id": self.sid,
+            "source": "/proc/meminfo",
+        }
+        (self.run_dir / "run").mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "run" / "guest-memory.json").write_text(
+            json.dumps(guest_memory, indent=2) + "\n")
+        if requested_memory_mb == 4096 and guest_memory["mem_total_kib"] < 3_500_000:
+            raise RuntimeError(f"unexpectedly small 4-GiB guest: {guest_memory}")
         self._put("/work/replay_driver.py",
                   Path(self.cfg["driver"]).read_bytes())
         self._put("/work/annotated.jsonl",

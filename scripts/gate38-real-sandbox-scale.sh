@@ -5,10 +5,14 @@
 set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-$ROOT/out/gate38-real-sandbox-scale}
-REPO_BIN=$ROOT/target/debug/agentvfs-repo
-NYDUSD=$ROOT/target/debug/nydusd
+BUILD_PROFILE=${BUILD_PROFILE:-debug}
+case "$BUILD_PROFILE" in debug|release) ;; *) echo "BUILD_PROFILE must be debug or release" >&2; exit 2;; esac
+CARGO_PROFILE_ARGS=()
+if [[ $BUILD_PROFILE == release ]]; then CARGO_PROFILE_ARGS=(--release); fi
+REPO_BIN=$ROOT/target/$BUILD_PROFILE/agentvfs-repo
+NYDUSD=$ROOT/target/$BUILD_PROFILE/nydusd
 FC_DIR=$ROOT/thirdparty/firecracker
-FC=$FC_DIR/build/cargo_target/debug/firecracker
+FC=$FC_DIR/build/cargo_target/$BUILD_PROFILE/firecracker
 mkdir -p "$OUT"
 LOG=$OUT/gate38.log
 : >"$LOG"
@@ -20,7 +24,7 @@ say() { echo "[gate38 $(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 }
 
 say "RUN lazy_cache_tests"
-cargo test -p agentvfs --locked --lib lazy_ >"$OUT/lazy-cache.log" 2>&1 || {
+cargo test -p agentvfs --locked --lib lazy_ "${CARGO_PROFILE_ARGS[@]}" >"$OUT/lazy-cache.log" 2>&1 || {
   tail -35 "$OUT/lazy-cache.log" | while read -r line; do say "  | $line"; done
   say "GATE38_FAIL lazy_cache_tests"
   exit 1
@@ -28,12 +32,12 @@ cargo test -p agentvfs --locked --lib lazy_ >"$OUT/lazy-cache.log" 2>&1 || {
 grep -E '^test result:' "$OUT/lazy-cache.log" | while read -r line; do say "  $line"; done
 
 say "RUN build_current"
-cargo build -p agentvfs --locked --bin agentvfs-repo >"$OUT/build-repo.log" 2>&1 || {
+cargo build -p agentvfs --locked --bin agentvfs-repo "${CARGO_PROFILE_ARGS[@]}" >"$OUT/build-repo.log" 2>&1 || {
   tail -35 "$OUT/build-repo.log" | while read -r line; do say "  | $line"; done
   say "GATE38_FAIL build_agentvfs_repo"
   exit 1
 }
-cargo build -p nydusd --locked >"$OUT/build-nydusd.log" 2>&1 || {
+cargo build -p nydusd --locked "${CARGO_PROFILE_ARGS[@]}" >"$OUT/build-nydusd.log" 2>&1 || {
   tail -35 "$OUT/build-nydusd.log" | while read -r line; do say "  | $line"; done
   say "GATE38_FAIL build_nydusd"
   exit 1
@@ -43,7 +47,7 @@ if [[ ! -x $FC ]]; then
     mkdir -p "$FC_DIR/build/seccomp-shim"
     ln -sf /lib/x86_64-linux-gnu/libseccomp.so.2 "$FC_DIR/build/seccomp-shim/libseccomp.so"
   fi
-  (cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" cargo build) \
+  (cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" cargo build "${CARGO_PROFILE_ARGS[@]}") \
     >"$OUT/build-firecracker.log" 2>&1 || {
     tail -35 "$OUT/build-firecracker.log" | while read -r line; do say "  | $line"; done
     say "GATE38_FAIL build_firecracker"

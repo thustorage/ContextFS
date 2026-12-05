@@ -276,7 +276,7 @@ MEMSNAP = os.environ.get(
 STORE_DUMP = os.environ.get(
     "AGENTVFS_STORE_DUMP_BIN",
     "/home/zzh/agentvfs-public/target/release/store_dump")
-FIX = Path("/mnt/disk/agentstate/fc-fixture")
+FIX = Path(os.environ.get("AGENTVFS_FC_FIXTURE", "/mnt/disk/agentstate/fc-fixture"))
 
 
 def sh(cmd, check=True, **kw):
@@ -363,7 +363,8 @@ class FcAgentvfsAdapter:
         self.run_dir = cfg["run_dir"]
         # short path: unix sockets cap at ~108 chars (SUN_LEN); the gate
         # scripts use /tmp for the same reason
-        self.sandbox = Path(f"/mnt/disk/asfc/{os.getpid()}")
+        self.sandbox = Path(os.environ.get(
+            "AGENTVFS_FC_SANDBOX_BASE", "/mnt/disk/asfc")) / str(os.getpid())
         self.act = self.sandbox       # active FC+daemon dir (pool claim moves it)
         # Phase 17-F1 decision cell: AGENTVFS_FC_STORE_BASE relocates the
         # pack store (default <sandbox>/store) — e.g. a /dev/shm base to
@@ -374,6 +375,7 @@ class FcAgentvfsAdapter:
         self.ckpt_snap = {}
         self.ckpt_manifest = {}
         self.fc_proc = None
+        self._fc_state_lock = threading.RLock()
         self.nydusd_proc = None
         self.serve_proc = None
         self.fifo_fd = None
@@ -1039,6 +1041,9 @@ class FcAgentvfsAdapter:
             stderr=subprocess.DEVNULL, env=env)
         deadline = time.time() + 30
         while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"nydusd exited with rc={proc.returncode} before becoming ready — see {dir}/nydusd.log")
             if (dir / "vhost.sock").exists() and (dir / "api.sock").exists():
                 return proc
             time.sleep(0.2)
@@ -1123,33 +1128,36 @@ class FcAgentvfsAdapter:
         raise RuntimeError(f"memsnap family serve sockets never appeared — see {log_path}")
 
     def _kill_active(self):
-        for p in (self.fc_proc, self.nydusd_proc):
-            if p and p.poll() is None:
-                p.kill()
-        if self.serve_proc:
-            if self._fc_serve_hints():
-                try:
-                    rc = self.serve_proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    self.serve_proc.kill()
-                    rc = None
-                if rc == 0 and self.active_serve:
+        with self._fc_state_lock:
+            for p in (self.fc_proc, self.nydusd_proc):
+                if p and p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=10)
+            if self.serve_proc:
+                if self._fc_serve_hints():
                     try:
-                        text = (self.active_serve["dir"] / "serve.log").read_text(
-                            errors="replace")
-                        self._record_serve_thint(self.active_serve["manifest"], text)
-                    except OSError:
-                        pass
-            elif self.serve_proc.poll() is None:
-                self.serve_proc.kill()
-        self.active_serve = None
-        self.fc_proc = self.nydusd_proc = self.serve_proc = None
-        for f in ("vhost.sock", "api.sock", "fc.sock",
-                  "serve.sock", "serve-backend.sock"):
-            try:
-                (self.act / f).unlink()
-            except FileNotFoundError:
-                pass
+                        rc = self.serve_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.serve_proc.kill()
+                        rc = None
+                    if rc == 0 and self.active_serve:
+                        try:
+                            text = (self.active_serve["dir"] / "serve.log").read_text(
+                                errors="replace")
+                            self._record_serve_thint(self.active_serve["manifest"], text)
+                        except OSError:
+                            pass
+                elif self.serve_proc.poll() is None:
+                    self.serve_proc.kill()
+                self.serve_proc.wait(timeout=10)
+            self.active_serve = None
+            self.fc_proc = self.nydusd_proc = self.serve_proc = None
+            for f in ("vhost.sock", "api.sock", "fc.sock",
+                      "serve.sock", "serve-backend.sock"):
+                try:
+                    (self.act / f).unlink()
+                except FileNotFoundError:
+                    pass
 
     # ---------------------------------------------------------- warm pool
     # FC-only by design (see module docstring): a pre-spawned daemon on the
@@ -1235,9 +1243,11 @@ class FcAgentvfsAdapter:
 
     def prepare(self):
         self.fixture = self._fixture_dir()
-        if not (self.fixture / "boot.rafs").exists():
+        boot = self.fixture / "boot.rafs"
+        if not boot.exists() or boot.stat().st_size == 0:
             self._build_fixture(dax=False)
-        if self._dax() and not self._fixture_bootstrap().exists():
+        bootstrap = self._fixture_bootstrap()
+        if self._dax() and (not bootstrap.exists() or bootstrap.stat().st_size == 0):
             # DAX pack variant (uncompressed blob); the record fixture stays
             # untouched — separate boot-dax.rafs / blobs-dax / irfs-dax files
             self._build_fixture(dax=True)
@@ -1670,7 +1680,13 @@ class FcAgentvfsAdapter:
             if "ASRUN_DONE" in text:
                 self._land_guest_logs(text)
                 return
-            if self.fc_proc and self.fc_proc.poll() is not None:
+            with self._fc_state_lock:
+                fc_proc = self.fc_proc
+                fc_exited = fc_proc is not None and fc_proc.poll() is not None
+                fc_pid = fc_proc.pid if fc_proc is not None else None
+                fc_returncode = fc_proc.returncode if fc_proc is not None else None
+                act = self.act
+            if fc_exited:
                 if "ASRUN_LOG_END" in text:
                     # the guest's last serial bytes (the exec-log tail /
                     # EXECLOG_END / ASRUN_DONE / the reboot error line)
@@ -1687,7 +1703,9 @@ class FcAgentvfsAdapter:
                     self._land_guest_logs(text)
                     return
                 tail = text[-2000:]
-                raise RuntimeError(f"FC exited early, guest.log tail:\n{tail}")
+                raise RuntimeError(
+                    f"FC exited early rc={fc_returncode} pid={fc_pid} "
+                    f"act={act}, guest.log tail:\n{tail}")
             time.sleep(1)
 
     def teardown(self):
@@ -2263,7 +2281,18 @@ class FcAgentvfsAdapter:
                 out["mem_land_reason"] = reason
             return out
         if runtime_prepared is not None:
-            self._runtime_publish(runtime_prepared, mhash)
+            try:
+                self._runtime_publish(runtime_prepared, mhash)
+            except Exception as e:  # noqa: BLE001 — post_verb must not strand the guest
+                self.pending_mem_land = None
+                out = {
+                    "mem_land_error": f"runtime publish: {type(e).__name__}: {str(e)[:300]}",
+                    "mem_watermark": "captured",
+                    "mem_land_us": int((time.perf_counter() - t0) * 1e6),
+                }
+                if reason:
+                    out["mem_land_reason"] = reason
+                return out
         self.ckpt_manifest[label] = mhash
         self.mem_base = mhash
         # manifest v4: the landed Diff's depth is the capture-time one —
@@ -2625,8 +2654,6 @@ class FcAgentvfsAdapter:
         # — it embeds DEVICE_STATE (the memory/fs pairing) and cannot be
         # read live. Stock mode keeps mem_file_path exactly as before.
         runtime_prepared = None
-        if not self._block():
-            runtime_prepared = self._runtime_prepare()
         create_body = {"snapshot_path": str(self.sandbox / f"snap-{label}.vmstate")}
         m_fadv = 0   # p51: set by the live arm after resume (see _live_fadv)
         m_rewarm = 0  # p52: set by the live BLOCK arm (see _live_rewarm)
@@ -2648,6 +2675,10 @@ class FcAgentvfsAdapter:
                 f"(is the vendored FC rebuilt at the state-only-snapshot "
                 f"commit a6d4e8f7? cargo build in thirdparty/firecracker): "
                 f"{resp_create[:300]}")
+        if not self._block():
+            # DEVICE_STATE save advances the branch inside snapshot/create.
+            # Prepare at this same paused instant so expected_old names that commit.
+            runtime_prepared = self._runtime_prepare()
         t_snap = (time.perf_counter() - t1) * 1e6
         # TRACK (AGENTVFS_FC_TRACK=1): the true-dirty contract — a live Diff
         # split takes its present set from KVM's own dirty log instead of
@@ -3858,6 +3889,7 @@ class FcAgentvfsAdapter:
                     pass
         return {
             "verb": "fork", "label": label, "n": n,
+            "resume_step": extra["pc"] + 1, "fork_len": fork_len,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "status": "ok" if all(c["done"] for c in per_child) else "failed",
             "children": per_child,

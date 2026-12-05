@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """agentenv-FC baseline adapter — AgentENV production VM fork (spec R2).
 
-Per cell: one AgentENV sandbox (Firecracker + overlaybd + envd; server at
-AENV_SERVER, vendored at thirdparty/AgentENV) cold-created from the
+Per cell: one AgentENV sandbox (Firecracker + overlaybd + envd; server selected
+by AGENTVFS_AENV_SERVER) cold-created from the
 instance's SWE-bench OCI image. The replay driver runs in-guest with the
 file transport (atverb/go mailbox in /work/run); the host services it by
-polling over `aenv exec` (envd's process.Start), and moves files over
-envd's POST/GET /files through the server proxy (aenv exec has no stdin).
+polling envd's process.Start over HTTP, and moves files over envd's
+POST/GET /files through the server proxy.
 
   checkpoint k: POST /sandboxes/{id}/snapshots — the server pauses the VM,
                 seals the overlaybd upper layer, packages a diff memory
@@ -24,8 +24,9 @@ envd's POST/GET /files through the server proxy (aenv exec has no stdin).
                 snapshotted in place (keeps running) and N children resume
                 from that memory+disk state. Children are parked at the
                 fork verb's go-wait; each gets go-<seq_f> with resume_step
-                + fork_len. The verb blocks until every child has replayed
-                the suffix and the probe hash is verified (agentvfs-fc
+                + fork_len. The fork-instant probe is checked before suffix
+                execution (the suffix may overwrite it). The verb blocks
+                until every child has replayed the suffix (agentvfs-fc
                 semantics: latency = children booted + suffix done), then
                 records the children's writable uppers (host-side walk of
                 firecracker-work/agentenv-fc-*/overlaybd/upper.*) and
@@ -34,7 +35,10 @@ envd's POST/GET /files through the server proxy (aenv exec has no stdin).
 TTL gotcha: sandboxes expire (timeout); every create/fork here sets 3600s
 and autoPause=false so cells don't die mid-run.
 """
+import base64
+import http.client
 import json
+import os
 import re
 import subprocess
 import time
@@ -47,17 +51,18 @@ from adapters_git import cumulative_enabled, du_bytes, wait_done_timeout_s
 REPO = Path(__file__).resolve().parents[2]
 # RELEASE is the record binary since the 2026-08-24 SWE-bench re-test
 # config: AgentENV v0.1.3 (7f4a9b9 — KVM dirty tracking default-on, the
-# 07933a6-era numbers are a different baseline on both axes, §1). Debug via
-# editing here; no env override.
-AENV = str(REPO / "thirdparty/AgentENV/target/release/aenv")
-SERVER = "http://localhost:8000"
-API_KEY = "agentstate-swe-bench-retest-2026"  # v0.1.3 validates: 32–256 URL-safe chars
+# 07933a6-era numbers are a different baseline on both axes, §1). Environment
+# overrides allow isolated servers and stores without editing the adapter.
+AENV = os.environ.get(
+    "AGENTVFS_AENV_CLI", str(REPO / "thirdparty/AgentENV/target/release/aenv"))
+SERVER = os.environ.get("AGENTVFS_AENV_SERVER", "http://localhost:8000")
+API_KEY = os.environ.get("AENV_API_KEY", "agentstate-swe-bench-retest-2026")
 TTL = 3600          # sandbox lifetime, seconds (generous on purpose)
 GRUN = "/work/run"  # in-guest run dir (file-transport mailbox)
 # host-side snapshot store (A4): the API's diskSizeMB is the 64 GiB virtual
 # disk, not the snapshot delta, so checkpoint store cost is du'd here
-SNAP_STORES = [Path("/mnt/disk/agentenv/home/snapshot-store"),
-               Path("/mnt/disk/agentenv/home/snapshot-local-cache")]
+AENV_HOME = Path(os.environ.get("AENV_HOME_PATH", "/mnt/disk/agentenv/home"))
+SNAP_STORES = [AENV_HOME / "snapshot-store", AENV_HOME / "snapshot-local-cache"]
 
 # Post-restore egress quirk (gate14 v5 cause E): a sandbox resumed from a
 # snapshot lands in a fresh netns whose outbound packets are silently DROPPED,
@@ -125,11 +130,40 @@ PYEOF"""
 
 
 def snap_store_bytes():
-    return sum(du_bytes(store) for store in SNAP_STORES)
+    total = 0
+    seen = set()
+    for root in SNAP_STORES:
+        if not root.exists():
+            continue
+        for directory, dirnames, filenames in os.walk(root):
+            for name in dirnames + filenames:
+                path = Path(directory) / name
+                try:
+                    stat = path.lstat()
+                except FileNotFoundError:
+                    continue
+                key = (stat.st_dev, stat.st_ino)
+                if key not in seen:
+                    seen.add(key)
+                    total += stat.st_size
+    return total
 
 
 def image_name(iid, arch="x86_64"):
     return f"swebench/sweb.eval.{arch}.{iid.lower().replace('__', '_1776_')}:latest"
+
+
+def urlopen_connect_retry(request, timeout):
+    for attempt in range(8):
+        try:
+            return urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, ConnectionRefusedError) or attempt == 7:
+                raise
+            delay = min(0.25 * (2 ** attempt), 2.0)
+            print(f"AgentENV connection refused at {request.full_url}; "
+                  f"retry {attempt + 1}/7 in {delay:.2f}s", flush=True)
+            time.sleep(delay)
 
 
 def api(method, path, body=None, timeout=900):
@@ -138,7 +172,7 @@ def api(method, path, body=None, timeout=900):
         SERVER + path, data=data, method=method,
         headers={"X-API-Key": API_KEY, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urlopen_connect_retry(req, timeout) as r:
             raw = r.read().decode()
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"{method} {path} -> {e.code}: "
@@ -158,6 +192,9 @@ class AgentenvFcAdapter:
         self.iid = cfg["instance"]
         self.run_dir = cfg["run_dir"]
         self.sid = None
+        self.driver_error = None
+        self.envd_token = None
+        self.child_envd_tokens = {}
         self.ckpt_snap = {}
         self.ckpt_seq = {}
         self.last_ckpt = None
@@ -167,34 +204,92 @@ class AgentenvFcAdapter:
 
     # ---------------------------------------------------------- helpers
     def _exec(self, script, sid=None, timeout=180):
-        """Run bash -c script in a sandbox; returns (rc, stdout)."""
-        r = subprocess.run([AENV, "exec", sid or self.sid, "--", "bash", "-c", script],
-                           capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout
+        payload = json.dumps({
+            "process": {"cmd": "bash", "args": ["-c", script], "envs": {}},
+            "stdin": False,
+        }).encode()
+        body = b"\x00" + len(payload).to_bytes(4, "big") + payload
+        request = urllib.request.Request(
+            f"{SERVER}/process.Process/Start", data=body, method="POST",
+            headers={**self._file_headers(sid),
+                     "Connect-Protocol-Version": "1",
+                     "Content-Type": "application/connect+json",
+                     "Connection": "close"})
+        stdout = []
+        stderr = []
+        exit_code = None
+        try:
+            with urlopen_connect_retry(request, timeout) as response:
+                while exit_code is None:
+                    header = response.read(5)
+                    if len(header) != 5:
+                        break
+                    length = int.from_bytes(header[1:5], "big")
+                    frame = response.read(length)
+                    if len(frame) != length:
+                        return 255, "truncated envd process event"
+                    if header[0] & 2:
+                        continue
+                    event = json.loads(frame).get("event", {})
+                    data = event.get("data", {})
+                    for stream, chunks in (("stdout", stdout), ("stderr", stderr)):
+                        if stream in data:
+                            chunks.append(base64.b64decode(data[stream]))
+                    if "end" in event:
+                        end = event["end"]
+                        exit_code = end.get("exitCode", end.get("exit_code"))
+                        if exit_code is None:
+                            status = end.get("status", "")
+                            if status.startswith("exit status "):
+                                exit_code = int(status.rsplit(" ", 1)[1])
+                            else:
+                                exit_code = 0 if end.get("exited") and not end.get("error") else 1
+                        exit_code = int(exit_code)
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException, ValueError) as error:
+            return 255, str(error)
+        if exit_code is None:
+            return 255, "envd process stream ended without an exit event"
+        output = b"".join(stdout).decode(errors="replace")
+        if exit_code != 0:
+            output += b"".join(stderr).decode(errors="replace")
+        return exit_code, output
 
     def _wait_envd(self, sid, timeout=300):
         """Poll until envd answers an exec (post-boot / post-resume)."""
         deadline = time.time() + timeout
+        last_error = None
         while time.time() < deadline:
             try:
-                rc, _ = self._exec("true", sid=sid, timeout=30)
+                rc, out = self._exec("true", sid=sid, timeout=30)
                 if rc == 0:
                     return
-            except subprocess.TimeoutExpired:
-                pass
+                last_error = out
+            except Exception as error:  # noqa: BLE001 — readiness is bounded below
+                last_error = error
             time.sleep(1)
-        raise TimeoutError(f"envd never ready on {sid}")
+        detail = f": {last_error}" if last_error is not None else ""
+        raise TimeoutError(f"envd never ready on {sid}{detail}")
+
+    def _file_headers(self, sid=None):
+        sandbox_id = sid or self.sid
+        token = (self.envd_token if sandbox_id == self.sid
+                 else self.child_envd_tokens.get(sandbox_id))
+        headers = {"X-API-Key": API_KEY,
+                   "x-agentenv-sandbox-id": sandbox_id,
+                   "x-agentenv-target-port": "49983"}
+        if token:
+            headers["X-Access-Token"] = token
+        return headers
 
     def _put(self, guest_path, content: bytes, sid=None, timeout=300):
         """Upload a file via envd's POST /files through the server proxy
         (aenv exec has no stdin). envd creates the parent dirs."""
         req = urllib.request.Request(
             f"{SERVER}/files?path={guest_path}", data=content, method="POST",
-            headers={"X-API-Key": API_KEY,
-                     "x-agentenv-sandbox-id": sid or self.sid,
-                     "x-agentenv-target-port": "49983",
+            headers={**self._file_headers(sid),
                      "Content-Type": "application/octet-stream"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urlopen_connect_retry(req, timeout) as r:
             if r.status != 200:
                 raise RuntimeError(f"upload {guest_path} -> {r.status}")
 
@@ -223,10 +318,8 @@ class AgentenvFcAdapter:
     def _get(self, guest_path, sid=None):
         req = urllib.request.Request(
             f"{SERVER}/files?path={guest_path}",
-            headers={"X-API-Key": API_KEY,
-                     "x-agentenv-sandbox-id": sid or self.sid,
-                     "x-agentenv-target-port": "49983"})
-        with urllib.request.urlopen(req, timeout=300) as r:
+            headers=self._file_headers(sid))
+        with urlopen_connect_retry(req, 300) as r:
             return r.read()
 
     def _post_go(self, seq, payload, sid=None):
@@ -252,6 +345,7 @@ class AgentenvFcAdapter:
                   "allowInternetAccess": False},   # replay is network-off
                  timeout=3600)                     # first use converts the OCI image
         self.sid = sb["sandboxID"]
+        self.envd_token = sb.get("envdAccessToken")
         self.prepare_s = round(time.perf_counter() - t0, 1)
         self._wait_envd(self.sid)
         self._put("/work/replay_driver.py", Path(self.cfg["driver"]).read_bytes())
@@ -301,6 +395,7 @@ class AgentenvFcAdapter:
         left for the next poll."""
         poll = (f"for f in {GRUN}/atverb-*.json; do [ -e \"$f\" ] || continue; "
                 "echo \"@@ $f\"; cat \"$f\"; echo; done")
+        poll_errors = 0
         while not stop.is_set():
             sid = self.sid
             if not sid:
@@ -308,9 +403,16 @@ class AgentenvFcAdapter:
                 continue
             try:
                 rc, out = self._exec(poll, sid=sid, timeout=60)
-            except subprocess.TimeoutExpired:
+            except Exception as error:  # noqa: BLE001 — bounded transport retry
+                rc, out = 255, str(error)
+            if rc != 0:
+                poll_errors += 1
+                if poll_errors >= 5:
+                    raise RuntimeError(f"AgentENV mailbox polling failed: {out[:500]}")
+                time.sleep(0.4)
                 continue
-            if rc == 0 and out:
+            poll_errors = 0
+            if out:
                 parsed = []
                 for m in re.finditer(r"@@ (\S+)\n(.*?)(?=\n@@ |\Z)", out, re.S):
                     try:
@@ -326,6 +428,8 @@ class AgentenvFcAdapter:
 
     def respond(self, req, ok, extra=None):
         if req["verb"] == "rollback":
+            if not ok and self.sid:
+                self._post_go(req["seq"], {"ok": False})
             return  # at_verb posts the go after the restore, with resume_step
         payload = {"ok": ok}
         if extra:
@@ -333,12 +437,16 @@ class AgentenvFcAdapter:
         self._post_go(req["seq"], payload)
 
     def at_verb(self, verb, extra):
-        if verb == "checkpoint":
-            return self._checkpoint(extra["label"], extra["seq"])
-        if verb == "rollback":
-            return self._rollback(extra["label"], extra)
-        if verb == "fork":
-            return self._fork(extra)
+        try:
+            if verb == "checkpoint":
+                return self._checkpoint(extra["label"], extra["seq"])
+            if verb == "rollback":
+                return self._rollback(extra["label"], extra)
+            if verb == "fork":
+                return self._fork(extra)
+        except Exception as error:
+            self.driver_error = f"{verb} failed: {type(error).__name__}: {error}"
+            raise
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
 
@@ -362,6 +470,9 @@ class AgentenvFcAdapter:
         t0 = time.time()
         gone_since = None
         while True:
+            if self.driver_error:
+                self._archive_run_logs()
+                raise RuntimeError(self.driver_error)
             if time.time() - t0 > wait_done_timeout_s(3600):
                 self._archive_run_logs()
                 raise TimeoutError("driver never finished")
@@ -400,35 +511,41 @@ class AgentenvFcAdapter:
     def teardown(self):
         from adapters_git import collect_coverage_probes
         collect_coverage_probes(self.run_dir)
+        errors = []
         for sid in {self.sid, *(c["sid"] for c in self.children)}:
             if sid:
                 try:
                     api("DELETE", f"/sandboxes/{sid}", timeout=60)
-                except Exception:  # noqa: BLE001 — teardown is best-effort
-                    pass
+                except Exception as error:  # noqa: BLE001
+                    if "-> 404:" not in str(error):
+                        errors.append(f"sandbox {sid}: {error}")
         # snapshots persist beyond the sandbox (they are templates) —
         # cumulative mode keeps them too: the server-global store is the
         # metric's subject (no inter-cell store cleanup; the sandboxes
         # above still die — lifecycle)
         if not cumulative_enabled():
+            kind = os.environ.get("AGENTVFS_AENV_SNAPSHOT_KIND", "templates")
             for snap in self.snapshots:
                 try:
-                    api("DELETE", f"/templates/{snap}", timeout=300)
-                except Exception:  # noqa: BLE001
-                    pass
-            # the server does NOT reclaim snapshot layers on template
-            # delete — they accumulate until the disk fills (018 fanout
-            # died ENOSPC at 337GB of orphaned layers, 2026-09-05). With no
-            # live sandboxes/templates left, purging the store is safe.
-            import shutil
-            for store in SNAP_STORES:
-                if store.exists():
-                    for child in store.iterdir():
-                        try:
-                            shutil.rmtree(child) if child.is_dir() \
-                                else child.unlink()
-                        except OSError:
-                            pass
+                    api("DELETE", f"/{kind}/{snap}", timeout=300)
+                except Exception as error:  # noqa: BLE001
+                    if "-> 404:" not in str(error):
+                        errors.append(f"snapshot {snap}: {error}")
+            if not os.environ.get("AGENTVFS_AENV_NO_GLOBAL_PURGE"):
+                # Legacy dedicated-server cleanup only. Isolated experiment
+                # servers set AGENTVFS_AENV_NO_GLOBAL_PURGE to preserve every
+                # object they did not create.
+                import shutil
+                for store in SNAP_STORES:
+                    if store.exists():
+                        for child in store.iterdir():
+                            try:
+                                shutil.rmtree(child) if child.is_dir() \
+                                    else child.unlink()
+                            except OSError:
+                                pass
+        if errors and os.environ.get("AGENTVFS_AENV_STRICT_CLEANUP"):
+            raise RuntimeError("AgentENV cleanup failed: " + "; ".join(errors))
 
     # --------------------------------------------- cumulative store (metric)
     def cumulative_store_paths(self):
@@ -452,20 +569,27 @@ class AgentenvFcAdapter:
     def _checkpoint(self, label, seq):
         store_before = snap_store_bytes()
         t0 = time.perf_counter()
-        info = api("POST", f"/sandboxes/{self.sid}/snapshots", {})
+        info = api("POST", f"/sandboxes/{self.sid}/snapshots", {
+            "name": re.sub(r"[^A-Za-z0-9_-]+", "_",
+                           f"agentstate-{self.iid}-{label}-{os.getpid()}"),
+        })
         t_snap = (time.perf_counter() - t0) * 1e6
         snap = info["snapshotID"]
         self.ckpt_snap[label] = snap
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
         self.snapshots.append(snap)
+        store_after = snap_store_bytes()
+        if os.environ.get("AGENTVFS_AENV_STRICT_STORAGE") and not any(
+                root.is_dir() for root in SNAP_STORES):
+            raise RuntimeError(f"AgentENV snapshot stores are missing: {SNAP_STORES}")
         m = {
             "verb": "checkpoint", "label": label,
             "latency_us": int(t_snap),
             "status": "ok", "snapshot": snap,
             # API diskSizeMB is the 64 GiB virtual disk, not the delta —
             # host-side apparent-size walk of the snapshot store instead
-            "store_bytes_delta": snap_store_bytes() - store_before,
+            "store_bytes_delta": store_after - store_before,
             "rss_bytes_delta": 0,
         }
         self.detail.append(m)
@@ -491,6 +615,7 @@ class AgentenvFcAdapter:
                  {"templateID": snap, "timeout": TTL, "autoPause": False,
                   "allowInternetAccess": False})
         self.sid = sb["sandboxID"]
+        self.envd_token = sb.get("envdAccessToken")
         t_create = (time.perf_counter() - t1) * 1e6
         t2 = time.perf_counter()
         self._wait_envd(self.sid)
@@ -525,8 +650,9 @@ class AgentenvFcAdapter:
     # ---------------------------------------------------------- fork
     def _fork(self, extra):
         """Fork semantics match agentvfs-fc: the verb blocks until all N
-        children are envd-ready AND have replayed the suffix to completion
-        AND the probe hash is verified — the parent's go goes out only
+        children are envd-ready AND have replayed the suffix to completion.
+        The fork-instant probe is checked before suffix execution; suffix
+        writes need not preserve that hash. The parent's go goes out only
         then. store_bytes_delta = the children's own writable layers
         (per-runtime overlaybd/upper.data+index under firecracker-work,
         walked host-side at completion; the API exposes no per-sandbox
@@ -541,9 +667,10 @@ class AgentenvFcAdapter:
         _, psha = self._exec(f"sha256sum {self.PROBE}"
                              " 2>/dev/null | cut -d' ' -f1")
         pre_snap = self._snap_bytes()
+        api_timeout = int(os.environ.get("AGENTVFS_AENV_FORK_API_TIMEOUT_S", "900"))
         t0 = time.perf_counter()
         res = api("POST", f"/sandboxes/{self.sid}/fork",
-                  {"count": n, "timeout": TTL})
+                  {"count": n, "timeout": TTL}, timeout=api_timeout)
         t_api = (time.perf_counter() - t0) * 1e6
         children = []
         for i, entry in enumerate(res, 1):
@@ -552,26 +679,38 @@ class AgentenvFcAdapter:
                                  "error": json.dumps(entry.get("error"))[:200]})
                 continue
             cid = entry["sandbox"]["sandboxID"]
+            self.child_envd_tokens[cid] = entry["sandbox"].get("envdAccessToken")
+            child = {"idx": i, "sid": cid}
+            self.children.append(child)
+            children.append(child)
             bt0 = time.perf_counter()
-            self._wait_envd(cid)
-            child = {"idx": i, "sid": cid,
-                     "boot_us": int((time.perf_counter() - bt0) * 1e6)}
             try:
+                self._wait_envd(cid)
                 # children resume from a snapshot too — same broken egress
                 self._restore_egress_fastfail(cid)
-            except Exception as e:  # noqa: BLE001 — loud via the verb row
-                child["error"] = f"egress fastfail: {str(e)[:200]}"
-            children.append(child)
+            except Exception as error:  # noqa: BLE001 — failed children are still owned
+                child["error"] = f"{type(error).__name__}: {str(error)[:200]}"
+            child["boot_us"] = int((time.perf_counter() - bt0) * 1e6)
         for c in children:
-            if c["sid"]:
+            if c["sid"] and not c.get("error"):
+                rc, inherited = self._exec(
+                    f"sha256sum {self.PROBE} 2>/dev/null | cut -d' ' -f1",
+                    sid=c["sid"])
+                c["inherit_probe_sha"] = inherited.strip()
+                c["probe_sha_match"] = (rc == 0 and bool(inherited.strip())
+                                        and inherited.strip() == psha.strip())
+                if not c["probe_sha_match"]:
+                    c["error"] = (f"fork inheritance probe mismatch: rc={rc} "
+                                  f"expected={psha.strip()} actual={inherited.strip()}")
+                    continue
                 self._post_go(extra["seq"],
                               {"ok": True, "resume_step": extra["pc"] + 1,
                                "fork_len": fork_len}, sid=c["sid"])
-        self.children.extend(c for c in children if c["sid"])
         # wait for every child's steps-log (suffix replayed to completion)
         deadline = time.time() + wait_done_timeout_s(600)
         for c in children:
-            if not c["sid"]:
+            if not c["sid"] or c.get("error"):
+                c["done"] = False
                 continue
             while time.time() < deadline:
                 try:
@@ -591,22 +730,26 @@ class AgentenvFcAdapter:
                     self._get(f"{GRUN}/steps-log.csv", sid=c["sid"]))
             except Exception:  # noqa: BLE001 — forensic only
                 pass
-            _, csha = self._exec(f"sha256sum {self.PROBE}"
-                                 " 2>/dev/null | cut -d' ' -f1", sid=c["sid"])
-            c["probe_sha_match"] = (bool(csha.strip())
-                                    and csha.strip() == psha.strip())
+            rc, csha = self._exec(f"sha256sum {self.PROBE}"
+                                  " 2>/dev/null | cut -d' ' -f1", sid=c["sid"])
+            c["post_suffix_probe_rc"] = rc
+            c["post_suffix_probe_sha"] = csha.strip()
         # children own one runtime dir each (TempDir agentenv-fc-*);
         # resolve sid -> dir via the child's serial log (the FC socket
         # path) — the dirs are warm-pooled, so time-based attribution
         # races (measured: a child got a dir born 45 min before its fork)
         for c in children:
-            if c["sid"]:
-                c["store_bytes"] = self._child_upper_bytes(c["sid"])
+            if c["sid"] and not c.get("error"):
+                storage = self._child_upper_storage(c["sid"])
+                c["store_bytes"] = storage["apparent_bytes"]
+                c["allocated_store_bytes"] = storage["allocated_bytes"]
         m = {
             "verb": "fork", "label": label, "n": n,
+            "resume_step": extra["pc"] + 1, "fork_len": fork_len,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
-            "api_us": int(t_api),
-            "status": "ok" if (all(c["sid"] for c in children)
+            "api_us": int(t_api), "api_timeout_s": api_timeout,
+            "status": "ok" if (len(children) == n
+                               and all(c["sid"] for c in children)
                                and all(c.get("done") for c in children)
                                and all(c.get("probe_sha_match")
                                        for c in children)
@@ -614,6 +757,7 @@ class AgentenvFcAdapter:
                                            for c in children)) else "failed",
             "children": children, "fork_probe_sha": psha.strip(),
             "store_bytes_delta": sum(c.get("store_bytes", 0) for c in children),
+            "allocated_store_bytes_delta": sum(c.get("allocated_store_bytes", 0) for c in children),
             "fork_snapshot_bytes": self._snap_bytes() - pre_snap,
             "rss_bytes_delta": 0,
         }
@@ -621,34 +765,44 @@ class AgentenvFcAdapter:
         return m
 
     # ---------------------------------------------------------- store walk
-    def _child_upper_bytes(self, sid):
-        """Writable-upper bytes of a child sandbox. sid -> runtime dir via
+    def _child_upper_storage(self, sid):
+        """Writable-upper storage of a child sandbox. sid -> runtime dir via
         the serial log's FC socket path (pooled dirs make mtime/set-diff
         attribution unreliable)."""
-        log = Path(f"/mnt/disk/agentenv/home/logs/serial/{sid}/firecracker-stdout.log")
+        log = Path(os.environ.get("AGENTVFS_AENV_SERIAL_DIR",
+                                  str(AENV_HOME / "logs/serial"))) / sid / "firecracker-stdout.log"
         try:
             head = log.read_text(errors="replace")[:8192]
         except OSError:
+            if os.environ.get("AGENTVFS_AENV_STRICT_STORAGE"):
+                raise
             return 0
         m = re.search(r"firecracker-work/(agentenv-fc-[^/\"]+)/firecracker\.socket",
                       head)
-        return self._upper_bytes(m.group(1)) if m else 0
+        if not m:
+            if os.environ.get("AGENTVFS_AENV_STRICT_STORAGE"):
+                raise RuntimeError(f"cannot resolve runtime upper for sandbox {sid}")
+            return 0
+        return self._upper_storage(m.group(1))
 
     @staticmethod
-    def _upper_bytes(dirname):
-        """Bytes of a sandbox runtime's writable overlaybd upper."""
-        total = 0
+    def _upper_storage(dirname):
+        """Apparent and allocated bytes of a runtime's writable upper."""
+        apparent = 0
+        allocated = 0
         for f in ("upper.data", "upper.index"):
-            p = Path("/mnt/disk/agentenv/home/firecracker-work") / dirname \
-                / "overlaybd" / f
+            p = AENV_HOME / "firecracker-work" / dirname / "overlaybd" / f
             try:
-                total += p.stat().st_size
+                stat = p.stat()
+                apparent += stat.st_size
+                allocated += stat.st_blocks * 512
             except OSError:
-                pass
-        return total
+                if os.environ.get("AGENTVFS_AENV_STRICT_STORAGE"):
+                    raise
+        return {"apparent_bytes": apparent, "allocated_bytes": allocated}
 
     def _snap_bytes(self):
-        base = Path("/mnt/disk/agentenv/home/firecracker-work/managed-snapshots")
+        base = AENV_HOME / "firecracker-work/managed-snapshots"
         if not self.sid or not base.exists():
             return 0
         total = 0

@@ -20,6 +20,9 @@ Verb semantics: checkpoint/rollback measured as no-ops; fork cannot-express
 (same as the container null arm). Unlike harness.default_respond, rollback
 verbs ARE answered (nothing restores here — the driver must be released).
 """
+import gzip
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -245,34 +248,118 @@ class OsworldNullAdapter:
         self.cfg = cfg
         self.run_dir = cfg["run_dir"]
         self.env = None
+        self.disk_size_gib = f"{os.environ.get('AGENTVFS_OSWORLD_VOLUME_SIZE_GIB', '64')}G"
         self.osw_cfg = json.loads(
             (OSWGEN / "gen-config.json").read_text())
 
     # ------------------------------------------------- guest plumbing
     def _bash(self, script, timeout=60):
-        res = self.env.controller.run_bash_script(script, timeout=timeout)
-        if res is None:
-            return ""
-        return str(res.get("output", ""))
+        error = None
+        for attempt in range(3):
+            try:
+                response = requests.post(
+                    self.env.controller.http_server + "/setup/execute",
+                    json={"command": ["bash", "-c", script], "shell": False,
+                          "timeout": timeout}, timeout=timeout + 30)
+                if response.status_code == 200:
+                    result = response.json()
+                    returncode = result.get("returncode")
+                    status = result.get("status")
+                    if status not in (None, "success", 0, "0") or returncode not in (None, 0, "0"):
+                        error = RuntimeError(
+                            f"guest execute returned status={status!r} returncode={returncode!r}: "
+                            f"{str(result.get('error', ''))[:400]} {str(result.get('output', ''))[:400]}"
+                        )
+                        if returncode not in (143, -1, None, "143", "-1"):
+                            raise error
+                    else:
+                        return str(result.get("output", ""))
+                else:
+                    error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+            except (requests.RequestException, ValueError) as exception:
+                error = exception
+            time.sleep(attempt + 1)
+        raise RuntimeError(f"guest execute failed: {error}")
 
     def _upload(self, local_path, guest_path):
-        with open(local_path, "rb") as fp:
-            r = requests.post(self.env.controller.http_server + "/setup/upload",
-                              data={"file_path": guest_path},
-                              files={"file_data": fp}, timeout=(10, 600))
-        if r.status_code != 200:
-            raise RuntimeError(f"upload {local_path}: {r.status_code} "
-                               f"{r.text[:200]}")
+        local_path = Path(local_path)
+        compressed = None
+        expected = None
+        if local_path.stat().st_size > 16 * 1024 * 1024:
+            compressed = local_path.with_name(f".{local_path.name}.upload.gz")
+            digest = hashlib.sha256()
+            with local_path.open("rb") as source, gzip.open(compressed, "wb") as target:
+                while chunk := source.read(4 * 1024 * 1024):
+                    digest.update(chunk)
+                    target.write(chunk)
+            expected = digest.hexdigest()
+
+        def post(file_data, remote_path):
+            response = requests.post(self.env.controller.http_server + "/setup/upload",
+                                     data={"file_path": remote_path},
+                                     files={"file_data": file_data}, timeout=(10, 600))
+            if response.status_code != 200:
+                raise RuntimeError(f"upload {local_path}: {response.status_code} "
+                                   f"{response.text[:200]}")
+
+        try:
+            if compressed:
+                compressed_guest = guest_path + ".gz"
+                parts = []
+                with compressed.open("rb") as source:
+                    for index in range(10000):
+                        chunk = source.read(8 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        remote_part = f"{compressed_guest}.part-{index:04d}"
+                        post(io.BytesIO(chunk), remote_part)
+                        parts.append(remote_part)
+                    else:
+                        raise RuntimeError(f"upload {local_path}: too many chunks")
+                joined = " ".join(parts)
+                output = self._bash(
+                    f"cat {joined} > {compressed_guest} && rm -f {joined} && "
+                    f"gzip -df {compressed_guest} && sha256sum {guest_path}", timeout=120)
+                if expected not in output.split():
+                    raise RuntimeError(f"upload {local_path}: guest SHA-256 mismatch: {output[:200]}")
+            else:
+                with local_path.open("rb") as source:
+                    post(source, guest_path)
+        finally:
+            if compressed:
+                compressed.unlink(missing_ok=True)
 
     def _guest_file_exists(self, path):
         return "EXISTS" in self._bash(
             f"test -f {path} && echo EXISTS || echo MISSING")
 
     # ------------------------------------------------- adapter contract
+    def _prepare_example(self, example):
+        return example
+
+    def _check_rootfs_capacity(self):
+        if not self.system_image or not self.env.volume_size:
+            return
+        output = self._bash("df -BG /")
+        root_line = next(line for line in output.splitlines()
+                         if line.startswith("/dev/"))
+        disk_bytes = int(self._bash("lsblk -b -ndo SIZE /dev/sda").strip())
+        self.disk_size_gib = f"{disk_bytes / (1024 ** 3):.1f}G"
+        self.rootfs_gib = float(root_line.split()[1].rstrip("G"))
+        required_gib = int(self.env.volume_size * 0.9)
+        if self.rootfs_gib < required_gib:
+            raise RuntimeError(
+                f"guest root filesystem {self.rootfs_gib}G is below the "
+                f"{required_gib}G required for a {self.env.volume_size}G volume: {output}")
+
     def prepare(self):
         import generate  # osworld-gen (task loading, env building)
 
-        cfg = self.osw_cfg
+        cfg = dict(self.osw_cfg)
+        if os.environ.get("AGENTVFS_OSWORLD_SYSTEM_IMAGE"):
+            cfg["path_to_vm"] = os.environ["AGENTVFS_OSWORLD_SYSTEM_IMAGE"]
+            cfg["volume_size"] = int(os.environ.get("AGENTVFS_OSWORLD_VOLUME_SIZE_GIB", "62"))
+        self.system_image = cfg.get("path_to_vm") or None
         for k, v in (cfg.get("extra_env") or {}).items():
             os.environ[k] = v
         repo = Path(cfg.get("osworld_repo", "../OSWorld-V2"))
@@ -289,7 +376,10 @@ class OsworldNullAdapter:
         env, _agent = generate.build_env_and_agent(cfg, repo)
         self.env = env
         log(f"reset to task {self.cfg['instance']} (task setup runs)")
+        example = self._prepare_example(example)
+        self._check_rootfs_capacity()
         env.reset(task_config=example)
+        self.volume_size_gib = env.volume_size
         trace_remote.wait_ready(env.controller)
 
         self._bash(f"rm -rf {GUEST_DIR} && mkdir -p {GUEST_DIR}/run && "
@@ -340,7 +430,17 @@ class OsworldNullAdapter:
         if extra:
             payload.update(extra)
         blob = json.dumps(payload)
-        self._bash(f"printf '%s' '{blob}' > {GUEST_DIR}/run/go-{req['seq']}.json")
+        destination = f"{GUEST_DIR}/run/go-{req['seq']}.json"
+        temporary = f"{destination}.tmp"
+        acknowledgement = f"AGENTVFS_GO_{req['seq']}_READY"
+        output = self._bash(
+            f"printf '%s' '{blob}' > {temporary} && mv {temporary} {destination} "
+            f"&& printf '{acknowledgement}'"
+        )
+        if acknowledgement not in output:
+            raise RuntimeError(
+                f"guest go response seq={req['seq']} was not acknowledged: {output[-400:]}"
+            )
 
     def at_verb(self, verb, extra):
         t0 = time.perf_counter()

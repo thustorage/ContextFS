@@ -3,6 +3,7 @@
 //! attach, malicious paths, special files, hardlink identity, metadata
 //! hygiene).
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -271,6 +272,7 @@ fn roundtrip_shell_edit_harvest_commit_and_restart() {
             materialized_head: None,
             committed_head: None,
             inode_origins: Vec::new(),
+            fingerprints: Vec::new(),
         }
     );
     let st = ws.status().unwrap();
@@ -684,6 +686,31 @@ fn special_files_fail_loudly_in_both_directions() {
 }
 
 #[test]
+fn unix_socket_nodes_roundtrip_without_listener_state() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, mut ws) = create_in(tmp.path(), "socket", "main");
+    let root = root_of(&ws);
+    let socket = root.join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o640)).unwrap();
+    set_mtime_disk(&socket, 123456, 789);
+    ws.harvest().unwrap();
+    ws.commit(&CommitProvenance::default()).unwrap();
+    drop(listener);
+
+    ws.refresh().unwrap();
+    let metadata = std::fs::symlink_metadata(&socket).unwrap();
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    assert_eq!(read_mtime_disk(&socket), (123456, 789));
+    assert!(UnixStream::connect(&socket).is_err());
+    ws.harvest().unwrap();
+}
+
+#[test]
 fn hardlink_identity_is_preserved_not_split() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, mut ws) = create_in(tmp.path(), "hardlink", "main");
@@ -1070,6 +1097,74 @@ fn status_is_read_only_and_harvest_status_says_so() {
 }
 
 #[test]
+fn same_path_replacement_and_new_hardlink_share_one_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, mut ws) = create_in(tmp.path(), "replace-and-link", "main");
+    let root = root_of(&ws);
+    write_disk(&root, "a.txt", b"before");
+    ws.harvest_commit(&CommitProvenance::default()).unwrap();
+    let old_inode = read_inode_id(
+        ws.workspace().store(),
+        &tree_lookup(&ws, b"/a.txt").unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    write_disk(&root, "a.txt", b"after");
+    std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+    ws.harvest().unwrap();
+    let store = ws.workspace().store();
+    let a = tree_lookup(&ws, b"/a.txt").unwrap();
+    let b = tree_lookup(&ws, b"/b.txt").unwrap();
+    let new_inode = read_inode_id(store, &a).unwrap().unwrap();
+    assert_eq!(new_inode, old_inode);
+    assert_eq!(read_inode_id(store, &b).unwrap(), Some(old_inode));
+}
+
+#[test]
+fn first_harvest_after_materialize_preserves_rename_and_independent_inodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "cold-rename", "main");
+    let head = {
+        let root = root_of(&ws);
+        write_disk(&root, "old.txt", b"before");
+        write_disk(&root, "other.txt", b"independent");
+        seed_committed(&mut ws, &[])
+    };
+    let old_inode = read_inode_id(
+        ws.workspace().store(),
+        &tree_lookup(&ws, b"/old.txt").unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let other_inode = read_inode_id(
+        ws.workspace().store(),
+        &tree_lookup(&ws, b"/other.txt").unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_ne!(old_inode, other_inode);
+
+    let root = tmp.path().join("cold-rename-restored");
+    let mut restored = HostWorkspace::create(repo, "main", &root, Some(head)).unwrap();
+    assert!(restored.metadata().fingerprints.is_empty());
+    std::fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+    restored.harvest().unwrap();
+    let store = restored.workspace().store();
+    assert_eq!(
+        read_inode_id(store, &tree_lookup(&restored, b"/new.txt").unwrap()).unwrap(),
+        Some(old_inode)
+    );
+    assert_eq!(
+        read_inode_id(store, &tree_lookup(&restored, b"/other.txt").unwrap()).unwrap(),
+        Some(other_inode)
+    );
+    restored.materialize().unwrap();
+    assert_eq!(std::fs::symlink_metadata(root.join("new.txt")).unwrap().nlink(), 1);
+    assert_eq!(std::fs::symlink_metadata(root.join("other.txt")).unwrap().nlink(), 1);
+}
+
+#[test]
 fn rename_and_edit_preserves_inode_identity_across_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, mut ws) = create_in(tmp.path(), "rename-identity", "main");
@@ -1097,4 +1192,320 @@ fn rename_and_edit_preserves_inode_identity_across_restart() {
 
     let ws = HostWorkspace::attach(repo, &root).unwrap();
     assert_eq!(ws.metadata().inode_origins, origins);
+}
+
+// ---------------------------------------------------------------------------
+// Harvest content cache (persisted per-path stat fingerprints)
+// ---------------------------------------------------------------------------
+
+/// The cache's central trust boundary: a rewrite that preserves size and
+/// restores the old mtime must still be captured (ctime moves), across a
+/// drop+attach restart where the cache comes from the persisted metadata.
+#[test]
+fn harvest_cache_catches_same_size_same_mtime_rewrite_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "cache-ctime", "main");
+    let root = root_of(&ws);
+    write_disk(&root, "f.txt", b"aaaa");
+    ws.harvest_commit(&CommitProvenance::default()).unwrap();
+    let (old_sec, old_nsec) = read_mtime_disk(&root.join("f.txt"));
+    drop(ws);
+
+    // Restart: the cache attaches from the persisted metadata.
+    let mut ws = HostWorkspace::attach(repo.clone(), &root).unwrap();
+    assert!(
+        !ws.metadata().fingerprints.is_empty(),
+        "the commit must persist harvest fingerprints"
+    );
+
+    // Land the rewrite in a later kernel timestamp tick than the recorded
+    // ctime, then restore the old mtime — the classic same-size stealth edit.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_disk(&root, "f.txt", b"bbbb");
+    set_mtime_disk(&root.join("f.txt"), old_sec, old_nsec as u32);
+
+    let report = ws.harvest().unwrap();
+    assert_eq!(
+        report.upserted, 1,
+        "same-size, restored-mtime rewrite must be caught: {report:?}"
+    );
+    assert_eq!(ws.workspace().read(b"/f.txt").unwrap(), b"bbbb");
+
+    // The re-recorded cache is coherent: an immediate re-harvest is clean.
+    let report = ws.harvest().unwrap();
+    assert_eq!((report.upserted, report.removed), (0, 0), "{report:?}");
+}
+
+/// No-modification restart: the warm harvest upserts nothing, and the
+/// fingerprints survive the restart boundary in `.agentvfs/workspace.json`.
+#[test]
+fn harvest_cache_persists_across_restart_and_stays_clean_without_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "cache-restart", "main");
+    let root = root_of(&ws);
+    seed_committed(
+        &mut ws,
+        &[("a.txt", b"one"), ("sub/c.txt", b"two")],
+    );
+    drop(ws);
+
+    let mut ws = HostWorkspace::attach(repo.clone(), &root).unwrap();
+    assert!(!ws.metadata().fingerprints.is_empty());
+    let report = ws.harvest().unwrap();
+    assert_eq!((report.upserted, report.removed), (0, 0), "{report:?}");
+    let fingerprints = ws.metadata().fingerprints.clone();
+    assert!(
+        std::fs::read_to_string(root.join(".agentvfs/workspace.json"))
+            .unwrap()
+            .contains("\"fingerprints\""),
+        "the fingerprints must be persisted, not just in-memory"
+    );
+    drop(ws);
+
+    let mut ws = HostWorkspace::attach(repo, &root).unwrap();
+    assert_eq!(ws.metadata().fingerprints, fingerprints);
+    let report = ws.harvest().unwrap();
+    assert_eq!((report.upserted, report.removed), (0, 0), "{report:?}");
+}
+
+/// chmod, xattr changes, hardlink creation, and rename must each take the
+/// full path (fingerprint mismatch) without breaking inode identity.
+#[test]
+fn harvest_cache_preserves_inode_identity_across_chmod_xattr_hardlink_rename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "cache-identity", "main");
+    let root = root_of(&ws);
+    write_disk(&root, "a.txt", b"payload");
+    ws.harvest_commit(&CommitProvenance::default()).unwrap();
+    let id_before = read_inode_id(ws.workspace().store(), &tree_lookup(&ws, b"/a.txt").unwrap())
+        .unwrap()
+        .expect("minted id");
+    drop(ws);
+
+    let mut ws = HostWorkspace::attach(repo, &root).unwrap();
+
+    // chmod: mode is part of the fingerprint.
+    std::fs::set_permissions(root.join("a.txt"), PermissionsExt::from_mode(0o600)).unwrap();
+    let report = ws.harvest().unwrap();
+    assert_eq!(report.upserted, 1, "{report:?}");
+    let store = ws.workspace().store();
+    let entry = tree_lookup(&ws, b"/a.txt").unwrap();
+    assert_eq!(entry.mode, 0o100600);
+    assert_eq!(read_inode_id(store, &entry).unwrap(), Some(id_before));
+
+    // xattr: ctime moves even though size/mtime stay.
+    xattr::set(root.join("a.txt"), "user.cache", b"1").unwrap();
+    let report = ws.harvest().unwrap();
+    assert_eq!(report.upserted, 1, "{report:?}");
+    let store = ws.workspace().store();
+    let entry = tree_lookup(&ws, b"/a.txt").unwrap();
+    let block = read_attrs_block(store, &entry.attrs.unwrap()).unwrap();
+    assert_eq!(
+        block
+            .xattrs
+            .iter()
+            .find(|(n, _)| n.as_slice() == b"user.cache")
+            .map(|(_, v)| v.as_slice()),
+        Some(b"1".as_slice()),
+        "the xattr change must be captured"
+    );
+    assert_eq!(read_inode_id(store, &entry).unwrap(), Some(id_before));
+
+    // Hardlink: the new path has no fingerprint and the old one's nlink
+    // moved; the group must stay one identity with the shared marker.
+    std::fs::hard_link(root.join("a.txt"), root.join("a-link")).unwrap();
+    let report = ws.harvest().unwrap();
+    assert_eq!(
+        report.upserted, 3,
+        "a-link plus the shared-marker restamp: {report:?}"
+    );
+    let store = ws.workspace().store();
+    let a = tree_lookup(&ws, b"/a.txt").unwrap();
+    let b = tree_lookup(&ws, b"/a-link").unwrap();
+    assert_eq!(read_inode_id(store, &a).unwrap(), Some(id_before));
+    assert_eq!(read_inode_id(store, &b).unwrap(), Some(id_before));
+    assert!(
+        attrs_shared(&read_attrs_block(store, &a.attrs.unwrap()).unwrap()),
+        "the group must carry the shared marker"
+    );
+    assert_eq!(link_count(ws.workspace().tree(), store, b"/a.txt").unwrap(), 2);
+
+    // Rename: the id travels with the inode, not the path.
+    std::fs::rename(root.join("a.txt"), root.join("a-moved")).unwrap();
+    let report = ws.harvest().unwrap();
+    assert_eq!((report.upserted, report.removed), (1, 1), "{report:?}");
+    let store = ws.workspace().store();
+    assert!(tree_lookup(&ws, b"/a.txt").is_none());
+    let moved = tree_lookup(&ws, b"/a-moved").unwrap();
+    assert_eq!(read_inode_id(store, &moved).unwrap(), Some(id_before));
+}
+
+/// A fingerprint whose stat still matches but whose tree entry is gone (or
+/// unusable) must take the FULL read path and re-ingest the real bytes —
+/// never fabricate a zero-length blob from the skipped read.
+#[test]
+fn harvest_cache_without_tree_entry_full_scans_instead_of_empty_blob() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "cache-missing-entry", "main");
+    let root = root_of(&ws);
+    write_disk(&root, "a.txt", b"payload");
+    ws.harvest_commit(&CommitProvenance::default()).unwrap();
+    drop(ws);
+
+    let mut ws = HostWorkspace::attach(repo, &root).unwrap();
+    assert!(!ws.metadata().fingerprints.is_empty());
+    // Out-of-band overlay removal: disk and fingerprint stay in sync, but
+    // there is no live tree entry to reuse for this path.
+    ws.workspace().tree().remove(b"/a.txt");
+
+    let report = ws.harvest().unwrap();
+    assert_eq!((report.upserted, report.removed), (1, 0), "{report:?}");
+    assert_eq!(ws.workspace().read(b"/a.txt").unwrap(), b"payload");
+    let entry = tree_lookup(&ws, b"/a.txt").unwrap();
+    assert_eq!(entry.kind, EntryKind::Blob);
+    assert_eq!(
+        ws.workspace().store().read_blob(&entry.hash).unwrap(),
+        b"payload",
+        "the re-harvested entry must hash the real bytes, not an empty blob"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-parallel apply revalidation (AGENTVFS_HARVEST_VALIDATE_THREADS)
+// ---------------------------------------------------------------------------
+
+/// The apply revalidation reads only the filesystem, so its worker count must
+/// not change the outcome. Restores the variable on drop so a failing assert
+/// cannot leak a thread count into sibling tests.
+struct ValidateThreadsGuard(&'static str);
+
+impl ValidateThreadsGuard {
+    fn set(value: &str) -> Self {
+        std::env::set_var("AGENTVFS_HARVEST_VALIDATE_THREADS", value);
+        Self("AGENTVFS_HARVEST_VALIDATE_THREADS")
+    }
+}
+
+impl Drop for ValidateThreadsGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
+
+/// Seeds `count` files at the root (>32 so the apply revalidation takes the
+/// parallel path at its default) and commits them.
+fn seed_many_committed(ws: &mut HostWorkspace, count: usize) -> Hash {
+    for index in 0..count {
+        write_disk(
+            &root_of(ws),
+            &format!("f{index:03}.txt"),
+            format!("content-{index}").as_bytes(),
+        );
+    }
+    ws.harvest_commit(&CommitProvenance::default()).unwrap().1.commit
+}
+
+/// Content identity of the live tree: kind/hash/mode per path. The mtime
+/// attrs record is deliberately excluded — it differs across directories by
+/// construction (separate inodes, separate mtimes).
+fn content_entries(ws: &HostWorkspace) -> BTreeMap<String, (EntryKind, Hash, u32)> {
+    let mut out = BTreeMap::new();
+    ws.workspace()
+        .tree()
+        .try_for_each(&mut |path, entry| {
+            if entry.kind != EntryKind::Tree {
+                out.insert(
+                    String::from_utf8_lossy(path).into_owned(),
+                    (entry.kind, entry.hash, entry.mode),
+                );
+            }
+        })
+        .unwrap();
+    out
+}
+
+fn apply_identical_edits(root: &Path) {
+    std::fs::write(root.join("f000.txt"), b"edited-000").unwrap();
+    std::fs::write(root.join("f039.txt"), b"edited-039").unwrap();
+    std::fs::write(root.join("new.txt"), b"added").unwrap();
+    std::fs::remove_file(root.join("f017.txt")).unwrap();
+}
+
+/// A 40-path harvest applied under 16 workers must produce exactly the same
+/// content-level result as the same edit stream applied under 1 worker.
+#[test]
+fn harvest_parallel_revalidation_matches_single_threaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "parallel-match", "main");
+    let root = root_of(&ws);
+    seed_many_committed(&mut ws, 40);
+    drop(ws);
+
+    ValidateThreadsGuard::set("16");
+    let mut ws = HostWorkspace::attach(repo.clone(), &root).unwrap();
+    apply_identical_edits(&root);
+    let report_wide = ws.harvest().unwrap();
+    let entries_wide = content_entries(&ws);
+    drop(ws);
+
+    ValidateThreadsGuard::set("1");
+    let mut ws = HostWorkspace::create(repo, "main", &tmp.path().join("parallel-match-1t"), None)
+        .unwrap();
+    apply_identical_edits(&root_of(&ws));
+    let report_narrow = ws.harvest().unwrap();
+    let entries_narrow = content_entries(&ws);
+    drop(ws);
+
+    assert_eq!(
+        (report_wide.upserted, report_wide.removed),
+        (report_narrow.upserted, report_narrow.removed),
+        "wide={report_wide:?} narrow={report_narrow:?}"
+    );
+    assert_eq!((report_wide.upserted, report_wide.removed), (3, 1));
+    assert_eq!(entries_wide, entries_narrow);
+}
+
+/// A file modified after scan must WouldBlock under the parallel revalidation
+/// too, with the deterministic retry error, and a fresh harvest captures it.
+#[test]
+fn harvest_parallel_apply_rejects_change_after_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, mut ws) = create_in(tmp.path(), "parallel-race", "main");
+    let root = root_of(&ws);
+    seed_many_committed(&mut ws, 40);
+
+    let _guard = ValidateThreadsGuard::set("8");
+    let snapshot = ws.harvest_prepare().unwrap();
+    let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+    write_disk(&root, "f005.txt", b"changed after scan");
+
+    let error = expect_err(ws.harvest_apply(scan));
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(
+        error.to_string().contains("changed during harvest; retry"),
+        "{error}"
+    );
+
+    let report = ws.harvest().unwrap();
+    assert_eq!(report.upserted, 1, "{report:?}");
+    assert_eq!(ws.workspace().read(b"/f005.txt").unwrap(), b"changed after scan");
+}
+
+/// Valid extremes and garbage values for the worker-count variable must all
+/// harvest cleanly (invalid ones silently fall back to the default 8).
+#[test]
+fn harvest_revalidation_thread_env_fallbacks_do_not_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, mut ws) = create_in(tmp.path(), "parallel-env", "main");
+    seed_many_committed(&mut ws, 40);
+
+    for value in ["1", "8", "32", "0", "abc", "33", "", "-3", "8x"] {
+        let _guard = ValidateThreadsGuard::set(value);
+        let report = ws.harvest().unwrap();
+        assert_eq!(
+            (report.upserted, report.removed),
+            (0, 0),
+            "threads={value:?} {report:?}"
+        );
+    }
 }

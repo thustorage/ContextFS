@@ -547,8 +547,10 @@ class Driver:
 
     def _wait_go_file(self, verb, extra, seq):
         at = self.run_dir / f"atverb-{seq}.json"
-        at.write_text(json.dumps({"seq": seq, "verb": verb, **extra,
-                                  "pc": self.pc, "ts": time.time()}))
+        temporary = at.with_name(f".{at.name}.tmp")
+        temporary.write_text(json.dumps({"seq": seq, "verb": verb, **extra,
+                                        "pc": self.pc, "ts": time.time()}))
+        os.replace(temporary, at)
         go = self.run_dir / f"go-{seq}.json"
         # The budget counts POLLS, not wall time: a restore can re-anchor
         # the guest clock (AgentENV delete+create-from-snapshot starts the
@@ -559,7 +561,10 @@ class Driver:
         # = the same 900 s of actual waiting.
         for _ in range(18000):
             if go.exists():
-                return json.loads(go.read_text())
+                try:
+                    return json.loads(go.read_text())
+                except (json.JSONDecodeError, FileNotFoundError):
+                    pass
             time.sleep(0.05)
         raise TimeoutError(f"go seq={seq} ({verb}) timed out")
 
@@ -1860,6 +1865,10 @@ class Driver:
             i = self.pc
             s = self.steps[i]
             kind = s["kind"]
+            if (getattr(self, "fork_remaining", None) is not None
+                    and kind in ("probe", "verb")):
+                self.pc += 1
+                continue
             t0 = time.time()
             rc = 0
             detail = ""

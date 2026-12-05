@@ -26,7 +26,11 @@
 //! `theirs == base` → take ours. Otherwise verified edit operations, disjoint
 //! v4 chunks, strict JSON object merging, or bounded non-overlapping text edits
 //! may merge cleanly; every other case conflicts, classified per
-//! [`MergeConflictKind`].
+//! [`MergeConflictKind`]. The text stage's budgets (enable switch, per-side
+//! blob bytes, output bytes, diff distance) are operator-configurable through
+//! [`TextMergeOptions`] on [`MergeOptions::text`] — defaults are the
+//! historical constants, disabling the stage fails inputs closed to explicit
+//! conflicts, and the options digest covers the configuration.
 //!
 //! Direct single-parent operation chains are accepted only when every changed
 //! link replays exactly to its recorded tree. Multi-commit chains are normalized
@@ -179,10 +183,112 @@ pub enum MergeEngineKind {
     RenameAware,
 }
 
+/// Budgets for the bounded text-merge stage ([`MergeStage::Text`]).
+///
+/// [`TextMergeOptions::default`] is exactly the historical behavior: the
+/// stage enabled with the `MAX_TEXT_*` constants as budgets, so every
+/// configuration written before this struct existed (no `text` key in
+/// `merge-options.json`) deserializes — via the `#[serde(default)]` on
+/// [`MergeOptions::text`] — to the same budgets. The options digest covers
+/// the whole struct, so two runs with different text budgets can never
+/// share a plan identity.
+///
+/// Validation is fail-closed: an enabled stage with a zero or over-ceiling
+/// budget is a configuration error, never a silent clamp. While
+/// `enabled == false` every budget is inert and validation is a no-op; the
+/// stage is skipped entirely (recorded as `NotApplicable` with the disabled
+/// reason in the decision report) and anything the remaining stages cannot
+/// merge becomes an explicit conflict — ambiguous inputs are never guessed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextMergeOptions {
+    /// Master switch for the Text stage.
+    pub enabled: bool,
+    /// Largest per-side blob the stage will read: base, ours and theirs are
+    /// each bounded by this, and oversized sides fall back to conflict.
+    pub max_blob_bytes: u64,
+    /// Largest merged output the stage will materialize. A merge whose
+    /// result would exceed it is rejected — never truncated.
+    pub max_output_bytes: usize,
+    /// Largest Myers edit distance the stage will search per side. A side
+    /// needing more than this fails closed to a conflict.
+    pub max_diff_distance: usize,
+}
+
+impl TextMergeOptions {
+    /// Hard ceiling on `max_blob_bytes`: the stage buffers all three sides,
+    /// so this bounds ~3× the budget per path.
+    pub const MAX_BLOB_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+    /// Hard ceiling on `max_output_bytes` (the merged artifact plus the
+    /// written blob stay bounded).
+    pub const MAX_OUTPUT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+    /// Hard ceiling on `max_diff_distance`. The bounded Myers search keeps
+    /// a full backtrack trace, so transient memory grows ≈16·D² bytes and
+    /// CPU ≈O(D²): 4096 caps the worst case at ≈256 MiB and ≈34M steps,
+    /// while the 65536 one might naively allow would allocate ≈64 GiB of
+    /// trace and OOM. Matches the JSON ordered-array policy bound
+    /// (`merge_policy` validates 1..=4096 there too).
+    pub const MAX_DIFF_DISTANCE_LIMIT: usize = 4096;
+
+    /// Fail-closed budget validation. Skipped entirely while the stage is
+    /// disabled — the budgets are inert then.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_blob_bytes == 0 {
+            return Err(crate::error::CasError::InvalidInput(
+                "merge options text.max_blob_bytes must be non-zero while text merging is enabled"
+                    .into(),
+            ));
+        }
+        if self.max_blob_bytes > Self::MAX_BLOB_BYTES_LIMIT {
+            return Err(crate::error::CasError::InvalidInput(format!(
+                "merge options text.max_blob_bytes {} exceeds the {} limit",
+                self.max_blob_bytes,
+                Self::MAX_BLOB_BYTES_LIMIT
+            )));
+        }
+        if self.max_output_bytes == 0 {
+            return Err(crate::error::CasError::InvalidInput(
+                "merge options text.max_output_bytes must be non-zero while text merging is enabled"
+                    .into(),
+            ));
+        }
+        if self.max_output_bytes > Self::MAX_OUTPUT_BYTES_LIMIT {
+            return Err(crate::error::CasError::InvalidInput(format!(
+                "merge options text.max_output_bytes {} exceeds the {} limit",
+                self.max_output_bytes,
+                Self::MAX_OUTPUT_BYTES_LIMIT
+            )));
+        }
+        if self.max_diff_distance == 0 || self.max_diff_distance > Self::MAX_DIFF_DISTANCE_LIMIT {
+            return Err(crate::error::CasError::InvalidInput(format!(
+                "merge options text.max_diff_distance must be in 1..={} while text merging is \
+                 enabled",
+                Self::MAX_DIFF_DISTANCE_LIMIT
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for TextMergeOptions {
+    fn default() -> Self {
+        TextMergeOptions {
+            enabled: true,
+            max_blob_bytes: MAX_TEXT_BLOB_BYTES,
+            max_output_bytes: MAX_TEXT_OUTPUT_BYTES,
+            max_diff_distance: MAX_TEXT_DIFF_DISTANCE,
+        }
+    }
+}
+
 /// Opt-in merge upgrades (part A–D). Every field defaults to the strict
-/// historical behavior: rename detection off, strict JSON, no plugins.
-/// Options validate fail-closed before a merge runs; a plugin name listed
-/// here but absent from the registry is an error, never a silent skip.
+/// historical behavior: rename detection off, strict JSON, no plugins,
+/// text merging on with the historical budgets. Options validate
+/// fail-closed before a merge runs; a plugin name listed here but absent
+/// from the registry is an error, never a silent skip.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOptions {
     pub rename: RenameOptions,
@@ -195,6 +301,11 @@ pub struct MergeOptions {
     /// Binary plugin names in priority order (registry keys).
     #[serde(default)]
     pub binary_plugins: Vec<String>,
+    /// Bounded text-merge stage budgets. `#[serde(default)]` keeps every
+    /// pre-`text` configuration (and `MergeOptions::default()`) byte-for-
+    /// byte on the historical behavior; `MergeOptions::digest` covers it.
+    #[serde(default)]
+    pub text: TextMergeOptions,
 }
 
 impl MergeOptions {
@@ -209,6 +320,7 @@ impl MergeOptions {
         if let Some(policy) = &self.json_policy {
             policy.validate()?;
         }
+        self.text.validate()?;
         for name in &self.semantic_plugins {
             let Some(registry) = registry else {
                 return Err(crate::error::CasError::InvalidInput(format!(
@@ -1771,6 +1883,11 @@ fn sides_equal(store: &ObjectStore, a: Option<&Entry>, b: Option<&Entry>) -> Res
     }
 }
 
+// Text-stage budgets of record. `TextMergeOptions::default()` pins these
+// exact values, so the configured budgets and the historical behavior share
+// one source of truth. The constants themselves remain in force on the
+// NON-text consumers: the Operations stage (`diff_text`, `apply_byte_changes`,
+// `try_merge_operations`) and the plugin read budget (`read_bounded_blob`).
 const MAX_TEXT_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEXT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT_DIFF_DISTANCE: usize = 256;
@@ -1922,12 +2039,16 @@ fn myers_matches(
     None
 }
 
+/// Operations-stage diff at the historical fixed distance budget. The
+/// verified byte-range replay keeps its own constant; only the Text stage
+/// honors [`TextMergeOptions::max_diff_distance`].
 fn diff_text<'a>(base: &[&'a [u8]], side: &[&'a [u8]], side_id: u8) -> Option<Vec<TextChange<'a>>> {
     diff_text_bounded(base, side, side_id, MAX_TEXT_DIFF_DISTANCE)
 }
 
 /// The bounded Myers text diff with a caller-chosen distance budget (the
-/// ordered-array JSON policy passes its configured bound).
+/// ordered-array JSON policy passes its configured bound, the text stage
+/// its [`TextMergeOptions::max_diff_distance`]).
 pub(crate) fn diff_text_bounded<'a>(
     base: &[&'a [u8]],
     side: &[&'a [u8]],
@@ -1982,7 +2103,11 @@ fn changes_conflict(a: &TextChange<'_>, b: &TextChange<'_>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn apply_text_changes(base: &[&[u8]], changes: &[TextChange<'_>]) -> Option<Vec<u8>> {
+fn apply_text_changes(
+    base: &[&[u8]],
+    changes: &[TextChange<'_>],
+    max_output_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut output = Vec::new();
     let mut cursor = 0;
     for change in changes {
@@ -1995,7 +2120,7 @@ fn apply_text_changes(base: &[&[u8]], changes: &[TextChange<'_>]) -> Option<Vec<
         for line in &change.replacement {
             output.extend_from_slice(line);
         }
-        if output.len() > MAX_TEXT_OUTPUT_BYTES {
+        if output.len() > max_output_bytes {
             return None;
         }
         cursor = change.end;
@@ -2003,7 +2128,7 @@ fn apply_text_changes(base: &[&[u8]], changes: &[TextChange<'_>]) -> Option<Vec<
     for line in &base[cursor..] {
         output.extend_from_slice(line);
     }
-    if output.len() > MAX_TEXT_OUTPUT_BYTES {
+    if output.len() > max_output_bytes {
         return None;
     }
     Some(output)
@@ -2035,8 +2160,12 @@ pub(crate) fn coalesce_range_changes<'a>(mut changes: Vec<TextChange<'a>>) -> Op
     Some(merged)
 }
 
-fn merge_range_changes<'a>(base: &[&'a [u8]], changes: Vec<TextChange<'a>>) -> Option<Vec<u8>> {
-    apply_text_changes(base, &coalesce_range_changes(changes)?)
+fn merge_range_changes<'a>(
+    base: &[&'a [u8]],
+    changes: Vec<TextChange<'a>>,
+    max_output_bytes: usize,
+) -> Option<Vec<u8>> {
+    apply_text_changes(base, &coalesce_range_changes(changes)?, max_output_bytes)
 }
 
 /// Sequence-preserving variant of `apply_text_changes`: returns the
@@ -2087,13 +2216,18 @@ fn merge_byte_changes(base: &[u8], changes: Vec<TextChange<'_>>) -> Option<Vec<u
     apply_byte_changes(base, &coalesce_range_changes(changes)?)
 }
 
-fn merge_text_content(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+fn merge_text_content(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    text: &TextMergeOptions,
+) -> Option<Vec<u8>> {
     let base_lines = split_text_lines(base);
     let ours_lines = split_text_lines(ours);
     let theirs_lines = split_text_lines(theirs);
-    let mut changes = diff_text(&base_lines, &ours_lines, 0)?;
-    changes.extend(diff_text(&base_lines, &theirs_lines, 1)?);
-    merge_range_changes(&base_lines, changes)
+    let mut changes = diff_text_bounded(&base_lines, &ours_lines, 0, text.max_diff_distance)?;
+    changes.extend(diff_text_bounded(&base_lines, &theirs_lines, 1, text.max_diff_distance)?);
+    merge_range_changes(&base_lines, changes, text.max_output_bytes)
 }
 
 fn merged_blob_metadata(
@@ -2378,6 +2512,7 @@ fn try_merge_text(
     base: Option<Entry>,
     ours: Option<Entry>,
     theirs: Option<Entry>,
+    text: &TextMergeOptions,
 ) -> Result<Option<Entry>> {
     let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
         return Ok(None);
@@ -2400,9 +2535,10 @@ fn try_merge_text(
     let Some(theirs_view) = open_merge_blob(store, &theirs.hash)? else {
         return Ok(None);
     };
+    // Every side is bounded by the configured per-side input budget.
     if [&base_view, &ours_view, &theirs_view]
         .iter()
-        .any(|view| view.payload_size > MAX_TEXT_BLOB_BYTES)
+        .any(|view| view.payload_size > text.max_blob_bytes)
     {
         return Ok(None);
     }
@@ -2415,7 +2551,7 @@ fn try_merge_text(
     {
         return Ok(None);
     }
-    let Some(content) = merge_text_content(&base_bytes, &ours_bytes, &theirs_bytes) else {
+    let Some(content) = merge_text_content(&base_bytes, &ours_bytes, &theirs_bytes, text) else {
         return Ok(None);
     };
     merged.hash = store.write_blob(&content)?;
@@ -2780,8 +2916,25 @@ fn decide_ctx(
         }
     }
 
-    // Stage 5: bounded text merge.
-    if !blob_trio {
+    // Stage 5: bounded text merge. Disabled options skip the stage
+    // entirely — the report must say so explicitly rather than leave the
+    // stage silently missing — and anything left unsupported or ambiguous
+    // after the earlier stages becomes an explicit conflict.
+    if !ctx.options.text.enabled {
+        builder.record_stage(
+            path,
+            StageTrace {
+                stage: MergeStage::Text,
+                outcome: StageOutcome::NotApplicable {
+                    reason: "text merge disabled by merge options (text.enabled = false)".into(),
+                },
+                input_hashes: Vec::new(),
+                output_hash: None,
+                plugin_identity: None,
+                json_conflicts: Vec::new(),
+            },
+        );
+    } else if !blob_trio {
         builder.record_stage(
             path,
             StageTrace {
@@ -2796,7 +2949,7 @@ fn decide_ctx(
             },
         );
     } else {
-        match try_merge_text(store, base, ours, theirs)? {
+        match try_merge_text(store, base, ours, theirs, &ctx.options.text)? {
             Some(merged) => {
                 builder.record_stage(
                     path,
@@ -3110,6 +3263,11 @@ mod tests {
         }
     }
 
+    /// `merge_text_content` at the historical default budgets.
+    fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+        merge_text_content(base, ours, theirs, &TextMergeOptions::default())
+    }
+
     #[test]
     fn merge_base_common_ancestor_and_ff_up_to_date_semantics() {
         let (_dir, s) = tmp_store();
@@ -3296,7 +3454,8 @@ mod tests {
         for base in &sequences {
             for side in &sequences {
                 let changes = diff_text(base, side, 0).expect("small diff within budget");
-                let rebuilt = apply_text_changes(base, &changes).expect("apply edit script");
+                let rebuilt = apply_text_changes(base, &changes, MAX_TEXT_OUTPUT_BYTES)
+                    .expect("apply edit script");
                 assert_eq!(rebuilt, side.concat(), "base={base:?} side={side:?}");
                 if base == side {
                     assert!(changes.is_empty(), "identical input produced {changes:?}");
@@ -3329,18 +3488,18 @@ mod tests {
         let expected = s.write_blob(b"a\nours\nd\n").unwrap();
         assert_eq!(wt.lookup(b"/f").unwrap().hash, expected);
 
-        let crlf = merge_text_content(b"a\r\nb\r\n", b"x\r\nb\r\n", b"a\r\ny\r\n").unwrap();
+        let crlf = merge_text(b"a\r\nb\r\n", b"x\r\nb\r\n", b"a\r\ny\r\n").unwrap();
         assert_eq!(crlf, b"x\r\ny\r\n");
     }
 
     #[test]
     fn insertions_at_distinct_positions_merge_cleanly() {
         assert_eq!(
-            merge_text_content(b"a\nb\n", b"ours\na\nb\n", b"a\nb\ntheirs\n"),
+            merge_text(b"a\nb\n", b"ours\na\nb\n", b"a\nb\ntheirs\n"),
             Some(b"ours\na\nb\ntheirs\n".to_vec())
         );
         assert_eq!(
-            merge_text_content(b"a\n", b"ours\na\n", b"theirs\na\n"),
+            merge_text(b"a\n", b"ours\na\n", b"theirs\na\n"),
             None
         );
     }
@@ -3377,11 +3536,11 @@ mod tests {
     fn text_merge_falls_back_for_overlap_binary_and_budget() {
         let (_dir, s) = tmp_store();
         assert_eq!(
-            merge_text_content(b"a\nb\n", b"a\nours\n", b"a\ntheirs\n"),
+            merge_text(b"a\nb\n", b"a\nours\n", b"a\ntheirs\n"),
             None
         );
         assert_eq!(
-            merge_text_content(b"a\n", b"ours\na\n", b"theirs\na\n"),
+            merge_text(b"a\n", b"ours\na\n", b"theirs\na\n"),
             None
         );
 
@@ -3402,7 +3561,184 @@ mod tests {
             .copied()
             .collect();
         let theirs = [base.as_slice(), b"theirs\n".as_slice()].concat();
-        assert!(merge_text_content(&base, &ours, &theirs).is_none());
+        assert!(merge_text(&base, &ours, &theirs).is_none());
+    }
+
+    #[test]
+    fn text_merge_options_default_matches_historical_constants() {
+        assert_eq!(
+            TextMergeOptions::default(),
+            TextMergeOptions {
+                enabled: true,
+                max_blob_bytes: MAX_TEXT_BLOB_BYTES,
+                max_output_bytes: MAX_TEXT_OUTPUT_BYTES,
+                max_diff_distance: MAX_TEXT_DIFF_DISTANCE,
+            }
+        );
+        // A pre-text configuration (no "text" key in merge-options.json)
+        // deserializes to exactly the default options.
+        let legacy_json = serde_json::json!({
+            "rename": {
+                "enabled": false,
+                "similarity": false,
+                "max_similarity_candidates": 4,
+                "min_similarity_permille": 700,
+                "max_similarity_bytes": 262144,
+                "max_entries": 100000
+            }
+        });
+        let legacy: MergeOptions = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy, MergeOptions::default());
+        assert_eq!(legacy.text, TextMergeOptions::default());
+        // A partial "text" object fills the remaining budgets from the
+        // defaults rather than zeroing them.
+        let partial: MergeOptions = serde_json::from_value(serde_json::json!({
+            "rename": RenameOptions::default(),
+            "text": { "enabled": false }
+        }))
+        .unwrap();
+        assert!(!partial.text.enabled);
+        assert_eq!(partial.text.max_blob_bytes, MAX_TEXT_BLOB_BYTES);
+        assert_eq!(partial.text.max_output_bytes, MAX_TEXT_OUTPUT_BYTES);
+        assert_eq!(partial.text.max_diff_distance, MAX_TEXT_DIFF_DISTANCE);
+        // The canonical options serialization covers the text block, so
+        // the digest distinguishes configurations.
+        let canonical = serde_json::from_value::<MergeOptions>(
+            serde_json::to_value(MergeOptions::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(canonical, MergeOptions::default());
+        let mut disabled = MergeOptions::default();
+        disabled.text.enabled = false;
+        assert_ne!(disabled.digest(), MergeOptions::default().digest());
+    }
+
+    #[test]
+    fn text_merge_options_validate_fail_closed() {
+        assert!(TextMergeOptions::default().validate().is_ok());
+        // Disabled budgets are inert: even all-zero validates.
+        let disabled = TextMergeOptions {
+            enabled: false,
+            max_blob_bytes: 0,
+            max_output_bytes: 0,
+            max_diff_distance: 0,
+        };
+        assert!(disabled.validate().is_ok());
+
+        let over_blob = TextMergeOptions {
+            max_blob_bytes: TextMergeOptions::MAX_BLOB_BYTES_LIMIT + 1,
+            ..TextMergeOptions::default()
+        };
+        assert!(over_blob.validate().is_err());
+        let over_output = TextMergeOptions {
+            max_output_bytes: TextMergeOptions::MAX_OUTPUT_BYTES_LIMIT + 1,
+            ..TextMergeOptions::default()
+        };
+        assert!(over_output.validate().is_err());
+        let over_distance = TextMergeOptions {
+            max_diff_distance: TextMergeOptions::MAX_DIFF_DISTANCE_LIMIT + 1,
+            ..TextMergeOptions::default()
+        };
+        assert!(over_distance.validate().is_err());
+        assert!(TextMergeOptions {
+            max_diff_distance: 0,
+            ..TextMergeOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(TextMergeOptions {
+            max_blob_bytes: 0,
+            ..TextMergeOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(TextMergeOptions {
+            max_output_bytes: 0,
+            ..TextMergeOptions::default()
+        }
+        .validate()
+        .is_err());
+
+        // MergeOptions::validate surfaces the same failures, and the
+        // disabled switch clears them.
+        let mut options = MergeOptions::default();
+        options.text.max_diff_distance = 0;
+        assert!(options.validate(None).is_err());
+        options.text.enabled = false;
+        assert!(options.validate(None).is_ok());
+    }
+
+    #[test]
+    fn text_merge_budgets_constrain_distance_and_output() {
+        // Twenty lines; ours rewrites lines 1 and 20 (edit distance 4),
+        // theirs rewrites line 10 (distance 2). A distance budget of 3
+        // fails ours' diff closed; the ceiling budget merges the same
+        // inputs byte-identically to the independent oracle.
+        let file = |first: &str, tenth: &str, last: &str| -> Vec<u8> {
+            (1..=20)
+                .map(|n| {
+                    let content = match n {
+                        1 => first,
+                        10 => tenth,
+                        20 => last,
+                        _ => "filler",
+                    };
+                    format!("{content}-{n:02}\n")
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let base = file("base", "base", "base");
+        let ours = file("ours", "base", "ours");
+        let theirs = file("base", "theirs", "base");
+        let expected = file("ours", "theirs", "ours");
+
+        let tight = TextMergeOptions {
+            max_diff_distance: 3,
+            ..TextMergeOptions::default()
+        };
+        assert_eq!(merge_text_content(&base, &ours, &theirs, &tight), None);
+        let loose = TextMergeOptions {
+            max_diff_distance: TextMergeOptions::MAX_DIFF_DISTANCE_LIMIT,
+            ..TextMergeOptions::default()
+        };
+        assert_eq!(
+            merge_text_content(&base, &ours, &theirs, &loose),
+            Some(expected.clone())
+        );
+        assert_eq!(merge_text(&base, &ours, &theirs), Some(expected));
+
+        // The output budget bounds the generated artifact: ours prepends
+        // one huge line (distance 1), theirs rewrites the tail (distance
+        // 2). A 256 KiB output budget rejects the ~1 MiB result; the
+        // default 8 MiB budget merges it exactly.
+        let mut base_out = vec![b'y'; 512 * 1024];
+        base_out.push(b'\n');
+        base_out.extend_from_slice(b"tail-base\n");
+        let mut ours_out = vec![b'z'; 512 * 1024];
+        ours_out.push(b'\n');
+        ours_out.extend_from_slice(&base_out);
+        let mut theirs_out = base_out.clone();
+        let tail = theirs_out.len() - b"tail-base\n".len();
+        theirs_out.truncate(tail);
+        theirs_out.extend_from_slice(b"tail-theirs\n");
+        let mut expected_out = ours_out.clone();
+        let tail = expected_out.len() - b"tail-base\n".len();
+        expected_out.truncate(tail);
+        expected_out.extend_from_slice(b"tail-theirs\n");
+
+        let small_output = TextMergeOptions {
+            max_output_bytes: 256 * 1024,
+            ..TextMergeOptions::default()
+        };
+        assert_eq!(
+            merge_text_content(&base_out, &ours_out, &theirs_out, &small_output),
+            None
+        );
+        assert_eq!(
+            merge_text_content(&base_out, &ours_out, &theirs_out, &TextMergeOptions::default()),
+            Some(expected_out)
+        );
     }
 
     #[test]

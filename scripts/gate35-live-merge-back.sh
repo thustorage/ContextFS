@@ -9,9 +9,13 @@ set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-/tmp/gate35-live-merge-back}
 P0=${P0:-/tmp/p0}
-NYDUSD=$ROOT/target/debug/nydusd
-REPO_BIN=$ROOT/target/debug/agentvfs-repo
-FC=$ROOT/thirdparty/firecracker/build/cargo_target/debug/firecracker
+BUILD_PROFILE=${BUILD_PROFILE:-debug}
+case "$BUILD_PROFILE" in debug|release) ;; *) echo "BUILD_PROFILE must be debug or release" >&2; exit 2;; esac
+CARGO_PROFILE_ARGS=()
+if [[ $BUILD_PROFILE == release ]]; then CARGO_PROFILE_ARGS=(--release); fi
+NYDUSD=$ROOT/target/$BUILD_PROFILE/nydusd
+REPO_BIN=$ROOT/target/$BUILD_PROFILE/agentvfs-repo
+FC=$ROOT/thirdparty/firecracker/build/cargo_target/$BUILD_PROFILE/firecracker
 
 log() { printf '\n=== %s\n' "$*" >&2; }
 pass=0; fail=0; seen=""
@@ -96,16 +100,16 @@ sleep 0.2
 log "build_current"
 if [[ ! -x $NYDUSD ]] || [[ -n $(find "$ROOT/src/vendor/nydus" "$ROOT/src/agentvfs" \
     -name '*.rs' -newer "$NYDUSD" -print -quit 2>/dev/null || true) ]]; then
-  cargo build -p nydusd >"$OUT/build-nydusd.log" 2>&1 \
+  cargo build -p nydusd "${CARGO_PROFILE_ARGS[@]}" >"$OUT/build-nydusd.log" 2>&1 \
     || { bad build_current "(nydusd build failed: $OUT/build-nydusd.log)"; die_run "nydusd build"; }
 fi
 if [[ ! -x $REPO_BIN ]] || [[ -n $(find "$ROOT/src/agentvfs" \
     -name '*.rs' -newer "$REPO_BIN" -print -quit 2>/dev/null || true) ]]; then
-  cargo build -p agentvfs --bin agentvfs-repo >"$OUT/build-repo.log" 2>&1 \
+  cargo build -p agentvfs --bin agentvfs-repo "${CARGO_PROFILE_ARGS[@]}" >"$OUT/build-repo.log" 2>&1 \
     || { bad build_current "(agentvfs-repo build failed: $OUT/build-repo.log)"; die_run "repo build"; }
 fi
 if [[ ! -x $FC ]]; then
-  (cd "$ROOT/thirdparty/firecracker" && cargo build) >"$OUT/build-fc.log" 2>&1 \
+  (cd "$ROOT/thirdparty/firecracker" && cargo build "${CARGO_PROFILE_ARGS[@]}") >"$OUT/build-fc.log" 2>&1 \
     || { bad build_current "(firecracker build failed: $OUT/build-fc.log)"; die_run "firecracker build"; }
 fi
 [[ -x $NYDUSD && -x $REPO_BIN && -x $FC ]] || { bad build_current; die_run "missing binaries"; }

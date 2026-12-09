@@ -5,6 +5,7 @@ use crate::commit::COMMIT_TAG;
 use crate::error::CasError;
 use crate::fan_in::{
     FanInConflictPolicy, FanInReport, FanInReportStatus, FanInStep, FanInStepStatus,
+    StoredFanInReport,
 };
 use crate::hash::Hash;
 use crate::merge::MergeKind;
@@ -13,22 +14,84 @@ use crate::repository::{map_cas, FanInRequest, Repository};
 
 const MAX_PLAN_ATTEMPTS: usize = 4;
 
-fn read_report(repo: &Repository, operation_id: &str) -> io::Result<Option<FanInReport>> {
+fn read_report(
+    repo: &Repository,
+    operation_id: &str,
+) -> io::Result<Option<StoredFanInReport>> {
     match repo.store().read_fan_in_report(operation_id) {
-        Ok(stored) => Ok(Some(stored.report)),
+        Ok(stored) => Ok(Some(stored)),
         Err(CasError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(map_cas(error)),
     }
 }
 
-fn write_report_control_held(repo: &Repository, report: &FanInReport) -> io::Result<()> {
-    repo.store().write_fan_in_report(report).map_err(map_cas)?;
-    Ok(())
+fn write_report_control_held(
+    repo: &Repository,
+    report: &FanInReport,
+    durable: Option<&StoredFanInReport>,
+) -> io::Result<StoredFanInReport> {
+    repo.store()
+        .write_fan_in_report_from(report, durable)
+        .map_err(map_cas)
 }
 
-fn write_report(repo: &Repository, report: &FanInReport) -> io::Result<()> {
+/// Publish without a durable-state hint: the store reloads the journal chain
+/// to compute the delta. Correct anywhere; the step engine passes its own
+/// state through `ReportWriter` to skip that reload.
+fn write_report(repo: &Repository, report: &FanInReport) -> io::Result<StoredFanInReport> {
     let _control = repo.lock();
-    write_report_control_held(repo, report)
+    write_report_control_held(repo, report, None)
+}
+
+fn report_object_hash(report: &FanInReport) -> io::Result<Hash> {
+    crate::fan_in::fan_in_report_object_hash(report).map_err(map_cas)
+}
+
+/// Durable-report writer for one fan-in operation that skips a rewrite whose
+/// body is already the durable one.
+///
+/// `write_fan_in_report` publishes `blake3("fplan" || body)` and repoints
+/// `fanins/<key>` at it, so a report whose encoded body hashes to the hash the
+/// pointer already names is a no-op for every reader. Republishing it anyway
+/// costs a pack fsync pair, a pointer tmp fsync and a directory fsync, plus one
+/// more retained body generation in the store. The step engine reaches exactly
+/// that state on the happy path — the plan read back from the store is the plan
+/// the step was just recorded with — so the skip is the common case, not a
+/// corner: at 128 sources it is half of all report writes.
+struct ReportWriter<'a> {
+    repo: &'a Repository,
+    /// State hash of the report this writer last published.
+    state: Option<Hash>,
+    /// The durable state as last published: the store appends only the delta
+    /// against it instead of reloading the journal chain.
+    durable: Option<StoredFanInReport>,
+}
+
+impl<'a> ReportWriter<'a> {
+    /// Seed from the state just read from or written to the store.
+    fn seeded(repo: &'a Repository, durable: Option<StoredFanInReport>) -> io::Result<Self> {
+        let state = match &durable {
+            Some(stored) => Some(report_object_hash(&stored.report)?),
+            None => None,
+        };
+        Ok(Self {
+            repo,
+            state,
+            durable,
+        })
+    }
+
+    fn write(&mut self, report: &FanInReport) -> io::Result<()> {
+        let hash = report_object_hash(report)?;
+        if self.state == Some(hash) {
+            return Ok(());
+        }
+        let _control = self.repo.lock();
+        let stored = write_report_control_held(self.repo, report, self.durable.as_ref())?;
+        self.state = Some(hash);
+        self.durable = Some(stored);
+        Ok(())
+    }
 }
 
 fn write_merge_plan(repo: &Repository, plan: &MergePlan) -> io::Result<()> {
@@ -53,7 +116,10 @@ fn target_head(repo: &Repository, target: &str) -> io::Result<Hash> {
         })
 }
 
-fn create_report(repo: &Repository, request: &FanInRequest) -> io::Result<FanInReport> {
+fn create_report(
+    repo: &Repository,
+    request: &FanInRequest,
+) -> io::Result<StoredFanInReport> {
     crate::fan_in::fan_in_operation_key(&request.operation_id).map_err(map_cas)?;
     if request.sources.is_empty() {
         return Err(invalid("agentvfs: fan-in requires at least one source"));
@@ -111,8 +177,8 @@ fn create_report(repo: &Repository, request: &FanInRequest) -> io::Result<FanInR
         steps,
         status: FanInReportStatus::Running,
     };
-    write_report_control_held(repo, &report)?;
-    Ok(report)
+    let stored = write_report_control_held(repo, &report, None)?;
+    Ok(stored)
 }
 
 fn request_matches(report: &FanInReport, request: &FanInRequest) -> bool {
@@ -167,6 +233,7 @@ fn find_publication(
 
 fn finish_step(
     repo: &Repository,
+    writer: &mut ReportWriter<'_>,
     report: &mut FanInReport,
     index: usize,
     commit: Hash,
@@ -174,14 +241,19 @@ fn finish_step(
 ) -> io::Result<()> {
     report.steps[index].status = FanInStepStatus::Integrated { commit, kind };
     report.final_head = target_head(repo, &report.target_branch)?;
-    write_report(repo, report)
+    writer.write(report)
 }
 
-fn blocked(repo: &Repository, report: &mut FanInReport, index: usize) -> io::Result<FanInReport> {
+fn blocked(
+    repo: &Repository,
+    writer: &mut ReportWriter<'_>,
+    report: &mut FanInReport,
+    index: usize,
+) -> io::Result<FanInReport> {
     report.steps[index].status = FanInStepStatus::Pending;
     report.status = FanInReportStatus::Blocked;
     report.final_head = target_head(repo, &report.target_branch)?;
-    write_report(repo, report)?;
+    writer.write(report)?;
     Ok(report.clone())
 }
 
@@ -203,6 +275,7 @@ enum ResumedConflict {
 /// publication).
 fn resume_conflicted(
     repo: &Repository,
+    writer: &mut ReportWriter<'_>,
     report: &mut FanInReport,
     index: usize,
     plan: &MergePlan,
@@ -222,12 +295,12 @@ fn resume_conflicted(
                         kind: plan.kind,
                     };
                     report.final_head = head;
-                    write_report(repo, report)?;
+                    writer.write(report)?;
                     return Ok(ResumedConflict::NextStep);
                 }
             }
             report.steps[index].status = FanInStepStatus::Pending;
-            write_report(repo, report)?;
+            writer.write(report)?;
             Ok(ResumedConflict::Rebuild)
         }
         Err(error) => Err(map_cas(error)),
@@ -243,6 +316,7 @@ fn resume_conflicted(
 /// changed conflict dropped its resolution).
 fn replan_resolved(
     repo: &Repository,
+    writer: &mut ReportWriter<'_>,
     report: &mut FanInReport,
     index: usize,
     plan: &MergePlan,
@@ -257,7 +331,7 @@ fn replan_resolved(
             plan: replanned.clone(),
         }
     };
-    write_report(repo, report)?;
+    writer.write(report)?;
     if replanned.id != plan.id {
         repo.merge_abort(&plan.id)?;
     }
@@ -269,6 +343,7 @@ fn replan_resolved(
 /// The plain Blocked path resets the step to Pending, which would drop them.
 fn blocked_with_plan(
     repo: &Repository,
+    writer: &mut ReportWriter<'_>,
     report: &mut FanInReport,
     index: usize,
     plan: &MergePlan,
@@ -276,7 +351,7 @@ fn blocked_with_plan(
     report.steps[index].status = FanInStepStatus::Conflicted { plan: plan.clone() };
     report.status = FanInReportStatus::Blocked;
     report.final_head = target_head(repo, &report.target_branch)?;
-    write_report(repo, report)?;
+    writer.write(report)?;
     Ok(report.clone())
 }
 
@@ -289,6 +364,7 @@ enum ResumePlanAction {
 
 fn replan_resolved_after_miss(
     repo: &Repository,
+    writer: &mut ReportWriter<'_>,
     report: &mut FanInReport,
     index: usize,
     plan: &MergePlan,
@@ -296,22 +372,26 @@ fn replan_resolved_after_miss(
 ) -> io::Result<ResumePlanAction> {
     *attempts += 1;
     if *attempts >= MAX_PLAN_ATTEMPTS {
-        blocked_with_plan(repo, report, index, plan)?;
+        blocked_with_plan(repo, writer, report, index, plan)?;
         return Ok(ResumePlanAction::Return);
     }
-    if !replan_resolved(repo, report, index, plan)? {
+    if !replan_resolved(repo, writer, report, index, plan)? {
         return Ok(ResumePlanAction::Retry);
     }
     if report.conflict_policy == FanInConflictPolicy::Stop {
         report.status = FanInReportStatus::Conflicted;
         report.final_head = target_head(repo, &report.target_branch)?;
-        write_report(repo, report)?;
+        writer.write(report)?;
         return Ok(ResumePlanAction::Return);
     }
     Ok(ResumePlanAction::NextStep)
 }
 
-fn repair_terminal_plans(repo: &Repository, report: &mut FanInReport) -> io::Result<()> {
+fn repair_terminal_plans(
+    repo: &Repository,
+    writer: &mut ReportWriter<'_>,
+    report: &mut FanInReport,
+) -> io::Result<()> {
     for index in 0..report.steps.len() {
         let FanInStepStatus::Conflicted { plan } = &report.steps[index].status else {
             continue;
@@ -327,7 +407,7 @@ fn repair_terminal_plans(repo: &Repository, report: &mut FanInReport) -> io::Res
                             kind: plan.kind,
                         };
                         report.final_head = current;
-                        write_report(repo, report)?;
+                        writer.write(report)?;
                         continue;
                     }
                 }
@@ -340,23 +420,25 @@ fn repair_terminal_plans(repo: &Repository, report: &mut FanInReport) -> io::Res
 }
 
 pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanInReport> {
-    let mut report = match read_report(repo, &request.operation_id)? {
-        Some(report) => {
-            if !request_matches(&report, request) {
+    let stored = match read_report(repo, &request.operation_id)? {
+        Some(stored) => {
+            if !request_matches(&stored.report, request) {
                 return Err(invalid(format!(
                     "agentvfs: fan-in operation '{}' already names a different request",
                     request.operation_id
                 )));
             }
-            report
+            stored
         }
         None => create_report(repo, request)?,
     };
+    let mut report = stored.report.clone();
+    let mut writer = ReportWriter::seeded(repo, Some(stored))?;
     if report.status != FanInReportStatus::Running && report.status != FanInReportStatus::Blocked {
-        repair_terminal_plans(repo, &mut report)?;
+        repair_terminal_plans(repo, &mut writer, &mut report)?;
         return Ok(report);
     }
-    drive_steps(repo, report, false)
+    drive_steps(repo, &mut writer, report, false)
 }
 
 /// Resume a stored operation: Running, Blocked, Conflicted, and
@@ -367,19 +449,21 @@ pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanIn
 /// resolved plan is replanned with `merge_replan`, which keeps resolutions
 /// whose conflict inputs are unchanged.
 pub(crate) fn continue_run(repo: &Repository, operation_id: &str) -> io::Result<FanInReport> {
-    let report = read_report(repo, operation_id)?.ok_or_else(|| {
+    let stored = read_report(repo, operation_id)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("agentvfs: fan-in operation '{operation_id}' not found"),
         )
     })?;
     if matches!(
-        report.status,
+        stored.report.status,
         FanInReportStatus::Complete | FanInReportStatus::Aborted
     ) {
-        return Ok(report);
+        return Ok(stored.report);
     }
-    drive_steps(repo, report, true)
+    let report = stored.report.clone();
+    let mut writer = ReportWriter::seeded(repo, Some(stored))?;
+    drive_steps(repo, &mut writer, report, true)
 }
 
 /// Branch-clean gate, explicit Running, then the shared step engine. With
@@ -387,12 +471,13 @@ pub(crate) fn continue_run(repo: &Repository, operation_id: &str) -> io::Result<
 /// they are; with it set, continue semantics apply.
 fn drive_steps(
     repo: &Repository,
+    writer: &mut ReportWriter<'_>,
     mut report: FanInReport,
     resume: bool,
 ) -> io::Result<FanInReport> {
     repo.assert_branch_clean(&report.target_branch)?;
     report.status = FanInReportStatus::Running;
-    write_report(repo, &report)?;
+    writer.write(&report)?;
 
     let mut index = 0;
     while index < report.steps.len() {
@@ -401,11 +486,15 @@ fn drive_steps(
             let plan = match report.steps[index].status.clone() {
                 FanInStepStatus::Pending => {
                     let source = report.steps[index].source_commit;
-                    match repo.prepare_merge_plan_from_commit(source, &report.target_branch) {
+                    match repo.prepare_merge_plan_from_commit_with_provenance(
+                        source,
+                        &report.target_branch,
+                        &report.provenance,
+                    ) {
                         Ok(plan) => {
                             report.steps[index].status =
                                 FanInStepStatus::Planned { plan: plan.clone() };
-                            write_report(repo, &report)?;
+                            writer.write(&report)?;
                             plan
                         }
                         Err(error)
@@ -417,7 +506,7 @@ fn drive_steps(
                             report.steps[index].status = FanInStepStatus::Failed {
                                 reason: error.to_string(),
                             };
-                            write_report(repo, &report)?;
+                            writer.write(&report)?;
                             break;
                         }
                         Err(error) => return Err(error),
@@ -426,7 +515,7 @@ fn drive_steps(
                 FanInStepStatus::Planned { plan } => plan,
                 FanInStepStatus::Conflicted { .. } if !resume => break,
                 FanInStepStatus::Conflicted { plan } => {
-                    match resume_conflicted(repo, &mut report, index, &plan)? {
+                    match resume_conflicted(repo, writer, &mut report, index, &plan)? {
                         ResumedConflict::Drive => plan,
                         ResumedConflict::NextStep => break,
                         ResumedConflict::Rebuild => continue,
@@ -444,7 +533,7 @@ fn drive_steps(
                 Err(error) => return Err(map_cas(error)),
             };
             report.steps[index].status = FanInStepStatus::Planned { plan: plan.clone() };
-            write_report(repo, &report)?;
+            writer.write(&report)?;
 
             if plan.unresolved() {
                 report.steps[index].status = FanInStepStatus::Conflicted { plan };
@@ -452,7 +541,7 @@ fn drive_steps(
                     report.status = FanInReportStatus::Conflicted;
                     report.final_head = target_head(repo, &report.target_branch)?;
                 }
-                write_report(repo, &report)?;
+                writer.write(&report)?;
                 if report.status == FanInReportStatus::Conflicted {
                     return Ok(report);
                 }
@@ -462,7 +551,7 @@ fn drive_steps(
             let current = target_head(repo, &report.target_branch)?;
             if let Some(commit) = find_publication(repo, &plan, current)? {
                 repo.merge_abort(&plan.id)?;
-                finish_step(repo, &mut report, index, commit, plan.kind)?;
+                finish_step(repo, writer, &mut report, index, commit, plan.kind)?;
                 break;
             }
 
@@ -470,6 +559,7 @@ fn drive_steps(
                 if resume && !plan.conflicts.is_empty() {
                     match replan_resolved_after_miss(
                         repo,
+                        writer,
                         &mut report,
                         index,
                         &plan,
@@ -483,23 +573,24 @@ fn drive_steps(
                 repo.merge_abort(&plan.id)?;
                 attempts += 1;
                 if attempts >= MAX_PLAN_ATTEMPTS {
-                    return blocked(repo, &mut report, index);
+                    return blocked(repo, writer, &mut report, index);
                 }
                 report.steps[index].status = FanInStepStatus::Pending;
-                write_report(repo, &report)?;
+                writer.write(&report)?;
                 continue;
             }
 
             repo.fire_fan_in_replan_hook()?;
             match repo.merge_commit_with_provenance(&plan.id, &report.provenance) {
                 Ok(published) => {
-                    finish_step(repo, &mut report, index, published.commit, plan.kind)?;
+                    finish_step(repo, writer, &mut report, index, published.commit, plan.kind)?;
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if resume && !plan.conflicts.is_empty() {
                         match replan_resolved_after_miss(
                             repo,
+                            writer,
                             &mut report,
                             index,
                             &plan,
@@ -513,10 +604,10 @@ fn drive_steps(
                     repo.merge_abort(&plan.id)?;
                     attempts += 1;
                     if attempts >= MAX_PLAN_ATTEMPTS {
-                        return blocked(repo, &mut report, index);
+                        return blocked(repo, writer, &mut report, index);
                     }
                     report.steps[index].status = FanInStepStatus::Pending;
-                    write_report(repo, &report)?;
+                    writer.write(&report)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -536,17 +627,19 @@ fn drive_steps(
         FanInReportStatus::Complete
     };
     report.final_head = target_head(repo, &report.target_branch)?;
-    write_report(repo, &report)?;
+    writer.write(&report)?;
     Ok(report)
 }
 
 pub(crate) fn abort(repo: &Repository, operation_id: &str) -> io::Result<FanInReport> {
-    let mut report = read_report(repo, operation_id)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("agentvfs: fan-in operation '{operation_id}' not found"),
-        )
-    })?;
+    let mut report = read_report(repo, operation_id)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("agentvfs: fan-in operation '{operation_id}' not found"),
+            )
+        })?
+        .report;
     if report.status == FanInReportStatus::Complete || report.status == FanInReportStatus::Aborted {
         return Ok(report);
     }
@@ -569,12 +662,14 @@ pub(crate) fn abort(repo: &Repository, operation_id: &str) -> io::Result<FanInRe
 }
 
 pub(crate) fn forget(repo: &Repository, operation_id: &str) -> io::Result<bool> {
-    let report = read_report(repo, operation_id)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("agentvfs: fan-in operation '{operation_id}' not found"),
-        )
-    })?;
+    let report = read_report(repo, operation_id)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("agentvfs: fan-in operation '{operation_id}' not found"),
+            )
+        })?
+        .report;
     if matches!(
         report.status,
         FanInReportStatus::Running | FanInReportStatus::Blocked

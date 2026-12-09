@@ -1099,6 +1099,75 @@ impl Repository {
             .map_err(map_cas)
     }
 
+    /// The commit a Ready plan publishes: a pure function of the plan, the
+    /// provenance, and the runtime selection, so minting it earlier or twice
+    /// cannot change what a retry would publish.
+    fn build_merge_commit(
+        plan: &MergePlan,
+        root: Hash,
+        provenance: &CommitProvenance,
+        selected: Option<&SelectedRuntime>,
+    ) -> Commit {
+        let mut commit = Commit::new(root, vec![plan.ours, plan.theirs], commit_timestamp_ns());
+        let merge_label = format!("merge {} into {}", plan.theirs, plan.target_branch);
+        if provenance.label.is_empty() {
+            commit.label = merge_label;
+        } else {
+            commit.label = format!("{merge_label}; {}", provenance.label);
+        }
+        commit.session_id = provenance.session_id;
+        commit.policy_version = provenance.policy_version;
+        commit.agent_id = provenance.agent_id.clone();
+        commit.task_id = provenance.task_id.clone();
+        // The raw provenance label (before the merge prefix) is the
+        // p135-encoded segment, if any.
+        let (turn_id, tool_call_id) = derive_turn_tool(provenance.session_id, &provenance.label);
+        commit.turn_id = turn_id;
+        commit.tool_call_id = tool_call_id;
+        if let Some(selected) = selected {
+            commit.runtime_snapshot_ref = Some(selected.mman);
+            commit.runtime_compat = selected.compat.clone();
+        }
+        commit
+    }
+
+    /// Mint the commit a Ready, link-free plan will publish, before the plan is
+    /// written, so `merge_commit` publishes without rewriting the plan to
+    /// record `prepared_commit`. The plan is still the only durable record of
+    /// that commit, and the write-before-reference order is unchanged: the
+    /// plan's own `fsync_pending` makes the commit durable before the plan
+    /// pointer that names it lands.
+    ///
+    /// Plans whose parents carry a runtime link keep minting at publish time:
+    /// `merge_commit` re-derives the selection there and requires it to match
+    /// the prepared commit, so an earlier mint would turn a memory-layer race
+    /// into a hard error.
+    fn prepare_link_free_merge_commit(
+        &self,
+        plan: &mut MergePlan,
+        provenance: &CommitProvenance,
+    ) -> io::Result<()> {
+        if plan.kind != crate::merge::MergeKind::Merge
+            || plan.unresolved()
+            || plan.prepared_commit.is_some()
+        {
+            return Ok(());
+        }
+        let Some(root) = plan.tree else {
+            return Ok(());
+        };
+        if self
+            .select_merge_runtime(plan, root, MERGE_RUNTIME_AUTOMATIC)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let commit = Self::build_merge_commit(plan, root, provenance, None);
+        let commit = self.store.write_commit(&commit).map_err(map_cas)?;
+        plan.prepared_commit = Some(commit);
+        Ok(())
+    }
+
     pub fn merge_plan_with_context(
         &self,
         source: &str,
@@ -1178,6 +1247,36 @@ impl Repository {
         target: &str,
         ctx: &crate::merge::MergeContext<'_>,
     ) -> io::Result<MergePlan> {
+        self.prepare_merge_plan_from_commit_ctx(source, target, ctx, None)
+    }
+
+    /// Fan-in path: prepare the plan and, when it is Ready and link-free, mint
+    /// the commit it will publish so `merge_commit` publishes without a second
+    /// plan write.
+    pub(crate) fn prepare_merge_plan_from_commit_with_provenance(
+        &self,
+        source: Hash,
+        target: &str,
+        provenance: &CommitProvenance,
+    ) -> io::Result<MergePlan> {
+        if !self.merge_extended {
+            return self.prepare_merge_plan_from_commit(source, target);
+        }
+        self.prepare_merge_plan_from_commit_ctx(
+            source,
+            target,
+            &self.merge_context(),
+            Some(provenance),
+        )
+    }
+
+    fn prepare_merge_plan_from_commit_ctx(
+        &self,
+        source: Hash,
+        target: &str,
+        ctx: &crate::merge::MergeContext<'_>,
+        provenance: Option<&CommitProvenance>,
+    ) -> io::Result<MergePlan> {
         let _control = self.lock();
         let ours = self
             .store
@@ -1196,7 +1295,10 @@ impl Repository {
             ));
         }
         let ours = self.normalize_merge_ref(target, ours)?;
-        let (plan, report) = self.build_merge_plan_ctx(ours, source, target, ctx)?;
+        let (mut plan, report) = self.build_merge_plan_ctx(ours, source, target, ctx)?;
+        if let Some(provenance) = provenance {
+            self.prepare_link_free_merge_commit(&mut plan, provenance)?;
+        }
         self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
         Ok(plan)
     }
@@ -1740,28 +1842,8 @@ impl Repository {
                     }
                     commit
                 } else {
-                    let mut commit =
-                        Commit::new(root, vec![plan.ours, plan.theirs], commit_timestamp_ns());
-                    let merge_label = format!("merge {} into {}", plan.theirs, plan.target_branch);
-                    if provenance.label.is_empty() {
-                        commit.label = merge_label;
-                    } else {
-                        commit.label = format!("{merge_label}; {}", provenance.label);
-                    }
-                    commit.session_id = provenance.session_id;
-                    commit.policy_version = provenance.policy_version;
-                    commit.agent_id = provenance.agent_id.clone();
-                    commit.task_id = provenance.task_id.clone();
-                    // The raw provenance label (before the merge prefix) is
-                    // the p135-encoded segment, if any.
-                    let (turn_id, tool_call_id) =
-                        derive_turn_tool(provenance.session_id, &provenance.label);
-                    commit.turn_id = turn_id;
-                    commit.tool_call_id = tool_call_id;
-                    if let Some(selected) = &selected {
-                        commit.runtime_snapshot_ref = Some(selected.mman);
-                        commit.runtime_compat = selected.compat.clone();
-                    }
+                    let commit =
+                        Self::build_merge_commit(&plan, root, provenance, selected.as_ref());
                     let commit = self.store.write_commit(&commit).map_err(map_cas)?;
                     plan.prepared_commit = Some(commit);
                     self.store.write_merge_plan(&plan).map_err(map_cas)?;

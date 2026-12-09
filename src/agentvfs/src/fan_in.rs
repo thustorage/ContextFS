@@ -1,11 +1,18 @@
-//! Durable fan-in reports. The report body is a CAS `fplan` object; a small
-//! `fanins/<key>` pointer (key = blake3("fanin-id" || operation_id)) makes an
-//! operation discoverable by operation id across restarts and GC. Updating a
-//! step appends a new body and atomically replaces only the pointer, so a
-//! crash mid-update leaves either the old or the new report, never a
-//! half-written one. Delete removes the pointer, making old bodies
-//! collectable. The merge/fan-in algorithm itself lives elsewhere; this
+//! Durable fan-in reports. A report is a hash-chained journal of small CAS
+//! records; a `fanins/<key>` pointer (key = blake3("fanin-id" ||
+//! operation_id)) names the newest record and makes an operation discoverable
+//! by operation id across restarts and GC. Every state change appends one
+//! O(1)-sized record and atomically replaces only the pointer, so a crash
+//! mid-update leaves either the old or the new report, never a half-written
+//! one, and a 128-source operation writes kilobytes instead of the megabytes
+//! a full-body rewrite per step costs. Delete removes the pointer, making the
+//! chain collectable. The merge/fan-in algorithm itself lives elsewhere; this
 //! module is only the durable state layer.
+//!
+//! A pre-journal store is still readable: an `avfn0001` pointer names one
+//! `fplan` object holding the whole report, and the first write after such a
+//! pointer is found migrates the operation to the journal in one atomic
+//! pointer swap.
 
 use std::path::{Path, PathBuf};
 
@@ -19,8 +26,14 @@ use crate::object_store::ObjectStore;
 use crate::repository::CommitProvenance;
 
 pub const FAN_IN_TAG: &[u8; 5] = b"fplan";
+/// Journal records: one small object per state change, chained by `prev`.
+pub const FAN_IN_RECORD_TAG: &[u8; 4] = b"frec";
 const FAN_IN_POINTER_MAGIC: &[u8; 8] = b"avfn0001";
+const FAN_IN_POINTER_MAGIC_JOURNAL: &[u8; 8] = b"avfn0002";
 const FAN_INS_DIR: &str = "fanins";
+/// Bounds a chain walk. A real chain is a few records per source step, so a
+/// longer walk means a corrupt or cyclic `prev` link.
+const FAN_IN_JOURNAL_MAX_RECORDS: usize = 1 << 16;
 
 /// Byte cap for a stored report body. Bincode's bounded size limit counts
 /// bytes before allocating buffers (de/read.rs read_bytes ->
@@ -80,7 +93,56 @@ pub struct FanInReport {
 #[derive(Clone, Debug)]
 pub struct StoredFanInReport {
     pub report: FanInReport,
+    /// The newest journal record (the legacy body for an `avfn0001` pointer).
     pub object_hash: Hash,
+    /// Every record the pointer's chain needs, newest first. The chain is the
+    /// report: GC marks all of it, not just the head.
+    pub chain: Vec<Hash>,
+}
+
+/// The immutable half of a step: what the manifest fixes once.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct FanInSource {
+    source: String,
+    source_commit: Hash,
+}
+
+/// One journal record. Folding a chain from its manifest forward rebuilds the
+/// report: a manifest fixes the operation shape and starts every step
+/// `Pending` under `Running` with `final_head == initial_head`; a step record
+/// replaces one step's status; a state record moves the report-level status
+/// and final head.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum FanInRecord {
+    Manifest {
+        operation_id: String,
+        target_branch: String,
+        initial_head: Hash,
+        conflict_policy: FanInConflictPolicy,
+        provenance: CommitProvenance,
+        sources: Vec<FanInSource>,
+    },
+    Step {
+        index: u32,
+        status: FanInStepStatus,
+        /// Report-level state as of this write. A step change and the head it
+        /// produced land in one record: on this store a durable record costs
+        /// about 1.2 ms almost regardless of size, so a separate state record
+        /// per step would cost more than the bytes it saves.
+        report_status: FanInReportStatus,
+        final_head: Hash,
+    },
+    State {
+        status: FanInReportStatus,
+        final_head: Hash,
+    },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct FanInJournalRecord {
+    /// The record this one supersedes; `None` only for the manifest.
+    prev: Option<Hash>,
+    record: FanInRecord,
 }
 
 /// Operation ids are safe to embed in logs and shell lines and are never used
@@ -142,15 +204,169 @@ fn decode_fan_in_report(body: &[u8]) -> Result<FanInReport> {
     Ok(report)
 }
 
+/// The CAS object hash `write_fan_in_report` would publish for `report`,
+/// computed without touching the store.
+///
+/// A caller that already knows the pointer names this hash holds the durable
+/// report: republishing the identical body would re-run the pack fsync pair,
+/// the pointer tmp fsync and the directory fsync, and leave one more retained
+/// body generation behind, while changing nothing any reader can observe.
+pub fn fan_in_report_object_hash(report: &FanInReport) -> Result<Hash> {
+    let body = encode_fan_in_report(report)?;
+    Ok(object_hash(FAN_IN_TAG, &body))
+}
+
+fn encode_fan_in_record(record: &FanInJournalRecord) -> Result<Vec<u8>> {
+    bincode::options()
+        .with_fixint_encoding()
+        .with_limit(FAN_IN_REPORT_MAX_BYTES)
+        .serialize(record)
+        .map_err(|e| CasError::InvalidInput(format!("fan-in record encode: {e}")))
+}
+
+fn decode_fan_in_record(body: &[u8]) -> Result<FanInJournalRecord> {
+    // Same reader-based path as decode_fan_in_report: the slice path drops
+    // the byte cap, the IoReader path enforces it per read.
+    let mut cursor = std::io::Cursor::new(body);
+    let record = bincode::options()
+        .with_fixint_encoding()
+        .with_limit(FAN_IN_REPORT_MAX_BYTES)
+        .deserialize_from(&mut cursor)
+        .map_err(|e| CasError::Corrupt(format!("fan-in record: {e}")))?;
+    if cursor.position() != body.len() as u64 {
+        return Err(CasError::Corrupt(
+            "fan-in record has trailing bytes".to_string(),
+        ));
+    }
+    Ok(record)
+}
+
+/// Whether a step's status moved. Plans are content-addressed, so comparing
+/// plan ids is comparing plan contents.
+fn step_status_changed(now: &FanInStepStatus, before: &FanInStepStatus) -> bool {
+    match (now, before) {
+        (FanInStepStatus::Pending, FanInStepStatus::Pending) => false,
+        (FanInStepStatus::Planned { plan: a }, FanInStepStatus::Planned { plan: b }) => {
+            a.id != b.id
+        }
+        (FanInStepStatus::Conflicted { plan: a }, FanInStepStatus::Conflicted { plan: b }) => {
+            a.id != b.id
+        }
+        (
+            FanInStepStatus::Integrated {
+                commit: ca,
+                kind: ka,
+            },
+            FanInStepStatus::Integrated {
+                commit: cb,
+                kind: kb,
+            },
+        ) => ca != cb || ka != kb,
+        (FanInStepStatus::Failed { reason: a }, FanInStepStatus::Failed { reason: b }) => a != b,
+        _ => true,
+    }
+}
+
+/// The records that turn `durable` into `report`. The operation shape is
+/// fixed at creation, so a report that moves it is a caller bug, not a delta.
+fn diff_fan_in_records(report: &FanInReport, durable: &FanInReport) -> Result<Vec<FanInRecord>> {
+    let shape_moved = report.operation_id != durable.operation_id
+        || report.target_branch != durable.target_branch
+        || report.initial_head != durable.initial_head
+        || report.conflict_policy != durable.conflict_policy
+        || report.provenance != durable.provenance
+        || report.steps.len() != durable.steps.len()
+        || report
+            .steps
+            .iter()
+            .zip(&durable.steps)
+            .any(|(now, before)| {
+                now.source != before.source || now.source_commit != before.source_commit
+            });
+    if shape_moved {
+        return Err(CasError::InvalidInput(
+            "fan-in report shape changed for an existing operation".into(),
+        ));
+    }
+    let mut records = Vec::new();
+    for (index, (now, before)) in report.steps.iter().zip(&durable.steps).enumerate() {
+        if step_status_changed(&now.status, &before.status) {
+            records.push(FanInRecord::Step {
+                index: index as u32,
+                status: now.status.clone(),
+                report_status: report.status,
+                final_head: report.final_head,
+            });
+        }
+    }
+    // Step records already carry the report state; only a state-only move (a
+    // terminal status, an abort) needs a record of its own.
+    if records.is_empty()
+        && (report.status != durable.status || report.final_head != durable.final_head)
+    {
+        records.push(FanInRecord::State {
+            status: report.status,
+            final_head: report.final_head,
+        });
+    }
+    Ok(records)
+}
+
+/// The whole report as a chain: manifest plus every non-default step and
+/// state. Used to create an operation and to migrate a legacy pointer.
+fn full_state_records(report: &FanInReport) -> Vec<FanInRecord> {
+    let mut records = vec![FanInRecord::Manifest {
+        operation_id: report.operation_id.clone(),
+        target_branch: report.target_branch.clone(),
+        initial_head: report.initial_head,
+        conflict_policy: report.conflict_policy,
+        provenance: report.provenance.clone(),
+        sources: report
+            .steps
+            .iter()
+            .map(|step| FanInSource {
+                source: step.source.clone(),
+                source_commit: step.source_commit,
+            })
+            .collect(),
+    }];
+    let mut steps_written = false;
+    for (index, step) in report.steps.iter().enumerate() {
+        if !matches!(step.status, FanInStepStatus::Pending) {
+            steps_written = true;
+            records.push(FanInRecord::Step {
+                index: index as u32,
+                status: step.status.clone(),
+                report_status: report.status,
+                final_head: report.final_head,
+            });
+        }
+    }
+    if !steps_written
+        && (report.status != FanInReportStatus::Running || report.final_head != report.initial_head)
+    {
+        records.push(FanInRecord::State {
+            status: report.status,
+            final_head: report.final_head,
+        });
+    }
+    records
+}
+
 fn pointer_path(root: &Path, key: &Hash) -> PathBuf {
     root.join(FAN_INS_DIR).join(hash_to_hex(key))
 }
 
-fn read_pointer(root: &Path, key: &Hash) -> Result<Hash> {
+enum FanInPointer {
+    /// Pre-journal: one `fplan` object holding the whole report.
+    Legacy(Hash),
+    /// The newest record of a journal chain.
+    Journal(Hash),
+}
+
+fn read_pointer(root: &Path, key: &Hash) -> Result<FanInPointer> {
     let bytes = std::fs::read(pointer_path(root, key))?;
-    if bytes.len() != FAN_IN_POINTER_MAGIC.len() + 32
-        || bytes[..FAN_IN_POINTER_MAGIC.len()] != FAN_IN_POINTER_MAGIC[..]
-    {
+    if bytes.len() != FAN_IN_POINTER_MAGIC.len() + 32 {
         return Err(CasError::Corrupt(format!(
             "fan-in pointer {} is malformed",
             hash_to_hex(key)
@@ -158,38 +374,245 @@ fn read_pointer(root: &Path, key: &Hash) -> Result<Hash> {
     }
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&bytes[FAN_IN_POINTER_MAGIC.len()..]);
-    Ok(Hash(hash))
+    if bytes[..FAN_IN_POINTER_MAGIC.len()] == FAN_IN_POINTER_MAGIC[..] {
+        Ok(FanInPointer::Legacy(Hash(hash)))
+    } else if bytes[..FAN_IN_POINTER_MAGIC.len()] == FAN_IN_POINTER_MAGIC_JOURNAL[..] {
+        Ok(FanInPointer::Journal(Hash(hash)))
+    } else {
+        Err(CasError::Corrupt(format!(
+            "fan-in pointer {} is malformed",
+            hash_to_hex(key)
+        )))
+    }
+}
+
+/// tmp file -> fsync -> rename -> directory fsync, so a crash leaves either
+/// the previous pointer or the new one, never a torn one.
+fn write_pointer(root: &Path, key: &Hash, magic: &[u8; 8], target_hash: &Hash) -> Result<()> {
+    let fanins = root.join(FAN_INS_DIR);
+    std::fs::create_dir_all(&fanins)?;
+    let target = pointer_path(root, key);
+    let tmp = fanins.join(format!(".{}.tmp.{}", hash_to_hex(key), std::process::id()));
+    let mut bytes = magic.to_vec();
+    bytes.extend_from_slice(&target_hash.0);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)?
+        .sync_all()?;
+    std::fs::rename(&tmp, &target)?;
+    std::fs::File::open(&fanins)?.sync_all()?;
+    Ok(())
+}
+
+/// Fail closed: the report's operation id must hash back to the key the
+/// pointer was found under.
+fn verify_operation_key(key: &Hash, report: &FanInReport) -> Result<()> {
+    let expected = fan_in_operation_key(&report.operation_id).map_err(|_| {
+        CasError::Corrupt(format!(
+            "fan-in pointer {} names a report with invalid operation id {:?}",
+            hash_to_hex(key),
+            report.operation_id
+        ))
+    })?;
+    if expected != *key {
+        return Err(CasError::Corrupt(format!(
+            "fan-in pointer {} names a report for operation id {:?}",
+            hash_to_hex(key),
+            report.operation_id
+        )));
+    }
+    Ok(())
 }
 
 impl ObjectStore {
-    /// Append the report body as a `fplan` CAS object and atomically replace
-    /// the `fanins/<key>` pointer. Ordering mirrors `write_merge_plan`: body
-    /// CAS write, fsync of pending objects, fsynced tmp pointer, rename,
-    /// fsync of the `fanins` directory.
-    pub fn write_fan_in_report(&self, report: &FanInReport) -> Result<StoredFanInReport> {
+    /// Publish `report`, appending only what changed since the durable state.
+    ///
+    /// `durable` is the state the caller already holds (from a read or a
+    /// previous write). It is trusted only while the pointer still names it, so
+    /// a stale hint costs a chain reload, never a wrong delta; pass `None` when
+    /// the caller has no state and the chain is loaded here.
+    pub fn write_fan_in_report_from(
+        &self,
+        report: &FanInReport,
+        durable: Option<&StoredFanInReport>,
+    ) -> Result<StoredFanInReport> {
         let key = fan_in_operation_key(&report.operation_id)?;
-        let body = encode_fan_in_report(report)?;
-        let object_hash = self.write_object(FAN_IN_TAG, &body)?;
-        let pending: Vec<Hash> = self.pending_snapshot().into_iter().collect();
-        self.fsync_pending(&pending)?;
-
-        let fanins = self.root().join(FAN_INS_DIR);
-        std::fs::create_dir_all(&fanins)?;
-        let target = pointer_path(self.root(), &key);
-        let tmp = fanins.join(format!(".{}.tmp.{}", hash_to_hex(&key), std::process::id()));
-        let mut bytes = FAN_IN_POINTER_MAGIC.to_vec();
-        bytes.extend_from_slice(&object_hash.0);
-        std::fs::write(&tmp, bytes)?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)?
-            .sync_all()?;
-        std::fs::rename(&tmp, &target)?;
-        std::fs::File::open(&fanins)?.sync_all()?;
+        let current = match read_pointer(self.root(), &key) {
+            Ok(pointer) => Some(pointer),
+            Err(CasError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let (records, prev, chain) = match current {
+            // New operation, or a pre-journal one: lay down the whole state.
+            None | Some(FanInPointer::Legacy(_)) => {
+                (full_state_records(report), None, Vec::new())
+            }
+            Some(FanInPointer::Journal(head)) => {
+                let (durable_report, chain) = match durable {
+                    Some(stored) if stored.object_hash == head => {
+                        (stored.report.clone(), stored.chain.clone())
+                    }
+                    _ => self.load_journal(&key, head)?,
+                };
+                let records = diff_fan_in_records(report, &durable_report)?;
+                if records.is_empty() {
+                    // Nothing moved: the pointer already names this state.
+                    return Ok(StoredFanInReport {
+                        report: report.clone(),
+                        object_hash: head,
+                        chain,
+                    });
+                }
+                (records, Some(head), chain)
+            }
+        };
+        let (head, chain) = self.append_fan_in_records(&key, prev, records, chain)?;
         Ok(StoredFanInReport {
             report: report.clone(),
-            object_hash,
+            object_hash: head,
+            chain,
         })
+    }
+
+    /// Publish `report` without any durable-state hint. Correct for any
+    /// caller; the step engine passes its state to skip the chain reload.
+    pub fn write_fan_in_report(&self, report: &FanInReport) -> Result<StoredFanInReport> {
+        self.write_fan_in_report_from(report, None)
+    }
+
+    /// Append `records` as one chain segment and repoint atomically. Every
+    /// record is durable before the pointer moves, so a crash leaves the
+    /// previous state intact and the new records unreachable.
+    fn append_fan_in_records(
+        &self,
+        key: &Hash,
+        mut prev: Option<Hash>,
+        records: Vec<FanInRecord>,
+        mut chain: Vec<Hash>,
+    ) -> Result<(Hash, Vec<Hash>)> {
+        let mut head = None;
+        for record in records {
+            let body = encode_fan_in_record(&FanInJournalRecord { prev, record })?;
+            let hash = self.write_object(FAN_IN_RECORD_TAG, &body)?;
+            prev = Some(hash);
+            head = Some(hash);
+            chain.insert(0, hash);
+        }
+        let head = head
+            .ok_or_else(|| CasError::InvalidInput("fan-in journal write has no records".into()))?;
+        let pending: Vec<Hash> = self.pending_snapshot().into_iter().collect();
+        self.fsync_pending(&pending)?;
+        write_pointer(self.root(), key, FAN_IN_POINTER_MAGIC_JOURNAL, &head)?;
+        Ok((head, chain))
+    }
+
+    /// Walk the chain from `head` back to its manifest and fold it forward.
+    /// Every record must hash to the name it was reached by, and the manifest
+    /// must hash back to the pointer's key.
+    fn load_journal(&self, key: &Hash, head: Hash) -> Result<(FanInReport, Vec<Hash>)> {
+        let mut chain = Vec::new();
+        let mut records = Vec::new();
+        let mut cursor = Some(head);
+        while let Some(hash) = cursor {
+            if chain.len() >= FAN_IN_JOURNAL_MAX_RECORDS {
+                return Err(CasError::Corrupt(format!(
+                    "fan-in journal {} exceeds {FAN_IN_JOURNAL_MAX_RECORDS} records",
+                    hash_to_hex(key)
+                )));
+            }
+            let body = self.read_object(FAN_IN_RECORD_TAG, &hash)?;
+            if object_hash(FAN_IN_RECORD_TAG, &body) != hash {
+                return Err(CasError::Corrupt(format!(
+                    "fan-in journal record {} does not hash to its name",
+                    hash_to_hex(&hash)
+                )));
+            }
+            let record = decode_fan_in_record(&body)?;
+            cursor = record.prev;
+            chain.push(hash);
+            records.push(record.record);
+        }
+        records.reverse();
+
+        let mut report: Option<FanInReport> = None;
+        for record in records {
+            match record {
+                FanInRecord::Manifest {
+                    operation_id,
+                    target_branch,
+                    initial_head,
+                    conflict_policy,
+                    provenance,
+                    sources,
+                } => {
+                    if report.is_some() {
+                        return Err(CasError::Corrupt(format!(
+                            "fan-in journal {} has two manifests",
+                            hash_to_hex(key)
+                        )));
+                    }
+                    report = Some(FanInReport {
+                        operation_id,
+                        target_branch,
+                        initial_head,
+                        final_head: initial_head,
+                        conflict_policy,
+                        provenance,
+                        steps: sources
+                            .into_iter()
+                            .map(|source| FanInStep {
+                                source: source.source,
+                                source_commit: source.source_commit,
+                                status: FanInStepStatus::Pending,
+                            })
+                            .collect(),
+                        status: FanInReportStatus::Running,
+                    });
+                }
+                FanInRecord::Step {
+                    index,
+                    status,
+                    report_status,
+                    final_head,
+                } => {
+                    let report = report.as_mut().ok_or_else(|| {
+                        CasError::Corrupt(format!(
+                            "fan-in journal {} has a step before its manifest",
+                            hash_to_hex(key)
+                        ))
+                    })?;
+                    let step_count = report.steps.len();
+                    let step = report.steps.get_mut(index as usize).ok_or_else(|| {
+                        CasError::Corrupt(format!(
+                            "fan-in journal {} names step {index} of {step_count}",
+                            hash_to_hex(key)
+                        ))
+                    })?;
+                    step.status = status;
+                    report.status = report_status;
+                    report.final_head = final_head;
+                }
+                FanInRecord::State { status, final_head } => {
+                    let report = report.as_mut().ok_or_else(|| {
+                        CasError::Corrupt(format!(
+                            "fan-in journal {} has a state before its manifest",
+                            hash_to_hex(key)
+                        ))
+                    })?;
+                    report.status = status;
+                    report.final_head = final_head;
+                }
+            }
+        }
+        let report = report.ok_or_else(|| {
+            CasError::Corrupt(format!(
+                "fan-in journal {} has no manifest",
+                hash_to_hex(key)
+            ))
+        })?;
+        verify_operation_key(key, &report)?;
+        Ok((report, chain))
     }
 
     pub fn read_fan_in_report(&self, operation_id: &str) -> Result<StoredFanInReport> {
@@ -197,30 +620,29 @@ impl ObjectStore {
         self.read_fan_in_report_by_key(&key)
     }
 
-    /// Fail closed: the pointer must name an object whose report hashes back
-    /// to the very key it was found under.
+    /// Fail closed: the pointer must name a report whose operation id hashes
+    /// back to the very key it was found under.
     fn read_fan_in_report_by_key(&self, key: &Hash) -> Result<StoredFanInReport> {
-        let object_hash = read_pointer(self.root(), key)?;
-        let body = self.read_object(FAN_IN_TAG, &object_hash)?;
-        let report: FanInReport = decode_fan_in_report(&body)?;
-        let expected = fan_in_operation_key(&report.operation_id).map_err(|_| {
-            CasError::Corrupt(format!(
-                "fan-in pointer {} names a report with invalid operation id {:?}",
-                hash_to_hex(key),
-                report.operation_id
-            ))
-        })?;
-        if expected != *key {
-            return Err(CasError::Corrupt(format!(
-                "fan-in pointer {} names a report for operation id {:?}",
-                hash_to_hex(key),
-                report.operation_id
-            )));
+        match read_pointer(self.root(), key)? {
+            FanInPointer::Legacy(object_hash) => {
+                let body = self.read_object(FAN_IN_TAG, &object_hash)?;
+                let report: FanInReport = decode_fan_in_report(&body)?;
+                verify_operation_key(key, &report)?;
+                Ok(StoredFanInReport {
+                    report,
+                    object_hash,
+                    chain: vec![object_hash],
+                })
+            }
+            FanInPointer::Journal(head) => {
+                let (report, chain) = self.load_journal(key, head)?;
+                Ok(StoredFanInReport {
+                    report,
+                    object_hash: head,
+                    chain,
+                })
+            }
         }
-        Ok(StoredFanInReport {
-            report,
-            object_hash,
-        })
     }
 
     /// All stored reports sorted by operation id. A missing `fanins`
@@ -388,19 +810,123 @@ mod tests {
     #[test]
     fn write_then_read_roundtrips_by_operation_id() {
         let (_d, store) = store_tmp();
-        let r = report("op-roundtrip");
+        let mut r = report("op-roundtrip");
+        // Default state: the whole report is one manifest record.
+        r.final_head = r.initial_head;
         let stored = store.write_fan_in_report(&r).unwrap();
-        let expected_body = encode_fan_in_report(&r).unwrap();
-        assert_eq!(stored.object_hash, object_hash(FAN_IN_TAG, &expected_body));
-        // Pointer file: magic + object hash, named by the domain-separated id hash.
+        assert_eq!(stored.chain, vec![stored.object_hash]);
+        // Pointer file: journal magic + head record, named by the id hash.
         let key = fan_in_operation_key("op-roundtrip").unwrap();
         let pointer = store.root().join(FAN_INS_DIR).join(hash_to_hex(&key));
         let bytes = std::fs::read(&pointer).unwrap();
-        assert_eq!(&bytes[..8], &b"avfn0001"[..]);
+        assert_eq!(&bytes[..8], &FAN_IN_POINTER_MAGIC_JOURNAL[..]);
         assert_eq!(&bytes[8..], &stored.object_hash.0[..]);
         let loaded = store.read_fan_in_report("op-roundtrip").unwrap();
         assert_eq!(loaded.object_hash, stored.object_hash);
+        assert_eq!(loaded.chain, stored.chain);
         assert_reports_equal(&loaded.report, &r);
+    }
+
+    #[test]
+    fn journal_appends_only_the_changed_step() {
+        let (_d, store) = store_tmp();
+        let mut r = report("op-delta");
+        r.final_head = r.initial_head;
+        r.steps.push(FanInStep {
+            source: "feature-b".to_string(),
+            source_commit: test_hash(b"source-b"),
+            status: FanInStepStatus::Pending,
+        });
+        let created = store.write_fan_in_report(&r).unwrap();
+        assert_eq!(created.chain.len(), 1, "a fresh operation is one manifest");
+
+        // One step moves: exactly one record, and it becomes the head.
+        r.steps[1].status = FanInStepStatus::Integrated {
+            commit: test_hash(b"commit-b"),
+            kind: MergeKind::Merge,
+        };
+        let after_step = store.write_fan_in_report(&r).unwrap();
+        assert_eq!(after_step.chain.len(), created.chain.len() + 1);
+        assert_eq!(after_step.chain[0], after_step.object_hash);
+
+        // Report status and final head move together: one more record.
+        r.status = FanInReportStatus::Complete;
+        r.final_head = test_hash(b"final-b");
+        let after_state = store.write_fan_in_report(&r).unwrap();
+        assert_eq!(after_state.chain.len(), after_step.chain.len() + 1);
+
+        // Nothing moved: no record, no pointer rewrite.
+        let unchanged = store.write_fan_in_report(&r).unwrap();
+        assert_eq!(unchanged.object_hash, after_state.object_hash);
+        assert_eq!(unchanged.chain, after_state.chain);
+
+        let loaded = store.read_fan_in_report("op-delta").unwrap();
+        assert_reports_equal(&loaded.report, &r);
+        assert_eq!(loaded.chain, after_state.chain);
+    }
+
+    #[test]
+    fn legacy_pointer_reads_and_migrates_on_next_write() {
+        let (_d, store) = store_tmp();
+        // Lay down a pre-journal operation: one fplan body behind avfn0001.
+        let mut r = report("op-legacy");
+        r.steps[0].status = FanInStepStatus::Integrated {
+            commit: test_hash(b"legacy-commit"),
+            kind: MergeKind::Merge,
+        };
+        r.status = FanInReportStatus::Complete;
+        r.final_head = test_hash(b"legacy-final");
+        let body = encode_fan_in_report(&r).unwrap();
+        let object_hash = store.write_object(FAN_IN_TAG, &body).unwrap();
+        let key = fan_in_operation_key("op-legacy").unwrap();
+        write_pointer(store.root(), &key, FAN_IN_POINTER_MAGIC, &object_hash).unwrap();
+
+        let loaded = store.read_fan_in_report("op-legacy").unwrap();
+        assert_eq!(loaded.object_hash, object_hash);
+        assert_eq!(loaded.chain, vec![object_hash]);
+        assert_reports_equal(&loaded.report, &r);
+
+        // The next write migrates it to a journal in one pointer swap.
+        let migrated = store.write_fan_in_report(&r).unwrap();
+        assert_ne!(migrated.object_hash, object_hash);
+        let reloaded = store.read_fan_in_report("op-legacy").unwrap();
+        assert_reports_equal(&reloaded.report, &r);
+        let pointer = std::fs::read(pointer_path(store.root(), &key)).unwrap();
+        assert_eq!(&pointer[..8], &FAN_IN_POINTER_MAGIC_JOURNAL[..]);
+    }
+
+    #[test]
+    fn journal_record_that_does_not_hash_to_its_name_fails_closed() {
+        let (_d, store) = store_tmp();
+        let r = report("op-tampered");
+        let body = encode_fan_in_record(&FanInJournalRecord {
+            prev: None,
+            record: FanInRecord::Manifest {
+                operation_id: "op-tampered".to_string(),
+                target_branch: "main".to_string(),
+                initial_head: test_hash(b"initial"),
+                conflict_policy: FanInConflictPolicy::Stop,
+                provenance: r.provenance.clone(),
+                sources: vec![FanInSource {
+                    source: "feature-a".to_string(),
+                    source_commit: test_hash(b"source-a"),
+                }],
+            },
+        })
+        .unwrap();
+        // Publish the record under a name that is not its content hash.
+        let wrong = object_hash(b"not-the-record", b"x");
+        store
+            .write_object_keyed(FAN_IN_RECORD_TAG, &body, &wrong)
+            .unwrap();
+        let key = fan_in_operation_key("op-tampered").unwrap();
+        write_pointer(store.root(), &key, FAN_IN_POINTER_MAGIC_JOURNAL, &wrong).unwrap();
+
+        let err = store.read_fan_in_report("op-tampered").unwrap_err();
+        assert!(
+            matches!(err, CasError::Corrupt(_)),
+            "expected Corrupt, got {err:?}"
+        );
     }
 
     #[test]
@@ -414,7 +940,9 @@ mod tests {
         r.status = FanInReportStatus::Conflicted;
         let second = store.write_fan_in_report(&r).unwrap();
         assert_ne!(first.object_hash, second.object_hash);
-        // Both bodies remain collectable CAS objects; the pointer moved.
+        // One step record carries the new report status with it; the manifest
+        // stays in the chain.
+        assert_eq!(second.chain.len(), first.chain.len() + 1);
         assert!(store.object_exists(&first.object_hash));
         assert!(store.object_exists(&second.object_hash));
         let loaded = store.read_fan_in_report("op-update").unwrap();
@@ -457,13 +985,15 @@ mod tests {
     fn read_fails_closed_when_pointer_names_wrong_operation() {
         let (_d, store) = store_tmp();
         let right = store.write_fan_in_report(&report("op-right")).unwrap();
-        // Craft a pointer named for "op-wrong" that points at op-right's body.
+        // Craft a pointer named for "op-wrong" that names op-right's head.
         let wrong_key = fan_in_operation_key("op-wrong").unwrap();
-        let fanins = store.root().join(FAN_INS_DIR);
-        std::fs::create_dir_all(&fanins).unwrap();
-        let mut bytes = FAN_IN_POINTER_MAGIC.to_vec();
-        bytes.extend_from_slice(&right.object_hash.0);
-        std::fs::write(fanins.join(hash_to_hex(&wrong_key)), bytes).unwrap();
+        write_pointer(
+            store.root(),
+            &wrong_key,
+            FAN_IN_POINTER_MAGIC_JOURNAL,
+            &right.object_hash,
+        )
+        .unwrap();
 
         let read_err = store.read_fan_in_report("op-wrong").unwrap_err();
         assert!(

@@ -1759,6 +1759,8 @@ impl PackStore {
         }
         ap.meta_len += index_record.len() as u64;
         drop(ap_lk);
+        #[cfg(test)]
+        seam::park_if_armed(hash);
         let wr = self
             .read
             .write()
@@ -2500,7 +2502,10 @@ impl PackStore {
             }
         }
         for stored in plans.fan_in {
+            // The report is a journal chain: the head alone does not
+            // reconstruct it, so every record it names stays live.
             marked.insert(stored.object_hash);
+            marked.extend(stored.chain.iter().copied());
             stack.push(stored.report.initial_head);
             stack.push(stored.report.final_head);
             for step in &stored.report.steps {
@@ -4052,11 +4057,18 @@ impl TieredIndex {
 /// (the 29 GB gate store's mem table is ~300 MB), so a per-commit merge
 /// would tax every checkpoint exactly as the p64 snap rewrite did; it is
 /// amortized two ways. At or below PACK_IDX_MERGE_SMALL entries the table
-/// is ~2.8 MB at most — cheaper to rewrite per commit than the open-time
+/// is ~360 KB at most — cheaper to rewrite per commit than the open-time
 /// tail rescan a skipped merge buys back, so small stores keep the
 /// every-commit cadence. Past it, commit merges only once the meta.log
 /// delta past the on-disk table's recorded coverage reaches
 /// pack_idx_merge_lag(index_len).
+///
+/// The every-commit band is deliberately narrow. A 128-source fan-in store
+/// sits at ~36k entries (~1.6 MB table) and measured 1.7 ms per merge — 11%
+/// of the whole fan-in — while its meta.log grows only ~77 KB per operation,
+/// so under the old 65_536-entry band it rewrote the table 128 times to save
+/// an open-time replay it never reached. The lag floor bounds that replay at
+/// 4 MiB regardless of where the band ends.
 ///
 /// p67: the lag is size-proportional — max(4 MiB, table/16) — replacing
 /// the p66 fixed 16 MiB. The 1/16 ratio bounds the worst-case open-time
@@ -4076,7 +4088,7 @@ impl TieredIndex {
 /// crash between commits recovers through that rescan, never through the
 /// cache. (p65 used the same cadence for the serialized-HashMap snap
 /// persist the merge replaces; p68 extends the cadence to the FS half.)
-const PACK_IDX_MERGE_SMALL: usize = 65_536;
+const PACK_IDX_MERGE_SMALL: usize = 8_192;
 /// p67: the merge-lag floor (the cadence above).
 const PACK_IDX_MERGE_LAG_FLOOR: u64 = 4 * 1024 * 1024;
 /// The on-disk table's bytes per entry (32 B hash + 8 B offset + 4 B len;
@@ -4895,6 +4907,80 @@ impl<'b> MemBatchAppender<'_, 'b> {
     }
 }
 
+/// Test-only seam: park one `write_object` call between its meta.log append
+/// and its index insert, so a test can drive an index merge through that
+/// window deterministically instead of waiting for a scheduler to land in it.
+/// Compiled out of every non-test build.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::sync::{Condvar, Mutex};
+
+    struct State {
+        /// The one object hash whose write parks; `None` = disarmed.
+        armed: Option<crate::hash::Hash>,
+        reached: bool,
+        released: bool,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        armed: None,
+        reached: false,
+        released: false,
+    });
+    static REACHED: Condvar = Condvar::new();
+    static RELEASED: Condvar = Condvar::new();
+
+    /// Arm the seam for one specific object: the write that appends `hash`
+    /// parks after its append. Scoping by hash keeps the seam from catching
+    /// another test's write in the parallel lib suite.
+    pub(crate) fn arm_hash(hash: crate::hash::Hash) {
+        let mut state = STATE.lock().expect("seam state");
+        *state = State {
+            armed: Some(hash),
+            reached: false,
+            released: false,
+        };
+    }
+
+    /// Block until the armed writer has appended and parked.
+    pub(crate) fn wait_reached() {
+        let mut state = STATE.lock().expect("seam state");
+        while !state.reached {
+            state = REACHED.wait(state).expect("seam wait");
+        }
+    }
+
+    /// Let the parked writer proceed.
+    pub(crate) fn release() {
+        let mut state = STATE.lock().expect("seam state");
+        state.released = true;
+        RELEASED.notify_all();
+    }
+
+    pub(crate) fn disarm() {
+        let mut state = STATE.lock().expect("seam state");
+        *state = State {
+            armed: None,
+            reached: false,
+            released: false,
+        };
+    }
+
+    /// Called by write_object between its append and its index insert.
+    pub(crate) fn park_if_armed(hash: &crate::hash::Hash) {
+        let mut state = STATE.lock().expect("seam state");
+        if state.armed.as_ref() != Some(hash) || state.reached {
+            return;
+        }
+        state.reached = true;
+        REACHED.notify_all();
+        while !state.released {
+            state = RELEASED.wait(state).expect("seam wait");
+        }
+        state.armed = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! p66/p68: the .idx table (build/probe/round-trip, binary search vs a
@@ -4962,6 +5048,78 @@ mod tests {
         for (h, body) in hashes.iter().zip(&bodies).step_by(37) {
             assert_eq!(b_store.read_record(b"tst", h).unwrap(), *body);
         }
+    }
+
+    /// A merge that snapshots the delta while a writer sits between its
+    /// meta.log append and its index insert drops that entry: the table's
+    /// watermark already covers the writer's envelope, so the next open's
+    /// tail replay starts past it and the object is unreachable — CAS dedup
+    /// misses on it forever after.
+    #[test]
+    fn merge_must_not_drop_an_entry_appended_before_its_watermark() {
+        use crate::object_store::ObjectStore;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("store");
+        let store = Arc::new(ObjectStore::new_pack(&root));
+        store.init_layout().expect("init layout");
+
+        let seed: Vec<Hash> = (0..4u32)
+            .map(|i| store.write_blob(format!("seed-{i}").as_bytes()).expect("seed"))
+            .collect();
+        store
+            .compare_and_swap_ref("main", None, &seed[0])
+            .expect("create ref");
+        // One more object so the delta is non-empty when the merge runs.
+        store.write_blob(b"delta-occupant").expect("occupant");
+
+        // The hash write_blob will key for this body (size prefix + content).
+        let mut parked_body = (b"parked-body".len() as u64).to_le_bytes().to_vec();
+        parked_body.extend_from_slice(b"parked-body");
+        let parked_hash = object_hash(b"blob", &parked_body);
+        seam::arm_hash(parked_hash);
+        // Panic-safe: a failing assertion must never leave the seam armed.
+        struct SeamGuard;
+        impl Drop for SeamGuard {
+            fn drop(&mut self) {
+                seam::release();
+                seam::disarm();
+            }
+        }
+        let _seam_guard = SeamGuard;
+        let writer = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.write_blob(b"parked-body").expect("parked write"))
+        };
+        seam::wait_reached();
+
+        // The merge runs while the writer is parked: its snapshot cannot see
+        // the parked entry, yet the watermark it stamps covers it.
+        let merger = {
+            let store = Arc::clone(&store);
+            let anchor = seed[0];
+            std::thread::spawn(move || {
+                store
+                    .compare_and_swap_ref("branch", None, &anchor)
+                    .expect("merge-triggering ref")
+            })
+        };
+        // Give the merger a moment to take its snapshot before the writer
+        // inserts; with the append lock held across the insert it cannot, and
+        // this sleep is then harmless.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        seam::release();
+        let parked = writer.join().expect("writer thread");
+        merger.join().expect("merger thread");
+        drop(store);
+
+        let reopened = ObjectStore::new_pack(&root);
+        reopened.init_layout().expect("reopen store");
+        assert!(
+            reopened.read_blob(&parked).is_ok(),
+            "an object appended before the merge's watermark must survive it"
+        );
     }
 
     #[test]

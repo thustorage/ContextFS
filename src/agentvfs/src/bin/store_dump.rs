@@ -11,14 +11,14 @@
 //! parsing (no clap). Phase 5 decides whether it grows into the control
 //! client.
 //!
-//! usage: store_dump <store-root> [--branch <name>] [--list] [--stat <path>] [--orphans]
+//! usage: store_dump <store-root> [--branch <name>] [--list] [--stat <path>] [--orphans] [--verify-index]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::ExitCode;
 
 use agentvfs::commit::COMMIT_TAG;
-use agentvfs::hash::{hash_to_hex, Hash};
+use agentvfs::hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash};
 use agentvfs::merge_state::MergeResolution;
 use agentvfs::object_store::ObjectStore;
 use agentvfs::tree_serialize::deserialize_tree_entries;
@@ -39,6 +39,10 @@ fn usage() -> ! {
          \x20                  (never the layered parent): hash<TAB>tag<TAB>record_len\n\
          \x20 --orphans        list objects unreachable from ALL refs (mark-walk\n\
          \x20                  from every ref head, same semantics as compaction)\n\
+         \x20 --verify-index   walk data.pack and report records the index does not\n\
+         \x20                  name: duplicate_appends (the same bytes appended twice)\n\
+         \x20                  vs unreachable_records (a lost index entry — reads of\n\
+         \x20                  that object fail) vs mismatched_frames (corruption)\n\
          \n\
          Entry lines: path=<p> kind=<k> size=<n|-> mode=<octal> uid=<u> gid=<g> \\\n\
          hash=<hex> attrs=<hex|->"
@@ -56,6 +60,209 @@ fn kind_name(kind: EntryKind) -> &'static str {
         EntryKind::Fifo => "fifo",
         EntryKind::Socket => "socket",
     }
+}
+
+/// --verify-index: every record in data.pack must be reachable through the
+/// index. Walks the pack frames, rebuilds each record's plaintext hash (a
+/// c-record decodes first), and classifies the frames the index does not name:
+///
+///   duplicate_appends   the index knows this content under another record —
+///                       the same bytes appended twice (a dedup miss), or a
+///                       superseded version awaiting compaction
+///   unreachable_records the index does not know this content at all — a lost
+///                       index entry: reads of that object fail
+///   mismatched_frames   the extent IS indexed but under a different hash —
+///                       corruption
+///
+/// Read-only and off the hot path: the walk is O(data.pack).
+fn verify_index(store: &ObjectStore, root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileExt as _;
+
+    let entries = store.list_index_entries().map_err(|e| e.to_string())?;
+    let mut by_extent: HashMap<(u64, u64), Hash> = HashMap::with_capacity(entries.len());
+    let mut known: HashSet<Hash> = HashSet::with_capacity(entries.len());
+    for (hash, offset, record_len) in &entries {
+        by_extent.insert((*offset, *record_len), *hash);
+        known.insert(*hash);
+    }
+
+    let pack = std::fs::File::open(root.join("data.pack")).map_err(|e| e.to_string())?;
+    let file_len = pack.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0u8; 9];
+    let mut stored_tag: Vec<u8> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    let mut off = 8u64; // the pack's own magic
+    let mut frames = 0u64;
+    let mut unreferenced = 0u64;
+    let mut duplicate = 0u64;
+    let mut unreachable = 0u64;
+    let mut mismatched = 0u64;
+
+    while off < file_len {
+        pack.read_exact_at(&mut head, off)
+            .map_err(|e| format!("read frame header at {off}: {e}"))?;
+        if &head[..4] != b"AVD1" {
+            return Err(format!("record at {off}: bad frame magic"));
+        }
+        let payload_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
+        let tag_len = head[8] as u64;
+        if payload_len < 1 + tag_len {
+            return Err(format!("record at {off}: payload shorter than its tag"));
+        }
+        let record_len = 16 + payload_len;
+        if off + record_len > file_len {
+            return Err(format!("record at {off}: frame runs past the pack end"));
+        }
+        stored_tag.resize(tag_len as usize, 0);
+        pack.read_exact_at(&mut stored_tag, off + 9)
+            .map_err(|e| format!("read tag at {off}: {e}"))?;
+        body.resize((payload_len - 1 - tag_len) as usize, 0);
+        pack.read_exact_at(&mut body, off + 9 + tag_len)
+            .map_err(|e| format!("read body at {off}: {e}"))?;
+
+        let hash = match agentvfs::compress::plain_tag(&stored_tag) {
+            Some(plain) => {
+                let decoded = agentvfs::compress::decode(&body).map_err(|e| e.to_string())?;
+                object_hash(plain, &decoded)
+            }
+            None => object_hash(&stored_tag, &body),
+        };
+        frames += 1;
+        match by_extent.get(&(off, record_len)) {
+            Some(indexed) if *indexed == hash => {}
+            Some(indexed) => {
+                mismatched += 1;
+                println!(
+                    "mismatched\t{}\tindex_says={}\toffset={off}",
+                    hash_to_hex(&hash),
+                    hash_to_hex(indexed)
+                );
+            }
+            None => {
+                unreferenced += 1;
+                if known.contains(&hash) {
+                    duplicate += 1;
+                } else {
+                    unreachable += 1;
+                    println!(
+                        "unreachable\t{}\ttag={}\toffset={off}\trecord_len={record_len}",
+                        hash_to_hex(&hash),
+                        String::from_utf8_lossy(&stored_tag)
+                    );
+                }
+            }
+        }
+        off += record_len;
+    }
+
+    println!("indexed_entries={}", entries.len());
+    println!("pack_frames={frames}");
+    println!("unreferenced_frames={unreferenced}");
+    println!("duplicate_appends={duplicate}");
+    println!("unreachable_records={unreachable}");
+    println!("mismatched_frames={mismatched}");
+    Ok(())
+}
+
+/// --attrs-ids: every indexed attrs block with its recorded inode id, plus
+/// the salt-0 derivation for each entry of the current tree. A recorded id
+/// that is not the salt-0 derivation for its own (content, path) was minted
+/// under a live-collision salt or from a different path — the signature of an
+/// identity re-derived after a restart.
+fn attrs_ids(store: &ObjectStore, tree: &BTreeMap<Vec<u8>, Entry>) -> Result<(), String> {
+    use agentvfs::attrs::{derive_dir_inode_id, derive_inode_id, read_attrs_block};
+
+    let mut referenced: HashSet<Hash> = HashSet::new();
+    for entry in tree.values() {
+        if let Some(attrs) = entry.attrs {
+            referenced.insert(attrs);
+        }
+    }
+
+    let entries = store.list_index_entries().map_err(|e| e.to_string())?;
+    let mut blocks = 0u64;
+    let mut with_id = 0u64;
+    let mut orphan = 0u64;
+    let mut distinct_ids: HashSet<Hash> = HashSet::new();
+    for (hash, _offset, _len) in &entries {
+        if store.object_tag(hash).map_err(|e| e.to_string())?.as_slice() != b"attrs" {
+            continue;
+        }
+        let block = read_attrs_block(store, hash).map_err(|e| e.to_string())?;
+        blocks += 1;
+        let is_ref = referenced.contains(hash);
+        if !is_ref {
+            orphan += 1;
+        }
+        if let Some(id) = block.inode_id {
+            with_id += 1;
+            distinct_ids.insert(id);
+        }
+        let detail: Vec<String> = block
+            .xattrs
+            .iter()
+            .map(|(name, value)| {
+                let head: String = value.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                format!(
+                    "{}={}..({}B)",
+                    String::from_utf8_lossy(name),
+                    head,
+                    value.len()
+                )
+            })
+            .collect();
+        println!(
+            "attrs\t{}\tinode_id={}\tdevice={:?}\txattrs={}\treferenced={}\tdetail={}",
+            hash_to_hex(hash),
+            block
+                .inode_id
+                .map(|h| hash_to_hex(&h))
+                .unwrap_or_else(|| "-".to_string()),
+            block.device,
+            block.xattrs.len(),
+            is_ref,
+            detail.join(",")
+        );
+    }
+
+    let mut matched = 0u64;
+    let mut mismatched = 0u64;
+    for (path, entry) in tree {
+        let Some(attrs_hash) = entry.attrs else {
+            continue;
+        };
+        let block = read_attrs_block(store, &attrs_hash).map_err(|e| e.to_string())?;
+        let salt0 = match entry.kind {
+            EntryKind::Tree => Some(derive_dir_inode_id(path)),
+            EntryKind::Blob | EntryKind::Symlink => Some(derive_inode_id(&entry.hash, path)),
+            _ => None,
+        };
+        if block.inode_id.is_some() && block.inode_id == salt0 {
+            matched += 1;
+        } else {
+            mismatched += 1;
+            println!(
+                "entry\t{}\tkind={}\trecorded={}\tsalt0={}",
+                String::from_utf8_lossy(path),
+                kind_name(entry.kind),
+                block
+                    .inode_id
+                    .map(|h| hash_to_hex(&h))
+                    .unwrap_or_else(|| "-".to_string()),
+                salt0
+                    .map(|h| hash_to_hex(&h))
+                    .unwrap_or_else(|| "-".to_string())
+            );
+        }
+    }
+
+    println!("attrs_blocks={blocks}");
+    println!("attrs_with_inode_id={with_id}");
+    println!("distinct_inode_ids={}", distinct_ids.len());
+    println!("orphan_attrs_blocks={orphan}");
+    println!("tree_entries_salt0_match={matched}");
+    println!("tree_entries_salt0_mismatch={mismatched}");
+    Ok(())
 }
 
 /// --list-objects: every indexed object of this store's own pack as
@@ -279,6 +486,8 @@ fn main() -> ExitCode {
     let mut stat_path: Option<String> = None;
     let mut want_orphans = false;
     let mut want_objects = false;
+    let mut want_verify = false;
+    let mut want_attrs_ids = false;
     let mut root_hex: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -289,6 +498,8 @@ fn main() -> ExitCode {
             "--stat" => stat_path = Some(args.next().unwrap_or_else(|| usage())),
             "--orphans" => want_orphans = true,
             "--list-objects" => want_objects = true,
+            "--verify-index" => want_verify = true,
+            "--attrs-ids" => want_attrs_ids = true,
             // Direct root-hash inspection (a checkpoint's committed root,
             // e.g.) — no ref needed.
             "--root" => root_hex = Some(args.next().unwrap_or_else(|| usage())),
@@ -298,7 +509,13 @@ fn main() -> ExitCode {
     }
     let store_root = store_root.unwrap_or_else(|| usage());
     // No action flag defaults to --list (the tree is the primary view).
-    if !list && stat_path.is_none() && !want_orphans && !want_objects {
+    if !list
+        && stat_path.is_none()
+        && !want_orphans
+        && !want_objects
+        && !want_verify
+        && !want_attrs_ids
+    {
         list = true;
     }
 
@@ -318,6 +535,60 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("store_dump: --list-objects '{}': {e}", store_root);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if want_verify {
+        return match verify_index(&store, Path::new(&store_root)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("store_dump: --verify-index '{}': {e}", store_root);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if want_attrs_ids {
+        let root = match &root_hex {
+            Some(h) => match hex_to_hash_strict(h) {
+                Some(r) => r,
+                None => {
+                    eprintln!("store_dump: --root '{h}' is not a 64-hex hash");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => match store.read_ref(&branch) {
+                Ok(Some(h)) => h,
+                Ok(None) => {
+                    eprintln!("store_dump: branch '{branch}' not found");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("store_dump: read ref '{branch}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+        let root = match store.tree_root_for_ref(&root) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("store_dump: resolve ref target: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let tree = match load_tree(&store, &root) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("store_dump: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match attrs_ids(&store, &tree) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("store_dump: --attrs-ids: {e}");
                 ExitCode::FAILURE
             }
         };

@@ -2252,13 +2252,31 @@ fn build_scanned_entry(
     };
     // A group marker recorded by an earlier harvest (partner outside this
     // tree, or a member whose sibling was removed) must survive the merge.
+    let mut recorded_mtime: Option<(i64, u32)> = None;
     if let Some(prev) = existing.and_then(|e| e.attrs) {
         let prev = read_attrs_block(store, &prev).map_err(map_cas)?;
         if attrs_shared(&prev) && !attrs_shared(&block) {
             block.xattrs.push((XATTR_SHARED.to_vec(), vec![]));
         }
+        recorded_mtime = decode_entry_mtime(&prev)?;
     }
-    set_attrs_mtime(&mut block, item.mtime_sec, item.mtime_nsec);
+    // The reserved mtime record follows the file's stat mtime only when the
+    // content changed or nothing was recorded yet. An mtime-only drift — a
+    // concurrent write, a touch, an NFS timestamp wobble — must not mint a
+    // new attrs object for content the store already holds: the attrs block
+    // is content-addressed, so every workspace that materializes the same
+    // tree would otherwise pay a fresh block per file per distinct mtime
+    // (measured at 32,897 blocks for 403 identities in one 128-source run).
+    // A directory has no content of its own, so its metadata never counts as
+    // a content change here.
+    let content_changed = match item.kind {
+        EntryKind::Tree => false,
+        _ => existing.is_none_or(|e| e.kind != item.kind || e.hash != hash),
+    };
+    match (content_changed, recorded_mtime) {
+        (false, Some((sec, nsec))) => set_attrs_mtime(&mut block, sec, nsec),
+        _ => set_attrs_mtime(&mut block, item.mtime_sec, item.mtime_nsec),
+    }
     let encoded = encode_attrs_block(&block).map_err(map_cas)?;
     let mut attrs_hash = object_hash(b"attrs", &encoded);
     if existing.and_then(|e| e.attrs) != Some(attrs_hash) {

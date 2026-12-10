@@ -1788,12 +1788,43 @@ impl PackStore {
             .create(true)
             .truncate(false)
             .open(self.root.join(WRITER_LOCK_FILE))?;
-        writer_lock.try_lock().map_err(|_| {
-            CasError::InvalidInput(format!(
-                "store root '{}' already has a live writer (writer.lock is held)",
-                self.root.display()
-            ))
-        })?;
+        // A writer that is closing its handle releases the flock a few
+        // microseconds after its last use, and a child spawned with
+        // `pre_exec` inherits this process's fds between fork and exec, so a
+        // flock whose owner already closed its fd can stay held for
+        // microseconds. A reopen landing in that window sees a conflict
+        // nobody holds by the time it is reported. Retry a bounded handful of
+        // times before declaring a real conflict: a genuinely live writer
+        // still fails, just a few milliseconds later.
+        const LOCK_ATTEMPTS: u32 = 8;
+        const LOCK_BACKOFF: std::time::Duration = std::time::Duration::from_millis(2);
+        let mut attempt = 0;
+        loop {
+            match writer_lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    attempt += 1;
+                    if attempt >= LOCK_ATTEMPTS {
+                        return Err(CasError::InvalidInput(format!(
+                            "store root '{}' already has a live writer (writer.lock is held, {attempt} attempts)",
+                            self.root.display()
+                        )));
+                    }
+                    std::thread::sleep(LOCK_BACKOFF);
+                }
+                // Anything else is NOT a conflict — report it as what it is.
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(CasError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "cannot lock writer.lock for store root '{}': {error} (raw {:?})",
+                            self.root.display(),
+                            error.raw_os_error()
+                        ),
+                    )));
+                }
+            }
+        }
         // version file: "2\n" = pack layout. A store root is exactly one
         // layout; a version file naming the directory layout is an error.
         let ver = self.root.join("version");

@@ -288,6 +288,12 @@ pub struct PackStore {
     /// None until init_layout completes.
     append: Mutex<Option<AppendState>>,
     read: RwLock<ReadState>,
+    /// Serializes this store's .idx table writes (the merge cadence and
+    /// compact's fresh tables). The write tmp is named by pid alone, so two
+    /// writers on one root truncate each other's in-flight table and adopt a
+    /// 0-byte one — a SIGBUS in the mmap prober. Always taken AFTER
+    /// ref_mutation / append and BEFORE any read-state lock.
+    idx_write: Mutex<()>,
     /// Phase 20: this store's records may use the compressed encoding
     /// (version "3\n"); set from the version file at open, from the
     /// AGENTVFS_STORE_ZSTD env at creation (default ON since p117;
@@ -304,6 +310,22 @@ pub struct PackStore {
     /// cadence's lag baseline; advanced only by a successful merge
     /// (single-writer-sequenced: write_ref and compact).
     idx_meta_end: std::sync::atomic::AtomicU64,
+}
+
+/// (ppid, start time in clock ticks) from /proc/<pid>/stat. The comm field can
+/// contain spaces and parentheses, so everything is taken after the last ')'.
+fn proc_stat_fields(pid: &str) -> (String, String) {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return ("?".into(), "?".into());
+    };
+    let Some(end) = stat.rfind(')') else {
+        return ("?".into(), "?".into());
+    };
+    let fields: Vec<&str> = stat[end + 2..].split(' ').collect();
+    (
+        fields.get(1).unwrap_or(&"?").to_string(),
+        fields.get(19).unwrap_or(&"?").to_string(),
+    )
 }
 
 fn lock_poisoned(name: &str) -> CasError {
@@ -471,6 +493,93 @@ pub(crate) fn read_mem_anchors(root: &Path) -> Result<Vec<(Hash, Hash)>> {
     Ok(out)
 }
 
+/// Bounded pin-operation history. A scan that conflicts with a pin whose
+/// holder opened and closed it microseconds ago can only be explained from
+/// here — by the time the conflict is reported the fd and `/proc/locks`
+/// views are already empty. Entries are prefixed with monotonic micros.
+static PIN_EVENTS: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+const PIN_EVENTS_CAP: usize = 128;
+static PIN_EVENTS_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// Pins this process created and may still hold: (path, fd, creating tid).
+/// A `File`'s close is not observable from here, so release is inferred by
+/// checking whether the fd still points at the pin.
+static PIN_HELD: Mutex<Vec<(String, i32, String)>> = Mutex::new(Vec::new());
+
+fn pin_event(kind: &str, path: &Path) {
+    if let Ok(mut events) = PIN_EVENTS.lock() {
+        // Clock read INSIDE the critical section: ring order is timestamp
+        // order even when two threads record at once.
+        let at = PIN_EVENTS_EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_micros();
+        if events.len() == PIN_EVENTS_CAP {
+            events.pop_front();
+        }
+        events.push_back(format!(
+            "+{at}us {kind} {} tid {:?}",
+            path.display(),
+            std::thread::current().id()
+        ));
+    }
+}
+
+/// Record a `create-release` for every tracked pin whose fd no longer points
+/// at it. Called after a create-lock and before the ring is dumped.
+fn pin_reconcile_releases() {
+    let gone: Vec<(String, i32, String)> = {
+        let Ok(mut held) = PIN_HELD.lock() else {
+            return;
+        };
+        let mut gone = Vec::new();
+        held.retain(|(path, fd, tid)| {
+            let still = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                .map(|link| link.display().to_string() == *path)
+                .unwrap_or(false);
+            if !still {
+                gone.push((path.clone(), *fd, tid.clone()));
+            }
+            still
+        });
+        gone
+    };
+    for (path, fd, tid) in gone {
+        pin_event(
+            &format!("create-release fd {fd} (created on {tid})"),
+            Path::new(&path),
+        );
+    }
+}
+
+/// The ring entries for one pin path, oldest first (last 12), after folding
+/// in any releases that happened since the last event.
+fn pin_recent_events(path: &Path) -> String {
+    pin_reconcile_releases();
+    let target = path.display().to_string();
+    let (total, recent): (usize, Vec<String>) = PIN_EVENTS
+        .lock()
+        .map(|events| {
+            let matching: Vec<String> = events
+                .iter()
+                .filter(|event| event.contains(&target))
+                .cloned()
+                .collect();
+            let total = matching.len();
+            let tail: Vec<String> = matching
+                .into_iter()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            (total, tail)
+        })
+        .unwrap_or((0, Vec::new()));
+    format!("; recent pin events ({total}): {recent:?}")
+}
+
 /// p112: create the child's pin in the parent's store dir and hold its
 /// flock; the returned File keeps the pin alive (dropping it releases the
 /// lock — the pin goes stale, its roots stay protected). Content: every
@@ -515,6 +624,7 @@ pub(crate) fn create_store_pin(
         .truncate(true)
         .open(&path)
         .map_err(CasError::Io)?;
+    pin_event("create-open", &path);
     let mut content = Vec::with_capacity(roots.len() * 32);
     for r in roots {
         content.extend_from_slice(&r.0);
@@ -524,11 +634,28 @@ pub(crate) fn create_store_pin(
     // Loud, never blocking: a live pin with the same id means another live
     // mount owns it (a same-process second mount would otherwise deadlock
     // on the flock, since flock is per open file description).
-    f.try_lock().map_err(|_| {
-        CasError::InvalidInput(format!(
-            "pin id '{child_id}' is already held by a live mount"
-        ))
-    })?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(error) => {
+            pin_event(&format!("create-lock-failed {error:?}"), &path);
+            return Err(CasError::InvalidInput(format!(
+                "pin id '{child_id}' is already held by a live mount"
+            )));
+        }
+    }
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = f.as_raw_fd();
+        if let Ok(mut held) = PIN_HELD.lock() {
+            held.push((
+                path.display().to_string(),
+                fd,
+                format!("{:?}", std::thread::current().id()),
+            ));
+        }
+    }
+    pin_event("create-lock", &path);
+    pin_reconcile_releases();
     drop(dirlock); // the shared hold ends; the pin's own flock persists
     Ok(f)
 }
@@ -559,9 +686,34 @@ pub(crate) fn collect_store_pins(root: &Path) -> Result<(Vec<Hash>, usize)> {
             .write(true)
             .open(entry.path())
             .map_err(CasError::Io)?;
-        match f.try_lock() {
+        pin_event("scan-open", &entry.path());
+        // A pin that looks live can be a fork window: a child spawned with
+        // `pre_exec` (merge_plugins) inherits this process's fds between fork
+        // and exec, so a flock whose owner already closed its fd stays held
+        // for microseconds (CLOEXEC closes the inherited fd only at exec).
+        // Retry a bounded handful of times before declaring the pin live — a
+        // genuinely live pin still conflicts after the retries, so the
+        // fail-closed rule is unchanged.
+        const PIN_LOCK_ATTEMPTS: u32 = 8;
+        const PIN_LOCK_BACKOFF: std::time::Duration = std::time::Duration::from_millis(2);
+        let mut attempt = 0u32;
+        let outcome = loop {
+            match f.try_lock() {
+                Ok(()) => break Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    attempt += 1;
+                    if attempt >= PIN_LOCK_ATTEMPTS {
+                        break Err(std::fs::TryLockError::WouldBlock);
+                    }
+                    std::thread::sleep(PIN_LOCK_BACKOFF);
+                }
+                Err(other) => break Err(other),
+            }
+        };
+        match outcome {
             Ok(()) => {
                 // Stale pin: the lock was free. Read its roots, then release.
+                pin_event("scan-lock", &entry.path());
                 let bytes = std::fs::read(entry.path()).map_err(CasError::Io)?;
                 for rec in bytes.chunks_exact(32) {
                     let mut h = [0u8; 32];
@@ -569,11 +721,169 @@ pub(crate) fn collect_store_pins(root: &Path) -> Result<(Vec<Hash>, usize)> {
                     roots.push(Hash(h));
                 }
                 let _ = f.unlock();
+                pin_event("scan-unlock", &entry.path());
             }
-            Err(_) => live += 1, // a live child holds it
+            // A live child holds it: EWOULDBLOCK is the real conflict and
+            // the GC must refuse. Named (not `Err(_)`) so an errno can
+            // never be mistaken for a holder silently.
+            Err(std::fs::TryLockError::WouldBlock) => {
+                live += 1;
+                pin_event(
+                    &format!("scan-conflict after {attempt} attempts"),
+                    &entry.path(),
+                );
+                eprintln!(
+                    "agentvfs: collect_store_pins: pin '{}' is LIVE (try_lock EWOULDBLOCK, errno 11, {attempt} attempts); gc will refuse{}{}",
+                    entry.path().display(),
+                    pin_lock_holders(&entry.path()),
+                    pin_recent_events(&entry.path())
+                );
+            }
+            // NOT a conflict: an errno (ENOLCK, EINTR, EACCES, ...). Fail
+            // closed exactly as before — count it live — but say what
+            // actually happened, so a spurious "live child pin" refusal is
+            // distinguishable from a real holder.
+            Err(std::fs::TryLockError::Error(error)) => {
+                live += 1;
+                pin_event("scan-error", &entry.path());
+                eprintln!(
+                    "agentvfs: collect_store_pins: pin '{}' try_lock FAILED: {error} (kind {:?}, errno {:?}); counting it live",
+                    entry.path().display(),
+                    error.kind(),
+                    error.raw_os_error()
+                );
+            }
         }
     }
     Ok((roots, live))
+}
+
+/// Diagnostic for a pin that looks live: WHO holds its flock? Lists this
+/// process's fds on the pin, the tasks whose fd table shows them (the only
+/// thread-level view `/proc` offers), the kernel's own lock rows for the
+/// pin's inode, and any OTHER process with the file open. Runs only on the
+/// rare conflict branch, so the scan cost never touches the normal path.
+fn pin_lock_holders(path: &Path) -> String {
+    const TASK_REPORT_CAP: usize = 16;
+    let target = path.display().to_string();
+    let matches = |link: &str| link == target || link.starts_with(&format!("{target} "));
+
+    let mut mine: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        for entry in entries.flatten() {
+            let Ok(link) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let link = link.display().to_string();
+            if matches(&link) {
+                mine.push(format!(
+                    "fd {} -> {link}",
+                    entry.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+
+    // Threads: a tid whose fd table lists the pin. Threads sharing one
+    // files_struct all show it, so this narrows the holder only when some
+    // thread has its own table — the count still says which.
+    let mut tasks: Vec<String> = Vec::new();
+    let mut task_total = 0usize;
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten() {
+            let tid = entry.file_name().to_string_lossy().to_string();
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            let mut hit: Vec<String> = Vec::new();
+            for fd in fds.flatten() {
+                let Ok(link) = std::fs::read_link(fd.path()) else {
+                    continue;
+                };
+                if matches(&link.display().to_string()) {
+                    hit.push(fd.file_name().to_string_lossy().to_string());
+                }
+            }
+            if hit.is_empty() {
+                continue;
+            }
+            task_total += 1;
+            if tasks.len() < TASK_REPORT_CAP {
+                let comm =
+                    std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+                tasks.push(format!("tid {tid} ({}) fds {hit:?}", comm.trim()));
+            }
+        }
+    }
+
+    // The kernel's lock table names the holder by pid and inode, even when
+    // its fd is invisible here (another user, another namespace).
+    let mut kernel: Vec<String> = Vec::new();
+    let pin_state = match std::fs::metadata(path) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            let want = format!(
+                "{:02x}:{:02x}:{}",
+                (meta.dev() >> 8) & 0xff,
+                meta.dev() & 0xff,
+                meta.ino()
+            );
+            if let Ok(locks) = std::fs::read_to_string("/proc/locks") {
+                for line in locks.lines() {
+                    if line.contains(&want) {
+                        kernel.push(line.trim().to_string());
+                    }
+                }
+            }
+            format!("stat ok ({want})")
+        }
+        Err(error) => format!("stat FAILED: {error}"),
+    };
+
+    let own_pid = std::process::id().to_string();
+    let mut others: Vec<String> = Vec::new();
+    if let Ok(processes) = std::fs::read_dir("/proc") {
+        for process in processes.flatten() {
+            let pid = process.file_name().to_string_lossy().to_string();
+            if !pid.chars().all(|c| c.is_ascii_digit()) || pid == own_pid {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(link) = std::fs::read_link(fd.path()) else {
+                    continue;
+                };
+                if !matches(&link.display().to_string()) {
+                    continue;
+                }
+                let status =
+                    std::fs::read_to_string(process.path().join("status")).unwrap_or_default();
+                let field = |key: &str| {
+                    status
+                        .lines()
+                        .find(|line| line.starts_with(key))
+                        .and_then(|line| line.split(':').nth(1))
+                        .unwrap_or("?")
+                        .trim()
+                        .to_string()
+                };
+                let (ppid, start) = proc_stat_fields(&pid);
+                others.push(format!(
+                    "pid {pid} (name {}) ppid {ppid} start {start} state {} fd {}",
+                    field("Name:"),
+                    field("State:"),
+                    fd.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+
+    format!(
+        "; this pid {own_pid} tid {:?}; fds here: {mine:?}; tasks holding them ({task_total}): {tasks:?}; pin {pin_state}; /proc/locks on this inode: {kernel:?}; other processes: {others:?}",
+        std::thread::current().id()
+    )
 }
 
 pub(crate) fn encode_data_record(tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
@@ -1421,6 +1731,7 @@ impl PackStore {
         Self {
             root: root.to_path_buf(),
             ref_mutation: Mutex::new(()),
+            idx_write: Mutex::new(()),
             append: Mutex::new(None),
             read: RwLock::new(ReadState {
                 index: TieredIndex::new(PackIdx::empty(), HashMap::new()),
@@ -1549,6 +1860,10 @@ impl PackStore {
         // migrations complete at the first due write_ref).
         if base_extents != Some((recovered.data_len, recovered.meta_len)) {
             let _ = persist_heads_snap(&self.root, recovered.d0, &recovered.heads);
+            let _idx_write = self
+                .idx_write
+                .lock()
+                .map_err(|_| lock_poisoned("pack idx write"))?;
             if pack_idx_merge_due(
                 recovered.index.total_len(),
                 idx_meta_end,
@@ -2233,6 +2548,10 @@ impl PackStore {
         // The data.idx merge (best-effort, on the cadence): write_refs
         // that skip it leave the on-disk table stale BY DESIGN; its
         // recorded watermarks bound the next open's tail replay.
+        let _idx_write = self
+            .idx_write
+            .lock()
+            .map_err(|_| lock_poisoned("pack idx write"))?;
         let idx_meta_end = self.idx_meta_end.load(std::sync::atomic::Ordering::Relaxed);
         let total_len = self.read.read().map(|rd| rd.index.total_len()).unwrap_or(0);
         if pack_idx_merge_due(total_len, idx_meta_end, meta_len) {
@@ -2940,6 +3259,10 @@ impl PackStore {
         let mut new_sorted: Vec<(Hash, IndexEntry)> =
             new_index.iter().map(|(h, e)| (*h, *e)).collect();
         new_sorted.sort_unstable_by_key(|(h, _)| *h);
+        let _idx_write = self
+            .idx_write
+            .lock()
+            .map_err(|_| lock_poisoned("pack idx write"))?;
         let write_fresh_table = || -> Option<PackIdx> {
             let (a_dev, a_ino) = snap_dev_ino_path(&self.root, DATA_PACK_FILE).ok()?;
             let (b_dev, b_ino) = snap_dev_ino_path(&self.root, META_LOG_FILE).ok()?;
@@ -3165,6 +3488,10 @@ impl PackStore {
         // rename + dir fsync — the second dir fsync covers both), never
         // in-place header patches. The entries and a_len are unchanged
         // (neither pack file moves); b_len maps to the rebased coverage.
+        let _idx_write = self
+            .idx_write
+            .lock()
+            .map_err(|_| lock_poisoned("pack idx write"))?;
         write_pack_idx(
             &self.root,
             IdxKind::Mem,

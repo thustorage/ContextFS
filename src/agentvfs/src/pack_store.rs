@@ -2073,15 +2073,24 @@ impl PackStore {
             return Err(CasError::Io(e));
         }
         ap.meta_len += index_record.len() as u64;
-        drop(ap_lk);
         #[cfg(test)]
         seam::park_if_armed(hash);
-        let wr = self
-            .read
-            .write()
-            .map_err(|_| lock_poisoned("pack read-state"))?;
-        wr.index.insert(*hash, IndexEntry { offset, record_len })?;
+        // Insert into the in-memory index BEFORE releasing the append lock.
+        // An index merge stamps the (data, meta) watermark its caller captured
+        // under this lock, so every envelope that watermark covers must
+        // already be in the delta — otherwise the next open replays only the
+        // tail past the watermark and the entry is lost. Holding the append
+        // lock across the insert is what makes that hold without the caller
+        // serializing ref updates against object appends.
+        {
+            let wr = self
+                .read
+                .write()
+                .map_err(|_| lock_poisoned("pack read-state"))?;
+            wr.index.insert(*hash, IndexEntry { offset, record_len })?;
+        }
         pending.insert(*hash);
+        drop(ap_lk);
         Ok(())
     }
 

@@ -200,7 +200,7 @@ struct AppendState {
     /// The store root's single-writer flock (WRITER_LOCK_FILE), taken at
     /// init_layout and held until the AppendState (and with it the writer)
     /// drops. `None` for states installed without the writer role.
-    writer_lock: Option<std::fs::File>,
+    writer_lock: Option<WriterLock>,
     data_len: u64,
     meta_len: u64,
 }
@@ -310,6 +310,223 @@ pub struct PackStore {
     /// cadence's lag baseline; advanced only by a successful merge
     /// (single-writer-sequenced: write_ref and compact).
     idx_meta_end: std::sync::atomic::AtomicU64,
+    /// Group commit: bumped after every completed append to data.pack /
+    /// meta.log, under the append lock. `sync_to` makes everything up to a
+    /// given sequence durable.
+    write_seq: std::sync::atomic::AtomicU64,
+    /// Group-commit coordination: what is already durable, whether a batch
+    /// is running, and whether a batch ever failed (fail-stop).
+    sync_state: Mutex<SyncState>,
+    sync_cv: std::sync::Condvar,
+}
+
+/// Group-commit bookkeeping (see `PackStore::sync_to`).
+#[derive(Default)]
+struct SyncState {
+    /// Every append with a sequence at or below this is durable.
+    synced_seq: u64,
+    /// A batch is running; other callers wait instead of starting one.
+    syncing: bool,
+    /// A batch failed: the store refuses every further mutation.
+    failed: bool,
+}
+
+/// Live writer-lock handles, so a refused open can name the handle that is
+/// still holding the flock and say whether its `Drop` ever ran.
+static WRITER_LOCK_HANDLES: Mutex<Vec<(u64, String, std::thread::ThreadId)>> =
+    Mutex::new(Vec::new());
+static WRITER_LOCK_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Bounded acquire/release history: a holder that is already gone by the time
+/// a refused open reports is only visible here. Every entry is prefixed with
+/// microseconds since WRITER_LOCK_EPOCH.
+static WRITER_LOCK_EVENTS: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+const WRITER_LOCK_EVENTS_CAP: usize = 64;
+/// Monotonic clock base for the event ring. An `Instant` cannot step
+/// backwards, so a wall-clock adjustment can never make a later event look
+/// earlier than one that preceded it.
+static WRITER_LOCK_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn writer_lock_event(kind: &str, id: u64, root: &Path) {
+    if let Ok(mut events) = WRITER_LOCK_EVENTS.lock() {
+        // Read the clock INSIDE the critical section: ring order is then
+        // timestamp order even when two threads record at once.
+        let at = WRITER_LOCK_EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_micros();
+        if events.len() == WRITER_LOCK_EVENTS_CAP {
+            events.pop_front();
+        }
+        events.push_back(format!(
+            "+{at}us {kind} handle {id} root {} tid {:?}",
+            root.display(),
+            std::thread::current().id()
+        ));
+    }
+}
+
+/// The store root's single-writer flock (WRITER_LOCK_FILE). Registers itself
+/// on creation and deregisters on drop, so a leaked handle is visible.
+struct WriterLock {
+    /// Owns the lock fd; nothing reads it, closing it is the point. `None`
+    /// once `Drop` has closed it.
+    file: Option<std::fs::File>,
+    id: u64,
+    root: String,
+}
+
+impl WriterLock {
+    fn new(file: std::fs::File, root: &Path) -> Self {
+        let id = WRITER_LOCK_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut registry) = WRITER_LOCK_HANDLES.lock() {
+            registry.push((id, root.display().to_string(), std::thread::current().id()));
+        }
+        writer_lock_event("acquire", id, root);
+        Self {
+            file: Some(file),
+            id,
+            root: root.display().to_string(),
+        }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // Close the fd FIRST — that is what releases the flock — so neither
+        // the registry nor the event ring can claim the lock is free while
+        // this handle still holds it. A refused open that lands before this
+        // point still sees an acquire with no matching release.
+        drop(self.file.take());
+        if let Ok(mut registry) = WRITER_LOCK_HANDLES.lock() {
+            registry.retain(|(id, _, _)| *id != self.id);
+        }
+        writer_lock_event("release", self.id, Path::new(&self.root));
+    }
+}
+
+/// Diagnostic for a refused open. `own_fd` is the lock fd THIS call just
+/// opened, so it is excluded: anything else holding the file names the real
+/// holder. Reports other fds in this process (tolerating a `(deleted)`
+/// suffix), the registered live handles for this root, and any OTHER process
+/// with the file open — a flock is per open file description, so a child that
+/// outlives its parent keeps it.
+fn writer_lock_fds(root: &Path, own_fd: i32) -> String {
+    let target = root.join(WRITER_LOCK_FILE).display().to_string();
+    let matches = |link: &str| link == target || link.starts_with(&format!("{target} "));
+
+    let mut mine = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        for entry in entries.flatten() {
+            let fd = entry.file_name().to_string_lossy().to_string();
+            if fd.parse::<i32>().ok() == Some(own_fd) {
+                continue;
+            }
+            let Ok(link) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let link = link.display().to_string();
+            if matches(&link) {
+                mine.push(format!("fd {fd} -> {link}"));
+            }
+        }
+    }
+
+    let mut others = Vec::new();
+    if let Ok(processes) = std::fs::read_dir("/proc") {
+        for process in processes.flatten() {
+            let pid = process.file_name().to_string_lossy().to_string();
+            if !pid.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(link) = std::fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let link = link.display().to_string();
+                if matches(&link) {
+                    let status = std::fs::read_to_string(process.path().join("status"))
+                        .unwrap_or_default();
+                    let field = |key: &str| {
+                        status
+                            .lines()
+                            .find(|line| line.starts_with(key))
+                            .and_then(|line| line.split(':').nth(1))
+                            .unwrap_or("?")
+                            .trim()
+                            .to_string()
+                    };
+                    // ppid + start time separate "our own child" from a
+                    // leftover process of an earlier run.
+                    let (holder_ppid, holder_start) = proc_stat_fields(&pid);
+                    others.push(format!(
+                        "pid {pid} (name {}) ppid {} start {} state {} fd {}",
+                        field("Name:"),
+                        holder_ppid,
+                        holder_start,
+                        field("State:"),
+                        fd.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+
+    let live: Vec<String> = WRITER_LOCK_HANDLES
+        .lock()
+        .map(|registry| {
+            registry
+                .iter()
+                .filter(|(_, registered_root, _)| registered_root == &root.display().to_string())
+                .map(|(id, _, tid)| format!("handle {id} created on {tid:?}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The kernel's own lock table names the holder by pid and inode, even
+    // when its fd is invisible to /proc (another user, another namespace).
+    let mut kernel = Vec::new();
+    let lockfile_state = match std::fs::metadata(root.join(WRITER_LOCK_FILE)) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            let want = format!(
+                "{:02x}:{:02x}:{}",
+                (meta.dev() >> 8) & 0xff,
+                meta.dev() & 0xff,
+                meta.ino()
+            );
+            if let Ok(locks) = std::fs::read_to_string("/proc/locks") {
+                for line in locks.lines() {
+                    if line.contains(&want) {
+                        kernel.push(line.trim().to_string());
+                    }
+                }
+            }
+            format!("stat ok ({want})")
+        }
+        Err(error) => format!("stat FAILED: {error}"),
+    };
+
+    // Only this root's events: an acquire with no matching release at the
+    // moment of the conflict would be the in-process holder.
+    let root_display = root.display().to_string();
+    let history: Vec<String> = WRITER_LOCK_EVENTS
+        .lock()
+        .map(|events| {
+            events
+                .iter()
+                .filter(|event| event.contains(&root_display))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let (_, own_start) = proc_stat_fields(&std::process::id().to_string());
+    format!(
+        "; own fd {own_fd} excluded; this pid {} start {own_start}; other fds here: {mine:?}; registered live handles: {live:?}; other processes: {others:?}; lockfile {lockfile_state}; /proc/locks on this inode: {kernel:?}; recent lock events: {history:?}",
+        std::process::id()
+    )
 }
 
 /// (ppid, start time in clock ticks) from /proc/<pid>/stat. The comm field can
@@ -1746,6 +1963,9 @@ impl PackStore {
                 cap: DECODE_CACHE_CAP,
             }),
             idx_meta_end: std::sync::atomic::AtomicU64::new(MAGIC_LEN),
+            write_seq: std::sync::atomic::AtomicU64::new(0),
+            sync_state: Mutex::new(SyncState::default()),
+            sync_cv: std::sync::Condvar::new(),
         }
     }
 
@@ -1789,13 +2009,11 @@ impl PackStore {
             .truncate(false)
             .open(self.root.join(WRITER_LOCK_FILE))?;
         // A writer that is closing its handle releases the flock a few
-        // microseconds after its last use, and a child spawned with
-        // `pre_exec` inherits this process's fds between fork and exec, so a
-        // flock whose owner already closed its fd can stay held for
-        // microseconds. A reopen landing in that window sees a conflict
-        // nobody holds by the time it is reported. Retry a bounded handful of
-        // times before declaring a real conflict: a genuinely live writer
-        // still fails, just a few milliseconds later.
+        // microseconds after its last use, so a reopen that lands in that
+        // window sees a conflict nobody holds by the time it is reported
+        // (no other fd, no live handle, nothing in /proc/locks). Retry a
+        // bounded handful of times before declaring a real conflict: a
+        // genuinely live writer still fails, just a few milliseconds later.
         const LOCK_ATTEMPTS: u32 = 8;
         const LOCK_BACKOFF: std::time::Duration = std::time::Duration::from_millis(2);
         let mut attempt = 0;
@@ -1805,9 +2023,11 @@ impl PackStore {
                 Err(std::fs::TryLockError::WouldBlock) => {
                     attempt += 1;
                     if attempt >= LOCK_ATTEMPTS {
+                        use std::os::unix::io::AsRawFd;
                         return Err(CasError::InvalidInput(format!(
-                            "store root '{}' already has a live writer (writer.lock is held, {attempt} attempts)",
-                            self.root.display()
+                            "store root '{}' already has a live writer (writer.lock is held, {attempt} attempts){}",
+                            self.root.display(),
+                            writer_lock_fds(&self.root, writer_lock.as_raw_fd())
                         )));
                     }
                     std::thread::sleep(LOCK_BACKOFF);
@@ -1929,7 +2149,7 @@ impl PackStore {
         *ap_lk = Some(AppendState {
             data,
             meta,
-            writer_lock: Some(writer_lock),
+            writer_lock: Some(WriterLock::new(writer_lock, &self.root)),
             data_len: recovered.data_len,
             meta_len: recovered.meta_len,
         });
@@ -2104,6 +2324,8 @@ impl PackStore {
             return Err(CasError::Io(e));
         }
         ap.meta_len += index_record.len() as u64;
+        self.write_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         seam::park_if_armed(hash);
         // Insert into the in-memory index BEFORE releasing the append lock.
@@ -2431,24 +2653,9 @@ impl PackStore {
         hashes: &[Hash],
         pending: &mut BTreeSet<Hash>,
     ) -> Result<()> {
-        let ap_lk = self
-            .append
-            .lock()
-            .map_err(|_| lock_poisoned("pack append"))?;
-        let ap = ap_lk.as_ref().ok_or_else(not_initialized)?;
-        ap.data.sync_data().map_err(|e| {
-            CasError::Io(std::io::Error::new(
-                e.kind(),
-                "failed to fsync pack data file",
-            ))
-        })?;
-        ap.meta.sync_data().map_err(|e| {
-            CasError::Io(std::io::Error::new(
-                e.kind(),
-                "failed to fsync pack metadata file",
-            ))
-        })?;
-        drop(ap_lk);
+        self.check_writable()?;
+        let seq = self.write_seq.load(std::sync::atomic::Ordering::SeqCst);
+        self.sync_to(seq)?;
         for h in hashes {
             pending.remove(h);
         }
@@ -2471,16 +2678,97 @@ impl PackStore {
         Ok(rd.heads.iter().map(|(n, h)| (n.clone(), h.root)).collect())
     }
 
-    /// Append a Head record and fsync meta.log — a branch head is durable
+    /// Fail-stop: once a group sync has failed the store refuses every
+    /// mutation, so no writer can build on a head that never reached disk.
+    fn check_writable(&self) -> Result<()> {
+        if self
+            .sync_state
+            .lock()
+            .map_err(|_| lock_poisoned("pack sync"))?
+            .failed
+        {
+            return Err(CasError::Io(std::io::Error::other(
+                "pack store sync failed; reopen the store",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Group commit: make every append up to `seq` durable. Concurrent
+    /// callers batch into ONE data-then-meta fsync pair. The batch holds the
+    /// append lock for the whole pair, so no envelope can land between the two
+    /// fsyncs and the data-before-meta ordering rule still holds; the ref and
+    /// pending locks are NOT held, which is what lets other writers keep
+    /// appending while a batch runs.
+    fn sync_to(&self, seq: u64) -> Result<()> {
+        let mut st = self
+            .sync_state
+            .lock()
+            .map_err(|_| lock_poisoned("pack sync"))?;
+        loop {
+            if st.failed {
+                return Err(CasError::Io(std::io::Error::other(
+                    "pack store sync failed; reopen the store",
+                )));
+            }
+            if st.synced_seq >= seq {
+                return Ok(());
+            }
+            if st.syncing {
+                st = self
+                    .sync_cv
+                    .wait(st)
+                    .map_err(|_| lock_poisoned("pack sync"))?;
+                continue;
+            }
+            st.syncing = true;
+            drop(st);
+            let batch = (|| -> Result<u64> {
+                let ap_lk = self
+                    .append
+                    .lock()
+                    .map_err(|_| lock_poisoned("pack append"))?;
+                let ap = ap_lk.as_ref().ok_or_else(not_initialized)?;
+                let target = self
+                    .write_seq
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .max(seq);
+                ap.data.sync_data().map_err(|e| {
+                    CasError::Io(std::io::Error::new(
+                        e.kind(),
+                        "failed to fsync pack data file (group commit)",
+                    ))
+                })?;
+                ap.meta.sync_data().map_err(|e| {
+                    CasError::Io(std::io::Error::new(
+                        e.kind(),
+                        "failed to fsync pack metadata file (group commit)",
+                    ))
+                })?;
+                Ok(target)
+            })();
+            let mut st = self
+                .sync_state
+                .lock()
+                .map_err(|_| lock_poisoned("pack sync"))?;
+            match &batch {
+                Ok(target) => st.synced_seq = st.synced_seq.max(*target),
+                Err(_) => st.failed = true,
+            }
+            st.syncing = false;
+            self.sync_cv.notify_all();
+            drop(st);
+            // The batch target is max(write_seq, seq), so a successful batch
+            // always covers this caller: no second pass needed.
+            return batch.map(|_| ());
+        }
+    }
+
+    /// Append a Head record and make it durable — a branch head is durable
     /// when this returns Ok, which is what makes rollback and fork O(1) and
-    /// safe. Caller holds the pending mutex; the name is already validated.
-    pub(crate) fn write_ref(
-        &self,
-        name: &str,
-        root: &Hash,
-        pending: &BTreeSet<Hash>,
-    ) -> Result<()> {
-        self.update_ref(name, root, pending, None).map(|_| ())
+    /// safe. The name is already validated.
+    pub(crate) fn write_ref(&self, name: &str, root: &Hash) -> Result<()> {
+        self.update_ref(name, root, None).map(|_| ())
     }
 
     /// Compare-and-swap a branch head. `Some(expected)` makes the update
@@ -2492,9 +2780,8 @@ impl PackStore {
         name: &str,
         expected: Option<Hash>,
         root: &Hash,
-        pending: &BTreeSet<Hash>,
     ) -> Result<bool> {
-        self.update_ref(name, root, pending, Some(expected))
+        self.update_ref(name, root, Some(expected))
     }
 
     /// `expected == None` is an unconditional write. `Some(Some(h))` requires
@@ -2503,9 +2790,9 @@ impl PackStore {
         &self,
         name: &str,
         root: &Hash,
-        pending: &BTreeSet<Hash>,
         expected: Option<Option<Hash>>,
     ) -> Result<bool> {
+        self.check_writable()?;
         let ref_mutation = self
             .ref_mutation
             .lock()
@@ -2527,16 +2814,8 @@ impl PackStore {
                 return Ok(false);
             }
         }
-        // The ordering rule applies to refs too: if any object is pending,
-        // fsync data.pack first so data_sync_offset names a fsynced extent.
-        if !pending.is_empty() {
-            ap.data.sync_data().map_err(|e| {
-                CasError::Io(std::io::Error::new(
-                    e.kind(),
-                    "failed to fsync pack data file before ref update",
-                ))
-            })?;
-        }
+        // No fsync here: `data_sync_offset` names an extent the group sync
+        // below makes durable before this Head record can be.
         let data_sync_offset = ap.data_len;
         let seqno = {
             let rd = self
@@ -2552,12 +2831,10 @@ impl PackStore {
             return Err(CasError::Io(e));
         }
         ap.meta_len += record.len() as u64;
-        ap.meta.sync_data().map_err(|e| {
-            CasError::Io(std::io::Error::new(
-                e.kind(),
-                "failed to fsync pack metadata file for ref update",
-            ))
-        })?;
+        let seq = self
+            .write_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         // meta.log is shared with the memory-snapshot writer, whose
         // IndexMem flush appends between this store's own envelopes, so the
         // local append bookkeeping lags the real file. The index cache must
@@ -2578,6 +2855,12 @@ impl PackStore {
             wr.heads.clone()
         };
         drop(ref_mutation);
+        // Group commit: this Head and every object written before it become
+        // durable in one batched data-then-meta fsync, taken without the ref,
+        // append, or pending locks. The in-memory head advanced above, which
+        // keeps the CAS atomic against other writers; a failed batch puts the
+        // store in fail-stop so nothing can build on an unsynced head.
+        self.sync_to(seq)?;
         // The heads cache's persist point: the fsynced prefix just advanced
         // to (data_sync_offset, meta_len) with this Head as the anchor.
         // Best-effort — a lost snapshot costs one full scan at the next open.
@@ -2773,6 +3056,7 @@ impl PackStore {
         parent: Option<&PackStore>,
         plans: GcPlans<'_>,
     ) -> Result<GcOutcome> {
+        self.check_writable()?;
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
                 "compact requires an empty pending set (checkpoint first)".into(),
@@ -3414,6 +3698,7 @@ impl PackStore {
         pending: &BTreeSet<Hash>,
         min_reclaim_bytes: u64,
     ) -> Result<CompactMetaOutcome> {
+        self.check_writable()?;
         if !pending.is_empty() {
             return Err(CasError::InvalidInput(
                 "compact_meta requires an empty pending set (checkpoint first)".into(),
@@ -6109,5 +6394,127 @@ mod tests {
         let mut buf2 = vec![0u8; 4096];
         mem2.read_page_into(b"chunk", &h2, &mut buf2).unwrap();
         assert_eq!(buf2, page2, "c-record page decodes into the buffer");
+    }
+
+    /// Every lock event carries a monotonic timestamp, and ring order is
+    /// timestamp order: the clock is read inside the ring's own critical
+    /// section, so concurrent acquire/release churn from many threads can
+    /// never record a later event with an earlier stamp.
+    #[test]
+    fn writer_lock_event_timestamps_are_monotonic() {
+        use crate::object_store::ObjectStore;
+        const ROUNDS: usize = 40;
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..ROUNDS {
+                        let dir = tempfile::tempdir().unwrap();
+                        let store = ObjectStore::new_pack(dir.path());
+                        store.init_layout().unwrap();
+                        drop(store); // close fd -> deregister -> release event
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let events: Vec<String> = WRITER_LOCK_EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert!(
+            events.len() >= 2,
+            "expected the churn to record events, got {}",
+            events.len()
+        );
+        let stamps: Vec<u128> = events
+            .iter()
+            .map(|event| {
+                event
+                    .split_whitespace()
+                    .next()
+                    .and_then(|field| field.strip_prefix('+'))
+                    .and_then(|field| field.strip_suffix("us"))
+                    .and_then(|field| field.parse().ok())
+                    .unwrap_or_else(|| panic!("event without a monotonic timestamp: {event}"))
+            })
+            .collect();
+        for pair in stamps.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "event timestamps went backwards ({pair:?}) in {events:?}"
+            );
+        }
+        assert!(
+            events.iter().any(|event| event.contains(" acquire ")),
+            "no acquire event in {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.contains(" release ")),
+            "no release event in {events:?}"
+        );
+    }
+
+    /// A release must never be observable while this handle still holds the
+    /// flock: `Drop` closes the fd before it deregisters or records. Holding
+    /// the ring's mutex here parks the dropping thread on the release event,
+    /// so the deregistration it performs first is the marker that `Drop` is
+    /// under way — and at that point the fd must already be gone. With the
+    /// event pushed first (the old order) the dropper parks here with the fd
+    /// still open.
+    #[test]
+    fn release_is_recorded_only_after_the_lock_fd_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WRITER_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let lock = WriterLock::new(file, dir.path());
+        let id = lock.id;
+
+        let ring = WRITER_LOCK_EVENTS.lock().unwrap();
+        let dropper = std::thread::spawn(move || drop(lock));
+
+        // The registry has its own mutex, so Drop can deregister while this
+        // thread holds the ring's.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let still_registered = WRITER_LOCK_HANDLES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(registered, _, _)| *registered == id);
+            if !still_registered {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Drop never deregistered handle {id}"
+            );
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+
+        let open: Vec<String> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .map(|link| link.display().to_string())
+            .filter(|link| *link == path.display().to_string())
+            .collect();
+        drop(ring);
+        dropper.join().unwrap();
+        assert!(
+            open.is_empty(),
+            "handle {id} was deregistered with its lock fd still open: {open:?}"
+        );
     }
 }

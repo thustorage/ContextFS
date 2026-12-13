@@ -1189,13 +1189,18 @@ impl ObjectStore {
     /// too), so the head is durable when this returns Ok.
     pub fn write_ref(&self, name: &str, hash: &Hash) -> Result<()> {
         validate_ref_name(name)?;
-        let lk = self
-            .pending
-            .lock()
-            .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
         match &self.backend {
-            Backend::Dir => dir_write_ref(&self.root, name, hash),
-            Backend::Pack(p) => p.write_ref(name, hash, &lk),
+            Backend::Dir => {
+                let _lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
+                dir_write_ref(&self.root, name, hash)
+            }
+            // No pending lock: the pack path's durability is a group sync, and
+            // holding `pending` across it would serialize every other writer
+            // behind this ref update's fsync.
+            Backend::Pack(p) => p.write_ref(name, hash),
         }
     }
 
@@ -1210,18 +1215,19 @@ impl ObjectStore {
         hash: &Hash,
     ) -> Result<bool> {
         validate_ref_name(name)?;
-        let lk = self
-            .pending
-            .lock()
-            .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
         match &self.backend {
             Backend::Dir => {
+                let _lk = self
+                    .pending
+                    .lock()
+                    .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
                 if dir_read_ref(&self.root, name)? != expected {
                     return Ok(false);
                 }
                 dir_write_ref(&self.root, name, hash).map(|_| true)
             }
-            Backend::Pack(p) => p.compare_and_swap_ref(name, expected, hash, &lk),
+            // No pending lock — see `write_ref`.
+            Backend::Pack(p) => p.compare_and_swap_ref(name, expected, hash),
         }
     }
 

@@ -4164,10 +4164,13 @@ fn write_pack_idx(
             .finalize()
     };
     f.write_all(digest.as_bytes())?;
-    f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, root.join(kind.file_name()))?;
-    std::fs::File::open(root)?.sync_all()?;
+    // No fsync, like the heads snap: the table is a validated cache.
+    // `load_pack_idx` rejects a torn table (trailer checksum), one naming
+    // other pack files (dev+ino), and one whose recorded extents the packs no
+    // longer reach — a lost or stale table only lengthens the next open's
+    // tail replay, and `merge` is already best-effort at its call site.
     Ok(PackIdxImage {
         fanout,
         count,

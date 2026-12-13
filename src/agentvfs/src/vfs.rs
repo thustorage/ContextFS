@@ -3179,7 +3179,12 @@ pub struct AgentVfs {
     /// measured writers, ~1.5 s on the 0.5 s dig ticker); writers slower
     /// than that are the recorded outer edge of the Gate-5 envelope.
     /// Cleared and re-armed by every swap; `shrink_window_active` lets the
-    /// hot write path skip the map when no swap is in flight. Leaf lock.
+    /// hot write path skip the map when no swap is in flight. Lock order:
+    /// `control → handles → shrink_window` — the write path takes it while
+    /// holding `handles` (`shrink_window_rewound`) and the swap leg takes it
+    /// under `control` + `handles`; never take `handles` (or `control`)
+    /// while holding it — that inversion deadlocked a rollback /
+    /// branch_select swap against a concurrent write.
     shrink_window: Mutex<std::collections::HashMap<u64, (u64, std::time::Instant)>>,
     /// Cheap gate for `shrink_window_rewound` (every write): false ⟺ the
     /// map is empty, so the window check costs one relaxed atomic load per
@@ -6672,7 +6677,6 @@ impl AgentVfs {
             fh.staged = None;
             fh.dirty = false;
         }
-        drop(handles);
         {
             let mut window = self
                 .shrink_window
@@ -6709,7 +6713,12 @@ impl AgentVfs {
                 // base-only restore the attr probe can no longer resolve)
                 // is not a shrink — the orphan sweep / ESTALE own those.
                 // need_nlink=false, same per-node sweep argument as above.
-                let Ok(st) = self.attr_for(&node, false) else {
+                // Probe under the handles guard this leg already holds:
+                // attr_for would re-take it (self-deadlock), and taking
+                // handles WHILE holding shrink_window inverts the write
+                // path's handles -> shrink_window order — a deadlock with a
+                // concurrent write (the p39 shrink-window leg).
+                let Ok(st) = self.attr_for_with_handles(&node, false, &handles) else {
                     continue;
                 };
                 if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && (st.st_size as u64) < old_size {
@@ -6719,6 +6728,7 @@ impl AgentVfs {
             self.shrink_window_active
                 .store(!window.is_empty(), Ordering::Relaxed);
         }
+        drop(handles);
         if let Some((branch, target)) = advance_branch {
             reset_ref_to_target(&self.store, branch, *root, target)?;
         }

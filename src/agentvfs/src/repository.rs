@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::commit::{
@@ -361,7 +361,10 @@ struct WorkspaceRegistration {
 
 pub struct Repository {
     store: Arc<ObjectStore>,
-    control: Mutex<()>,
+    /// Repo-wide gate. Exclusive for GC and every branch-moving verb; shared
+    /// for the per-workspace commit path. Lock order: control -> workspaces
+    /// -> tree (and tree.control() inside the shared gate).
+    control: RwLock<()>,
     fan_in_operations: Mutex<()>,
     fan_in_replan_hook: Mutex<Option<FanInReplanHook>>,
     /// Live workspaces on this repository, guarded by its own mutex. Lock
@@ -382,7 +385,7 @@ impl Repository {
     pub fn from_arc(store: Arc<ObjectStore>) -> Self {
         Self {
             store,
-            control: Mutex::new(()),
+            control: RwLock::new(()),
             fan_in_operations: Mutex::new(()),
             fan_in_replan_hook: Mutex::new(None),
             workspaces: Mutex::new(Vec::new()),
@@ -412,8 +415,16 @@ impl Repository {
         }
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.control.lock().expect("repository mutex poisoned")
+    /// The exclusive repo-wide gate: GC and every branch-moving verb.
+    pub(crate) fn lock(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.control.write().expect("repository control poisoned")
+    }
+
+    /// The shared repo-wide gate: a commit holds it while working on its own
+    /// workspace, so GC and the branch-moving verbs stay out without
+    /// serializing commits against each other.
+    pub(crate) fn lock_shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.control.read().expect("repository control poisoned")
     }
 
     pub fn store(&self) -> &ObjectStore {
@@ -509,7 +520,7 @@ impl Repository {
     /// an uncommitted delta makes it fail loudly, even after the objects were
     /// drained and fsynced. Clean workspaces never block.
     pub fn gc(&self) -> io::Result<()> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         self.assert_gc_safe()?;
         self.store.gc(false).map_err(map_cas)?;
         Ok(())
@@ -522,7 +533,7 @@ impl Repository {
     /// partial prune leaves the remaining retention refs in place (each
     /// deletion is atomic; a re-run finishes the job).
     pub fn prune_redundant_history(&self, branch: &str) -> io::Result<usize> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         crate::retention::prune_redundant_history(&self.store, branch).map_err(map_cas)
     }
 
@@ -546,7 +557,7 @@ impl Repository {
         source: &Hash,
         paths: &[&[u8]],
     ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if paths.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -571,7 +582,7 @@ impl Repository {
     /// from the branch's current head; mutable workspaces should prefer
     /// `commit_working_tree`, which rejects stale views.
     pub fn commit_tree(&self, branch: &str, root: Hash) -> io::Result<CommitPublication> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         publish_tree_commit(&self.store, branch, root)
     }
 
@@ -607,7 +618,13 @@ impl Repository {
         provenance: &CommitProvenance,
         edit_ops: &[EditOp],
     ) -> io::Result<CommitPublication> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        // A commit needs no repo-wide exclusion: the shared gate keeps GC and
+        // the branch-moving verbs out, and this tree's own control lock keeps
+        // two commits on the same workspace apart. Commits on different
+        // workspaces therefore overlap; the ref CAS remains the publication
+        // serialization point.
+        let _gate = self.lock_shared();
+        let _workspace = tree.control();
         let expected = self.store.read_ref(branch).map_err(map_cas)?;
         let expected_root = match expected {
             Some(target) => Some(self.store.tree_root_for_ref(&target).map_err(map_cas)?),
@@ -644,7 +661,7 @@ impl Repository {
     /// Move a branch ref. Rebuild dependent WorkingTrees before committing;
     /// `commit_working_tree` rejects them while their base is stale.
     pub fn reset_to_tree(&self, branch: &str, root: Hash) -> io::Result<Hash> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         reset_ref_to_tree(&self.store, branch, root)
     }
 
@@ -656,7 +673,7 @@ impl Repository {
         root: Hash,
         target: Option<Hash>,
     ) -> io::Result<Hash> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         reset_ref_to_target(&self.store, branch, root, target)
     }
 
@@ -904,7 +921,7 @@ impl Repository {
         remote_ref: &str,
         expected_old: Option<Hash>,
     ) -> io::Result<crate::transfer::FetchOutcome> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         crate::transfer::fetch_ref(source, source_ref, &self.store, remote_ref, expected_old)
             .map_err(map_cas)
     }
@@ -1180,7 +1197,7 @@ impl Repository {
                 "agentvfs: cannot merge a branch into itself",
             ));
         }
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         let ours = self
             .store
             .read_ref(target)
@@ -1310,7 +1327,7 @@ impl Repository {
                 "agentvfs: cannot merge a branch into itself",
             ));
         }
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         let ours = self
             .store
             .read_ref(target)
@@ -1431,7 +1448,7 @@ impl Repository {
         if self.merge_extended {
             return self.merge_replan_with_context(id, &self.merge_context());
         }
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if self.read_rebase_if_present(id)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1481,7 +1498,7 @@ impl Repository {
         id: &Hash,
         ctx: &crate::merge::MergeContext<'_>,
     ) -> io::Result<MergePlan> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if self.read_rebase_if_present(id)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1567,7 +1584,7 @@ impl Repository {
         resolution: crate::merge_state::MergeResolution,
         ctx: &crate::merge::MergeContext<'_>,
     ) -> io::Result<MergePlan> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if let Some(mut rebase) = self.read_rebase_if_present(id)? {
             crate::merge_state::validate_merge_resolution(&self.store, &resolution).map_err(map_cas)?;
             let conflict = rebase
@@ -1646,7 +1663,7 @@ impl Repository {
         if self.merge_extended {
             return self.merge_resolve_with_context(id, path, resolution, &self.merge_context());
         }
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if let Some(mut rebase) = self.read_rebase_if_present(id)? {
             if rebase.prepared_commit.is_some() {
                 return Err(io::Error::new(
@@ -1702,7 +1719,7 @@ impl Repository {
     }
 
     pub fn merge_status(&self, id: &Hash) -> io::Result<MergePlan> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if let Some(rebase) = self.read_rebase_if_present(id)? {
             return Ok(rebase.merge);
         }
@@ -1710,7 +1727,7 @@ impl Repository {
     }
 
     pub fn merge_abort(&self, id: &Hash) -> io::Result<bool> {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if self.read_rebase_if_present(id)?.is_some() {
             return self.store.delete_rebase_plan(id).map_err(map_cas);
         }
@@ -1784,7 +1801,7 @@ impl Repository {
     where
         F: FnOnce(&Hash, &Hash) -> io::Result<()>,
     {
-        let _control = self.control.lock().expect("repository mutex poisoned");
+        let _control = self.control.write().expect("repository control poisoned");
         if self.read_rebase_if_present(id)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -664,20 +664,41 @@ impl HostWorkspace {
     /// head as the materialization head; the directory mirrors the merged
     /// view, including uncommitted delta.
     pub fn materialize(&mut self) -> io::Result<()> {
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         self.ensure_current_control_held()?;
         let head = self.head()?;
-        self.precheck_tree(self.ws.tree())?;
         let mut entries: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
         self.ws.tree().try_for_each(&mut |path, entry| {
             entries.insert(path.to_vec(), *entry);
         })?;
-        materialize_tree(&self.root, self.ws.store(), &entries)?;
-        self.meta.inode_origins = inode_origins_from_disk(&self.root, self.ws.store(), &entries)?;
-        // The write pass rewrote file contents (truncate-writes move
-        // ctime/mtime even when the inode survives), so every fingerprint is
-        // stale; the next harvest takes the full path and re-records them.
-        self.meta.fingerprints = Vec::new();
+        let mut memo = AttrsMemo::new();
+        precheck_materialize(self.ws.store(), &self.root, &entries, &mut memo)?;
+        let written = materialize_tree(&self.root, self.ws.store(), &entries, &mut memo)?;
+        // One lstat per materialized path, taken after every write and every
+        // metadata application: the post-write state feeds both the inode
+        // origins and the fingerprints, so the next harvest reuses the tree
+        // entries instead of re-reading and re-hashing every file.
+        let mut origins = Vec::new();
+        let mut fingerprints = Vec::with_capacity(written.len());
+        for item in &written {
+            let stat = ScanStat::from_metadata(&std::fs::symlink_metadata(&item.host)?);
+            if let Some(inode_id) = item.inode_id {
+                origins.push(InodeOrigin {
+                    dev: stat.dev,
+                    ino: stat.ino,
+                    inode_id,
+                });
+            }
+            let mut fingerprint = stat.fingerprint(item.vpath.clone());
+            fingerprint.hash = item.entry.hash;
+            fingerprint.attrs = item.entry.attrs;
+            fingerprints.push(fingerprint);
+        }
+        origins.sort_by_key(|origin| (origin.dev, origin.ino, origin.inode_id));
+        fingerprints.sort_by(|a, b| a.path.cmp(&b.path));
+        self.meta.inode_origins = origins;
+        self.meta.fingerprints = fingerprints;
         self.meta.materialized_head = head;
         self.meta.committed_head = head.or(self.meta.committed_head);
         self.store_meta()
@@ -686,7 +707,8 @@ impl HostWorkspace {
     /// Reject a stale working tree before an operation mutates either the
     /// overlay or the host directory.
     pub fn ensure_current(&self) -> io::Result<()> {
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         self.ensure_current_control_held()
     }
 
@@ -714,12 +736,12 @@ impl HostWorkspace {
         Ok(())
     }
 
-    fn precheck_tree(&self, tree: &WorkingTree) -> io::Result<()> {
+    fn precheck_tree(&self, tree: &WorkingTree, memo: &mut AttrsMemo) -> io::Result<()> {
         let mut entries: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
         tree.try_for_each(&mut |path, entry| {
             entries.insert(path.to_vec(), *entry);
         })?;
-        precheck_materialize(self.ws.store(), &self.root, &entries)
+        precheck_materialize(self.ws.store(), &self.root, &entries, memo)
     }
 
     /// Move the branch to `target` (a commit or legacy tree ref), rebuild the
@@ -749,7 +771,8 @@ impl HostWorkspace {
     /// method is called while control is held (they would re-take that lock);
     /// the tree and store are driven directly.
     pub fn harvest_prepare(&self) -> io::Result<HarvestSnapshot> {
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         self.ensure_current_control_held()?;
         let snapshot = self.ws.tree().try_merkle_snapshot()?;
         let entries = crate::tree_delta::try_overlay_map(self.ws.tree())?;
@@ -946,7 +969,18 @@ impl HostWorkspace {
         scan: DirScan,
         limits: Option<&ResourceLimits>,
     ) -> io::Result<HarvestReport> {
-        let _control = self.ws.repository().lock();
+        let report = self.harvest_apply_inner(scan, limits)?;
+        self.store_meta()?;
+        Ok(report)
+    }
+
+    fn harvest_apply_inner(
+        &mut self,
+        scan: DirScan,
+        limits: Option<&ResourceLimits>,
+    ) -> io::Result<HarvestReport> {
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         self.ensure_current_control_held()?;
         let current = self.ws.tree().try_merkle_snapshot()?;
         let mut current_delta = BTreeMap::new();
@@ -1029,7 +1063,6 @@ impl HostWorkspace {
             .iter()
             .map(|(path, stat)| stat.fingerprint(path.clone()))
             .collect();
-        self.store_meta()?;
         Ok(scan.report)
     }
 
@@ -1055,10 +1088,47 @@ impl HostWorkspace {
         provenance: &CommitProvenance,
         edit_ops: &[crate::commit::EditOp],
     ) -> io::Result<CommitPublication> {
+        let published = self.commit_inner(provenance, edit_ops)?;
+        self.store_meta()?;
+        Ok(published)
+    }
+
+    fn commit_inner(
+        &mut self,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<CommitPublication> {
         self.ensure_current()?;
         let published = self.ws.commit_with_edit_ops(provenance, edit_ops)?;
         self.meta.materialized_head = Some(published.commit);
         self.meta.committed_head = Some(published.commit);
+        Ok(published)
+    }
+
+    /// Apply a scan and commit it with ONE metadata persist: the apply's
+    /// fingerprints/origins and the commit's head fields reach workspace.json
+    /// in a single write (two fsyncs) instead of two writes (four). A failed
+    /// commit still persists the apply's metadata, so a later harvest never
+    /// loses the inode origins it just recorded.
+    pub fn harvest_apply_and_commit(
+        &mut self,
+        scan: DirScan,
+        limits: Option<&ResourceLimits>,
+        provenance: &CommitProvenance,
+        edit_ops: &[crate::commit::EditOp],
+    ) -> io::Result<CommitPublication> {
+        self.harvest_apply_inner(scan, limits)?;
+        if let Some(limits) = limits {
+            let (entries, bytes) = dirty_usage(self.ws.store(), self.ws.tree())?;
+            limits.check_dirty(entries, bytes)?;
+        }
+        let published = match self.commit_inner(provenance, edit_ops) {
+            Ok(published) => published,
+            Err(error) => {
+                let _ = self.store_meta();
+                return Err(error);
+            }
+        };
         self.store_meta()?;
         Ok(published)
     }
@@ -1090,7 +1160,7 @@ impl HostWorkspace {
             .ws
             .repository()
             .restore_paths(self.branch(), &preview, source, paths)?;
-        self.precheck_tree(&preview)?;
+        self.precheck_tree(&preview, &mut AttrsMemo::new())?;
         let dirty = self
             .ws
             .repository()
@@ -1160,6 +1230,14 @@ impl HostWorkspace {
         }
         let body = serde_json::to_vec(&self.meta)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        // Byte-identical metadata: skip the tmp write, both fsyncs, and the
+        // rename. A re-harvest or commit that changes no fingerprint lands
+        // here, and on a network filesystem the fsyncs dominate the call.
+        if let Ok(existing) = std::fs::read(dir.join(META_FILE)) {
+            if existing == body {
+                return Ok(());
+            }
+        }
         let tmp = dir.join(format!("{META_FILE}.tmp"));
         {
             let mut f = std::fs::File::create(&tmp)?;
@@ -1388,19 +1466,26 @@ fn remove_host(path: &Path, md: &std::fs::Metadata) -> io::Result<()> {
 
 /// Clear anything at `path` that would collide with a file write: dirs and
 /// symlinks are removed, existing regular files are kept (truncate-write).
-fn prepare_file_dest(path: &Path) -> io::Result<()> {
+/// Prepare `path` for a blob write. `Ok(Some(md))` means an existing
+/// non-dir, non-symlink file is kept and will be truncated in place (its xattrs
+/// may carry stale names, and its bytes may already be the entry's);
+/// `Ok(None)` means the destination is fresh.
+fn prepare_file_dest(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
             if md.is_dir() {
                 std::fs::remove_dir_all(path)?;
+                Ok(None)
             } else if md.is_symlink() {
                 std::fs::remove_file(path)?;
+                Ok(None)
+            } else {
+                Ok(Some(md))
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 /// Remove anything at `path` (dirs recursively, symlinks themselves).
@@ -1490,19 +1575,32 @@ fn set_xattr_verifying(
 /// Apply an entry's guest-visible xattrs with `lsetxattr` (never follows
 /// symlinks). Reserved `agentvfs.*` names are internal markers — mtime rides
 /// `utimensat` below, the rest are runtime state — and never reach disk.
-fn apply_xattrs_verifying(path: &Path, block: &AttrsBlock) -> io::Result<()> {
+fn apply_xattrs_verifying(path: &Path, block: &AttrsBlock, sweep: bool) -> io::Result<()> {
     let cpath = cstring(path)?;
     let mut wanted = BTreeSet::new();
+    // One read of the current set serves both the stale sweep and the
+    // already-correct skip; a destination this pass created has none.
+    let current: Vec<(Vec<u8>, Vec<u8>)> = if sweep {
+        read_xattrs(path)?
+    } else {
+        Vec::new()
+    };
     for (name, value) in &block.xattrs {
         if name.starts_with(RESERVED_XATTR_PREFIX) {
             continue;
         }
         wanted.insert(name.as_slice());
+        if current
+            .iter()
+            .any(|(have, have_value)| have.as_slice() == name.as_slice() && have_value == value)
+        {
+            continue;
+        }
         let cname = CString::new(name.as_slice())
             .map_err(|e| invalid(format!("xattr name with NUL byte: {e}")))?;
         set_xattr_verifying(path, &cpath, &cname, name, value)?;
     }
-    for (name, _) in read_xattrs(path)? {
+    for (name, _) in &current {
         if wanted.contains(name.as_slice()) {
             continue;
         }
@@ -1513,7 +1611,7 @@ fn apply_xattrs_verifying(path: &Path, block: &AttrsBlock) -> io::Result<()> {
                 io::Error::last_os_error().kind(),
                 format!(
                     "remove stale xattr {:?} on {} failed",
-                    String::from_utf8_lossy(&name),
+                    String::from_utf8_lossy(name),
                     path.display()
                 ),
             ));
@@ -1573,6 +1671,33 @@ fn set_mtime_libc(path: &Path, sec: i64, nsec: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Per-operation attrs-block memo. Attrs blocks are immutable
+/// content-addressed objects, so one decode serves every read of the same hash
+/// inside a single materialize (pre-check, write pass, metadata apply).
+struct AttrsMemo(HashMap<Hash, AttrsBlock>);
+
+impl AttrsMemo {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    fn block(&mut self, store: &ObjectStore, h: &Hash) -> io::Result<AttrsBlock> {
+        if let Some(block) = self.0.get(h) {
+            return Ok(block.clone());
+        }
+        let block = read_attrs_block(store, h).map_err(map_cas)?;
+        self.0.insert(*h, block.clone());
+        Ok(block)
+    }
+
+    fn inode_id(&mut self, store: &ObjectStore, entry: &Entry) -> io::Result<Option<Hash>> {
+        let Some(attrs_h) = entry.attrs else {
+            return Ok(None);
+        };
+        Ok(self.block(store, &attrs_h)?.inode_id)
+    }
+}
+
 /// Mode/ownership/xattrs/mtime for one materialized entry. Linux symlink
 /// modes are not settable (no lchmod) and are skipped; mtime goes last so no
 /// earlier write bumps it.
@@ -1581,22 +1706,45 @@ fn apply_entry_metadata(
     path: &Path,
     entry: &Entry,
     is_symlink: bool,
+    memo: &mut AttrsMemo,
+    sweep: bool,
+    current: Option<StatSnapshot>,
 ) -> io::Result<()> {
-    chown_verifying(path, entry.uid, entry.gid)?;
+    // `current` is the pre-existing stat of a destination this pass left
+    // untouched (content already correct), so every metadata call that would
+    // be a no-op is skipped. `None` means the destination was written or
+    // created here and every field must be applied.
+    if current
+        .map(|stat| (stat.uid, stat.gid) != (entry.uid, entry.gid))
+        .unwrap_or(true)
+    {
+        chown_verifying(path, entry.uid, entry.gid)?;
+    }
     if !is_symlink {
-        std::fs::set_permissions(path, PermissionsExt::from_mode(entry.mode & 0o7777))?;
+        let mode = entry.mode & 0o7777;
+        if current
+            .map(|stat| stat.mode & 0o7777 != mode)
+            .unwrap_or(true)
+        {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode))?;
+        }
     }
     let block = match entry.attrs {
-        Some(h) => read_attrs_block(store, &h).map_err(map_cas)?,
+        Some(h) => memo.block(store, &h)?,
         None => AttrsBlock {
             xattrs: vec![],
             device: None,
             inode_id: None,
         },
     };
-    apply_xattrs_verifying(path, &block)?;
+    apply_xattrs_verifying(path, &block, sweep)?;
     if let Some((sec, nsec)) = decode_entry_mtime(&block)? {
-        set_mtime_libc(path, sec, nsec)?;
+        if current
+            .map(|stat| stat.mtime_sec != sec || stat.mtime_nsec != nsec as i64)
+            .unwrap_or(true)
+        {
+            set_mtime_libc(path, sec, nsec)?;
+        }
     }
     Ok(())
 }
@@ -1610,6 +1758,7 @@ fn precheck_materialize(
     store: &ObjectStore,
     root: &Path,
     entries: &BTreeMap<Vec<u8>, Entry>,
+    memo: &mut AttrsMemo,
 ) -> io::Result<()> {
     let mut kinds: BTreeMap<Vec<u8>, EntryKind> = BTreeMap::new();
     for (vpath, entry) in entries {
@@ -1624,8 +1773,11 @@ fn precheck_materialize(
                         String::from_utf8_lossy(vpath)
                     )));
                 }
-                store.read_blob(&entry.hash).map_err(map_cas)?;
-                read_inode_id(store, entry).map_err(map_cas)?;
+                // Readability gate only: opening validates the index entry
+                // and the record framing without pulling the whole body,
+                // which the write pass reads once anyway.
+                store.open_blob(&entry.hash).map_err(map_cas)?;
+                memo.inode_id(store, entry)?;
             }
             EntryKind::Deleted => {
                 return Err(invalid(format!(
@@ -1730,11 +1882,44 @@ fn inode_origins_from_disk(
     Ok(origins)
 }
 
+/// The fields of a pre-existing destination's stat that decide whether a
+/// metadata call would be a no-op.
+#[derive(Clone, Copy)]
+struct StatSnapshot {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl From<&std::fs::Metadata> for StatSnapshot {
+    fn from(md: &std::fs::Metadata) -> Self {
+        Self {
+            uid: md.uid(),
+            gid: md.gid(),
+            mode: md.mode(),
+            mtime_sec: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+        }
+    }
+}
+
+/// One path the write pass materialized, with the tree entry it carries and
+/// the entry's inode id (None for directories and unlinked entries).
+struct Materialized {
+    vpath: Vec<u8>,
+    host: PathBuf,
+    entry: Entry,
+    inode_id: Option<Hash>,
+}
+
 fn materialize_tree(
     root: &Path,
     store: &ObjectStore,
     entries: &BTreeMap<Vec<u8>, Entry>,
-) -> io::Result<()> {
+    memo: &mut AttrsMemo,
+) -> io::Result<Vec<Materialized>> {
     let disk = scan_disk_paths(root)?;
     let wanted: BTreeSet<&[u8]> = entries.keys().map(|p| p.as_slice()).collect();
 
@@ -1767,7 +1952,8 @@ fn materialize_tree(
     // sighting carries the content), so the on-disk group survives a
     // re-harvest.
     let mut link_first: HashMap<Hash, PathBuf> = HashMap::new();
-    let mut dir_meta: Vec<(PathBuf, Entry)> = Vec::new();
+    let mut dir_meta: Vec<(PathBuf, Entry, bool)> = Vec::new();
+    let mut written: Vec<Materialized> = Vec::with_capacity(entries.len());
 
     for (vpath, entry) in entries {
         let comps = vpath_components(vpath)?;
@@ -1789,34 +1975,91 @@ fn materialize_tree(
                 if need {
                     std::fs::create_dir(&host)?;
                 }
-                dir_meta.push((host, *entry));
+                dir_meta.push((host.clone(), *entry, !need));
+                written.push(Materialized {
+                    vpath: vpath.clone(),
+                    host,
+                    entry: *entry,
+                    inode_id: None,
+                });
             }
             EntryKind::Blob | EntryKind::Symlink => {
+                let id = memo.inode_id(store, entry)?;
+                let sweep;
+                let current;
                 if entry.kind == EntryKind::Blob {
-                    let id = read_inode_id(store, entry).map_err(map_cas)?;
                     if let Some(first) = id.and_then(|id| link_first.get(&id)) {
                         clear_dest(&host)?;
                         std::fs::hard_link(first, &host)?;
-                        apply_entry_metadata(store, &host, entry, false)?;
+                        apply_entry_metadata(store, &host, entry, false, memo, false, None)?;
+                        written.push(Materialized {
+                            vpath: vpath.clone(),
+                            host,
+                            entry: *entry,
+                            inode_id: id,
+                        });
                         continue;
                     }
-                    let content = store.read_blob(&entry.hash).map_err(map_cas)?;
-                    prepare_file_dest(&host)?;
-                    std::fs::write(&host, &content)?;
+                    let kept = prepare_file_dest(&host)?;
+                    // An existing regular file that already holds the entry's
+                    // bytes needs neither the store read nor the rewrite; only
+                    // the metadata pass still runs.
+                    let already = match &kept {
+                        Some(md) if md.is_file() => {
+                            let content = std::fs::read(&host)?;
+                            blob_stream_hash(content.len(), &content) == entry.hash
+                        }
+                        _ => false,
+                    };
+                    if !already {
+                        let content = store.read_blob(&entry.hash).map_err(map_cas)?;
+                        std::fs::write(&host, &content)?;
+                    }
                     if let Some(id) = id {
                         link_first.insert(id, host.clone());
                     }
+                    sweep = kept.is_some();
+                    // The pre-existing stat is only still accurate when the
+                    // bytes were left alone.
+                    current = if already {
+                        kept.as_ref().map(StatSnapshot::from)
+                    } else {
+                        None
+                    };
                 } else {
                     let target = store.read_blob(&entry.hash).map_err(map_cas)?;
                     clear_dest(&host)?;
                     std::os::unix::fs::symlink(os_bytes(&target), &host)?;
+                    sweep = false;
+                    current = None;
                 }
-                apply_entry_metadata(store, &host, entry, entry.kind == EntryKind::Symlink)?;
+                apply_entry_metadata(
+                    store,
+                    &host,
+                    entry,
+                    entry.kind == EntryKind::Symlink,
+                    memo,
+                    sweep,
+                    current,
+                )?;
+                written.push(Materialized {
+                    vpath: vpath.clone(),
+                    host,
+                    entry: *entry,
+                    inode_id: id,
+                });
             }
             EntryKind::Socket => {
+                let id = memo.inode_id(store, entry)?;
                 clear_dest(&host)?;
                 drop(std::os::unix::net::UnixListener::bind(&host)?);
-                apply_entry_metadata(store, &host, entry, false)?;
+                apply_entry_metadata(store, &host, entry, false, memo, false, None)?;
+                written.push(Materialized {
+                    vpath: vpath.clone(),
+                    host,
+                    entry: *entry,
+                    inode_id: id,
+                });
             }
             // The pre-check rejects these before any mutation; this arm is
             // belt-and-suspenders for direct callers of materialize_tree.
@@ -1832,10 +2075,10 @@ fn materialize_tree(
 
     // Dir metadata last, deepest-first: children writes would otherwise bump
     // the dir mtime after a restrictive mode could block them outright.
-    for (host, entry) in dir_meta.iter().rev() {
-        apply_entry_metadata(store, host, entry, false)?;
+    for (host, entry, sweep) in dir_meta.iter().rev() {
+        apply_entry_metadata(store, host, entry, false, memo, *sweep, None)?;
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Worker count for the apply-time host revalidation:
@@ -2570,7 +2813,8 @@ impl crate::workspace_session::WorkspaceSession for HostSession {
         intent: &crate::session_state::PublishIntent,
     ) -> io::Result<crate::workspace_session::PublishOutcome> {
         let hw = self.lock();
-        let _control = hw.ws.repository().lock();
+        let _gate = hw.ws.repository().lock_shared();
+        let _workspace = hw.ws.tree().control();
         crate::workspace_session::publish_intent_core(hw.ws.store(), intent)
     }
 

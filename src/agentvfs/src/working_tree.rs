@@ -610,6 +610,11 @@ fn map_direct_children(map: &BTreeMap<Vec<u8>, Entry>, dir: &[u8]) -> BTreeMap<V
 
 pub struct WorkingTree {
     inner: Mutex<Inner>,
+    /// Per-workspace control: serializes this tree's commit-side work
+    /// (harvest apply, serialize, publish, rebuild) against itself while
+    /// other workspaces proceed in parallel under the repository's shared
+    /// control gate. Order: repository control -> this -> `inner`.
+    control: Mutex<()>,
 }
 
 impl WorkingTree {
@@ -627,7 +632,15 @@ impl WorkingTree {
                 dirty_dirs: BTreeSet::new(),
                 last_dir_hashes: None,
             }),
+            control: Mutex::new(()),
         }
+    }
+
+    /// The per-workspace control lock (see the field docs for the order).
+    pub(crate) fn control(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.control
+            .lock()
+            .expect("working tree control poisoned")
     }
 
     pub(crate) fn attach_lazy(
@@ -1911,6 +1924,7 @@ impl Clone for WorkingTree {
                 dirty_dirs: inner.dirty_dirs.clone(),
                 last_dir_hashes: inner.last_dir_hashes.clone(),
             }),
+            control: Mutex::new(()),
         }
     }
 }

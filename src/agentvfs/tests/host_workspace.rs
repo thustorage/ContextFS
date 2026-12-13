@@ -1147,7 +1147,9 @@ fn first_harvest_after_materialize_preserves_rename_and_independent_inodes() {
 
     let root = tmp.path().join("cold-rename-restored");
     let mut restored = HostWorkspace::create(repo, "main", &root, Some(head)).unwrap();
-    assert!(restored.metadata().fingerprints.is_empty());
+    // materialize records the post-write fingerprints, so the first harvest
+    // after it reuses the tree entries instead of re-reading every file.
+    assert!(!restored.metadata().fingerprints.is_empty());
     std::fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
     restored.harvest().unwrap();
     let store = restored.workspace().store();

@@ -962,6 +962,12 @@ impl Attached {
         self.with_ws(|ws| ws.branch().to_string())
     }
 
+    /// Branch comparison without the allocation `branch()` pays, for the
+    /// per-slot scan `refresh_branch_slots` runs on every commit.
+    fn branch_eq(&self, other: &str) -> bool {
+        self.with_ws(|ws| ws.branch() == other)
+    }
+
     fn root(&self) -> Option<PathBuf> {
         match self {
             Attached::Api(_) => None,
@@ -975,7 +981,7 @@ impl Attached {
         ))
     }
 
-    fn harvest(&mut self, op: &str) -> io::Result<()> {
+    fn harvest(&self, op: &str) -> io::Result<()> {
         match self {
             Attached::Api(_) => Err(Self::needs_host_dir(op)),
             Attached::Host(session) => session.lock().harvest().map(|_| ()),
@@ -990,7 +996,7 @@ impl Attached {
     }
 
     fn commit(
-        &mut self,
+        &self,
         provenance: &CommitProvenance,
         edit_ops: &[crate::commit::EditOp],
         limits: &ResourceLimits,
@@ -1005,20 +1011,23 @@ impl Attached {
             }
             Attached::Host(session) => {
                 let mut host = session.lock();
-                if let Some(scan) = scan {
-                    host.harvest_apply_with_limits(scan, Some(limits))?;
-                } else {
-                    host.harvest()?;
+                match scan {
+                    Some(scan) => {
+                        host.harvest_apply_and_commit(scan, Some(limits), provenance, edit_ops)
+                    }
+                    None => {
+                        host.harvest()?;
+                        let (entries, bytes) =
+                            dirty_usage(host.workspace().store(), host.workspace().tree())?;
+                        limits.check_dirty(entries, bytes)?;
+                        host.commit_with_edit_ops(provenance, edit_ops)
+                    }
                 }
-                let (entries, bytes) =
-                    dirty_usage(host.workspace().store(), host.workspace().tree())?;
-                limits.check_dirty(entries, bytes)?;
-                host.commit_with_edit_ops(provenance, edit_ops)
             }
         }
     }
 
-    fn refresh(&mut self, repo: &Repository) -> io::Result<Option<Hash>> {
+    fn refresh(&self, repo: &Repository) -> io::Result<Option<Hash>> {
         match self {
             Attached::Api(session) => repo.workspace_refresh(session.workspace()),
             Attached::Host(session) => session.lock().refresh(),
@@ -1188,7 +1197,9 @@ fn recovery_value(report: &crate::workspace_session::RecoveryReport) -> Value {
 
 struct Slot {
     id: String,
-    attached: Attached,
+    /// Shared so a long operation can hold the handle while the registry
+    /// guard is released.
+    attached: std::sync::Arc<Attached>,
 }
 
 #[derive(Default)]
@@ -1247,10 +1258,10 @@ impl Registry {
     ) -> io::Result<Vec<String>> {
         let mut refreshed = Vec::new();
         for slot in &mut self.slots {
-            if Some(slot.id.as_str()) == except || slot.attached.branch() != branch {
+            if Some(slot.id.as_str()) == except || !slot.attached.branch_eq(branch) {
                 continue;
             }
-            if matches!(&slot.attached, Attached::Host(_))
+            if matches!(slot.attached.as_ref(), Attached::Host(_))
                 || slot.attached.with_ws(|ws| ws.tree().has_pending_delta())
             {
                 continue;
@@ -1579,7 +1590,7 @@ impl Authority {
                 let slot = &registry.slots[index];
                 let branch = slot.attached.branch().to_string();
                 let dirty = slot.attached.with_ws(|ws| ws.tree().has_pending_delta());
-                if dirty && !discard && matches!(&slot.attached, Attached::Api(_)) {
+                if dirty && !discard && matches!(slot.attached.as_ref(), Attached::Api(_)) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "agentvfs: detaching a dirty API workspace requires --discard",
@@ -1610,12 +1621,12 @@ impl Authority {
                     let had_scan = scan.is_some();
                     self.apply_harvest(&mut registry, workspace, scan)?;
                     let slot = registry.slot_mut(workspace)?;
-                    let value = status_value(&mut slot.attached, !had_scan)?;
+                    let value = status_value(&slot.attached, !had_scan)?;
                     slot.attached.check_dirty_limits(&self.limits)?;
                     return Ok(value);
                 }
                 let slot = registry.slot_mut(workspace)?;
-                status_value(&mut slot.attached, false)
+                status_value(&slot.attached, false)
             }
             Request::Watch {
                 workspace,
@@ -1658,12 +1669,19 @@ impl Authority {
                     label.clone(),
                 )?;
                 let edit_ops = edit_ops_from_dto(edit_ops)?;
-                let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
-                let slot = registry.slot_mut(workspace)?;
-                let branch = slot.attached.branch().to_string();
-                let published = slot
-                    .attached
-                    .commit(&provenance, &edit_ops, &self.limits, scan)?;
+                let (registry, scan) = self.scan_workspace(registry, workspace)?;
+                let attached = std::sync::Arc::clone(&registry.slot(workspace)?.attached);
+                let branch = attached.branch();
+                // The commit needs no registry state: the handle carries its
+                // own session lock and the repository control lock, so the
+                // guard is released for the apply + publish (as the host scan
+                // already does) and retaken only for the slot refresh.
+                drop(registry);
+                let published = attached.commit(&provenance, &edit_ops, &self.limits, scan)?;
+                let mut registry = self
+                    .registry
+                    .lock()
+                    .expect("agentvfs: authority registry poisoned");
                 let (refreshed, refresh_error) =
                     match registry.refresh_branch_slots(&self.repo, &branch, Some(workspace)) {
                         Ok(refreshed) => (refreshed, Value::Null),
@@ -1798,7 +1816,7 @@ impl Authority {
                     return Err(invalid("restore requires at least one path".into()));
                 }
                 let path_slices: Vec<&[u8]> = raw_paths.iter().map(Vec::as_slice).collect();
-                let dirty = match &mut slot.attached {
+                let dirty = match slot.attached.as_ref() {
                     Attached::Api(session) => session.workspace().restore_paths(&source, &path_slices)?,
                     Attached::Host(session) => session.lock().restore_paths(&source, &path_slices)?,
                 };
@@ -1845,7 +1863,7 @@ impl Authority {
                 if !existing {
                     self.limits.check_fan_in_sources(sources.len())?;
                 }
-                let (branch, mut registry) = if !existing {
+                let (branch, registry) = if !existing {
                     let (mut registry, scan) = self.scan_workspace(registry, workspace)?;
                     self.apply_harvest(&mut registry, workspace, scan)?;
                     if registry
@@ -1881,7 +1899,16 @@ impl Authority {
                         label.clone(),
                     )?,
                 };
+                // The run needs no registry state: its serialization is the
+                // repository's own fan-in operation lock plus the per-ref CAS,
+                // so the guard is released for the whole run (as the host scan
+                // already does) and retaken only for the slot refresh.
+                drop(registry);
                 let report = self.repo.fan_in(&request)?;
+                let mut registry = self
+                    .registry
+                    .lock()
+                    .expect("agentvfs: authority registry poisoned");
                 let (refreshed, refresh_error) =
                     match registry.refresh_branch_slots(&self.repo, &report.target_branch, None) {
                         Ok(refreshed) => (refreshed, Value::Null),
@@ -2099,7 +2126,7 @@ impl Authority {
                 }
                 let expected = parse_hash_field("expected_head", expected_head)?;
                 let slot = registry.slot_mut(workspace)?;
-                if let Attached::Host(host) = &mut slot.attached {
+                if let Attached::Host(host) = slot.attached.as_ref() {
                     host.lock().ensure_current()?;
                     host.lock().harvest()?;
                 }
@@ -2151,7 +2178,7 @@ impl Authority {
                 let target = parse_hash_field("target", target)?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
-                match &mut slot.attached {
+                match slot.attached.as_ref() {
                     Attached::Api(session) => {
                         let root = self
                             .repo
@@ -2188,7 +2215,7 @@ impl Authority {
                 )?;
                 let slot = registry.slot_mut(workspace)?;
                 let branch = slot.attached.branch().to_string();
-                if let Attached::Host(host) = &mut slot.attached {
+                if let Attached::Host(host) = slot.attached.as_ref() {
                     host.lock().ensure_current()?;
                     host.lock().harvest()?;
                 }
@@ -2198,7 +2225,7 @@ impl Authority {
                         "agentvfs: revert requires a clean workspace; commit or refresh first",
                     ));
                 }
-                let published = match &mut slot.attached {
+                let published = match slot.attached.as_ref() {
                     Attached::Api(session) => session.workspace().revert(&target, &provenance)?,
                     Attached::Host(session) => {
                         let mut host = session.lock();
@@ -2249,7 +2276,7 @@ impl Authority {
     ) -> io::Result<(std::sync::MutexGuard<'_, Registry>, Option<DirScan>)> {
         let snapshot = {
             let slot = registry.slot(workspace)?;
-            match &slot.attached {
+            match slot.attached.as_ref() {
                 Attached::Host(session) => Some(session.lock().harvest_prepare()?),
                 Attached::Api(_) => None,
             }
@@ -2273,7 +2300,7 @@ impl Authority {
             return Ok(());
         };
         let slot = registry.slot_mut(workspace)?;
-        match &mut slot.attached {
+        match slot.attached.as_ref() {
             Attached::Host(session) => {
                 session.lock().harvest_apply_with_limits(scan, Some(&self.limits))?;
                 Ok(())
@@ -2352,7 +2379,7 @@ impl Authority {
         };
         let slot = Slot {
             id: id.to_string(),
-            attached,
+            attached: std::sync::Arc::new(attached),
         };
         let info = registry.info_dto(&slot)?;
         registry.slots.push(slot);
@@ -2406,7 +2433,7 @@ impl Authority {
         };
         let slot = Slot {
             id: id.to_string(),
-            attached,
+            attached: std::sync::Arc::new(attached),
         };
         let info = registry.info_dto(&slot)?;
         registry.slots.push(slot);
@@ -2427,7 +2454,7 @@ impl Authority {
         raw_path: &[u8],
     ) -> io::Result<Entry> {
         let slot = registry.slot_mut(workspace)?;
-        let Attached::Host(_) = &mut slot.attached else {
+        let Attached::Host(_) = slot.attached.as_ref() else {
             return Err(Attached::needs_host_dir(
                 "merge-resolve --resolution workspace",
             ));
@@ -2642,7 +2669,7 @@ impl Authority {
             .expect("agentvfs: authority registry poisoned");
         let plan = {
             let slot = registry.slot_mut(workspace)?;
-            if let Attached::Host(host) = &mut slot.attached {
+            if let Attached::Host(host) = slot.attached.as_ref() {
                 host.lock().ensure_current()?;
                 host.lock().harvest()?;
             }
@@ -2854,7 +2881,7 @@ impl Authority {
     }
 }
 
-fn status_value(attached: &mut Attached, harvest: bool) -> io::Result<Value> {
+fn status_value(attached: &Attached, harvest: bool) -> io::Result<Value> {
     match attached {
         Attached::Api(session) => {
             if harvest {

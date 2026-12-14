@@ -1409,13 +1409,18 @@ impl ObjectStore {
         };
         // Layered read: on a miss, delegate the whole call to the parent
         // (recursively) — owned bytes cross the boundary, never handles.
-        match own {
+        let result = match own {
             Err(e) if is_miss(&e) => match &self.parent {
                 Some(parent) => parent.read_object(tag, hash),
                 None => Err(e),
             },
             other => other,
+        };
+        #[cfg(test)]
+        if let Ok(body) = &result {
+            read_seam::note_object_read(tag, hash, body.len());
         }
+        result
     }
 
     fn read_object_dir(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>> {
@@ -1764,14 +1769,29 @@ fn tmp_counter() -> u64 {
 }
 
 /// Test-only: counts `read_commit` calls on the calling thread, so a test
-/// can pin a walk's complexity without timing it. Thread-local, so the
-/// parallel lib suite cannot cross-contaminate.
+/// can pin a walk's complexity without timing it, and — while recording is
+/// switched on — logs every `read_object` with its tag, body length and
+/// call stack. Thread-local, so the parallel lib suite cannot
+/// cross-contaminate.
 #[cfg(test)]
 pub(crate) mod read_seam {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    use crate::hash::Hash;
+
+    /// One recorded `read_object`.
+    pub(crate) struct ObjectRead {
+        pub(crate) tag: String,
+        pub(crate) hash: Hash,
+        pub(crate) len: usize,
+        /// The nearest `agentvfs` frames, innermost first.
+        pub(crate) frames: Vec<String>,
+    }
 
     thread_local! {
         static COMMIT_READS: Cell<usize> = const { Cell::new(0) };
+        static RECORDING: Cell<bool> = const { Cell::new(false) };
+        static OBJECTS: RefCell<Vec<ObjectRead>> = const { RefCell::new(Vec::new()) };
     }
 
     pub(crate) fn note_commit_read() {
@@ -1780,6 +1800,54 @@ pub(crate) mod read_seam {
 
     pub(crate) fn take_commit_reads() -> usize {
         COMMIT_READS.with(|count| count.replace(0))
+    }
+
+    pub(crate) fn note_object_read(tag: &[u8], hash: &Hash, len: usize) {
+        if !RECORDING.with(|flag| flag.get()) {
+            return;
+        }
+        let frames = agentvfs_frames();
+        OBJECTS.with(|log| {
+            log.borrow_mut().push(ObjectRead {
+                tag: String::from_utf8_lossy(tag).into_owned(),
+                hash: *hash,
+                len,
+                frames,
+            })
+        });
+    }
+
+    pub(crate) fn start_recording() {
+        OBJECTS.with(|log| log.borrow_mut().clear());
+        RECORDING.with(|flag| flag.set(true));
+    }
+
+    pub(crate) fn take_object_reads() -> Vec<ObjectRead> {
+        RECORDING.with(|flag| flag.set(false));
+        OBJECTS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// The nearest `agentvfs` function names on the current stack.
+    fn agentvfs_frames() -> Vec<String> {
+        let text = std::backtrace::Backtrace::force_capture().to_string();
+        let mut frames = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let Some((index, rest)) = trimmed.split_once(": ") else {
+                continue;
+            };
+            if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let name = rest.split(" at ").next().unwrap_or(rest).trim();
+            if name.contains("agentvfs") {
+                frames.push(name.to_string());
+            }
+            if frames.len() >= 10 {
+                break;
+            }
+        }
+        frames
     }
 }
 

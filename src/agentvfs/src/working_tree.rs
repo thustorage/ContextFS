@@ -35,8 +35,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{
-    attrs_shared, derive_dir_inode_id, derive_inode_id, derive_special_inode_id, read_attrs_block,
-    read_inode_id, read_shared_id, write_attrs_block, AttrsBlock, XATTR_SHARED,
+    attrs_shared, derive_dir_inode_id, derive_inode_id, derive_special_inode_id, read_inode_id,
+    read_shared_id, write_attrs_block, AttrsBlock, XATTR_SHARED,
 };
 use crate::children_index::ChildrenIndex;
 use crate::error::{CasError, Result};
@@ -86,6 +86,17 @@ pub(crate) fn ensure_working_tree_identities(
     store: &ObjectStore,
     wt: &WorkingTree,
 ) -> Result<usize> {
+    ensure_working_tree_identities_with_memo(store, wt, &mut crate::attrs::AttrsMemo::new())
+}
+
+/// [`ensure_working_tree_identities`] through a caller-owned attrs memo: the
+/// walk asks every entry for its inode id and then re-reads the same block
+/// to decide whether it must be rewritten.
+pub(crate) fn ensure_working_tree_identities_with_memo(
+    store: &ObjectStore,
+    wt: &WorkingTree,
+    memo: &mut crate::attrs::AttrsMemo,
+) -> Result<usize> {
     let mut entries: Vec<(Vec<u8>, Entry, Option<Hash>)> = Vec::new();
     let mut id_counts: std::collections::HashMap<Hash, usize> = std::collections::HashMap::new();
     let mut walk_err = None;
@@ -93,7 +104,7 @@ pub(crate) fn ensure_working_tree_identities(
         if walk_err.is_some() {
             return;
         }
-        match read_inode_id(store, entry) {
+        match memo.inode_id(store, entry) {
             Ok(id) => {
                 if let Some(id) = id {
                     *id_counts.entry(id).or_insert(0) += 1;
@@ -120,7 +131,7 @@ pub(crate) fn ensure_working_tree_identities(
         };
         let shared = id_counts.get(&id).copied().unwrap_or(0) > 1;
         let mut block = match entry.attrs {
-            Some(hash) => read_attrs_block(store, &hash)?,
+            Some(hash) => memo.block(store, &hash)?,
             None => AttrsBlock {
                 xattrs: Vec::new(),
                 device: None,

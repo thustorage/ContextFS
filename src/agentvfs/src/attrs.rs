@@ -413,6 +413,55 @@ pub fn read_shared_id(store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>
     }
 }
 
+/// Per-operation attrs-block memo. Attrs blocks are immutable
+/// content-addressed objects, so one decode serves every read of the same
+/// hash inside one operation. A merge plan needs the same block many times:
+/// rename detection flattens base, ours and theirs — asking each entry for
+/// its inode id and then for its hardlink marker — and the identity pass
+/// walks the merged tree again. Without a memo that is eight attrs reads
+/// per path per fan-in step, six of them the very same block.
+#[derive(Default)]
+pub struct AttrsMemo {
+    blocks: std::collections::HashMap<Hash, AttrsBlock>,
+}
+
+impl AttrsMemo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The block for `hash`, decoded once per memo.
+    pub fn block(&mut self, store: &ObjectStore, hash: &Hash) -> Result<AttrsBlock> {
+        if let Some(block) = self.blocks.get(hash) {
+            return Ok(block.clone());
+        }
+        let block = read_attrs_block(store, hash)?;
+        self.blocks.insert(*hash, block.clone());
+        Ok(block)
+    }
+
+    /// [`read_inode_id`] through the memo.
+    pub fn inode_id(&mut self, store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>> {
+        match entry.attrs {
+            Some(hash) => Ok(self.block(store, &hash)?.inode_id),
+            None => Ok(None),
+        }
+    }
+
+    /// [`read_shared_id`] through the memo.
+    pub fn shared_id(&mut self, store: &ObjectStore, entry: &Entry) -> Result<Option<Hash>> {
+        let Some(hash) = entry.attrs else {
+            return Ok(None);
+        };
+        let block = self.block(store, &hash)?;
+        Ok(if attrs_shared(&block) {
+            block.inode_id
+        } else {
+            None
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

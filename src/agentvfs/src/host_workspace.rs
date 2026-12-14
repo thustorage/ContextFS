@@ -529,6 +529,9 @@ pub struct DirScan {
     removes: Vec<Vec<u8>>,
     report: HarvestReport,
     inode_origins: HashMap<(u64, u64), Hash>,
+    /// Every scanned path matched its recorded fingerprint, so the recorded
+    /// fingerprints still describe the directory exactly.
+    all_cached: bool,
 }
 
 /// Read-only workspace state. `tree.dirty` covers the tree overlay only;
@@ -550,6 +553,11 @@ pub struct HostWorkspace {
     root: PathBuf,
     meta: WorkspaceMeta,
     stale: bool,
+    /// The per-path cache (inode origins + stat fingerprints) differs from
+    /// what `.agentvfs/workspace.cache.json` holds and must be rewritten by
+    /// the next [`Self::store_meta`]. An unchanged harvest clears it, so the
+    /// multi-megabyte body is neither rebuilt nor re-serialized.
+    cache_dirty: bool,
 }
 
 impl HostWorkspace {
@@ -620,6 +628,7 @@ impl HostWorkspace {
                         fingerprints: Vec::new(),
                     },
                     stale: false,
+                    cache_dirty: true,
                 };
                 if seeded.is_some() {
                     hw.materialize()?;
@@ -733,6 +742,11 @@ impl HostWorkspace {
         self.meta.fingerprints = fingerprints;
         self.meta.materialized_head = head;
         self.meta.committed_head = head.or(self.meta.committed_head);
+        // The metadata write needs `&mut self`: release the tree and
+        // repository guards first; the state they protected is captured.
+        drop(_workspace);
+        drop(_gate);
+        self.cache_dirty = true;
         self.store_meta()
     }
 
@@ -864,8 +878,10 @@ impl HostWorkspace {
         let mut report = HarvestReport::default();
         let mut inodes: HashMap<(u64, u64), HarvestedInode> = HashMap::new();
         let mut previous_inode_ids = snapshot.inode_origins.clone();
+        let mut all_cached = true;
 
         for item in scanned {
+            all_cached &= item.cached;
             let existing = snapshot.entries.get(&item.vpath).copied();
             // scan_directory marked `cached` only when the stat equaled the
             // recorded fingerprint AND the tree entry was still exactly the
@@ -876,21 +892,28 @@ impl HostWorkspace {
             } else {
                 None
             };
+            // The inode id is known without touching the store whenever the
+            // recorded origin is reusable or the entry is built right here;
+            // only a reused entry whose origin is gone pays one attrs read.
+            let mut inode_id = None;
             let candidate = if item.kind == EntryKind::Tree {
                 match cached_entry {
                     Some(entry) => entry,
-                    None => build_scanned_entry(
-                        store,
-                        &item,
-                        existing,
-                        previous_inode_id(
-                            &snapshot,
-                            &present,
-                            &current_inodes,
-                            &previous_inode_ids,
+                    None => {
+                        build_scanned_entry(
+                            store,
                             &item,
-                        ),
-                    )?,
+                            existing,
+                            previous_inode_id(
+                                &snapshot,
+                                &present,
+                                &current_inodes,
+                                &previous_inode_ids,
+                                &item,
+                            ),
+                        )?
+                        .0
+                    }
                 }
             } else {
                 let key = (item.dev, item.ino);
@@ -898,21 +921,37 @@ impl HostWorkspace {
                     seen.members.push(item.vpath.clone());
                     seen.entry
                 } else {
-                    let entry = match cached_entry {
-                        Some(entry) => entry,
-                        None => build_scanned_entry(
-                            store,
-                            &item,
-                            existing,
-                            previous_inode_id(
-                            &snapshot,
-                            &present,
-                            &current_inodes,
-                            &previous_inode_ids,
-                            &item,
-                        ),
-                        )?,
+                    let (entry, id) = match cached_entry {
+                        Some(entry) => {
+                            let id = match previous_inode_id(
+                                &snapshot,
+                                &present,
+                                &current_inodes,
+                                &previous_inode_ids,
+                                &item,
+                            ) {
+                                Some(id) => Some(id),
+                                None => read_inode_id(store, &entry).map_err(map_cas)?,
+                            };
+                            (entry, id)
+                        }
+                        None => {
+                            let (entry, id) = build_scanned_entry(
+                                store,
+                                &item,
+                                existing,
+                                previous_inode_id(
+                                    &snapshot,
+                                    &present,
+                                    &current_inodes,
+                                    &previous_inode_ids,
+                                    &item,
+                                ),
+                            )?;
+                            (entry, Some(id))
+                        }
                     };
+                    inode_id = id;
                     inodes.insert(
                         key,
                         HarvestedInode {
@@ -942,10 +981,8 @@ impl HostWorkspace {
                     attrs: candidate.attrs,
                 },
             );
-            if item.kind != EntryKind::Tree {
-                if let Some(id) = read_inode_id(store, &candidate).map_err(map_cas)? {
-                    previous_inode_ids.insert((item.dev, item.ino), id);
-                }
+            if let Some(id) = inode_id {
+                previous_inode_ids.insert((item.dev, item.ino), id);
             }
             if existing != Some(candidate) {
                 upserts.push((item.vpath.clone(), candidate));
@@ -993,6 +1030,7 @@ impl HostWorkspace {
             removes,
             report,
             inode_origins: previous_inode_ids,
+            all_cached,
         })
     }
 
@@ -1033,6 +1071,8 @@ impl HostWorkspace {
             ));
         }
         let stats = scan.stats;
+        let scan_all_cached = scan.all_cached;
+        let scan_removes_empty = scan.removes.is_empty();
         validate_scan_stats(&self.root, &stats)?;
 
         let store = self.ws.store();
@@ -1091,10 +1131,22 @@ impl HostWorkspace {
         // succeeded (any earlier failure leaves the previous metadata, and
         // therefore any cached reuse, untouched). `stats` iterates in vpath
         // order, so the persisted list is deterministic.
-        self.meta.fingerprints = stats
-            .iter()
-            .map(|(path, stat)| stat.fingerprint(path.clone()))
-            .collect();
+        // An unchanged directory — every path cached, nothing removed, and
+        // the cache file already current — leaves the recorded fingerprints
+        // exactly as they are, so they are neither rebuilt (one allocation
+        // per path) nor re-serialized (a multi-megabyte JSON body read back
+        // for comparison).
+        let cache_unchanged = scan_all_cached
+            && scan_removes_empty
+            && !self.meta.fingerprints.is_empty()
+            && !self.cache_dirty;
+        if !cache_unchanged {
+            self.meta.fingerprints = stats
+                .iter()
+                .map(|(path, stat)| stat.fingerprint(path.clone()))
+                .collect();
+        }
+        self.cache_dirty = !cache_unchanged;
         Ok(scan.report)
     }
 
@@ -1251,7 +1303,7 @@ impl HostWorkspace {
     /// The two halves are written independently: a commit changes only the
     /// heads, so it rewrites a few hundred bytes instead of the whole
     /// per-path cache.
-    fn store_meta(&self) -> io::Result<()> {
+    fn store_meta(&mut self) -> io::Result<()> {
         let dir = self.root.join(META_DIR);
         match std::fs::symlink_metadata(&dir) {
             Ok(md) if md.is_symlink() => {
@@ -1270,13 +1322,23 @@ impl HostWorkspace {
             committed_head: self.meta.committed_head,
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let cache = serde_json::to_vec(&WorkspaceCacheRef {
-            inode_origins: &self.meta.inode_origins,
-            fingerprints: &self.meta.fingerprints,
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let cache = if self.cache_dirty {
+            Some(
+                serde_json::to_vec(&WorkspaceCacheRef {
+                    inode_origins: &self.meta.inode_origins,
+                    fingerprints: &self.meta.fingerprints,
+                })
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut halves: Vec<(&str, &Vec<u8>)> = vec![(META_FILE, &heads)];
+        if let Some(cache) = &cache {
+            halves.push((CACHE_FILE, cache));
+        }
         let mut renamed = false;
-        for (name, body) in [(META_FILE, &heads), (CACHE_FILE, &cache)] {
+        for (name, body) in halves {
             // Byte-identical content: skip the tmp write, the fdatasync and
             // the rename. A re-harvest that changes no fingerprint lands
             // here, and on a network filesystem the syncs dominate the call.
@@ -1298,6 +1360,7 @@ impl HostWorkspace {
         if renamed {
             std::fs::File::open(&dir)?.sync_all()?;
         }
+        self.cache_dirty = false;
         Ok(())
     }
 }
@@ -1384,11 +1447,16 @@ fn attach_validated(
             ),
         ));
     }
+    // Metadata written before the split keeps the arrays inline in
+    // workspace.json, so the cache file has to be written once.
+    let cache_dirty = (!meta.inode_origins.is_empty() || !meta.fingerprints.is_empty())
+        && !root.join(META_DIR).join(CACHE_FILE).exists();
     Ok(HostWorkspace {
         ws,
         root: root.to_path_buf(),
         stale: head != meta.materialized_head,
         meta,
+        cache_dirty,
     })
 }
 
@@ -2159,7 +2227,7 @@ fn materialize_tree(
 /// `AGENTVFS_HARVEST_VALIDATE_THREADS`, valid 1..=32, default 8. Any other
 /// value — unparsable, zero, negative, out of range, non-UTF-8 — silently
 /// falls back to 8.
-fn validate_threads_from_env() -> usize {
+fn harvest_threads_from_env() -> usize {
     const DEFAULT_THREADS: usize = 8;
     const MAX_THREADS: usize = 32;
     match std::env::var_os("AGENTVFS_HARVEST_VALIDATE_THREADS") {
@@ -2218,7 +2286,7 @@ fn validate_scan_stats(root: &Path, stats: &BTreeMap<Vec<u8>, ScanStat>) -> io::
     /// Spawning costs more than a handful of stats; below this the
     /// sequential loop wins.
     const SEQUENTIAL_MIN_PATHS: usize = 32;
-    let threads = validate_threads_from_env();
+    let threads = harvest_threads_from_env();
     if threads == 1 || stats.len() < SEQUENTIAL_MIN_PATHS {
         for (path, expected) in stats {
             validate_scan_stat(root, path, expected)?;
@@ -2336,104 +2404,169 @@ fn scan_directory(
     entries: &BTreeMap<Vec<u8>, Entry>,
 ) -> io::Result<Vec<Scanned>> {
     let mut out = Vec::new();
-    let mut queue: VecDeque<(Vec<u8>, PathBuf)> = VecDeque::new();
-    queue.push_back((b"/".to_vec(), root.to_path_buf()));
-    while let Some((vpath, host)) = queue.pop_front() {
-        for entry in host.read_dir()? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_b = name.as_bytes();
-            if name_b == RESERVED_COMPONENT {
-                continue;
-            }
-            let mut child_v = vpath.clone();
-            if vpath != b"/" {
-                child_v.push(b'/');
-            }
-            child_v.extend_from_slice(name_b);
-            let child_host = entry.path();
-            let st = std::fs::symlink_metadata(&child_host)?;
-            let type_bits = st.mode() & 0o170000;
-            let kind = match type_bits {
-                0o040000 => EntryKind::Tree,
-                0o100000 => EntryKind::Blob,
-                0o120000 => EntryKind::Symlink,
-                0o140000 => EntryKind::Socket,
-                _ => {
-                    return Err(invalid(format!(
-                        "host workspace harvest: unsupported special file at {} ({})",
-                        child_host.display(),
-                        match type_bits {
-                            0o020000 => "character device",
-                            0o060000 => "block device",
-                            0o010000 => "fifo",
-                            0o140000 => "socket",
-                            _ => "unknown type",
-                        }
-                    )));
+    let mut level: Vec<(Vec<u8>, PathBuf)> = vec![(b"/".to_vec(), root.to_path_buf())];
+    while !level.is_empty() {
+        // Listing a directory is cheap and stays sequential; the per-entry
+        // work below — the lstat, the fingerprint comparison and, on a miss,
+        // the content and xattr reads — is what the walk spends its time on,
+        // so it is spread over the harvest's worker budget. The result is
+        // sorted by vpath by the caller, so the level order is free.
+        let mut work: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for (vpath, host) in &level {
+            for entry in host.read_dir()? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_b = name.as_bytes();
+                if name_b == RESERVED_COMPONENT {
+                    continue;
                 }
-            };
-            let stat = ScanStat::from_metadata(&st);
-            // Reuse requires the entry to be present, live, of the same kind,
-            // and still the exact entry the fingerprint was recorded with —
-            // a stat-only match with no usable entry would fabricate a
-            // zero-length blob from the skipped read.
-            let cached = fingerprints
-                .get(&child_v)
-                .is_some_and(|fp| {
-                    entries
-                        .get(&child_v)
-                        .is_some_and(|entry| entry.kind == kind && stat.entry_matches_fingerprint(entry, fp))
-                });
-            let mut scanned = Scanned {
-                vpath: child_v,
-                kind,
-                mode: stat.mode,
-                uid: stat.uid,
-                gid: stat.gid,
-                dev: stat.dev,
-                ino: stat.ino,
-                nlink: stat.nlink,
-                size: stat.size,
-                xattrs: Vec::new(),
-                mtime_sec: stat.mtime_sec,
-                mtime_nsec: stat.mtime_nsec,
-                ctime_sec: stat.ctime_sec,
-                ctime_nsec: stat.ctime_nsec,
-                content: Vec::new(),
-                stream_hash: ZERO_HASH,
-                cached,
-            };
-            if !cached {
-                scanned.xattrs = read_xattrs(&child_host)?;
+                let mut child_v = vpath.clone();
+                if vpath != b"/" {
+                    child_v.push(b'/');
+                }
+                child_v.extend_from_slice(name_b);
+                work.push((child_v, entry.path()));
             }
-            match kind {
-                EntryKind::Tree => {
-                    queue.push_back((scanned.vpath.clone(), child_host));
-                }
-                EntryKind::Blob => {
-                    if !cached {
-                        scanned.content = std::fs::read(&child_host)?;
-                        scanned.stream_hash =
-                            blob_stream_hash(scanned.content.len(), &scanned.content);
-                    }
-                }
-                EntryKind::Symlink => {
-                    if !cached {
-                        scanned.content = std::fs::read_link(&child_host)?
-                            .as_os_str()
-                            .as_bytes()
-                            .to_vec();
-                        scanned.stream_hash =
-                            blob_stream_hash(scanned.content.len(), &scanned.content);
-                    }
-                }
-                _ => {}
+        }
+        let scanned = scan_entries(&work, fingerprints, entries)?;
+        level = Vec::new();
+        for ((vpath, host), item) in work.into_iter().zip(scanned) {
+            if item.kind == EntryKind::Tree {
+                level.push((vpath, host));
             }
-            out.push(scanned);
+            out.push(item);
         }
     }
     Ok(out)
+}
+
+/// The per-entry half of the walk: every `(vpath, host)` pair in order,
+/// over the harvest's worker budget when the level is big enough.
+fn scan_entries(
+    work: &[(Vec<u8>, PathBuf)],
+    fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+) -> io::Result<Vec<Scanned>> {
+    /// Spawning costs more than a handful of stats; below this the
+    /// sequential loop wins.
+    const SEQUENTIAL_MIN_PATHS: usize = 32;
+    let threads = harvest_threads_from_env();
+    if threads == 1 || work.len() < SEQUENTIAL_MIN_PATHS {
+        return work
+            .iter()
+            .map(|(vpath, host)| scan_one_entry(vpath.clone(), host, fingerprints, entries))
+            .collect();
+    }
+    let chunk_len = work.len().div_ceil(threads);
+    let chunk_results = std::thread::scope(|scope| {
+        work.chunks(chunk_len)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(vpath, host)| {
+                            scan_one_entry(vpath.clone(), host, fingerprints, entries)
+                        })
+                        .collect::<io::Result<Vec<Scanned>>>()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| {
+                // A panicking worker becomes an error instead of unwinding
+                // through the scope.
+                handle.join().unwrap_or_else(|_| {
+                    Err(invalid(
+                        "agentvfs: harvest scan worker panicked".to_string(),
+                    ))
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut out = Vec::with_capacity(work.len());
+    for result in chunk_results {
+        out.extend(result?);
+    }
+    Ok(out)
+}
+
+/// One path: lstat, reuse decision, and — on a miss — xattrs and content.
+/// Symlinks are never followed.
+fn scan_one_entry(
+    vpath: Vec<u8>,
+    host: &Path,
+    fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
+    entries: &BTreeMap<Vec<u8>, Entry>,
+) -> io::Result<Scanned> {
+    let st = std::fs::symlink_metadata(host)?;
+    let type_bits = st.mode() & 0o170000;
+    let kind = match type_bits {
+        0o040000 => EntryKind::Tree,
+        0o100000 => EntryKind::Blob,
+        0o120000 => EntryKind::Symlink,
+        0o140000 => EntryKind::Socket,
+        _ => {
+            return Err(invalid(format!(
+                "host workspace harvest: unsupported special file at {} ({})",
+                host.display(),
+                match type_bits {
+                    0o020000 => "character device",
+                    0o060000 => "block device",
+                    0o010000 => "fifo",
+                    0o140000 => "socket",
+                    _ => "unknown type",
+                }
+            )));
+        }
+    };
+    let stat = ScanStat::from_metadata(&st);
+    // Reuse requires the entry to be present, live, of the same kind, and
+    // still the exact entry the fingerprint was recorded with — a stat-only
+    // match with no usable entry would fabricate a zero-length blob from the
+    // skipped read.
+    let cached = fingerprints.get(&vpath).is_some_and(|fp| {
+        entries
+            .get(&vpath)
+            .is_some_and(|entry| entry.kind == kind && stat.entry_matches_fingerprint(entry, fp))
+    });
+    let mut scanned = Scanned {
+        vpath,
+        kind,
+        mode: stat.mode,
+        uid: stat.uid,
+        gid: stat.gid,
+        dev: stat.dev,
+        ino: stat.ino,
+        nlink: stat.nlink,
+        size: stat.size,
+        xattrs: Vec::new(),
+        mtime_sec: stat.mtime_sec,
+        mtime_nsec: stat.mtime_nsec,
+        ctime_sec: stat.ctime_sec,
+        ctime_nsec: stat.ctime_nsec,
+        content: Vec::new(),
+        stream_hash: ZERO_HASH,
+        cached,
+    };
+    if !cached {
+        scanned.xattrs = read_xattrs(host)?;
+    }
+    match kind {
+        EntryKind::Blob => {
+            if !cached {
+                scanned.content = std::fs::read(host)?;
+                scanned.stream_hash = blob_stream_hash(scanned.content.len(), &scanned.content);
+            }
+        }
+        EntryKind::Symlink => {
+            if !cached {
+                scanned.content = std::fs::read_link(host)?.as_os_str().as_bytes().to_vec();
+                scanned.stream_hash = blob_stream_hash(scanned.content.len(), &scanned.content);
+            }
+        }
+        _ => {}
+    }
+    Ok(scanned)
 }
 
 /// Materialize-side walk: relative paths only (kind, host path), metadata
@@ -2528,7 +2661,7 @@ fn build_scanned_entry(
     item: &Scanned,
     existing: Option<Entry>,
     previous_inode_id: Option<Hash>,
-) -> io::Result<Entry> {
+) -> io::Result<(Entry, Hash)> {
     // A cached item reached this function only when its recorded entry
     // vanished or changed kind between scan_directory's reuse decision and
     // here — which cannot happen (both read the same snapshot maps). The
@@ -2618,14 +2751,17 @@ fn build_scanned_entry(
         },
         _ => hash,
     };
-    Ok(Entry {
-        kind: item.kind,
-        hash,
-        mode: item.mode,
-        uid: item.uid,
-        gid: item.gid,
-        attrs: Some(attrs_hash),
-    })
+    Ok((
+        Entry {
+            kind: item.kind,
+            hash,
+            mode: item.mode,
+            uid: item.uid,
+            gid: item.gid,
+            attrs: Some(attrs_hash),
+        },
+        id,
+    ))
 }
 
 /// Raw libc xattr read (llistxattr + lgetxattr, never following symlinks).
@@ -3112,5 +3248,85 @@ mod inode_origin_tests {
         let fingerprints = HashMap::from([(b"/same".to_vec(), fingerprint(b"/same", 1, 7, 4))]);
         assert!(reusable(&fingerprints, &BTreeSet::new(), &BTreeMap::new(), &scanned(b"/same", 1, 7, 9)));
         assert!(!reusable(&HashMap::new(), &BTreeSet::new(), &BTreeMap::new(), &scanned(b"/new", 1, 7, 4)));
+    }
+}
+
+/// An unchanged harvest must neither read attrs blocks nor mark the
+/// per-path cache dirty: every path's inode id is already known from the
+/// recorded origins, and the recorded fingerprints still describe the
+/// directory, so the multi-megabyte cache is neither rebuilt nor
+/// re-serialized.
+#[cfg(test)]
+mod unchanged_harvest_tests {
+    use super::*;
+    use crate::object_store::read_seam;
+    use crate::repository::Repository;
+    use std::sync::Arc;
+
+    fn seeded(tmp: &Path, files: u32) -> (Arc<Repository>, HostWorkspace) {
+        let store = ObjectStore::new_pack(&tmp.join("store"));
+        store.init_layout().unwrap();
+        let repo = Arc::new(Repository::new(store));
+        let root = tmp.join("ws");
+        let mut ws = HostWorkspace::create(repo.clone(), "main", &root, None).unwrap();
+        for i in 0..files {
+            let dir = root.join(format!("base/dir-{}", i % 16));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("file-{i}.txt")), format!("base-{i}:")).unwrap();
+        }
+        ws.harvest().unwrap();
+        ws.commit(&CommitProvenance::default()).unwrap();
+        // The first harvest after a commit rebuilds every directory (the
+        // commit turns a dir's ZERO_HASH into its real subtree hash, so the
+        // recorded fingerprint no longer matches); the next one is steady
+        // state, which is what these tests pin.
+        ws.harvest().unwrap();
+        ws.commit(&CommitProvenance::default()).unwrap();
+        (repo, ws)
+    }
+
+    #[test]
+    fn an_unchanged_harvest_reads_no_attrs_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo, mut ws) = seeded(tmp.path(), 300);
+
+        read_seam::start_recording();
+        let snapshot = ws.harvest_prepare().unwrap();
+        let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+        ws.harvest_apply(scan).unwrap();
+        let reads = read_seam::take_object_reads();
+        let attrs = reads.iter().filter(|read| read.tag == "attrs").count();
+        assert_eq!(attrs, 0, "an unchanged harvest read {attrs} attrs blocks");
+    }
+
+    #[test]
+    fn an_unchanged_harvest_leaves_the_cache_clean_and_a_changed_one_dirties_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo, mut ws) = seeded(tmp.path(), 300);
+        let root = ws.root.clone();
+        let cache = root.join(META_DIR).join(CACHE_FILE);
+        let bytes_before = std::fs::read(&cache).unwrap();
+
+        // `harvest_apply_inner` is the apply without the metadata write, so
+        // the flag it leaves is what decides whether the cache is rebuilt
+        // and re-serialized.
+        let snapshot = ws.harvest_prepare().unwrap();
+        let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+        ws.harvest_apply_inner(scan, None).unwrap();
+        assert!(
+            !ws.cache_dirty,
+            "an unchanged apply must leave the cache clean"
+        );
+        ws.store_meta().unwrap();
+        assert_eq!(std::fs::read(&cache).unwrap(), bytes_before);
+
+        std::fs::write(root.join("base/dir-0/file-0.txt"), b"changed").unwrap();
+        let snapshot = ws.harvest_prepare().unwrap();
+        let scan = HostWorkspace::harvest_scan(snapshot).unwrap();
+        ws.harvest_apply_inner(scan, None).unwrap();
+        assert!(ws.cache_dirty, "a changed apply must mark the cache dirty");
+        ws.store_meta().unwrap();
+        assert!(!ws.cache_dirty, "the metadata write must clear the flag");
+        assert_ne!(std::fs::read(&cache).unwrap(), bytes_before);
     }
 }

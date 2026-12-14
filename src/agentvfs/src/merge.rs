@@ -109,8 +109,8 @@ use crate::merge_policy::JsonMergePolicy;
 use crate::merge_state::MergeResolution;
 use crate::object_store::ObjectStore;
 use crate::rename_detect::{
-    detect_renames, RenameDetection, RenameEdge, RenameEvent, RenameMethod, RenameOptions,
-    RenameRecord, RenameSide,
+    detect_renames_with_memo, RenameDetection, RenameEdge, RenameEvent, RenameMethod,
+    RenameOptions, RenameRecord, RenameSide,
 };
 use crate::structured_merge::{JsonConflictDetail, JsonMergeTrace};
 use crate::tree_serialize::load_tree_entries;
@@ -618,6 +618,27 @@ pub fn three_way_merge_ctx(
     theirs: &Hash,
     ctx: &MergeContext,
 ) -> Result<MergeRun> {
+    three_way_merge_ctx_with_memo(
+        store,
+        base,
+        ours,
+        theirs,
+        ctx,
+        &mut crate::attrs::AttrsMemo::new(),
+    )
+}
+
+/// [`three_way_merge_ctx`] with a caller-owned attrs memo, so one merge
+/// plan's rename detection and identity pass decode each attrs block once.
+#[allow(clippy::type_complexity)]
+pub fn three_way_merge_ctx_with_memo(
+    store: &ObjectStore,
+    base: &Hash,
+    ours: &Hash,
+    theirs: &Hash,
+    ctx: &MergeContext,
+    memo: &mut crate::attrs::AttrsMemo,
+) -> Result<MergeRun> {
     ctx.options.validate(ctx.registry)?;
     let base_root = store.tree_root_for_ref(base)?;
     let ours_root = store.tree_root_for_ref(ours)?;
@@ -647,7 +668,14 @@ pub fn three_way_merge_ctx(
         let base_map = flatten_live(store, &base_root)?;
         let ours_map = flatten_live(store, &ours_root)?;
         let theirs_map = flatten_live(store, &theirs_root)?;
-        match detect_renames(store, &base_map, &ours_map, &theirs_map, &ctx.options.rename)? {
+        match detect_renames_with_memo(
+            store,
+            &base_map,
+            &ours_map,
+            &theirs_map,
+            &ctx.options.rename,
+            memo,
+        )? {
             RenameDetection::Disabled { reason } => {
                 report
                     .events

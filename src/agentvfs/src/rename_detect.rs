@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::attrs::{read_inode_id, read_shared_id};
+use crate::attrs::AttrsMemo;
 use crate::error::Result;
 use crate::hash::Hash;
 use crate::object_store::ObjectStore;
@@ -234,6 +234,27 @@ pub fn detect_renames(
     theirs_map: &BTreeMap<Vec<u8>, Entry>,
     options: &RenameOptions,
 ) -> Result<RenameDetection> {
+    detect_renames_with_memo(
+        store,
+        base_map,
+        ours_map,
+        theirs_map,
+        options,
+        &mut AttrsMemo::new(),
+    )
+}
+
+/// [`detect_renames`] with a caller-owned attrs memo: base, ours and theirs
+/// share nearly every attrs block, and one block answers both the inode id
+/// and the hardlink marker, so the memo turns six reads per path into one.
+pub fn detect_renames_with_memo(
+    store: &ObjectStore,
+    base_map: &BTreeMap<Vec<u8>, Entry>,
+    ours_map: &BTreeMap<Vec<u8>, Entry>,
+    theirs_map: &BTreeMap<Vec<u8>, Entry>,
+    options: &RenameOptions,
+    memo: &mut AttrsMemo,
+) -> Result<RenameDetection> {
     let entries = base_map.len().max(ours_map.len()).max(theirs_map.len());
     if entries > options.max_entries {
         return Ok(RenameDetection::Disabled {
@@ -244,9 +265,9 @@ pub fn detect_renames(
             ),
         });
     }
-    let base_flat = flatten_identity(store, base_map)?;
-    let ours_flat = flatten_identity(store, ours_map)?;
-    let theirs_flat = flatten_identity(store, theirs_map)?;
+    let base_flat = flatten_identity(store, base_map, memo)?;
+    let ours_flat = flatten_identity(store, ours_map, memo)?;
+    let theirs_flat = flatten_identity(store, theirs_map, memo)?;
     let ours = detect_side(
         store,
         &base_flat,
@@ -267,11 +288,12 @@ pub fn detect_renames(
 fn flatten_identity(
     store: &ObjectStore,
     map: &BTreeMap<Vec<u8>, Entry>,
+    memo: &mut AttrsMemo,
 ) -> Result<BTreeMap<Vec<u8>, FlatEntry>> {
     let mut out = BTreeMap::new();
     for (path, entry) in map {
-        let inode_id = read_inode_id(store, entry)?;
-        let shared = read_shared_id(store, entry)?.is_some();
+        let inode_id = memo.inode_id(store, entry)?;
+        let shared = memo.shared_id(store, entry)?.is_some();
         out.insert(path.clone(), FlatEntry { entry: *entry, inode_id, shared });
     }
     Ok(out)
@@ -661,7 +683,7 @@ fn similarity_permille(base: &[u8], side: &[u8], larger: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attrs::{write_attrs_block, AttrsBlock};
+    use crate::attrs::{read_inode_id, write_attrs_block, AttrsBlock};
 
     fn tmp_store() -> (tempfile::TempDir, ObjectStore) {
         let dir = tempfile::tempdir().expect("tempdir");

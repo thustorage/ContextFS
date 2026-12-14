@@ -995,8 +995,12 @@ impl Repository {
                 .map_err(map_cas)?
             {
                 crate::merge::MergeTreeOutcome::Merged(tree) => {
-                    crate::working_tree::ensure_working_tree_identities(&self.store, &tree)
-                        .map_err(map_cas)?;
+                    crate::working_tree::ensure_working_tree_identities_with_memo(
+                        &self.store,
+                        &tree,
+                        &mut crate::attrs::AttrsMemo::new(),
+                    )
+                    .map_err(map_cas)?;
                     (
                         crate::merge::MergeKind::Merge,
                         Some(
@@ -1076,13 +1080,25 @@ impl Repository {
                 Vec::new(),
             )
         } else {
-            let run = crate::merge::three_way_merge_ctx(&self.store, &base, &ours, &theirs, ctx)
-                .map_err(map_cas)?;
+            let mut memo = crate::attrs::AttrsMemo::new();
+            let run = crate::merge::three_way_merge_ctx_with_memo(
+                &self.store,
+                &base,
+                &ours,
+                &theirs,
+                ctx,
+                &mut memo,
+            )
+            .map_err(map_cas)?;
             report = run.report;
             match run.outcome {
                 crate::merge::MergeTreeOutcome::Merged(tree) => {
-                    crate::working_tree::ensure_working_tree_identities(&self.store, &tree)
-                        .map_err(map_cas)?;
+                    crate::working_tree::ensure_working_tree_identities_with_memo(
+                        &self.store,
+                        &tree,
+                        &mut memo,
+                    )
+                    .map_err(map_cas)?;
                     (
                         crate::merge::MergeKind::Merge,
                         Some(
@@ -3054,6 +3070,84 @@ mod tests {
                 .expect("plan build");
             builder.join().unwrap();
         }
+    }
+
+    /// A merge plan decodes each attrs block once per step. Rename detection
+    /// flattens base, ours and theirs — asking every entry for its inode id
+    /// and then for its hardlink marker — and the identity pass walks the
+    /// merged tree again; with host-directory entries the same block was
+    /// read eight times per path per fan-in step before the plan-scoped
+    /// memo. The recording seam in `object_store` counts the reads.
+    #[test]
+    fn a_fan_in_step_reads_each_attrs_block_once() {
+        use crate::host_workspace::HostWorkspace;
+        use std::collections::HashSet;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let mut repo = Repository::new(store);
+        repo.configure_merge(
+            crate::merge::MergeOptions {
+                rename: crate::rename_detect::RenameOptions {
+                    enabled: true,
+                    ..crate::rename_detect::RenameOptions::default()
+                },
+                ..crate::merge::MergeOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+        let repo = Arc::new(repo);
+
+        let integration = tmp.path().join("integration");
+        let mut target = HostWorkspace::create(repo.clone(), "main", &integration, None).unwrap();
+        for i in 0..300u32 {
+            let dir = integration.join(format!("base/dir-{}", i % 16));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("file-{i}.txt")), format!("base-{i}:")).unwrap();
+        }
+        target.harvest().unwrap();
+        let base = target.commit(&CommitProvenance::default()).unwrap().commit;
+        std::fs::write(integration.join("target.txt"), b"target\n").unwrap();
+        target.harvest().unwrap();
+        target.commit(&CommitProvenance::default()).unwrap();
+
+        let mut sources = Vec::new();
+        for i in 0..2u32 {
+            let branch = format!("src/{i}");
+            let root = tmp.path().join(format!("source-{i}"));
+            let mut source =
+                HostWorkspace::create(repo.clone(), &branch, &root, Some(base)).unwrap();
+            std::fs::write(root.join(format!("source-{i}.txt")), b"x").unwrap();
+            source.harvest().unwrap();
+            source.commit(&CommitProvenance::default()).unwrap();
+            drop(source);
+            sources.push(branch);
+        }
+
+        let request = FanInRequest {
+            operation_id: "attrs-once".to_string(),
+            target_branch: "main".to_string(),
+            sources,
+            conflict_policy: crate::fan_in::FanInConflictPolicy::Stop,
+            provenance: CommitProvenance::default(),
+        };
+        crate::object_store::read_seam::start_recording();
+        let report = repo.fan_in(&request).unwrap();
+        let reads = crate::object_store::read_seam::take_object_reads();
+        assert_eq!(report.status, crate::fan_in::FanInReportStatus::Complete);
+        assert_eq!(report.steps.len(), 2);
+
+        let attrs: Vec<&crate::object_store::read_seam::ObjectRead> =
+            reads.iter().filter(|read| read.tag == "attrs").collect();
+        let distinct: HashSet<Hash> = attrs.iter().map(|read| read.hash).collect();
+        assert!(
+            attrs.len() <= 2 * distinct.len() + 16,
+            "{} attrs reads for {} distinct blocks over two steps",
+            attrs.len(),
+            distinct.len()
+        );
     }
 
     /// A legacy tree ref is normalized by RESETTING the branch (a commit

@@ -4065,7 +4065,23 @@ unsafe impl Send for IdxMapping {}
 unsafe impl Sync for IdxMapping {}
 
 impl IdxMapping {
+    /// Map the first `len` bytes of `f` read-only, refusing a length the
+    /// file does not reach. mmap itself accepts a length past the file's
+    /// end: the mapping resolves and the first access to a page the file
+    /// covers no part of raises SIGBUS — how a table emptied by a colliding
+    /// writer's O_TRUNC (the pid-tagged merge tmp race) or replaced by a
+    /// shorter file reached `PackIdx::probe` as a crash instead of an
+    /// error. With the bound checked here every caller degrades to "no
+    /// table adopted" and replays the tail. One fstat per adoption. The
+    /// check narrows the window rather than closing it: a truncate landing
+    /// between this fstat and the mmap still faults on access.
     fn map(f: &std::fs::File, len: u64) -> Result<IdxMapping> {
+        let file_len = f.metadata()?.len();
+        if len > file_len {
+            return Err(CasError::Corrupt(format!(
+                "idx table mapping of {len} bytes exceeds the file's {file_len} bytes"
+            )));
+        }
         let addr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -6515,6 +6531,134 @@ mod tests {
         assert!(
             open.is_empty(),
             "handle {id} was deregistered with its lock fd still open: {open:?}"
+        );
+    }
+
+    /// An out-of-bounds mapping must be an error, not a SIGBUS: mmap accepts
+    /// a length past the file's end and the first access past the file's
+    /// last page faults (`a_mapping_past_the_file_end_faults_without_the_guard`
+    /// pins that on the raw syscall). Both shapes that produced it are
+    /// refused here — a table shorter than its recorded length, and the
+    /// empty file a colliding writer's O_TRUNC left behind.
+    #[test]
+    fn idx_mapping_refuses_a_len_past_the_file_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATA_IDX_FILE);
+        let body = vec![0x5a; 4096];
+        std::fs::write(&path, &body).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+
+        // One byte past the end is already out of bounds.
+        let error = IdxMapping::map(&f, body.len() as u64 + 1)
+            .err()
+            .expect("a mapping one byte past the file end must be refused");
+        assert!(
+            matches!(error, CasError::Corrupt(_)),
+            "expected a Corrupt error, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&(body.len() + 1).to_string())
+                && message.contains(&body.len().to_string()),
+            "the error must name both lengths: {message}"
+        );
+
+        // A whole page past the end, then the emptied table an O_TRUNC
+        // leaves behind — its recorded length is the empty table's size.
+        assert!(IdxMapping::map(&f, body.len() as u64 + 4096).is_err());
+        let empty = dir.path().join(MEM_IDX_FILE);
+        std::fs::write(&empty, b"").unwrap();
+        let f = std::fs::File::open(&empty).unwrap();
+        let empty_table_len = (PACK_IDX_HASHES_OFF + PACK_IDX_TRAILER_LEN) as u64;
+        assert!(
+            IdxMapping::map(&f, empty_table_len).is_err(),
+            "an emptied table must be refused, not mapped"
+        );
+    }
+
+    /// The guard bounds the mapping without over-rejecting: the file's exact
+    /// length and a prefix of it both map, and the mapped bytes are the
+    /// file's own.
+    #[test]
+    fn idx_mapping_maps_the_exact_length_and_a_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATA_IDX_FILE);
+        let body: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &body).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+
+        let exact = IdxMapping::map(&f, body.len() as u64).expect("the exact length maps");
+        assert_eq!(exact.bytes(), &body[..]);
+        let prefix = IdxMapping::map(&f, body.len() as u64 / 2).expect("a prefix maps");
+        assert_eq!(prefix.bytes(), &body[..body.len() / 2]);
+    }
+
+    /// Why `IdxMapping::map` refuses an out-of-bounds length, demonstrated
+    /// on the raw syscall: a MAP_PRIVATE file mapping that reaches past the
+    /// file's last page resolves at mmap time and faults on first access.
+    /// The child process takes the fault so the suite never does; the parent
+    /// asserts the signal, bounded so a handler that loops fails instead of
+    /// hanging. The marker the child writes after mmap separates "the filter
+    /// ran nothing" from "the fault did not happen".
+    #[test]
+    fn a_mapping_past_the_file_end_faults_without_the_guard() {
+        const CHILD_MARKER: &str = "AGENTVFS_TEST_IDX_SIGBUS_MARKER";
+
+        if let Some(marker) = std::env::var_os(CHILD_MARKER) {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("one-page.idx");
+            std::fs::write(&path, vec![0x5a; page]).unwrap();
+            let f = std::fs::File::open(&path).unwrap();
+            let addr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    2 * page,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(addr, libc::MAP_FAILED, "mmap itself accepts the length");
+            std::fs::write(&marker, b"reached").unwrap();
+            // The first byte of the second page: the file covers no part of
+            // it, so this load faults. Volatile so nothing elides it.
+            let beyond = unsafe { std::ptr::read_volatile((addr as *const u8).add(page)) };
+            // Never reached.
+            std::process::exit(if beyond == 0x5a { 0 } else { 3 });
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_mapping_past_the_file_end_faults_without_the_guard")
+            .arg("--test-threads=1")
+            .env(CHILD_MARKER, &marker)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                None => {
+                    let _ = child.kill();
+                    panic!("the child never finished: an unguarded read past the file end must fault, not loop");
+                }
+            }
+        };
+        assert!(
+            marker.exists(),
+            "the child never reached the fault (did the test filter run it?)"
+        );
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGBUS),
+            "an unguarded mapping past the file end must fault, got {status:?}"
         );
     }
 }

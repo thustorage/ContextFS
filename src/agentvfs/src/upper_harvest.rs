@@ -2057,7 +2057,7 @@ mod tests {
         );
         let work = tempfile::tempdir().expect("work");
         let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
-        let e = &h.upserts[0];
+        let e = h.upserts.first().expect("one upsert");
         assert_eq!(e.path, b"/renamed".to_vec());
         assert_eq!(e.redirect.as_deref(), Some(b"orig".as_slice()));
         assert_eq!(h.upserts.len(), 2); // the dir + its child
@@ -2123,7 +2123,7 @@ mod tests {
         let (_tmp, img) = mkimage(s, &[]);
         let work = tempfile::tempdir().expect("work");
         let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
-        let e = &h.upserts[0];
+        let e = h.upserts.first().expect("one upsert");
         assert_eq!(e.kind, HarvestKind::Symlink);
         assert_eq!(
             e.linkdest.as_deref().map(|v| &v[..]),
@@ -2150,7 +2150,10 @@ mod tests {
         let work = tempfile::tempdir().expect("work");
         let (h, _seed) = parse_upper(&img, "/upper", work.path(), None).expect("parse_upper");
         assert_eq!(h.upserts.len(), 1);
-        assert_eq!(h.upserts[0].path, b"/a.txt".to_vec());
+        assert_eq!(
+            h.upserts.first().expect("one upsert").path,
+            b"/a.txt".to_vec()
+        );
     }
 
     /// A dead directory slot (a stale name pointing at an unallocated

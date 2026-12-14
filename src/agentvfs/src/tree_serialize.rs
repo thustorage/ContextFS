@@ -1020,9 +1020,9 @@ mod tests {
     use crate::working_tree::{Entry, EntryKind, WorkingTree};
 
     fn tmp() -> (tempfile::TempDir, ObjectStore) {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().expect("tempdir");
         let s = ObjectStore::new(d.path());
-        s.init_layout().unwrap();
+        s.init_layout().expect("s.init_layout");
         (d, s)
     }
     fn blob(mode: u32) -> Entry {
@@ -1086,11 +1086,12 @@ mod tests {
             },
         );
         let mut written = Vec::new();
-        let root = serialize_working_tree_v1(&wt, &s, &mut written, None).unwrap();
-        let body = s.read_tree(&root).unwrap();
-        let entries = deserialize_tree_entries(&body).unwrap();
+        let root = serialize_working_tree_v1(&wt, &s, &mut written, None)
+            .expect("serialize_working_tree_v1");
+        let body = s.read_tree(&root).expect("s.read_tree");
+        let entries = deserialize_tree_entries(&body).expect("deserialize_tree_entries");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, b"real");
+        assert_eq!(entries.first().expect("one entry").0, b"real");
     }
 
     #[test]
@@ -1104,9 +1105,10 @@ mod tests {
         wt.set_base(base);
         wt.remove(b"/d/gone"); // in base -> whiteout kept
         let mut written = Vec::new();
-        let root = serialize_working_tree_v1(&wt, &s, &mut written, None).unwrap();
+        let root = serialize_working_tree_v1(&wt, &s, &mut written, None)
+            .expect("serialize_working_tree_v1");
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
+        rebuild_working_tree(&root, &s, &rebuilt).expect("rebuild_working_tree");
         let mut kinds: Vec<(Vec<u8>, EntryKind)> = Vec::new();
         rebuilt.for_each_including_deleted(&mut |p, e| kinds.push((p.to_vec(), e.kind)));
         assert!(kinds
@@ -1136,16 +1138,27 @@ mod tests {
         );
         let mut written = Vec::new();
         let mut leaves = Vec::new();
-        let root = serialize_working_tree_v1(&wt, &s, &mut written, Some(&mut leaves)).unwrap();
+        let root = serialize_working_tree_v1(&wt, &s, &mut written, Some(&mut leaves))
+            .expect("serialize_working_tree_v1");
         assert!(!root.is_zero());
         assert!(leaves.contains(&object_hash(b"blob", b"busybox")));
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
-        assert_eq!(rebuilt.lookup(b"/etc/hostname").unwrap().mode, 0o100644);
-        assert_eq!(rebuilt.lookup(b"/bin/sh").unwrap().kind, EntryKind::Symlink);
+        rebuild_working_tree(&root, &s, &rebuilt).expect("rebuild_working_tree");
+        assert_eq!(
+            rebuilt
+                .lookup(b"/etc/hostname")
+                .expect("rebuilt.lookup")
+                .mode,
+            0o100644
+        );
+        assert_eq!(
+            rebuilt.lookup(b"/bin/sh").expect("rebuilt.lookup").kind,
+            EntryKind::Symlink
+        );
         // re-serialize the rebuilt tree: same root hash (fixpoint)
         let mut written2 = Vec::new();
-        let root2 = serialize_working_tree_v1(&rebuilt, &s, &mut written2, None).unwrap();
+        let root2 = serialize_working_tree_v1(&rebuilt, &s, &mut written2, None)
+            .expect("serialize_working_tree_v1");
         assert_eq!(root, root2);
     }
 
@@ -1155,15 +1168,15 @@ mod tests {
         let wt = WorkingTree::new();
         // missing: no such object at all
         let gone = object_hash(b"tree", b"never-written");
-        let err = rebuild_working_tree(&gone, &s, &wt).unwrap_err();
+        let err = rebuild_working_tree(&gone, &s, &wt).expect_err("rebuild_working_tree");
         assert!(
             err.to_string().starts_with("tree object missing: "),
             "{}",
             err
         );
         // corrupt: object exists, body claims 5 entries but carries no data
-        let bad = s.write_tree(&5u32.to_le_bytes()).unwrap();
-        let err2 = rebuild_working_tree(&bad, &s, &wt).unwrap_err();
+        let bad = s.write_tree(&5u32.to_le_bytes()).expect("s.write_tree");
+        let err2 = rebuild_working_tree(&bad, &s, &wt).expect_err("rebuild_working_tree");
         assert!(
             err2.to_string().starts_with("corrupt tree object: "),
             "{}",
@@ -1183,9 +1196,9 @@ mod tests {
             dir.path().join("objects").join(&hex[..2]),
             b"not a directory",
         )
-        .unwrap();
+        .expect("write");
 
-        let err = rebuild_working_tree(&hash, &s, &wt).unwrap_err();
+        let err = rebuild_working_tree(&hash, &s, &wt).expect_err("rebuild_working_tree");
         assert!(
             err.to_string()
                 .starts_with("failed to inspect tree object: "),
@@ -1210,7 +1223,7 @@ mod tests {
         // unknown kind byte
         let mut badkind = good.clone();
         let idx = 4 + 2 + 1 + 4; // count + name_len + name + mode
-        badkind[idx] = 99;
+        *badkind.get_mut(idx).expect("idx inside the header") = 99;
         assert!(deserialize_tree_entries(&badkind).is_err());
     }
 
@@ -1264,7 +1277,8 @@ mod tests {
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         let mut written = Vec::new();
-        let root = serialize_working_tree_v1(&wt, &s, &mut written, None).unwrap();
+        let root = serialize_working_tree_v1(&wt, &s, &mut written, None)
+            .expect("serialize_working_tree_v1");
         // blake3("tree" || le32(0)) — the C++ empty-root vector
         assert_eq!(
             crate::hash::hash_to_hex(&root),
@@ -1305,7 +1319,7 @@ mod tests {
                 inode_id: None,
             },
         )
-        .unwrap();
+        .expect("write_attrs_block");
         wt.upsert(b"/bin/ping", blob2(Some(ah)));
         // intermediate dirs must exist as Tree entries — serialize only
         // patches hashes for Tree entries present in the tree; an uninserted
@@ -1322,7 +1336,7 @@ mod tests {
                 inode_id: None,
             },
         )
-        .unwrap();
+        .expect("write_attrs_block");
         wt.upsert(
             b"/dev/null",
             Entry {
@@ -1351,7 +1365,7 @@ mod tests {
                             inode_id: None,
                         },
                     )
-                    .unwrap(),
+                    .expect("write_attrs_block"),
                 ),
             },
         );
@@ -1378,29 +1392,39 @@ mod tests {
             },
         );
         let mut written = Vec::new();
-        let root = serialize_working_tree_v2(&wt, &s, &mut written, None).unwrap();
+        let root = serialize_working_tree_v2(&wt, &s, &mut written, None)
+            .expect("serialize_working_tree_v2");
         // magic + version at the head of the root tree object
-        let body = s.read_tree(&root).unwrap();
-        assert_eq!(&body[0..4], b"AVT2");
-        assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 2);
+        let body = s.read_tree(&root).expect("s.read_tree");
+        assert_eq!(body.get(0..4).expect("tree magic"), b"AVT2");
+        let version: [u8; 4] = body
+            .get(4..8)
+            .expect("version field")
+            .try_into()
+            .expect("4-byte version");
+        assert_eq!(u32::from_le_bytes(version), 2);
         // rebuild and compare entry-for-entry
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
-        let ping = rebuilt.lookup(b"/bin/ping").unwrap();
+        rebuild_working_tree(&root, &s, &rebuilt).expect("rebuild_working_tree");
+        let ping = rebuilt.lookup(b"/bin/ping").expect("rebuilt.lookup");
         assert_eq!((ping.uid, ping.gid), (1000, 100));
-        let attrs = crate::attrs::read_attrs_block(&s, &ping.attrs.unwrap()).unwrap();
+        let attrs = crate::attrs::read_attrs_block(&s, &ping.attrs.expect("ping.attrs"))
+            .expect("read_attrs_block");
         assert_eq!(attrs.xattrs.len(), 3);
-        let null = rebuilt.lookup(b"/dev/null").unwrap();
+        let null = rebuilt.lookup(b"/dev/null").expect("rebuilt.lookup");
         assert_eq!(null.kind, EntryKind::Device);
         assert_eq!(
-            crate::attrs::read_attrs_block(&s, &null.attrs.unwrap())
-                .unwrap()
+            crate::attrs::read_attrs_block(&s, &null.attrs.expect("null.attrs"))
+                .expect("read_attrs_block")
                 .device,
             Some((1, 3))
         );
-        assert_eq!(rebuilt.lookup(b"/run/fifo").unwrap().kind, EntryKind::Fifo);
         assert_eq!(
-            rebuilt.lookup(b"/run/sock").unwrap().kind,
+            rebuilt.lookup(b"/run/fifo").expect("rebuilt.lookup").kind,
+            EntryKind::Fifo
+        );
+        assert_eq!(
+            rebuilt.lookup(b"/run/sock").expect("rebuilt.lookup").kind,
             EntryKind::Socket
         );
         // special files carry ZERO_HASH but are NOT skipped (skip rule is Blob/Symlink only)
@@ -1446,7 +1470,7 @@ mod tests {
                 wt.upsert(p, blob2(None));
             }
             let mut w = Vec::new();
-            serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap()
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2")
         };
         assert_eq!(
             mk(&[b"/a", b"/b", b"/c", b"/d"]),
@@ -1476,7 +1500,7 @@ mod tests {
         };
         let root_of = |wt: &WorkingTree| {
             let mut w = Vec::new();
-            serialize_working_tree_v2(wt, &s, &mut w, None).unwrap()
+            serialize_working_tree_v2(wt, &s, &mut w, None).expect("serialize_working_tree_v2")
         };
         let r0 = root_of(&base(0o100644, 0, None));
         assert_eq!(
@@ -1494,7 +1518,7 @@ mod tests {
                 inode_id: None,
             },
         )
-        .unwrap();
+        .expect("write_attrs_block");
         assert_ne!(
             r0,
             root_of(&base(0o100644, 0, Some(ah))),
@@ -1521,7 +1545,7 @@ mod tests {
         // v1 bodies still read (migration: read both, write v2)
         let kids = vec![(b"a".to_vec(), blob(0o100644))];
         let v1_body = serialize_tree_v1(&kids);
-        let entries = deserialize_tree_entries(&v1_body).unwrap();
+        let entries = deserialize_tree_entries(&v1_body).expect("deserialize_tree_entries");
         assert_eq!(entries.len(), 1);
         // a v2 body dispatches to the v2 reader
         let (_d, s) = tmp();
@@ -1529,9 +1553,15 @@ mod tests {
         wt.set_base(Default::default());
         wt.upsert(b"/f", blob2(None));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
-        let body = s.read_tree(&root).unwrap();
-        assert_eq!(deserialize_tree_entries(&body).unwrap().len(), 1);
+        let root =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
+        let body = s.read_tree(&root).expect("s.read_tree");
+        assert_eq!(
+            deserialize_tree_entries(&body)
+                .expect("deserialize_tree_entries")
+                .len(),
+            1
+        );
     }
 
     /// p111: the incremental commit's root-hash oracle. Random mutation
@@ -1563,7 +1593,10 @@ mod tests {
         let mut dirs: Vec<Vec<u8>> = vec![b"/".to_vec()];
         let mut files: Vec<Vec<u8>> = Vec::new();
         for i in 0..40u64 {
-            let parent = &dirs[(i as usize) % dirs.len()].clone();
+            let parent = dirs
+                .get((i as usize) % dirs.len())
+                .expect("modulo keeps it in bounds")
+                .clone();
             let d = if parent == b"/" {
                 format!("/d{i}").into_bytes()
             } else {
@@ -1578,17 +1611,21 @@ mod tests {
             dirs.push(d);
         }
         for i in 0..300u64 {
-            let d = &dirs[(i as usize) % dirs.len()];
+            let d = dirs
+                .get((i as usize) % dirs.len())
+                .expect("modulo keeps it in bounds");
             let f = [d.as_slice(), b"/f".as_slice(), i.to_string().as_bytes()].concat();
             wt.upsert(&f, file_entry(i));
             files.push(f);
         }
         let mut w = Vec::new();
-        let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let root0 =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
 
         // Reuse engagement check: a no-op commit writes NOTHING.
         let mut wnoop = Vec::new();
-        let root_noop = serialize_working_tree_v2(&wt, &s, &mut wnoop, None).unwrap();
+        let root_noop = serialize_working_tree_v2(&wt, &s, &mut wnoop, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root_noop, root0, "no-op commit keeps the root");
         assert_eq!(
             wnoop.len(),
@@ -1599,7 +1636,11 @@ mod tests {
         for round in 0..200u64 {
             let n = 20 + next() % 30;
             for _ in 0..n {
-                let pick = |v: &Vec<Vec<u8>>, r: u64| v[(r as usize) % v.len()].clone();
+                let pick = |v: &Vec<Vec<u8>>, r: u64| {
+                    v.get((r as usize) % v.len())
+                        .expect("modulo keeps it in bounds")
+                        .clone()
+                };
                 match next() % 7 {
                     0 => {
                         // create a file in a random dir
@@ -1685,10 +1726,12 @@ mod tests {
                 }
             }
             let mut w1 = Vec::new();
-            let inc = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+            let inc = serialize_working_tree_v2(&wt, &s, &mut w1, None)
+                .expect("serialize_working_tree_v2");
             let oracle = wt.clone_without_reuse();
             let mut w2 = Vec::new();
-            let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+            let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None)
+                .expect("serialize_working_tree_v2");
             assert_eq!(
                 inc, full,
                 "round {round}: incremental root diverged from full walk"
@@ -1726,7 +1769,8 @@ mod tests {
         }
         let mut w = Vec::new();
         let t0 = std::time::Instant::now();
-        let r0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let r0 =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
         println!(
             "initial serialize ({} dirs + {} files): {:.1} ms ({} trees)",
             ndirs,
@@ -1743,7 +1787,8 @@ mod tests {
         }
         let mut w1 = Vec::new();
         let t1 = std::time::Instant::now();
-        let r1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let r1 =
+            serialize_working_tree_v2(&wt, &s, &mut w1, None).expect("serialize_working_tree_v2");
         println!(
             "incremental (1% dirty): {:.1} ms ({} trees written)",
             t1.elapsed().as_secs_f64() * 1e3,
@@ -1758,7 +1803,8 @@ mod tests {
             }
             let mut wr = Vec::new();
             let tr = std::time::Instant::now();
-            last = serialize_working_tree_v2(&wt, &s, &mut wr, None).unwrap();
+            last = serialize_working_tree_v2(&wt, &s, &mut wr, None)
+                .expect("serialize_working_tree_v2");
             println!(
                 "incremental warm {}: {:.1} ms ({} trees written)",
                 round + 1,
@@ -1769,7 +1815,8 @@ mod tests {
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
         let t2 = std::time::Instant::now();
-        let r1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        let r1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         println!(
             "full-walk control: {:.1} ms ({} trees written)",
             t2.elapsed().as_secs_f64() * 1e3,
@@ -1794,7 +1841,8 @@ mod tests {
         wt.upsert(b"/a/sub", tree_e());
         wt.upsert(b"/a/sub/g", blob(0o100644));
         let mut w = Vec::new();
-        let _root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let _root0 =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
         assert_eq!(w.len(), 3); // /a/sub, /a, /
         assert_eq!(
             wt.reuse_cache_keys(),
@@ -1805,10 +1853,12 @@ mod tests {
         // content was erased, not tombstoned) and must leave the cache.
         wt.rename_dir(b"/a", b"/b");
         let mut w1 = Vec::new();
-        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let root1 =
+            serialize_working_tree_v2(&wt, &s, &mut w1, None).expect("serialize_working_tree_v2");
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
-        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(
             root1, root1f,
             "rename: incremental root diverged from full walk"
@@ -1828,10 +1878,12 @@ mod tests {
         wt.remove(b"/b/sub");
         wt.remove(b"/b/sub/g");
         let mut w3 = Vec::new();
-        let root2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let root2 =
+            serialize_working_tree_v2(&wt, &s, &mut w3, None).expect("serialize_working_tree_v2");
         let oracle2 = wt.clone_without_reuse();
         let mut w4 = Vec::new();
-        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(
             root2, root2f,
             "empty tree: incremental root diverged from full walk"
@@ -1857,23 +1909,27 @@ mod tests {
         let wt = WorkingTree::new();
         wt.set_base(base);
         let mut w = Vec::new();
-        let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let root0 =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
 
         // Tombstone the dir entry only; /a/f stays in the tree.
         wt.remove(b"/a");
         let mut w1 = Vec::new();
-        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let root1 =
+            serialize_working_tree_v2(&wt, &s, &mut w1, None).expect("serialize_working_tree_v2");
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
-        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root1, root1f, "tombstoned dir with live child: parity");
         // The root body carries the /a tombstone; the /a bucket (with /a/f)
         // serialized as an orphan on both paths.
-        let body = s.read_tree(&root1).unwrap();
-        let entries = deserialize_tree_entries(&body).unwrap();
+        let body = s.read_tree(&root1).expect("s.read_tree");
+        let entries = deserialize_tree_entries(&body).expect("deserialize_tree_entries");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, b"a");
-        assert_eq!(entries[0].1.kind, EntryKind::Deleted);
+        let entry = entries.first().expect("one entry");
+        assert_eq!(entry.0, b"a");
+        assert_eq!(entry.1.kind, EntryKind::Deleted);
         assert!(
             wt.reuse_cache_keys().contains(&b"/a".to_vec()),
             "the /a cache entry has live content below it and must survive"
@@ -1884,10 +1940,12 @@ mod tests {
         // matching the full walk and restoring the original root.
         wt.upsert(b"/a", tree_e());
         let mut w3 = Vec::new();
-        let root2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let root2 =
+            serialize_working_tree_v2(&wt, &s, &mut w3, None).expect("serialize_working_tree_v2");
         let oracle2 = wt.clone_without_reuse();
         let mut w4 = Vec::new();
-        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root2, root2f, "re-created dir: parity");
         assert_eq!(root2, root0, "re-create restores the original root");
     }
@@ -1906,7 +1964,8 @@ mod tests {
         wt.upsert(b"/x/y/z", blob(0o100644));
         wt.upsert(b"/top", blob(0o100644));
         let mut w = Vec::new();
-        let root0 = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let root0 =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
         // First commit = full walk (no cache yet): /x/y/z buckets under
         // /x/y, /top under /; /x itself is no entry's parent, so no /x key.
         assert_eq!(wt.reuse_cache_keys(), vec![b"/".to_vec(), b"/x/y".to_vec()]);
@@ -1916,10 +1975,12 @@ mod tests {
         // while the orphan chain's cache entries survive.
         wt.remove(b"/top");
         let mut w1 = Vec::new();
-        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let root1 =
+            serialize_working_tree_v2(&wt, &s, &mut w1, None).expect("serialize_working_tree_v2");
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
-        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        let root1f = serialize_working_tree_v2(&oracle, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root1, root1f, "empty root over orphan chain: parity");
         assert_ne!(
             root0, root1,
@@ -1936,10 +1997,12 @@ mod tests {
         // empty root on both paths (still nothing at the top level).
         wt.upsert(b"/x/y/z2", blob(0o100644));
         let mut w3 = Vec::new();
-        let root2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let root2 =
+            serialize_working_tree_v2(&wt, &s, &mut w3, None).expect("serialize_working_tree_v2");
         let oracle2 = wt.clone_without_reuse();
         let mut w4 = Vec::new();
-        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        let root2f = serialize_working_tree_v2(&oracle2, &s, &mut w4, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root2, root2f, "orphan-chain re-serialize: parity");
         assert_eq!(root1, root2, "the root remains the explicit empty root");
         assert_eq!(
@@ -1964,7 +2027,7 @@ mod tests {
                 inode_id: None,
             },
         )
-        .unwrap();
+        .expect("write_attrs_block");
         let mut base: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
         base.insert(b"/d".to_vec(), tree_e());
         base.insert(b"/d/gone".to_vec(), blob(0o100644));
@@ -1977,7 +2040,8 @@ mod tests {
         wt.upsert(b"/top", blob(0o100644));
 
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
         let full_cache = wt.reuse_cache_map().expect("full walk installs the cache");
         assert_eq!(
             full_cache.keys().map(Vec::as_slice).collect::<Vec<_>>(),
@@ -1990,7 +2054,7 @@ mod tests {
         );
 
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
+        rebuild_working_tree(&root, &s, &rebuilt).expect("rebuild_working_tree");
         assert_eq!(
             rebuilt.reuse_cache_map(),
             Some(full_cache),
@@ -1999,7 +2063,8 @@ mod tests {
 
         // and the reborn cache carries the no-op commit: same root, 0 writes
         let mut w2 = Vec::new();
-        let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None).unwrap();
+        let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root2, root);
         assert!(
             w2.is_empty(),
@@ -2018,21 +2083,26 @@ mod tests {
         let wt = WorkingTree::new();
         wt.set_base(Default::default());
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&wt, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&wt, &s, &mut w, None).expect("serialize_working_tree_v2");
         assert!(
-            wt.reuse_cache_map().unwrap().is_empty(),
+            wt.reuse_cache_map().expect("wt.reuse_cache_map").is_empty(),
             "the full walk's empty-tree edge records no dirs"
         );
 
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &rebuilt).unwrap();
+        rebuild_working_tree(&root, &s, &rebuilt).expect("rebuild_working_tree");
         assert_eq!(
-            rebuilt.reuse_cache_map().unwrap().get(b"/".as_slice()),
+            rebuilt
+                .reuse_cache_map()
+                .expect("rebuilt.reuse_cache_map")
+                .get(b"/".as_slice()),
             Some(&root),
             "the reborn cache carries / -> root for the empty tree"
         );
         let mut w2 = Vec::new();
-        let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None).unwrap();
+        let root2 = serialize_working_tree_v2(&rebuilt, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(root2, root);
         assert!(w2.is_empty());
     }
@@ -2054,10 +2124,11 @@ mod tests {
         src.upsert(b"/a/sub/g", blob(0o100644));
         src.upsert(b"/top", blob2(None));
         let mut w0 = Vec::new();
-        let root0 = serialize_working_tree_v2(&src, &s, &mut w0, None).unwrap();
+        let root0 =
+            serialize_working_tree_v2(&src, &s, &mut w0, None).expect("serialize_working_tree_v2");
 
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root0, &s, &wt).unwrap();
+        rebuild_working_tree(&root0, &s, &wt).expect("rebuild_working_tree");
 
         // The swap tail's re-planted "/" entry rides the delta on the new
         // base; then the small change.
@@ -2072,10 +2143,12 @@ mod tests {
         wt.upsert(b"/a/sub/new", blob(0o100644));
         wt.upsert(b"/top2", blob(0o100644));
         let mut w1 = Vec::new();
-        let inc = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let inc =
+            serialize_working_tree_v2(&wt, &s, &mut w1, None).expect("serialize_working_tree_v2");
         let oracle = wt.clone_without_reuse();
         let mut w2 = Vec::new();
-        let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None).unwrap();
+        let full = serialize_working_tree_v2(&oracle, &s, &mut w2, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(inc, full, "reborn-cache commit diverged from the full walk");
 
         // Rename a subtree away: the moved dir re-encodes at its new prefix
@@ -2083,10 +2156,12 @@ mod tests {
         // paths (its entries are base content — removals keep whiteouts).
         wt.rename_dir(b"/a/sub", b"/moved");
         let mut w3 = Vec::new();
-        let inc2 = serialize_working_tree_v2(&wt, &s, &mut w3, None).unwrap();
+        let inc2 =
+            serialize_working_tree_v2(&wt, &s, &mut w3, None).expect("serialize_working_tree_v2");
         let oracle2 = wt.clone_without_reuse();
         let mut w4 = Vec::new();
-        let full2 = serialize_working_tree_v2(&oracle2, &s, &mut w4, None).unwrap();
+        let full2 = serialize_working_tree_v2(&oracle2, &s, &mut w4, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(inc2, full2, "rename over the rebuilt base diverged");
         let keys = wt.reuse_cache_keys();
         assert!(keys.contains(&b"/moved".to_vec()));
@@ -2101,15 +2176,18 @@ mod tests {
         wt.upsert(b"/fresh", tree_e());
         wt.upsert(b"/fresh/g", blob(0o100644));
         let mut w5 = Vec::new();
-        let _root_fresh = serialize_working_tree_v2(&wt, &s, &mut w5, None).unwrap();
+        let _root_fresh =
+            serialize_working_tree_v2(&wt, &s, &mut w5, None).expect("serialize_working_tree_v2");
         assert!(wt.reuse_cache_keys().contains(&b"/fresh".to_vec()));
         wt.remove(b"/fresh/g");
         wt.remove(b"/fresh"); // delta-only -> erased, no tombstone
         let mut w6 = Vec::new();
-        let inc4 = serialize_working_tree_v2(&wt, &s, &mut w6, None).unwrap();
+        let inc4 =
+            serialize_working_tree_v2(&wt, &s, &mut w6, None).expect("serialize_working_tree_v2");
         let oracle4 = wt.clone_without_reuse();
         let mut w7 = Vec::new();
-        let full4 = serialize_working_tree_v2(&oracle4, &s, &mut w7, None).unwrap();
+        let full4 = serialize_working_tree_v2(&oracle4, &s, &mut w7, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(inc4, full4, "post-prune commit diverged");
         assert!(
             !wt.reuse_cache_keys().contains(&b"/fresh".to_vec()),
@@ -2125,7 +2203,7 @@ mod tests {
     fn rebuild_of_v1_bodies_installs_no_reuse() {
         let (_d, s) = tmp();
         let child_body = serialize_tree_v1(&[(b"f".to_vec(), blob(0o100644))]);
-        let child = s.write_tree(&child_body).unwrap();
+        let child = s.write_tree(&child_body).expect("s.write_tree");
         let kid = Entry {
             hash: child,
             ..tree_e()
@@ -2133,9 +2211,9 @@ mod tests {
 
         let v1_root = s
             .write_tree(&serialize_tree_v1(&[(b"d".to_vec(), kid)]))
-            .unwrap();
+            .expect("write_tree");
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&v1_root, &s, &rebuilt).unwrap();
+        rebuild_working_tree(&v1_root, &s, &rebuilt).expect("rebuild_working_tree");
         assert!(
             rebuilt.lookup(b"/d/f").is_some(),
             "entries rebuild read-only fine"
@@ -2147,7 +2225,8 @@ mod tests {
         // The next commit is the full rewrite to v2 (both dirs), and it
         // mints the cache for the commits after it.
         let mut w = Vec::new();
-        let v2_root = serialize_working_tree_v2(&rebuilt, &s, &mut w, None).unwrap();
+        let v2_root = serialize_working_tree_v2(&rebuilt, &s, &mut w, None)
+            .expect("serialize_working_tree_v2");
         assert_eq!(w.len(), 2, "/ and /d rewritten in v2");
         assert_ne!(v2_root, v1_root, "v2 encoding differs from the v1 body");
         assert_eq!(rebuilt.reuse_cache_map().map(|m| m.len()), Some(2));
@@ -2155,9 +2234,9 @@ mod tests {
         // Mixed: a v2 root over a v1 child voids the cache the same way.
         let mixed_root = s
             .write_tree(&serialize_tree_v2(&[(b"d".to_vec(), kid)]))
-            .unwrap();
+            .expect("write_tree");
         let rebuilt2 = WorkingTree::new();
-        rebuild_working_tree(&mixed_root, &s, &rebuilt2).unwrap();
+        rebuild_working_tree(&mixed_root, &s, &rebuilt2).expect("rebuild_working_tree");
         assert!(rebuilt2.reuse_cache_map().is_none());
     }
 
@@ -2175,10 +2254,11 @@ mod tests {
         src.upsert(b"/a", tree_e());
         src.upsert(b"/a/f", blob(0o100644));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
 
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &wt).unwrap();
+        rebuild_working_tree(&root, &s, &wt).expect("rebuild_working_tree");
         let (snap_root, base, delta) = wt.merkle_snapshot().expect("rebuild sets the root");
         assert_eq!(snap_root, root);
         assert_eq!(base.len(), 2); // /a, /a/f
@@ -2187,7 +2267,7 @@ mod tests {
         wt.upsert(b"/a/g", blob(0o100644));
         wt.remove(b"/a/f");
         use std::sync::Arc;
-        let (root2, base2, delta2) = wt.merkle_snapshot().unwrap();
+        let (root2, base2, delta2) = wt.merkle_snapshot().expect("wt.merkle_snapshot");
         assert_eq!(root2, root, "mutations never move the root identity");
         assert!(Arc::ptr_eq(&base, &base2), "the base Arc is stable");
         assert_eq!(
@@ -2196,11 +2276,11 @@ mod tests {
             "the upsert and the tombstone ride the delta"
         );
         assert_eq!(
-            delta2.get(b"/a/g".as_slice()).unwrap().kind,
+            delta2.get(b"/a/g".as_slice()).expect("delta2.get").kind,
             EntryKind::Blob
         );
         assert_eq!(
-            delta2.get(b"/a/f".as_slice()).unwrap().kind,
+            delta2.get(b"/a/f".as_slice()).expect("delta2.get").kind,
             EntryKind::Deleted
         );
     }
@@ -2213,12 +2293,13 @@ mod tests {
         src.set_base(Default::default());
         src.upsert(b"/f", blob(0o100644));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
 
         let wt = WorkingTree::new();
-        rebuild_working_tree_locked(&root, &s, &wt).unwrap();
+        rebuild_working_tree_locked(&root, &s, &wt).expect("rebuild_working_tree_locked");
         assert_eq!(wt.base_root_for_test(), Some(root));
-        let (snap_root, base, delta) = wt.merkle_snapshot().unwrap();
+        let (snap_root, base, delta) = wt.merkle_snapshot().expect("wt.merkle_snapshot");
         assert_eq!(snap_root, root);
         assert_eq!(base.len(), 1);
         assert!(delta.is_empty());
@@ -2234,16 +2315,17 @@ mod tests {
         src.set_base(Default::default());
         src.upsert(b"/f", blob(0o100644));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &wt).unwrap();
+        rebuild_working_tree(&root, &s, &wt).expect("rebuild_working_tree");
         assert!(wt.merkle_snapshot().is_some());
 
         wt.set_base(BTreeMap::new());
         assert_eq!(wt.base_root_for_test(), None);
         assert_eq!(wt.merkle_snapshot(), None, "set_base is rootless");
 
-        rebuild_working_tree(&root, &s, &wt).unwrap();
+        rebuild_working_tree(&root, &s, &wt).expect("rebuild_working_tree");
         assert_eq!(wt.base_root_for_test(), Some(root));
         wt.fold_into_base();
         assert_eq!(wt.base_root_for_test(), None);
@@ -2260,15 +2342,16 @@ mod tests {
         src.set_base(Default::default());
         src.upsert(b"/f", blob(0o100644));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &wt).unwrap();
+        rebuild_working_tree(&root, &s, &wt).expect("rebuild_working_tree");
 
         let c = wt.clone();
         assert_eq!(c.base_root_for_test(), Some(root));
         c.upsert(b"/g", blob(0o100644));
-        let (_, _, wt_delta) = wt.merkle_snapshot().unwrap();
-        let (c_root, c_base, c_delta) = c.merkle_snapshot().unwrap();
+        let (_, _, wt_delta) = wt.merkle_snapshot().expect("wt.merkle_snapshot");
+        let (c_root, c_base, c_delta) = c.merkle_snapshot().expect("c.merkle_snapshot");
         assert_eq!(c_root, root);
         assert_eq!(wt_delta.len(), 0, "the clone's delta stays private");
         assert_eq!(c_delta.len(), 1);
@@ -2285,9 +2368,10 @@ mod tests {
         src.set_base(Default::default());
         src.upsert(b"/f", blob(0o100644));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &wt).unwrap();
+        rebuild_working_tree(&root, &s, &wt).expect("rebuild_working_tree");
 
         wt.begin_source_walk();
         assert_eq!(
@@ -2310,14 +2394,14 @@ mod tests {
         let (_d, s) = tmp();
         let v1_root = s
             .write_tree(&serialize_tree_v1(&[(b"f".to_vec(), blob(0o100644))]))
-            .unwrap();
+            .expect("write_tree");
         let rebuilt = WorkingTree::new();
-        rebuild_working_tree(&v1_root, &s, &rebuilt).unwrap();
+        rebuild_working_tree(&v1_root, &s, &rebuilt).expect("rebuild_working_tree");
         assert!(
             rebuilt.reuse_cache_map().is_none(),
             "v1 keeps the cache off"
         );
-        let (snap_root, base, delta) = rebuilt.merkle_snapshot().unwrap();
+        let (snap_root, base, delta) = rebuilt.merkle_snapshot().expect("rebuilt.merkle_snapshot");
         assert_eq!(snap_root, v1_root);
         assert_eq!(base.len(), 1);
         assert!(delta.is_empty());
@@ -2332,13 +2416,14 @@ mod tests {
         src.set_base(Default::default());
         src.upsert(b"/f", blob(0o100644));
         let mut w = Vec::new();
-        let root = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root, &s, &wt).unwrap();
+        rebuild_working_tree(&root, &s, &wt).expect("rebuild_working_tree");
 
         let gone = object_hash(b"tree", b"never-written");
         rebuild_working_tree(&gone, &s, &wt).expect_err("missing root fails");
-        let (snap_root, base, delta) = wt.merkle_snapshot().unwrap();
+        let (snap_root, base, delta) = wt.merkle_snapshot().expect("wt.merkle_snapshot");
         assert_eq!(snap_root, root, "the failed rebuild changed nothing");
         assert_eq!(base.len(), 1);
         assert!(delta.is_empty());
@@ -2354,9 +2439,10 @@ mod tests {
         src.set_base(Default::default());
         src.upsert(b"/f", blob(0o100644));
         let mut w = Vec::new();
-        let root0 = serialize_working_tree_v2(&src, &s, &mut w, None).unwrap();
+        let root0 =
+            serialize_working_tree_v2(&src, &s, &mut w, None).expect("serialize_working_tree_v2");
         let wt = WorkingTree::new();
-        rebuild_working_tree(&root0, &s, &wt).unwrap();
+        rebuild_working_tree(&root0, &s, &wt).expect("rebuild_working_tree");
 
         wt.upsert(
             b"/f",
@@ -2366,11 +2452,13 @@ mod tests {
             },
         );
         let mut w1 = Vec::new();
-        let root1 = serialize_working_tree_v2(&wt, &s, &mut w1, None).unwrap();
+        let root1 =
+            serialize_working_tree_v2(&wt, &s, &mut w1, None).expect("serialize_working_tree_v2");
         assert_ne!(root1, root0);
         // No-op commit on top: still zero writes, root unchanged.
         let mut w2 = Vec::new();
-        let root2 = serialize_working_tree_v2(&wt, &s, &mut w2, None).unwrap();
+        let root2 =
+            serialize_working_tree_v2(&wt, &s, &mut w2, None).expect("serialize_working_tree_v2");
         assert_eq!(root2, root1);
         assert!(w2.is_empty());
 
@@ -2379,7 +2467,7 @@ mod tests {
             Some(root0),
             "commits do not rebase"
         );
-        let (snap_root, _, delta) = wt.merkle_snapshot().unwrap();
+        let (snap_root, _, delta) = wt.merkle_snapshot().expect("wt.merkle_snapshot");
         assert_eq!(snap_root, root0);
         assert_eq!(
             delta.len(),

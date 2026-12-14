@@ -193,6 +193,13 @@ jobs:
           NYDUS_IMAGE: ${{ github.workspace }}/thirdparty/nydus/target/debug/nydus-image
       - name: clippy
         run: cargo clippy --workspace --locked -- -D warnings
+      # All targets: modules that declare `#![deny(clippy::unwrap_used,
+      # clippy::panic, clippy::indexing_slicing)]` apply it to their own
+      # `#[cfg(test)]` code, which the default-target pass above never
+      # compiles. No `-D warnings` here: this step fails on deny-level
+      # findings in tests, examples and benches, not on style warnings.
+      - name: clippy (all targets)
+        run: cargo clippy --workspace --locked --all-targets
       - name: Collaboration release gate
         run: bash scripts/gate30-repository-semantics.sh
         env:

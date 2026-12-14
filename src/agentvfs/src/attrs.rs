@@ -428,9 +428,9 @@ mod tests {
             device: Some((1, 3)), // /dev/null
             inode_id: None,
         };
-        let body = encode_attrs_block(&b).unwrap();
-        assert_eq!(&body[0..4], b"AVAT");
-        let back = decode_attrs_block(&body).unwrap();
+        let body = encode_attrs_block(&b).expect("encode_attrs_block");
+        assert_eq!(body.get(0..4).expect("attrs magic"), b"AVAT");
+        let back = decode_attrs_block(&body).expect("decode_attrs_block");
         // xattrs come back sorted by name regardless of input order
         let names: Vec<&[u8]> = back.xattrs.iter().map(|(n, _)| n.as_slice()).collect();
         assert_eq!(names, vec![b"security.capability".as_slice(), b"user.alpha".as_slice(), b"user.zeta".as_slice()]);
@@ -441,18 +441,32 @@ mod tests {
     #[test]
     fn inode_id_roundtrip_and_legacy_link_group_alias() {
         let id = crate::hash::object_hash(b"inode", b"id");
-        let b = AttrsBlock { xattrs: vec![], device: None, inode_id: Some(id) };
-        let body = encode_attrs_block(&b).unwrap();
+        let b = AttrsBlock {
+            xattrs: vec![],
+            device: None,
+            inode_id: Some(id),
+        };
+        let body = encode_attrs_block(&b).expect("encode_attrs_block");
         // the encoder emits tag 4, never the legacy tag 3
-        assert_eq!(body[8], 4);
-        assert_eq!(decode_attrs_block(&body).unwrap().inode_id, Some(id));
+        assert_eq!(*body.get(8).expect("tag byte"), 4);
+        assert_eq!(
+            decode_attrs_block(&body)
+                .expect("decode_attrs_block")
+                .inode_id,
+            Some(id)
+        );
         // a hand-crafted legacy tag-3 record decodes into inode_id
         let mut legacy = b"AVAT".to_vec();
         legacy.extend_from_slice(&1u32.to_le_bytes());
         legacy.push(3);
         legacy.extend_from_slice(&32u32.to_le_bytes());
         legacy.extend_from_slice(&id.0);
-        assert_eq!(decode_attrs_block(&legacy).unwrap().inode_id, Some(id));
+        assert_eq!(
+            decode_attrs_block(&legacy)
+                .expect("decode_attrs_block")
+                .inode_id,
+            Some(id)
+        );
         // tag 4 wins when both are present
         let mut both = b"AVAT".to_vec();
         both.extend_from_slice(&2u32.to_le_bytes());
@@ -462,7 +476,12 @@ mod tests {
         both.push(4);
         both.extend_from_slice(&32u32.to_le_bytes());
         both.extend_from_slice(&id.0);
-        assert_eq!(decode_attrs_block(&both).unwrap().inode_id, Some(id));
+        assert_eq!(
+            decode_attrs_block(&both)
+                .expect("decode_attrs_block")
+                .inode_id,
+            Some(id)
+        );
     }
 
     #[test]
@@ -512,17 +531,30 @@ mod tests {
             device: None,
             inode_id: Some(crate::hash::object_hash(b"inode", b"id")),
         };
-        assert_eq!(encode_attrs_block(&mk()).unwrap(), encode_attrs_block(&mk()).unwrap());
+        assert_eq!(
+            encode_attrs_block(&mk()).expect("encode_attrs_block"),
+            encode_attrs_block(&mk()).expect("encode_attrs_block")
+        );
     }
 
     #[test]
     fn attrs_block_rejects_garbage() {
         assert!(decode_attrs_block(b"").is_err());
         assert!(decode_attrs_block(b"AVAT\xff\xff\xff\xff").is_err());
-        let mut b = encode_attrs_block(&AttrsBlock { xattrs: vec![], device: None, inode_id: None }).unwrap();
-        b[0] = b'X'; // wrong magic
+        let mut b = encode_attrs_block(&AttrsBlock {
+            xattrs: vec![],
+            device: None,
+            inode_id: None,
+        })
+        .expect("encode_attrs_block");
+        *b.first_mut().expect("non-empty block") = b'X'; // wrong magic
         assert!(decode_attrs_block(&b).is_err());
-        let mut t = encode_attrs_block(&AttrsBlock { xattrs: vec![(b"k".to_vec(), b"v".to_vec())], device: None, inode_id: None }).unwrap();
+        let mut t = encode_attrs_block(&AttrsBlock {
+            xattrs: vec![(b"k".to_vec(), b"v".to_vec())],
+            device: None,
+            inode_id: None,
+        })
+        .expect("encode_attrs_block");
         t.truncate(t.len() - 1);
         assert!(decode_attrs_block(&t).is_err());
         // unknown tags still reject loudly (the pre-v3 daemon failure mode)
@@ -536,8 +568,13 @@ mod tests {
     #[test]
     fn xattr_value_at_64kib_boundary() {
         let big = vec![0xABu8; 65536];
-        let b = AttrsBlock { xattrs: vec![(b"user.big".to_vec(), big.clone())], device: None, inode_id: None };
-        let back = decode_attrs_block(&encode_attrs_block(&b).unwrap()).unwrap();
-        assert_eq!(back.xattrs[0].1, big);
+        let b = AttrsBlock {
+            xattrs: vec![(b"user.big".to_vec(), big.clone())],
+            device: None,
+            inode_id: None,
+        };
+        let back = decode_attrs_block(&encode_attrs_block(&b).expect("encode_attrs_block"))
+            .expect("decode_attrs_block");
+        assert_eq!(back.xattrs.first().expect("one xattr").1, big);
     }
 }

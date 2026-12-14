@@ -1650,9 +1650,9 @@ mod tests {
 
     #[test]
     fn prepare_capture_root_creates_layout() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("agentvfs-test");
-        prepare_capture_root(&root, 512).unwrap();
+        prepare_capture_root(&root, 512).expect("prepare_capture_root");
         assert!(root.join("uppers").is_dir());
         assert!(root.join(".harvest-work").is_dir());
     }
@@ -1662,9 +1662,9 @@ mod tests {
         // a root under a regular FILE can never be created — the guard's
         // Err is what flips the daemon to the on-device fallback (never
         // a mount failure).
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().expect("tempdir");
         let f = tmp.path().join("a-file");
-        std::fs::write(&f, b"x").unwrap();
+        std::fs::write(&f, b"x").expect("write");
         assert!(prepare_capture_root(&f.join("sub"), 512).is_err());
     }
 }

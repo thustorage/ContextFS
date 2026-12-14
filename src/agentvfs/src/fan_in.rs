@@ -13,6 +13,15 @@
 //! `fplan` object holding the whole report, and the first write after such a
 //! pointer is found migrates the operation to the journal in one atomic
 //! pointer swap.
+//!
+//! The pointer swap is an atomic rename, not a compare-and-swap, so one
+//! operation's read → append → repoint sequence is serialized by a
+//! per-operation flock (`PointerLock`). Two writers that interleaved would
+//! otherwise both build on the same head and the second rename would orphan
+//! the first writer's record behind a stale `prev` — a lost update that
+//! reads as a valid, shorter chain. The lock holds across threads, second
+//! handles and processes, so independent Repository instances on one store
+//! are covered too.
 
 use std::path::{Path, PathBuf};
 
@@ -396,13 +405,49 @@ fn write_pointer(root: &Path, key: &Hash, magic: &[u8; 8], target_hash: &Hash) -
     let mut bytes = magic.to_vec();
     bytes.extend_from_slice(&target_hash.0);
     std::fs::write(&tmp, bytes)?;
+    #[cfg(test)]
+    crate::sync_seam::note(crate::sync_seam::SyncKind::PointerFile);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&tmp)?
         .sync_all()?;
     std::fs::rename(&tmp, &target)?;
+    #[cfg(test)]
+    crate::sync_seam::note(crate::sync_seam::SyncKind::PointerDir);
     std::fs::File::open(&fanins)?.sync_all()?;
     Ok(())
+}
+
+/// The per-operation pointer lock file: `fanins/.<key>.lock`. Its name is
+/// not 64 hex, so the report listing ignores it; it carries no state and is
+/// never removed.
+fn pointer_lock_path(root: &Path, key: &Hash) -> PathBuf {
+    root.join(FAN_INS_DIR)
+        .join(format!(".{}.lock", hash_to_hex(key)))
+}
+
+/// Serializes one operation's read → append → repoint sequence. The flock
+/// is held for the whole `write_fan_in_report_from` (and by
+/// `delete_fan_in_report`), which is what makes the blind pointer rename
+/// safe: no sibling can advance the pointer between this writer's read and
+/// its rename. Released when the guard drops — including on a crash, since
+/// the kernel closes the fd.
+struct PointerLock {
+    _file: std::fs::File,
+}
+
+impl PointerLock {
+    fn take(root: &Path, key: &Hash) -> Result<PointerLock> {
+        std::fs::create_dir_all(root.join(FAN_INS_DIR))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(pointer_lock_path(root, key))?;
+        file.lock().map_err(CasError::Io)?;
+        Ok(PointerLock { _file: file })
+    }
 }
 
 /// Fail closed: the report's operation id must hash back to the key the
@@ -438,6 +483,7 @@ impl ObjectStore {
         durable: Option<&StoredFanInReport>,
     ) -> Result<StoredFanInReport> {
         let key = fan_in_operation_key(&report.operation_id)?;
+        let _writer = PointerLock::take(self.root(), &key)?;
         let current = match read_pointer(self.root(), &key) {
             Ok(pointer) => Some(pointer),
             Err(CasError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -467,6 +513,8 @@ impl ObjectStore {
                 (records, Some(head), chain)
             }
         };
+        #[cfg(test)]
+        pointer_seam::between_read_and_write(&key);
         let (head, chain) = self.append_fan_in_records(&key, prev, records, chain)?;
         Ok(StoredFanInReport {
             report: report.clone(),
@@ -495,6 +543,8 @@ impl ObjectStore {
         for record in records {
             let body = encode_fan_in_record(&FanInJournalRecord { prev, record })?;
             let hash = self.write_object(FAN_IN_RECORD_TAG, &body)?;
+            #[cfg(test)]
+            pointer_seam::note_record(&key);
             prev = Some(hash);
             head = Some(hash);
             chain.insert(0, hash);
@@ -679,6 +729,7 @@ impl ObjectStore {
     /// it. Returns false when no operation with this id exists.
     pub fn delete_fan_in_report(&self, operation_id: &str) -> Result<bool> {
         let key = fan_in_operation_key(operation_id)?;
+        let _writer = PointerLock::take(self.root(), &key)?;
         let target = pointer_path(self.root(), &key);
         match std::fs::remove_file(&target) {
             Ok(()) => {
@@ -688,6 +739,111 @@ impl ObjectStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// Test-only seam, keyed by operation: parks exactly one armed writer of
+/// one operation between its pointer read and its pointer write, so a test
+/// can drive a second writer into that window deterministically, and counts
+/// that operation's appended records so a stress test can prove none was
+/// orphaned. Per-key state keeps parallel tests independent.
+#[cfg(test)]
+pub(crate) mod pointer_seam {
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use super::{hash_to_hex, Hash};
+
+    #[derive(Default)]
+    struct State {
+        armed: bool,
+        parked: bool,
+        release: bool,
+        records: u64,
+    }
+
+    static STATE: OnceLock<Mutex<HashMap<String, State>>> = OnceLock::new();
+    static WAKE: Condvar = Condvar::new();
+
+    fn state() -> &'static Mutex<HashMap<String, State>> {
+        STATE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Arm the seam for the next writer of `key` that reaches the window.
+    pub(crate) fn arm(key: &Hash) {
+        let mut all = state().lock().expect("seam mutex");
+        let entry = all.entry(hash_to_hex(key)).or_default();
+        entry.armed = true;
+        entry.parked = false;
+        entry.release = false;
+    }
+
+    /// Called by every writer between its pointer read and its write.
+    pub(crate) fn between_read_and_write(key: &Hash) {
+        let name = hash_to_hex(key);
+        let mut all = state().lock().expect("seam mutex");
+        if !all.entry(name.clone()).or_default().armed {
+            return;
+        }
+        if let Some(entry) = all.get_mut(&name) {
+            entry.armed = false;
+            entry.parked = true;
+        }
+        WAKE.notify_all();
+        loop {
+            if all.get(&name).map(|s| s.release).unwrap_or(true) {
+                break;
+            }
+            all = WAKE
+                .wait_timeout(all, Duration::from_millis(20))
+                .expect("seam mutex")
+                .0;
+        }
+    }
+
+    /// Block until the armed writer of `key` is parked in the window.
+    pub(crate) fn wait_parked(key: &Hash) {
+        let name = hash_to_hex(key);
+        let mut all = state().lock().expect("seam mutex");
+        loop {
+            if all.get(&name).map(|s| s.parked).unwrap_or(false) {
+                return;
+            }
+            all = WAKE
+                .wait_timeout(all, Duration::from_millis(20))
+                .expect("seam mutex")
+                .0;
+        }
+    }
+
+    pub(crate) fn release(key: &Hash) {
+        let mut all = state().lock().expect("seam mutex");
+        all.entry(hash_to_hex(key)).or_default().release = true;
+        WAKE.notify_all();
+    }
+
+    pub(crate) fn note_record(key: &Hash) {
+        let mut all = state().lock().expect("seam mutex");
+        all.entry(hash_to_hex(key)).or_default().records += 1;
+    }
+
+    pub(crate) fn records(key: &Hash) -> u64 {
+        state()
+            .lock()
+            .expect("seam mutex")
+            .get(&hash_to_hex(key))
+            .map(|s| s.records)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn reset_records(key: &Hash) {
+        state()
+            .lock()
+            .expect("seam mutex")
+            .entry(hash_to_hex(key))
+            .or_default()
+            .records = 0;
     }
 }
 
@@ -783,6 +939,142 @@ mod tests {
                 "step statuses must roundtrip identically"
             );
         }
+    }
+
+    fn two_step_report(id: &str) -> FanInReport {
+        let mut r = report(id);
+        r.steps.push(FanInStep {
+            source: "feature-b".to_string(),
+            source_commit: test_hash(b"source-b"),
+            status: FanInStepStatus::Pending,
+        });
+        r
+    }
+
+    /// Two independent writers of ONE operation — two Repository instances
+    /// or two processes — must never orphan each other's record. The seam
+    /// parks the first writer between its pointer read and its pointer
+    /// write; the second must wait for that write (a blind rename would
+    /// clobber it and leave its record behind a stale `prev`), and the
+    /// final chain must reach every record both appended.
+    ///
+    /// The lock keeps the chain linear; it does not merge two writers'
+    /// views. The second writer's stale view of step 0 rides its own
+    /// record — each writer owns its view, and `fan_in_operations` is what
+    /// keeps those views fresh inside one Repository.
+    #[test]
+    fn a_concurrent_writer_of_one_operation_never_orphans_a_record() {
+        let (_d, store) = store_tmp();
+        let store = std::sync::Arc::new(store);
+        let key = fan_in_operation_key("op-concurrent").expect("operation key");
+        store
+            .write_fan_in_report(&two_step_report("op-concurrent"))
+            .expect("seed");
+        let stored = store
+            .read_fan_in_report("op-concurrent")
+            .expect("read seed");
+        let seed_chain = stored.chain.len() as u64;
+        pointer_seam::reset_records(&key);
+
+        let mut a = stored.report.clone();
+        a.steps[0].status = FanInStepStatus::Integrated {
+            commit: test_hash(b"commit-a"),
+            kind: MergeKind::FastForward,
+        };
+        let mut b = stored.report.clone();
+        b.steps[1].status = FanInStepStatus::Integrated {
+            commit: test_hash(b"commit-b"),
+            kind: MergeKind::FastForward,
+        };
+
+        pointer_seam::arm(&key);
+        let sa = std::sync::Arc::clone(&store);
+        let thread_a = std::thread::spawn(move || sa.write_fan_in_report_from(&a, Some(&stored)));
+        pointer_seam::wait_parked(&key);
+
+        let sb = std::sync::Arc::clone(&store);
+        let thread_b = std::thread::spawn(move || sb.write_fan_in_report_from(&b, None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                !thread_b.is_finished(),
+                "the second writer must wait for the first's pointer write"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pointer_seam::release(&key);
+        thread_a.join().expect("A thread").expect("A write");
+        thread_b.join().expect("B thread").expect("B write");
+
+        let final_report = store
+            .read_fan_in_report("op-concurrent")
+            .expect("read final");
+        assert_eq!(
+            final_report.chain.len() as u64,
+            seed_chain + pointer_seam::records(&key),
+            "every appended record is reachable from the final pointer"
+        );
+        assert!(
+            matches!(
+                final_report.report.steps[1].status,
+                FanInStepStatus::Integrated { .. }
+            ),
+            "the last writer's record is the head's chain"
+        );
+    }
+
+    /// Four writers, one step each, fifty updates apiece: every record
+    /// appended must stay reachable from the final pointer. A fork (two
+    /// writers building on one head) orphans the loser's record, and the
+    /// chain reads as valid and shorter.
+    #[test]
+    fn concurrent_writers_keep_the_chain_linear() {
+        let (_d, store) = store_tmp();
+        let store = std::sync::Arc::new(store);
+        let mut base = report("op-stress");
+        for i in 2..=4 {
+            base.steps.push(FanInStep {
+                source: format!("feature-{i}"),
+                source_commit: test_hash(format!("source-{i}").as_bytes()),
+                status: FanInStepStatus::Pending,
+            });
+        }
+        let key = fan_in_operation_key("op-stress").expect("operation key");
+        store.write_fan_in_report(&base).expect("seed");
+        let seed_chain = store
+            .read_fan_in_report("op-stress")
+            .expect("read seed")
+            .chain
+            .len() as u64;
+        pointer_seam::reset_records(&key);
+
+        let mut threads = Vec::new();
+        for t in 0..4usize {
+            let s = std::sync::Arc::clone(&store);
+            threads.push(std::thread::spawn(move || {
+                for round in 0..50u32 {
+                    let stored = s.read_fan_in_report("op-stress").expect("read");
+                    let mut next = stored.report.clone();
+                    next.steps[t].status = FanInStepStatus::Integrated {
+                        commit: test_hash(format!("c-{t}-{round}").as_bytes()),
+                        kind: MergeKind::FastForward,
+                    };
+                    s.write_fan_in_report_from(&next, Some(&stored))
+                        .expect("write");
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("writer thread");
+        }
+
+        let final_report = store.read_fan_in_report("op-stress").expect("read final");
+        assert_eq!(
+            final_report.chain.len() as u64,
+            seed_chain + pointer_seam::records(&key),
+            "every appended record is reachable from the final pointer"
+        );
+        assert_eq!(final_report.report.steps.len(), 4, "the shape never moved");
     }
 
     #[test]

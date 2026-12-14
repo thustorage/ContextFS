@@ -40,9 +40,11 @@ fn write_report_control_held(
 /// state through `ReportWriter` to skip that reload.
 ///
 /// The shared gate is enough: a report's pointer belongs to one operation
-/// (the `fan_in_operations` lock serializes its writers), every record is
-/// durable before the pointer's atomic rename, and `fan_in_forget` — the
-/// only thing that removes a pointer — takes the exclusive gate.
+/// (the `fan_in_operations` lock serializes its writers, and the store's
+/// per-operation pointer lock serializes the read → append → repoint
+/// sequence across instances and processes), every record is durable before
+/// the pointer's atomic rename, and `fan_in_forget` — the only thing that
+/// removes a pointer — takes the exclusive gate.
 fn write_report(repo: &Repository, report: &FanInReport) -> io::Result<StoredFanInReport> {
     let _gate = repo.lock_shared();
     write_report_control_held(repo, report, None)

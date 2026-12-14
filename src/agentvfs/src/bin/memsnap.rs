@@ -2364,6 +2364,9 @@ fn bundle_fetch_cmd(args: &[String]) -> Result<()> {
         .ok_or_else(|| CasError::InvalidInput("memsnap bundle-fetch: invalid commit hash hex".into()))?;
     let store = ObjectStore::new_pack(Path::new(root));
     let mut mem = MemStore::open(Path::new(root))?;
+    // The fetch appends records: hold the p70 append epoch so this
+    // instance's cursor is repaired against a live daemon's mem half.
+    let _epoch = mem.begin_append_epoch()?;
     let outcome = if location.contains("://") {
         let (base, name) = location
             .rsplit_once('/')

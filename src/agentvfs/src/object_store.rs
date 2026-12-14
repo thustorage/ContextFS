@@ -1326,11 +1326,19 @@ impl ObjectStore {
                         }
                     }
                 }
+                // Encode before the pending mutex: framing and compression
+                // are pure CPU work on (tag, body), and holding the
+                // store-wide lock across them serialized every other
+                // writer's append behind this one's encoder. The dedup
+                // check stays under the lock (it is what keeps two writers
+                // from appending the same content twice); a hit after the
+                // encode only wastes the encode.
+                let record = p.encode_record(tag, body)?;
                 let mut lk = self
                     .pending
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.write_object(tag, body, hash, &mut lk)?;
+                p.write_object_encoded(&record, hash, &mut lk)?;
                 Ok(())
             }
         }
@@ -1443,6 +1451,8 @@ impl ObjectStore {
             let f = std::fs::File::open(&path)?;
             // fdatasync: sync_data flushes file data without metadata the C++
             // fdatasync path omits (mtime etc.).
+            #[cfg(test)]
+            crate::sync_seam::note(crate::sync_seam::SyncKind::DirObject);
             f.sync_data()?;
         }
         Ok(())
@@ -1460,10 +1470,14 @@ impl ObjectStore {
             .collect();
         for s in &shards {
             let dir = std::fs::File::open(objects_dir.join(s))?;
+            #[cfg(test)]
+            crate::sync_seam::note(crate::sync_seam::SyncKind::DirObject);
             dir.sync_all()?;
         }
         // Finally fsync the objects/ dir itself.
         let objects = std::fs::File::open(&objects_dir)?;
+        #[cfg(test)]
+        crate::sync_seam::note(crate::sync_seam::SyncKind::DirObject);
         objects.sync_all()?;
         Ok(())
     }
@@ -1571,6 +1585,8 @@ fn dir_write_ref(root: &Path, name: &str, hash: &Hash) -> Result<()> {
     let (tmp, mut f) = create_tmp_ref(&root.join("tmp"))?;
     let mut tmp_guard = TempObjectGuard::new(tmp.clone());
     let content = format!("{}\n", hash_to_hex(hash));
+    #[cfg(test)]
+    crate::sync_seam::note(crate::sync_seam::SyncKind::DirRefFile);
     let write_result = f.write_all(content.as_bytes()).and_then(|()| f.sync_all());
     drop(f);
     write_result?;
@@ -1588,6 +1604,8 @@ fn dir_write_ref(root: &Path, name: &str, hash: &Hash) -> Result<()> {
         None => root.join("refs"),
     };
     let dir = std::fs::File::open(&parent)?;
+    #[cfg(test)]
+    crate::sync_seam::note(crate::sync_seam::SyncKind::DirRefDir);
     dir.sync_all()?;
     Ok(())
 }

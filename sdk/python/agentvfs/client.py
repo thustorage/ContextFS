@@ -2,8 +2,11 @@
 
 Transport contract (mirrors the authority's fixed protocol):
 
-- Unix socket, one connection per request, one line-JSON request, one
-  line-JSON response (the server closes the connection after answering).
+- Unix socket, one line-JSON request, one line-JSON response. The client
+  sends a keepalive flag, so the authority keeps the connection open and
+  the client reuses it; a request without the flag (or against an older
+  authority) gets one request per connection, with the server closing
+  after answering.
 - Success ``{"ok": true, "result": ...}``; failure ``{"ok": false, "error":
   {"kind": ..., "message": ...}}``. Wire failure kinds are stable strings
   (``would_block``, ``not_found``, ``invalid_input``, ``conflict``,
@@ -29,6 +32,7 @@ import contextlib
 import json
 import os
 import socket
+import threading
 from typing import Any, Dict, Iterator, List, Optional
 
 __all__ = [
@@ -115,6 +119,10 @@ class RepoClient:
             )
         self.timeout = float(timeout)
         self._capabilities: Optional[frozenset] = None
+        # One pooled connection per client, guarded so a client shared by
+        # threads still exchanges one request at a time.
+        self._lock = threading.Lock()
+        self._connection: Optional[socket.socket] = None
 
     # ------------------------------------------------------------------
     # transport
@@ -127,7 +135,10 @@ class RepoClient:
         :class:`AgentVfsError` on the failure envelope and on any transport
         or framing problem.
         """
-        request: Dict[str, Any] = {"op": op}
+        # keepalive: the authority keeps this connection open after the
+        # reply, so the client reuses it (an older authority ignores the
+        # field and closes after one request, which the reader also handles).
+        request: Dict[str, Any] = {"op": op, "keepalive": True}
         for key, value in params.items():
             if value is not None:
                 request[key] = value
@@ -143,37 +154,93 @@ class RepoClient:
         return self._unpack(op, reply)
 
     def _roundtrip(self, payload: bytes, timeout: float) -> bytes:
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            connection.settimeout(timeout)
-            connection.connect(self.socket_path)
-            connection.sendall(payload + b"\n")
-            chunks: List[bytes] = []
-            size = 0
-            while True:
-                chunk = connection.recv(65536)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > _MAX_RESPONSE_BYTES:
-                    raise ProtocolError(
-                        f"response exceeds the {_MAX_RESPONSE_BYTES}-byte safety limit"
-                    )
-                chunks.append(chunk)
-        except socket.timeout:
-            raise AgentVfsError(
-                "timeout",
-                f"authority at {self.socket_path} did not answer within {timeout}s",
-            ) from None
-        except OSError as error:
-            raise AgentVfsError(
-                "io",
-                f"cannot exchange a request with authority socket "
-                f"{self.socket_path}: {error}",
-            ) from None
-        finally:
-            connection.close()
+        """Send one request and read its one-line reply on the pooled
+        connection.
+
+        The authority keeps the connection open because the request carries
+        a keepalive flag, so a client that issues many requests pays one
+        connect instead of one per request. A pooled connection the
+        authority already closed fails on the send — before any byte of
+        this request left the process — so it is retried once on a fresh
+        connection. A failure after the send is never retried: the request
+        may already have been executed.
+        """
+        with self._lock:
+            for attempt in (0, 1):
+                pooled = self._connection is not None
+                connection = self._connection
+                if connection is None:
+                    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        connection.settimeout(timeout)
+                        connection.connect(self.socket_path)
+                    except OSError as error:
+                        connection.close()
+                        raise AgentVfsError(
+                            "io",
+                            f"cannot connect to authority socket "
+                            f"{self.socket_path}: {error}",
+                        ) from None
+                    self._connection = connection
+                try:
+                    connection.settimeout(timeout)
+                    connection.sendall(payload + b"\n")
+                except OSError as error:
+                    self._drop()
+                    if not pooled or attempt == 1:
+                        raise AgentVfsError(
+                            "io",
+                            f"cannot exchange a request with authority socket "
+                            f"{self.socket_path}: {error}",
+                        ) from None
+                    continue
+                try:
+                    return self._read_reply(connection)
+                except socket.timeout:
+                    self._drop()
+                    raise AgentVfsError(
+                        "timeout",
+                        f"authority at {self.socket_path} did not answer "
+                        f"within {timeout}s",
+                    ) from None
+                except OSError as error:
+                    self._drop()
+                    raise AgentVfsError(
+                        "io",
+                        f"cannot exchange a request with authority socket "
+                        f"{self.socket_path}: {error}",
+                    ) from None
+        raise AgentVfsError("io", "authority request retry loop exhausted")
+
+    def _read_reply(self, connection: socket.socket) -> bytes:
+        chunks: List[bytes] = []
+        size = 0
+        while True:
+            chunk = connection.recv(65536)
+            if not chunk:
+                raise ProtocolError("authority closed the connection before answering")
+            newline = chunk.find(b"\n")
+            if newline >= 0:
+                chunks.append(chunk[:newline])
+                break
+            size += len(chunk)
+            if size > _MAX_RESPONSE_BYTES:
+                raise ProtocolError(
+                    f"response exceeds the {_MAX_RESPONSE_BYTES}-byte safety limit"
+                )
+            chunks.append(chunk)
         return b"".join(chunks)
+
+    def _drop(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.close()
+
+    def close(self) -> None:
+        """Close the pooled connection, if any."""
+        with self._lock:
+            self._drop()
 
     @staticmethod
     def _unpack(op: str, data: bytes) -> Any:

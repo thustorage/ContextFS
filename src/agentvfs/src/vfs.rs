@@ -5686,6 +5686,11 @@ impl AgentVfs {
             let transport = crate::transfer::FileArtifactSource::open(&path).map_err(map_cas)?;
             let mut destination_mem =
                 crate::pack_store::MemStore::open(self.store.root()).map_err(map_cas)?;
+            // The fetch appends records, so this second MemStore on the
+            // store root must hold the append epoch (the p70 rule): without
+            // it its cursor is stale against the daemon's own mem half and
+            // its envelopes misname their records.
+            let _epoch = destination_mem.begin_append_epoch().map_err(map_cas)?;
             let outcome = crate::transfer::fetch_commit_bundle(
                 &self.store,
                 &mut destination_mem,

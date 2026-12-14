@@ -2544,6 +2544,11 @@ impl Authority {
             let transport = crate::transfer::FileArtifactSource::open(temporary.path()).map_err(map_cas)?;
             let mut destination_mem =
                 crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            // The fetch appends records, so this second MemStore on the
+            // store root must hold the append epoch (the p70 rule): without
+            // it its cursor is stale against a live mem half and its
+            // envelopes misname their records.
+            let _epoch = destination_mem.begin_append_epoch().map_err(map_cas)?;
             let outcome = crate::transfer::fetch_commit_bundle(
                 self.repo.store(),
                 &mut destination_mem,
@@ -2620,6 +2625,11 @@ impl Authority {
         if options.bundle {
             let mut destination_mem =
                 crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            // The fetch appends records, so this second MemStore on the
+            // store root must hold the append epoch (the p70 rule): without
+            // it its cursor is stale against a live mem half and its
+            // envelopes misname their records.
+            let _epoch = destination_mem.begin_append_epoch().map_err(map_cas)?;
             let outcome = crate::transfer::fetch_commit_bundle(
                 self.repo.store(),
                 &mut destination_mem,
@@ -2833,6 +2843,11 @@ impl Authority {
             }
             let mut destination_mem =
                 crate::pack_store::MemStore::open(self.repo.store().root()).map_err(map_cas)?;
+            // The fetch appends records, so this second MemStore on the
+            // store root must hold the append epoch (the p70 rule): without
+            // it its cursor is stale against a live mem half and its
+            // envelopes misname their records.
+            let _epoch = destination_mem.begin_append_epoch().map_err(map_cas)?;
             let outcome = crate::transfer::fetch_commit_bundle(
                 self.repo.store(),
                 &mut destination_mem,
@@ -3593,41 +3608,126 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     }
 }
 
-enum LineRead {
-    Line(String),
-    /// More than MAX_REQUEST_BYTES without a newline.
-    TooLong,
-    /// Clean EOF before any byte arrived.
-    Eof,
+/// What one entry of the acceptor's poll set is.
+#[derive(Clone, Copy)]
+enum PollSlot {
+    Wake,
+    Listener,
+    Conn(usize),
 }
 
-fn read_line_bounded(stream: &mut UnixStream) -> io::Result<LineRead> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            return if buf.is_empty() {
-                Ok(LineRead::Eof)
-            } else {
-                Err(invalid("request line has no terminating newline".into()))
-            };
+/// One open connection: its read side, the bytes received so far, and
+/// whether a worker is executing a request for it.
+struct Connection {
+    stream: UnixStream,
+    pending: Vec<u8>,
+    busy: bool,
+}
+
+/// A request handed to a worker: the line, a write side for the answer,
+/// and whether the connection stays open afterwards.
+struct Job {
+    id: usize,
+    line: String,
+    stream: UnixStream,
+    keepalive: bool,
+}
+
+/// The bounded worker pool. An idle connection sits in the acceptor's
+/// poll set and costs no thread, and every handle is joined at shutdown —
+/// the old shape spawned one thread per connection and kept its
+/// `JoinHandle` until the process exited.
+struct WorkerPool {
+    tx: Option<std::sync::mpsc::SyncSender<Job>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(
+        workers: usize,
+        authority: Arc<Authority>,
+        done: std::sync::mpsc::Sender<(usize, bool)>,
+        wake: std::os::unix::io::RawFd,
+    ) -> WorkerPool {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(workers * 4);
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let rx = Arc::clone(&rx);
+            let authority = Arc::clone(&authority);
+            let done = done.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("agentvfs-authority-{index}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let rx = rx.lock().expect("authority job queue");
+                            rx.recv()
+                        };
+                        let Ok(job) = job else { break };
+                        let mut stream = job.stream;
+                        write_response(&mut stream, &authority.handle_line(&job.line));
+                        let _ = done.send((job.id, job.keepalive));
+                        if wake >= 0 {
+                            // Wake the acceptor's poll: the channel itself is
+                            // not pollable, and without this a request that
+                            // arrives right after a reply waits for the poll
+                            // timeout before the connection is polled again.
+                            let one: u64 = 1;
+                            // SAFETY: eventfd wants an 8-byte counter.
+                            unsafe { libc::write(wake, (&one as *const u64).cast(), 8) };
+                        }
+                    })
+                    .expect("spawn authority worker"),
+            );
         }
-        if let Some(newline) = chunk[..read].iter().position(|&byte| byte == b'\n') {
-            buf.extend_from_slice(&chunk[..newline]);
-            return if buf.len() > MAX_REQUEST_BYTES {
-                Ok(LineRead::TooLong)
-            } else {
-                let line = String::from_utf8(buf)
-                    .map_err(|_| invalid("request line is not valid UTF-8".into()))?;
-                Ok(LineRead::Line(line))
-            };
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if buf.len() > MAX_REQUEST_BYTES {
-            return Ok(LineRead::TooLong);
+        WorkerPool {
+            tx: Some(tx),
+            handles,
         }
     }
+
+    /// Hand a request to a worker. `false` when the queue is full: the
+    /// acceptor keeps the bytes and retries on the next poll.
+    fn try_execute(&self, job: Job) -> bool {
+        match self.tx.as_ref().expect("pool alive").try_send(job) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => false,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Drop the queue and join every worker.
+    fn shutdown(mut self) {
+        self.tx = None;
+        for handle in self.handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Worker threads for request execution. `AGENTVFS_AUTHORITY_WORKERS`,
+/// default the available parallelism capped at 16. Idle connections cost no
+/// thread, so this bounds CPU, not connectivity.
+fn authority_workers() -> usize {
+    std::env::var_os("AGENTVFS_AUTHORITY_WORKERS")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<usize>().ok()))
+        .filter(|count| (1..=256).contains(count))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get().min(16))
+                .unwrap_or(4)
+        })
+}
+
+/// Whether a request line asks to keep the connection open. Unknown to
+/// older authorities (serde ignores the field), and a request without it
+/// still gets one request per connection.
+fn wants_keepalive(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|value| value.get("keepalive").and_then(|flag| flag.as_bool()))
+        .unwrap_or(false)
 }
 
 fn write_response(stream: &mut UnixStream, response: &str) {
@@ -3636,34 +3736,16 @@ fn write_response(stream: &mut UnixStream, response: &str) {
     let _ = stream.flush();
 }
 
-/// One connection, one request: read a bounded line, answer, close.
-fn handle_connection(mut stream: UnixStream, authority: &Authority) {
-    let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
-    match read_line_bounded(&mut stream) {
-        Ok(LineRead::Line(line)) => {
-            write_response(&mut stream, &authority.handle_line(&line));
-        }
-        Ok(LineRead::TooLong) => {
-            let response = Response::err(
-                "invalid_input",
-                &format!("agentvfs: request exceeds the {MAX_REQUEST_BYTES}-byte limit"),
-            );
-            write_response(
-                &mut stream,
-                &serde_json::to_string(&response).expect("static error response serializes"),
-            );
-        }
-        Ok(LineRead::Eof) => {}
-        Err(e) => {
-            let response = Response::err("invalid_input", &format!("agentvfs: read failed: {e}"));
-            write_response(
-                &mut stream,
-                &serde_json::to_string(&response).expect("static error response serializes"),
-            );
-        }
+/// Answer an oversized or undecodable line and close: the framing is lost,
+/// so the connection cannot be reused.
+fn answer_and_close(stream: &UnixStream, code: &str, message: &str) {
+    let response = Response::err(code, message);
+    if let Ok(mut stream) = stream.try_clone() {
+        write_response(
+            &mut stream,
+            &serde_json::to_string(&response).expect("static error response serializes"),
+        );
     }
-    // Dropping the stream closes the connection: one request per connection.
 }
 
 /// Serve forever (foreground). Returns when a client issues `shutdown`: all
@@ -3702,32 +3784,180 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
         std::thread::spawn(move || serve_http(listener, authority, token))
     });
 
-    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // The workers' completion channel is not pollable, so a finished
+    // request pokes this eventfd and the acceptor's poll returns at once.
+    // SAFETY: plain syscall; the fd is owned by this function.
+    let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    let poll_ms = if wake >= 0 { 100 } else { 1 };
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, bool)>();
+    let pool = WorkerPool::new(authority_workers(), Arc::clone(&authority), done_tx, wake);
+    let mut connections: std::collections::HashMap<usize, Connection> =
+        std::collections::HashMap::new();
+    let mut next_id = 0usize;
     let mut serve_error = None;
     loop {
         if authority.should_shutdown() {
             break;
         }
-        wait_listener_readable(&listener)?;
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let authority = Arc::clone(&authority);
-                handles.push(std::thread::spawn(move || {
-                    handle_connection(stream, &authority)
-                }));
+        // Workers that finished: free the connection, or close it when the
+        // request did not ask to keep it open.
+        while let Ok((id, keepalive)) = done_rx.try_recv() {
+            match connections.get_mut(&id) {
+                Some(connection) if keepalive => connection.busy = false,
+                _ => {
+                    connections.remove(&id);
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        }
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(connections.len() + 2);
+        let mut slots: Vec<PollSlot> = Vec::with_capacity(connections.len() + 2);
+        if wake >= 0 {
+            fds.push(libc::pollfd {
+                fd: wake,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            slots.push(PollSlot::Wake);
+        }
+        fds.push(libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        slots.push(PollSlot::Listener);
+        for (id, connection) in &connections {
+            if connection.busy {
                 continue;
             }
-            Err(e) => {
-                serve_error = Some(e);
+            fds.push(libc::pollfd {
+                fd: connection.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            slots.push(PollSlot::Conn(*id));
+        }
+        // SAFETY: every fd in the set is owned by this loop for the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                serve_error = Some(error);
                 break;
+            }
+            continue;
+        }
+        for (index, pfd) in fds.iter().enumerate() {
+            if pfd.revents == 0 {
+                continue;
+            }
+            let id = match slots[index] {
+                PollSlot::Wake => {
+                    let mut counter = [0u8; 8];
+                    // SAFETY: an 8-byte read into a stack buffer.
+                    unsafe { libc::read(wake, counter.as_mut_ptr().cast(), 8) };
+                    continue;
+                }
+                PollSlot::Listener => {
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
+                                let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
+                                connections.insert(
+                                    next_id,
+                                    Connection {
+                                        stream,
+                                        pending: Vec::new(),
+                                        busy: false,
+                                    },
+                                );
+                                next_id += 1;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                serve_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                PollSlot::Conn(id) => id,
+            };
+            let Some(connection) = connections.get_mut(&id) else {
+                continue;
+            };
+            let mut chunk = [0u8; 8192];
+            match (&connection.stream).read(&mut chunk) {
+                Ok(0) => {
+                    connections.remove(&id);
+                    continue;
+                }
+                Ok(read) => connection.pending.extend_from_slice(&chunk[..read]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    connections.remove(&id);
+                    continue;
+                }
+            }
+            let Some(newline) = connection.pending.iter().position(|byte| *byte == b'\n') else {
+                if connection.pending.len() > MAX_REQUEST_BYTES {
+                    answer_and_close(
+                        &connection.stream,
+                        "invalid_input",
+                        &format!("agentvfs: request exceeds the {MAX_REQUEST_BYTES}-byte limit"),
+                    );
+                    connections.remove(&id);
+                }
+                continue;
+            };
+            let line: Vec<u8> = connection.pending.drain(..=newline).collect();
+            let line = &line[..line.len() - 1];
+            if line.len() > MAX_REQUEST_BYTES {
+                answer_and_close(
+                    &connection.stream,
+                    "invalid_input",
+                    &format!("agentvfs: request exceeds the {MAX_REQUEST_BYTES}-byte limit"),
+                );
+                connections.remove(&id);
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(line) else {
+                answer_and_close(
+                    &connection.stream,
+                    "invalid_input",
+                    "agentvfs: request line is not valid UTF-8",
+                );
+                connections.remove(&id);
+                continue;
+            };
+            let Ok(stream) = connection.stream.try_clone() else {
+                connections.remove(&id);
+                continue;
+            };
+            let job = Job {
+                id,
+                line: line.to_string(),
+                stream,
+                keepalive: wants_keepalive(line),
+            };
+            if pool.try_execute(job) {
+                connection.busy = true;
+            } else {
+                // The queue is full: put the line back and retry on the next
+                // poll rather than blocking the acceptor.
+                let mut restore = line.as_bytes().to_vec();
+                restore.push(b'\n');
+                connection.pending.splice(0..0, restore);
             }
         }
     }
     authority.shutdown.store(true, Ordering::SeqCst);
-    for handle in handles {
-        let _ = handle.join();
+    pool.shutdown();
+    drop(connections);
+    if wake >= 0 {
+        // SAFETY: the fd was created above and is not used after this.
+        unsafe { libc::close(wake) };
     }
     if let Some(handle) = http_handle {
         match handle.join() {

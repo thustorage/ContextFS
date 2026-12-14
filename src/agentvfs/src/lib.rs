@@ -20,6 +20,9 @@ pub mod fan_in;
 mod fan_in_run;
 pub mod hash;
 pub mod host_workspace;
+mod host_watch;
+#[cfg(test)]
+mod sync_seam;
 pub mod image_builder;
 pub mod ingest;
 pub mod inode_table;

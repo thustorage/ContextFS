@@ -680,6 +680,8 @@ pub(crate) fn append_mem_anchor(root: &Path, fs_root: &Hash, mman: &Hash) -> Res
     rec[..32].copy_from_slice(&fs_root.0);
     rec[32..].copy_from_slice(&mman.0);
     f.write_all(&rec).map_err(CasError::Io)?;
+    #[cfg(test)]
+    crate::sync_seam::note(crate::sync_seam::SyncKind::MemAnchor);
     f.sync_all().map_err(CasError::Io)?;
     Ok(())
 }
@@ -2271,12 +2273,31 @@ impl PackStore {
         }
     }
 
+    /// One record's wire bytes: framing plus the store's compression choice.
+    /// Pure CPU work on `(tag, body)`, so a caller may run it before it
+    /// takes the store-wide pending mutex (see
+    /// `ObjectStore::write_object_keyed_impl`).
+    pub(crate) fn encode_record(&self, tag: &[u8], body: &[u8]) -> Result<Vec<u8>> {
+        if self.compress.load(std::sync::atomic::Ordering::Relaxed) {
+            match crate::compress::maybe_encode(tag, body) {
+                Some((ctag, cbody)) => encode_data_record(&ctag, &cbody),
+                None => encode_data_record(tag, body),
+            }
+        } else {
+            encode_data_record(tag, body)
+        }
+    }
+
     /// Append an object (spec: Write path). Caller holds the pending mutex,
-    /// which serializes appends; `hash` is object_hash(tag, body).
-    pub(crate) fn write_object(
+    /// which serializes appends, and passes the record already encoded by
+    /// [`Self::encode_record`]. The dedup check runs here, under that
+    /// mutex: the index key is the plaintext hash, so a re-write of content
+    /// the store already holds (in either encoding) is a hit, never a
+    /// double-store — and it is what keeps two writers from appending the
+    /// same content twice.
+    pub(crate) fn write_object_encoded(
         &self,
-        tag: &[u8],
-        body: &[u8],
+        record: &[u8],
         hash: &Hash,
         pending: &mut BTreeSet<Hash>,
     ) -> Result<()> {
@@ -2290,18 +2311,6 @@ impl PackStore {
                 return Ok(());
             }
         }
-        // Phase 20: the dedup check runs BEFORE the encoding choice — the
-        // index key is the plaintext hash, so a re-write of content the
-        // store already holds (in either encoding) is a hit, never a
-        // double-store.
-        let record = if self.compress.load(std::sync::atomic::Ordering::Relaxed) {
-            match crate::compress::maybe_encode(tag, body) {
-                Some((ctag, cbody)) => encode_data_record(&ctag, &cbody)?,
-                None => encode_data_record(tag, body)?,
-            }
-        } else {
-            encode_data_record(tag, body)?
-        };
         let record_len = record.len() as u64;
         let mut ap_lk = self
             .append
@@ -2311,7 +2320,7 @@ impl PackStore {
         let offset = ap.data_len;
         let index_record = encode_index_record(hash, offset, record_len);
         // No fsync on either append — durability is deferred to checkpoint.
-        if let Err(e) = ap.data.write_all(&record) {
+        if let Err(e) = ap.data.write_all(record) {
             let _ = ap.data.set_len(offset); // roll back a partial append
             return Err(CasError::Io(e));
         }
@@ -2733,12 +2742,16 @@ impl PackStore {
                     .write_seq
                     .load(std::sync::atomic::Ordering::SeqCst)
                     .max(seq);
+                #[cfg(test)]
+                crate::sync_seam::note(crate::sync_seam::SyncKind::PackData);
                 ap.data.sync_data().map_err(|e| {
                     CasError::Io(std::io::Error::new(
                         e.kind(),
                         "failed to fsync pack data file (group commit)",
                     ))
                 })?;
+                #[cfg(test)]
+                crate::sync_seam::note(crate::sync_seam::SyncKind::PackMeta);
                 ap.meta.sync_data().map_err(|e| {
                     CasError::Io(std::io::Error::new(
                         e.kind(),
@@ -3600,11 +3613,7 @@ impl PackStore {
                 &new_sorted,
             )
             .ok()?;
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .open(self.root.join(DATA_IDX_FILE))
-                .ok()?;
-            let map = IdxMapping::map(&f, image.file_len).ok()?;
+            let map = IdxMapping::map(&image.file, image.file_len).ok()?;
             Some(PackIdx {
                 map: Some(map),
                 a_dev,
@@ -4375,6 +4384,26 @@ struct PackIdxImage {
     fanout: [u32; 256],
     count: u32,
     file_len: u64,
+    /// The written table's own fd, still open across the rename (see
+    /// `write_pack_idx`).
+    file: std::fs::File,
+}
+
+/// Per-process sequence for `.idx` merge tmp names: two writers in one
+/// process share a pid, so the pid tag alone collided (see
+/// `write_pack_idx`).
+static IDX_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tmp path one `.idx` table write uses: `{kind}.tmp.{pid}.{seq}`,
+/// unique per call within a process, and still attributable to a dead
+/// writer by pid (see `sweep_idx_tmps`).
+fn idx_tmp_path(root: &Path, kind: IdxKind) -> PathBuf {
+    root.join(format!(
+        "{}.tmp.{}.{}",
+        kind.file_name(),
+        std::process::id(),
+        IDX_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
 }
 
 /// Serialize base ∪ delta as a NEW .idx table: tmp file, fsync, atomic
@@ -4429,7 +4458,13 @@ fn write_pack_idx(
     // in-flight merge — the pre-p71 fixed name let one process's open
     // erase another's merge tmp mid-write. The rename target is the bare
     // table name either way.
-    let tmp = root.join(format!("{}.tmp.{}", kind.file_name(), std::process::id()));
+    //
+    // Two writers in ONE process share a pid — two MemStore instances on
+    // one root (the merge-commit, runtime-checkpoint and merge-back legs
+    // each open their own) — so the pid alone still collided: the loser's
+    // O_TRUNC emptied the winner's in-flight tmp. A per-process sequence
+    // number makes every tmp name unique.
+    let tmp = idx_tmp_path(root, kind);
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -4465,7 +4500,6 @@ fn write_pack_idx(
             .finalize()
     };
     f.write_all(digest.as_bytes())?;
-    drop(f);
     std::fs::rename(&tmp, root.join(kind.file_name()))?;
     // No fsync, like the heads snap: the table is a validated cache.
     // `load_pack_idx` rejects a torn table (trailer checksum), one naming
@@ -4476,6 +4510,10 @@ fn write_pack_idx(
         fanout,
         count,
         file_len,
+        // The inode this call wrote, still open across the rename: the
+        // caller maps THIS file, never one a sibling renamed over the
+        // table name between the rename and a re-open by name.
+        file: f,
     })
 }
 
@@ -4498,6 +4536,7 @@ fn sweep_idx_tmps(root: &Path, kind: IdxKind) {
         let dead = name
             .to_str()
             .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|rest| rest.split('.').next())
             .and_then(|pid| pid.parse::<u64>().ok())
             .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists());
         if dead {
@@ -4693,10 +4732,7 @@ impl TieredIndex {
             &base,
             &delta_sorted,
         )?;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .open(root.join(kind.file_name()))?;
-        let map = IdxMapping::map(&f, image.file_len)?;
+        let map = IdxMapping::map(&image.file, image.file_len)?;
         let new_idx = PackIdx {
             map: Some(map),
             a_dev,
@@ -4895,8 +4931,15 @@ impl MemStore {
         // concurrently). The harvest is the delta — bounded by the merge
         // lag when a table was adopted, the whole store in the fallback.
         let meta_file_len = meta.metadata()?.len();
+        // The watermark a table written by this instance may claim: the
+        // position its delta is COMPLETE up to. An envelope naming a
+        // record past mem.pack's consistent prefix (a sibling's append in
+        // flight) is dropped from the delta, so the watermark stops in
+        // front of the first one — a later open must replay it, or the
+        // record is unreachable once that append completes. Later
+        // resolvable envelopes are still harvested.
+        let mut first_unresolved = None;
         while let Some((rec, len)) = parse_meta_envelope(&meta, pos, meta_file_len)? {
-            pos += len;
             if let MetaRecord::IndexMem {
                 hash,
                 offset,
@@ -4909,8 +4952,11 @@ impl MemStore {
                 };
                 if !beyond {
                     delta.insert(hash, IndexEntry { offset, record_len });
+                } else if first_unresolved.is_none() {
+                    first_unresolved = Some(pos);
                 }
             }
+            pos += len;
         }
 
         let store = MemStore {
@@ -4922,7 +4968,7 @@ impl MemStore {
             index: Arc::new(TieredIndex::new(base, delta)),
             pending: Vec::new(),
             idx_meta_end,
-            meta_pos: pos,
+            meta_pos: first_unresolved.unwrap_or(pos),
             compress,
         };
         // p66 measurement hook (the spike A/B scripts): env-gated open-
@@ -5140,16 +5186,34 @@ impl MemStore {
     /// its recorded watermarks bound the next open's re-harvest into the
     /// delta to exactly the envelopes they fsynced.
     pub fn commit(&mut self) -> Result<()> {
+        #[cfg(test)]
+        crate::sync_seam::note(crate::sync_seam::SyncKind::MemPack);
         self.mem.sync_data().map_err(|e| {
             CasError::Io(std::io::Error::new(
                 e.kind(),
                 "failed to fsync mem pack file",
             ))
         })?;
+        // The watermark a table written by this commit may claim: the
+        // harvest position plus this instance's own envelopes, and only
+        // when they landed contiguously behind it. A sibling that appended
+        // in between — another MemStore on this root: the merge-commit,
+        // runtime-checkpoint and merge-back legs each open their own —
+        // leaves envelopes this delta does not cover, so the stamp stays
+        // at the harvest position and the next open replays them. The
+        // single-writer case is unchanged: pre == meta_pos and
+        // post == pre + flushed, so the stamp is the meta.log length
+        // exactly as before.
+        let covered = self.meta_pos;
+        let pre = self.meta.metadata().map(|m| m.len()).ok();
+        let mut flushed = 0u64;
         for env in std::mem::take(&mut self.pending) {
             self.meta.write_all(&env).map_err(CasError::Io)?;
+            flushed += env.len() as u64;
         }
         if let Some(d) = &self.data {
+            #[cfg(test)]
+            crate::sync_seam::note(crate::sync_seam::SyncKind::MemData);
             d.sync_data().map_err(|e| {
                 CasError::Io(std::io::Error::new(
                     e.kind(),
@@ -5157,27 +5221,31 @@ impl MemStore {
                 ))
             })?;
         }
+        #[cfg(test)]
+        crate::sync_seam::note(crate::sync_seam::SyncKind::MemMeta);
         self.meta.sync_data().map_err(|e| {
             CasError::Io(std::io::Error::new(
                 e.kind(),
                 "failed to fsync pack metadata file",
             ))
         })?;
+        let stamp = match (pre, self.meta.metadata().map(|m| m.len())) {
+            (Some(pre), Ok(post)) if pre == covered && post == pre + flushed => post,
+            _ => covered,
+        };
         // Best-effort, after the fsyncs, on the cadence: a lost or skipped
         // merge costs one tail rescan at the next open, never correctness.
-        if let Ok(meta_end) = self.meta.metadata().map(|m| m.len()) {
-            if pack_idx_merge_due(self.index.total_len(), self.idx_meta_end, meta_end)
-                && self
-                    .index
-                    .merge(&self.root, IdxKind::Mem, self.mem_len, meta_end)
-                    .unwrap_or(false)
-            {
-                self.idx_meta_end = meta_end;
-                // The table now covers everything a stale pre-p66 snap
-                // could: remove it (migration complete).
-                let _ = std::fs::remove_file(self.root.join(MEM_SNAP_FILE));
-                let _ = std::fs::remove_file(self.root.join(format!("{MEM_SNAP_FILE}.tmp")));
-            }
+        if pack_idx_merge_due(self.index.total_len(), self.idx_meta_end, stamp)
+            && self
+                .index
+                .merge(&self.root, IdxKind::Mem, self.mem_len, stamp)
+                .unwrap_or(false)
+        {
+            self.idx_meta_end = stamp;
+            // The table now covers everything a stale pre-p66 snap
+            // could: remove it (migration complete).
+            let _ = std::fs::remove_file(self.root.join(MEM_SNAP_FILE));
+            let _ = std::fs::remove_file(self.root.join(format!("{MEM_SNAP_FILE}.tmp")));
         }
         Ok(())
     }
@@ -5223,8 +5291,12 @@ impl MemStore {
             }
         }
         let meta_file_len = self.meta.metadata()?.len();
+        // Same watermark rule as the open harvest: an envelope this
+        // instance cannot resolve yet keeps the watermark in front of it.
+        let mut first_unresolved = None;
         while let Some((rec, len)) = parse_meta_envelope(&self.meta, self.meta_pos, meta_file_len)?
         {
+            let at = self.meta_pos;
             self.meta_pos += len;
             if let MetaRecord::IndexMem {
                 hash,
@@ -5238,8 +5310,13 @@ impl MemStore {
                 };
                 if !beyond {
                     self.index.insert(hash, IndexEntry { offset, record_len })?;
+                } else if first_unresolved.is_none() {
+                    first_unresolved = Some(at);
                 }
             }
+        }
+        if let Some(at) = first_unresolved {
+            self.meta_pos = at;
         }
         Ok(())
     }
@@ -5876,6 +5953,188 @@ mod tests {
         sweep_idx_tmps(dir.path(), IdxKind::Data);
         assert!(!legacy_d.exists());
         assert!(live.exists(), "the other kind's tmps are untouched");
+    }
+
+    /// Two table writes in one process must never share a tmp: the loser's
+    /// O_TRUNC would empty the winner's in-flight file.
+    #[test]
+    fn idx_tmp_paths_are_unique_within_a_process() {
+        let a = idx_tmp_path(Path::new("/store"), IdxKind::Mem);
+        let b = idx_tmp_path(Path::new("/store"), IdxKind::Mem);
+        assert_ne!(a, b);
+        let name = a.file_name().expect("tmp file name").to_string_lossy();
+        assert!(
+            name.starts_with(&format!("{MEM_IDX_FILE}.tmp.{}.", std::process::id())),
+            "pid-tagged so the sweep can tell a live writer: {name}"
+        );
+    }
+
+    /// A writer maps the inode it wrote. A sibling that renames its own
+    /// table over the name in between must not change what this writer
+    /// adopts: the old open-by-name leg adopted the sibling's bytes under
+    /// this writer's fanout and count.
+    #[test]
+    fn a_table_is_mapped_from_the_inode_its_writer_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_pack_idx(
+            dir.path(),
+            IdxKind::Mem,
+            (1, 2, 3, 4),
+            10,
+            20,
+            &PackIdx::empty(),
+            &[(test_hash(1), test_entry(1))],
+        )
+        .expect("first table");
+        let _b = write_pack_idx(
+            dir.path(),
+            IdxKind::Mem,
+            (1, 2, 3, 4),
+            30,
+            40,
+            &PackIdx::empty(),
+            &[(test_hash(2), test_entry(2))],
+        )
+        .expect("sibling table");
+        let map = IdxMapping::map(&a.file, a.file_len).expect("map own inode");
+        let idx = PackIdx {
+            map: Some(map),
+            a_dev: 1,
+            a_ino: 2,
+            b_dev: 3,
+            b_ino: 4,
+            a_len: 10,
+            b_len: 20,
+            fanout: a.fanout,
+            count: a.count,
+        };
+        assert!(idx.probe(&test_hash(1)).is_some(), "its own entry");
+        assert!(
+            idx.probe(&test_hash(2)).is_none(),
+            "not the sibling's bytes"
+        );
+    }
+
+    /// Two MemStore instances on ONE root share a pid (the merge-commit,
+    /// runtime-checkpoint and merge-back legs each open their own), so the
+    /// pid tag alone collided: the loser's O_TRUNC emptied the winner's
+    /// in-flight table. The seq-tagged tmps are distinct, a live pid's
+    /// survive the sweep, and a dead pid's seq-tagged orphan does not.
+    #[test]
+    fn idx_tmp_sweep_keeps_seq_tagged_tmps_of_a_live_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let live_a = dir.path().join(format!("{MEM_IDX_FILE}.tmp.{pid}.0"));
+        let live_b = dir.path().join(format!("{MEM_IDX_FILE}.tmp.{pid}.1"));
+        let dead = dir.path().join(format!("{MEM_IDX_FILE}.tmp.4194304.7"));
+        for path in [&live_a, &live_b, &dead] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        sweep_idx_tmps(dir.path(), IdxKind::Mem);
+        assert!(live_a.exists() && live_b.exists());
+        assert!(!dead.exists());
+    }
+
+    /// A second instance that commits after a sibling appended must stamp
+    /// its table with the watermark its delta actually covers (its own
+    /// harvest), not the meta.log length: the sibling's envelope would sit
+    /// behind the stamp, the next open would skip it, and the record would
+    /// be unreachable for good.
+    #[test]
+    fn a_stale_second_instances_commit_keeps_the_siblings_record_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = PackStore::new(dir.path());
+        pack.init_layout().unwrap();
+        let mut seed = MemStore::open(dir.path()).unwrap();
+        let r0 = seed.write_record(b"chunk", b"seed-page").unwrap();
+        seed.commit().unwrap();
+        drop(seed);
+        // The table is a validated cache and a lost one is a documented
+        // fallback; here it is also what makes B's delta non-empty.
+        std::fs::remove_file(dir.path().join(MEM_IDX_FILE)).unwrap();
+
+        let mut b = MemStore::open(dir.path()).unwrap();
+        let mut a = MemStore::open(dir.path()).unwrap();
+        let r1 = a.write_record(b"chunk", b"a-page").unwrap();
+        a.commit().unwrap();
+        drop(a);
+        // B has nothing of its own to flush, a non-empty delta and a due
+        // cadence, so it writes a table over A's.
+        b.commit().unwrap();
+        drop(b);
+
+        let reopened = MemStore::open(dir.path()).unwrap();
+        assert!(reopened.contains(&r0));
+        assert!(
+            reopened.contains(&r1),
+            "A's record must survive B's stale merge"
+        );
+        assert_eq!(
+            reopened.read_record(b"chunk", &r1).unwrap(),
+            b"a-page".to_vec()
+        );
+    }
+
+    /// The daemon's mem half and a second instance's commit-only leg
+    /// (repository's merge-commit path) run concurrently. Each table is
+    /// mapped from the inode its writer wrote, so neither adopts the
+    /// other's bytes, and the conservative watermark keeps every record
+    /// reachable after a reopen.
+    #[test]
+    fn concurrent_second_instance_commits_never_corrupt_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = PackStore::new(dir.path());
+        pack.init_layout().unwrap();
+        let mut seed = MemStore::open(dir.path()).unwrap();
+        let r0 = seed.write_record(b"chunk", b"seed-page").unwrap();
+        seed.commit().unwrap();
+        drop(seed);
+        std::fs::remove_file(dir.path().join(MEM_IDX_FILE)).unwrap();
+
+        let root = dir.path().to_path_buf();
+        let daemon = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut d = MemStore::open(&root).unwrap();
+                let mut written = Vec::new();
+                for i in 0..300u32 {
+                    let body = format!("daemon-page-{i}").into_bytes();
+                    written.push((d.write_record(b"chunk", &body).unwrap(), body));
+                    d.commit().unwrap();
+                }
+                written
+            })
+        };
+        let leg = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for _ in 0..60 {
+                    let mut m = MemStore::open(&root).unwrap();
+                    m.commit().unwrap();
+                    assert_eq!(
+                        m.read_record(b"chunk", &r0).unwrap(),
+                        b"seed-page".to_vec(),
+                        "the leg must read through the table it wrote itself"
+                    );
+                }
+            })
+        };
+        let written = daemon.join().expect("daemon thread");
+        leg.join().expect("leg thread");
+
+        let table = dir.path().join(MEM_IDX_FILE);
+        if table.exists() {
+            let f = std::fs::File::open(&table).unwrap();
+            read_pack_idx(&f, IdxKind::Mem).expect("the on-disk table verifies");
+        }
+        let reopened = MemStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.read_record(b"chunk", &r0).unwrap(),
+            b"seed-page".to_vec()
+        );
+        for (hash, body) in &written {
+            assert_eq!(&reopened.read_record(b"chunk", hash).unwrap(), body);
+        }
     }
 
     /// p71 (§4ba): full compact rebases mem.idx onto the new pack files

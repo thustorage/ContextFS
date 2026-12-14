@@ -89,6 +89,7 @@ use crate::attrs::{
     read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED,
 };
 use crate::hash::{object_hash, Hash, ZERO_HASH};
+use crate::host_watch::DirtyWatch;
 use crate::inspection::RepositoryStatus;
 use crate::object_store::ObjectStore;
 use crate::repository::{map_cas, CommitProvenance, CommitPublication, Repository};
@@ -224,6 +225,39 @@ pub struct HostFingerprint {
     pub hash: Hash,
     /// The reused entry's `attrs` hash at record time.
     pub attrs: Option<Hash>,
+}
+
+/// Per-process sequence for metadata tmp names (see [`meta_tmp_path`]).
+static META_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tmp path one metadata half is written through:
+/// `.{name}.tmp.{pid}.{seq}`, unique per call. The old fixed `{name}.tmp`
+/// let two handles on one root truncate each other's in-flight body — the
+/// loser's `File::create` emptied the winner's file and the winner then
+/// renamed a body with the loser's bytes at its own offset, which is a torn
+/// JSON file, not a stale one.
+fn meta_tmp_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        META_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+#[cfg(test)]
+mod meta_tmp_tests {
+    use super::*;
+
+    #[test]
+    fn meta_tmp_paths_are_unique_within_a_process() {
+        let dir = Path::new("/ws/.agentvfs");
+        let a = meta_tmp_path(dir, META_FILE);
+        let b = meta_tmp_path(dir, META_FILE);
+        assert_ne!(a, b);
+        let name = a.file_name().expect("tmp file name").to_string_lossy();
+        assert!(name.starts_with(&format!(".{META_FILE}.tmp.{}.", std::process::id())));
+        assert_ne!(meta_tmp_path(dir, CACHE_FILE), meta_tmp_path(dir, META_FILE));
+    }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -520,6 +554,16 @@ pub struct HarvestSnapshot {
     /// Persisted per-path fingerprints from the last successful apply
     /// (empty for metadata written before the cache existed).
     fingerprints: HashMap<Vec<u8>, HostFingerprint>,
+    /// The inotify dirty set when this scan is incremental: only these
+    /// paths (and the subtrees of directories that appeared) are lstat'd;
+    /// every other path is synthesized from its recorded fingerprint.
+    /// `None` is a full walk.
+    dirty: Option<BTreeSet<Vec<u8>>>,
+    /// The watcher's generation when the scan started (0 without one).
+    watch_generation: u64,
+    /// The watcher, so the walk can put each directory's watch in place
+    /// before it lists it.
+    watch: Option<Arc<DirtyWatch>>,
 }
 
 pub struct DirScan {
@@ -532,6 +576,11 @@ pub struct DirScan {
     /// Every scanned path matched its recorded fingerprint, so the recorded
     /// fingerprints still describe the directory exactly.
     all_cached: bool,
+    /// The paths this scan actually lstat'd (`None` for a full walk: every
+    /// path in `stats`).
+    scanned_paths: Option<BTreeSet<Vec<u8>>>,
+    /// The watcher's generation when the scan started.
+    watch_generation: u64,
 }
 
 /// Read-only workspace state. `tree.dirty` covers the tree overlay only;
@@ -558,6 +607,11 @@ pub struct HostWorkspace {
     /// the next [`Self::store_meta`]. An unchanged harvest clears it, so the
     /// multi-megabyte body is neither rebuilt nor re-serialized.
     cache_dirty: bool,
+    /// inotify-backed dirty set (opt-in: `AGENTVFS_HARVEST_WATCH=1`, or
+    /// [`Self::enable_watch`]). `None` keeps the full-walk path.
+    watch: Option<Arc<DirtyWatch>>,
+    /// Harvests since the last full walk — the periodic full verification.
+    harvests_since_full: std::sync::atomic::AtomicU32,
 }
 
 impl HostWorkspace {
@@ -629,6 +683,8 @@ impl HostWorkspace {
                     },
                     stale: false,
                     cache_dirty: true,
+                    watch: watch_enabled(root),
+                    harvests_since_full: std::sync::atomic::AtomicU32::new(0),
                 };
                 if seeded.is_some() {
                     hw.materialize()?;
@@ -816,6 +872,64 @@ impl HostWorkspace {
     /// with snapshot/apply rather than the directory scan. No `Workspace`
     /// method is called while control is held (they would re-take that lock);
     /// the tree and store are driven directly.
+    /// Start the inotify dirty set for this workspace (idempotent). The
+    /// next harvest is a full walk either way: the fingerprints the
+    /// incremental path trusts must be recorded under an active watcher.
+    pub fn enable_watch(&mut self) -> bool {
+        if self.watch.is_none() {
+            self.watch = DirtyWatch::start(&self.root);
+        }
+        self.harvests_since_full
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.watch.is_some()
+    }
+
+    /// Decide this harvest's scan shape: the watcher's dirty set (plus any
+    /// path the fingerprints cannot speak for) for an incremental scan, or
+    /// `None` for a full walk — no watcher, an anomaly, an empty
+    /// fingerprint cache, or the periodic full verification.
+    fn plan_scan(
+        &self,
+        entries: &BTreeMap<Vec<u8>, Entry>,
+        fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
+    ) -> io::Result<(Option<BTreeSet<Vec<u8>>>, u64)> {
+        let Some(watch) = self.watch.clone() else {
+            return Ok((None, 0));
+        };
+        // Every directory the tree knows must carry a watch before the
+        // dirty set is taken: a change inside an unwatched directory would
+        // otherwise be invisible.
+        for (path, entry) in entries {
+            if entry.kind == EntryKind::Tree && !watch.has_watch(path) {
+                let host = resolve_host_path(&self.root, &vpath_components(path)?, false)?;
+                watch.watch_dir(path, &host);
+            }
+        }
+        let (mut dirty, generation, needs_full) = watch.take_dirty();
+        let since = self
+            .harvests_since_full
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if needs_full || since >= full_walk_every().max(1) || fingerprints.is_empty() {
+            self.harvests_since_full
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            return Ok((None, generation));
+        }
+        // A tree path without a fingerprint cannot be synthesized, and a
+        // fingerprint without a tree entry has no kind to synthesize.
+        for path in entries.keys() {
+            if !fingerprints.contains_key(path) {
+                dirty.insert(path.clone());
+            }
+        }
+        for path in fingerprints.keys() {
+            if !entries.contains_key(path) {
+                dirty.insert(path.clone());
+            }
+        }
+        Ok((Some(dirty), generation))
+    }
+
     pub fn harvest_prepare(&self) -> io::Result<HarvestSnapshot> {
         let _gate = self.ws.repository().lock_shared();
         let _workspace = self.ws.tree().control();
@@ -848,6 +962,7 @@ impl HostWorkspace {
         } else {
             fingerprints.clone()
         };
+        let (dirty, watch_generation) = self.plan_scan(&entries, &fingerprints)?;
         Ok(HarvestSnapshot {
             root: self.root.clone(),
             store: self.ws.repository().store_arc(),
@@ -857,16 +972,35 @@ impl HostWorkspace {
             inode_origins,
             origin_fingerprints: OriginFingerprints::new(origin_fingerprints),
             fingerprints,
+            dirty,
+            watch_generation,
+            watch: self.watch.clone(),
         })
     }
 
     pub fn harvest_scan(snapshot: HarvestSnapshot) -> io::Result<DirScan> {
         let store = &snapshot.store;
-        let mut scanned = scan_directory(
-            &snapshot.root,
-            &snapshot.fingerprints,
-            &snapshot.entries,
-        )?;
+        let watch_generation = snapshot.watch_generation;
+        let (mut scanned, scanned_paths) = match &snapshot.dirty {
+            Some(dirty) => {
+                let (scanned, paths) = scan_dirty(&snapshot, dirty)?;
+                (scanned, Some(paths))
+            }
+            None => {
+                if let Some(watch) = &snapshot.watch {
+                    watch.clear_needs_full();
+                }
+                (
+                    scan_levels(
+                        vec![(b"/".to_vec(), snapshot.root.clone())],
+                        &snapshot.fingerprints,
+                        &snapshot.entries,
+                        snapshot.watch.as_deref(),
+                    )?,
+                    None,
+                )
+            }
+        };
         scanned.sort_by(|a, b| a.vpath.cmp(&b.vpath));
         let present: BTreeSet<Vec<u8>> = scanned.iter().map(|item| item.vpath.clone()).collect();
         let current_inodes: BTreeMap<Vec<u8>, (u64, u64)> = scanned
@@ -1031,6 +1165,8 @@ impl HostWorkspace {
             report,
             inode_origins: previous_inode_ids,
             all_cached,
+            scanned_paths,
+            watch_generation,
         })
     }
 
@@ -1073,7 +1209,27 @@ impl HostWorkspace {
         let stats = scan.stats;
         let scan_all_cached = scan.all_cached;
         let scan_removes_empty = scan.removes.is_empty();
-        validate_scan_stats(&self.root, &stats)?;
+        // Revalidate what the scan actually lstat'd. An incremental scan
+        // trusts the recorded fingerprints for the rest, which holds only
+        // while the watcher saw nothing since the scan started; any event
+        // (or an unhealthy watcher) revalidates every path, as a full scan
+        // does.
+        let incremental = scan.scanned_paths.as_ref().and_then(|paths| {
+            let watch = self.watch.as_ref()?;
+            let (generation, needs_full) = watch.generation();
+            (!needs_full && generation == scan.watch_generation).then_some(paths)
+        });
+        match incremental {
+            Some(paths) => {
+                let subset: BTreeMap<Vec<u8>, ScanStat> = stats
+                    .iter()
+                    .filter(|(path, _)| paths.contains(*path))
+                    .map(|(path, stat)| (path.clone(), *stat))
+                    .collect();
+                validate_scan_stats(&self.root, &subset)?;
+            }
+            None => validate_scan_stats(&self.root, &stats)?,
+        }
 
         let store = self.ws.store();
         for (_, entry) in &scan.upserts {
@@ -1345,19 +1501,23 @@ impl HostWorkspace {
             if std::fs::read(dir.join(name)).is_ok_and(|existing| existing == *body) {
                 continue;
             }
-            let tmp = dir.join(format!("{name}.tmp"));
+            let tmp = meta_tmp_path(&dir, name);
             {
                 let mut f = std::fs::File::create(&tmp)?;
                 f.write_all(body)?;
                 // fdatasync: the data and the size that names it. The mtime
                 // is not needed to read the file back after a crash, and the
                 // rename plus the directory fsync make the name durable.
+                #[cfg(test)]
+                crate::sync_seam::note(crate::sync_seam::SyncKind::WorkspaceFile);
                 f.sync_data()?;
             }
             std::fs::rename(&tmp, dir.join(name))?;
             renamed = true;
         }
         if renamed {
+            #[cfg(test)]
+            crate::sync_seam::note(crate::sync_seam::SyncKind::WorkspaceDir);
             std::fs::File::open(&dir)?.sync_all()?;
         }
         self.cache_dirty = false;
@@ -1457,11 +1617,207 @@ fn attach_validated(
         stale: head != meta.materialized_head,
         meta,
         cache_dirty,
+        watch: watch_enabled(root),
+        harvests_since_full: std::sync::atomic::AtomicU32::new(0),
     })
 }
 
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+/// Whether host workspaces start with the inotify dirty set (opt-in: a
+/// missed event would silently drop a directory change).
+fn watch_from_env() -> bool {
+    std::env::var_os("AGENTVFS_HARVEST_WATCH").is_some_and(|value| value == "1")
+}
+
+fn watch_enabled(root: &Path) -> Option<Arc<DirtyWatch>> {
+    if watch_from_env() {
+        DirtyWatch::start(root)
+    } else {
+        None
+    }
+}
+
+/// Harvests between two forced full walks (the periodic full verification).
+fn full_walk_every() -> u32 {
+    std::env::var_os("AGENTVFS_HARVEST_FULL_EVERY")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
+        .unwrap_or(32)
+}
+
+// Paths the scan lstat'd on THIS thread (the incremental path's work
+// meter). Counted where the work is issued — a level's entry list, or one
+// dirty path — so a level that fans out over worker threads still counts.
+// Thread-local so parallel tests do not pollute each other.
+#[cfg(test)]
+thread_local! {
+    static SCAN_LSTAT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_scanned(paths: usize) {
+    SCAN_LSTAT_CALLS.with(|calls| calls.set(calls.get() + paths as u64));
+}
+
+#[cfg(test)]
+pub(crate) fn scan_lstat_calls_for_test() -> u64 {
+    SCAN_LSTAT_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn seeded(files: usize) -> (tempfile::TempDir, HostWorkspace) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ObjectStore::new_pack(&dir.path().join("store"));
+        store.init_layout().expect("init layout");
+        let repo = Arc::new(Repository::new(store));
+        let root = dir.path().join("ws");
+        let mut ws = HostWorkspace::create(repo, "main", &root, None).expect("create");
+        for index in 0..files {
+            let path = root.join(format!("dir-{}/file-{index}.txt", index % 4));
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, format!("body-{index}")).expect("write");
+        }
+        ws.harvest().expect("first harvest");
+        (dir, ws)
+    }
+
+    /// The incremental path must see exactly what a full walk sees: a
+    /// modification, a creation, a deletion and a metadata-only change all
+    /// land, a harvest with nothing to do lstats nothing, and a full walk
+    /// afterwards finds nothing the incremental one missed.
+    #[test]
+    fn watch_mode_sees_every_change_and_skips_the_walk_when_nothing_moved() {
+        let (dir, mut ws) = seeded(64);
+        let root = dir.path().join("ws");
+        assert!(ws.enable_watch(), "inotify must be available");
+
+        // The first harvest under a watcher is a full walk: the
+        // fingerprints the incremental path trusts must be recorded under it.
+        let before = scan_lstat_calls_for_test();
+        let report = ws.harvest().expect("full harvest");
+        assert_eq!((report.upserted, report.removed), (0, 0));
+        assert!(
+            scan_lstat_calls_for_test() - before >= 68,
+            "the first harvest walks every path"
+        );
+
+        let before = scan_lstat_calls_for_test();
+        let report = ws.harvest().expect("no-change harvest");
+        assert_eq!((report.upserted, report.removed), (0, 0));
+        assert_eq!(
+            scan_lstat_calls_for_test(),
+            before,
+            "nothing moved, so nothing is lstat'd"
+        );
+
+        std::fs::write(root.join("dir-0/file-0.txt"), b"changed").expect("modify");
+        std::fs::write(root.join("dir-1/created.txt"), b"new").expect("create");
+        std::fs::remove_file(root.join("dir-2/file-2.txt")).expect("delete");
+        let chmod_target = root.join("dir-3/file-3.txt");
+        let current = std::fs::metadata(&chmod_target)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        let wanted = if current == 0o600 { 0o644 } else { 0o600 };
+        std::fs::set_permissions(
+            &chmod_target,
+            std::os::unix::fs::PermissionsExt::from_mode(wanted),
+        )
+        .expect("chmod");
+
+        let before = scan_lstat_calls_for_test();
+        let report = ws.harvest().expect("incremental harvest");
+        assert_eq!(report.removed, 1, "the deleted file");
+        assert_eq!(report.upserted, 3, "modified, created, chmod'd");
+        assert!(
+            scan_lstat_calls_for_test() - before <= 8,
+            "only the dirty paths are lstat'd"
+        );
+
+        // A full walk must agree with what the incremental harvest left.
+        ws.watch = None;
+        let report = ws.harvest().expect("full harvest");
+        assert_eq!(
+            (report.upserted, report.removed),
+            (0, 0),
+            "the incremental harvest missed nothing"
+        );
+    }
+
+    /// A directory that appears is walked whole (nothing below it was
+    /// watched), and a directory that disappears takes its recorded
+    /// descendants with it.
+    #[test]
+    fn watch_mode_walks_a_new_subtree_and_drops_a_removed_one() {
+        let (dir, mut ws) = seeded(16);
+        let root = dir.path().join("ws");
+        assert!(ws.enable_watch());
+        ws.harvest().expect("full harvest");
+
+        std::fs::create_dir_all(root.join("fresh/nested")).expect("mkdir");
+        std::fs::write(root.join("fresh/nested/a.txt"), b"a").expect("write");
+        std::fs::write(root.join("fresh/b.txt"), b"b").expect("write");
+        let report = ws.harvest().expect("incremental harvest");
+        assert_eq!((report.upserted, report.removed), (4, 0));
+
+        std::fs::remove_dir_all(root.join("dir-0")).expect("remove");
+        let report = ws.harvest().expect("incremental harvest");
+        assert_eq!((report.upserted, report.removed), (0, 5));
+
+        ws.watch = None;
+        let report = ws.harvest().expect("full harvest");
+        assert_eq!((report.upserted, report.removed), (0, 0));
+    }
+
+    /// An anomaly sends the next harvest down the full-walk path, and the
+    /// periodic full verification fires on its own.
+    #[test]
+    fn watch_mode_falls_back_to_a_full_walk() {
+        let (_dir, mut ws) = seeded(64);
+        assert!(ws.enable_watch());
+        ws.harvest().expect("full harvest");
+        let before = scan_lstat_calls_for_test();
+        ws.harvest().expect("incremental harvest");
+        assert_eq!(scan_lstat_calls_for_test(), before, "nothing moved");
+
+        ws.watch.as_ref().expect("watch").request_full();
+        let before = scan_lstat_calls_for_test();
+        let report = ws.harvest().expect("full harvest");
+        assert_eq!((report.upserted, report.removed), (0, 0));
+        assert!(
+            scan_lstat_calls_for_test() - before >= 68,
+            "an anomaly forces the walk"
+        );
+
+        ws.harvests_since_full
+            .store(full_walk_every() - 1, std::sync::atomic::Ordering::Relaxed);
+        let before = scan_lstat_calls_for_test();
+        ws.harvest().expect("periodic full harvest");
+        assert!(
+            scan_lstat_calls_for_test() - before >= 68,
+            "the periodic verification walks"
+        );
+    }
+
+    /// The default is the full walk: without the opt-in nothing changes.
+    #[test]
+    fn the_full_walk_is_the_default() {
+        if watch_from_env() {
+            return;
+        }
+        let (_dir, mut ws) = seeded(64);
+        assert!(ws.watch.is_none());
+        let before = scan_lstat_calls_for_test();
+        let report = ws.harvest().expect("full harvest");
+        assert_eq!((report.upserted, report.removed), (0, 0));
+        assert!(scan_lstat_calls_for_test() - before >= 68);
+    }
 }
 
 fn os_bytes(b: &[u8]) -> OsString {
@@ -2398,13 +2754,13 @@ fn previous_inode_id(
 /// fingerprint, the file read / symlink read / xattr reads are skipped and
 /// `Scanned::cached` lets [`HarvestSnapshot`]'s consumer reuse the recorded
 /// entry; the O(N) lstat itself always runs.
-fn scan_directory(
-    root: &Path,
+fn scan_levels(
+    mut level: Vec<(Vec<u8>, PathBuf)>,
     fingerprints: &HashMap<Vec<u8>, HostFingerprint>,
     entries: &BTreeMap<Vec<u8>, Entry>,
+    watch: Option<&DirtyWatch>,
 ) -> io::Result<Vec<Scanned>> {
     let mut out = Vec::new();
-    let mut level: Vec<(Vec<u8>, PathBuf)> = vec![(b"/".to_vec(), root.to_path_buf())];
     while !level.is_empty() {
         // Listing a directory is cheap and stays sequential; the per-entry
         // work below — the lstat, the fingerprint comparison and, on a miss,
@@ -2413,6 +2769,12 @@ fn scan_directory(
         // sorted by vpath by the caller, so the level order is free.
         let mut work: Vec<(Vec<u8>, PathBuf)> = Vec::new();
         for (vpath, host) in &level {
+            // The watch goes in BEFORE the listing: a change after this
+            // point must produce an event, so the apply can tell that the
+            // directory moved under the scan.
+            if let Some(watch) = watch {
+                watch.watch_dir(vpath, host);
+            }
             for entry in host.read_dir()? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -2428,6 +2790,8 @@ fn scan_directory(
                 work.push((child_v, entry.path()));
             }
         }
+        #[cfg(test)]
+        count_scanned(work.len());
         let scanned = scan_entries(&work, fingerprints, entries)?;
         level = Vec::new();
         for ((vpath, host), item) in work.into_iter().zip(scanned) {
@@ -2571,6 +2935,139 @@ fn scan_one_entry(
 
 /// Materialize-side walk: relative paths only (kind, host path), metadata
 /// dirs skipped, symlinks recorded without descending.
+/// Whether `path` lies strictly below the directory `prefix`.
+fn is_below(path: &[u8], prefix: &[u8]) -> bool {
+    path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == b'/'
+}
+
+/// One clean path, rebuilt from the stat its last apply recorded. The
+/// watcher says nothing touched the path since, so this is the same item a
+/// cache-hit lstat would have produced.
+fn synthesize_scanned(fingerprint: &HostFingerprint, entry: &Entry) -> Scanned {
+    Scanned {
+        vpath: fingerprint.path.clone(),
+        kind: entry.kind,
+        mode: fingerprint.mode,
+        uid: fingerprint.uid,
+        gid: fingerprint.gid,
+        dev: fingerprint.dev,
+        ino: fingerprint.ino,
+        nlink: fingerprint.nlink,
+        size: fingerprint.size,
+        xattrs: Vec::new(),
+        mtime_sec: fingerprint.mtime_sec,
+        mtime_nsec: fingerprint.mtime_nsec,
+        ctime_sec: fingerprint.ctime_sec,
+        ctime_nsec: fingerprint.ctime_nsec,
+        content: Vec::new(),
+        stream_hash: ZERO_HASH,
+        cached: true,
+    }
+}
+
+/// The incremental scan: lstat exactly the dirty paths (walking the whole
+/// subtree of a directory that appeared or changed kind) and synthesize
+/// every other path from its recorded fingerprint. Returns the full item
+/// list — so the consumer is the full walk's — and the paths that were
+/// really lstat'd.
+fn scan_dirty(
+    snapshot: &HarvestSnapshot,
+    dirty: &BTreeSet<Vec<u8>>,
+) -> io::Result<(Vec<Scanned>, BTreeSet<Vec<u8>>)> {
+    let watch = snapshot.watch.as_deref();
+    let mut out = Vec::new();
+    let mut scanned_paths = BTreeSet::new();
+    // Prefixes whose recorded descendants must not be synthesized: the
+    // directory is gone, or is no longer a directory.
+    let mut dropped: Vec<Vec<u8>> = Vec::new();
+    let mut walked: Vec<Vec<u8>> = Vec::new();
+    for vpath in dirty {
+        if vpath.as_slice() == b"/.agentvfs" || is_below(vpath, b"/.agentvfs") {
+            // The reserved metadata directory is never harvested (the full
+            // walk skips it when listing); its events are noise.
+            continue;
+        }
+        if walked.iter().any(|prefix| is_below(vpath, prefix)) {
+            // Already covered by an ancestor's subtree walk.
+            scanned_paths.insert(vpath.clone());
+            continue;
+        }
+        let comps = vpath_components(vpath)?;
+        let host = resolve_host_path(&snapshot.root, &comps, false)?;
+        let known = snapshot.entries.get(vpath).map(|entry| entry.kind);
+        match std::fs::symlink_metadata(&host) {
+            Ok(md) if md.is_dir() => {
+                if known != Some(EntryKind::Tree) {
+                    // A directory that appeared (or replaced a file):
+                    // nothing below it was watched, so walk it whole.
+                    if let Some(watch) = watch {
+                        watch.watch_dir(vpath, &host);
+                    }
+                    let sub = scan_levels(
+                        vec![(vpath.clone(), host.clone())],
+                        &snapshot.fingerprints,
+                        &snapshot.entries,
+                        watch,
+                    )?;
+                    scanned_paths.extend(sub.iter().map(|item| item.vpath.clone()));
+                    #[cfg(test)]
+                    count_scanned(sub.len());
+                    out.extend(sub);
+                    walked.push(vpath.clone());
+                }
+                #[cfg(test)]
+                count_scanned(1);
+                out.push(scan_one_entry(
+                    vpath.clone(),
+                    &host,
+                    &snapshot.fingerprints,
+                    &snapshot.entries,
+                )?);
+            }
+            Ok(_) => {
+                if known == Some(EntryKind::Tree) {
+                    dropped.push(vpath.clone());
+                    if let Some(watch) = watch {
+                        watch.unwatch_prefix(vpath);
+                    }
+                }
+                #[cfg(test)]
+                count_scanned(1);
+                out.push(scan_one_entry(
+                    vpath.clone(),
+                    &host,
+                    &snapshot.fingerprints,
+                    &snapshot.entries,
+                )?);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                dropped.push(vpath.clone());
+                // A directory moved out of the tree keeps its watch on the
+                // inode: drop it, or its events would name a path that is
+                // no longer here.
+                if let Some(watch) = watch {
+                    watch.unwatch_prefix(vpath);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        scanned_paths.insert(vpath.clone());
+    }
+    for (path, fingerprint) in &snapshot.fingerprints {
+        if dirty.contains(path)
+            || walked.iter().any(|prefix| is_below(path, prefix))
+            || dropped.iter().any(|prefix| is_below(path, prefix))
+        {
+            continue;
+        }
+        let Some(entry) = snapshot.entries.get(path) else {
+            continue;
+        };
+        out.push(synthesize_scanned(fingerprint, entry));
+    }
+    Ok((out, scanned_paths))
+}
+
 fn scan_disk_paths(root: &Path) -> io::Result<Vec<(Vec<u8>, PathBuf, bool)>> {
     let mut out = Vec::new();
     let mut queue: VecDeque<(Vec<u8>, PathBuf)> = VecDeque::new();

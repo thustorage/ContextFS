@@ -2105,3 +2105,70 @@ fn merge_report_and_rename_conflicts_cross_the_authority_wire() {
     assert!(!ours_root.join("nb").exists());
     assert!(!ours_root.join("old").exists());
 }
+
+/// A request that carries a keepalive flag keeps the connection open:
+/// many requests ride one connection and each gets its own one-line reply.
+/// A request without the flag is still answered once and then closed, so an
+/// older client that reads to EOF keeps working.
+#[test]
+fn keepalive_connections_carry_many_requests_and_plain_ones_close() {
+    fn read_line(stream: &mut UnixStream) -> Value {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let read = stream.read(&mut byte).unwrap();
+            assert_eq!(read, 1, "the connection stays open between requests");
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        serde_json::from_slice(&line).expect("one JSON line")
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("keepalive.sock");
+    let mut child = spawn_serve(&tmp.path().join("store"), &sock)
+        .spawn()
+        .unwrap();
+    wait_for_socket(&sock, &mut child);
+
+    let mut stream = UnixStream::connect(&sock).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    for _ in 0..3 {
+        stream
+            .write_all(b"{\"op\":\"ping\",\"keepalive\":true}\n")
+            .unwrap();
+        let response = read_line(&mut stream);
+        assert_eq!(response["ok"], json!(true));
+        assert_eq!(response["result"]["protocol"], json!(PROTOCOL_VERSION));
+    }
+
+    // Without the flag the server answers and closes.
+    stream.write_all(b"{\"op\":\"ping\"}\n").unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let response: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(response["ok"], json!(true));
+
+    // Two keepalive connections at once, interleaved.
+    let mut a = UnixStream::connect(&sock).unwrap();
+    let mut b = UnixStream::connect(&sock).unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for stream in [&mut a, &mut b] {
+        stream
+            .write_all(b"{\"op\":\"ping\",\"keepalive\":true}\n")
+            .unwrap();
+    }
+    for stream in [&mut a, &mut b] {
+        assert_eq!(read_line(stream)["ok"], json!(true));
+    }
+
+    let done = roundtrip(&sock, r#"{"op":"shutdown"}"#);
+    assert_eq!(done["ok"], json!(true));
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+}

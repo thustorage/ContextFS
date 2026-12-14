@@ -718,30 +718,39 @@ impl Repository {
         )
     }
 
+    /// Read-only over the store and the tree, so it shares the commit gate
+    /// (GC and the branch-moving verbs stay out) and takes this tree's own
+    /// control lock: a commit on THIS workspace keeps the head/delta pair
+    /// consistent, and commits on other workspaces no longer park behind a
+    /// status poll.
     pub fn status(
         &self,
         branch: &str,
         tree: &WorkingTree,
     ) -> io::Result<crate::inspection::RepositoryStatus> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
+        let _workspace = tree.control();
         crate::inspection::status(&self.store, branch, tree).map_err(map_cas)
     }
 
+    /// Read-only like [`Self::status`] and gated the same way.
     pub fn live_diff(
         &self,
         branch: &str,
         tree: &WorkingTree,
     ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
+        let _workspace = tree.control();
         crate::inspection::live_diff(&self.store, branch, tree).map_err(map_cas)
     }
 
+    /// Read-only over immutable objects, so it shares the commit gate.
     pub fn committed_diff(
         &self,
         from: &Hash,
         to: &Hash,
     ) -> io::Result<Vec<crate::tree_delta::DeltaOp>> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
         crate::inspection::committed_diff(&self.store, from, to).map_err(map_cas)
     }
 
@@ -750,7 +759,8 @@ impl Repository {
         branch: &str,
         limit: usize,
     ) -> io::Result<Vec<crate::inspection::CommitSummary>> {
-        let _control = self.lock();
+        // One ref read plus immutable objects: the shared gate is enough.
+        let _gate = self.lock_shared();
         let Some(head) = self.store.read_ref(branch).map_err(map_cas)? else {
             return Ok(Vec::new());
         };
@@ -781,8 +791,9 @@ impl Repository {
         }
     }
 
+    /// Read-only over immutable objects, so it shares the commit gate.
     pub fn show(&self, target: &Hash) -> io::Result<crate::inspection::CommitDetails> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
         crate::inspection::show(&self.store, target).map_err(map_cas)
     }
 
@@ -1792,8 +1803,11 @@ impl Repository {
         Ok(stored.plan)
     }
 
+    /// Read-only: a plan is an immutable object behind an atomic pointer,
+    /// and every writer that removes one (`merge_abort`, `merge_commit`)
+    /// takes the exclusive gate, so the shared gate is enough.
     pub fn merge_status(&self, id: &Hash) -> io::Result<MergePlan> {
-        let _control = self.control.write().expect("repository control poisoned");
+        let _gate = self.lock_shared();
         if let Some(rebase) = self.read_rebase_if_present(id)? {
             return Ok(rebase.merge);
         }
@@ -2775,6 +2789,92 @@ mod tests {
                 head,
             }]
         );
+    }
+
+    type InspectionResults = (
+        io::Result<crate::inspection::RepositoryStatus>,
+        io::Result<Vec<crate::tree_delta::DeltaOp>>,
+        io::Result<Vec<crate::inspection::CommitSummary>>,
+        io::Result<crate::inspection::CommitDetails>,
+        io::Result<Vec<crate::tree_delta::DeltaOp>>,
+        io::Result<MergePlan>,
+    );
+
+    /// One thread that runs every read-only inspection verb against the
+    /// seeded branch. The first channel fires before the first call, so a
+    /// timeout on the second is a blocked verb and not a thread that never
+    /// started.
+    fn spawn_inspection_reader(
+        repo: &Arc<Repository>,
+        head: Hash,
+    ) -> (
+        mpsc::Receiver<()>,
+        mpsc::Receiver<InspectionResults>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let repo = Arc::clone(repo);
+        let handle = std::thread::spawn(move || {
+            let tree = WorkingTree::new();
+            started_tx.send(()).unwrap();
+            done_tx
+                .send((
+                    repo.status("main", &tree),
+                    repo.live_diff("main", &tree),
+                    repo.log("main", 10),
+                    repo.show(&head),
+                    repo.committed_diff(&head, &head),
+                    repo.merge_status(&head),
+                ))
+                .unwrap();
+        });
+        (started_rx, done_rx, handle)
+    }
+
+    /// The read-only inspection verbs must run under the SHARED gate, like
+    /// the listings: holding the shared gate here is what a commit in
+    /// flight looks like, and a status poll must not park behind a commit
+    /// on another workspace. The exclusive gate must still exclude them —
+    /// that half separates "shared" from "ungated".
+    #[test]
+    fn read_only_inspection_shares_the_commit_gate() {
+        let (_tmp, repo, head) = seeded_listing_repo();
+        let repo = Arc::new(repo);
+
+        let shared = repo.lock_shared();
+        let (started, done, reader) = spawn_inspection_reader(&repo, head);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (status, live, log, show, committed, plan) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the inspection verbs must complete while a commit holds the shared gate");
+        assert_eq!(status.expect("status").head, Some(head));
+        assert!(
+            live.expect("live_diff").is_empty(),
+            "an empty tree over an empty root"
+        );
+        assert_eq!(log.expect("log").len(), 1);
+        assert_eq!(show.expect("show").summary.id, head);
+        assert!(committed.expect("committed_diff").is_empty());
+        assert_eq!(
+            plan.expect_err("no plan carries the head's id").kind(),
+            io::ErrorKind::NotFound
+        );
+        drop(shared);
+        reader.join().unwrap();
+
+        let exclusive = repo.lock();
+        let (started, done, reader) = spawn_inspection_reader(&repo, head);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            done.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the exclusive gate must still exclude the inspection verbs"
+        );
+        drop(exclusive);
+        let _results = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the verbs must run once the exclusive gate drops");
+        reader.join().unwrap();
     }
 
     fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {

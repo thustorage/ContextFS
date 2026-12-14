@@ -762,6 +762,8 @@ impl ObjectStore {
     }
 
     pub fn read_commit(&self, hash: &Hash) -> Result<Commit> {
+        #[cfg(test)]
+        read_seam::note_commit_read();
         decode_commit(&self.read_object(COMMIT_TAG, hash)?)
     }
 
@@ -1759,6 +1761,26 @@ fn tmp_counter() -> u64 {
         .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs() << 20))
         .unwrap_or(0);
     t ^ n ^ (std::process::id() as u64) << 40
+}
+
+/// Test-only: counts `read_commit` calls on the calling thread, so a test
+/// can pin a walk's complexity without timing it. Thread-local, so the
+/// parallel lib suite cannot cross-contaminate.
+#[cfg(test)]
+pub(crate) mod read_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMMIT_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note_commit_read() {
+        COMMIT_READS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(crate) fn take_commit_reads() -> usize {
+        COMMIT_READS.with(|count| count.replace(0))
+    }
 }
 
 #[cfg(test)]

@@ -543,8 +543,11 @@ pub fn merge_base(store: &ObjectStore, ours: &Hash, theirs: &Hash) -> Result<Opt
     if ours == theirs {
         return Ok(Some(*ours));
     }
-    let ours_ancestors = commit_ancestors(store, ours)?;
-    let theirs_ancestors = commit_ancestors(store, theirs)?;
+    // One memoized walk covers both sides: a commit reached from one side is
+    // not read again for the other.
+    let mut parents: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    let ours_ancestors = ancestors_with_parents(store, ours, &mut parents)?;
+    let theirs_ancestors = ancestors_with_parents(store, theirs, &mut parents)?;
     let common: BTreeSet<Hash> = ours_ancestors
         .intersection(&theirs_ancestors)
         .copied()
@@ -552,27 +555,30 @@ pub fn merge_base(store: &ObjectStore, ours: &Hash, theirs: &Hash) -> Result<Opt
     if common.is_empty() {
         return Ok(None);
     }
-    // Drop every candidate that is a strict ancestor of another common
-    // ancestor; the survivors are the maximal common ancestors.
-    let mut candidate_ancestors: HashMap<Hash, HashSet<Hash>> = HashMap::new();
+    // A common ancestor is maximal iff no OTHER common ancestor names it as
+    // a parent: every commit on a path between two common ancestors is
+    // itself common (an ancestor of a common ancestor is common to both
+    // sides), so a strict-ancestor candidate always has a common child. One
+    // pass over the common set answers it. Walking the full ancestry of
+    // every candidate — the previous shape — is O(history^2) reads per call
+    // once the shared history is deep: one fan-in step over a 3,000-commit
+    // branch read about 4.5 million commits.
+    let mut dominated: HashSet<Hash> = HashSet::new();
     for candidate in &common {
-        candidate_ancestors.insert(*candidate, commit_ancestors(store, candidate)?);
+        if let Some(candidate_parents) = parents.get(candidate) {
+            for parent in candidate_parents {
+                if common.contains(parent) {
+                    dominated.insert(*parent);
+                }
+            }
+        }
     }
-    let best: Vec<Hash> = common
-        .iter()
-        .filter(|candidate| {
-            !common.iter().any(|other| {
-                other != *candidate
-                    && candidate_ancestors
-                        .get(other)
-                        .is_some_and(|set| set.contains(candidate))
-            })
-        })
-        .copied()
-        .collect();
     // P132 determinism strategy: lexicographically lowest hash among the
     // maximal common ancestors (see module docs).
-    Ok(best.into_iter().min())
+    Ok(common
+        .into_iter()
+        .filter(|candidate| !dominated.contains(candidate))
+        .min())
 }
 
 /// Three-way tree merge of `base`, `ours` and `theirs`. Each argument may
@@ -1454,18 +1460,29 @@ impl<'a> ReportBuilder<'a> {
     }
 }
 
-/// Every commit reachable from `start` (inclusive), over all parent chains.
-fn commit_ancestors(store: &ObjectStore, start: &Hash) -> Result<HashSet<Hash>> {
+/// Every commit reachable from `start` (inclusive), over all parent chains,
+/// recording each visited commit's parents in `parents` so the caller can
+/// walk the DAG afterwards without reading a commit twice.
+fn ancestors_with_parents(
+    store: &ObjectStore,
+    start: &Hash,
+    parents: &mut HashMap<Hash, Vec<Hash>>,
+) -> Result<HashSet<Hash>> {
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut queue: Vec<Hash> = vec![*start];
     while let Some(hash) = queue.pop() {
         if !seen.insert(hash) {
             continue;
         }
-        let commit = store.read_commit(&hash)?;
-        for parent in commit.parents {
-            if !seen.contains(&parent) {
-                queue.push(parent);
+        if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(hash) {
+            let commit = store.read_commit(&hash)?;
+            slot.insert(commit.parents);
+        }
+        if let Some(commit_parents) = parents.get(&hash) {
+            for parent in commit_parents {
+                if !seen.contains(parent) {
+                    queue.push(*parent);
+                }
             }
         }
     }
@@ -3319,6 +3336,31 @@ mod tests {
         // through its first parent.
         let c = commit_entries(&s, &[("/a", f(b"x")), ("/c", f(b"c"))], vec![x.clone()]);
         assert_eq!(merge_base(&s, &m1, &c).unwrap(), Some(x));
+    }
+
+    /// The maximal-common-ancestor pass must stay linear in the history. The
+    /// previous shape walked the full ancestry of EVERY common ancestor,
+    /// which is O(history^2) commit reads per call once the shared history
+    /// is deep — one fan-in step over a 3,000-commit branch read about 4.5
+    /// million commits.
+    #[test]
+    fn merge_base_reads_each_commit_once_over_a_deep_history() {
+        let (_dir, s) = tmp_store();
+        let mut head = commit_entries(&s, &[("/a", f(b"root"))], vec![]);
+        for i in 0..200u32 {
+            head = commit_entries(&s, &[("/a", f(format!("t{i}").as_bytes()))], vec![head]);
+        }
+        let ours = commit_entries(&s, &[("/a", f(b"ours")), ("/o", f(b"o"))], vec![head]);
+        let theirs = commit_entries(&s, &[("/a", f(b"theirs")), ("/t", f(b"t"))], vec![head]);
+
+        crate::object_store::read_seam::take_commit_reads();
+        let base = merge_base(&s, &ours, &theirs).unwrap();
+        let reads = crate::object_store::read_seam::take_commit_reads();
+        assert_eq!(base, Some(head));
+        assert!(
+            reads <= 203,
+            "merge_base read {reads} commits for a 203-commit history"
+        );
     }
 
     #[test]

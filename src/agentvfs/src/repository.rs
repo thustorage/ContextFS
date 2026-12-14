@@ -361,10 +361,12 @@ struct WorkspaceRegistration {
 
 pub struct Repository {
     store: Arc<ObjectStore>,
-    /// Repo-wide gate. Exclusive for GC, every branch-moving verb and every
-    /// durable fan-in write; shared for the per-workspace commit path and
-    /// the read-only report/ref listings. Lock order: control -> workspaces
-    /// -> tree (and tree.control() inside the shared gate).
+    /// Repo-wide gate. Exclusive for GC, every branch-moving verb, the
+    /// fan-in report's creation and forget, and the fan-in merge commit;
+    /// shared for the per-workspace commit path, the read-only report/ref
+    /// listings, and the fan-in step's plan build, plan/report writes and
+    /// publication probe — none of which move a ref. Lock order: control ->
+    /// workspaces -> tree (and tree.control() inside the shared gate).
     control: RwLock<()>,
     fan_in_operations: Mutex<()>,
     fan_in_replan_hook: Mutex<Option<FanInReplanHook>>,
@@ -425,7 +427,10 @@ impl Repository {
     /// workspace, so GC and the branch-moving verbs stay out without
     /// serializing commits against each other. The read-only listings
     /// (`fan_in_status`, `fan_in_reports`, `remote_refs`) hold it too:
-    /// everything they read is written only under the exclusive gate.
+    /// everything they read is written only under the exclusive gate. A
+    /// fan-in step holds it for its plan build, its plan/report writes and
+    /// its publication probe; the merge commit that moves the target ref
+    /// still takes the exclusive gate.
     pub(crate) fn lock_shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.control.read().expect("repository control poisoned")
     }
@@ -1254,23 +1259,19 @@ impl Repository {
                 &self.merge_context(),
             );
         }
-        let _control = self.lock();
-        let ours = self
-            .store
-            .read_ref(target)
-            .map_err(map_cas)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("agentvfs: target branch '{target}' has no head"),
-                )
-            })?;
-        if self.store.object_tag(&source).map_err(map_cas)?.as_slice() != COMMIT_TAG {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "agentvfs: fan-in source must name a commit",
-            ));
+        // A commit target moves no ref below, so the build runs under the
+        // shared gate; a legacy tree ref is normalized by resetting the
+        // branch, which keeps the exclusive gate.
+        let gate = self.lock_shared();
+        let ours = self.plan_target_head(target)?;
+        if self.is_commit(ours)? {
+            self.require_commit_source(source)?;
+            return self.build_merge_plan(ours, source, target);
         }
+        drop(gate);
+        let _control = self.lock();
+        let ours = self.plan_target_head(target)?;
+        self.require_commit_source(source)?;
         let ours = self.normalize_merge_ref(target, ours)?;
         self.build_merge_plan(ours, source, target)
     }
@@ -1311,9 +1312,48 @@ impl Repository {
         ctx: &crate::merge::MergeContext<'_>,
         provenance: Option<&CommitProvenance>,
     ) -> io::Result<MergePlan> {
+        // A commit target moves no ref below, so the build runs under the
+        // shared gate and commits on other workspaces keep going; the plan
+        // records `ours` and the publish-time CAS rejects it if the branch
+        // advanced meanwhile. A legacy tree ref is normalized by resetting
+        // the branch (a commit mint, a reflog entry and a CAS), which keeps
+        // the exclusive gate.
+        let gate = self.lock_shared();
+        let ours = self.plan_target_head(target)?;
+        if self.is_commit(ours)? {
+            self.require_commit_source(source)?;
+            return self.build_and_store_plan(ours, source, target, ctx, provenance);
+        }
+        drop(gate);
         let _control = self.lock();
-        let ours = self
-            .store
+        let ours = self.plan_target_head(target)?;
+        self.require_commit_source(source)?;
+        let ours = self.normalize_merge_ref(target, ours)?;
+        self.build_and_store_plan(ours, source, target, ctx, provenance)
+    }
+
+    /// Build the plan against `ours`, mint its prepared commit when a
+    /// provenance is given, and store it. The caller's gate guard is still
+    /// alive for the whole call.
+    fn build_and_store_plan(
+        &self,
+        ours: Hash,
+        source: Hash,
+        target: &str,
+        ctx: &crate::merge::MergeContext<'_>,
+        provenance: Option<&CommitProvenance>,
+    ) -> io::Result<MergePlan> {
+        let (mut plan, report) = self.build_merge_plan_ctx(ours, source, target, ctx)?;
+        if let Some(provenance) = provenance {
+            self.prepare_link_free_merge_commit(&mut plan, provenance)?;
+        }
+        self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
+        Ok(plan)
+    }
+
+    /// The target head a plan is built against.
+    fn plan_target_head(&self, target: &str) -> io::Result<Hash> {
+        self.store
             .read_ref(target)
             .map_err(map_cas)?
             .ok_or_else(|| {
@@ -1321,20 +1361,21 @@ impl Repository {
                     io::ErrorKind::NotFound,
                     format!("agentvfs: target branch '{target}' has no head"),
                 )
-            })?;
-        if self.store.object_tag(&source).map_err(map_cas)?.as_slice() != COMMIT_TAG {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "agentvfs: fan-in source must name a commit",
-            ));
+            })
+    }
+
+    fn is_commit(&self, hash: Hash) -> io::Result<bool> {
+        Ok(self.store.object_tag(&hash).map_err(map_cas)?.as_slice() == COMMIT_TAG)
+    }
+
+    fn require_commit_source(&self, source: Hash) -> io::Result<()> {
+        if self.is_commit(source)? {
+            return Ok(());
         }
-        let ours = self.normalize_merge_ref(target, ours)?;
-        let (mut plan, report) = self.build_merge_plan_ctx(ours, source, target, ctx)?;
-        if let Some(provenance) = provenance {
-            self.prepare_link_free_merge_commit(&mut plan, provenance)?;
-        }
-        self.write_merge_plan_ctx(&plan, report, &ctx.options)?;
-        Ok(plan)
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agentvfs: fan-in source must name a commit",
+        ))
     }
 
     pub fn merge_plan(&self, source: &str, target: &str) -> io::Result<MergePlan> {
@@ -2892,5 +2933,159 @@ mod tests {
                 "{branch} must carry its commits"
             );
         }
+    }
+
+    /// A repository whose `main` and `feature` diverged from a common
+    /// commit on different paths, so a plan between them is a clean
+    /// three-way merge.
+    fn plan_repo(extended: bool) -> (tempfile::TempDir, Repository, Hash, Hash) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let mut repo = Repository::new(store);
+        if extended {
+            repo.configure_merge(crate::merge::MergeOptions::default(), None)
+                .unwrap();
+        }
+        let base = repo
+            .commit_tree("main", plan_tree(repo.store(), &[(b"/f", b"base")]))
+            .unwrap();
+        repo.store().write_ref("feature", &base.commit).unwrap();
+        let theirs = repo
+            .commit_tree(
+                "feature",
+                plan_tree(repo.store(), &[(b"/f", b"base"), (b"/theirs", b"t")]),
+            )
+            .unwrap();
+        let ours = repo
+            .commit_tree(
+                "main",
+                plan_tree(repo.store(), &[(b"/f", b"base"), (b"/ours", b"o")]),
+            )
+            .unwrap();
+        (tmp, repo, ours.commit, theirs.commit)
+    }
+
+    fn plan_tree(store: &ObjectStore, files: &[(&[u8], &[u8])]) -> Hash {
+        let tree = WorkingTree::new();
+        for (path, body) in files {
+            tree.upsert(
+                path,
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: store.write_blob(body).unwrap(),
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: None,
+                },
+            );
+        }
+        crate::tree_serialize::serialize_working_tree_v2(&tree, store, &mut Vec::new(), None)
+            .unwrap()
+    }
+
+    /// One thread that builds a fan-in plan against `main`. The first
+    /// channel fires before the call, so a timeout on the second is a
+    /// blocked build and not a thread that never started.
+    fn spawn_plan_builder(
+        repo: &Arc<Repository>,
+        source: Hash,
+    ) -> (
+        mpsc::Receiver<()>,
+        mpsc::Receiver<io::Result<crate::merge_state::MergePlan>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let repo = Arc::clone(repo);
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx
+                .send(repo.prepare_merge_plan_from_commit_with_provenance(
+                    source,
+                    "main",
+                    &CommitProvenance::default(),
+                ))
+                .unwrap();
+        });
+        (started_rx, done_rx, handle)
+    }
+
+    /// A fan-in plan build must run under the SHARED gate. Holding the shared
+    /// gate here is what a commit in flight looks like: under the exclusive
+    /// gate (the old code) every plan build parked every other workspace's
+    /// commit behind it, and the build is the step's CPU-heavy half. The
+    /// exclusive gate must still exclude it — that half separates "shared"
+    /// from "ungated".
+    #[test]
+    fn plan_build_runs_under_the_shared_gate() {
+        for extended in [false, true] {
+            let (_tmp, repo, _ours, theirs) = plan_repo(extended);
+            let repo = Arc::new(repo);
+
+            let shared = repo.lock_shared();
+            let (started, done, builder) = spawn_plan_builder(&repo, theirs);
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            let plan = done
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a plan build must complete while a commit holds the shared gate")
+                .expect("plan build");
+            assert_eq!(plan.kind, crate::merge::MergeKind::Merge);
+            assert!(plan.conflicts.is_empty());
+            assert_eq!(
+                plan.prepared_commit.is_some(),
+                extended,
+                "only the extended path mints the prepared commit"
+            );
+            drop(shared);
+            builder.join().unwrap();
+
+            let exclusive = repo.lock();
+            let (started, done, builder) = spawn_plan_builder(&repo, theirs);
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(
+                done.recv_timeout(Duration::from_millis(250)).is_err(),
+                "the exclusive gate must still exclude a plan build"
+            );
+            drop(exclusive);
+            done.recv_timeout(Duration::from_secs(10))
+                .expect("the build must run once the exclusive gate drops")
+                .expect("plan build");
+            builder.join().unwrap();
+        }
+    }
+
+    /// A legacy tree ref is normalized by RESETTING the branch (a commit
+    /// mint, a reflog entry and a CAS), so that leg keeps the exclusive gate
+    /// even though a commit target shares it.
+    #[test]
+    fn a_legacy_tree_ref_plan_build_keeps_the_exclusive_gate() {
+        let (_tmp, repo, _ours, theirs) = plan_repo(false);
+        let legacy = plan_tree(repo.store(), &[(b"/legacy", b"legacy")]);
+        repo.store().write_ref("main", &legacy).unwrap();
+        let repo = Arc::new(repo);
+
+        let shared = repo.lock_shared();
+        let (started, done, builder) = spawn_plan_builder(&repo, theirs);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            done.recv_timeout(Duration::from_millis(250)).is_err(),
+            "normalizing a legacy tree ref must wait for the exclusive gate"
+        );
+        drop(shared);
+        // The plan itself may not build (the normalized root shares no
+        // ancestor with the source); what matters is that the call finished
+        // and that the branch now names a commit.
+        let _ = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the call must finish once the gate drops");
+        builder.join().unwrap();
+        let head = repo.store().read_ref("main").unwrap().unwrap();
+        assert_eq!(
+            repo.store().object_tag(&head).unwrap().as_slice(),
+            COMMIT_TAG.as_slice(),
+            "the branch must name a commit after normalization"
+        );
     }
 }

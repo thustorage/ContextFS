@@ -111,6 +111,9 @@ pub const META_DIR: &str = ".agentvfs";
 pub const XATTR_MTIME: &[u8] = b"agentvfs.mtime";
 
 const META_FILE: &str = "workspace.json";
+/// The per-path half of the metadata ([`WorkspaceCache`]), beside the
+/// heads file so a commit never rewrites it.
+const CACHE_FILE: &str = "workspace.cache.json";
 const RESERVED_COMPONENT: &[u8] = b".agentvfs";
 const RESERVED_XATTR_PREFIX: &[u8] = b"agentvfs.";
 const XATTR_RETRY_LIMIT: usize = 8;
@@ -138,6 +141,35 @@ pub struct WorkspaceMeta {
     /// before the cache existed readable.
     #[serde(default)]
     pub fingerprints: Vec<HostFingerprint>,
+}
+
+/// The durable half of [`WorkspaceMeta`], written to `workspace.json`: the
+/// format, the branch, and the two heads. A commit moves only these, so the
+/// per-path arrays never ride along on a heads-only write.
+#[derive(Serialize)]
+struct WorkspaceHeads<'a> {
+    format: u32,
+    branch: &'a str,
+    materialized_head: Option<Hash>,
+    committed_head: Option<Hash>,
+}
+
+/// The per-path half, written to `workspace.cache.json`: the inode origins
+/// and the stat fingerprints. Both are latency caches over the host
+/// directory and the tree — any miss falls back to the full read — so they
+/// are kept out of the file a commit rewrites.
+#[derive(Serialize)]
+struct WorkspaceCacheRef<'a> {
+    inode_origins: &'a [InodeOrigin],
+    fingerprints: &'a [HostFingerprint],
+}
+
+#[derive(Deserialize)]
+struct WorkspaceCache {
+    #[serde(default)]
+    inode_origins: Vec<InodeOrigin>,
+    #[serde(default)]
+    fingerprints: Vec<HostFingerprint>,
 }
 
 /// Stat-shape identity of one host path, persisted in
@@ -1213,9 +1245,12 @@ impl HostWorkspace {
     }
 
     /// Metadata writes go through a same-directory temp file with
-    /// `sync_all`, an atomic rename over the final name, and a directory
-    /// fsync — a crash can leave a stale metadata file, never a truncated
-    /// JSON body.
+    /// `sync_data`, an atomic rename over the final name, and one directory
+    /// fsync — a crash can leave a stale file, never a truncated JSON body.
+    ///
+    /// The two halves are written independently: a commit changes only the
+    /// heads, so it rewrites a few hundred bytes instead of the whole
+    /// per-path cache.
     fn store_meta(&self) -> io::Result<()> {
         let dir = self.root.join(META_DIR);
         match std::fs::symlink_metadata(&dir) {
@@ -1228,24 +1263,42 @@ impl HostWorkspace {
             }
             Err(e) => return Err(e),
         }
-        let body = serde_json::to_vec(&self.meta)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        // Byte-identical metadata: skip the tmp write, both fsyncs, and the
-        // rename. A re-harvest or commit that changes no fingerprint lands
-        // here, and on a network filesystem the fsyncs dominate the call.
-        if let Ok(existing) = std::fs::read(dir.join(META_FILE)) {
-            if existing == body {
-                return Ok(());
+        let heads = serde_json::to_vec(&WorkspaceHeads {
+            format: self.meta.format,
+            branch: &self.meta.branch,
+            materialized_head: self.meta.materialized_head,
+            committed_head: self.meta.committed_head,
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let cache = serde_json::to_vec(&WorkspaceCacheRef {
+            inode_origins: &self.meta.inode_origins,
+            fingerprints: &self.meta.fingerprints,
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut renamed = false;
+        for (name, body) in [(META_FILE, &heads), (CACHE_FILE, &cache)] {
+            // Byte-identical content: skip the tmp write, the fdatasync and
+            // the rename. A re-harvest that changes no fingerprint lands
+            // here, and on a network filesystem the syncs dominate the call.
+            if std::fs::read(dir.join(name)).is_ok_and(|existing| existing == *body) {
+                continue;
             }
+            let tmp = dir.join(format!("{name}.tmp"));
+            {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(body)?;
+                // fdatasync: the data and the size that names it. The mtime
+                // is not needed to read the file back after a crash, and the
+                // rename plus the directory fsync make the name durable.
+                f.sync_data()?;
+            }
+            std::fs::rename(&tmp, dir.join(name))?;
+            renamed = true;
         }
-        let tmp = dir.join(format!("{META_FILE}.tmp"));
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&body)?;
-            f.sync_all()?;
+        if renamed {
+            std::fs::File::open(&dir)?.sync_all()?;
         }
-        std::fs::rename(&tmp, dir.join(META_FILE))?;
-        std::fs::File::open(&dir)?.sync_all()
+        Ok(())
     }
 }
 
@@ -1366,7 +1419,7 @@ fn read_meta_opt(root: &Path) -> io::Result<Option<WorkspaceMeta>> {
         return Err(invalid(format!("{} is a symlink", path.display())));
     }
     let body = std::fs::read(&path)?;
-    let meta: WorkspaceMeta = serde_json::from_slice(&body).map_err(|e| {
+    let mut meta: WorkspaceMeta = serde_json::from_slice(&body).map_err(|e| {
         invalid(format!(
             "host workspace metadata {} is corrupt: {e}",
             path.display()
@@ -1384,6 +1437,27 @@ fn read_meta_opt(root: &Path) -> io::Result<Option<WorkspaceMeta>> {
             "host workspace metadata {} names no branch",
             path.display()
         )));
+    }
+    if meta.inode_origins.is_empty() && meta.fingerprints.is_empty() {
+        // The per-path half lives beside the heads file. Metadata written
+        // before the split still carries the arrays inline, which is why an
+        // inline copy wins over the cache file.
+        let cache_path = dir.join(CACHE_FILE);
+        let Ok(md) = std::fs::symlink_metadata(&cache_path) else {
+            return Ok(Some(meta));
+        };
+        if md.is_symlink() {
+            return Err(invalid(format!("{} is a symlink", cache_path.display())));
+        }
+        let body = std::fs::read(&cache_path)?;
+        let cache: WorkspaceCache = serde_json::from_slice(&body).map_err(|e| {
+            invalid(format!(
+                "host workspace cache {} is corrupt: {e}",
+                cache_path.display()
+            ))
+        })?;
+        meta.inode_origins = cache.inode_origins;
+        meta.fingerprints = cache.fingerprints;
     }
     Ok(Some(meta))
 }

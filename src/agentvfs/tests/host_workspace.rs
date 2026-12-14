@@ -1239,7 +1239,8 @@ fn harvest_cache_catches_same_size_same_mtime_rewrite_after_restart() {
 }
 
 /// No-modification restart: the warm harvest upserts nothing, and the
-/// fingerprints survive the restart boundary in `.agentvfs/workspace.json`.
+/// fingerprints survive the restart boundary in
+/// `.agentvfs/workspace.cache.json`.
 #[test]
 fn harvest_cache_persists_across_restart_and_stays_clean_without_changes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1256,8 +1257,13 @@ fn harvest_cache_persists_across_restart_and_stays_clean_without_changes() {
     let report = ws.harvest().unwrap();
     assert_eq!((report.upserted, report.removed), (0, 0), "{report:?}");
     let fingerprints = ws.metadata().fingerprints.clone();
+    let heads = std::fs::read_to_string(root.join(".agentvfs/workspace.json")).unwrap();
     assert!(
-        std::fs::read_to_string(root.join(".agentvfs/workspace.json"))
+        !heads.contains("\"fingerprints\"") && !heads.contains("\"inode_origins\""),
+        "the per-path cache must stay out of the heads file: {heads}"
+    );
+    assert!(
+        std::fs::read_to_string(root.join(".agentvfs/workspace.cache.json"))
             .unwrap()
             .contains("\"fingerprints\""),
         "the fingerprints must be persisted, not just in-memory"
@@ -1268,6 +1274,89 @@ fn harvest_cache_persists_across_restart_and_stays_clean_without_changes() {
     assert_eq!(ws.metadata().fingerprints, fingerprints);
     let report = ws.harvest().unwrap();
     assert_eq!((report.upserted, report.removed), (0, 0), "{report:?}");
+}
+
+/// A commit moves only the two heads, so it must rewrite `workspace.json`
+/// and leave the per-path cache file exactly as it was — same inode, same
+/// bytes. Before the split a commit rewrote every fingerprint with it.
+#[test]
+fn a_heads_only_commit_leaves_the_per_path_cache_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_repo, mut ws) = create_in(tmp.path(), "heads-only", "main");
+    let root = root_of(&ws);
+    for i in 0..20u32 {
+        write_disk(&root, &format!("f{i}.txt"), format!("body {i}").as_bytes());
+    }
+    ws.harvest().unwrap();
+    ws.commit(&CommitProvenance::default()).unwrap();
+
+    let heads = root.join(".agentvfs/workspace.json");
+    let cache = root.join(".agentvfs/workspace.cache.json");
+    let before = std::fs::metadata(&cache).unwrap();
+    let bytes_before = std::fs::read(&cache).unwrap();
+    assert!(
+        bytes_before.len() > 1024,
+        "the cache must carry 20 fingerprints, got {} bytes",
+        bytes_before.len()
+    );
+    assert!(
+        std::fs::metadata(&heads).unwrap().len() < 512,
+        "the heads file must stay tiny"
+    );
+
+    // An API-only edit: the directory, and so every fingerprint, is untouched.
+    put_file_api(ws.workspace(), b"/api.txt", b"api");
+    let published = ws.commit(&CommitProvenance::default()).unwrap();
+    assert_eq!(ws.metadata().committed_head, Some(published.commit));
+
+    let after = std::fs::metadata(&cache).unwrap();
+    assert_eq!(
+        after.ino(),
+        before.ino(),
+        "a heads-only commit must not rewrite the cache"
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), bytes_before);
+}
+
+/// Metadata written before the split carries the arrays inline in
+/// `workspace.json`; it must still load, and the next metadata write moves
+/// them into the cache file.
+#[test]
+fn inline_metadata_from_before_the_split_still_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut ws) = create_in(tmp.path(), "inline-meta", "main");
+    let root = root_of(&ws);
+    seed_committed(&mut ws, &[("a.txt", b"one"), ("sub/c.txt", b"two")]);
+    let fingerprints = ws.metadata().fingerprints.clone();
+    assert!(!fingerprints.is_empty());
+    drop(ws);
+
+    // Rebuild the pre-split single file: the heads plus the arrays inline.
+    let heads = std::fs::read_to_string(root.join(".agentvfs/workspace.json")).unwrap();
+    let cache = std::fs::read_to_string(root.join(".agentvfs/workspace.cache.json")).unwrap();
+    let inline = format!(
+        "{},{}",
+        heads.trim_end().trim_end_matches('}'),
+        cache.trim_start().trim_start_matches('{')
+    );
+    std::fs::write(root.join(".agentvfs/workspace.json"), &inline).unwrap();
+    std::fs::remove_file(root.join(".agentvfs/workspace.cache.json")).unwrap();
+
+    let mut ws = HostWorkspace::attach(repo, &root).unwrap();
+    assert_eq!(ws.metadata().fingerprints, fingerprints);
+    let report = ws.harvest().unwrap();
+    assert_eq!(
+        (report.upserted, report.removed),
+        (0, 0),
+        "the inline cache must still hit: {report:?}"
+    );
+    let heads = std::fs::read_to_string(root.join(".agentvfs/workspace.json")).unwrap();
+    assert!(!heads.contains("\"fingerprints\""), "{heads}");
+    assert!(
+        std::fs::read_to_string(root.join(".agentvfs/workspace.cache.json"))
+            .unwrap()
+            .contains("\"fingerprints\"")
+    );
 }
 
 /// chmod, xattr changes, hardlink creation, and rename must each take the

@@ -38,8 +38,13 @@ fn write_report_control_held(
 /// Publish without a durable-state hint: the store reloads the journal chain
 /// to compute the delta. Correct anywhere; the step engine passes its own
 /// state through `ReportWriter` to skip that reload.
+///
+/// The shared gate is enough: a report's pointer belongs to one operation
+/// (the `fan_in_operations` lock serializes its writers), every record is
+/// durable before the pointer's atomic rename, and `fan_in_forget` — the
+/// only thing that removes a pointer — takes the exclusive gate.
 fn write_report(repo: &Repository, report: &FanInReport) -> io::Result<StoredFanInReport> {
-    let _control = repo.lock();
+    let _gate = repo.lock_shared();
     write_report_control_held(repo, report, None)
 }
 
@@ -86,7 +91,7 @@ impl<'a> ReportWriter<'a> {
         if self.state == Some(hash) {
             return Ok(());
         }
-        let _control = self.repo.lock();
+        let _gate = self.repo.lock_shared();
         let stored = write_report_control_held(self.repo, report, self.durable.as_ref())?;
         self.state = Some(hash);
         self.durable = Some(stored);
@@ -94,8 +99,10 @@ impl<'a> ReportWriter<'a> {
     }
 }
 
+/// A plan is one immutable, id-addressed object: nothing below moves a ref,
+/// so storing it shares the commit gate.
 fn write_merge_plan(repo: &Repository, plan: &MergePlan) -> io::Result<()> {
-    let _control = repo.lock();
+    let _gate = repo.lock_shared();
     repo.store().write_merge_plan(plan).map_err(map_cas)?;
     Ok(())
 }
@@ -192,12 +199,15 @@ fn request_matches(report: &FanInReport, request: &FanInRequest) -> bool {
             .eq(request.sources.iter().map(String::as_str))
 }
 
+/// The commit this plan already published, if the target head's ancestry
+/// holds it. A pure read, so it shares the commit gate: a fan-in step no
+/// longer parks other workspaces behind its ancestry walk.
 fn find_publication(
     repo: &Repository,
     plan: &MergePlan,
     target_head: Hash,
 ) -> io::Result<Option<Hash>> {
-    let _control = repo.lock();
+    let _gate = repo.lock_shared();
     if repo
         .store()
         .object_tag(&target_head)
@@ -225,6 +235,14 @@ fn find_publication(
         };
         if matched {
             best = Some(best.map_or(hash, |current: Hash| current.min(hash)));
+        }
+        // What a plan publishes sits at or above BOTH of its parents: a Merge
+        // commit has `ours` and `theirs` as parents, and a FastForward /
+        // UpToDate match is `theirs` / `ours` itself. So the walk stops at
+        // either instead of reading the whole history on every step — a
+        // divergent `theirs` must not walk down its own ancestry either.
+        if hash == plan.ours || hash == plan.theirs {
+            continue;
         }
         stack.extend(commit.parents);
     }
@@ -688,4 +706,208 @@ pub(crate) fn forget(repo: &Repository, operation_id: &str) -> io::Result<bool> 
     repo.store()
         .delete_fan_in_report(operation_id)
         .map_err(map_cas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commit::Commit;
+    use crate::merge_state::MergePlanStatus;
+    use crate::object_store::ObjectStore;
+    use crate::repository::CommitProvenance;
+    use crate::working_tree::{Entry, EntryKind, WorkingTree};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn step_tree(store: &ObjectStore, files: &[(&[u8], &[u8])]) -> Hash {
+        let tree = WorkingTree::new();
+        for (path, body) in files {
+            tree.upsert(
+                path,
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: store.write_blob(body).unwrap(),
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: None,
+                },
+            );
+        }
+        crate::tree_serialize::serialize_working_tree_v2(&tree, store, &mut Vec::new(), None)
+            .unwrap()
+    }
+
+    /// One thread that runs the three step-side helpers a fan-in step calls
+    /// outside `merge_commit`. The first channel fires before the first
+    /// call, so a timeout on the second is a blocked helper and not a thread
+    /// that never started.
+    fn spawn_step_helpers(
+        repo: &Arc<Repository>,
+        report: FanInReport,
+        plan: MergePlan,
+        head: Hash,
+    ) -> (
+        mpsc::Receiver<()>,
+        mpsc::Receiver<io::Result<()>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let repo = Arc::clone(repo);
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = write_report(&repo, &report)
+                .map(|_| ())
+                .and_then(|()| write_merge_plan(&repo, &plan))
+                .and_then(|()| find_publication(&repo, &plan, head).map(|_| ()));
+            done_tx.send(result).unwrap();
+        });
+        (started_rx, done_rx, handle)
+    }
+
+    #[test]
+    fn report_plan_and_publication_probe_share_the_commit_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let repo = Arc::new(Repository::new(store));
+        let head = repo
+            .commit_tree("main", step_tree(repo.store(), &[(b"/f", b"one")]))
+            .unwrap()
+            .commit;
+        let report = FanInReport {
+            operation_id: "op-gate".to_string(),
+            target_branch: "main".to_string(),
+            initial_head: head,
+            final_head: head,
+            conflict_policy: FanInConflictPolicy::Stop,
+            provenance: CommitProvenance::default(),
+            steps: Vec::new(),
+            status: FanInReportStatus::Running,
+        };
+        let plan = MergePlan {
+            id: crate::hash::ZERO_HASH,
+            target_branch: "main".to_string(),
+            base: head,
+            ours: head,
+            theirs: head,
+            kind: MergeKind::UpToDate,
+            tree: None,
+            prepared_commit: None,
+            status: MergePlanStatus::Ready,
+            conflicts: Vec::new(),
+        };
+
+        let shared = repo.lock_shared();
+        let (started, done, worker) = spawn_step_helpers(&repo, report.clone(), plan.clone(), head);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the step helpers must complete while a commit holds the shared gate")
+            .expect("step helpers");
+        drop(shared);
+        worker.join().unwrap();
+
+        let exclusive = repo.lock();
+        let (started, done, worker) = spawn_step_helpers(&repo, report, plan, head);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            done.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the exclusive gate must still exclude the step helpers"
+        );
+        drop(exclusive);
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the helpers must run once the exclusive gate drops")
+            .expect("step helpers");
+        worker.join().unwrap();
+    }
+
+    /// The ancestry walk stops at the plan's two parents: what a plan
+    /// publishes sits at or above both, so nothing below them is ever read.
+    /// Corrupting the commits below them turns an unbounded walk into an
+    /// error and leaves a bounded one untouched — which is how this pins the
+    /// bound without a counter.
+    #[test]
+    fn find_publication_stops_at_the_plans_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let repo = Repository::new(store);
+        let mut chain = Vec::new();
+        for i in 0..6u32 {
+            chain.push(
+                repo.commit_tree(
+                    "main",
+                    step_tree(repo.store(), &[(b"/f", format!("c{i}").as_bytes())]),
+                )
+                .unwrap()
+                .commit,
+            );
+        }
+        // `feature` diverges below `ours` (chain[3]), so its history reaches
+        // into the commits that are about to become unreadable.
+        repo.store().write_ref("feature", &chain[2]).unwrap();
+        let theirs = repo
+            .commit_tree(
+                "feature",
+                step_tree(repo.store(), &[(b"/f", b"base"), (b"/theirs", b"t")]),
+            )
+            .unwrap()
+            .commit;
+        let ours = chain[3];
+        for hash in &chain[..3] {
+            // Objects are read-only files, so replace them by rename (which
+            // needs only the directory) rather than by writing in place.
+            let path = repo.store().object_path(hash);
+            let junk = path.with_extension("junk");
+            std::fs::write(&junk, b"not a commit").unwrap();
+            std::fs::rename(&junk, &path).unwrap();
+        }
+        let tree = step_tree(
+            repo.store(),
+            &[(b"/f", b"base"), (b"/ours", b"o"), (b"/theirs", b"t")],
+        );
+        let plan = MergePlan {
+            id: crate::hash::ZERO_HASH,
+            target_branch: "main".to_string(),
+            base: chain[2],
+            ours,
+            theirs,
+            kind: MergeKind::Merge,
+            tree: Some(tree),
+            prepared_commit: None,
+            status: MergePlanStatus::Ready,
+            conflicts: Vec::new(),
+        };
+
+        // Nothing published yet: the walk reads head..ours and stops.
+        assert_eq!(find_publication(&repo, &plan, chain[5]).unwrap(), None);
+
+        // The plan's commit is published and the head moves past it.
+        let published = repo
+            .store()
+            .write_commit(&Commit::new(tree, vec![ours, theirs], 1))
+            .unwrap();
+        repo.store().write_ref("main", &published).unwrap();
+        let head = repo
+            .commit_tree(
+                "main",
+                step_tree(
+                    repo.store(),
+                    &[
+                        (b"/f", b"base"),
+                        (b"/ours", b"o"),
+                        (b"/theirs", b"t"),
+                        (b"/after", b"a"),
+                    ],
+                ),
+            )
+            .unwrap()
+            .commit;
+        assert_eq!(
+            find_publication(&repo, &plan, head).unwrap(),
+            Some(published)
+        );
+    }
 }

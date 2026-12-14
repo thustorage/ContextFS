@@ -361,8 +361,9 @@ struct WorkspaceRegistration {
 
 pub struct Repository {
     store: Arc<ObjectStore>,
-    /// Repo-wide gate. Exclusive for GC and every branch-moving verb; shared
-    /// for the per-workspace commit path. Lock order: control -> workspaces
+    /// Repo-wide gate. Exclusive for GC, every branch-moving verb and every
+    /// durable fan-in write; shared for the per-workspace commit path and
+    /// the read-only report/ref listings. Lock order: control -> workspaces
     /// -> tree (and tree.control() inside the shared gate).
     control: RwLock<()>,
     fan_in_operations: Mutex<()>,
@@ -422,7 +423,9 @@ impl Repository {
 
     /// The shared repo-wide gate: a commit holds it while working on its own
     /// workspace, so GC and the branch-moving verbs stay out without
-    /// serializing commits against each other.
+    /// serializing commits against each other. The read-only listings
+    /// (`fan_in_status`, `fan_in_reports`, `remote_refs`) hold it too:
+    /// everything they read is written only under the exclusive gate.
     pub(crate) fn lock_shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.control.read().expect("repository control poisoned")
     }
@@ -823,8 +826,14 @@ impl Repository {
         crate::fan_in_run::continue_run(self, operation_id)
     }
 
+    /// The stored report for one operation. Read-only, so it takes the
+    /// SHARED gate: every writer of a fan-in report (the step engine's
+    /// durable writes, `fan_in_abort`, `fan_in_forget`) takes the exclusive
+    /// one, so a shared holder can never read a report mid-write — and a
+    /// status poll no longer parks behind a commit in flight on another
+    /// workspace, or parks those commits behind itself.
     pub fn fan_in_status(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
         Ok(self
             .store
             .read_fan_in_report(operation_id)
@@ -832,8 +841,12 @@ impl Repository {
             .report)
     }
 
+    /// Every stored report, sorted by operation id. Read-only like
+    /// [`Self::fan_in_status`] and gated the same way: the shared gate keeps
+    /// GC and the branch-moving verbs out without serializing against
+    /// commits.
     pub fn fan_in_reports(&self) -> io::Result<Vec<crate::fan_in::FanInReport>> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
         Ok(self
             .store
             .list_fan_in_reports()
@@ -859,8 +872,12 @@ impl Repository {
         crate::fan_in_run::forget(self, operation_id)
     }
 
+    /// The `remotes/` refs, optionally filtered by `prefix`. Read-only:
+    /// every verb that moves them (`fetch_ref`, `remote_prune`,
+    /// `remote_forget`) takes the exclusive gate, so the shared gate is
+    /// enough and a listing no longer blocks commits.
     pub fn remote_refs(&self, prefix: Option<&str>) -> io::Result<Vec<crate::remote::RemoteRef>> {
-        let _control = self.lock();
+        let _gate = self.lock_shared();
         crate::remote::list_remote_refs(&self.store, prefix).map_err(map_cas)
     }
 
@@ -2556,6 +2573,10 @@ fn plan_restore(
 mod tests {
     use super::*;
     use crate::working_tree::{Entry, EntryKind};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::Barrier;
+    use std::time::Duration;
 
     #[test]
     fn commit_working_tree_cas_rejects_a_head_advanced_since_the_view_check() {
@@ -2608,5 +2629,268 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(store.read_ref("main").unwrap(), Some(first.commit));
+    }
+
+    /// What the three read-only listings answer, un-unwrapped so a caller
+    /// sees the real error instead of a timeout.
+    type ListingResults = (
+        io::Result<crate::fan_in::FanInReport>,
+        io::Result<Vec<crate::fan_in::FanInReport>>,
+        io::Result<Vec<crate::remote::RemoteRef>>,
+    );
+
+    /// A pack-backed repository seeded with the two things the read-only
+    /// listings read: one fan-in report and one `remotes/` ref. Returns the
+    /// seeded remote head so a caller can assert on it.
+    fn seeded_listing_repo() -> (tempfile::TempDir, Repository, Hash) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let empty_root = crate::tree_serialize::serialize_working_tree_v2(
+            &WorkingTree::new(),
+            &store,
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
+        let seed = publish_tree_commit(&store, "main", empty_root).unwrap();
+        store
+            .write_ref("remotes/origin/main", &seed.commit)
+            .unwrap();
+        let report = crate::fan_in::FanInReport {
+            operation_id: "op-a".to_string(),
+            target_branch: "main".to_string(),
+            initial_head: seed.commit,
+            final_head: seed.commit,
+            conflict_policy: crate::fan_in::FanInConflictPolicy::Stop,
+            provenance: CommitProvenance::default(),
+            steps: vec![crate::fan_in::FanInStep {
+                source: "feature".to_string(),
+                source_commit: seed.commit,
+                status: crate::fan_in::FanInStepStatus::Pending,
+            }],
+            status: crate::fan_in::FanInReportStatus::Running,
+        };
+        store.write_fan_in_report(&report).unwrap();
+        (tmp, Repository::new(store), seed.commit)
+    }
+
+    /// One thread that answers all three listings. The first channel fires
+    /// before the first call, so a timeout on the second is a blocked
+    /// listing and not a thread that never started.
+    fn spawn_listing_reader(
+        repo: &Arc<Repository>,
+    ) -> (
+        mpsc::Receiver<()>,
+        mpsc::Receiver<ListingResults>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let repo = Arc::clone(repo);
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx
+                .send((
+                    repo.fan_in_status("op-a"),
+                    repo.fan_in_reports(),
+                    repo.remote_refs(None),
+                ))
+                .unwrap();
+        });
+        (started_rx, done_rx, handle)
+    }
+
+    fn assert_seeded_listings(results: ListingResults, head: Hash) {
+        let (status, reports, refs) = results;
+        let status = status.expect("fan_in_status");
+        assert_eq!(status.operation_id, "op-a");
+        assert_eq!(status.steps.len(), 1);
+        let reports = reports.expect("fan_in_reports");
+        assert_eq!(reports.len(), 1, "exactly the seeded report");
+        assert_eq!(reports[0].operation_id, "op-a");
+        assert_eq!(reports[0].steps.len(), 1);
+        let refs = refs.expect("remote_refs");
+        assert_eq!(
+            refs,
+            vec![crate::remote::RemoteRef {
+                name: "remotes/origin/main".to_string(),
+                head,
+            }]
+        );
+    }
+
+    fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+        payload
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string panic payload>".to_string())
+    }
+
+    /// The three read-only listings must run under the SHARED gate. Holding
+    /// the shared gate here is what a commit in flight looks like: under the
+    /// exclusive gate (the old code) each call parked until that commit
+    /// finished, so one status poll inside a 128-source fan-in serialized
+    /// every other workspace's commit behind it. The exclusive gate must
+    /// still exclude them — that half separates "shared" from "ungated".
+    #[test]
+    fn read_only_listings_share_the_commit_gate() {
+        let (_tmp, repo, head) = seeded_listing_repo();
+        let repo = Arc::new(repo);
+
+        let shared = repo.lock_shared();
+        let (started, done, reader) = spawn_listing_reader(&repo);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let results = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the listings must complete while a commit holds the shared gate");
+        assert_seeded_listings(results, head);
+        drop(shared);
+        reader.join().unwrap();
+
+        let exclusive = repo.lock();
+        let (started, done, reader) = spawn_listing_reader(&repo);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            done.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the exclusive gate must still exclude the listings"
+        );
+        drop(exclusive);
+        let results = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the listings must run once the exclusive gate drops");
+        assert_seeded_listings(results, head);
+        reader.join().unwrap();
+    }
+
+    /// The listings under load: commits on two workspaces (shared gate), a
+    /// branch create/delete loop (exclusive gate) and three reader threads
+    /// all run at once. Nothing the concurrent verbs do may surface as a
+    /// listing error or a partial value — the seeded report and remote ref
+    /// must read back whole on every pass — and every commit must land.
+    #[test]
+    fn listings_stay_consistent_under_concurrent_commits() {
+        const COMMITS: u32 = 200;
+        const SCRATCH_ROUNDS: u32 = 100;
+        const READERS: usize = 3;
+        const TIMEOUT: Duration = Duration::from_secs(60);
+
+        let (_tmp, repo, head) = seeded_listing_repo();
+        let empty_root = crate::tree_serialize::serialize_working_tree_v2(
+            &WorkingTree::new(),
+            repo.store(),
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
+        let repo = Arc::new(repo);
+        let stop = Arc::new(AtomicBool::new(false));
+        // Two commit writers, the branch-move loop, the readers — and this
+        // thread, which releases the barrier below.
+        let start = Arc::new(Barrier::new(2 + 1 + READERS + 1));
+        let mut workers: Vec<(String, mpsc::Receiver<()>)> = Vec::new();
+
+        for (branch, name) in [("w1", "/one.txt"), ("w2", "/two.txt")] {
+            let repo = Arc::clone(&repo);
+            let start = Arc::clone(&start);
+            let (tx, rx) = mpsc::channel();
+            workers.push((format!("commits on {branch}"), rx));
+            std::thread::spawn(move || {
+                let tree = WorkingTree::new();
+                start.wait();
+                for i in 0..COMMITS {
+                    tree.upsert(
+                        name.as_bytes(),
+                        Entry {
+                            kind: EntryKind::Blob,
+                            hash: repo
+                                .store()
+                                .write_blob(format!("{name}-{i}").as_bytes())
+                                .unwrap(),
+                            mode: 0o100644,
+                            uid: 0,
+                            gid: 0,
+                            attrs: None,
+                        },
+                    );
+                    repo.commit_working_tree_with_provenance(
+                        branch,
+                        &tree,
+                        &CommitProvenance::default(),
+                    )
+                    .unwrap_or_else(|error| panic!("commit {i} on {branch}: {error}"));
+                }
+                tx.send(()).unwrap();
+            });
+        }
+
+        // A branch-move verb, so the readers also interleave with the
+        // exclusive gate and not only with commits.
+        {
+            let repo = Arc::clone(&repo);
+            let start = Arc::clone(&start);
+            let (tx, rx) = mpsc::channel();
+            workers.push(("scratch branch create/delete".to_string(), rx));
+            std::thread::spawn(move || {
+                start.wait();
+                for round in 0..SCRATCH_ROUNDS {
+                    publish_tree_commit(repo.store(), "scratch", empty_root)
+                        .unwrap_or_else(|error| panic!("scratch publish {round}: {error}"));
+                    assert!(
+                        repo.branch_delete("scratch").unwrap(),
+                        "scratch must exist at delete {round}"
+                    );
+                }
+                tx.send(()).unwrap();
+            });
+        }
+
+        let mut readers = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let repo = Arc::clone(&repo);
+            let start = Arc::clone(&start);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                start.wait();
+                let mut passes = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    assert_seeded_listings(
+                        (
+                            repo.fan_in_status("op-a"),
+                            repo.fan_in_reports(),
+                            repo.remote_refs(None),
+                        ),
+                        head,
+                    );
+                    passes += 1;
+                    std::thread::yield_now();
+                }
+                passes
+            }));
+        }
+
+        start.wait();
+        for (name, rx) in workers {
+            rx.recv_timeout(TIMEOUT)
+                .unwrap_or_else(|_| panic!("{name} never finished: the gate deadlocked"));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mut passes = 0u64;
+        for reader in readers {
+            passes += reader.join().unwrap_or_else(|payload| {
+                panic!("a listing reader panicked: {}", panic_text(&*payload))
+            });
+        }
+        assert!(
+            passes >= READERS as u64,
+            "every reader must complete at least one pass"
+        );
+        for branch in ["w1", "w2"] {
+            assert!(
+                repo.store().read_ref(branch).unwrap().is_some(),
+                "{branch} must carry its commits"
+            );
+        }
     }
 }

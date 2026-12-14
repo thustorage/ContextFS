@@ -1,8 +1,8 @@
 """A scripted fake authority: the wire double for SDK unit tests.
 
-Binds a real Unix socket in a temp directory, serves the same one-connection
-one-line-JSON contract as ``agentvfs-repo serve``, and records every raw
-request line so tests can assert the exact wire shape. Handlers are plain
+Binds a real Unix socket in a temp directory and serves the authority's
+one-line-JSON protocol, with optional keepalive connections. Records every
+raw request line so tests can assert the exact wire shape. Handlers are plain
 functions of the parsed request returning a full envelope dict.
 """
 
@@ -15,8 +15,10 @@ import threading
 class FakeAuthority:
     """Scripted line-JSON authority on a temporary Unix socket."""
 
-    def __init__(self, directory: str, name: str = "fake.sock") -> None:
+    def __init__(self, directory: str, name: str = "fake.sock", keepalive: bool = True) -> None:
         self.socket_path = os.path.join(directory, name)
+        self.keepalive = keepalive
+        self.connections = 0
         self.handlers = {}
         self.raw_replies = {}
         self.default_result = {"pong": True, "service": "fake-authority"}
@@ -79,6 +81,7 @@ class FakeAuthority:
         while not self._stop.is_set():
             try:
                 connection, _ = self._listener.accept()
+                self.connections += 1
             except socket.timeout:
                 continue
             except OSError:
@@ -91,23 +94,26 @@ class FakeAuthority:
         try:
             connection.settimeout(30)
             buffer = b""
-            while b"\n" not in buffer:
-                chunk = connection.recv(4096)
-                if not chunk:
+            while True:
+                while b"\n" not in buffer:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        return
+                    buffer += chunk
+                line, _, buffer = buffer.partition(b"\n")
+                with self._lock:
+                    self.raw_lines.append(line.decode("utf-8"))
+                request = json.loads(line)
+                with self._lock:
+                    self.requests.append(request)
+                reply = self._reply(request)
+                if request.get("op") in self.raw_replies:
+                    payload = self.raw_replies[request["op"]]
+                else:
+                    payload = json.dumps(reply).encode("utf-8") + b"\n"
+                connection.sendall(payload)
+                if not self.keepalive or not request.get("keepalive"):
                     return
-                buffer += chunk
-            line, _, _ = buffer.partition(b"\n")
-            with self._lock:
-                self.raw_lines.append(line.decode("utf-8"))
-            request = json.loads(line)
-            with self._lock:
-                self.requests.append(request)
-            reply = self._reply(request)
-            if request.get("op") in self.raw_replies:
-                payload = self.raw_replies[request["op"]]
-            else:
-                payload = json.dumps(reply).encode("utf-8") + b"\n"
-            connection.sendall(payload)
         except Exception:
             # A fake-handler crash or a malformed line just closes the
             # connection, like the real authority's read-failure path.

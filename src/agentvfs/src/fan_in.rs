@@ -15,8 +15,8 @@
 //! pointer swap.
 //!
 //! The pointer swap is an atomic rename, not a compare-and-swap, so one
-//! operation's read → append → repoint sequence is serialized by a
-//! per-operation flock (`PointerLock`). Two writers that interleaved would
+//! operation's read → append → repoint sequence is serialized by a stable
+//! shard flock (`PointerLock`). Two writers that interleaved would
 //! otherwise both build on the same head and the second rename would orphan
 //! the first writer's record behind a stale `prev` — a lost update that
 //! reads as a valid, shorter chain. The lock holds across threads, second
@@ -40,6 +40,7 @@ pub const FAN_IN_RECORD_TAG: &[u8; 4] = b"frec";
 const FAN_IN_POINTER_MAGIC: &[u8; 8] = b"avfn0001";
 const FAN_IN_POINTER_MAGIC_JOURNAL: &[u8; 8] = b"avfn0002";
 const FAN_INS_DIR: &str = "fanins";
+const FAN_IN_LOCKS_DIR: &str = "fanin-locks";
 /// Bounds a chain walk. A real chain is a few records per source step, so a
 /// longer walk means a corrupt or cyclic `prev` link.
 const FAN_IN_JOURNAL_MAX_RECORDS: usize = 1 << 16;
@@ -418,12 +419,12 @@ fn write_pointer(root: &Path, key: &Hash, magic: &[u8; 8], target_hash: &Hash) -
     Ok(())
 }
 
-/// The per-operation pointer lock file: `fanins/.<key>.lock`. Its name is
-/// not 64 hex, so the report listing ignores it; it carries no state and is
-/// never removed.
+/// One of 256 pointer-lock shards. Operations map to a stable shard by
+/// their key's first byte, so same-operation writers stay serialized while
+/// the number of persistent lock files is bounded independently of history.
 fn pointer_lock_path(root: &Path, key: &Hash) -> PathBuf {
-    root.join(FAN_INS_DIR)
-        .join(format!(".{}.lock", hash_to_hex(key)))
+    root.join(FAN_IN_LOCKS_DIR)
+        .join(format!("{:02x}.lock", key.0[0]))
 }
 
 /// Serializes one operation's read → append → repoint sequence. The flock
@@ -439,6 +440,7 @@ struct PointerLock {
 impl PointerLock {
     fn take(root: &Path, key: &Hash) -> Result<PointerLock> {
         std::fs::create_dir_all(root.join(FAN_INS_DIR))?;
+        std::fs::create_dir_all(root.join(FAN_IN_LOCKS_DIR))?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -949,6 +951,19 @@ mod tests {
             status: FanInStepStatus::Pending,
         });
         r
+    }
+
+    #[test]
+    fn pointer_locks_use_stable_bounded_shards() {
+        let root = Path::new("/store");
+        let a = Hash([0; 32]);
+        let b = Hash([1; 32]);
+        assert_eq!(pointer_lock_path(root, &a), pointer_lock_path(root, &a));
+        assert_ne!(pointer_lock_path(root, &a), pointer_lock_path(root, &b));
+        assert_eq!(
+            pointer_lock_path(root, &a),
+            root.join(FAN_IN_LOCKS_DIR).join("00.lock")
+        );
     }
 
     /// Two independent writers of ONE operation — two Repository instances

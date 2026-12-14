@@ -771,7 +771,19 @@ impl HostWorkspace {
         })?;
         let mut memo = AttrsMemo::new();
         precheck_materialize(self.ws.store(), &self.root, &entries, &mut memo)?;
-        let written = materialize_tree(&self.root, self.ws.store(), &entries, &mut memo)?;
+        let fingerprints: HashMap<&[u8], &HostFingerprint> = self
+            .meta
+            .fingerprints
+            .iter()
+            .map(|fingerprint| (fingerprint.path.as_slice(), fingerprint))
+            .collect();
+        let written = materialize_tree(
+            &self.root,
+            self.ws.store(),
+            &entries,
+            &mut memo,
+            &fingerprints,
+        )?;
         // One lstat per materialized path, taken after every write and every
         // metadata application: the post-write state feeds both the inode
         // origins and the fingerprints, so the next harvest reuses the tree
@@ -981,6 +993,21 @@ impl HostWorkspace {
     pub fn harvest_scan(snapshot: HarvestSnapshot) -> io::Result<DirScan> {
         let store = &snapshot.store;
         let watch_generation = snapshot.watch_generation;
+        if matches!(&snapshot.dirty, Some(dirty) if dirty.is_empty()) {
+            let scanned_paths = BTreeSet::new();
+            let inode_origins = snapshot.inode_origins.clone();
+            return Ok(DirScan {
+                snapshot,
+                stats: BTreeMap::new(),
+                upserts: Vec::new(),
+                removes: Vec::new(),
+                report: HarvestReport::default(),
+                inode_origins,
+                all_cached: true,
+                scanned_paths: Some(scanned_paths),
+                watch_generation,
+            });
+        }
         let (mut scanned, scanned_paths) = match &snapshot.dirty {
             Some(dirty) => {
                 let (scanned, paths) = scan_dirty(&snapshot, dirty)?;
@@ -1662,6 +1689,16 @@ fn count_scanned(paths: usize) {
 }
 
 #[cfg(test)]
+thread_local! {
+    static MATERIALIZE_CONTENT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn materialize_content_reads_for_test() -> u64 {
+    MATERIALIZE_CONTENT_READS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
 pub(crate) fn scan_lstat_calls_for_test() -> u64 {
     SCAN_LSTAT_CALLS.with(|calls| calls.get())
 }
@@ -1684,6 +1721,46 @@ mod watch_tests {
         }
         ws.harvest().expect("first harvest");
         (dir, ws)
+    }
+
+    #[test]
+    fn empty_dirty_scan_skips_synthesis() {
+        let (_dir, mut ws) = seeded(64);
+        assert!(ws.enable_watch());
+        ws.harvest().expect("full harvest");
+        let snapshot = ws.harvest_prepare().expect("snapshot");
+        assert!(matches!(&snapshot.dirty, Some(dirty) if dirty.is_empty()));
+        let origins = snapshot.inode_origins.len();
+        let scan = HostWorkspace::harvest_scan(snapshot).expect("empty scan");
+        assert!(scan.stats.is_empty());
+        assert!(scan.upserts.is_empty() && scan.removes.is_empty());
+        assert!(scan.all_cached);
+        assert_eq!(scan.inode_origins.len(), origins);
+        assert_eq!(scan.scanned_paths.as_ref().map(BTreeSet::len), Some(0));
+        let report = ws.harvest_apply(scan).expect("apply");
+        assert_eq!((report.upserted, report.removed), (0, 0));
+    }
+
+    #[test]
+    fn materialize_reuses_only_a_complete_fingerprint() {
+        let (dir, mut ws) = seeded(2);
+        ws.materialize().expect("prime fingerprints");
+        let before = materialize_content_reads_for_test();
+        ws.materialize().expect("unchanged materialize");
+        assert_eq!(
+            materialize_content_reads_for_test(),
+            before,
+            "a complete fingerprint avoids every content read"
+        );
+
+        let path = dir.path().join("ws/dir-0/file-0.txt");
+        std::fs::write(&path, b"tampered with a new length").expect("tamper");
+        ws.materialize().expect("fallback materialize");
+        assert!(
+            materialize_content_reads_for_test() > before,
+            "a fingerprint miss must revalidate the content"
+        );
+        assert_eq!(std::fs::read(path).expect("restored content"), b"body-0");
     }
 
     /// The incremental path must see exactly what a full walk sees: a
@@ -2417,6 +2494,7 @@ fn materialize_tree(
     store: &ObjectStore,
     entries: &BTreeMap<Vec<u8>, Entry>,
     memo: &mut AttrsMemo,
+    fingerprints: &HashMap<&[u8], &HostFingerprint>,
 ) -> io::Result<Vec<Materialized>> {
     let disk = scan_disk_paths(root)?;
     let wanted: BTreeSet<&[u8]> = entries.keys().map(|p| p.as_slice()).collect();
@@ -2504,8 +2582,17 @@ fn materialize_tree(
                     // the metadata pass still runs.
                     let already = match &kept {
                         Some(md) if md.is_file() => {
-                            let content = std::fs::read(&host)?;
-                            blob_stream_hash(content.len(), &content) == entry.hash
+                            let cached = fingerprints.get(vpath.as_slice()).is_some_and(|fp| {
+                                ScanStat::from_metadata(md).entry_matches_fingerprint(entry, fp)
+                            });
+                            if cached {
+                                true
+                            } else {
+                                #[cfg(test)]
+                                MATERIALIZE_CONTENT_READS.with(|calls| calls.set(calls.get() + 1));
+                                let content = std::fs::read(&host)?;
+                                blob_stream_hash(content.len(), &content) == entry.hash
+                            }
                         }
                         _ => false,
                     };
@@ -3479,7 +3566,8 @@ impl crate::workspace_session::WorkspaceSession for HostSession {
         hw.harvest()?;
         let repo = hw.ws.repository();
         let store = repo.store_arc();
-        let _control = repo.lock();
+        let _gate = repo.lock_shared();
+        let _workspace = hw.ws.tree().control();
         let expected = hw.head()?;
         let expected_root = match expected {
             Some(head) => Some(store.tree_root_for_ref(&head).map_err(map_cas)?),

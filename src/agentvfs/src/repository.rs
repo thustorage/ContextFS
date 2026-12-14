@@ -361,11 +361,10 @@ struct WorkspaceRegistration {
 
 pub struct Repository {
     store: Arc<ObjectStore>,
-    /// Repo-wide gate. Exclusive for GC, every branch-moving verb, the
-    /// fan-in report's creation and forget, and the fan-in merge commit;
-    /// shared for the per-workspace commit path, the read-only report/ref
-    /// listings, and the fan-in step's plan build, plan/report writes and
-    /// publication probe — none of which move a ref. Lock order: control ->
+    /// Repo-wide gate. Exclusive for GC and whole-repository mutations;
+    /// shared for per-workspace commits, read-only report/ref listings, and
+    /// fan-in plan/report work. Merge publication shares it too and
+    /// serializes branch advancement through the ref CAS. Lock order: control ->
     /// workspaces -> tree (and tree.control() inside the shared gate).
     control: RwLock<()>,
     fan_in_operations: Mutex<()>,
@@ -427,10 +426,9 @@ impl Repository {
     /// workspace, so GC and the branch-moving verbs stay out without
     /// serializing commits against each other. The read-only listings
     /// (`fan_in_status`, `fan_in_reports`, `remote_refs`) hold it too:
-    /// everything they read is written only under the exclusive gate. A
-    /// fan-in step holds it for its plan build, its plan/report writes and
-    /// its publication probe; the merge commit that moves the target ref
-    /// still takes the exclusive gate.
+    /// their objects are immutable or atomically published, while GC and
+    /// whole-repository mutations stay excluded. Fan-in plan builds,
+    /// plan/report writes, publication probes and merge publication share it.
     pub(crate) fn lock_shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.control.read().expect("repository control poisoned")
     }
@@ -1803,9 +1801,8 @@ impl Repository {
         Ok(stored.plan)
     }
 
-    /// Read-only: a plan is an immutable object behind an atomic pointer,
-    /// and every writer that removes one (`merge_abort`, `merge_commit`)
-    /// takes the exclusive gate, so the shared gate is enough.
+    /// Read-only: a plan is an immutable object behind an atomic pointer;
+    /// removal and publication leave no partially encoded object to read.
     pub fn merge_status(&self, id: &Hash) -> io::Result<MergePlan> {
         let _gate = self.lock_shared();
         if let Some(rebase) = self.read_rebase_if_present(id)? {
@@ -1889,7 +1886,7 @@ impl Repository {
     where
         F: FnOnce(&Hash, &Hash) -> io::Result<()>,
     {
-        let _control = self.control.write().expect("repository control poisoned");
+        let _gate = self.lock_shared();
         if self.read_rebase_if_present(id)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3126,6 +3123,32 @@ mod tests {
                 .unwrap();
         });
         (started_rx, done_rx, handle)
+    }
+
+    #[test]
+    fn merge_commit_runs_under_the_shared_gate() {
+        for extended in [false, true] {
+            let (_tmp, repo, _ours, theirs) = plan_repo(extended);
+            let plan = repo.prepare_merge_plan_from_commit(theirs, "main").unwrap();
+            repo.store().write_merge_plan(&plan).unwrap();
+            let repo = Arc::new(repo);
+            let gate = repo.lock_shared();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = {
+                let repo = Arc::clone(&repo);
+                std::thread::spawn(move || {
+                    done_tx.send(repo.merge_commit(&plan.id)).unwrap();
+                })
+            };
+            let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(gate);
+            assert!(
+                outcome.is_ok(),
+                "merge publication blocked behind the shared commit gate (extended={extended})"
+            );
+            let _published = outcome.unwrap().unwrap();
+            worker.join().unwrap();
+        }
     }
 
     /// A fan-in plan build must run under the SHARED gate. Holding the shared

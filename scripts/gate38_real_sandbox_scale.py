@@ -52,7 +52,8 @@ def milliseconds(start: float) -> float:
 
 def short_socket_path(directory: Path, tag: str, kind: str) -> Path:
     digest = hashlib.sha256(str(directory.resolve()).encode("utf-8")).hexdigest()[:16]
-    return Path(f"/tmp/p147-{digest}-{tag}-{kind}.sock")
+    root = os.environ.get("AGENTVFS_GATE_SOCKET_ROOT", "/tmp")
+    return Path(f"{root}/p147-{digest}-{tag}-{kind}.sock")
 
 
 class GateSidecar(Sidecar):

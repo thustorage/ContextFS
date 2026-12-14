@@ -128,8 +128,19 @@ class RepoClient:
     # transport
     # ------------------------------------------------------------------
 
+    def __enter__(self) -> "RepoClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self._drop()
+
     def call(self, op: str, timeout: Optional[float] = None, **params: Any) -> Any:
-        """Send one request on a fresh connection and return the ``result``.
+        """Send one request on the pooled connection and return the ``result``.
 
         ``None`` parameters are omitted from the wire request. Raises
         :class:`AgentVfsError` on the failure envelope and on any transport
@@ -301,7 +312,10 @@ class RepoClient:
 
     def shutdown(self) -> Dict[str, Any]:
         """Ask the resident authority to drain and exit cleanly."""
-        return self.call("shutdown")
+        try:
+            return self.call("shutdown")
+        finally:
+            self.close()
 
     def checkpoint(self) -> Dict[str, Any]:
         """Flush (fsync) the authority's pending object set."""

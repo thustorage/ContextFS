@@ -12427,9 +12427,7 @@ impl FileSystem for AgentVfs {
         // entry and unpin once per entry — balanced.
         {
             let _st = crate::census::stage(crate::census::Stage::OpendirPin);
-            for e in &entries {
-                self.table.open_handle(e.nodeid);
-            }
+            self.table.open_handles(entries.iter().map(|e| &e.nodeid));
         }
         let id = {
             let mut handles = self.handles_lock();
@@ -12589,9 +12587,7 @@ impl FileSystem for AgentVfs {
         if let Some(dh) = taken {
             // Drop the snapshot pins taken at opendir (one per entry), then
             // the handle's own ref on the dir node.
-            for e in &dh.entries {
-                self.table.close_handle(e.nodeid);
-            }
+            self.table.close_handles(dh.entries.iter().map(|e| &e.nodeid));
             self.table.close_handle(dh.node);
         }
         Ok(())

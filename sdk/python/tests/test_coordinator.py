@@ -44,6 +44,7 @@ class CoordinatorTestCase(unittest.TestCase):
             RepoClient(self.authority.socket_path),
             "main",
         )
+        self.addCleanup(self.coordinator.client.close)
 
     def requests(self, op):
         return [request for request in self.authority.requests if request["op"] == op]
@@ -167,6 +168,7 @@ class CoordinatorTestCase(unittest.TestCase):
                 "path_hex": "2f70",
                 "resolution": "workspace",
                 "workspace": "resolution-b",
+                "keepalive": True,
             },
         )
 

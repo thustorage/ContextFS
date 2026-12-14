@@ -374,6 +374,31 @@ impl InodeTable {
         }
     }
 
+    /// Pin a directory snapshot's nodes under one table lock acquisition.
+    pub fn open_handles<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) {
+        let mut inner = self.lock();
+        for id in ids {
+            if let Some(node) = inner.by_id.get_mut(id) {
+                node.open_handles = node.open_handles.saturating_add(1);
+            }
+        }
+    }
+
+    /// Release directory-snapshot pins under one table lock acquisition.
+    pub fn close_handles<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) {
+        let mut inner = self.lock();
+        for id in ids {
+            let Some(node) = inner.by_id.get_mut(id) else {
+                continue;
+            };
+            if node.open_handles == 0 {
+                eprintln!("agentvfs: release without open on nodeid {id}");
+            }
+            node.open_handles = node.open_handles.saturating_sub(1);
+            Self::evict_if_drained(&mut inner, *id);
+        }
+    }
+
     /// One fewer open handle; the last close re-checks eviction (zombie rule).
     pub fn close_handle(&self, id: u64) {
         let mut inner = self.lock();
@@ -921,6 +946,26 @@ mod tests {
         );
         t.close_handle(n.id);
         assert!(t.get(n.id).is_none(), "last close drains the deleted zombie");
+    }
+
+    #[test]
+    fn batch_handle_pinning_matches_single_calls() {
+        let t = InodeTable::new(1);
+        let (a, _) = t
+            .get_or_alloc(overlay_key(b"/a"), b"/a", b"/a", Backing::Overlay, true)
+            .unwrap();
+        let (b, _) = t
+            .get_or_alloc(overlay_key(b"/b"), b"/b", b"/b", Backing::Overlay, true)
+            .unwrap();
+        t.open_handles(&[a.id, b.id, a.id]);
+        assert_eq!(t.get(a.id).unwrap().open_handles, 2);
+        assert_eq!(t.get(b.id).unwrap().open_handles, 1);
+
+        t.mark_deleted(a.id, None);
+        t.forget(a.id, 1);
+        t.close_handles(&[a.id, b.id, a.id]);
+        assert!(t.get(a.id).is_none(), "the final duplicate close evicts the zombie");
+        assert_eq!(t.get(b.id).unwrap().open_handles, 0);
     }
 
     #[test]

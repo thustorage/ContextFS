@@ -46,6 +46,14 @@ static BranchRouter::Hooks make_hooks(FakeCgroups* fake) {
     return hooks;
 }
 
+static void test_resolve_without_registrations_skips_membership_reads() {
+    FakeCgroups fake;
+    BranchRouter router(make_hooks(&fake));
+    REQUIRE(router.resolve(500) == 0);
+    REQUIRE(router.resolve(501) == 0);
+    REQUIRE(fake.read_calls == 0);
+}
+
 static void test_resolve_routes_registered_cgroup() {
     FakeCgroups fake;
     BranchRouter router(make_hooks(&fake));
@@ -231,6 +239,7 @@ static void test_register_clears_fence_cache() {
 }
 
 int main() {
+    test_resolve_without_registrations_skips_membership_reads();
     test_resolve_routes_registered_cgroup();
     test_resolve_follows_cgroup_migration();
     test_resolve_revalidates_recreated_cgroup_path();

@@ -31,6 +31,8 @@
 //! fixed names), and `Drop` reaps the child and cleans the directory even on
 //! assertion failure.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -68,13 +70,23 @@ fn unique_dir(tag: &str) -> PathBuf {
     ))
 }
 
+fn socket_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if candidate.as_os_str().len() <= 96 {
+        return candidate;
+    }
+    let mut hasher = DefaultHasher::new();
+    candidate.hash(&mut hasher);
+    std::env::temp_dir().join(format!("agentvfs-{:016x}.sock", hasher.finish()))
+}
+
 impl Authority {
     /// Spawn `agentvfs-repo serve` on a fresh store and wait until `ping`
     /// succeeds over the socket.
     fn launch(tag: &str) -> Authority {
         let dir = unique_dir(tag);
         std::fs::create_dir_all(&dir).expect("create authority dir");
-        let mut authority = Authority::spawn_at(&dir, &dir.join("repo.sock"), &dir.join("store"));
+        let mut authority = Authority::spawn_at(&dir, &socket_path(&dir, "repo.sock"), &dir.join("store"));
         authority.owns_dir = true;
         authority
     }
@@ -127,7 +139,7 @@ impl Authority {
             .unwrap();
         let mut authority = Authority::spawn_at_with_remote(
             &dir,
-            &dir.join("repo.sock"),
+            &socket_path(&dir, "repo.sock"),
             &dir.join("store"),
             Some(listen),
         );
@@ -143,7 +155,7 @@ impl Authority {
     /// store directory. Reaching ready at all proves the crashed writer's
     /// locks died with the process (kernel-released flocks).
     fn restart_same_store(&mut self, tag: &str) {
-        let socket = self.dir.join(format!("repo-restart-{tag}.sock"));
+        let socket = socket_path(&self.dir, &format!("repo-restart-{tag}.sock"));
         let listen = self.remote_url.as_ref().map(|_| {
             TcpListener::bind("127.0.0.1:0")
                 .expect("bind restarted remote test port")

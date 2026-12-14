@@ -9,8 +9,9 @@ BUILD_PROFILE=${BUILD_PROFILE:-debug}
 case "$BUILD_PROFILE" in debug|release) ;; *) echo "BUILD_PROFILE must be debug or release" >&2; exit 2;; esac
 CARGO_PROFILE_ARGS=()
 if [[ $BUILD_PROFILE == release ]]; then CARGO_PROFILE_ARGS=(--release); fi
-REPO_BIN=$ROOT/target/$BUILD_PROFILE/agentvfs-repo
-NYDUSD=$ROOT/target/$BUILD_PROFILE/nydusd
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
+REPO_BIN=$TARGET_ROOT/$BUILD_PROFILE/agentvfs-repo
+NYDUSD=$TARGET_ROOT/$BUILD_PROFILE/nydusd
 FC_DIR=$ROOT/thirdparty/firecracker
 FC=$FC_DIR/build/cargo_target/$BUILD_PROFILE/firecracker
 mkdir -p "$OUT"

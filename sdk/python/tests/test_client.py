@@ -49,12 +49,17 @@ class ClientTestCase(unittest.TestCase):
         self.authority.start()
         self.client = RepoClient(self.authority.socket_path)
         self.addCleanup(self.authority.stop)
+        self.addCleanup(self.client.close)
 
     def last_request(self):
-        return self.authority.requests[-1]
+        request = dict(self.authority.requests[-1])
+        self.assertTrue(request.pop("keepalive"), "every client request must opt into keepalive")
+        return request
 
     def last_line(self):
-        return self.authority.raw_lines[-1]
+        request = json.loads(self.authority.raw_lines[-1])
+        self.assertTrue(request.pop("keepalive"), "every client request must opt into keepalive")
+        return json.dumps(request)
 
 
 class PingCapabilityTest(ClientTestCase):
@@ -200,18 +205,25 @@ class WireShapeTest(ClientTestCase):
             },
         )
 
-    def test_each_call_uses_a_fresh_connection(self):
-        # Two calls; the fake serves connections serially, so two recorded
-        # requests prove the one-connection-per-request contract end to end.
+    def test_each_call_reuses_the_pooled_connection(self):
         self.authority.result_for("ping", {"pong": 1})
         self.authority.result_for("gc", {"gc": True})
         self.assertEqual(self.client.call("ping"), {"pong": 1})
         self.assertEqual(self.client.call("gc"), {"gc": True})
+        self.assertEqual(self.authority.connections, 1)
         self.assertEqual(
-            [request["op"] for request in self.authority.requests][1:],
+            [request["op"] for request in self.authority.requests][-2:],
             ["ping", "gc"],
-            "one request per call after the setUp ping",
         )
+        self.assertTrue(all(request["keepalive"] for request in self.authority.requests))
+
+    def test_legacy_close_per_response_reconnects(self):
+        self.authority.keepalive = False
+        self.authority.result_for("ping", {"pong": 1})
+        self.authority.result_for("gc", {"gc": True})
+        self.assertEqual(self.client.call("ping"), {"pong": 1})
+        self.assertEqual(self.client.call("gc"), {"gc": True})
+        self.assertGreaterEqual(self.authority.connections, 2)
 
     def test_list_ops_unwrap_their_payload(self):
         self.authority.result_for("workspace-list", {"workspaces": [{"id": "ws"}]})

@@ -160,6 +160,11 @@ void BranchRouter::invalidate_branch(uint32_t branch_id) {
 }
 
 uint32_t BranchRouter::resolve(Pid pid) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cgroup_branch_map_.empty()) return 0;
+    }
+
     bool fence_on = static_cast<bool>(hooks_.fence_generation);
     if (fence_on) {
         uint64_t gen = hooks_.fence_generation();

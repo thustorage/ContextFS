@@ -12,7 +12,7 @@ REPS="${FUSE_IO_REPS:-7}"
 ITER_DIV="${FUSE_IO_ITER_DIV:-1}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ).$$"
-OUT="$SCRIPT_DIR/results/$STAMP"
+OUT="${FUSE_IO_OUT:-$SCRIPT_DIR/results/$STAMP}"
 SRC="$WORK_ROOT/src"
 MNT="$WORK_ROOT/mnt"
 STORE="$WORK_ROOT/store"
@@ -156,7 +156,7 @@ fi
 
 python3 - "$JSONL" "$OUT/results.json" "$LABEL" "$AGENTVFS_BIN" \
     "$CGROUP_STATUS" "$((DIRS * FILES_PER_DIR))" "$LARGE_BYTES" \
-    "$REPS" "$ITER_DIV" <<'PY'
+    "$REPS" "$ITER_DIV" "$SCRIPT_DIR" <<'PY'
 import json, pathlib, platform, subprocess, sys
 rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
 for case in ("read-small", "seq-read", "random-read"):
@@ -179,7 +179,7 @@ metadata = {
     "label": sys.argv[3],
     "agentvfs_binary": sys.argv[4],
     "git_commit": subprocess.check_output(
-        ["git", "-C", str(binary_dir), "rev-parse", "HEAD"],
+        ["git", "-C", str(pathlib.Path(sys.argv[10]).parent), "rev-parse", "HEAD"],
         text=True).strip(),
     "kernel": platform.release(),
     "libfuse": subprocess.check_output(["pkg-config", "--modversion", "fuse3"], text=True).strip(),

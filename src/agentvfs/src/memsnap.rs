@@ -27,7 +27,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::{hex_to_hash_strict, object_hash, object_hash_parts, Hash, ZERO_HASH};
-use crate::pack_store::{MemStore, TieredIndex};
+use crate::pack_store::{LandProbe, MemStore, TieredIndex};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_TAG: &[u8] = b"chunk";
@@ -2001,12 +2001,27 @@ enum WorkMsg {
 }
 
 /// The hasher-side context of the zero-copy live feed: where a slot's bytes
-/// live and the shared handle on the store's two-tier index that classifies
-/// hit/miss before any page is copied. Clone is two Arc bumps.
+/// live and the live-or-snapshot index that classifies hit/miss before any
+/// page is copied. The writer remains the append-time dedup authority.
+#[derive(Clone)]
+enum CaptureIndex {
+    Live(Arc<TieredIndex>),
+    Snapshot(Arc<LandProbe>),
+}
+
+impl CaptureIndex {
+    fn contains(&self, hash: &Hash) -> bool {
+        match self {
+            Self::Live(index) => index.contains(hash),
+            Self::Snapshot(index) => index.contains(hash),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct LiveCtx {
     pages: Arc<dyn PageSource>,
-    index: Arc<TieredIndex>,
+    index: CaptureIndex,
 }
 
 /// Everything the writer thread learns, over one bounded channel. Block
@@ -2715,9 +2730,9 @@ pub(crate) fn hash_pool<T>(
 
 /// `hash_pool`'s zero-copy live form (the p64 feed): the feed names pages
 /// by slot (`PoolSink::page_ref`), the hashers read and hash them in place
-/// through `pages`, and only dedup MISSES — classified against the store's
-/// live index (shared_index; the writer's appends join its delta, visible
-/// to the next probe) — are ever copied to a body. Same pipeline, same seq
+/// through `pages`, and only dedup MISSES — classified against a lock-free
+/// index snapshot, with the writer's live check as the append authority —
+/// are ever copied to a body. Same pipeline, same seq
 /// discipline, same byte-identical-manifest-for-any-width invariant;
 /// `feed`'s output rides through unchanged. With `defer` (the --defer-land
 /// capture) the writer appends nothing: each MISS lands in the shared
@@ -2734,7 +2749,11 @@ pub(crate) fn hash_pool_live<T>(
     let compress = store.compressed();
     let live = LiveCtx {
         pages,
-        index: store.shared_index(),
+        index: if workers > 1 {
+            CaptureIndex::Snapshot(Arc::new(store.capture_probe()?))
+        } else {
+            CaptureIndex::Live(store.shared_index())
+        },
     };
     let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
     let (done_tx, done_rx) = mpsc::sync_channel::<DoneMsg>(workers * 4);

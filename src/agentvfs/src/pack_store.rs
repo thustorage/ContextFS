@@ -1202,8 +1202,8 @@ enum MetaRecord {
 /// Parse the envelope at `pos`. Ok(Some) = valid record and its total length;
 /// Ok(None) = torn or garbage tail (stop the prefix scan here); Err = io
 /// failure (not a crash signature — propagated).
-fn parse_meta_envelope(
-    file: &std::fs::File,
+fn parse_meta_envelope_with(
+    mut read_at: impl FnMut(u64, &mut [u8]) -> std::io::Result<()>,
     pos: u64,
     file_len: u64,
 ) -> Result<Option<(MetaRecord, u64)>> {
@@ -1211,7 +1211,7 @@ fn parse_meta_envelope(
         return Ok(None);
     }
     let mut hdr = [0u8; 5];
-    file.read_exact_at(&mut hdr, pos)?;
+    read_at(pos, &mut hdr)?;
     let kind = hdr[0];
     if kind != META_KIND_INDEX && kind != META_KIND_HEAD && kind != META_KIND_INDEX_MEM {
         return Ok(None);
@@ -1225,7 +1225,7 @@ fn parse_meta_envelope(
         return Ok(None);
     }
     let mut rest = vec![0u8; (payload_len + 8) as usize];
-    file.read_exact_at(&mut rest, pos + 5)?;
+    read_at(pos + 5, &mut rest)?;
     let (payload, cksum) = rest.split_at(payload_len as usize);
     let mut h = blake3::Hasher::new();
     h.update(&hdr);
@@ -1298,15 +1298,72 @@ fn parse_meta_envelope(
     Ok(Some((rec, total)))
 }
 
+struct BufferedTail {
+    file: std::fs::File,
+    buf: Vec<u8>,
+    start: u64,
+    end: u64,
+}
+
+impl BufferedTail {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            file,
+            buf: vec![0; 1 << 20],
+            start: 0,
+            end: 0,
+        }
+    }
+
+    fn read_at(&mut self, mut pos: u64, mut out: &mut [u8]) -> std::io::Result<()> {
+        while !out.is_empty() {
+            if pos < self.start || pos >= self.end {
+                let read = self.file.read_at(&mut self.buf, pos)?;
+                if read == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                self.start = pos;
+                self.end = pos + read as u64;
+            }
+            let offset = (pos - self.start) as usize;
+            let count = out.len().min((self.end - pos) as usize);
+            out[..count].copy_from_slice(&self.buf[offset..offset + count]);
+            pos += count as u64;
+            out = &mut out[count..];
+        }
+        Ok(())
+    }
+}
+
+fn parse_meta_envelope(
+    file: &std::fs::File,
+    pos: u64,
+    file_len: u64,
+) -> Result<Option<(MetaRecord, u64)>> {
+    parse_meta_envelope_with(|at, buf| file.read_exact_at(buf, at), pos, file_len)
+}
+
+fn parse_meta_envelope_buffered(
+    reader: &mut BufferedTail,
+    pos: u64,
+    file_len: u64,
+) -> Result<Option<(MetaRecord, u64)>> {
+    parse_meta_envelope_with(|at, buf| reader.read_at(at, buf), pos, file_len)
+}
+
 /// Validate framing + checksum of the data record at `pos`; returns its total
 /// length. Ok(None) = incomplete/invalid record (torn tail or garbage);
 /// Err = io failure.
-fn scan_data_record(file: &std::fs::File, pos: u64, file_len: u64) -> Result<Option<u64>> {
+fn scan_data_record_with(
+    mut read_at: impl FnMut(u64, &mut [u8]) -> std::io::Result<()>,
+    pos: u64,
+    file_len: u64,
+) -> Result<Option<u64>> {
     if pos + 8 > file_len {
         return Ok(None);
     }
     let mut hdr = [0u8; 8];
-    file.read_exact_at(&mut hdr, pos)?;
+    read_at(pos, &mut hdr)?;
     if hdr[..4] != RECORD_MAGIC[..] {
         return Ok(None);
     }
@@ -1322,17 +1379,29 @@ fn scan_data_record(file: &std::fs::File, pos: u64, file_len: u64) -> Result<Opt
     let mut chunk = [0u8; SCAN_CHUNK];
     while remaining > 0 {
         let n = remaining.min(SCAN_CHUNK as u64) as usize;
-        file.read_exact_at(&mut chunk[..n], off)?;
+        read_at(off, &mut chunk[..n])?;
         h.update(&chunk[..n]);
         off += n as u64;
         remaining -= n as u64;
     }
     let mut expected = [0u8; 8];
-    file.read_exact_at(&mut expected, pos + 8 + payload_len)?;
+    read_at(pos + 8 + payload_len, &mut expected)?;
     if h.finalize().as_bytes()[..8] != expected[..] {
         return Ok(None);
     }
     Ok(Some(total))
+}
+
+fn scan_data_record(file: &std::fs::File, pos: u64, file_len: u64) -> Result<Option<u64>> {
+    scan_data_record_with(|at, buf| file.read_exact_at(buf, at), pos, file_len)
+}
+
+fn scan_data_record_buffered(
+    reader: &mut BufferedTail,
+    pos: u64,
+    file_len: u64,
+) -> Result<Option<u64>> {
+    scan_data_record_with(|at, buf| reader.read_at(at, buf), pos, file_len)
 }
 
 struct RecoveredState {
@@ -1403,12 +1472,15 @@ fn scan_consistent_prefix_from(
         heads: BTreeMap::new(),
     });
 
+    let mut meta_reader = BufferedTail::new(meta.try_clone()?);
+    let mut data_reader = BufferedTail::new(data.try_clone()?);
+
     // 1. Scan meta.log envelope-by-envelope from the trusted extent to the
     //    last record with a valid length+checksum; the first bad record
     //    stops the scan.
     let mut records: Vec<(u64, MetaRecord)> = Vec::new();
     let mut pos = base_meta_len;
-    while let Some((rec, len)) = parse_meta_envelope(meta, pos, meta_file_len)? {
+    while let Some((rec, len)) = parse_meta_envelope_buffered(&mut meta_reader, pos, meta_file_len)? {
         pos += len;
         records.push((pos, rec));
     }
@@ -1436,7 +1508,7 @@ fn scan_consistent_prefix_from(
     let mut d1 = base_data_len;
     let mut p = base_data_len;
     while p < data_file_len {
-        match scan_data_record(data, p, data_file_len)? {
+        match scan_data_record_buffered(&mut data_reader, p, data_file_len)? {
             Some(len) => {
                 p += len;
                 d1 = p;
@@ -2858,15 +2930,14 @@ impl PackStore {
         let meta_len = ap.meta.metadata().map_err(CasError::Io)?.len();
         ap.meta_len = meta_len;
         drop(ap_lk);
-        let heads = {
+        {
             let mut wr = self
                 .read
                 .write()
                 .map_err(|_| lock_poisoned("pack read-state"))?;
             wr.heads
                 .insert(name.to_string(), HeadState { root: *root, seqno });
-            wr.heads.clone()
-        };
+        }
         drop(ref_mutation);
         // Group commit: this Head and every object written before it become
         // durable in one batched data-then-meta fsync, taken without the ref,
@@ -2874,16 +2945,10 @@ impl PackStore {
         // keeps the CAS atomic against other writers; a failed batch puts the
         // store in fail-stop so nothing can build on an unsynced head.
         self.sync_to(seq)?;
-        // The heads cache's persist point: the fsynced prefix just advanced
-        // to (data_sync_offset, meta_len) with this Head as the anchor.
-        // Best-effort — a lost snapshot costs one full scan at the next open.
-        // p68: heads-only — the pre-p68 full-index serialization (and its
-        // whole-map clone under the read-state write lock) is gone; the
-        // chunk index rides data.idx, merged on the shared cadence.
-        let _ = persist_heads_snap(&self.root, data_sync_offset, &heads);
-        // The data.idx merge (best-effort, on the cadence): write_refs
-        // that skip it leave the on-disk table stale BY DESIGN; its
-        // recorded watermarks bound the next open's tail replay.
+        // Both caches advance on the same cadence. Skipping one while the
+        // other's coverage moves ahead would hide replayed Head envelopes.
+        // The data.idx merge is best-effort: its recorded watermarks bound
+        // the next open's tail replay.
         let _idx_write = self
             .idx_write
             .lock()
@@ -2891,6 +2956,13 @@ impl PackStore {
         let idx_meta_end = self.idx_meta_end.load(std::sync::atomic::Ordering::Relaxed);
         let total_len = self.read.read().map(|rd| rd.index.total_len()).unwrap_or(0);
         if pack_idx_merge_due(total_len, idx_meta_end, meta_len) {
+            let heads = self
+                .read
+                .read()
+                .map_err(|_| lock_poisoned("pack read-state"))?
+                .heads
+                .clone();
+            let _ = persist_heads_snap(&self.root, data_sync_offset, &heads);
             let merged = self
                 .read
                 .read()
@@ -4547,7 +4619,7 @@ fn sweep_idx_tmps(root: &Path, kind: IdxKind) {
 
 /// A pack half's live index: the p66 two-tier form of the p65 RwLock-
 /// shared HashMap. The BASE is the mmap'd sorted table (.idx) probed in
-/// place — fanout bucket + binary search, lock-free past a nanosecond Arc
+/// place under a read guard — fanout bucket + binary search with no Arc
 /// clone; the DELTA is the small in-memory map of entries appended since
 /// the last merge, bounded by the merge lag. Lookup checks the delta
 /// first, then the base; writer inserts go to the delta under its write
@@ -4588,7 +4660,7 @@ impl TieredIndex {
         if let Some(e) = self.delta.read().ok()?.get(hash) {
             return Some(*e);
         }
-        let base = self.base.read().ok()?.clone();
+        let base = self.base.read().ok()?;
         base.probe(hash)
     }
 
@@ -4913,13 +4985,16 @@ impl MemStore {
                 }
             };
 
+        let mut mem_reader = BufferedTail::new(mem.try_clone()?);
+        let mut meta_reader = BufferedTail::new(meta.try_clone()?);
+
         // mem.pack's consistent prefix, from the trusted extent: first
         // invalid record ends it. There is no fsynced-anchor record for
         // mem.pack (Heads anchor data.pack only); IndexMem resolution below
         // is the cross-check.
         let mem_file_len = mem.metadata()?.len();
         while mem_len < mem_file_len {
-            match scan_data_record(&mem, mem_len, mem_file_len)? {
+            match scan_data_record_buffered(&mut mem_reader, mem_len, mem_file_len)? {
                 Some(len) => mem_len += len,
                 None => break,
             }
@@ -4939,7 +5014,7 @@ impl MemStore {
         // record is unreachable once that append completes. Later
         // resolvable envelopes are still harvested.
         let mut first_unresolved = None;
-        while let Some((rec, len)) = parse_meta_envelope(&meta, pos, meta_file_len)? {
+        while let Some((rec, len)) = parse_meta_envelope_buffered(&mut meta_reader, pos, meta_file_len)? {
             if let MetaRecord::IndexMem {
                 hash,
                 offset,
@@ -5283,9 +5358,11 @@ impl MemStore {
     /// the open harvest: an envelope is kept only when it resolves within
     /// the (just-extended) prefix.
     fn resync(&mut self) -> Result<()> {
+        let mut mem_reader = BufferedTail::new(self.mem.try_clone()?);
+        let mut meta_reader = BufferedTail::new(self.meta.try_clone()?);
         let mem_file_len = self.mem.metadata()?.len();
         while self.mem_len < mem_file_len {
-            match scan_data_record(&self.mem, self.mem_len, mem_file_len)? {
+            match scan_data_record_buffered(&mut mem_reader, self.mem_len, mem_file_len)? {
                 Some(len) => self.mem_len += len,
                 None => break,
             }
@@ -5294,7 +5371,8 @@ impl MemStore {
         // Same watermark rule as the open harvest: an envelope this
         // instance cannot resolve yet keeps the watermark in front of it.
         let mut first_unresolved = None;
-        while let Some((rec, len)) = parse_meta_envelope(&self.meta, self.meta_pos, meta_file_len)?
+        while let Some((rec, len)) =
+            parse_meta_envelope_buffered(&mut meta_reader, self.meta_pos, meta_file_len)?
         {
             let at = self.meta_pos;
             self.meta_pos += len;
@@ -5410,6 +5488,13 @@ impl MemStore {
     /// as a lock-free snapshot (see TieredIndex::land_probe). Callers must
     /// hold the p70 append epoch for the snapshot to stay exact.
     pub(crate) fn land_probe(&self) -> Result<LandProbe> {
+        self.index.land_probe()
+    }
+
+    /// A capture-side probe. It may lag the writer's newest appends; the
+    /// writer re-checks every append, so a false MISS costs work, never
+    /// correctness, while the hasher threads avoid the live index locks.
+    pub(crate) fn capture_probe(&self) -> Result<LandProbe> {
         self.index.land_probe()
     }
 

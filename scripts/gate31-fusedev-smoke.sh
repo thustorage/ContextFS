@@ -57,7 +57,7 @@ set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-/tmp/gate31-fusedev-smoke}
 P0=${P0:-/tmp/p0}
-NYDUSD=$ROOT/target/debug/nydusd
+NYDUSD=${CARGO_TARGET_DIR:-$ROOT/target}/debug/nydusd
 
 log() { printf '\n=== %s\n' "$*" >&2; }
 

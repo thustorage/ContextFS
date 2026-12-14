@@ -174,7 +174,8 @@ class Sidecar:
                         + self._tail_err()
                     )
                 try:
-                    RepoClient(self.socket, timeout=2.0).ping()
+                    with RepoClient(self.socket, timeout=2.0) as client:
+                        client.ping()
                     return
                 except AgentVfsError as error:
                     last = str(error)
@@ -209,7 +210,8 @@ class Sidecar:
             return
         if self.process.poll() is None:
             try:
-                RepoClient(self.socket, timeout=5.0).shutdown()
+                with RepoClient(self.socket, timeout=5.0) as client:
+                    client.shutdown()
                 self.process.wait(timeout=15)
             except (AgentVfsError, subprocess.TimeoutExpired):
                 self.process.kill()
@@ -312,7 +314,8 @@ class ThreeAgentDogfood(unittest.TestCase):
         self.addCleanup(sidecar.shutdown)
 
         # --- capabilities -------------------------------------------------
-        ping = RepoClient(sidecar.socket).ping()
+        with RepoClient(sidecar.socket) as client:
+            ping = client.ping()
         capabilities = frozenset(ping.get("capabilities", ()))
         missing = [cap for cap in REQUIRED_CAPABILITIES if cap not in capabilities]
         self.assertFalse(

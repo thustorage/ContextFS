@@ -32,6 +32,7 @@ class BoundaryTest(unittest.TestCase):
             "ping", {"pong": True, "capabilities": CAPABILITIES}
         )
         self.client = RepoClient(self.authority.socket_path)
+        self.addCleanup(self.client.close)
         self.client.ping()
         self.session_success(HEX_A, HEX_A)
 

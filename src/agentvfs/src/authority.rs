@@ -1713,8 +1713,9 @@ impl Authority {
                     label.clone(),
                 )?;
                 let edit_ops = edit_ops_from_dto(edit_ops)?;
-                let slot = registry.slot(workspace)?;
-                let intent = slot.attached.prepare(&provenance, &edit_ops)?;
+                let attached = std::sync::Arc::clone(&registry.slot(workspace)?.attached);
+                drop(registry);
+                let intent = attached.prepare(&provenance, &edit_ops)?;
                 Ok(intent_value(&intent))
             }
             Request::WorkspacePublish { workspace, intent } => {
@@ -1722,9 +1723,10 @@ impl Authority {
                     .as_deref()
                     .map(|value| parse_hash_field("intent", value))
                     .transpose()?;
-                let slot = registry.slot(workspace)?;
-                let intent = slot.attached.intent_for_publication(intent)?;
-                let outcome = slot.attached.publish(&intent)?;
+                let attached = std::sync::Arc::clone(&registry.slot(workspace)?.attached);
+                drop(registry);
+                let intent = attached.intent_for_publication(intent)?;
+                let outcome = attached.publish(&intent)?;
                 Ok(publish_value(&outcome))
             }
             Request::WorkspaceAdopt { workspace, intent } => {
@@ -1732,24 +1734,27 @@ impl Authority {
                     .as_deref()
                     .map(|value| parse_hash_field("intent", value))
                     .transpose()?;
-                let slot = registry.slot(workspace)?;
-                let intent = slot.attached.intent_for_publication(intent)?;
-                let outcome = slot.attached.publish(&intent)?;
-                let adopted = slot.attached.adopt(&outcome)?;
+                let attached = std::sync::Arc::clone(&registry.slot(workspace)?.attached);
+                drop(registry);
+                let intent = attached.intent_for_publication(intent)?;
+                let outcome = attached.publish(&intent)?;
+                let adopted = attached.adopt(&outcome)?;
                 Ok(json!({
                     "publication": publish_value(&outcome),
                     "adopt": adopt_value(&adopted),
                 }))
             }
             Request::WorkspaceRecover { workspace } => {
-                let slot = registry.slot(workspace)?;
-                let report = slot.attached.recover()?;
+                let attached = std::sync::Arc::clone(&registry.slot(workspace)?.attached);
+                drop(registry);
+                let report = attached.recover()?;
                 Ok(recovery_value(&report))
             }
             Request::WorkspaceAbort { workspace, intent } => {
                 let id = parse_hash_field("intent", intent)?;
-                let slot = registry.slot(workspace)?;
-                Ok(json!({"aborted": slot.attached.abort(&id)?}))
+                let attached = std::sync::Arc::clone(&registry.slot(workspace)?.attached);
+                drop(registry);
+                Ok(json!({"aborted": attached.abort(&id)?}))
             }
             Request::Diff { workspace, harvest } => {
                 if *harvest {
@@ -3552,10 +3557,66 @@ fn wait_listener_readable(listener: &impl AsRawFd) -> io::Result<()> {
     }
 }
 
+struct HttpWorkerPool {
+    tx: Option<std::sync::mpsc::SyncSender<TcpStream>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl HttpWorkerPool {
+    fn new(
+        workers: usize,
+        authority: Arc<Authority>,
+        token: String,
+        artifact_lock: Arc<Mutex<()>>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(workers * 4);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let rx = Arc::clone(&rx);
+            let authority = Arc::clone(&authority);
+            let token = token.clone();
+            let artifact_lock = Arc::clone(&artifact_lock);
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("agentvfs-http-{index}"))
+                    .spawn(move || loop {
+                        let stream = {
+                            let rx = rx.lock().expect("authority HTTP job queue");
+                            rx.recv()
+                        };
+                        let Ok(stream) = stream else { break };
+                        handle_http_connection(stream, &authority, &token, &artifact_lock);
+                    })
+                    .expect("spawn authority HTTP worker"),
+            );
+        }
+        Self {
+            tx: Some(tx),
+            handles,
+        }
+    }
+
+    fn execute(&self, stream: TcpStream) -> Result<(), TcpStream> {
+        self.tx
+            .as_ref()
+            .expect("HTTP pool alive")
+            .send(stream)
+            .map_err(|error| error.0)
+    }
+
+    fn shutdown(mut self) {
+        self.tx = None;
+        for handle in self.handles {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn serve_http(listener: TcpListener, authority: Arc<Authority>, token: String) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let artifact_lock = Arc::new(Mutex::new(()));
-    let mut handles = Vec::new();
+    let pool = HttpWorkerPool::new(authority_workers(), Arc::clone(&authority), token, artifact_lock);
     loop {
         if authority.should_shutdown() {
             break;
@@ -3563,22 +3624,20 @@ fn serve_http(listener: TcpListener, authority: Arc<Authority>, token: String) -
         wait_listener_readable(&listener)?;
         match listener.accept() {
             Ok((stream, _)) => {
-                let authority = Arc::clone(&authority);
-                let token = token.clone();
-                let artifact_lock = Arc::clone(&artifact_lock);
-                handles.push(std::thread::spawn(move || {
-                    handle_http_connection(stream, &authority, &token, &artifact_lock);
-                }));
+                if pool.execute(stream).is_err() {
+                    break;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                pool.shutdown();
+                return Err(error);
+            }
         }
     }
-    for handle in handles {
-        let _ = handle.join();
-    }
+    pool.shutdown();
     Ok(())
 }
 

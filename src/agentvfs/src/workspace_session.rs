@@ -887,7 +887,8 @@ impl WorkspaceSession for ApiSession {
         edit_ops: &[EditOp],
     ) -> io::Result<PublishIntent> {
         let store = self.ws.store();
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         let expected = self.ws.head()?;
         let expected_root = match expected {
             Some(head) => Some(store.tree_root_for_ref(&head).map_err(map_cas)?),
@@ -915,7 +916,8 @@ impl WorkspaceSession for ApiSession {
     }
 
     fn publish(&self, intent: &PublishIntent) -> io::Result<PublishOutcome> {
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         publish_intent_core(self.ws.store(), intent)
     }
 
@@ -923,7 +925,8 @@ impl WorkspaceSession for ApiSession {
         let (intent, commit) = require_published(outcome)?;
         let store = self.ws.store();
         let had_record = store.read_publish_intent(&intent.id).is_ok();
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         let head = self.ws.head()?;
         let head_root = match head {
             Some(head) => Some(store.tree_root_for_ref(&head).map_err(map_cas)?),
@@ -995,7 +998,8 @@ impl WorkspaceSession for ApiSession {
 
     fn prepared_content_current(&self, intent: &PublishIntent) -> io::Result<bool> {
         let store = self.ws.store();
-        let _control = self.ws.repository().lock();
+        let _gate = self.ws.repository().lock_shared();
+        let _workspace = self.ws.tree().control();
         self.adoption_is_lossless(store, intent)
     }
 }
@@ -1024,6 +1028,34 @@ mod tests {
             created_at_ns: 0,
             edit_ops: Vec::new(),
         }
+    }
+
+    #[test]
+    fn prepare_publish_adopt_share_the_commit_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ObjectStore::new_pack(&dir.path().join("store"));
+        store.init_layout().expect("init");
+        let repo = std::sync::Arc::new(crate::repository::Repository::new(store));
+        let ws = repo
+            .workspace_create("main", None, crate::workspace::Deployment::Host)
+            .expect("workspace");
+        let session = ApiSession::new(ws, "shared-gate");
+        let gate = repo.lock_shared();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = session
+                .prepare(&CommitProvenance::default())
+                .and_then(|intent| {
+                    let outcome = session.publish(&intent)?;
+                    session.adopt(&outcome)
+                });
+            done_tx.send(result).expect("send result");
+        });
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(gate);
+        let outcome = result.expect("session verbs blocked behind the shared commit gate");
+        worker.join().expect("join");
+        assert!(outcome.is_ok(), "prepare/publish/adopt failed: {outcome:?}");
     }
 
     #[test]

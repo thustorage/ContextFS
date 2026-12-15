@@ -3255,6 +3255,8 @@ pub struct AgentVfs {
     /// Test-only failure injection after merge ref publication, before the
     /// mounted view swap and plan deletion.
     merge_post_publish_hook: Mutex<Option<MergePostPublishHook>>,
+    /// Number of immutable-base path walks, exposed for lookup-path tests.
+    rafs_path_lookups: AtomicU64,
     /// p98 hazard-injection debug knob — see ENV_DEBUG_RM_HOLD_FILE. None =
     /// inert (the per-removemapping cost is one branch).
     debug_rm_hold_file: Option<std::path::PathBuf>,
@@ -3332,10 +3334,16 @@ enum ResolveProbe {
         rafs_path: Vec<u8>,
         backing: Backing,
     },
-    /// Base image child (no WorkingTree entry, non-opaque parent).
-    Base { ino: u64 },
-    /// Tombstone, opaque parent, or no such child anywhere.
-    Absent,
+    /// Base image child, including the parent location whose immutable RAFS
+    /// lookup succeeded. A same-location locked revalidation need not walk
+    /// that path again.
+    Base {
+        ino: u64,
+        parent_rafs_path: Vec<u8>,
+    },
+    /// `checked_parent` is present when the probe actually walked the base
+    /// child path and found it absent. Early opaque/deleted exits did not.
+    Absent { checked_parent: Option<Vec<u8>> },
 }
 
 /// Outcome of an identity-section revalidation (`recheck_node`): does
@@ -3605,6 +3613,7 @@ impl AgentVfs {
             final_probe_hook: Mutex::new(None),
             pre_rebuild_hook: Mutex::new(None),
             merge_post_publish_hook: Mutex::new(None),
+            rafs_path_lookups: AtomicU64::new(0),
             debug_rm_hold_file: std::env::var(ENV_DEBUG_RM_HOLD_FILE)
                 .ok()
                 .map(std::path::PathBuf::from),
@@ -3747,6 +3756,7 @@ impl AgentVfs {
             final_probe_hook: Mutex::new(None),
             pre_rebuild_hook: Mutex::new(None),
             merge_post_publish_hook: Mutex::new(None),
+            rafs_path_lookups: AtomicU64::new(0),
             // the view never serves DAX — the p98 debug knob stays inert.
             debug_rm_hold_file: None,
             debug_rm_hold_ms: 0,
@@ -4206,6 +4216,11 @@ impl AgentVfs {
     #[doc(hidden)]
     pub fn dax_churn_remaps_for_test(&self) -> u64 {
         self.dax_churn_remaps.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn rafs_path_lookups_for_test(&self) -> u64 {
+        self.rafs_path_lookups.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -7060,7 +7075,8 @@ impl AgentVfs {
     fn probe_child(&self, parent: u64, name: &[u8]) -> io::Result<ResolveProbe> {
         let pnode = self.table.get(parent).ok_or_else(|| io_err(libc::ESTALE))?;
         if pnode.deleted {
-            return Ok(ResolveProbe::Absent); // the locked pass returns ENOENT
+            // The locked pass returns ENOENT without using the probe.
+            return Ok(ResolveProbe::Absent { checked_parent: None });
         }
         if !self.is_dir_node(&pnode)? {
             return Err(io_err(libc::ENOTDIR));
@@ -7070,7 +7086,7 @@ impl AgentVfs {
         // 1+2. WorkingTree delta -> base map (lookup_raw keeps whiteouts).
         if let Some(e) = self.wt.try_lookup_raw(&child_path)? {
             if e.kind == EntryKind::Deleted {
-                return Ok(ResolveProbe::Absent);
+                return Ok(ResolveProbe::Absent { checked_parent: None });
             }
             let block = self.read_attrs_opt(&e)?;
             let (key, rafs_path, backing) =
@@ -7085,12 +7101,17 @@ impl AgentVfs {
         // 3. RafsSuper at the base path. Opaque dirs (mkdir over a base dir)
         // suppress the fallback entirely.
         if self.node_is_opaque(&pnode)? {
-            return Ok(ResolveProbe::Absent);
+            return Ok(ResolveProbe::Absent { checked_parent: None });
         }
         match self.rafs_ino_at(&child_rafs_path) {
-            Ok(ino) => Ok(ResolveProbe::Base { ino }),
+            Ok(ino) => Ok(ResolveProbe::Base {
+                ino,
+                parent_rafs_path: pnode.rafs_path,
+            }),
             Err(e) if e.raw_os_error() == Some(libc::EIO) => Err(e),
-            Err(_) => Ok(ResolveProbe::Absent),
+            Err(_) => Ok(ResolveProbe::Absent {
+                checked_parent: Some(pnode.rafs_path),
+            }),
         }
     }
 
@@ -7098,10 +7119,25 @@ impl AgentVfs {
     /// — tombstone, opaque parent, or no base child? Used by `resolve_node`'s
     /// Absent revalidation and by create-family probes.
     fn absent_still(&self, pnode: &Node, path: &[u8], rafs_path: &[u8]) -> io::Result<bool> {
+        self.absent_still_impl(pnode, path, rafs_path, None)
+    }
+
+    fn absent_still_impl(
+        &self,
+        pnode: &Node,
+        path: &[u8],
+        rafs_path: &[u8],
+        checked_parent: Option<&[u8]>,
+    ) -> io::Result<bool> {
         match self.wt.try_lookup_raw(path)? {
             Some(cur) => Ok(cur.kind == EntryKind::Deleted),
             None => {
                 if self.node_is_opaque(pnode)? {
+                    return Ok(true);
+                }
+                if checked_parent == Some(pnode.rafs_path.as_slice()) {
+                    // The immutable base child is still absent at this parent
+                    // location; only the mutable checks above need repeating.
                     return Ok(true);
                 }
                 match self.rafs_ino_at(rafs_path) {
@@ -7157,10 +7193,14 @@ impl AgentVfs {
                             }
                         }
                     }
-                    ResolveProbe::Base { ino } => {
+                    ResolveProbe::Base {
+                        ino,
+                        parent_rafs_path,
+                    } => {
                         if self.wt.try_lookup_raw(&child_path)?.is_none()
                             && !self.node_is_opaque(&pnode)?
-                            && self.rafs_ino_at(&child_rafs_path).ok() == Some(*ino)
+                            && (parent_rafs_path.as_slice() == pnode.rafs_path.as_slice()
+                                || self.rafs_ino_at(&child_rafs_path).ok() == Some(*ino))
                         {
                             let (node, _) = self.table.get_or_alloc(
                                 NodeKey::Base(*ino),
@@ -7172,8 +7212,13 @@ impl AgentVfs {
                             return Ok(node);
                         }
                     }
-                    ResolveProbe::Absent => {
-                        if self.absent_still(&pnode, &child_path, &child_rafs_path)? {
+                    ResolveProbe::Absent { checked_parent } => {
+                        if self.absent_still_impl(
+                            &pnode,
+                            &child_path,
+                            &child_rafs_path,
+                            checked_parent.as_deref(),
+                        )? {
                             return Err(io_err(libc::ENOENT));
                         }
                     }
@@ -7189,6 +7234,7 @@ impl AgentVfs {
     /// every miss as an error; ordinary misses become ENOENT here (genuine
     /// image corruption stays EIO).
     fn rafs_ino_at(&self, rafs_path: &[u8]) -> io::Result<u64> {
+        self.rafs_path_lookups.fetch_add(1, Ordering::Relaxed);
         rafs_ino_at_sb(&self.sb, rafs_path)
     }
 

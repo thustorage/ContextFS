@@ -622,6 +622,26 @@ fn lookup_and_getattr_base() {
     fs.forget(&c, file.inode, 1);
 }
 
+#[test]
+fn base_lookup_reuses_probe_path_result_during_revalidation() {
+    let (_t, fs) = mount("main");
+    let c = ctx();
+
+    let before = fs.rafs_path_lookups_for_test();
+    let etc = fs.lookup(&c, ROOT_ID, &cstr("etc")).unwrap();
+    assert_eq!(fs.rafs_path_lookups_for_test() - before, 1);
+
+    let before = fs.rafs_path_lookups_for_test();
+    let issue = fs.lookup(&c, etc.inode, &cstr("issue")).unwrap();
+    assert_eq!(issue.attr.st_size, ISSUE_CONTENT.len() as i64);
+    assert_eq!(fs.rafs_path_lookups_for_test() - before, 1);
+
+    let before = fs.rafs_path_lookups_for_test();
+    let missing = fs.lookup(&c, etc.inode, &cstr("missing")).unwrap();
+    assert_eq!(missing.inode, 0);
+    assert_eq!(fs.rafs_path_lookups_for_test() - before, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Negative-dentry caching (AGENTVFS_NEG_ENTRY_CACHE; default ON, =0 opts out)
 // ---------------------------------------------------------------------------

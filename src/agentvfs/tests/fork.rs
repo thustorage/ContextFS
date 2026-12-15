@@ -377,6 +377,79 @@ fn pack_sizes(store: &Path) -> (u64, u64) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn mount_and_restore_materialize_cas_base_only_on_demand() {
+    let (tmp, fs) = mount("main");
+    write_file(&fs, "/etc/issue", b"lazy base").unwrap();
+    let root = fs.commit().unwrap();
+    let blob = fs.save_state().unwrap();
+    drop(fs);
+
+    let store = tmp.path().join("store");
+    let fs2 = mount_at(&store, &tmp.path().join("cache-lazy"), "main");
+    assert!(!fs2.working_tree().lazy_is_materialized_for_test());
+    fs2.restore_state(&blob).unwrap();
+    assert!(!fs2.working_tree().lazy_is_materialized_for_test());
+    assert_eq!(read_file(&fs2, "/etc/issue").unwrap(), b"lazy base");
+    assert!(!fs2.working_tree().lazy_is_materialized_for_test());
+    let no_op = fs2.checkpoint_handle().commit().unwrap();
+    assert_eq!(no_op.objects, 0);
+    assert!(!fs2.working_tree().lazy_is_materialized_for_test());
+
+    let restored = agentvfs::serialize_working_tree_v2(
+        fs2.working_tree(),
+        fs2.object_store(),
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored, root);
+    assert!(fs2.working_tree().lazy_is_materialized_for_test());
+}
+
+#[test]
+fn lazy_mount_propagates_missing_child_tree_errors() {
+    use agentvfs::working_tree::{Entry as WtEntry, EntryKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_path = tmp.path().join("store");
+    let missing = Hash([0x77; 32]);
+    let root = {
+        let store = ObjectStore::new_pack(&store_path);
+        store.init_layout().unwrap();
+        let attrs = agentvfs::attrs::write_attrs_block(
+            &store,
+            &agentvfs::attrs::AttrsBlock {
+                xattrs: Vec::new(),
+                device: None,
+                inode_id: Some(Hash([0x42; 32])),
+            },
+        )
+        .unwrap();
+        let body = agentvfs::serialize_tree_v2(&[(
+            b"etc".to_vec(),
+            WtEntry {
+                kind: EntryKind::Tree,
+                hash: missing,
+                mode: 0o040755,
+                uid: 0,
+                gid: 0,
+                attrs: Some(attrs),
+            },
+        )]);
+        let root = store.write_tree(&body).unwrap();
+        store.write_ref("main", &root).unwrap();
+        std::fs::write(store_path.join("format"), b"3\n").unwrap();
+        root
+    };
+    assert_ne!(root, missing);
+
+    let fs = mount_at(&store_path, &tmp.path().join("cache-missing"), "main");
+    assert!(!fs.working_tree().lazy_is_materialized_for_test());
+    let error = lp(&fs, "/etc/issue").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
 fn state_roundtrip_byte_exact() {
     let (tmp, fs) = mount("main");
     let c = ctx();

@@ -107,7 +107,9 @@ use crate::tree_serialize::{
     rebuild_working_tree, rebuild_working_tree_locked, rebuild_working_tree_locked_checked,
     serialize_working_tree_v2,
 };
-use crate::working_tree::{link_count, update_link_group, Entry as WtEntry, EntryKind, WorkingTree};
+use crate::working_tree::{
+    link_count, update_link_group, Entry as WtEntry, EntryKind, StorePageSource, WorkingTree,
+};
 
 // ---------------------------------------------------------------------------
 // Mount configuration
@@ -1557,7 +1559,7 @@ pub(crate) fn ensure_ancestors_in(
         if anc.is_empty() {
             break; // the root is never synthesized
         }
-        if wt.lookup_raw(&anc).is_some() {
+        if wt.try_lookup_raw(&anc)?.is_some() {
             break; // chain complete from here up
         }
         let (mode, uid, gid) = match rafs_ino_at_sb(&ctx.sb, &anc) {
@@ -1930,7 +1932,7 @@ fn ingest_scratch_node(
         let h = ingest_scratch_whole_file(store, &file, len)?;
         (h, 0, 0)
     };
-    match wt.lookup_raw(&node.path) {
+    match wt.try_lookup_raw(&node.path)? {
         Some(e) if e.kind == EntryKind::Blob => {
             // Identity check: the entry must still name THIS file —
             // a recycled path's entry belongs to another file.
@@ -2020,7 +2022,7 @@ fn ranged_splice(
     len: u64,
     spans: &[(u64, u64)],
 ) -> io::Result<Option<(Hash, u64, u64)>> {
-    let pred = match wt.lookup_raw(path) {
+    let pred = match wt.try_lookup_raw(path)? {
         Some(e) if e.kind == EntryKind::Blob => e.hash,
         _ => return Ok(None),
     };
@@ -2305,6 +2307,28 @@ impl CheckpointHandle {
             &self.dax_maps,
             self.fc_api_sock.as_deref(),
         )?;
+        let no_dax_scratch = self.dax_scratch.lock().unwrap().is_empty();
+        if harvest.is_none() && no_dax_scratch && !self.wt.has_pending_delta() {
+            if let Some(root) = self.wt.base_root() {
+                let current = self.store.read_ref(branch).map_err(map_cas)?;
+                let unchanged = match current {
+                    Some(target) => {
+                        self.store.tree_root_for_ref(&target).map_err(map_cas)? == root
+                    }
+                    None => false,
+                };
+                if unchanged {
+                    let published = publish_tree_commit(&self.store, branch, root)?;
+                    return Ok(CommitOutcome {
+                        root: published.root,
+                        commit: published.commit,
+                        objects: 0,
+                        ingest,
+                        harvest,
+                    });
+                }
+            }
+        }
         let mut written = Vec::new();
         let root = serialize_working_tree_v2(&self.wt, &self.store, &mut written, None)
             .map_err(map_cas)?;
@@ -3328,7 +3352,7 @@ enum Recheck {
 
 impl AgentVfs {
     /// Mount: open the pack store at `cfg.store`, read ref `cfg.branch` ->
-    /// root tree hash -> `rebuild_working_tree` (a missing ref mounts an
+    /// root tree hash -> lazy CAS base (a missing ref mounts an
     /// empty authoritative tree over the RAFS base — first boot), then load
     /// the RAFS superblock and blob device exactly like `rafs_smoke.rs`.
     pub fn new(
@@ -3422,7 +3446,7 @@ impl AgentVfs {
         match store.read_ref(&cfg.branch).map_err(map_cas)? {
             Some(target) => {
                 let root = store.tree_root_for_ref(&target).map_err(map_cas)?;
-                rebuild_working_tree(&root, &store, &wt).map_err(map_cas)?;
+                wt.attach_lazy(root, Arc::new(StorePageSource::new(store.clone())))?;
             }
             None => wt.set_base(BTreeMap::new()),
         }
@@ -4728,7 +4752,7 @@ impl AgentVfs {
         if !pack_rb && self.rollback_merkle_on {
             let snap = {
                 let _leg = crate::census::stage(crate::census::Stage::RbBeforeMap);
-                self.wt.merkle_snapshot()
+                self.wt.try_merkle_snapshot()?
             };
             match snap {
                 None => {
@@ -6156,7 +6180,7 @@ impl AgentVfs {
 
     /// Phase 6 fork: install a `save_state` blob into this filesystem —
     /// compare-and-swap the child-local ref to the blob's commit target (a v4
-    /// blob falls back to its tree root), rebuild the WorkingTree from the
+    /// blob falls back to its tree root), attach a lazy CAS base from the
     /// blob's tree root, and install the inode and handle tables VERBATIM
     /// (nodeids, generations, refcounts,
     /// handle ids — the resumed kernel's dentries/fds/cookies match
@@ -6211,7 +6235,10 @@ impl AgentVfs {
             ));
         }
         let mut handles = self.handles_lock();
-        rebuild_working_tree_locked(&state.root, &self.store, &self.wt).map_err(map_cas)?;
+        self.wt.attach_lazy_locked(
+            state.root,
+            Arc::new(StorePageSource::new(self.store.clone())),
+        )?;
         // Handle table wholesale: next verbatim; files deserialize with
         // staged None / dirty false (serde-skip defaults); dirs verbatim.
         handles.next = state.handles.next;
@@ -6484,7 +6511,7 @@ impl AgentVfs {
             // the hold makes the check point-in-time complete, and nodes the
             // initial pass already probed are never re-probed.
             if let (Some(_changed), Some(snap)) = (changed, snapshot) {
-                match self.wt.merkle_snapshot() {
+                match self.wt.try_merkle_snapshot()? {
                     Some((root2, base2, delta2))
                         if root2 == snap.0 && Arc::ptr_eq(&base2, &snap.1) =>
                     {
@@ -6587,7 +6614,7 @@ impl AgentVfs {
         // (the swap-time ESTALE storm the p123 fix initially caused).
         // Re-plant the pre-swap entry: session state, not committed state
         // (deltas filter "/" — `tree_delta::overlay_map`; commits skip it).
-        let root_entry = self.wt.lookup_raw(b"/");
+        let root_entry = self.wt.try_lookup_raw(b"/")?;
         // Test-only R1 probe: fired INSIDE the narrowed barrier — p124
         // done, root_entry taken, identity + handles still held, and the
         // rebuild is the very next statement. THIS position is what proves
@@ -6752,7 +6779,7 @@ impl AgentVfs {
         }
         {
             let _leg = legs.then(|| crate::census::stage(crate::census::Stage::RbOrphan));
-            self.drain_swap_orphans();
+            self.drain_swap_orphans()?;
         }
         // Phase 17: the tree swap invalidates every opendir snapshot cache
         // (per-node dir_versions are untouched; the epoch mismatch forces
@@ -6799,7 +6826,8 @@ impl AgentVfs {
     /// lifetime to the mapping machinery. POSIX unlink semantics for a
     /// swap-deleted path: old bytes for existing opens, ENOENT for new
     /// lookups.
-    fn drain_swap_orphans(&self) {
+    fn drain_swap_orphans(&self) -> io::Result<()> {
+        self.wt.materialize_base()?;
         // scratch-backed nodes (Phase 21 DAX windows) are EXCLUDED: their
         // lifetime belongs to the mapping machinery (a base-only scratch
         // node with a live WRITE mapping must survive the swap — the
@@ -6812,6 +6840,7 @@ impl AgentVfs {
         for id in orphans {
             self.table.mark_deleted(id, None);
         }
+        Ok(())
     }
 
     fn control_lock(&self) -> std::sync::MutexGuard<'_, ControlState> {
@@ -6916,7 +6945,7 @@ impl AgentVfs {
         if fresh.deleted {
             return Ok(Recheck::Gone);
         }
-        let cur = self.wt.lookup_raw(path);
+        let cur = self.wt.try_lookup_raw(path)?;
         match (&fresh.key, cur) {
             (NodeKey::Base(_), cur) => {
                 // Still base-backed iff no REAL entry shadows the path. A
@@ -7039,7 +7068,7 @@ impl AgentVfs {
         let child_path = join_path(&pnode.path, name);
         let child_rafs_path = join_path(&pnode.rafs_path, name);
         // 1+2. WorkingTree delta -> base map (lookup_raw keeps whiteouts).
-        if let Some(e) = self.wt.lookup_raw(&child_path) {
+        if let Some(e) = self.wt.try_lookup_raw(&child_path)? {
             if e.kind == EntryKind::Deleted {
                 return Ok(ResolveProbe::Absent);
             }
@@ -7069,7 +7098,7 @@ impl AgentVfs {
     /// — tombstone, opaque parent, or no base child? Used by `resolve_node`'s
     /// Absent revalidation and by create-family probes.
     fn absent_still(&self, pnode: &Node, path: &[u8], rafs_path: &[u8]) -> io::Result<bool> {
-        match self.wt.lookup_raw(path) {
+        match self.wt.try_lookup_raw(path)? {
             Some(cur) => Ok(cur.kind == EntryKind::Deleted),
             None => {
                 if self.node_is_opaque(pnode)? {
@@ -7115,7 +7144,7 @@ impl AgentVfs {
                         rafs_path,
                         backing,
                     } => {
-                        if let Some(cur) = self.wt.lookup_raw(&child_path) {
+                        if let Some(cur) = self.wt.try_lookup_raw(&child_path)? {
                             if cur == *e {
                                 let (node, _) = self.table.get_or_alloc(
                                     key.clone(),
@@ -7129,7 +7158,7 @@ impl AgentVfs {
                         }
                     }
                     ResolveProbe::Base { ino } => {
-                        if self.wt.lookup_raw(&child_path).is_none()
+                        if self.wt.try_lookup_raw(&child_path)?.is_none()
                             && !self.node_is_opaque(&pnode)?
                             && self.rafs_ino_at(&child_rafs_path).ok() == Some(*ino)
                         {
@@ -7248,7 +7277,7 @@ impl AgentVfs {
                 Backing::Overlay => Err(io_err(libc::ESTALE)),
             };
         }
-        if let Some(e) = self.wt.lookup(&node.path) {
+        if let Some(e) = self.wt.try_lookup(&node.path)? {
             return Ok(e.kind == EntryKind::Tree);
         }
         match node.backing {
@@ -7266,7 +7295,7 @@ impl AgentVfs {
         if node.deleted {
             return Ok(false);
         }
-        let Some(e) = self.wt.lookup(&node.path) else {
+        let Some(e) = self.wt.try_lookup(&node.path)? else {
             return Ok(false);
         };
         if e.kind != EntryKind::Tree {
@@ -7468,7 +7497,7 @@ impl AgentVfs {
         match node.backing {
             Backing::Base(ino) => self.base_stat(node, ino),
             Backing::Overlay => {
-                let Some(e) = self.wt.lookup(&node.path) else {
+                let Some(e) = self.wt.try_lookup(&node.path)? else {
                     // Phase 21 §7: a scratch-backed node whose path rolled
                     // back to a base-only root keeps serving the immutable
                     // base's attrs (the rafs_path anchor is root-independent)
@@ -7670,7 +7699,7 @@ impl AgentVfs {
             Some(n) => n,
             None => return Ok(()),
         };
-        let Some(mut e) = self.wt.lookup(&node.path) else {
+        let Some(mut e) = self.wt.try_lookup(&node.path)? else {
             return Ok(());
         };
         let mut block = self.read_attrs_opt(&e)?;
@@ -7715,7 +7744,7 @@ impl AgentVfs {
         let rafs_ino = match node.backing {
             Backing::Base(ino) => ino,
             Backing::Overlay => {
-                let Some(e) = self.wt.lookup(&node.path) else {
+                let Some(e) = self.wt.try_lookup(&node.path)? else {
                     return Ok(());
                 };
                 match self.virtual_rafs_ino(node, &e)? {
@@ -7727,7 +7756,7 @@ impl AgentVfs {
         if node.deleted {
             return Ok(());
         }
-        if let Some(existing) = self.wt.lookup_raw(&node.path) {
+        if let Some(existing) = self.wt.try_lookup_raw(&node.path)? {
             // POSIX-unlinked semantics: a real entry at the path must not be
             // recreated/overwritten through a stale nodeid. A virtual dir
             // entry is fair game: replacing it IS the materialization.
@@ -7855,7 +7884,7 @@ impl AgentVfs {
             // may be stale): a real entry at the path must not be
             // recreated/overwritten through a stale nodeid. A virtual dir
             // entry is fair game: replacing it IS the materialization.
-            if let Some(existing) = self.wt.lookup_raw(&node.path) {
+            if let Some(existing) = self.wt.try_lookup_raw(&node.path)? {
                 let existing_block = self.read_attrs_opt(&existing)?;
                 let virtual_dir =
                     existing.kind == EntryKind::Tree && attrs_virtual(&existing_block);
@@ -7979,7 +8008,7 @@ impl AgentVfs {
     /// whole-file load: chunk content is materialized chunk-by-chunk on
     /// first touch.
     fn derive_stage(&self, node: &Node, fallback: Option<Hash>) -> io::Result<ChunkedStage> {
-        if let Some(e) = self.wt.lookup(&node.path) {
+        if let Some(e) = self.wt.try_lookup(&node.path)? {
             return match e.kind {
                 EntryKind::Blob => self.stage_from_blob(&e.hash),
                 _ => Ok(ChunkedStage::empty()),
@@ -8309,7 +8338,7 @@ impl AgentVfs {
         new_hash: Hash,
         from_stage: bool,
     ) -> io::Result<()> {
-        let Some(mut e) = self.wt.lookup(&node.path) else {
+        let Some(mut e) = self.wt.try_lookup(&node.path)? else {
             // The path vanished between the caller's resolution and this
             // persist. With node.deleted == false that means a rollback
             // swapped the tree past it: the write is uncommitted delta and
@@ -8497,12 +8526,13 @@ impl AgentVfs {
     /// in the RAFS base (delta-only paths are hygienically erased, base-map
     /// paths tombstoned by the tree itself), an explicit whiteout otherwise
     /// (the tree's hygiene does not know about the RAFS base).
-    fn hide_path(&self, path: &[u8], rafs_visible: bool) {
+    fn hide_path(&self, path: &[u8], rafs_visible: bool) -> io::Result<()> {
         if rafs_visible {
             self.wt.upsert(path, tombstone_entry());
         } else {
-            self.wt.remove(path);
+            self.wt.try_remove(path)?;
         }
+        Ok(())
     }
 
     /// Sever a node's path identity after the path was removed or replaced:
@@ -8525,7 +8555,7 @@ impl AgentVfs {
                 if survivors.len() == 1 {
                     let se = self
                         .wt
-                        .lookup(&survivors[0])
+                        .try_lookup(&survivors[0])?
                         .ok_or_else(|| io_err(libc::ESTALE))?;
                     let mut sb = self.read_attrs_opt(&se)?;
                     sb.xattrs.retain(|(n, _)| n.as_slice() != XATTR_SHARED);
@@ -8552,7 +8582,7 @@ impl AgentVfs {
     fn group_member_paths(&self, group: Hash) -> io::Result<Vec<Vec<u8>>> {
         let mut members = Vec::new();
         let mut err = None;
-        self.wt.for_each(&mut |p, e| {
+        self.wt.try_for_each(&mut |p, e| {
             if err.is_some() {
                 return;
             }
@@ -8561,7 +8591,7 @@ impl AgentVfs {
                 Ok(_) => {}
                 Err(e) => err = Some(e),
             }
-        });
+        })?;
         match err {
             Some(e) => Err(map_cas(e)),
             None => {
@@ -8584,7 +8614,7 @@ impl AgentVfs {
         // Phase 7.5: subtree-bounded range seek, not a whole-tree scan. The
         // walker already filters to direct children; `direct_child_name`
         // re-derives the name and is guaranteed Some.
-        self.wt.for_each_child_including_deleted(&node.path, &mut |p, e| {
+        self.wt.try_for_each_child_including_deleted(&node.path, &mut |p, e| {
             if let Some(name) = direct_child_name(&node.path, p) {
                 match e.kind {
                     EntryKind::Deleted => {
@@ -8595,7 +8625,7 @@ impl AgentVfs {
                     }
                 }
             }
-        });
+        })?;
         // Tombstones stay in the map until the RAFS children are merged so
         // they keep shadowing their base namesakes; they are filtered at the
         // very end.
@@ -8752,11 +8782,11 @@ impl AgentVfs {
                 // Revalidate the WorkingTree child set at the fresh parent
                 // path: identical names AND entries (tombstones included).
                 let mut cur: BTreeMap<Vec<u8>, WtEntry> = BTreeMap::new();
-                self.wt.for_each_child_including_deleted(&fresh.path, &mut |p, e| {
+                self.wt.try_for_each_child_including_deleted(&fresh.path, &mut |p, e| {
                     if let Some(name) = direct_child_name(&fresh.path, p) {
                         cur.insert(name.to_vec(), *e);
                     }
-                });
+                })?;
                 let probe_wt: Vec<(&[u8], &WtEntry)> = probe
                     .iter()
                     .filter_map(|(n, s)| match s {
@@ -8846,7 +8876,7 @@ impl AgentVfs {
     fn link_establish_group(&self, src: &Node, new_path: &[u8]) -> io::Result<(Hash, WtEntry)> {
         let e = self
             .wt
-            .lookup(&src.path)
+            .try_lookup(&src.path)?
             .ok_or_else(|| io_err(libc::ESTALE))?;
         let mut block = self.read_attrs_opt(&e)?;
         let gid = block.inode_id.ok_or_else(|| {
@@ -9049,7 +9079,7 @@ impl AgentVfs {
                 return Ok(n);
             }
         }
-        if let Some(e) = self.wt.lookup(&node.path) {
+        if let Some(e) = self.wt.try_lookup(&node.path)? {
             if e.kind != EntryKind::Blob {
                 return Err(io_err(libc::EIO));
             }
@@ -9133,8 +9163,8 @@ impl AgentVfs {
             };
             if let Some(d) = dst {
                 if !matches!(self.recheck_node(d, &to, &to_rafs)?, Recheck::Gone) {
-                    let d_entry = self.wt.lookup(&to);
-                    self.hide_path(&to, self.rafs_has(&to_rafs));
+                    let d_entry = self.wt.try_lookup(&to)?;
+                    self.hide_path(&to, self.rafs_has(&to_rafs))?;
                     self.sever_node(d, d_entry)?;
                 }
             }
@@ -9201,8 +9231,8 @@ impl AgentVfs {
             }
             if let Some(d) = dst {
                 if !matches!(self.recheck_node(d, &to, &to_rafs)?, Recheck::Gone) {
-                    let d_entry = self.wt.lookup(&to);
-                    self.hide_path(&to, self.rafs_has(&to_rafs));
+                    let d_entry = self.wt.try_lookup(&to)?;
+                    self.hide_path(&to, self.rafs_has(&to_rafs))?;
                     self.sever_node(d, d_entry)?;
                 }
             }
@@ -9223,7 +9253,7 @@ impl AgentVfs {
             // above it (nested renamed dirs keep their own prefixes).
             let mut whiteouts: Vec<Vec<u8>> = Vec::new();
             let mut prefixes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            self.wt.for_each_including_deleted(&mut |p, e| {
+            self.wt.try_for_each_including_deleted(&mut |p, e| {
                 let under = p.len() > from.len()
                     && p.starts_with(from.as_slice())
                     && p.get(from.len()) == Some(&b'/');
@@ -9238,7 +9268,7 @@ impl AgentVfs {
                         }
                     }
                 }
-            });
+            })?;
             // The top-level anchor: the source's own RAFS-side location.
             prefixes.push((from.clone(), src.rafs_path.clone()));
             // Longest path first, so the deepest anchor wins.
@@ -9255,7 +9285,7 @@ impl AgentVfs {
                 }
                 p.to_vec()
             };
-            self.wt.rename_dir(&from, &to);
+            self.wt.try_rename_dir(&from, &to)?;
             for p in &whiteouts {
                 let rest = &p[from.len()..]; // leading '/' included
                 let mut np = to.clone();
@@ -9267,7 +9297,7 @@ impl AgentVfs {
             // Ensure the overlay dir entry at `to` (a pure-base source dir has
             // no WorkingTree entry to move: build it from the image), then
             // anchor base_prefix in its attrs block.
-            let mut e = match self.wt.lookup(&to) {
+            let mut e = match self.wt.try_lookup(&to)? {
                 Some(e) if e.kind == EntryKind::Tree => e,
                 _ => {
                     let rafs_ino = self.rafs_ino_at(&src.rafs_path)?;
@@ -9646,7 +9676,7 @@ impl AgentVfs {
                 .filter(|e| e.kind == EntryKind::Blob)
                 .map(|e| ScratchSource::Cas(e.hash)));
         }
-        match self.wt.lookup_raw(&node.path) {
+        match self.wt.try_lookup_raw(&node.path)? {
             Some(e) if e.kind == EntryKind::Blob => {
                 // Identity check: the overlay entry must name THIS file.
                 let matches = match &node.key {
@@ -10436,7 +10466,7 @@ impl FileSystem for AgentVfs {
 
         let mut e = self
             .wt
-            .lookup(&node.path)
+            .try_lookup(&node.path)?
             .ok_or_else(|| io_err(libc::ESTALE))?;
         let mut block = self.read_attrs_opt(&e)?;
         let mut changed = false;
@@ -10505,7 +10535,7 @@ impl FileSystem for AgentVfs {
                     return self.store.read_blob(&e.hash).map_err(map_cas);
                 }
             }
-        } else if let Some(e) = self.wt.lookup(&node.path) {
+        } else if let Some(e) = self.wt.try_lookup(&node.path)? {
             if e.kind == EntryKind::Symlink {
                 return self.store.read_blob(&e.hash).map_err(map_cas);
             }
@@ -10550,7 +10580,7 @@ impl FileSystem for AgentVfs {
             let rafs_path = join_path(&pnode.rafs_path, name_b);
             if self
                 .wt
-                .lookup_raw(&path)
+                .try_lookup_raw(&path)?
                 .map(|e| e.kind != EntryKind::Deleted)
                 .unwrap_or(false)
             {
@@ -10641,7 +10671,7 @@ impl FileSystem for AgentVfs {
             let rafs_path = join_path(&pnode.rafs_path, name_b);
             if self
                 .wt
-                .lookup_raw(&path)
+                .try_lookup_raw(&path)?
                 .map(|e| e.kind != EntryKind::Deleted)
                 .unwrap_or(false)
             {
@@ -10746,7 +10776,7 @@ impl FileSystem for AgentVfs {
             let rafs_path = join_path(&pnode.rafs_path, name_b);
             if self
                 .wt
-                .lookup_raw(&path)
+                .try_lookup_raw(&path)?
                 .map(|e| e.kind != EntryKind::Deleted)
                 .unwrap_or(false)
             {
@@ -10835,7 +10865,7 @@ impl FileSystem for AgentVfs {
                 Recheck::Overlay(e) => Some(e),
                 Recheck::Gone => return Err(io_err(libc::ENOENT)),
             };
-            self.hide_path(&path, self.rafs_has(&rafs_path));
+            self.hide_path(&path, self.rafs_has(&rafs_path))?;
             // p81: patch the parent's cached child list instead of dropping
             // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
             self.table.bump_and_patch(
@@ -10900,7 +10930,7 @@ impl FileSystem for AgentVfs {
                 Recheck::Overlay(e) => Some(e),
                 Recheck::Gone => return Err(io_err(libc::ENOENT)),
             };
-            self.hide_path(&path, self.rafs_has(&rafs_path));
+            self.hide_path(&path, self.rafs_has(&rafs_path))?;
             // p81: patch the parent's cached child list instead of dropping
             // it (the Phase 17 bump) — the next fh0 readdir hits, exact.
             self.table.bump_and_patch(
@@ -11057,7 +11087,7 @@ impl FileSystem for AgentVfs {
             let new_rafs = join_path(&nparent.rafs_path, name_b);
             if self
                 .wt
-                .lookup_raw(&new_path)
+                .try_lookup_raw(&new_path)?
                 .map(|e| e.kind != EntryKind::Deleted)
                 .unwrap_or(false)
                 || self.rafs_has(&new_rafs)
@@ -11132,7 +11162,7 @@ impl FileSystem for AgentVfs {
         }
         // Only regular files have readable/writable content; symlinks and
         // special kinds are pure metadata this phase.
-        let kind_err = match self.wt.lookup(&node.path) {
+        let kind_err = match self.wt.try_lookup(&node.path)? {
             Some(e) => match e.kind {
                 EntryKind::Blob => None,
                 EntryKind::Symlink => Some(libc::ELOOP),
@@ -11188,7 +11218,7 @@ impl FileSystem for AgentVfs {
         }
         let fallback_blob = self
             .wt
-            .lookup(&node.path)
+            .try_lookup(&node.path)?
             .filter(|e| e.kind == EntryKind::Blob)
             .map(|e| e.hash)
             .or(node
@@ -11274,7 +11304,7 @@ impl FileSystem for AgentVfs {
             // (hardlink semantics).
             let existing_block = match &existing {
                 Some(ex) if matches!(ex.backing, Backing::Overlay) => {
-                    match self.wt.lookup(&ex.path) {
+                    match self.wt.try_lookup(&ex.path)? {
                         Some(e0) => Some(self.read_attrs_opt(&e0)?),
                         None => None,
                     }
@@ -11538,7 +11568,7 @@ impl FileSystem for AgentVfs {
         // offset 0). No handle exists, so there is no staged view to
         // shadow — and a RO compound never has one to begin with.
         let mut w = VecWriter::default();
-        let n = if let Some(e) = self.wt.lookup(&node.path) {
+        let n = if let Some(e) = self.wt.try_lookup(&node.path)? {
             if e.kind != EntryKind::Blob {
                 return decline();
             }
@@ -11647,7 +11677,7 @@ impl FileSystem for AgentVfs {
             .get(node_id)
             .ok_or_else(|| io_err(libc::ESTALE))?;
         // Live WorkingTree blob first (the same shadowing rule as lookup).
-        if let Some(e) = self.wt.lookup(&node.path) {
+        if let Some(e) = self.wt.try_lookup(&node.path)? {
             if e.kind != EntryKind::Blob {
                 return Err(io_err(libc::EIO));
             }
@@ -12098,16 +12128,17 @@ impl FileSystem for AgentVfs {
                     .map(|e| e.kind == EntryKind::Blob)
                     .unwrap_or(false)
             } else {
-                match self.wt.lookup(&node.path) {
-                    Some(e) => e.kind == EntryKind::Blob,
+                match self.wt.try_lookup(&node.path) {
+                    Ok(Some(e)) => e.kind == EntryKind::Blob,
                     // Rolled back to a base-only root: the base fallback —
                     // the same rule attr_for serves.
-                    None => self
+                    Ok(None) => self
                         .rafs_ino_at(&node.rafs_path)
                         .ok()
                         .and_then(|ino| self.sb.get_inode(ino, false).ok())
                         .map(|i| i.is_reg())
                         .unwrap_or(false),
+                    Err(_) => false,
                 }
             };
             return if reg { FUSE_ATTR_DAX } else { 0 };
@@ -12216,7 +12247,7 @@ impl FileSystem for AgentVfs {
         self.copy_up(&node)?;
         let mut e = self
             .wt
-            .lookup(&node.path)
+            .try_lookup(&node.path)?
             .ok_or_else(|| io_err(libc::ESTALE))?;
         let mut block = self.read_attrs_opt(&e)?;
         let exists = block.xattrs.iter().any(|(n, _)| n.as_slice() == name_b);
@@ -12250,7 +12281,7 @@ impl FileSystem for AgentVfs {
         }
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         let value: Option<Vec<u8>> = if !node.deleted {
-            if let Some(e) = self.wt.lookup(&node.path) {
+            if let Some(e) = self.wt.try_lookup(&node.path)? {
                 // A synthesized virtual ancestor dir serves xattrs from the
                 // base (the same fall-through as getattr).
                 if let Some(ino) = self.virtual_rafs_ino(&node, &e)? {
@@ -12296,7 +12327,7 @@ impl FileSystem for AgentVfs {
         let _op_t = crate::census::time(crate::census::Op::Listxattr);
         let node = self.table.get(inode).ok_or_else(|| io_err(libc::ESTALE))?;
         let names: Vec<Vec<u8>> = if !node.deleted {
-            if let Some(e) = self.wt.lookup(&node.path) {
+            if let Some(e) = self.wt.try_lookup(&node.path)? {
                 // Virtual ancestor dir: base xattr names (getattr parity).
                 if let Some(ino) = self.virtual_rafs_ino(&node, &e)? {
                     let i = map_rafs!(self.sb.get_inode(ino, false))?;
@@ -12356,7 +12387,7 @@ impl FileSystem for AgentVfs {
         self.copy_up(&node)?;
         let mut e = self
             .wt
-            .lookup(&node.path)
+            .try_lookup(&node.path)?
             .ok_or_else(|| io_err(libc::ESTALE))?;
         let mut block = self.read_attrs_opt(&e)?;
         let before = block.xattrs.len();

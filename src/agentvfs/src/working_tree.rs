@@ -100,7 +100,7 @@ pub(crate) fn ensure_working_tree_identities_with_memo(
     let mut entries: Vec<(Vec<u8>, Entry, Option<Hash>)> = Vec::new();
     let mut id_counts: std::collections::HashMap<Hash, usize> = std::collections::HashMap::new();
     let mut walk_err = None;
-    wt.for_each(&mut |path, entry| {
+    wt.try_for_each(&mut |path, entry| {
         if walk_err.is_some() {
             return;
         }
@@ -113,7 +113,7 @@ pub(crate) fn ensure_working_tree_identities_with_memo(
             }
             Err(e) => walk_err = Some(e),
         }
-    });
+    })?;
     if let Some(e) = walk_err {
         return Err(e);
     }
@@ -660,6 +660,15 @@ impl WorkingTree {
         source: Arc<dyn BasePageSource>,
     ) -> std::io::Result<()> {
         self.attach_lazy_with_cache(root, source, LazyPageCache::from_env()?)
+    }
+
+    pub(crate) fn attach_lazy_locked(
+        &self,
+        root: Hash,
+        source: Arc<dyn BasePageSource>,
+    ) -> std::io::Result<()> {
+        let _control = self.control();
+        self.attach_lazy(root, source)
     }
 
     fn attach_lazy_with_cache(
@@ -1779,6 +1788,7 @@ impl WorkingTree {
         Ok(Some((root, base, inner.delta.clone())))
     }
 
+    #[cfg(test)]
     pub(crate) fn merkle_snapshot(&self) -> Option<MerkleSnapshot> {
         self.try_merkle_snapshot()
             .expect("lazy base materialization failed")
@@ -1796,8 +1806,8 @@ impl WorkingTree {
         self.base_root()
     }
 
-    #[cfg(test)]
-    pub(crate) fn lazy_is_materialized_for_test(&self) -> bool {
+    #[doc(hidden)]
+    pub fn lazy_is_materialized_for_test(&self) -> bool {
         self.lock().base.is_some()
     }
 
@@ -1959,6 +1969,26 @@ fn update_link_group_with_resolver<F>(
 where
     F: FnMut(&Entry) -> Result<Option<Hash>>,
 {
+    let entry = wt
+        .try_lookup_raw(path)?
+        .filter(|e| e.kind != EntryKind::Deleted)
+        .ok_or_else(|| {
+            CasError::InvalidInput(format!(
+                "update_link_group: path {} not present",
+                String::from_utf8_lossy(path)
+            ))
+        })?;
+    if resolve_group(&entry)?.is_none() {
+        wt.upsert(
+            path,
+            Entry {
+                hash: new_hash,
+                ..entry
+            },
+        );
+        return Ok(1);
+    }
+    wt.materialize_base()?;
     // One lock covers target resolution, the coherent member scan, and every
     // delta mutation. A concurrent unlink/rename therefore happens wholly
     // before or wholly after this group update; it cannot be overwritten by a
@@ -2015,6 +2045,19 @@ fn link_count_with_resolver<F>(wt: &WorkingTree, path: &[u8], mut resolve_group:
 where
     F: FnMut(&Entry) -> Result<Option<Hash>>,
 {
+    let entry = wt
+        .try_lookup_raw(path)?
+        .filter(|e| e.kind != EntryKind::Deleted)
+        .ok_or_else(|| {
+            CasError::InvalidInput(format!(
+                "link_count: path {} not present",
+                String::from_utf8_lossy(path)
+            ))
+        })?;
+    if resolve_group(&entry)?.is_none() {
+        return Ok(1);
+    }
+    wt.materialize_base()?;
     let inner = wt.lock();
     let entry = WorkingTree::lookup_raw_locked(&inner, path)
         .filter(|e| e.kind != EntryKind::Deleted)

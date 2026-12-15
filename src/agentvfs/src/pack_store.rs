@@ -2726,21 +2726,12 @@ impl PackStore {
         Ok(())
     }
 
-    /// Checkpoint (spec: the fsync ordering rule). Subset semantics
-    /// preserved, whole-file cost: data.pack before meta.log, never the
-    /// reverse; then erase exactly `hashes` from the pending set.
-    pub(crate) fn fsync_pending(
-        &self,
-        hashes: &[Hash],
-        pending: &mut BTreeSet<Hash>,
-    ) -> Result<()> {
+    /// Checkpoint (spec: the fsync ordering rule): data.pack before meta.log.
+    /// The caller removes its requested pending hashes after this succeeds.
+    pub(crate) fn sync_pending(&self) -> Result<()> {
         self.check_writable()?;
         let seq = self.write_seq.load(std::sync::atomic::Ordering::SeqCst);
-        self.sync_to(seq)?;
-        for h in hashes {
-            pending.remove(h);
-        }
-        Ok(())
+        self.sync_to(seq)
     }
 
     pub(crate) fn read_ref(&self, name: &str) -> Result<Option<Hash>> {
@@ -2778,9 +2769,8 @@ impl PackStore {
     /// Group commit: make every append up to `seq` durable. Concurrent
     /// callers batch into ONE data-then-meta fsync pair. The batch holds the
     /// append lock for the whole pair, so no envelope can land between the two
-    /// fsyncs and the data-before-meta ordering rule still holds; the ref and
-    /// pending locks are NOT held, which is what lets other writers keep
-    /// appending while a batch runs.
+    /// fsyncs and the data-before-meta ordering rule still holds. Ref/pending
+    /// locks are released before this wait, shortening outer critical sections.
     fn sync_to(&self, seq: u64) -> Result<()> {
         let mut st = self
             .sync_state
@@ -2810,6 +2800,8 @@ impl PackStore {
                     .lock()
                     .map_err(|_| lock_poisoned("pack append"))?;
                 let ap = ap_lk.as_ref().ok_or_else(not_initialized)?;
+                #[cfg(test)]
+                seam::park_sync(&self.root);
                 let target = self
                     .write_seq
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -5799,6 +5791,56 @@ pub(crate) mod seam {
         };
     }
 
+    #[derive(Default)]
+    struct SyncGate {
+        root: Option<std::path::PathBuf>,
+        reached: bool,
+        released: bool,
+    }
+
+    static SYNC_GATE: Mutex<SyncGate> = Mutex::new(SyncGate {
+        root: None,
+        reached: false,
+        released: false,
+    });
+    static SYNC_REACHED: Condvar = Condvar::new();
+    static SYNC_RELEASED: Condvar = Condvar::new();
+
+    pub(crate) fn arm_sync(root: &std::path::Path) {
+        let mut gate = SYNC_GATE.lock().expect("sync gate");
+        *gate = SyncGate {
+            root: Some(root.to_path_buf()),
+            reached: false,
+            released: false,
+        };
+    }
+
+    pub(crate) fn wait_sync(root: &std::path::Path) {
+        let mut gate = SYNC_GATE.lock().expect("sync gate");
+        while gate.root.as_deref() != Some(root) || !gate.reached {
+            gate = SYNC_REACHED.wait(gate).expect("sync gate wait");
+        }
+    }
+
+    pub(crate) fn release_sync() {
+        let mut gate = SYNC_GATE.lock().expect("sync gate");
+        gate.released = true;
+        SYNC_RELEASED.notify_all();
+    }
+
+    pub(crate) fn park_sync(root: &std::path::Path) {
+        let mut gate = SYNC_GATE.lock().expect("sync gate");
+        if gate.root.as_deref() != Some(root) || gate.reached {
+            return;
+        }
+        gate.reached = true;
+        SYNC_REACHED.notify_all();
+        while !gate.released {
+            gate = SYNC_RELEASED.wait(gate).expect("sync gate wait");
+        }
+        gate.root = None;
+    }
+
     /// Called by write_object between its append and its index insert.
     pub(crate) fn park_if_armed(hash: &crate::hash::Hash) {
         let mut state = STATE.lock().expect("seam state");
@@ -5822,6 +5864,38 @@ mod tests {
     //! stale-table reopen, tail replay, torn-table recovery, snap
     //! migration — lives in tests/pack_store.rs with the crash1-10 drills.
     use super::*;
+
+    #[test]
+    fn pending_snapshot_does_not_wait_for_pack_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store");
+        let store = std::sync::Arc::new(crate::object_store::ObjectStore::new_pack(&root));
+        store.init_layout().unwrap();
+        let hash = store.write_blob(b"pending").unwrap();
+        seam::arm_sync(&root);
+        let syncing = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || store.fsync_pending(&[hash]))
+        };
+        seam::wait_sync(&root);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let snapshot = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || {
+                done_tx.send(store.pending_snapshot()).unwrap();
+            })
+        };
+        let early = done_rx.recv_timeout(std::time::Duration::from_millis(250));
+        seam::release_sync();
+        syncing.join().expect("sync thread").expect("sync");
+        snapshot.join().expect("snapshot thread");
+        assert!(
+            early
+                .expect("pending_snapshot must not share the sync wait")
+                .contains(&hash)
+        );
+        assert!(store.pending_snapshot().is_empty());
+    }
 
     /// p86: the batch append lands byte-identical mem.pack bytes and the
     /// same reads as the per-record write path — across the 256-record

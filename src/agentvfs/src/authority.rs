@@ -86,9 +86,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 1 << 20;
 /// `log` limit when the request omits one.
 const DEFAULT_LOG_LIMIT: usize = 100;
-/// Socket I/O safety net for a wedged client (a line protocol makes this
-/// generous); the authority never busy-waits past it.
+/// Default idle connection lifetime and HTTP socket I/O safety net.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(600);
+/// Maximum number of accepted Unix-socket connections; excess waits in backlog.
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WATCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1959,7 +1960,12 @@ impl Authority {
                         "agentvfs: fan-in continue requires a clean target workspace; commit first",
                     ));
                 }
+                drop(registry);
                 let report = self.repo.fan_in_continue(operation_id)?;
+                let mut registry = self
+                    .registry
+                    .lock()
+                    .expect("agentvfs: authority registry poisoned");
                 let (refreshed, refresh_error) =
                     match registry.refresh_branch_slots(&self.repo, &report.target_branch, None) {
                         Ok(refreshed) => (refreshed, Value::Null),
@@ -1971,19 +1977,31 @@ impl Authority {
                     "refresh_error": refresh_error,
                 }))
             }
-            Request::FanInStatus { operation_id } => Ok(json!({
-                "report": self.repo.fan_in_status(operation_id)?,
-            })),
-            Request::FanInList => Ok(json!({
-                "reports": self.repo.fan_in_reports()?,
-            })),
-            Request::FanInAbort { operation_id } => Ok(json!({
-                "report": self.repo.fan_in_abort(operation_id)?,
-            })),
-            Request::FanInForget { operation_id } => Ok(json!({
-                "operation_id": operation_id,
-                "forgotten": self.repo.fan_in_forget(operation_id)?,
-            })),
+            Request::FanInStatus { operation_id } => {
+                drop(registry);
+                Ok(json!({
+                    "report": self.repo.fan_in_status(operation_id)?,
+                }))
+            }
+            Request::FanInList => {
+                drop(registry);
+                Ok(json!({
+                    "reports": self.repo.fan_in_reports()?,
+                }))
+            }
+            Request::FanInAbort { operation_id } => {
+                drop(registry);
+                Ok(json!({
+                    "report": self.repo.fan_in_abort(operation_id)?,
+                }))
+            }
+            Request::FanInForget { operation_id } => {
+                drop(registry);
+                Ok(json!({
+                    "operation_id": operation_id,
+                    "forgotten": self.repo.fan_in_forget(operation_id)?,
+                }))
+            }
             Request::RemoteList { prefix } => Ok(json!({
                 "refs": self.repo.remote_refs(prefix.as_deref())?,
             })),
@@ -3681,6 +3699,7 @@ struct Connection {
     stream: UnixStream,
     pending: Vec<u8>,
     busy: bool,
+    last_activity: Instant,
 }
 
 /// A request handed to a worker: the line, a write side for the answer,
@@ -3779,6 +3798,23 @@ fn authority_workers() -> usize {
         })
 }
 
+/// Accepted-connection cap, configurable for small sandbox control planes.
+fn authority_max_connections() -> usize {
+    std::env::var_os("AGENTVFS_AUTHORITY_MAX_CONNECTIONS")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<usize>().ok()))
+        .filter(|count| (1..=65_536).contains(count))
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
+
+/// Idle Unix-connection lifetime; active requests are never reaped.
+fn authority_idle_timeout() -> Duration {
+    std::env::var_os("AGENTVFS_AUTHORITY_IDLE_TIMEOUT_MS")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()))
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(CONNECTION_TIMEOUT)
+}
+
 /// Whether a request line asks to keep the connection open. Unknown to
 /// older authorities (serde ignores the field), and a request without it
 /// still gets one request per connection.
@@ -3850,6 +3886,8 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
     let poll_ms = if wake >= 0 { 100 } else { 1 };
     let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, bool)>();
     let pool = WorkerPool::new(authority_workers(), Arc::clone(&authority), done_tx, wake);
+    let max_connections = authority_max_connections();
+    let idle_timeout = authority_idle_timeout();
     let mut connections: std::collections::HashMap<usize, Connection> =
         std::collections::HashMap::new();
     let mut next_id = 0usize;
@@ -3862,12 +3900,20 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
         // request did not ask to keep it open.
         while let Ok((id, keepalive)) = done_rx.try_recv() {
             match connections.get_mut(&id) {
-                Some(connection) if keepalive => connection.busy = false,
+                Some(connection) if keepalive => {
+                    connection.busy = false;
+                    connection.last_activity = Instant::now();
+                }
                 _ => {
                     connections.remove(&id);
                 }
             }
         }
+        connections.retain(|_, connection| {
+            connection.busy
+                || !connection.pending.is_empty()
+                || connection.last_activity.elapsed() < idle_timeout
+        });
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(connections.len() + 2);
         let mut slots: Vec<PollSlot> = Vec::with_capacity(connections.len() + 2);
         if wake >= 0 {
@@ -3878,12 +3924,14 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
             });
             slots.push(PollSlot::Wake);
         }
-        fds.push(libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        slots.push(PollSlot::Listener);
+        if connections.len() < max_connections {
+            fds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            slots.push(PollSlot::Listener);
+        }
         for (id, connection) in &connections {
             if connection.busy {
                 continue;
@@ -3918,6 +3966,9 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
                 }
                 PollSlot::Listener => {
                     loop {
+                        if connections.len() >= max_connections {
+                            break;
+                        }
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
@@ -3928,6 +3979,7 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
                                         stream,
                                         pending: Vec::new(),
                                         busy: false,
+                                        last_activity: Instant::now(),
                                     },
                                 );
                                 next_id += 1;
@@ -3952,7 +4004,10 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
                     connections.remove(&id);
                     continue;
                 }
-                Ok(read) => connection.pending.extend_from_slice(&chunk[..read]),
+                Ok(read) => {
+                    connection.last_activity = Instant::now();
+                    connection.pending.extend_from_slice(&chunk[..read]);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     connections.remove(&id);
@@ -4033,5 +4088,88 @@ pub fn serve(config: ServeConfig) -> io::Result<()> {
     match serve_error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::working_tree::{Entry, EntryKind, WorkingTree};
+
+    fn publish(store: &ObjectStore, branch: &str, content: Option<&[u8]>) -> Hash {
+        let tree = WorkingTree::new();
+        if let Some(content) = content {
+            tree.upsert(
+                b"/f",
+                Entry {
+                    kind: EntryKind::Blob,
+                    hash: store.write_blob(content).unwrap(),
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    attrs: None,
+                },
+            );
+        }
+        let root = crate::tree_serialize::serialize_working_tree_v2(
+            &tree,
+            store,
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
+        crate::repository::publish_tree_commit(store, branch, root)
+            .unwrap()
+            .commit
+    }
+
+    #[test]
+    fn fan_in_continue_releases_the_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let authority = Arc::new(Authority::open(&tmp.path().join("store")).unwrap());
+        let store = authority.repo.store();
+        let base = publish(store, "main", None);
+        store.write_ref("feature", &base).unwrap();
+        publish(store, "main", Some(b"ours"));
+        publish(store, "feature", Some(b"theirs"));
+        let attached: Value = serde_json::from_str(&authority.handle_line(
+            r#"{"op":"workspace-attach","workspace":"main-api","branch":"main"}"#,
+        ))
+        .unwrap();
+        assert_eq!(attached["ok"], json!(true));
+        let started: Value = serde_json::from_str(&authority.handle_line(
+            r#"{"op":"fan-in","workspace":"main-api","operation_id":"op-registry-continue","sources":["feature"],"continue_on_conflict":false}"#,
+        ))
+        .unwrap();
+        assert_eq!(started["result"]["report"]["status"], json!("Conflicted"));
+
+        let key = crate::fan_in::fan_in_operation_key("op-registry-continue").unwrap();
+        crate::fan_in::pointer_seam::arm(&key);
+        let continuing = {
+            let authority = Arc::clone(&authority);
+            std::thread::spawn(move || {
+                authority.handle_line(
+                    r#"{"op":"fan-in-continue","workspace":"main-api","operation_id":"op-registry-continue"}"#,
+                )
+            })
+        };
+        crate::fan_in::pointer_seam::wait_parked(&key);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let pinging = {
+            let authority = Arc::clone(&authority);
+            std::thread::spawn(move || {
+                let response = authority.handle_line(r#"{"op":"ping"}"#);
+                done_tx.send(response).unwrap();
+            })
+        };
+        let early = done_rx.recv_timeout(Duration::from_millis(250));
+        crate::fan_in::pointer_seam::release(&key);
+        continuing.join().expect("continue thread");
+        pinging.join().expect("ping thread");
+        let response: Value = serde_json::from_str(
+            &early.expect("ping must not wait for a parked fan-in continue"),
+        )
+        .unwrap();
+        assert_eq!(response["ok"], json!(true));
     }
 }

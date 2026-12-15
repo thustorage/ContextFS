@@ -1561,6 +1561,23 @@ fn roundtrip(socket: &Path, request: &str) -> Value {
     serde_json::from_slice(&response).expect("response is JSON")
 }
 
+fn read_json_line(stream: &mut UnixStream) -> std::io::Result<Value> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = stream.read(&mut byte)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+    }
+    serde_json::from_slice(&line)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 fn spawn_serve(store: &Path, socket: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentvfs-repo"));
     command
@@ -2104,6 +2121,92 @@ fn merge_report_and_rename_conflicts_cross_the_authority_wire() {
     assert!(ours_root.join("na").exists());
     assert!(!ours_root.join("nb").exists());
     assert!(!ours_root.join("old").exists());
+}
+
+#[test]
+fn authority_connection_cap_waits_for_a_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("capped.sock");
+    let mut child = spawn_serve(&tmp.path().join("store"), &sock)
+        .env("AGENTVFS_AUTHORITY_MAX_CONNECTIONS", "1")
+        .spawn()
+        .unwrap();
+    wait_for_socket(&sock, &mut child);
+
+    let mut first = UnixStream::connect(&sock).unwrap();
+    first
+        .write_all(b"{\"op\":\"ping\",\"keepalive\":true}\n")
+        .unwrap();
+    assert_eq!(read_json_line(&mut first).unwrap()["ok"], json!(true));
+    let mut second = UnixStream::connect(&sock).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    second.write_all(b"{\"op\":\"ping\"}\n").unwrap();
+    let early = read_json_line(&mut second);
+    let timed_out = early.is_err();
+
+    drop(first);
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let response = if timed_out {
+        read_json_line(&mut second)
+    } else {
+        early
+    };
+    let done = roundtrip(&sock, r#"{"op":"shutdown"}"#);
+    assert_eq!(done["ok"], json!(true));
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(
+        response.is_ok(),
+        "the queued connection must run after a slot opens"
+    );
+    assert!(
+        timed_out,
+        "the second connection was served while the only slot was occupied"
+    );
+}
+
+#[test]
+fn authority_reclaims_idle_keepalive_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("idle.sock");
+    let mut child = spawn_serve(&tmp.path().join("store"), &sock)
+        .env("AGENTVFS_AUTHORITY_MAX_CONNECTIONS", "1")
+        .env("AGENTVFS_AUTHORITY_IDLE_TIMEOUT_MS", "50")
+        .spawn()
+        .unwrap();
+    wait_for_socket(&sock, &mut child);
+
+    let mut first = UnixStream::connect(&sock).unwrap();
+    first
+        .write_all(b"{\"op\":\"ping\",\"keepalive\":true}\n")
+        .unwrap();
+    assert_eq!(read_json_line(&mut first).unwrap()["ok"], json!(true));
+    std::thread::sleep(Duration::from_millis(250));
+
+    let mut second = UnixStream::connect(&sock).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    second.write_all(b"{\"op\":\"ping\"}\n").unwrap();
+    let early = read_json_line(&mut second);
+    let served_without_close = early.is_ok();
+    if !served_without_close {
+        drop(first);
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        read_json_line(&mut second).unwrap();
+    }
+    let done = roundtrip(&sock, r#"{"op":"shutdown"}"#);
+    assert_eq!(done["ok"], json!(true));
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(
+        served_without_close,
+        "an idle keepalive connection must release its slot"
+    );
 }
 
 /// A request that carries a keepalive flag keeps the connection open:

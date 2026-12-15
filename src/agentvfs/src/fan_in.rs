@@ -214,16 +214,23 @@ fn decode_fan_in_report(body: &[u8]) -> Result<FanInReport> {
     Ok(report)
 }
 
-/// The CAS object hash `write_fan_in_report` would publish for `report`,
-/// computed without touching the store.
-///
-/// A caller that already knows the pointer names this hash holds the durable
-/// report: republishing the identical body would re-run the pack fsync pair,
-/// the pointer tmp fsync and the directory fsync, and leave one more retained
-/// body generation behind, while changing nothing any reader can observe.
+/// Content hash of a legacy full-body report. The journal's step engine
+/// diffs the durable state directly and never calls this helper.
 pub fn fan_in_report_object_hash(report: &FanInReport) -> Result<Hash> {
+    #[cfg(test)]
+    FULL_REPORT_HASHES.with(|calls| calls.set(calls.get() + 1));
     let body = encode_fan_in_report(report)?;
     Ok(object_hash(FAN_IN_TAG, &body))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FULL_REPORT_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_full_report_hashes() -> u64 {
+    FULL_REPORT_HASHES.with(|calls| calls.replace(0))
 }
 
 fn encode_fan_in_record(record: &FanInJournalRecord) -> Result<Vec<u8>> {
@@ -320,6 +327,10 @@ fn diff_fan_in_records(report: &FanInReport, durable: &FanInReport) -> Result<Ve
         });
     }
     Ok(records)
+}
+
+pub(crate) fn fan_in_report_changed(report: &FanInReport, durable: &FanInReport) -> Result<bool> {
+    Ok(!diff_fan_in_records(report, durable)?.is_empty())
 }
 
 /// The whole report as a chain: manifest plus every non-default step and

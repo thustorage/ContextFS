@@ -50,52 +50,27 @@ fn write_report(repo: &Repository, report: &FanInReport) -> io::Result<StoredFan
     write_report_control_held(repo, report, None)
 }
 
-fn report_object_hash(report: &FanInReport) -> io::Result<Hash> {
-    crate::fan_in::fan_in_report_object_hash(report).map_err(map_cas)
-}
-
-/// Durable-report writer for one fan-in operation that skips a rewrite whose
-/// body is already the durable one.
-///
-/// `write_fan_in_report` publishes `blake3("fplan" || body)` and repoints
-/// `fanins/<key>` at it, so a report whose encoded body hashes to the hash the
-/// pointer already names is a no-op for every reader. Republishing it anyway
-/// costs a pack fsync pair, a pointer tmp fsync and a directory fsync, plus one
-/// more retained body generation in the store. The step engine reaches exactly
-/// that state on the happy path — the plan read back from the store is the plan
-/// the step was just recorded with — so the skip is the common case, not a
-/// corner: at 128 sources it is half of all report writes.
+/// Durable-report writer for one fan-in operation. The store diffs directly
+/// against this durable state: unchanged reports append nothing, and updates
+/// avoid serializing and hashing the full report merely to detect a no-op.
 struct ReportWriter<'a> {
     repo: &'a Repository,
-    /// State hash of the report this writer last published.
-    state: Option<Hash>,
-    /// The durable state as last published: the store appends only the delta
-    /// against it instead of reloading the journal chain.
     durable: Option<StoredFanInReport>,
 }
 
 impl<'a> ReportWriter<'a> {
-    /// Seed from the state just read from or written to the store.
-    fn seeded(repo: &'a Repository, durable: Option<StoredFanInReport>) -> io::Result<Self> {
-        let state = match &durable {
-            Some(stored) => Some(report_object_hash(&stored.report)?),
-            None => None,
-        };
-        Ok(Self {
-            repo,
-            state,
-            durable,
-        })
+    fn seeded(repo: &'a Repository, durable: Option<StoredFanInReport>) -> Self {
+        Self { repo, durable }
     }
 
     fn write(&mut self, report: &FanInReport) -> io::Result<()> {
-        let hash = report_object_hash(report)?;
-        if self.state == Some(hash) {
-            return Ok(());
+        if let Some(durable) = &self.durable {
+            if !crate::fan_in::fan_in_report_changed(report, &durable.report).map_err(map_cas)? {
+                return Ok(());
+            }
         }
         let _gate = self.repo.lock_shared();
         let stored = write_report_control_held(self.repo, report, self.durable.as_ref())?;
-        self.state = Some(hash);
         self.durable = Some(stored);
         Ok(())
     }
@@ -145,7 +120,7 @@ fn create_report(
         }
     }
     repo.assert_branch_clean(&request.target_branch)?;
-    let _control = repo.lock();
+    let _gate = repo.lock_shared();
     let initial_head = target_head(repo, &request.target_branch)?;
     let mut steps = Vec::with_capacity(request.sources.len());
     for source in &request.sources {
@@ -453,7 +428,7 @@ pub(crate) fn run(repo: &Repository, request: &FanInRequest) -> io::Result<FanIn
         None => create_report(repo, request)?,
     };
     let mut report = stored.report.clone();
-    let mut writer = ReportWriter::seeded(repo, Some(stored))?;
+    let mut writer = ReportWriter::seeded(repo, Some(stored));
     if report.status != FanInReportStatus::Running && report.status != FanInReportStatus::Blocked {
         repair_terminal_plans(repo, &mut writer, &mut report)?;
         return Ok(report);
@@ -482,7 +457,7 @@ pub(crate) fn continue_run(repo: &Repository, operation_id: &str) -> io::Result<
         return Ok(stored.report);
     }
     let report = stored.report.clone();
-    let mut writer = ReportWriter::seeded(repo, Some(stored))?;
+    let mut writer = ReportWriter::seeded(repo, Some(stored));
     drive_steps(repo, &mut writer, report, true)
 }
 
@@ -823,6 +798,46 @@ mod tests {
             .expect("the helpers must run once the exclusive gate drops")
             .expect("step helpers");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn unchanged_report_skips_the_pointer_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        let repo = Arc::new(Repository::new(store));
+        let head = repo
+            .commit_tree("main", step_tree(repo.store(), &[(b"/f", b"one")]))
+            .unwrap()
+            .commit;
+        let report = FanInReport {
+            operation_id: "op-unchanged-report".to_string(),
+            target_branch: "main".to_string(),
+            initial_head: head,
+            final_head: head,
+            conflict_policy: FanInConflictPolicy::Stop,
+            provenance: CommitProvenance::default(),
+            steps: Vec::new(),
+            status: FanInReportStatus::Running,
+        };
+        let durable = repo.store().write_fan_in_report(&report).unwrap();
+        let key = crate::fan_in::fan_in_operation_key(&report.operation_id).unwrap();
+        let locks = repo.store().root().join("fanin-locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        let lock_file = std::fs::File::create(locks.join(format!("{:02x}.lock", key.0[0]))).unwrap();
+        lock_file.lock().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut writer = ReportWriter::seeded(&repo, Some(durable));
+            let result = writer.write(&report);
+            done_tx.send(result).unwrap();
+        });
+        let early = done_rx.recv_timeout(Duration::from_millis(250));
+        drop(lock_file);
+        worker.join().expect("report writer thread");
+        early
+            .expect("an unchanged report must not read or lock its pointer")
+            .expect("unchanged write");
     }
 
     /// The ancestry walk stops at the plan's two parents: what a plan

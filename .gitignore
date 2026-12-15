@@ -66,3 +66,4 @@ CLAUDE.md
 baselines/agentfs
 baselines/branchfs
 paper-figs
+docs/design/

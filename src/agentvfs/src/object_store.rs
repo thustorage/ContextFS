@@ -855,11 +855,15 @@ impl ObjectStore {
         match &self.backend {
             Backend::Dir => self.fsync_pending_dir(hashes),
             Backend::Pack(p) => {
+                p.sync_pending()?;
                 let mut lk = self
                     .pending
                     .lock()
                     .map_err(|_| CasError::InvalidInput("pending lock poisoned".into()))?;
-                p.fsync_pending(hashes, &mut lk)
+                for hash in hashes {
+                    lk.remove(hash);
+                }
+                Ok(())
             }
         }
     }

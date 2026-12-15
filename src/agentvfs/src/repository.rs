@@ -359,6 +359,8 @@ struct WorkspaceRegistration {
     tree: Weak<WorkingTree>,
 }
 
+const FAN_IN_OPERATION_SHARDS: usize = 256;
+
 pub struct Repository {
     store: Arc<ObjectStore>,
     /// Repo-wide gate. Exclusive for GC and whole-repository mutations;
@@ -367,7 +369,9 @@ pub struct Repository {
     /// serializes branch advancement through the ref CAS. Lock order: control ->
     /// workspaces -> tree (and tree.control() inside the shared gate).
     control: RwLock<()>,
-    fan_in_operations: Mutex<()>,
+    /// Stable operation-id shards keep one operation single-writer while
+    /// allowing unrelated fan-ins to overlap.
+    fan_in_operations: [Mutex<()>; FAN_IN_OPERATION_SHARDS],
     fan_in_replan_hook: Mutex<Option<FanInReplanHook>>,
     /// Live workspaces on this repository, guarded by its own mutex. Lock
     /// order: control → workspaces → tree. Nothing may take the control lock
@@ -388,7 +392,7 @@ impl Repository {
         Self {
             store,
             control: RwLock::new(()),
-            fan_in_operations: Mutex::new(()),
+            fan_in_operations: std::array::from_fn(|_| Mutex::new(())),
             fan_in_replan_hook: Mutex::new(None),
             workspaces: Mutex::new(Vec::new()),
             next_workspace_id: AtomicU64::new(1),
@@ -502,7 +506,7 @@ impl Repository {
     }
 
     pub(crate) fn assert_branch_clean(&self, branch: &str) -> io::Result<()> {
-        let _control = self.lock();
+        let _control = self.lock_shared();
         let mut workspaces = self.lock_workspaces();
         Self::prune_stale_workspaces_locked(&mut workspaces);
         for registration in workspaces.iter().filter(|item| item.branch == branch) {
@@ -814,15 +818,19 @@ impl Repository {
         }
     }
 
-    /// Run or resume an operation through this Repository's single-writer
-    /// control plane. Independent Repository instances must not run, abort, or
-    /// forget operations on the same store concurrently; the resident
-    /// authority enforces that ownership for pack stores.
-    pub fn fan_in(&self, request: &FanInRequest) -> io::Result<crate::fan_in::FanInReport> {
-        let _operation = self
-            .fan_in_operations
+    fn fan_in_operation(&self, operation_id: &str) -> io::Result<std::sync::MutexGuard<'_, ()>> {
+        let key = crate::fan_in::fan_in_operation_key(operation_id).map_err(map_cas)?;
+        Ok(self.fan_in_operations[usize::from(key.0[0])]
             .lock()
-            .expect("fan-in operation mutex poisoned");
+            .expect("fan-in operation mutex poisoned"))
+    }
+
+    /// Run or resume an operation through its stable single-writer shard.
+    /// Independent Repository instances must not run, abort, or forget
+    /// operations on the same store concurrently; the resident authority
+    /// enforces that ownership for pack stores.
+    pub fn fan_in(&self, request: &FanInRequest) -> io::Result<crate::fan_in::FanInReport> {
+        let _operation = self.fan_in_operation(&request.operation_id)?;
         crate::fan_in_run::run(self, request)
     }
 
@@ -833,19 +841,14 @@ impl Repository {
     /// plan is replanned against the current head while keeping compatible
     /// resolutions.
     pub fn fan_in_continue(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
-        let _operation = self
-            .fan_in_operations
-            .lock()
-            .expect("fan-in operation mutex poisoned");
+        let _operation = self.fan_in_operation(operation_id)?;
         crate::fan_in_run::continue_run(self, operation_id)
     }
 
-    /// The stored report for one operation. Read-only, so it takes the
-    /// SHARED gate: every writer of a fan-in report (the step engine's
-    /// durable writes, `fan_in_abort`, `fan_in_forget`) takes the exclusive
-    /// one, so a shared holder can never read a report mid-write — and a
-    /// status poll no longer parks behind a commit in flight on another
-    /// workspace, or parks those commits behind itself.
+    /// The stored report for one operation. Journal records are immutable,
+    /// pointer updates are serialized per operation, and `fan_in_forget`
+    /// excludes readers with the exclusive gate. The shared gate therefore
+    /// lets status polls run beside commits without exposing a partial report.
     pub fn fan_in_status(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
         let _gate = self.lock_shared();
         Ok(self
@@ -871,18 +874,12 @@ impl Repository {
     }
 
     pub fn fan_in_abort(&self, operation_id: &str) -> io::Result<crate::fan_in::FanInReport> {
-        let _operation = self
-            .fan_in_operations
-            .lock()
-            .expect("fan-in operation mutex poisoned");
+        let _operation = self.fan_in_operation(operation_id)?;
         crate::fan_in_run::abort(self, operation_id)
     }
 
     pub fn fan_in_forget(&self, operation_id: &str) -> io::Result<bool> {
-        let _operation = self
-            .fan_in_operations
-            .lock()
-            .expect("fan-in operation mutex poisoned");
+        let _operation = self.fan_in_operation(operation_id)?;
         crate::fan_in_run::forget(self, operation_id)
     }
 
@@ -3271,6 +3268,74 @@ mod tests {
             attrs.len(),
             distinct.len()
         );
+    }
+
+    #[test]
+    fn fan_in_journal_does_not_encode_full_report_states() {
+        let (_tmp, repo, _ours, _theirs) = plan_repo(false);
+        let request = FanInRequest {
+            operation_id: "op-without-full-report-hashes".to_string(),
+            target_branch: "main".to_string(),
+            sources: vec!["feature".to_string()],
+            conflict_policy: crate::fan_in::FanInConflictPolicy::Stop,
+            provenance: CommitProvenance::default(),
+        };
+        crate::fan_in::take_full_report_hashes();
+        let report = repo.fan_in(&request).unwrap();
+        assert_eq!(report.status, crate::fan_in::FanInReportStatus::Complete);
+        assert_eq!(
+            crate::fan_in::take_full_report_hashes(),
+            0,
+            "journal updates must diff the durable state directly"
+        );
+    }
+
+    #[test]
+    fn independent_fan_in_operations_overlap() {
+        let (_tmp, repo, _ours, _theirs) = plan_repo(false);
+        let repo = Arc::new(repo);
+        let request = |operation_id: &str| FanInRequest {
+            operation_id: operation_id.to_string(),
+            target_branch: "main".to_string(),
+            sources: vec!["feature".to_string()],
+            conflict_policy: crate::fan_in::FanInConflictPolicy::Stop,
+            provenance: CommitProvenance::default(),
+        };
+        let key_a = crate::fan_in::fan_in_operation_key("op-independent-a").unwrap();
+        let other = (0..1000)
+            .map(|index| format!("op-independent-b-{index}"))
+            .find(|id| {
+                crate::fan_in::fan_in_operation_key(id).unwrap().0[0] != key_a.0[0]
+            })
+            .unwrap();
+        crate::fan_in::pointer_seam::arm(&key_a);
+
+        let first = {
+            let repo = Arc::clone(&repo);
+            let request = request("op-independent-a");
+            std::thread::spawn(move || repo.fan_in(&request))
+        };
+        crate::fan_in::pointer_seam::wait_parked(&key_a);
+        let (done_tx, done_rx) = mpsc::channel();
+        let second = {
+            let repo = Arc::clone(&repo);
+            let request = request(&other);
+            std::thread::spawn(move || {
+                let result = repo.fan_in(&request);
+                done_tx.send(result).unwrap();
+            })
+        };
+        let early = done_rx.recv_timeout(Duration::from_secs(5));
+        crate::fan_in::pointer_seam::release(&key_a);
+        first
+            .join()
+            .expect("first fan-in thread")
+            .expect("first fan-in");
+        second.join().expect("second fan-in thread");
+        let report = early
+            .expect("an unrelated operation must finish while this report write is parked")
+            .expect("second fan-in");
+        assert_eq!(report.status, crate::fan_in::FanInReportStatus::Complete);
     }
 
     /// A legacy tree ref is normalized by RESETTING the branch (a commit

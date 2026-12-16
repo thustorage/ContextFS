@@ -12,11 +12,16 @@
 # an explicit BLOCKED status (KVM, /dev/userfaultfd, docker, fixture); a
 # blocked or failed stage is never reported as PASS.
 #
+# Exit status: 0 when every requested stage ends PASS/PARTIAL/SKIPPED/BLOCKED;
+# nonzero when any stage ends FAIL or an unknown stage is requested. main
+# accumulates failures while continuing the remaining requested stages and
+# summary generation, then exits with the aggregate status.
+#
 # Usage:
 #   scripts/gate49-sandbox-runtime-phase0.sh [all|STAGE ...]
 #   STAGES: preflight contract rust clippy build host
 #           gates gate31 gate35 gate38 gate9c gate9d gate9e gate14
-#           measure abba summary
+#           measure abba summary selftest
 #
 # Environment overrides:
 #   PHASE0_BASE          output root (default /mnt/disk/pando-sandbox-runtime-phase0/baseline0)
@@ -66,6 +71,14 @@ write_status() { # <stage> <STATUS> <rc> <note...>
   local note=${*:-}
   printf '%s\t%s\t%s\n' "$state" "$rc" "$note" > "$STATUS/$stage.status"
   log "STAGE $stage: $state (rc=$rc)${note:+ — $note}"
+  case "$state" in
+    FAIL)
+      if [[ $rc =~ ^[1-9][0-9]*$ && $rc -le 125 ]]; then
+        return "$rc"
+      fi
+      return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 read_status_field() { # <stage> <field 1=state 2=rc 3=note>
@@ -318,7 +331,7 @@ stage_preflight() {
   fi
   if [[ -n $missing ]]; then
     write_status preflight BLOCKED 2 "missing:$missing"
-    return 2
+    return 0
   fi
   write_status preflight PASS 0 "kvm=$kvm uffd=$uffd docker=$docker_ok fixture-ok"
   return 0
@@ -738,13 +751,14 @@ stage_gate14() {
 
 stage_gates() {
   log "gates: running KVM baseline matrix"
-  stage_gate31
-  stage_gate35
-  stage_gate38
-  stage_gate9c
-  stage_gate9d
-  stage_gate9e
-  stage_gate14
+  local overall=0 rc=0 fn
+  for fn in stage_gate31 stage_gate35 stage_gate38 stage_gate9c \
+            stage_gate9d stage_gate9e stage_gate14; do
+    "$fn"
+    rc=$?
+    if [[ $rc -ne 0 && $overall -eq 0 ]]; then overall=$rc; fi
+  done
+  return "$overall"
 }
 
 measure_restore_mode() {
@@ -1261,7 +1275,7 @@ for img in ("dragonflyoss/scheduler:v2.5.1", "dragonflyoss/client:v1.4.5", "ngin
         blockers.append(f"docker image missing: {img}")
 if pre.get("kvm_ok") == "0":
     blockers.append("KVM missing/not rw")
-if not (B / "p0" / "vmlinuz").exists():
+if not (Path(pre.get("p0") or (B / "p0")) / "vmlinuz").exists():
     blockers.append("P0 fixture missing")
 for t in host_tests:
     if t["rc"] == "BLOCKED":
@@ -1318,7 +1332,110 @@ if abba:
 (ev / "phase0-baseline-summary.md").write_text("\n".join(lines) + "\n")
 print("\n".join(lines))
 PY
-  write_status summary PASS 0 "see $EVIDENCE/phase0-baseline-summary.json / .md"
+  local py_rc=$?
+  if [[ $py_rc -eq 0 ]]; then
+    write_status summary PASS 0 "see $EVIDENCE/phase0-baseline-summary.json / .md"
+  else
+    write_status summary FAIL 1 "summary generator failed rc=$py_rc"
+  fi
+}
+
+stage_selftest() {
+  local root="$B/selftest"
+  local tsv="$EVIDENCE/selftest.tsv"
+  rm -rf "$root"
+  mkdir -p "$root" "$EVIDENCE"
+  : > "$tsv"
+  local script
+  script=$(readlink -f "${BASH_SOURCE[0]}")
+  local failures=0 ok rc d t
+  prep_selftest_case() {
+    local dir=$1
+    mkdir -p "$dir/tools" "$dir/fixtures"
+    for t in cas-digest nydus-image upstream-nydusd; do
+      if [[ -x $TOOLS/$t ]]; then ln -sf "$TOOLS/$t" "$dir/tools/$t"; fi
+    done
+  }
+  selftest_bg_env() { # <case-dir>
+    export PHASE0_BASE="$1" PHASE0_P0="$P0" PHASE0_P0_SRC="$P0_SRC"
+    export AGENTVFS_FC_FIXTURE="$FC_FIXTURE" FC_BIN="${FC_BIN:-}"
+    export PHASE0_SKIP_GATE9C=1
+  }
+  make_cargo_fail() { # <case-dir>
+    mkdir -p "$1/bin"
+    printf '#!/bin/sh\necho selftest-cargo-fail >&2\nexit 7\n' > "$1/bin/cargo"
+    chmod +x "$1/bin/cargo"
+  }
+
+  # 1) invalid stage must return nonzero while summary still runs
+  d="$root/invalid"
+  prep_selftest_case "$d"
+  rc=0
+  (selftest_bg_env "$d"; bash "$script" summary __review_invalid_stage__) \
+    > "$root/invalid.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 2 ]] || ok=0
+  grep -q 'unknown stage: __review_invalid_stage__' "$root/invalid.log" || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  [[ -f $d/evidence/phase0-baseline-summary.md ]] || ok=0
+  printf 'invalid_stage\t2\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+
+  # 2) FAIL stage (contract cargo shim exits 7) propagates nonzero and continues to summary
+  d="$root/contract-fail"
+  prep_selftest_case "$d"
+  make_cargo_fail "$d"
+  rc=0
+  (selftest_bg_env "$d"; export PATH="$d/bin:$PATH"
+   bash "$script" preflight contract summary) > "$root/contract-fail.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 7 ]] || ok=0
+  [[ $(cut -f1 "$d/status/contract.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  grep -q 'continuing requested stages' "$root/contract-fail.log" || ok=0
+  [[ -f $d/evidence/phase0-baseline-summary.json ]] || ok=0
+  printf 'contract_fail\t7\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+
+  # 3) mixed FAIL + explicit BLOCKED: both recorded, summary generated, aggregate nonzero
+  d="$root/mixed"
+  prep_selftest_case "$d"
+  make_cargo_fail "$d"
+  rc=0
+  (selftest_bg_env "$d"; export PATH="$d/bin:$PATH"
+   bash "$script" preflight contract gate9c summary) > "$root/mixed.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 7 ]] || ok=0
+  [[ $(cut -f1 "$d/status/contract.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f1 "$d/status/gate9c.status" 2>/dev/null) == BLOCKED ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  python3 - "$d/evidence/phase0-baseline-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["contract"]["status"] == "FAIL", doc["stages"]["contract"]
+assert doc["stages"]["gate9c"]["status"] == "BLOCKED", doc["stages"]["gate9c"]
+PY
+  printf 'mixed_fail_blocked\t7\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+
+  # 4) explicit BLOCKED-only stays BLOCKED (not PASS) and exits 0
+  d="$root/blocked"
+  prep_selftest_case "$d"
+  rc=0
+  (selftest_bg_env "$d"; bash "$script" preflight gate9c summary) \
+    > "$root/blocked.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 0 ]] || ok=0
+  [[ $(cut -f1 "$d/status/gate9c.status" 2>/dev/null) == BLOCKED ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  printf 'blocked_only\t0\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+
+  if [[ $failures -eq 0 ]]; then
+    write_status selftest PASS 0 "cases=4 failures=0 evidence=$tsv"
+  else
+    write_status selftest FAIL 1 "cases=4 failures=$failures evidence=$tsv"
+  fi
 }
 
 run_stage() {
@@ -1346,7 +1463,11 @@ run_stage() {
       resolve_fc || true; export_common_env
       stage_abba ;;
     summary) stage_summary ;;
-    *) echo "unknown stage: $1" >&2; return 2 ;;
+    selftest) stage_selftest ;;
+    *)
+      echo "unknown stage: $1" >&2
+      log "ERROR unknown stage: $1"
+      return 2 ;;
   esac
 }
 
@@ -1355,6 +1476,7 @@ main() {
   if [[ ${#stages[@]} -eq 0 || ${stages[0]} == all ]]; then
     stages=(preflight contract rust clippy build host gates measure abba summary)
   fi
+  local overall=0 stage_rc=0 s
   # Always resolve common paths up front.
   resolve_fc || true
   resolve_upstream_nydusd || true
@@ -1362,18 +1484,25 @@ main() {
   export_common_env
   if [[ ${#stages[@]} -gt 0 && ${stages[0]} != preflight && \
         ${stages[0]} != summary ]]; then
-    stage_preflight >/dev/null 2>&1 || true
+    stage_preflight >/dev/null 2>&1
+    stage_rc=$?
+    if [[ $stage_rc -ne 0 && $overall -eq 0 ]]; then overall=$stage_rc; fi
     resolve_fc || true
     resolve_upstream_nydusd || true
     resolve_nydus_image || true
     export_common_env
   fi
-  local s
   for s in "${stages[@]}"; do
     [[ $s == all ]] && continue
-    run_stage "$s" || true
+    run_stage "$s"
+    stage_rc=$?
+    if [[ $stage_rc -ne 0 ]]; then
+      if [[ $overall -eq 0 ]]; then overall=$stage_rc; fi
+      log "FAILURE stage $s exited $stage_rc (continuing requested stages)"
+    fi
   done
-  log "done: $B"
+  log "done: $B (exit=$overall)"
+  return "$overall"
 }
 
 main "$@"

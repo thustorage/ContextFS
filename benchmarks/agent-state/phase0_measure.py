@@ -22,6 +22,7 @@ Usage:
       --out-dir /mnt/disk/... --kind legacy_baseline
 """
 import argparse
+import ast
 import csv
 import datetime
 import hashlib
@@ -31,12 +32,65 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 DEFAULT_HARNESS = HERE / "harness.py"
 DEFAULT_MONITOR = HERE / "live_pss_monitor.py"
+DEFAULT_OUT_DIR = Path("/mnt/disk/pando-sandbox-runtime-phase0")
+ADAPTER_FC_SOURCE = HERE / "adapters_fc.py"
+
+ENV_PROVENANCE_ALLOWLIST = frozenset({
+    "AENV_DEPS_PATH", "AENV_HOME_PATH",
+    "AS_CUMULATIVE", "AS_CUMULATIVE_STORE",
+    "AGENTVFS_AGENTVFS_REPO_BIN", "AGENTVFS_CENSUS_DIR",
+    "AGENTVFS_FC_ASYNC_HARVEST", "AGENTVFS_FC_ASYNC_LAND",
+    "AGENTVFS_FC_BIN", "AGENTVFS_FC_BLOCK",
+    "AGENTVFS_FC_BLOCK_UPPER_MB", "AGENTVFS_FC_BUILD_DEBOUNCE_MS",
+    "AGENTVFS_FC_BUILD_PACER", "AGENTVFS_FC_CAPTURE_DIR",
+    "AGENTVFS_FC_CENSUS", "AGENTVFS_FC_CKPT",
+    "AGENTVFS_FC_DAX", "AGENTVFS_FC_DAX_EXCLUDES",
+    "AGENTVFS_FC_DAX_PREFIXES", "AGENTVFS_FC_DAX_SHARED_CACHE",
+    "AGENTVFS_FC_DAX_WINDOW", "AGENTVFS_FC_FAMILY_SERVE",
+    "AGENTVFS_FC_FIXTURE", "AGENTVFS_FC_FORK_PSS",
+    "AGENTVFS_FC_FULL_EVERY", "AGENTVFS_FC_FUSE_TIMEOUT",
+    "AGENTVFS_FC_HUGEPAGES", "AGENTVFS_FC_INITRD",
+    "AGENTVFS_FC_KEEP", "AGENTVFS_FC_KERNEL",
+    "AGENTVFS_FC_LAZY_BUILD", "AGENTVFS_FC_LAND_AT_RESUME",
+    "AGENTVFS_FC_LIVE", "AGENTVFS_FC_LIVE_FADV",
+    "AGENTVFS_FC_LIVE_PREFAULT", "AGENTVFS_FC_LIVE_REWARM",
+    "AGENTVFS_FC_POOL", "AGENTVFS_FC_PREFETCH",
+    "AGENTVFS_FC_PREFAULT", "AGENTVFS_FC_PROBE",
+    "AGENTVFS_FC_PROBE_DRIVE", "AGENTVFS_FC_PROBE_RW",
+    "AGENTVFS_FC_RBAPPLY", "AGENTVFS_FC_RBDRAIN",
+    "AGENTVFS_FC_REQUEST_QUEUES", "AGENTVFS_FC_RESTORE",
+    "AGENTVFS_FC_ROLLBACK", "AGENTVFS_FC_SANDBOX_BASE",
+    "AGENTVFS_FC_SERVE_HINTS", "AGENTVFS_FC_SERVE_PREFAULT",
+    "AGENTVFS_FC_SETTLED_BASELINE", "AGENTVFS_FC_SIBLING_ECHO",
+    "AGENTVFS_FC_STORE_BASE", "AGENTVFS_FC_TRACK",
+    "AGENTVFS_MEM_OPEN_TIMING", "AGENTVFS_MEM_SPARSE",
+    "AGENTVFS_MEMSNAP_BIN", "AGENTVFS_NYDUSD_BIN",
+    "AGENTVFS_PHASE0_EVENTS", "AGENTVFS_PHASE0_METRICS",
+    "AGENTVFS_PHASE0_WATCH", "AGENTVFS_REPO_BIN",
+    "AGENTVFS_SANDBOX_RUNTIME", "AGENTVFS_SPLIT_TIMING_LOG",
+    "AGENTVFS_STORE_DUMP_BIN", "AGENTVFS_STORE_VERSION",
+    "AGENTVFS_STORE_ZSTD", "AGENTVFS_UPSTREAM_NYDUSD",
+    "AGENTVFS_CENSUS", "AGENTVFS_CENSUS_DIR",
+    "AGENTVFS_LIVE_REWARM", "AGENTVFS_FC_P0_OUT_DIR",
+})
+SENSITIVE_ENV_SUBSTRINGS = (
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "KEY",
+)
+ADAPTER_BINARY_ASSIGNMENTS = (
+    ("FC", "firecracker", "AGENTVFS_FC_BIN"),
+    ("NYDUSD", "nydusd", "AGENTVFS_NYDUSD_BIN"),
+    ("MEMSNAP", "memsnap", "AGENTVFS_MEMSNAP_BIN"),
+    ("STORE_DUMP", "store_dump", "AGENTVFS_STORE_DUMP_BIN"),
+)
+ADAPTER_FIXTURE_ASSIGNMENT = ("FIX", "AGENTVFS_FC_FIXTURE")
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import live_pss_monitor as pss_monitor  # noqa: E402
@@ -259,32 +313,188 @@ def _collect_named_hashes(items):
     return result
 
 
-def collect_binaries(env, specs=None):
-    items = {}
+def _load_adapter_fc_defaults():
+    defaults = {}
+    errors = []
+    try:
+        source = ADAPTER_FC_SOURCE.read_text()
+    except OSError as error:
+        return defaults, [f"adapter source {ADAPTER_FC_SOURCE}: {error}"]
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return defaults, [f"adapter source parse error: {error}"]
+    nodes = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    nodes[target.id] = statement.value
+    assignments = [name for name, _, _ in ADAPTER_BINARY_ASSIGNMENTS]
+    assignments.append(ADAPTER_FIXTURE_ASSIGNMENT[0])
+    for name in assignments:
+        node = nodes.get(name)
+        if node is None:
+            errors.append(
+                f"adapters_fc.py missing default assignment {name}")
+            continue
+        inner = node
+        if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                and inner.func.id == "Path" and inner.args):
+            inner = inner.args[0]
+        env_key = None
+        default = None
+        if (isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "get" and len(inner.args) >= 2):
+            try:
+                env_key = ast.literal_eval(inner.args[0])
+                default = ast.literal_eval(inner.args[1])
+            except (ValueError, SyntaxError) as error:
+                errors.append(
+                    f"adapters_fc.py {name} default unsupported: {error}")
+                continue
+        if not isinstance(env_key, str) or not isinstance(default, str):
+            errors.append(
+                f"adapters_fc.py {name} default is not an os.environ.get"
+                " string literal")
+            continue
+        defaults[name] = {"env_key": env_key, "default": default}
+    return defaults, errors
+
+
+def resolve_adapter_default_inputs(adapter, instance, env):
+    info = {
+        "applicable": _uses_fc_adapter_defaults(adapter),
+        "source": str(ADAPTER_FC_SOURCE),
+        "binaries": {},
+        "fixtures": {},
+        "errors": [],
+    }
+    if not info["applicable"]:
+        return info
+    parsed, errors = _load_adapter_fc_defaults()
+    info["errors"].extend(errors)
+    for assign_name, role, _fallback_env in ADAPTER_BINARY_ASSIGNMENTS:
+        entry = parsed.get(assign_name)
+        if entry is None:
+            info["binaries"][role] = None
+            info["errors"].append(
+                f"unresolved adapter default for binary {role}"
+                f" ({assign_name})")
+            continue
+        value = env.get(entry["env_key"])
+        info["binaries"][role] = value if value else entry["default"]
+    assign_name = ADAPTER_FIXTURE_ASSIGNMENT[0]
+    entry = parsed.get(assign_name)
+    if entry is None:
+        info["fixtures"]["root"] = None
+        info["errors"].append(
+            f"unresolved adapter default for fixture ({assign_name})")
+    else:
+        base = env.get(entry["env_key"]) or entry["default"]
+        if instance:
+            info["fixtures"]["root"] = str(Path(base) / str(instance))
+        else:
+            info["fixtures"]["root"] = None
+            info["fixture_base"] = base
+            info["errors"].append(
+                f"adapter fixture default {base} is per-instance; "
+                "provide instance or --fixture")
+    return info
+
+
+def _unresolved_input():
+    return {
+        "path": None, "exists": False, "type": None, "sha256": None,
+        "size_bytes": None,
+        "error": "adapter default unresolved (see provenance.default_inputs)",
+    }
+
+
+def collect_provenance_inputs(env, binary_specs=None, fixture_specs=None,
+                              adapter=None, instance=None):
+    resolved = resolve_adapter_default_inputs(adapter, instance, env)
+    binary_items = {}
     for role, keys in ENV_BINARY_MAP:
         for key in keys:
             value = env.get(key)
             if value:
-                items[role] = value
+                binary_items[role] = value
                 break
-    for spec in specs or []:
+    if resolved["applicable"]:
+        for role, path in sorted(resolved["binaries"].items()):
+            if role in binary_items:
+                continue
+            binary_items[role] = path
+    for spec in binary_specs or []:
         name, path = _parse_named_path(spec)
-        items[name] = path
-    return _collect_named_hashes(items)
+        binary_items[name] = path
+    binaries = {}
+    for name in sorted(binary_items):
+        path = binary_items[name]
+        binaries[name] = _unresolved_input() if path is None else _hash_path(path)
+    fixture_items = {}
+    fixture_base = resolved.get("fixture_base")
+    unresolved_fixture_names = {
+        name for name, path in resolved["fixtures"].items() if path is None}
+    if resolved["applicable"]:
+        for name, path in sorted(resolved["fixtures"].items()):
+            fixture_items[name] = path
+    elif env.get("AGENTVFS_FC_FIXTURE"):
+        fixture_items["root"] = env["AGENTVFS_FC_FIXTURE"]
+    if env.get("AGENTVFS_FC_KERNEL"):
+        fixture_items["kernel"] = env["AGENTVFS_FC_KERNEL"]
+    if env.get("AGENTVFS_FC_INITRD"):
+        fixture_items["initrd"] = env["AGENTVFS_FC_INITRD"]
+    for spec in fixture_specs or []:
+        name, path = _parse_named_path(spec)
+        fixture_items[name] = path
+    fixtures = {}
+    for name in sorted(fixture_items):
+        path = fixture_items[name]
+        if path is None:
+            entry = _unresolved_input()
+            if fixture_base and name in unresolved_fixture_names:
+                entry["path"] = fixture_base
+                entry["exists"] = Path(fixture_base).exists()
+                entry["error"] = (
+                    "instance unknown; adapter fixture default is "
+                    f"per-instance {fixture_base}/<instance>; "
+                    "provide instance or --fixture")
+            fixtures[name] = entry
+        else:
+            fixtures[name] = _hash_path(path)
+    missing_inputs = []
+    for kind, mapping in (("binary", binaries), ("fixture", fixtures)):
+        for name in sorted(mapping):
+            entry = mapping[name]
+            if not entry.get("exists"):
+                missing_inputs.append({
+                    "kind": kind,
+                    "name": name,
+                    "path": entry.get("path"),
+                    "error": entry.get("error"),
+                })
+    default_inputs = {
+        "adapter": adapter,
+        "applicable": resolved["applicable"],
+        "source": resolved["source"],
+        "errors": resolved["errors"],
+    }
+    return binaries, fixtures, default_inputs, missing_inputs
+
+
+def collect_binaries(env, specs=None):
+    binaries, _, _, _ = collect_provenance_inputs(
+        env, binary_specs=specs)
+    return binaries
 
 
 def collect_fixtures(env, specs=None):
-    items = {}
-    if env.get("AGENTVFS_FC_FIXTURE"):
-        items["root"] = env["AGENTVFS_FC_FIXTURE"]
-    if env.get("AGENTVFS_FC_KERNEL"):
-        items["kernel"] = env["AGENTVFS_FC_KERNEL"]
-    if env.get("AGENTVFS_FC_INITRD"):
-        items["initrd"] = env["AGENTVFS_FC_INITRD"]
-    for spec in specs or []:
-        name, path = _parse_named_path(spec)
-        items[name] = path
-    return _collect_named_hashes(items)
+    _, fixtures, _, _ = collect_provenance_inputs(
+        env, fixture_specs=specs)
+    return fixtures
 
 
 def _collect_host_info():
@@ -384,12 +594,28 @@ def collect_git_provenance(repo_root):
     return result
 
 
+def _is_sensitive_env_key(key):
+    upper = str(key).upper()
+    return any(token in upper for token in SENSITIVE_ENV_SUBSTRINGS)
+
+
 def _env_subset(env):
+    """Measurement-only env allowlist; auth/secret values are never emitted."""
     result = {}
     for key in sorted(env):
-        if key.startswith(("AGENTVFS_", "AS_")):
-            result[key] = env[key]
+        if key not in ENV_PROVENANCE_ALLOWLIST:
+            continue
+        if _is_sensitive_env_key(key):
+            continue
+        result[key] = env[key]
     return result
+
+
+def _uses_fc_adapter_defaults(adapter):
+    if not adapter:
+        return False
+    text = str(adapter)
+    return text == "agentvfs-fc" or text.endswith("-agentvfs-fc")
 
 
 def _env_bool(env, key, default=False):
@@ -454,7 +680,8 @@ def _artifact_path_display(path, cell_dir):
 
 
 def resolve_artifacts(cell_dir, env, split_timing_log=None, pss_file=None,
-                      pss_summary=None, mem_open_logs=None):
+                      pss_summary=None, mem_open_logs=None,
+                      discover_pss=True):
     cell = Path(cell_dir)
     run = cell / "run"
 
@@ -492,56 +719,58 @@ def resolve_artifacts(cell_dir, env, split_timing_log=None, pss_file=None,
         candidate = Path(pss_file)
         if candidate.is_file():
             pss = candidate
-    if pss is None:
-        pss_names = ("live-pss.jsonl", "pss.jsonl", "live.jsonl")
-        search = [(cell, pss_names), (run, pss_names)]
-        parent = cell.parent
-        scoped = (f"{cell.name}.live-pss.jsonl", f"{cell.name}.pss.jsonl")
-        if parent and parent != cell:
-            search.append((parent, scoped))
-            search.append((parent, ("live-pss.jsonl", "pss.jsonl", "live.jsonl")))
-        for base, names in search:
-            for name in names:
-                candidate = base / name
-                if candidate.is_file():
-                    pss = candidate
-                    break
-            if pss is not None:
-                break
     summary = None
     if pss_summary:
         candidate = Path(pss_summary)
         if candidate.is_file():
             summary = candidate
-    if summary is None and pss is not None:
-        for candidate in (
-            pss.with_suffix(".summary.json"),
-            pss.parent / f"{pss.stem}.summary.json",
-        ):
-            if candidate.is_file():
-                summary = candidate
-                break
-    if summary is None:
-        parent = cell.parent
-        candidates = [
-            cell / "live-pss.summary.json",
-            run / "live-pss.summary.json",
-            cell / "pss.summary.json",
-            cell / "live.summary.json",
-            run / "live.summary.json",
-        ]
-        if parent and parent != cell:
-            candidates += [
-                parent / f"{cell.name}.live-pss.summary.json",
-                parent / f"{cell.name}.pss.summary.json",
-                parent / "live-pss.summary.json",
-                parent / "pss.summary.json",
-                parent / "live.summary.json",
+    if discover_pss:
+        if pss is None:
+            pss_names = ("live-pss.jsonl", "pss.jsonl", "live.jsonl")
+            search = [(cell, pss_names), (run, pss_names)]
+            parent = cell.parent
+            scoped = (f"{cell.name}.live-pss.jsonl", f"{cell.name}.pss.jsonl")
+            if parent and parent != cell:
+                search.append((parent, scoped))
+                search.append(
+                    (parent, ("live-pss.jsonl", "pss.jsonl", "live.jsonl")))
+            for base, names in search:
+                for name in names:
+                    candidate = base / name
+                    if candidate.is_file():
+                        pss = candidate
+                        break
+                if pss is not None:
+                    break
+        if summary is None and pss is not None:
+            for candidate in (
+                pss.with_suffix(".summary.json"),
+                pss.parent / f"{pss.stem}.summary.json",
+            ):
+                if candidate.is_file():
+                    summary = candidate
+                    break
+        if summary is None:
+            parent = cell.parent
+            candidates = [
+                cell / "live-pss.summary.json",
+                run / "live-pss.summary.json",
+                cell / "pss.summary.json",
+                cell / "live.summary.json",
+                run / "live.summary.json",
             ]
-        for candidate in candidates:
-            if candidate.is_file():
-                summary = candidate
-                break
+            if parent and parent != cell:
+                candidates += [
+                    parent / f"{cell.name}.live-pss.summary.json",
+                    parent / f"{cell.name}.pss.summary.json",
+                    parent / "live-pss.summary.json",
+                    parent / "pss.summary.json",
+                    parent / "live.summary.json",
+                ]
+            for candidate in candidates:
+                if candidate.is_file():
+                    summary = candidate
+                    break
     arts["pss_samples"] = pss
     arts["pss_summary"] = summary
     extra_logs = []
@@ -2277,14 +2506,16 @@ def build_evidence(cell_dir, *, kind=None, scenario_id=None, labels=None,
                    binary_specs=None, fixture_specs=None,
                    split_timing_log=None, pss_file=None, pss_summary=None,
                    store_dir=None, repo_root=None, env=None, command=None,
-                   driver=None, mem_open_logs=None, errors=None):
+                   driver=None, mem_open_logs=None, errors=None,
+                   discover_pss=True):
     cell = Path(cell_dir)
     env = dict(os.environ if env is None else env)
     errors = list(errors or [])
     explicit = {_normalize_key(k): v for k, v in (labels or {}).items()}
     arts = resolve_artifacts(
         cell, env, split_timing_log=split_timing_log, pss_file=pss_file,
-        pss_summary=pss_summary, mem_open_logs=mem_open_logs)
+        pss_summary=pss_summary, mem_open_logs=mem_open_logs,
+        discover_pss=discover_pss)
     cell_summary = _read_json_file(arts.get("summary"), errors, "cell_summary")
     if not isinstance(cell_summary, dict):
         cell_summary = None
@@ -2391,13 +2622,20 @@ def build_evidence(cell_dir, *, kind=None, scenario_id=None, labels=None,
             "store_opens": attributed_opens.get(idx),
         })
     raw_evidence = build_raw_evidence(cell, arts, errors)
+    binaries, fixtures, default_inputs, missing_inputs = \
+        collect_provenance_inputs(
+            env, binary_specs=binary_specs, fixture_specs=fixture_specs,
+            adapter=final_labels.get("adapter"),
+            instance=final_labels.get("instance"))
     provenance = {
         "generator": "benchmarks/agent-state/phase0_measure.py",
         "command": list(command) if command is not None else [],
         "git": collect_git_provenance(repo_root),
         "host": _collect_host_info(),
-        "binaries": collect_binaries(env, binary_specs),
-        "fixtures": collect_fixtures(env, fixture_specs),
+        "binaries": binaries,
+        "fixtures": fixtures,
+        "missing_inputs": missing_inputs,
+        "default_inputs": default_inputs,
         "env": _env_subset(env),
     }
     notes = [
@@ -2477,8 +2715,96 @@ def _resolve_cell_dir_arg(cell_dir):
     return cell
 
 
+FRESHNESS_TOLERANCE_NS = 50_000_000
+
+
+def _unlink_if_exists(path, removed):
+    try:
+        p = Path(path)
+        if p.exists() or p.is_symlink():
+            p.unlink()
+            removed.append(str(p))
+    except OSError as error:
+        return f"could not clear stale output {path}: {error}"
+    return None
+
+
+def _file_freshness(path, started_ns):
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {
+            "path": str(p), "exists": False, "mtime_ns": None,
+            "size_bytes": None, "fresh": False,
+        }
+    return {
+        "path": str(p),
+        "exists": True,
+        "mtime_ns": int(st.st_mtime_ns),
+        "size_bytes": int(st.st_size),
+        "fresh": st.st_mtime_ns >= started_ns - FRESHNESS_TOLERANCE_NS,
+    }
+
+
+def _compute_pss_freshness(sample_path, summary_path, started_ns):
+    sample = _file_freshness(sample_path, started_ns)
+    summary = _file_freshness(summary_path, started_ns)
+    fresh = bool(
+        sample["exists"] and sample["fresh"]
+        and summary["exists"] and summary["fresh"]
+        and (summary["size_bytes"] or 0) > 0)
+    return {
+        "started_wall_ns": int(started_ns),
+        "tolerance_ns": FRESHNESS_TOLERANCE_NS,
+        "sample": sample,
+        "summary": summary,
+        "fresh": fresh,
+    }
+
+
+def _validate_pss_outputs(sample_path, summary_path):
+    errors = []
+    try:
+        summary = json.loads(Path(summary_path).read_text())
+        if not isinstance(summary, dict):
+            errors.append("pss summary is not a JSON object")
+    except (OSError, json.JSONDecodeError) as error:
+        errors.append(f"pss summary invalid: {error}")
+    try:
+        text = Path(sample_path).read_text()
+    except OSError as error:
+        errors.append(f"pss samples unreadable: {error}")
+        return errors
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as error:
+            errors.append(f"pss sample line {line_no} invalid JSON: {error}")
+            break
+        if not isinstance(value, dict):
+            errors.append(f"pss sample line {line_no} is not an object")
+            break
+    return errors
+
+
+def _pss_monitor_status(monitor_rc, forced_stop, freshness, validation_errors):
+    if forced_stop or (monitor_rc is not None and monitor_rc != 0):
+        return "failed"
+    if not freshness["fresh"]:
+        stale = any(
+            item["exists"] and not item["fresh"]
+            for item in (freshness["sample"], freshness["summary"]))
+        return "stale" if stale else "missing"
+    if validation_errors:
+        return "failed"
+    return "ok"
+
+
 def _run_mode(args, explicit_labels):
-    out_dir = Path(args.out_dir) if args.out_dir else (HERE / "out")
+    out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_OUT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     adapter = args.adapter or "agentvfs-fc"
     shape = args.shape or "linear"
@@ -2489,20 +2815,42 @@ def _run_mode(args, explicit_labels):
     split_log = (Path(args.split_timing_log) if args.split_timing_log
                  else cell_dir / "run" / "split-legs.log")
     env["AGENTVFS_SPLIT_TIMING_LOG"] = str(split_log)
-    pss_out = (Path(args.pss_out) if args.pss_out
-               else out_dir / f"{cell_dir.name}.live-pss.jsonl")
-    pss_summary_out = (Path(args.pss_summary_out) if args.pss_summary_out
-                       else pss_out.with_suffix(".summary.json"))
-    pss_stop = out_dir / f"{cell_dir.name}.pss.stop"
-    pss_log = out_dir / f"{cell_dir.name}.pss-monitor.log"
-    try:
-        if pss_stop.exists():
-            pss_stop.unlink()
-    except OSError:
-        pass
+    driver_errors = []
     monitor_proc = None
     monitor_log_handle = None
+    monitor_cmd = None
+    monitor_rc = None
+    monitor_forced_stop = False
+    monitor_started_ns = None
+    monitor_status = "disabled"
+    pss_freshness = None
+    pss_ok = False
+    pss_run_dir = None
+    pss_out = None
+    pss_summary_out = None
+    pss_stop = None
+    pss_log = None
     if not args.no_pss:
+        pss_root = out_dir / "pss"
+        pss_root.mkdir(parents=True, exist_ok=True)
+        run_id = "{}-{}".format(
+            time.strftime("%Y%m%dT%H%M%S", time.gmtime()), os.getpid())
+        pss_run_dir = Path(tempfile.mkdtemp(
+            prefix=f"{cell_dir.name}-{run_id}-", dir=str(pss_root)))
+        pss_out = (Path(args.pss_out) if args.pss_out
+                   else pss_run_dir / "live-pss.jsonl")
+        pss_summary_out = (
+            Path(args.pss_summary_out) if args.pss_summary_out
+            else pss_out.with_suffix(".summary.json"))
+        pss_stop = pss_run_dir / "stop"
+        pss_log = pss_run_dir / "monitor.log"
+        for managed in (pss_out, pss_summary_out, pss_stop, pss_log):
+            managed.parent.mkdir(parents=True, exist_ok=True)
+        removed = []
+        for managed in (pss_out, pss_summary_out, pss_stop, pss_log):
+            error = _unlink_if_exists(managed, removed)
+            if error:
+                driver_errors.append(error)
         matches = []
         for value in args.pss_match or []:
             if value and value not in matches:
@@ -2534,10 +2882,18 @@ def _run_mode(args, explicit_labels):
         ]
         for match in matches:
             monitor_cmd += ["--match", match]
-        monitor_log_handle = open(pss_log, "w")
-        monitor_proc = subprocess.Popen(
-            monitor_cmd, env=env, stdout=monitor_log_handle,
-            stderr=subprocess.STDOUT)
+        monitor_started_ns = time.time_ns()
+        try:
+            monitor_log_handle = open(pss_log, "w")
+            monitor_proc = subprocess.Popen(
+                monitor_cmd, env=env, stdout=monitor_log_handle,
+                stderr=subprocess.STDOUT)
+        except OSError as error:
+            driver_errors.append(f"pss monitor launch failed: {error}")
+            monitor_status = "failed"
+            if monitor_log_handle is not None:
+                monitor_log_handle.close()
+                monitor_log_handle = None
     harness_cmd = [
         sys.executable, str(args.harness),
         "--adapter", adapter,
@@ -2553,30 +2909,65 @@ def _run_mode(args, explicit_labels):
         harness_cmd += ["--cumulative"]
     harness_rc = 1
     try:
-        harness_result = subprocess.run(harness_cmd, env=env)
-        harness_rc = harness_result.returncode
+        try:
+            harness_result = subprocess.run(harness_cmd, env=env)
+            harness_rc = harness_result.returncode
+        except OSError as error:
+            harness_rc = 127
+            driver_errors.append(f"harness launch failed: {error}")
     finally:
         if monitor_proc is not None:
             try:
                 pss_stop.write_text("stop\n")
-            except OSError:
-                pass
+            except OSError as error:
+                driver_errors.append(f"pss stop-file write failed: {error}")
             try:
-                monitor_proc.wait(timeout=10)
+                monitor_rc = monitor_proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
+                monitor_forced_stop = True
                 monitor_proc.terminate()
                 try:
-                    monitor_proc.wait(timeout=5)
+                    monitor_rc = monitor_proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     monitor_proc.kill()
-                    monitor_proc.wait(timeout=5)
+                    monitor_rc = monitor_proc.wait(timeout=5)
         if monitor_log_handle is not None:
             monitor_log_handle.close()
         try:
-            if pss_stop.exists():
+            if pss_stop is not None and pss_stop.exists():
                 pss_stop.unlink()
         except OSError:
             pass
+    if not args.no_pss and pss_out is not None and pss_summary_out is not None:
+        if monitor_proc is not None and monitor_started_ns is not None:
+            pss_freshness = _compute_pss_freshness(
+                pss_out, pss_summary_out, monitor_started_ns)
+            validation_errors = (
+                _validate_pss_outputs(pss_out, pss_summary_out)
+                if pss_freshness["fresh"] else [])
+            monitor_status = _pss_monitor_status(
+                monitor_rc, monitor_forced_stop, pss_freshness,
+                validation_errors)
+            if monitor_forced_stop:
+                driver_errors.append(
+                    "pss monitor ignored stop-file and was forcibly terminated")
+            if monitor_rc != 0:
+                driver_errors.append(
+                    f"pss monitor exited with returncode {monitor_rc}")
+            if not pss_freshness["fresh"]:
+                driver_errors.append(
+                    "pss monitor output missing or stale: "
+                    f"sample_exists={pss_freshness['sample']['exists']} "
+                    f"sample_fresh={pss_freshness['sample']['fresh']} "
+                    f"summary_exists={pss_freshness['summary']['exists']} "
+                    f"summary_fresh={pss_freshness['summary']['fresh']}")
+            for error in validation_errors:
+                driver_errors.append(f"pss monitor output invalid: {error}")
+            pss_ok = (monitor_rc == 0 and not monitor_forced_stop
+                      and pss_freshness["fresh"] and not validation_errors)
+        else:
+            monitor_status = monitor_status or "failed"
+            pss_ok = False
     labels = dict(explicit_labels)
     labels.update({
         "adapter": adapter,
@@ -2584,23 +2975,49 @@ def _run_mode(args, explicit_labels):
         "shape": shape,
         "scenario_id": args.scenario_id or cell_dir.name,
     })
+    driver_status = (
+        "ok" if harness_rc == 0 and not driver_errors else "failed")
+    monitor_fresh = (
+        bool(pss_freshness["fresh"]) if pss_freshness is not None else None)
+    monitor_info = {
+        "returncode": monitor_rc,
+        "status": monitor_status,
+        "fresh": monitor_fresh,
+        "freshness": pss_freshness,
+    }
     evidence = build_evidence(
         cell_dir, kind=args.kind, scenario_id=args.scenario_id,
         labels=labels, binary_specs=args.binary, fixture_specs=args.fixture,
         split_timing_log=split_log if split_log.is_file() else None,
-        pss_file=pss_out if pss_out.is_file() else None,
-        pss_summary=pss_summary_out if pss_summary_out.is_file() else None,
+        pss_file=pss_out if pss_ok else None,
+        pss_summary=pss_summary_out if pss_ok else None,
+        discover_pss=False,
         store_dir=args.store_dir, repo_root=args.repo_root, env=env,
         command=args._command,
         driver={
             "mode": "run",
+            "status": driver_status,
+            "out_dir": str(out_dir),
             "harness_command": harness_cmd,
             "harness_returncode": harness_rc,
             "pss_enabled": not args.no_pss,
-            "pss_sample_file": str(pss_out) if not args.no_pss else None,
+            "pss_command": monitor_cmd,
+            "pss_run_dir": str(pss_run_dir) if pss_run_dir else None,
+            "pss_sample_file": str(pss_out) if pss_out else None,
+            "pss_summary_file": (
+                str(pss_summary_out) if pss_summary_out else None),
+            "pss_monitor_log": str(pss_log) if pss_log else None,
+            "monitor_returncode": monitor_rc,
+            "monitor_status": monitor_status,
+            "monitor_fresh": monitor_fresh,
+            "pss_freshness": pss_freshness,
+            "monitor_freshness": pss_freshness,
+            "monitor": monitor_info,
             "split_timing_log": str(split_log),
+            "errors": list(driver_errors),
         },
-        mem_open_logs=args.mem_open_log, errors=args._parse_errors,
+        mem_open_logs=args.mem_open_log,
+        errors=list(args._parse_errors) + list(driver_errors),
     )
     evidence_out = (Path(args.evidence_out) if args.evidence_out
                     else cell_dir / "phase0-evidence.json")
@@ -2609,8 +3026,11 @@ def _run_mode(args, explicit_labels):
         print(f"wrote {evidence_out}")
     if harness_rc != 0:
         return harness_rc
+    if driver_errors:
+        if monitor_rc is not None and monitor_rc > 0:
+            return monitor_rc
+        return 1
     return 0
-
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -2618,8 +3038,10 @@ def build_parser():
     parser.add_argument(
         "--cell-dir", type=Path,
         help="aggregate an existing cell directory instead of running harness")
-    parser.add_argument("--out-dir", type=Path,
-                        help="harness --out-dir (run mode)")
+    parser.add_argument(
+        "--out-dir", type=Path,
+        help="harness --out-dir (run mode; default "
+             f"{DEFAULT_OUT_DIR})")
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--instance")
     parser.add_argument("--shape", choices=["linear", "fanout", "reset"],

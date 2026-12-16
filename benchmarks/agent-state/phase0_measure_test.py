@@ -8,9 +8,11 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -981,70 +983,118 @@ def test_phase0_measure_sequential_verb_disambiguation():
     print("PASS phase0_measure repeated-label sequential pairing and resume_fence span")
 
 
+def _write_fake_harness(root):
+    fake_harness = root / "fake_harness.py"
+    fake_harness.write_text(
+        "#!/usr/bin/env python3\n"
+        "import argparse, json, os\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "for name in ('--adapter', '--instance', '--shape', '--out-dir',\n"
+        "             '--frozen', '--think-cap'):\n"
+        "    p.add_argument(name)\n"
+        "p.add_argument('--cumulative', action='store_true')\n"
+        "a = p.parse_args()\n"
+        "cell = Path(a.out_dir) / f'{a.instance}.{a.adapter}.{a.shape}'\n"
+        "(cell / 'run').mkdir(parents=True, exist_ok=True)\n"
+        "(cell / 'summary.json').write_text(json.dumps({\n"
+        "    'instance': a.instance, 'adapter': a.adapter,\n"
+        "    'shape': a.shape, 'wall_s': 1.0, 'verbs': 1}) + '\\n')\n"
+        "(cell / 'prepare.json').write_text(json.dumps({\n"
+        "    'prepare_s': 0.5}) + '\\n')\n"
+        "(cell / 'env.json').write_text(json.dumps({\n"
+        "    k: os.environ.get(k) for k in (\n"
+        "        'AGENTVFS_PHASE0_METRICS', 'AGENTVFS_MEM_OPEN_TIMING',\n"
+        "        'AGENTVFS_SPLIT_TIMING_LOG')}) + '\\n')\n"
+        "labels = {'restore_mode': 'uffd', 'rollback_mode': 'inplace_fs',\n"
+        "          'ckpt_mode': 'live_defer', 'block': False, 'dax': True,\n"
+        "          'live': True, 'track_dirty': True,\n"
+        "          'live_prefault': True, 'async_land': True,\n"
+        "          'sparse': True, 'pool_size': 1}\n"
+        "events = [\n"
+        "    {'ts': 1.0, 'phase': 'prepare', 'event': 'prepare_start',\n"
+        "     'label': 'prepare', 'labels': labels},\n"
+        "    {'ts': 1.2, 'phase': 'prepare', 'event': 'prepare_end',\n"
+        "     'label': 'prepare', 'duration_us': 500000, 'labels': labels},\n"
+        "    {'ts': 2.0, 'phase': 'checkpoint',\n"
+        "     'event': 'checkpoint_start', 'label': 'c1',\n"
+        "     'mode': 'live_defer', 'labels': labels},\n"
+        "    {'ts': 2.1, 'phase': 'checkpoint', 'event': 'checkpoint_end',\n"
+        "     'label': 'c1', 'duration_us': 100000,\n"
+        "     'mode': 'live_defer', 'labels': labels},\n"
+        "    {'ts': 2.05, 'phase': 'checkpoint', 'event': 'pause_window',\n"
+        "     'label': 'c1', 'full_pause_window_us': 90000,\n"
+        "     'paused_interval_us': 80000, 'breakdown': {\n"
+        "         'pause_patch_us': 2000, 'snapshot_create_us': 3000,\n"
+        "         'capture_split_us': 50000, 'resume_patch_us': 2000}},\n"
+        "]\n"
+        "(cell / 'phase0-events.jsonl').write_text(\n"
+        "    '\\n'.join(json.dumps(e) for e in events) + '\\n')\n"
+        "(cell / 'verbs-detail.jsonl').write_text(json.dumps({\n"
+        "    'verb': 'checkpoint', 'label': 'c1', 'seq': 1,\n"
+        "    'latency_us': 100000, 'live': True, 'snap_type': 'Diff',\n"
+        "    'store_bytes_delta': 10, 'rss_bytes_delta': 0,\n"
+        "    'status': 'ok'}) + '\\n')\n"
+        "(cell / 'perop.csv').write_text(\n"
+        "    'baseline,instance,shape,seq,verb,latency_us,store_bytes_delta,rss_bytes_delta,status\\n'\n"
+        "    + f'{a.adapter},{a.instance},{a.shape},1,checkpoint,100000,10,0,ok\\n')\n"
+        "(cell / 'run' / 'split-legs.log').write_text(\n"
+        "    'parent_head 1.0\\nhash_walk 2.0\\n')\n"
+        "(cell / 'run' / 'nydusd.stderr.log').write_text(\n"
+        "    'memstore open: 1.0 ms (base 1 entries, delta 0 entries)\\n')\n"
+        "raise SystemExit(0)\n"
+    )
+    return fake_harness
+
+
+FAKE_MONITOR_SOURCE = r"""#!/usr/bin/env python3
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--out")
+parser.add_argument("--summary-out")
+args, _ = parser.parse_known_args()
+mode = os.environ.get("FAKE_MONITOR_MODE", "ok")
+if mode in ("ok", "stale"):
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "schema_version": "phase0-pss-sample-v1",
+        "sample_seq": 0, "elapsed_ms": 0, "ts_mono_ms": 0,
+        "ts_unix_ms": 1, "interval_ms": 50, "processes": [],
+        "roles": {}, "total": {"count": 0, "pss_bytes": 0, "rss_bytes": 0},
+        "groups": {"total": {"count": 0, "pss_bytes": 0, "rss_bytes": 0}},
+    }
+    out.write_text(json.dumps(row) + "\n")
+    summary_path = Path(args.summary_out)
+    summary = {
+        "schema_version": "phase0-pss-summary-v1",
+        "sample_count": 1, "nonempty_samples": 0, "interval_ms": 50,
+        "peak": None, "total_peak": None, "role_peaks": {},
+        "max_firecracker_count": 0, "matches": [],
+    }
+    summary_path.write_text(json.dumps(summary) + "\n")
+    if mode == "stale":
+        old = time.time() - 3600
+        os.utime(out, (old, old))
+        os.utime(summary_path, (old, old))
+raise SystemExit(int(os.environ.get("FAKE_MONITOR_EXIT", "0")))
+"""
+
+
+def _write_fake_monitor(root):
+    path = root / "fake_monitor.py"
+    path.write_text(FAKE_MONITOR_SOURCE)
+    return path
+
+
 def test_phase0_measure_run_mode_driver():
     with temp_root("phase0-measure-run-") as root:
-        fake_harness = root / "fake_harness.py"
-        fake_harness.write_text(
-            "#!/usr/bin/env python3\n"
-            "import argparse, json, os\n"
-            "from pathlib import Path\n"
-            "p = argparse.ArgumentParser()\n"
-            "for name in ('--adapter', '--instance', '--shape', '--out-dir',\n"
-            "             '--frozen', '--think-cap'):\n"
-            "    p.add_argument(name)\n"
-            "p.add_argument('--cumulative', action='store_true')\n"
-            "a = p.parse_args()\n"
-            "cell = Path(a.out_dir) / f'{a.instance}.{a.adapter}.{a.shape}'\n"
-            "(cell / 'run').mkdir(parents=True, exist_ok=True)\n"
-            "(cell / 'summary.json').write_text(json.dumps({\n"
-            "    'instance': a.instance, 'adapter': a.adapter,\n"
-            "    'shape': a.shape, 'wall_s': 1.0, 'verbs': 1}) + '\\n')\n"
-            "(cell / 'prepare.json').write_text(json.dumps({\n"
-            "    'prepare_s': 0.5}) + '\\n')\n"
-            "(cell / 'env.json').write_text(json.dumps({\n"
-            "    k: os.environ.get(k) for k in (\n"
-            "        'AGENTVFS_PHASE0_METRICS', 'AGENTVFS_MEM_OPEN_TIMING',\n"
-            "        'AGENTVFS_SPLIT_TIMING_LOG')}) + '\\n')\n"
-            "labels = {'restore_mode': 'uffd', 'rollback_mode': 'inplace_fs',\n"
-            "          'ckpt_mode': 'live_defer', 'block': False, 'dax': True,\n"
-            "          'live': True, 'track_dirty': True,\n"
-            "          'live_prefault': True, 'async_land': True,\n"
-            "          'sparse': True, 'pool_size': 1}\n"
-            "events = [\n"
-            "    {'ts': 1.0, 'phase': 'prepare', 'event': 'prepare_start',\n"
-            "     'label': 'prepare', 'labels': labels},\n"
-            "    {'ts': 1.2, 'phase': 'prepare', 'event': 'prepare_end',\n"
-            "     'label': 'prepare', 'duration_us': 500000, 'labels': labels},\n"
-            "    {'ts': 2.0, 'phase': 'checkpoint',\n"
-            "     'event': 'checkpoint_start', 'label': 'c1',\n"
-            "     'mode': 'live_defer', 'labels': labels},\n"
-            "    {'ts': 2.1, 'phase': 'checkpoint', 'event': 'checkpoint_end',\n"
-            "     'label': 'c1', 'duration_us': 100000,\n"
-            "     'mode': 'live_defer', 'labels': labels},\n"
-            "    {'ts': 2.05, 'phase': 'checkpoint', 'event': 'pause_window',\n"
-            "     'label': 'c1', 'full_pause_window_us': 90000,\n"
-            "     'paused_interval_us': 80000, 'breakdown': {\n"
-            "         'pause_patch_us': 2000, 'snapshot_create_us': 3000,\n"
-            "         'capture_split_us': 50000, 'resume_patch_us': 2000}},\n"
-            "]\n"
-            "(cell / 'phase0-events.jsonl').write_text(\n"
-            "    '\\n'.join(json.dumps(e) for e in events) + '\\n')\n"
-            "(cell / 'verbs-detail.jsonl').write_text(json.dumps({\n"
-            "    'verb': 'checkpoint', 'label': 'c1', 'seq': 1,\n"
-            "    'latency_us': 100000, 'live': True, 'snap_type': 'Diff',\n"
-            "    'store_bytes_delta': 10, 'rss_bytes_delta': 0,\n"
-            "    'status': 'ok'}) + '\\n')\n"
-            "(cell / 'perop.csv').write_text(\n"
-            "    'baseline,instance,shape,seq,verb,latency_us,store_bytes_delta,rss_bytes_delta,status\\n'\n"
-            "    + f'{a.adapter},{a.instance},{a.shape},1,checkpoint,100000,10,0,ok\\n')\n"
-            "(cell / 'run' / 'split-legs.log').write_text(\n"
-            "    'parent_head 1.0\\nhash_walk 2.0\\n')\n"
-            "(cell / 'run' / 'nydusd.stderr.log').write_text(\n"
-            "    'memstore open: 1.0 ms (base 1 entries, delta 0 entries)\\n')\n"
-            "raise SystemExit(0)\n"
-        )
-        binary = root / "fc-bin"
-        binary.write_bytes(b"bin")
+        fake_harness = _write_fake_harness(root)
         out_dir = root / "out"
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("AGENTVFS_", "AS_"))}
@@ -1055,7 +1105,6 @@ def test_phase0_measure_run_mode_driver():
              "--shape", "reset", "--out-dir", str(out_dir),
              "--kind", "runtime_path", "--no-pss",
              "--harness", str(fake_harness),
-             "--binary", f"firecracker={binary}",
              "--repo-root", str(root), "--quiet"],
             capture_output=True, text=True, env=env, timeout=60)
         assert result.returncode == 0, result.stderr + result.stdout
@@ -1080,7 +1129,400 @@ def test_phase0_measure_run_mode_driver():
         assert evidence["labels"]["ckpt_mode"] == "live_defer"
         assert evidence["labels"]["kind_source"] == "cli"
         assert evidence["pss"]["available"] is False
+        # default run without --binary/--fixture still resolves adapter defaults
+        provenance = evidence["provenance"]
+        for role in ("firecracker", "nydusd", "memsnap", "store_dump"):
+            assert role in provenance["binaries"], role
+            entry = provenance["binaries"][role]
+            assert entry["path"], entry
+            if Path(entry["path"]).is_file():
+                assert entry["exists"] is True
+                assert len(entry["sha256"]) == 64
+            else:
+                assert entry["exists"] is False
+                assert entry.get("error")
+        fixture_root = provenance["fixtures"]["root"]
+        assert fixture_root["path"].endswith(
+            "/mnt/disk/agentstate/fc-fixture/fake-inst"), fixture_root
+        assert fixture_root["exists"] is False, fixture_root
+        assert fixture_root.get("error") == "not found", fixture_root
+        assert any(item["kind"] == "fixture" and item["name"] == "root"
+                   for item in provenance["missing_inputs"])
+        assert provenance["default_inputs"]["applicable"] is True
+        assert provenance["default_inputs"]["source"].endswith(
+            "adapters_fc.py")
     print("PASS phase0_measure run mode sets Phase0 envs, drives harness and aggregates")
+
+
+def test_phase0_measure_env_redaction_allowlist():
+    with temp_root("phase0-measure-env-") as root:
+        cell = root / "cell.agentvfs-fc.linear"
+        cell.mkdir()
+        env = {
+            "AGENTVFS_RUNTIME_TOKEN": "FAKE_RUNTIME_TOKEN_VALUE",
+            "AGENTVFS_REMOTE_TOKEN": "FAKE_REMOTE_TOKEN_VALUE",
+            "AGENTVFS_SECRET_MODE": "FAKE_SECRET_VALUE",
+            "AGENTVFS_AUTH_MODE": "FAKE_AUTH_VALUE",
+            "AGENTVFS_PASSWORD_KNOB": "FAKE_PASSWORD_VALUE",
+            "AGENTVFS_FC_RESTORE": "uffd",
+            "AGENTVFS_FC_POOL": "2",
+            "AGENTVFS_UNRELATED_KNOB": "FAKE_UNRELATED_VALUE",
+            "AS_CUMULATIVE": "1",
+            "PATH": "/usr/bin",
+        }
+        evidence = measure.build_evidence(
+            cell, labels={"adapter": "agentvfs-fc"}, env=env,
+            repo_root=root / "no-git", errors=[])
+        prov_env = evidence["provenance"]["env"]
+        serialized = json.dumps(evidence)
+        for secret in ("FAKE_RUNTIME_TOKEN_VALUE",
+                       "FAKE_REMOTE_TOKEN_VALUE", "FAKE_SECRET_VALUE",
+                       "FAKE_AUTH_VALUE", "FAKE_PASSWORD_VALUE",
+                       "FAKE_UNRELATED_VALUE"):
+            assert secret not in serialized
+        for key in ("AGENTVFS_RUNTIME_TOKEN", "AGENTVFS_REMOTE_TOKEN",
+                    "AGENTVFS_SECRET_MODE", "AGENTVFS_AUTH_MODE",
+                    "AGENTVFS_PASSWORD_KNOB", "AGENTVFS_UNRELATED_KNOB",
+                    "PATH"):
+            assert key not in prov_env, key
+        assert prov_env["AGENTVFS_FC_RESTORE"] == "uffd"
+        assert prov_env["AGENTVFS_FC_POOL"] == "2"
+        assert prov_env["AS_CUMULATIVE"] == "1"
+        assert measure._is_sensitive_env_key("AGENTVFS_RUNTIME_TOKEN")
+        assert measure._is_sensitive_env_key("AGENTVFS_REMOTE_TOKEN")
+        assert measure._is_sensitive_env_key("X_PASSWORD_Y")
+        assert measure._is_sensitive_env_key("SOME_ACCESS_KEY")
+        assert measure._is_sensitive_env_key("AUTH_HEADER")
+        assert not measure._is_sensitive_env_key("AGENTVFS_FC_RESTORE")
+    print("PASS phase0_measure allowlisted env provenance and secret redaction")
+
+
+def test_phase0_measure_default_binary_fixture_hashes():
+    with temp_root("phase0-measure-defaults-") as root:
+        resolved = measure.resolve_adapter_default_inputs(
+            "agentvfs-fc", "phase0-test-missing-instance", {})
+        assert resolved["applicable"] is True
+        assert resolved["errors"] == []
+        expected_bins = {
+            "firecracker":
+                "/home/zzh/agentvfs-public/thirdparty/firecracker/"
+                "build/cargo_target/release/firecracker",
+            "nydusd": "/home/zzh/agentvfs-public/target/release/nydusd",
+            "memsnap": "/home/zzh/agentvfs-public/target/release/memsnap",
+            "store_dump":
+                "/home/zzh/agentvfs-public/target/release/store_dump",
+        }
+        assert resolved["binaries"] == expected_bins, resolved["binaries"]
+        assert resolved["fixtures"]["root"] == (
+            "/mnt/disk/agentstate/fc-fixture/phase0-test-missing-instance")
+
+        # No --binary/--fixture inputs: adapter defaults are resolved/hashed
+        cell = root / "cell.agentvfs-fc.linear"
+        cell.mkdir()
+        instance = "phase0-test-missing-instance"
+        (cell / "summary.json").write_text(json.dumps({
+            "instance": instance, "adapter": "agentvfs-fc",
+            "shape": "linear"}) + "\n")
+        evidence = measure.build_evidence(
+            cell, env={}, repo_root=root / "no-git", errors=[])
+        provenance = evidence["provenance"]
+        binaries = provenance["binaries"]
+        for role, expected_path in expected_bins.items():
+            assert role in binaries, role
+            entry = binaries[role]
+            assert entry["path"] == expected_path, entry
+            if Path(expected_path).is_file():
+                digest, size = measure._sha256_file(expected_path)
+                assert entry["exists"] is True, entry
+                assert entry["sha256"] == digest, entry
+                assert entry["size_bytes"] == size, entry
+            else:
+                assert entry["exists"] is False, entry
+                assert entry.get("error"), entry
+        fixture_entry = provenance["fixtures"]["root"]
+        assert fixture_entry["path"] == (
+            f"/mnt/disk/agentstate/fc-fixture/{instance}"), fixture_entry
+        assert fixture_entry["exists"] is False, fixture_entry
+        assert fixture_entry.get("error") == "not found", fixture_entry
+        assert any(item["kind"] == "fixture" and item["name"] == "root"
+                   and item["error"] == "not found"
+                   for item in provenance["missing_inputs"])
+        assert provenance["default_inputs"]["applicable"] is True
+        assert provenance["default_inputs"]["source"].endswith(
+            "adapters_fc.py")
+        assert provenance["default_inputs"]["errors"] == []
+
+        # Fixture default via AGENTVFS_FC_FIXTURE is FIX/<instance> and hashed
+        fake_fix = root / "fake-fixture"
+        inst_dir = fake_fix / "inst-y"
+        (inst_dir / "sub").mkdir(parents=True)
+        (inst_dir / "boot.rafs").write_bytes(b"boot-bytes")
+        (inst_dir / "sub" / "blob").write_bytes(b"blob-bytes")
+        cell2 = root / "cell-y.agentvfs-fc.linear"
+        cell2.mkdir()
+        (cell2 / "summary.json").write_text(json.dumps({
+            "instance": "inst-y", "adapter": "agentvfs-fc",
+            "shape": "linear"}) + "\n")
+        evidence2 = measure.build_evidence(
+            cell2, env={"AGENTVFS_FC_FIXTURE": str(fake_fix)},
+            repo_root=root / "no-git", errors=[])
+        root_entry = evidence2["provenance"]["fixtures"]["root"]
+        assert root_entry["path"] == str(inst_dir), root_entry
+        assert root_entry["exists"] is True, root_entry
+        assert root_entry["file_count"] == 2, root_entry
+        assert root_entry["sha256"] == measure._hash_path(inst_dir)["sha256"]
+        assert not any(item["kind"] == "fixture"
+                       for item in evidence2["provenance"]["missing_inputs"])
+
+        # Missing env-overridden binary is explicit, not silently dropped
+        cell3 = root / "cell-z.agentvfs-fc.linear"
+        cell3.mkdir()
+        (cell3 / "summary.json").write_text(json.dumps({
+            "instance": "inst-y", "adapter": "agentvfs-fc",
+            "shape": "linear"}) + "\n")
+        missing_bin = root / "missing-firecracker"
+        evidence3 = measure.build_evidence(
+            cell3, env={"AGENTVFS_FC_FIXTURE": str(fake_fix),
+                        "AGENTVFS_FC_BIN": str(missing_bin)},
+            repo_root=root / "no-git", errors=[])
+        fc_entry = evidence3["provenance"]["binaries"]["firecracker"]
+        assert fc_entry["path"] == str(missing_bin), fc_entry
+        assert fc_entry["exists"] is False, fc_entry
+        assert fc_entry.get("error") == "not found", fc_entry
+        assert any(item["kind"] == "binary" and item["name"] == "firecracker"
+                   for item in evidence3["provenance"]["missing_inputs"])
+    print("PASS phase0_measure default adapter binary/fixture hashes + explicit missing")
+
+
+def test_phase0_measure_run_pss_isolation_and_failures():
+    with temp_root("phase0-measure-pss-") as root:
+        fake_harness = _write_fake_harness(root)
+        fake_monitor = _write_fake_monitor(root)
+        base_env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("AGENTVFS_", "AS_"))}
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        # --no-pss must not discover stale PSS files in cell or parent
+        out_dir = root / "out-no-pss"
+        instance = "oldpss"
+        cell = out_dir / f"{instance}.agentvfs-fc.linear"
+        cell.mkdir(parents=True)
+        marker = 777777777
+        legacy_row = {"elapsed_ms": 0, "groups": {
+            "total": {"count": 1, "pss_bytes": marker, "rss_bytes": marker}}}
+        legacy_summary = {"sample_count": 1, "peak": {
+            "elapsed_ms": 0, "groups": legacy_row["groups"]}}
+        for base, prefix in ((cell, ""), (out_dir, f"{cell.name}."),
+                             (out_dir, "")):
+            (base / f"{prefix}live-pss.jsonl").write_text(
+                json.dumps(legacy_row) + "\n")
+            (base / f"{prefix}live-pss.summary.json").write_text(
+                json.dumps(legacy_summary) + "\n")
+            (base / f"{prefix}pss.jsonl").write_text(
+                json.dumps(legacy_row) + "\n")
+            (base / f"{prefix}pss.summary.json").write_text(
+                json.dumps(legacy_summary) + "\n")
+        (out_dir / "live.jsonl").write_text(json.dumps(legacy_row) + "\n")
+        (out_dir / "live.summary.json").write_text(
+            json.dumps(legacy_summary) + "\n")
+        result = subprocess.run(
+            [sys.executable, str(Path(measure.__file__)),
+             "--adapter", "agentvfs-fc", "--instance", instance,
+             "--shape", "linear", "--out-dir", str(out_dir),
+             "--no-pss", "--harness", str(fake_harness),
+             "--repo-root", str(root), "--quiet"],
+            capture_output=True, text=True, env=base_env, timeout=60)
+        assert result.returncode == 0, result.stderr + result.stdout
+        evidence = json.loads(
+            (cell / "phase0-evidence.json").read_text())
+        assert evidence["driver"]["pss_enabled"] is False
+        assert evidence["driver"]["monitor_status"] == "disabled"
+        assert evidence["driver"]["monitor_returncode"] is None
+        assert evidence["driver"]["pss_freshness"] is None
+        assert evidence["driver"]["pss_run_dir"] is None
+        assert evidence["driver"]["errors"] == []
+        assert evidence["pss"]["available"] is False, evidence["pss"]
+        assert evidence["pss"]["peak"] is None
+        assert evidence["pss"]["role_peaks"] == {}
+        serialized = json.dumps(evidence)
+        assert str(marker) not in serialized
+        assert evidence["parse_errors"] == []
+
+        # Nonzero monitor exit is an explicit driver/evidence failure
+        env23 = dict(base_env)
+        env23["FAKE_MONITOR_MODE"] = "none"
+        env23["FAKE_MONITOR_EXIT"] = "23"
+        out23 = root / "out-23"
+        result = subprocess.run(
+            [sys.executable, str(Path(measure.__file__)),
+             "--adapter", "agentvfs-fc", "--instance", "failmon",
+             "--shape", "linear", "--out-dir", str(out23),
+             "--harness", str(fake_harness), "--monitor", str(fake_monitor),
+             "--repo-root", str(root), "--quiet"],
+            capture_output=True, text=True, env=env23, timeout=60)
+        assert result.returncode == 23, (result.returncode, result.stderr)
+        cell23 = out23 / "failmon.agentvfs-fc.linear"
+        evidence23 = json.loads(
+            (cell23 / "phase0-evidence.json").read_text())
+        driver23 = evidence23["driver"]
+        assert driver23["pss_enabled"] is True
+        assert driver23["monitor_returncode"] == 23, driver23
+        assert driver23["monitor_status"] == "failed", driver23
+        assert driver23["pss_freshness"]["fresh"] is False
+        assert driver23["pss_freshness"]["sample"]["exists"] is False
+        assert driver23["pss_freshness"]["summary"]["exists"] is False
+        assert any("returncode 23" in error
+                   for error in driver23["errors"]), driver23["errors"]
+        assert any("pss monitor" in error and "returncode 23" in error
+                   for error in evidence23["parse_errors"])
+        assert evidence23["pss"]["available"] is False
+        assert not (Path(driver23["pss_run_dir"]) / "stop").exists()
+
+        # Stale output (old mtimes, rc 0) is rejected explicitly
+        env_stale = dict(base_env)
+        env_stale["FAKE_MONITOR_MODE"] = "stale"
+        env_stale["FAKE_MONITOR_EXIT"] = "0"
+        out_stale = root / "out-stale"
+        result = subprocess.run(
+            [sys.executable, str(Path(measure.__file__)),
+             "--adapter", "agentvfs-fc", "--instance", "stalemon",
+             "--shape", "linear", "--out-dir", str(out_stale),
+             "--harness", str(fake_harness), "--monitor", str(fake_monitor),
+             "--repo-root", str(root), "--quiet"],
+            capture_output=True, text=True, env=env_stale, timeout=60)
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        cell_stale = out_stale / "stalemon.agentvfs-fc.linear"
+        evidence_stale = json.loads(
+            (cell_stale / "phase0-evidence.json").read_text())
+        driver_stale = evidence_stale["driver"]
+        assert driver_stale["monitor_returncode"] == 0
+        assert driver_stale["monitor_status"] == "stale", driver_stale
+        assert driver_stale["pss_freshness"]["fresh"] is False
+        assert driver_stale["pss_freshness"]["sample"]["exists"] is True
+        assert driver_stale["pss_freshness"]["sample"]["fresh"] is False
+        assert driver_stale["pss_freshness"]["summary"]["exists"] is True
+        assert driver_stale["pss_freshness"]["summary"]["fresh"] is False
+        assert any("stale" in error for error in driver_stale["errors"])
+        assert any("pss monitor" in error
+                   for error in evidence_stale["parse_errors"])
+        assert evidence_stale["pss"]["available"] is False
+
+        # Healthy fresh monitor succeeds and every run gets a unique output dir
+        env_ok = dict(base_env)
+        env_ok["FAKE_MONITOR_MODE"] = "ok"
+        env_ok["FAKE_MONITOR_EXIT"] = "0"
+        out_ok = root / "out-ok"
+        runs = []
+        for _ in range(2):
+            result = subprocess.run(
+                [sys.executable, str(Path(measure.__file__)),
+                 "--adapter", "agentvfs-fc", "--instance", "okmon",
+                 "--shape", "linear", "--out-dir", str(out_ok),
+                 "--harness", str(fake_harness),
+                 "--monitor", str(fake_monitor),
+                 "--repo-root", str(root), "--quiet"],
+                capture_output=True, text=True, env=env_ok, timeout=60)
+            assert result.returncode == 0, result.stderr + result.stdout
+            cell_ok = out_ok / "okmon.agentvfs-fc.linear"
+            evidence_ok = json.loads(
+                (cell_ok / "phase0-evidence.json").read_text())
+            driver_ok = evidence_ok["driver"]
+            assert driver_ok["monitor_status"] == "ok", driver_ok
+            assert driver_ok["monitor_returncode"] == 0
+            assert driver_ok["pss_freshness"]["fresh"] is True
+            assert driver_ok["errors"] == []
+            assert evidence_ok["parse_errors"] == []
+            assert evidence_ok["pss"]["available"] is True
+            assert Path(driver_ok["pss_sample_file"]).is_file()
+            assert Path(driver_ok["pss_summary_file"]).is_file()
+            assert Path(driver_ok["pss_monitor_log"]).is_file()
+            assert not (Path(driver_ok["pss_run_dir"]) / "stop").exists()
+            runs.append(driver_ok)
+        assert runs[0]["pss_run_dir"] != runs[1]["pss_run_dir"]
+        assert runs[0]["pss_sample_file"] != runs[1]["pss_sample_file"]
+        for driver_ok in runs:
+            assert driver_ok["pss_run_dir"].startswith(
+                str(out_ok / "pss")), driver_ok["pss_run_dir"]
+
+        # Harness failure return code is preserved and stop file cleaned up
+        failing_harness = root / "fail_harness.py"
+        failing_harness.write_text("raise SystemExit(7)\n")
+        out_h7 = root / "out-h7"
+        result = subprocess.run(
+            [sys.executable, str(Path(measure.__file__)),
+             "--adapter", "agentvfs-fc", "--instance", "hfail",
+             "--shape", "linear", "--out-dir", str(out_h7),
+             "--harness", str(failing_harness),
+             "--monitor", str(fake_monitor),
+             "--repo-root", str(root), "--quiet"],
+            capture_output=True, text=True, env=env_ok, timeout=60)
+        assert result.returncode == 7, (result.returncode, result.stderr)
+        cell_h7 = out_h7 / "hfail.agentvfs-fc.linear"
+        evidence_h7 = json.loads(
+            (cell_h7 / "phase0-evidence.json").read_text())
+        assert evidence_h7["driver"]["harness_returncode"] == 7
+        assert not (Path(evidence_h7["driver"]["pss_run_dir"])
+                    / "stop").exists()
+    print("PASS phase0_measure run PSS no-pss isolation, monitor rc/freshness and harness failure")
+
+
+def test_phase0_measure_default_out_dir():
+    assert measure.DEFAULT_OUT_DIR == Path(
+        "/mnt/disk/pando-sandbox-runtime-phase0")
+    with temp_root("phase0-measure-defout-") as root:
+        fake_harness = _write_fake_harness(root)
+        fake_monitor = _write_fake_monitor(root)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("AGENTVFS_", "AS_"))}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["FAKE_MONITOR_MODE"] = "ok"
+        env["FAKE_MONITOR_EXIT"] = "0"
+        instance = "evidence0-defout-{}-{}".format(
+            os.getpid(), time.time_ns() % 10_000_000)
+        cell = measure.DEFAULT_OUT_DIR / f"{instance}.agentvfs-fc.linear"
+        pss_parent = measure.DEFAULT_OUT_DIR / "pss"
+        driver = None
+        try:
+            result = subprocess.run(
+                [sys.executable, str(Path(measure.__file__)),
+                 "--adapter", "agentvfs-fc", "--instance", instance,
+                 "--shape", "linear", "--harness", str(fake_harness),
+                 "--monitor", str(fake_monitor),
+                 "--repo-root", str(root), "--quiet"],
+                capture_output=True, text=True, env=env, timeout=60)
+            assert result.returncode == 0, result.stderr + result.stdout
+            evidence_path = cell / "phase0-evidence.json"
+            assert evidence_path.is_file(), evidence_path
+            evidence = json.loads(evidence_path.read_text())
+            driver = evidence["driver"]
+            assert driver["out_dir"] == str(measure.DEFAULT_OUT_DIR)
+            assert driver["pss_run_dir"].startswith(str(pss_parent))
+            assert driver["pss_sample_file"].startswith(
+                str(measure.DEFAULT_OUT_DIR))
+            assert driver["pss_summary_file"].startswith(
+                str(measure.DEFAULT_OUT_DIR))
+            assert driver["pss_monitor_log"].startswith(
+                str(measure.DEFAULT_OUT_DIR))
+            assert driver["split_timing_log"] == str(
+                cell / "run" / "split-legs.log")
+            assert driver["monitor_status"] == "ok"
+            assert evidence["pss"]["available"] is True
+            assert Path(driver["pss_monitor_log"]).is_file()
+            assert not (Path(driver["pss_run_dir"]) / "stop").exists()
+            assert not str(cell).startswith(str(measure.REPO_ROOT))
+            assert "/benchmarks/agent-state/out" not in str(cell)
+        finally:
+            shutil.rmtree(cell, ignore_errors=True)
+            if driver is not None and driver.get("pss_run_dir"):
+                shutil.rmtree(driver["pss_run_dir"], ignore_errors=True)
+            if pss_parent.is_dir():
+                for path in pss_parent.glob(f"{cell.name}-*"):
+                    shutil.rmtree(path, ignore_errors=True)
+                try:
+                    pss_parent.rmdir()
+                except OSError:
+                    pass
+    print("PASS phase0_measure run mode defaults to /mnt/disk output root")
 
 
 def main():
@@ -1091,6 +1533,10 @@ def main():
     test_phase0_measure_env_fallback_kind_and_pss_fallback()
     test_phase0_measure_aggregate_end_to_end()
     test_phase0_measure_run_mode_driver()
+    test_phase0_measure_env_redaction_allowlist()
+    test_phase0_measure_default_binary_fixture_hashes()
+    test_phase0_measure_run_pss_isolation_and_failures()
+    test_phase0_measure_default_out_dir()
     print("ALL PHASE0 MEASURE TESTS PASS")
 
 

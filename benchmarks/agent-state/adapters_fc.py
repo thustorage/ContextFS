@@ -1415,6 +1415,38 @@ class FcAgentvfsAdapter:
     def prepare(self):
         t_prepare = time.perf_counter()
         p0_prepare = self._phase0_begin("prepare", "prepare", "prepare")
+        err = None
+        try:
+            self._prepare_stages()
+        except BaseException as exc:  # noqa: BLE001 — re-raised unchanged
+            err = exc
+            try:
+                self._phase0_event(
+                    "prepare", "prepare_error", "prepare",
+                    error=f"{type(exc).__name__}: {exc}")
+            except BaseException:  # noqa: BLE001 — never mask original
+                pass
+            raise
+        finally:
+            try:
+                self.prepare_s = time.perf_counter() - t_prepare
+                if err is None:
+                    self._phase0_end("prepare", "prepare", "prepare",
+                                     p0_prepare, prepare_s=self.prepare_s)
+                else:
+                    self._phase0_end(
+                        "prepare", "prepare", "prepare", p0_prepare,
+                        prepare_s=self.prepare_s, status="failed",
+                        error=f"{type(err).__name__}: {err}")
+                self._phase0_write_prepare()
+            except BaseException:  # noqa: BLE001 — never mask original
+                pass
+            try:
+                self._phase0_flush()
+            except BaseException:  # noqa: BLE001 — never mask original
+                pass
+
+    def _prepare_stages(self):
         p0 = self._phase0_begin("prepare", "fixture_check", "prepare")
         self.fixture = self._fixture_dir()
         boot = self.fixture / "boot.rafs"
@@ -1615,11 +1647,6 @@ class FcAgentvfsAdapter:
             p0 = self._phase0_begin("prepare", "baseline", "prepare")
             self._baseline_full()
             self._phase0_end("prepare", "baseline", "prepare", p0)
-        self.prepare_s = time.perf_counter() - t_prepare
-        self._phase0_end("prepare", "prepare", "prepare", p0_prepare,
-                         prepare_s=self.prepare_s)
-        self._phase0_write_prepare()
-        self._phase0_flush()
 
     def _baseline_full(self):
         """The one-time Full snapshot every Diff chain needs as its root,
@@ -4301,6 +4328,7 @@ class FcAgentvfsAdapter:
                         break
                     time.sleep(0.5)
                 done_at = time.perf_counter()
+                done_mono = time.monotonic()
                 store_bytes = int(sh_out(["du", "-sb", str(c["dir"] / "store")]).split()[0]) \
                     if (c["dir"] / "store").exists() else 0
                 pss = None
@@ -4338,7 +4366,7 @@ class FcAgentvfsAdapter:
                 if os.environ.get("AGENTVFS_FC_FORK_PSS") == "1":
                     rec["pss_bytes"] = pss
                 self._phase0_event(
-                    "fork", "child_done", label, ts=time.monotonic(),
+                    "fork", "child_done", label, ts=done_mono,
                     idx=c["idx"], done_us=rec["done_us"],
                     load_us=rec["load_us"], done=rec["done"],
                     wedged=rec["wedged"])

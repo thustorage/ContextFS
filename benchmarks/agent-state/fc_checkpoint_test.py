@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -606,6 +607,190 @@ def test_phase0_prepare_events_and_prepare_json(tmp):
         assert isinstance(events[-1]["duration_us"], int)
         assert all(e.get("duration_us", 0) >= 0 for e in events
                    if e["event"].endswith("_end"))
+
+
+def test_phase0_prepare_failure_flushes_events(tmp):
+    root = Path(tmp)
+    fixture = root / "fixture"
+    fixture.mkdir()
+    (fixture / "boot.rafs").write_bytes(b"x")
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_DAX="0", AGENTVFS_FC_POOL="0")
+
+    def make_adapter(cell):
+        run_dir = root / cell
+        (run_dir / "run").mkdir(parents=True)
+        a = FcAgentvfsAdapter({"instance": "i", "shape": "linear",
+                               "run_dir": run_dir, "think_cap": 0,
+                               "mirror": str(root), "driver": str(root)})
+        a.sandbox = root / f"{cell}-sandbox"
+        a.act = a.sandbox
+        a._fixture_dir = lambda: fixture
+        a._build_fixture = mock.Mock()
+        return a, run_dir
+
+    with _env(**env):
+        a, run_dir = make_adapter("cell")
+        with mock.patch.object(adapters_fc.os, "access", return_value=False):
+            try:
+                a.prepare()
+                raise AssertionError("UFFD permission failure must raise")
+            except RuntimeError as e:
+                assert "/dev/userfaultfd not accessible" in str(e), e
+        events = _read_jsonl(run_dir / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="prepare", labels={"prepare"})
+        assert [e["event"] for e in events] == [
+            "prepare_start", "fixture_check_start", "fixture_check_end",
+            "uffd_check_start", "prepare_error", "prepare_end",
+        ]
+        err = [e for e in events if e["event"] == "prepare_error"][0]
+        assert "RuntimeError" in err["error"]
+        assert "/dev/userfaultfd" in err["error"]
+        end = events[-1]
+        assert end["status"] == "failed"
+        assert "/dev/userfaultfd" in end["error"]
+        assert isinstance(a.prepare_s, float) and a.prepare_s >= 0
+        prep = json.loads((run_dir / "prepare.json").read_text())
+        assert prep["prepare_s"] == a.prepare_s
+        # a failing instrumentation flush must not mask the original error
+        b, run_b = make_adapter("cell2")
+        with mock.patch.object(adapters_fc.os, "access", return_value=False), \
+                mock.patch.object(FcAgentvfsAdapter, "_phase0_flush",
+                                  side_effect=RuntimeError("flush boom")):
+            try:
+                b.prepare()
+                raise AssertionError("UFFD permission failure must raise")
+            except RuntimeError as e:
+                assert "/dev/userfaultfd not accessible" in str(e), e
+                assert "flush boom" not in str(e)
+        assert run_b.exists()
+
+
+def test_phase0_watch_join_timeout_snapshot(tmp):
+    import harness
+    root = Path(tmp)
+    run_dir = root / "cell"
+    (run_dir / "run").mkdir(parents=True)
+
+    class _SlowPostAdapter:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.calls = []
+            self._phase0_queue_depth = 0
+
+        def verb_events(self, stop):
+            yield {"seq": 1, "verb": "checkpoint", "label": "c1"}
+
+        def at_verb(self, verb, req):
+            self.calls.append(("at", verb))
+            return {"verb": verb, "latency_us": 5, "status": "ok",
+                    "store_bytes_delta": 0, "rss_bytes_delta": 0}
+
+        def respond(self, req, ok, extra=None):
+            self.calls.append(("respond", req["seq"], ok))
+
+        def post_verb(self, req, m):
+            self.calls.append(("post-start", req["seq"]))
+            self.entered.set()
+            assert self.release.wait(timeout=5), "release not signaled"
+            self.calls.append(("post-end", req["seq"]))
+
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")
+    with _env(**env):
+        adapter = _SlowPostAdapter()
+        metrics = []
+        stop = threading.Event()
+        journal = harness._WatchJournal(run_dir / "phase0-watch.jsonl")
+        watcher = threading.Thread(
+            target=harness.watch_verbs,
+            args=(adapter, run_dir, metrics, stop, journal), daemon=True)
+        watcher.start()
+        assert adapter.entered.wait(timeout=2), "post_verb never started"
+        # main's join(5) times out while post_verb blocks the watcher
+        harness._stop_watch_verbs(watcher, stop, journal, join_timeout=0.1)
+        assert watcher.is_alive(), "post_verb should still block the watcher"
+        lines = [json.loads(ln) for ln in
+                 (run_dir / "phase0-watch.jsonl").read_text().splitlines()
+                 if ln]
+        _assert_event_shape(lines, phase="watch")
+        assert [e["event"] for e in lines] == [
+            "event_yield", "handler_start", "handler_end",
+            "respond_start", "respond_end", "post_verb_start"], lines
+        adapter.release.set()
+        watcher.join(timeout=2)
+        assert not watcher.is_alive()
+        lines2 = [json.loads(ln) for ln in
+                  (run_dir / "phase0-watch.jsonl").read_text().splitlines()
+                  if ln]
+        _assert_event_shape(lines2, phase="watch")
+        assert [e["event"] for e in lines2] == [
+            "event_yield", "handler_start", "handler_end",
+            "respond_start", "respond_end", "post_verb_start",
+            "post_verb_end", "next_loop"], [e["event"] for e in lines2]
+        assert len(lines2) == 8
+        assert len({e["event"] for e in lines2}) == 8
+        assert len(metrics) == 1
+
+
+def test_phase0_fork_child_done_ts_excludes_cleanup(tmp):
+    root = Path(tmp)
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_POOL="0")
+    with _env(**env):
+        a, _ = _mk_adapter(root)
+        a.fixture = root / "fixture"
+        a.sandbox = root / "sandbox"
+        a.sandbox.mkdir(parents=True)
+        a.act = a.sandbox
+        a.ckpt_snap["c1"] = root / "snap-c1.vmstate"
+        a.ckpt_manifest["c1"] = "b" * 64
+        a.ckpt_seq = {"c1": 2}
+        a.last_ckpt = "c1"
+        a._mem_depth_promote = mock.Mock(return_value=1)
+        a._start_serve_family = mock.Mock(return_value=_FakeProc())
+        a._start_nydusd = mock.Mock(return_value=_FakeProc())
+
+        def fake_start_fc(dir, glog_path=None):
+            d = Path(dir)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "store").mkdir(exist_ok=True)
+            gp = Path(glog_path or (d / "guest.log"))
+            gp.parent.mkdir(parents=True, exist_ok=True)
+            gp.write_text("ASRUN_DONE\n")
+            fd = os.open(os.devnull, os.O_WRONLY)
+            return _FakeProc(), fd
+
+        a._start_fc = fake_start_fc
+        du_times = []
+
+        def slow_sh_out(cmd, **kw):
+            assert os.path.basename(cmd[0]) == "du", cmd
+            du_times.append(time.monotonic())
+            time.sleep(0.35)
+            du_times.append(time.monotonic())
+            return "0\t/store"
+
+        with mock.patch.object(
+                adapters_fc.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                mock.patch.object(adapters_fc, "sh_out",
+                                  side_effect=slow_sh_out):
+            m = a.at_verb("fork", {"label": "f1", "n": 1, "pc": 10,
+                                   "seq": 3})
+        assert m["status"] == "ok"
+        assert len(du_times) == 2
+        assert du_times[1] - du_times[0] >= 0.3
+        events = _read_jsonl(root / "cell" / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="fork", labels={"f1"})
+        cd = [e for e in events if e["event"] == "child_done"][0]
+        assert cd["ts"] <= du_times[0], (cd["ts"], du_times)
+        assert cd["ts"] < du_times[1] - 0.25, (cd["ts"], du_times)
+        fork_start = events[0]
+        assert fork_start["event"] == "fork_start"
+        diff = (cd["ts"] - fork_start["ts"]) - cd["done_us"] / 1e6
+        assert abs(diff) < 0.05, (diff, cd["done_us"])
+        assert cd["done_us"] == m["children"][0]["done_us"]
 
 
 def test_phase0_baseline_events_and_stderr(tmp):

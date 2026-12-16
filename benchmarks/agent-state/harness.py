@@ -553,7 +553,54 @@ def _watch_queue_depth(adapter, run_dir, serial_channel):
         return None
 
 
-def watch_verbs(adapter, run_dir, metrics, stop):
+class _WatchJournal:
+    """Thread-safe buffered JSONL journal for phase0-watch.jsonl.
+
+    Emitters append in memory only; flush() snapshots and appends pending
+    records under one lock so the main thread (join timeout) and the
+    watcher's final flush never duplicate or reorder lines."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._pending = []
+
+    def reset(self):
+        with self._lock:
+            self._pending = []
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text("")
+            except OSError:
+                pass
+
+    def append(self, rec):
+        with self._lock:
+            self._pending.append(rec)
+
+    def flush(self):
+        with self._lock:
+            if not self._pending:
+                return
+            lines = "".join(json.dumps(r, separators=(",", ":")) + "\n"
+                            for r in self._pending)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a") as fh:
+                    fh.write(lines)
+            except OSError:
+                return
+            self._pending = []
+
+
+def _stop_watch_verbs(watcher, stop, journal, join_timeout=5):
+    stop.set()
+    watcher.join(timeout=join_timeout)
+    if journal is not None:
+        journal.flush()
+
+
+def watch_verbs(adapter, run_dir, metrics, stop, journal=None):
     """Service verbs until stopped. Handler errors become failed metric
     rows and ALWAYS respond — a dead watcher must never strand the driver."""
     events = (adapter.verb_events(stop) if hasattr(adapter, "verb_events")
@@ -563,8 +610,10 @@ def watch_verbs(adapter, run_dir, metrics, stop):
     p0 = phase0_enabled()
     serial_channel = hasattr(adapter, "verb_events")
     channel = "adapter" if serial_channel else "file"
-    watch_path = Path(run_dir) / "phase0-watch.jsonl"
-    watch_buf = []
+    if p0 and journal is None:
+        journal = _WatchJournal(Path(run_dir) / "phase0-watch.jsonl")
+    if p0:
+        journal.reset()
 
     def emit(event, label, req, ts, **fields):
         rec = {"ts": time.monotonic() if ts is None else ts,
@@ -573,14 +622,8 @@ def watch_verbs(adapter, run_dir, metrics, stop):
             rec["verb"] = req.get("verb")
             rec["seq"] = req.get("seq")
         rec.update(fields)
-        watch_buf.append(rec)
+        journal.append(rec)
 
-    if p0:
-        try:
-            watch_path.parent.mkdir(parents=True, exist_ok=True)
-            watch_path.write_text("")
-        except OSError:
-            pass
     prev_loop = None
     try:
         for req in events:
@@ -635,7 +678,6 @@ def watch_verbs(adapter, run_dir, metrics, stop):
             time.sleep(0.05)
             if p0:
                 nl_ts = time.monotonic()
-                prev_loop = nl_ts
                 emit("next_loop", label, req, nl_ts,
                      body_us=_watch_us(y_ts, sleep0_ts),
                      sleep_us=_watch_us(sleep0_ts, nl_ts),
@@ -643,16 +685,11 @@ def watch_verbs(adapter, run_dir, metrics, stop):
                      queue_depth=_watch_queue_depth(adapter, run_dir,
                                                     serial_channel),
                      channel=channel)
+                journal.flush()
+                prev_loop = time.monotonic()
     finally:
         if p0:
-            try:
-                watch_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(watch_path, "a") as fh:
-                    for rec in watch_buf:
-                        fh.write(json.dumps(rec, separators=(",", ":"))
-                                 + "\n")
-            except OSError:
-                pass
+            journal.flush()
 
 
 def main():
@@ -701,14 +738,17 @@ def main():
         adapter.prepare()
         adapter.start_driver()
         stop = threading.Event()
-        watcher = threading.Thread(target=watch_verbs, args=(adapter, run_dir, metrics, stop), daemon=True)
+        journal = (_WatchJournal(Path(run_dir) / "phase0-watch.jsonl")
+                   if phase0_enabled() else None)
+        watcher = threading.Thread(
+            target=watch_verbs,
+            args=(adapter, run_dir, metrics, stop, journal), daemon=True)
         watcher.start()
         try:
             adapter.wait_done()
         except RuntimeError as e:
             cell_error = str(e)
-        stop.set()
-        watcher.join(timeout=5)
+        _stop_watch_verbs(watcher, stop, journal)
     finally:
         adapter.teardown()
     if cumulative_enabled():

@@ -71,10 +71,17 @@ set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-/tmp/gate31-mixed-sandbox}
 P0=${P0:-/tmp/p0}
-NYDUSD=$ROOT/target/debug/nydusd
-REPO_BIN=$ROOT/target/debug/agentvfs-repo
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
+NYDUSD=$TARGET_ROOT/debug/nydusd
+REPO_BIN=$TARGET_ROOT/debug/agentvfs-repo
 FC_DIR=$ROOT/thirdparty/firecracker
-FC=$FC_DIR/build/cargo_target/debug/firecracker
+if [[ -n ${FC_BIN:-} ]]; then
+  FC=$FC_BIN
+elif [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  FC=$TARGET_ROOT/debug/firecracker
+else
+  FC=$FC_DIR/build/cargo_target/debug/firecracker
+fi
 
 log() { printf '\n=== %s\n' "$*" >&2; }
 
@@ -195,6 +202,10 @@ if [[ ! -x $REPO_BIN ]] || [[ -n $(find "$ROOT/src/agentvfs" \
   REPO_REBUILT=yes
 fi
 if [[ ! -x $FC ]]; then
+  if [[ -n ${FC_BIN:-} ]]; then
+    bad build_current "(FC_BIN is not executable: $FC)"
+    die_run "missing firecracker binary"
+  fi
   if [[ ! -e $FC_DIR/build/seccomp-shim/libseccomp.so ]]; then
     mkdir -p "$FC_DIR/build/seccomp-shim"
     ln -sf /lib/x86_64-linux-gnu/libseccomp.so.2 "$FC_DIR/build/seccomp-shim/libseccomp.so"

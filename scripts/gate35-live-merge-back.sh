@@ -13,9 +13,17 @@ BUILD_PROFILE=${BUILD_PROFILE:-debug}
 case "$BUILD_PROFILE" in debug|release) ;; *) echo "BUILD_PROFILE must be debug or release" >&2; exit 2;; esac
 CARGO_PROFILE_ARGS=()
 if [[ $BUILD_PROFILE == release ]]; then CARGO_PROFILE_ARGS=(--release); fi
-NYDUSD=$ROOT/target/$BUILD_PROFILE/nydusd
-REPO_BIN=$ROOT/target/$BUILD_PROFILE/agentvfs-repo
-FC=$ROOT/thirdparty/firecracker/build/cargo_target/$BUILD_PROFILE/firecracker
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
+NYDUSD=$TARGET_ROOT/$BUILD_PROFILE/nydusd
+REPO_BIN=$TARGET_ROOT/$BUILD_PROFILE/agentvfs-repo
+FC_DIR=$ROOT/thirdparty/firecracker
+if [[ -n ${FC_BIN:-} ]]; then
+  FC=$FC_BIN
+elif [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  FC=$TARGET_ROOT/$BUILD_PROFILE/firecracker
+else
+  FC=$FC_DIR/build/cargo_target/$BUILD_PROFILE/firecracker
+fi
 
 log() { printf '\n=== %s\n' "$*" >&2; }
 pass=0; fail=0; seen=""
@@ -109,7 +117,11 @@ if [[ ! -x $REPO_BIN ]] || [[ -n $(find "$ROOT/src/agentvfs" \
     || { bad build_current "(agentvfs-repo build failed: $OUT/build-repo.log)"; die_run "repo build"; }
 fi
 if [[ ! -x $FC ]]; then
-  (cd "$ROOT/thirdparty/firecracker" && cargo build "${CARGO_PROFILE_ARGS[@]}") >"$OUT/build-fc.log" 2>&1 \
+  if [[ -n ${FC_BIN:-} ]]; then
+    bad build_current "(FC_BIN is not executable: $FC)"
+    die_run "missing firecracker binary"
+  fi
+  (cd "$FC_DIR" && cargo build "${CARGO_PROFILE_ARGS[@]}") >"$OUT/build-fc.log" 2>&1 \
     || { bad build_current "(firecracker build failed: $OUT/build-fc.log)"; die_run "firecracker build"; }
 fi
 [[ -x $NYDUSD && -x $REPO_BIN && -x $FC ]] || { bad build_current; die_run "missing binaries"; }

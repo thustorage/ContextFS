@@ -13,7 +13,13 @@ TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
 REPO_BIN=$TARGET_ROOT/$BUILD_PROFILE/agentvfs-repo
 NYDUSD=$TARGET_ROOT/$BUILD_PROFILE/nydusd
 FC_DIR=$ROOT/thirdparty/firecracker
-FC=$FC_DIR/build/cargo_target/$BUILD_PROFILE/firecracker
+if [[ -n ${FC_BIN:-} ]]; then
+  FC=$FC_BIN
+elif [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  FC=$TARGET_ROOT/$BUILD_PROFILE/firecracker
+else
+  FC=$FC_DIR/build/cargo_target/$BUILD_PROFILE/firecracker
+fi
 mkdir -p "$OUT"
 LOG=$OUT/gate38.log
 : >"$LOG"
@@ -44,6 +50,10 @@ cargo build -p nydusd --locked "${CARGO_PROFILE_ARGS[@]}" >"$OUT/build-nydusd.lo
   exit 1
 }
 if [[ ! -x $FC ]]; then
+  if [[ -n ${FC_BIN:-} ]]; then
+    say "GATE38_FAIL build_firecracker (FC_BIN not executable: $FC)"
+    exit 1
+  fi
   if [[ ! -e $FC_DIR/build/seccomp-shim/libseccomp.so ]]; then
     mkdir -p "$FC_DIR/build/seccomp-shim"
     ln -sf /lib/x86_64-linux-gnu/libseccomp.so.2 "$FC_DIR/build/seccomp-shim/libseccomp.so"

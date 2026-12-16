@@ -1,0 +1,9 @@
+7f0000000000-7f0000001000 rw-p 00000000 00:00 0
+Size:                  4 kB
+Swap:            4194304 kB
+500000000000-5000c0000000 rw-s 00000000 00:05 55885        /memfd:guest_mem (deleted)
+Size:             3145728 kB
+Swap:              430080 kB
+600000000000-600040000000 rw-s c0000000 00:05 55885        /memfd:guest_mem (deleted)
+Size:             1048576 kB
+Swap:              430080 kB

@@ -1,0 +1,88 @@
+{
+  "valid": [
+    {
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "proof": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      }
+    },
+    {
+      "line": "swap-clean-proof/v1 source=guest_smaps pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=2",
+      "proof": {
+        "source": "guest_smaps",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": 2
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "wrong_grammar_version",
+      "line": "swap-clean-proof/v2 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "malformed_grammar"
+    },
+    {
+      "name": "missing_vmas",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0",
+      "failure_kind": "malformed_grammar"
+    },
+    {
+      "name": "reordered_fields",
+      "line": "swap-clean-proof/v1 pid=4242 source=global_meminfo start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "malformed_grammar"
+    },
+    {
+      "name": "double_space",
+      "line": "swap-clean-proof/v1  source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "malformed_grammar"
+    },
+    {
+      "name": "extra_token",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none extra=1",
+      "failure_kind": "malformed_grammar"
+    },
+    {
+      "name": "unknown_source",
+      "line": "swap-clean-proof/v1 source=file pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "malformed_grammar"
+    },
+    {
+      "name": "swap_in_use",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=1 vmas=none",
+      "failure_kind": "not_clean"
+    },
+    {
+      "name": "guest_without_vmas",
+      "line": "swap-clean-proof/v1 source=guest_smaps pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "invalid_proof"
+    },
+    {
+      "name": "global_with_vmas",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=2",
+      "failure_kind": "invalid_proof"
+    },
+    {
+      "name": "zero_pid",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=0 start_time_ticks=9001 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "invalid_identity"
+    },
+    {
+      "name": "zero_start_time",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=0 pause_seq=7 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "invalid_identity"
+    },
+    {
+      "name": "zero_pause_seq",
+      "line": "swap-clean-proof/v1 source=global_meminfo pid=4242 start_time_ticks=9001 pause_seq=0 observed_at_ns=1100 used_kib=0 vmas=none",
+      "failure_kind": "invalid_proof"
+    }
+  ]
+}

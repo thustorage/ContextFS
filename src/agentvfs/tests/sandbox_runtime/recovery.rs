@@ -1,0 +1,225 @@
+use agentvfs::sandbox_runtime::{
+    reconcile_recovery, CapturedArtifactRef, CasTruth, CheckpointReceipt, CheckpointTimings,
+    CheckpointWatermark, FetchState, OperationId, PendingCapture, PendingLossReason,
+    PendingRecoveryOutcome, PendingState, PublishedCheckpoint, RuntimeCacheState, SandboxHandle,
+    SandboxId, TruthAuthority,
+};
+
+use crate::common::hash;
+
+fn handle() -> SandboxHandle {
+    SandboxHandle {
+        sandbox_id: SandboxId::new("sb-1").unwrap(),
+        generation: 1,
+    }
+}
+
+fn published(commit: u8, manifest: u8) -> PublishedCheckpoint {
+    PublishedCheckpoint {
+        commit: hash(commit),
+        tree: hash(commit + 10),
+        manifest: Some(hash(manifest)),
+        manifest_depth: Some(1),
+        runtime_snapshot_ref: Some(hash(manifest)),
+        runtime_compat: None,
+    }
+}
+
+fn artifact(operation_id: &str, manifest: u8) -> CapturedArtifactRef {
+    CapturedArtifactRef {
+        operation_id: OperationId::new(operation_id).unwrap(),
+        manifest: hash(manifest),
+        manifest_depth: 1,
+    }
+}
+
+fn pending(state: PendingState, captured: Option<CapturedArtifactRef>) -> PendingCapture {
+    PendingCapture {
+        operation_id: OperationId::new("op-7").unwrap(),
+        state,
+        dirty_fetch: FetchState::Issued,
+        captured,
+        dirty_parent: Some(hash(2)),
+    }
+}
+
+fn cache(pending: Option<PendingCapture>) -> RuntimeCacheState {
+    RuntimeCacheState {
+        sandbox: handle(),
+        cached_head: None,
+        cached_checkpoints: Vec::new(),
+        cached_receipt: None,
+        pending,
+    }
+}
+
+#[test]
+fn cas_truth_wins_over_stale_cache() {
+    let cp1 = published(1, 2);
+    let orphan = published(9, 9);
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![cp1.clone()],
+        durable_manifests: vec![hash(2)],
+    };
+    let mut cache = cache(None);
+    cache.cached_head = Some(hash(9));
+    cache.cached_checkpoints = vec![cp1.clone(), orphan.clone()];
+
+    let report = reconcile_recovery(&cas, &cache);
+    assert_eq!(report.head, Some(hash(1)));
+    assert_eq!(report.checkpoints, vec![cp1]);
+    assert_eq!(report.orphaned_commits, vec![hash(9)]);
+    assert!(report.cache_rebuilt);
+    assert_eq!(report.cache_head_was, Some(hash(9)));
+    assert_eq!(report.pending, PendingRecoveryOutcome::None);
+    assert_eq!(report.committed_truth, TruthAuthority::Cas);
+    assert!(!report.lineage_advanced);
+    assert!(!report.fabricated_publication);
+}
+
+#[test]
+fn orphaned_cached_receipt_never_fabricates_publication() {
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: None,
+        published: Vec::new(),
+        durable_manifests: Vec::new(),
+    };
+    let mut cache = cache(None);
+    cache.cached_head = Some(hash(9));
+    cache.cached_receipt = Some(CheckpointReceipt {
+        op_id: OperationId::new("op-9").unwrap(),
+        sandbox: handle(),
+        state: agentvfs::sandbox_runtime::SandboxState::CapturedLanded,
+        commit: Some(hash(9)),
+        tree_root: hash(19),
+        manifest: Some(hash(3)),
+        manifest_depth: Some(0),
+        runtime_snapshot_ref: Some(hash(3)),
+        runtime_compat: None,
+        watermark: CheckpointWatermark::Published,
+        timings: CheckpointTimings::default(),
+        lineage_advanced: true,
+    });
+
+    let report = reconcile_recovery(&cas, &cache);
+    assert_eq!(report.head, None);
+    assert!(report.checkpoints.is_empty());
+    assert_eq!(report.orphaned_commits, vec![hash(9)]);
+    assert!(report.cache_rebuilt);
+    assert!(!report.lineage_advanced);
+    assert!(!report.fabricated_publication);
+}
+
+#[test]
+fn pending_capture_already_committed_in_cas_is_committed_truth() {
+    let cp = published(1, 3);
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![cp],
+        durable_manifests: vec![hash(3)],
+    };
+    let mut cache = cache(Some(pending(
+        PendingState::Captured,
+        Some(artifact("op-7", 3)),
+    )));
+    cache.cached_head = Some(hash(9));
+
+    let report = reconcile_recovery(&cas, &cache);
+    assert_eq!(
+        report.pending,
+        PendingRecoveryOutcome::Committed {
+            commit: hash(1),
+            manifest: hash(3),
+        }
+    );
+    assert_eq!(report.head, Some(hash(1)));
+    assert!(report.cache_rebuilt);
+    assert!(!report.lineage_advanced);
+    assert!(!report.fabricated_publication);
+}
+
+#[test]
+fn pending_retryable_preserves_same_operation_and_manifest() {
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![published(1, 2)],
+        durable_manifests: vec![hash(2)],
+    };
+    let cache = cache(Some(pending(
+        PendingState::Uncertain,
+        Some(artifact("op-7", 3)),
+    )));
+    let report = reconcile_recovery(&cas, &cache);
+    assert_eq!(
+        report.pending,
+        PendingRecoveryOutcome::Retryable {
+            operation_id: OperationId::new("op-7").unwrap(),
+            artifact: artifact("op-7", 3),
+        }
+    );
+    assert!(!report.lineage_advanced);
+    assert!(!report.fabricated_publication);
+    assert_eq!(report.committed_truth, TruthAuthority::Cas);
+}
+
+#[test]
+fn pending_invalidated_lost_or_mismatched_requires_stop_restore_new_root() {
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![published(1, 2)],
+        durable_manifests: vec![hash(2)],
+    };
+    let cases = [
+        (
+            pending(PendingState::Invalidated, Some(artifact("op-7", 3))),
+            PendingLossReason::Invalidated,
+        ),
+        (
+            pending(PendingState::Lost, Some(artifact("op-7", 3))),
+            PendingLossReason::Lost,
+        ),
+        (
+            pending(PendingState::Captured, None),
+            PendingLossReason::MissingArtifact,
+        ),
+        (
+            pending(PendingState::Captured, Some(artifact("op-other", 3))),
+            PendingLossReason::OperationMismatch,
+        ),
+    ];
+    for (pending, reason) in cases {
+        let report = reconcile_recovery(&cas, &cache(Some(pending)));
+        assert_eq!(
+            report.pending,
+            PendingRecoveryOutcome::StopRestoreOrNewSafeRoot { reason }
+        );
+        assert_eq!(report.committed_truth, TruthAuthority::Cas);
+        assert!(!report.lineage_advanced);
+        assert!(!report.fabricated_publication);
+    }
+}
+
+#[test]
+fn no_pending_and_matching_cache_does_not_require_rebuild() {
+    let cp = published(1, 2);
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![cp.clone()],
+        durable_manifests: vec![hash(2)],
+    };
+    let mut cache = cache(None);
+    cache.cached_head = Some(hash(1));
+    cache.cached_checkpoints = vec![cp.clone()];
+    let report = reconcile_recovery(&cas, &cache);
+    assert!(!report.cache_rebuilt);
+    assert_eq!(report.head, Some(hash(1)));
+    assert_eq!(report.checkpoints, vec![cp]);
+    assert_eq!(report.pending, PendingRecoveryOutcome::None);
+}

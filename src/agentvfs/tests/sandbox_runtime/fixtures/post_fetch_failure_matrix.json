@@ -1,0 +1,704 @@
+{
+  "cases": [
+    {
+      "scenario": {
+        "name": "pre_fetch_quiesce_failure_running",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "quiesce",
+        "dirty_fetch": "not_issued",
+        "vm_paused": false,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "pre_fetch_resumable",
+        "dirty_update_consumed": false,
+        "resume_fence": "not_needed",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": true,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "pre_fetch_prepare_failure_paused_parented",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "prepare_filesystem",
+        "dirty_fetch": "not_issued",
+        "vm_paused": true,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "pre_fetch_resumable",
+        "dirty_update_consumed": false,
+        "resume_fence": "best_effort",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": true,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "root_pre_proof_missing_paused",
+        "capture": "live_deferred",
+        "is_root": true,
+        "stage": "root_pre_proof",
+        "dirty_fetch": "not_issued",
+        "vm_paused": true,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": null
+      },
+      "expect": {
+        "class": "root_guard_rejected",
+        "dirty_update_consumed": false,
+        "resume_fence": "best_effort",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": false,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": true,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "root_post_proof_swap_in_use_before_fetch",
+        "capture": "live_deferred",
+        "is_root": true,
+        "stage": "root_post_proof",
+        "dirty_fetch": "not_issued",
+        "vm_paused": true,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": null
+      },
+      "expect": {
+        "class": "root_guard_rejected",
+        "dirty_update_consumed": false,
+        "resume_fence": "best_effort",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": false,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": true,
+        "root_manifest_emitted": false,
+        "capture_discarded": true,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "root_post_proof_rejected_discards_captured_artifact",
+        "capture": "live_deferred",
+        "is_root": true,
+        "stage": "root_post_proof",
+        "dirty_fetch": "not_issued",
+        "vm_paused": true,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 0
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": null
+      },
+      "expect": {
+        "class": "root_guard_rejected",
+        "dirty_update_consumed": false,
+        "resume_fence": "best_effort",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": false,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": true,
+        "root_manifest_emitted": false,
+        "capture_discarded": true,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "root_dirty_fetch_fails_paused_with_capture",
+        "capture": "live_deferred",
+        "is_root": true,
+        "stage": "dirty_fetch",
+        "dirty_fetch": "issued",
+        "vm_paused": true,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 0
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": null
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "retain_same_capture_blocked",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": true,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": true,
+        "stop_restore_last_published_allowed": false,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "parented_dirty_fetch_fails_paused_no_capture",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "dirty_fetch",
+        "dirty_fetch": "issued",
+        "vm_paused": true,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "stop_restore_required",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": true,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "parented_capture_fails_post_fetch_running",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "capture",
+        "dirty_fetch": "issued",
+        "vm_paused": false,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "stop_restore_required",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": true,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "parented_land_fails_post_fetch_running_capture_retained",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "land",
+        "dirty_fetch": "issued",
+        "vm_paused": false,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "not_needed",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": true,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": true,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "parented_publish_fails_post_fetch_running_capture_retained",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "publish",
+        "dirty_fetch": "issued",
+        "vm_paused": false,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "not_needed",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": true,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": true,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "parented_capture_lost_post_fetch_paused",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "capture",
+        "dirty_fetch": "issued",
+        "vm_paused": true,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": true,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "stop_restore_required",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": true,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": true,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "parented_capture_invalidated_post_fetch_running",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "land",
+        "dirty_fetch": "issued",
+        "vm_paused": false,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": true,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "stop_restore_required",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": true,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": true,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "post_fetch_artifact_operation_mismatch",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "land",
+        "dirty_fetch": "issued",
+        "vm_paused": false,
+        "captured_artifact": {
+          "operation_id": "op-other",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": false,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_pending",
+        "dirty_update_consumed": true,
+        "resume_fence": "stop_restore_required",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": true,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "crash_uncertain_fetch_artifact_retained_paused",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "crash_uncertain",
+        "dirty_fetch": "uncertain",
+        "vm_paused": true,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_uncertain",
+        "dirty_update_consumed": true,
+        "resume_fence": "retain_same_capture_blocked",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": true,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": true,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "crash_uncertain_fetch_artifact_retained_running",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "crash_uncertain",
+        "dirty_fetch": "uncertain",
+        "vm_paused": false,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "post_fetch_uncertain",
+        "dirty_update_consumed": true,
+        "resume_fence": "not_needed",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": true,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": true,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "crash_uncertain_fetch_artifact_lost_paused",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "crash_uncertain",
+        "dirty_fetch": "uncertain",
+        "vm_paused": true,
+        "captured_artifact": {
+          "operation_id": "op-7",
+          "manifest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "manifest_depth": 1
+        },
+        "capture_invalidated": false,
+        "capture_lost": true,
+        "artifact_matches_operation": true,
+        "last_published": null
+      },
+      "expect": {
+        "class": "post_fetch_uncertain",
+        "dirty_update_consumed": true,
+        "resume_fence": "stop_restore_required",
+        "resume_same_generation_allowed": false,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": true,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": false,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": true,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": true,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "crash_with_not_issued_fetch_paused",
+        "capture": "live_deferred",
+        "is_root": false,
+        "stage": "crash_uncertain",
+        "dirty_fetch": "not_issued",
+        "vm_paused": true,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": {
+          "commit": "1111111111111111111111111111111111111111111111111111111111111111",
+          "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "generation": 1
+        }
+      },
+      "expect": {
+        "class": "pre_fetch_resumable",
+        "dirty_update_consumed": false,
+        "resume_fence": "best_effort",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": true,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": false,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": true,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    },
+    {
+      "scenario": {
+        "name": "root_capture_failure_before_post_proof_paused",
+        "capture": "live_deferred",
+        "is_root": true,
+        "stage": "capture",
+        "dirty_fetch": "not_issued",
+        "vm_paused": true,
+        "captured_artifact": null,
+        "capture_invalidated": false,
+        "capture_lost": false,
+        "artifact_matches_operation": true,
+        "last_published": null
+      },
+      "expect": {
+        "class": "pre_fetch_resumable",
+        "dirty_update_consumed": false,
+        "resume_fence": "best_effort",
+        "resume_same_generation_allowed": true,
+        "same_capture_retained": false,
+        "subsequent_boundaries_blocked": false,
+        "same_artifact_retry_allowed": false,
+        "stop_restore_last_published_allowed": false,
+        "stop_new_safe_root_allowed": true,
+        "stop_or_restore_required": false,
+        "root_retry_required": true,
+        "root_manifest_emitted": false,
+        "capture_discarded": false,
+        "invalidate_and_continue_allowed": false,
+        "next_parented_diff_from_old_parent_allowed": false,
+        "lineage_advanced": false,
+        "committed_truth": "cas"
+      }
+    }
+  ]
+}

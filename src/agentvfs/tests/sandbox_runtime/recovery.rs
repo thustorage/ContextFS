@@ -1,8 +1,9 @@
+use agentvfs::commit::RuntimeCompat;
 use agentvfs::sandbox_runtime::{
     reconcile_recovery, CapturedArtifactRef, CasTruth, CheckpointReceipt, CheckpointTimings,
     CheckpointWatermark, FetchState, OperationId, PendingCapture, PendingLossReason,
     PendingRecoveryOutcome, PendingState, PublishedCheckpoint, RuntimeCacheState, SandboxHandle,
-    SandboxId, TruthAuthority,
+    SandboxId, SandboxState, TruthAuthority,
 };
 
 use crate::common::hash;
@@ -22,6 +23,40 @@ fn published(commit: u8, manifest: u8) -> PublishedCheckpoint {
         manifest_depth: Some(1),
         runtime_snapshot_ref: Some(hash(manifest)),
         runtime_compat: None,
+    }
+}
+
+fn published_full(commit: u8, manifest: u8) -> PublishedCheckpoint {
+    PublishedCheckpoint {
+        commit: hash(commit),
+        tree: hash(commit + 10),
+        manifest: Some(hash(manifest)),
+        manifest_depth: Some(1),
+        runtime_snapshot_ref: Some(hash(manifest)),
+        runtime_compat: Some(RuntimeCompat::new(
+            "firecracker",
+            "1.14.0",
+            1 << 30,
+            2,
+            "machine-config",
+        )),
+    }
+}
+
+fn committed_receipt(published: &PublishedCheckpoint) -> CheckpointReceipt {
+    CheckpointReceipt {
+        op_id: OperationId::new("op-1").unwrap(),
+        sandbox: handle(),
+        state: SandboxState::CapturedLanded,
+        commit: Some(published.commit),
+        tree_root: published.tree,
+        manifest: published.manifest,
+        manifest_depth: published.manifest_depth,
+        runtime_snapshot_ref: published.runtime_snapshot_ref,
+        runtime_compat: published.runtime_compat.clone(),
+        watermark: CheckpointWatermark::Published,
+        timings: CheckpointTimings::default(),
+        lineage_advanced: true,
     }
 }
 
@@ -92,7 +127,7 @@ fn orphaned_cached_receipt_never_fabricates_publication() {
     cache.cached_receipt = Some(CheckpointReceipt {
         op_id: OperationId::new("op-9").unwrap(),
         sandbox: handle(),
-        state: agentvfs::sandbox_runtime::SandboxState::CapturedLanded,
+        state: SandboxState::CapturedLanded,
         commit: Some(hash(9)),
         tree_root: hash(19),
         manifest: Some(hash(3)),
@@ -222,4 +257,111 @@ fn no_pending_and_matching_cache_does_not_require_rebuild() {
     assert_eq!(report.head, Some(hash(1)));
     assert_eq!(report.checkpoints, vec![cp]);
     assert_eq!(report.pending, PendingRecoveryOutcome::None);
+}
+
+#[test]
+fn same_commit_different_manifest_rebuilds_cache_and_cas_wins() {
+    let cas_record = published_full(1, 2);
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![cas_record.clone()],
+        durable_manifests: vec![hash(2)],
+    };
+    let mut cached_record = cas_record.clone();
+    cached_record.manifest = Some(hash(8));
+    cached_record.runtime_snapshot_ref = Some(hash(8));
+    let mut cache = cache(None);
+    cache.cached_head = Some(hash(1));
+    cache.cached_checkpoints = vec![cached_record];
+
+    let report = reconcile_recovery(&cas, &cache);
+    assert_eq!(report.head, Some(hash(1)));
+    assert_eq!(report.checkpoints, vec![cas_record]);
+    assert!(
+        report.cache_rebuilt,
+        "same commit with different manifest must rebuild"
+    );
+    assert!(report.orphaned_commits.is_empty());
+    assert_eq!(report.pending, PendingRecoveryOutcome::None);
+    assert_eq!(report.committed_truth, TruthAuthority::Cas);
+    assert!(!report.lineage_advanced);
+    assert!(!report.fabricated_publication);
+}
+
+#[test]
+fn same_commit_different_published_fields_rebuild_cache() {
+    let cas_record = published_full(1, 2);
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![cas_record.clone()],
+        durable_manifests: vec![hash(2)],
+    };
+    type Mutation = fn(&mut PublishedCheckpoint);
+    let mutations: [(&str, Mutation); 5] = [
+        ("tree", |record| record.tree = hash(99)),
+        ("manifest", |record| record.manifest = Some(hash(8))),
+        ("manifest_depth", |record| {
+            record.manifest_depth = Some(2);
+        }),
+        ("runtime_snapshot_ref", |record| {
+            record.runtime_snapshot_ref = Some(hash(8));
+        }),
+        ("runtime_compat", |record| {
+            record.runtime_compat = Some(RuntimeCompat::new(
+                "firecracker",
+                "9.9.9",
+                1 << 30,
+                2,
+                "other-machine",
+            ));
+        }),
+    ];
+    for (field, mutate) in mutations {
+        let mut cached_record = cas_record.clone();
+        mutate(&mut cached_record);
+        let mut cache = cache(None);
+        cache.cached_head = Some(hash(1));
+        cache.cached_checkpoints = vec![cached_record];
+        let report = reconcile_recovery(&cas, &cache);
+        assert!(
+            report.cache_rebuilt,
+            "same commit with different {field} must rebuild"
+        );
+        assert_eq!(report.head, Some(hash(1)));
+        assert_eq!(
+            report.checkpoints,
+            vec![cas_record.clone()],
+            "CAS wins for {field}"
+        );
+    }
+}
+
+#[test]
+fn cached_receipt_metadata_mismatch_rebuilds_cache() {
+    let cas_record = published_full(1, 2);
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![cas_record.clone()],
+        durable_manifests: vec![hash(2)],
+    };
+    let mut cache = cache(None);
+    cache.cached_head = Some(hash(1));
+    cache.cached_checkpoints = vec![cas_record.clone()];
+    cache.cached_receipt = Some(committed_receipt(&cas_record));
+    assert!(!reconcile_recovery(&cas, &cache).cache_rebuilt);
+
+    let mut stale_manifest = cache.clone();
+    stale_manifest.cached_receipt.as_mut().unwrap().manifest = Some(hash(8));
+    assert!(reconcile_recovery(&cas, &stale_manifest).cache_rebuilt);
+
+    let mut stale_tree = cache.clone();
+    stale_tree.cached_receipt.as_mut().unwrap().tree_root = hash(99);
+    assert!(reconcile_recovery(&cas, &stale_tree).cache_rebuilt);
+
+    let mut stale_compat = cache;
+    stale_compat.cached_receipt.as_mut().unwrap().runtime_compat = None;
+    assert!(reconcile_recovery(&cas, &stale_compat).cache_rebuilt);
 }

@@ -1,16 +1,17 @@
 use agentvfs::commit::RuntimeCompat;
 use agentvfs::sandbox_runtime::{
-    plan_operation, CaptureMode, CapturedArtifactRef, CheckpointReceipt, CheckpointRef,
-    CheckpointTimings, CheckpointWatermark, ChildForkOutcome, ChildForkResult, CleanupPolicy,
-    FamilyServeIdentity, FetchState, ForkReceipt, LandReceipt, OperationBody, OperationContext,
-    OperationId, OperationKind, PendingCapture, PendingState, Receipt, RecoveryTimings,
-    RestoreReceipt, ResumeMode, ResumeToken, RollbackReceipt, RuntimeError, RuntimeRequest,
-    SandboxHandle, SandboxId, SandboxState, StateTransition, StoreConsistent, SwapProofFailure,
-    SwapProofSource, MAX_PARENT_CHAIN_DEPTH, RUNTIME_PROTOCOL_VERSION,
+    complete_publish, plan_operation, CaptureMode, CapturedArtifactRef, CheckpointReceipt,
+    CheckpointRef, CheckpointTimings, CheckpointWatermark, ChildForkOutcome, ChildForkResult,
+    CleanupContext, CleanupPolicy, FamilyServeIdentity, FetchState, ForkReceipt, LandReceipt,
+    OperationBody, OperationContext, OperationId, OperationKind, OperationPlan, PendingCapture,
+    PendingState, PublishedCheckpoint, Receipt, RecordedOperation, RecoveryTimings, RestoreReceipt,
+    ResumeMode, ResumeToken, RollbackReceipt, RuntimeError, RuntimeRequest, SandboxHandle,
+    SandboxId, SandboxState, StateTransition, StoreConsistent, SwapProofFailure, SwapProofSource,
+    MAX_PARENT_CHAIN_DEPTH, RUNTIME_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
-use crate::common::{hash, read_fixture};
+use crate::common::{hash, json_fixture, read_fixture};
 
 fn handle(generation: u64) -> SandboxHandle {
     SandboxHandle {
@@ -23,13 +24,21 @@ fn operation_id() -> OperationId {
     OperationId::new("op-1").unwrap()
 }
 
-fn request(body: OperationBody) -> RuntimeRequest {
+fn operation_id_named(name: &str) -> OperationId {
+    OperationId::new(name).unwrap()
+}
+
+fn request_with_id(op_id: &str, body: OperationBody) -> RuntimeRequest {
     RuntimeRequest {
         protocol_version: RUNTIME_PROTOCOL_VERSION,
-        op_id: operation_id(),
+        op_id: operation_id_named(op_id),
         sandbox: handle(1),
         body,
     }
+}
+
+fn request(body: OperationBody) -> RuntimeRequest {
+    request_with_id("op-1", body)
 }
 
 fn checkpoint_ref(commit: u8, manifest: Option<u8>) -> CheckpointRef {
@@ -74,8 +83,22 @@ fn context<'a>(
         capture_mode,
         pending,
         committed_checkpoints: committed,
+        recorded_operations: &[],
         busy: false,
     }
+}
+
+fn expect_apply(plan: OperationPlan) -> StateTransition {
+    match plan {
+        OperationPlan::Apply(transition) => transition,
+        OperationPlan::Replay { receipt, .. } => {
+            panic!("expected Apply, got replay receipt: {receipt:?}")
+        }
+    }
+}
+
+fn apply_ok(result: Result<OperationPlan, RuntimeError>) -> StateTransition {
+    expect_apply(result.unwrap())
 }
 
 #[test]
@@ -83,13 +106,12 @@ fn lifecycle_transitions_match_state_machine() {
     let committed = [checkpoint_ref(1, Some(2))];
     let ctx = context(SandboxState::Created, CaptureMode::LiveDeferred, None, &[]);
     assert_eq!(
-        plan_operation(
+        apply_ok(plan_operation(
             &ctx,
             &request(OperationBody::Create {
                 config: Box::new(live_config())
             })
-        )
-        .unwrap(),
+        )),
         StateTransition {
             kind: OperationKind::Create,
             from: SandboxState::Created,
@@ -105,17 +127,13 @@ fn lifecycle_transitions_match_state_machine() {
         &[],
     );
     assert_eq!(
-        plan_operation(&ctx, &request(OperationBody::Start))
-            .unwrap()
-            .to,
+        apply_ok(plan_operation(&ctx, &request(OperationBody::Start))).to,
         SandboxState::Running
     );
 
     let ctx = context(SandboxState::Running, CaptureMode::LiveDeferred, None, &[]);
     assert_eq!(
-        plan_operation(&ctx, &request(OperationBody::Checkpoint))
-            .unwrap()
-            .to,
+        apply_ok(plan_operation(&ctx, &request(OperationBody::Checkpoint))).to,
         SandboxState::Checkpointing
     );
 
@@ -126,17 +144,22 @@ fn lifecycle_transitions_match_state_machine() {
         Some(&pending),
         &[],
     );
-    assert_eq!(
-        plan_operation(
-            &ctx,
-            &request(OperationBody::Land {
+    let land = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
                 artifact: artifact("op-7", 3, 1),
-            })
-        )
-        .unwrap()
-        .to,
-        SandboxState::CapturedLanded
+            },
+        ),
+    ));
+    assert_eq!(land.from, SandboxState::CapturedPending);
+    assert_eq!(
+        land.to,
+        SandboxState::CapturedPending,
+        "land is landed-unpublished and must not enter committed CapturedLanded"
     );
+    assert!(land.mutates);
 
     let ctx = context(
         SandboxState::Running,
@@ -145,44 +168,39 @@ fn lifecycle_transitions_match_state_machine() {
         &committed,
     );
     assert_eq!(
-        plan_operation(
+        apply_ok(plan_operation(
             &ctx,
             &request(OperationBody::Rollback {
                 target: checkpoint_ref(1, Some(2)),
                 mode: ResumeMode::Inplace,
             })
-        )
-        .unwrap()
+        ))
         .to,
         SandboxState::Restoring
     );
     assert_eq!(
-        plan_operation(
+        apply_ok(plan_operation(
             &ctx,
             &request(OperationBody::Restore {
                 target: checkpoint_ref(1, Some(2)),
             })
-        )
-        .unwrap()
+        ))
         .to,
         SandboxState::Restoring
     );
 
-    let forked = plan_operation(
+    let forked = apply_ok(plan_operation(
         &ctx,
         &request(OperationBody::Fork {
             parent: checkpoint_ref(1, Some(2)),
             children: vec![handle(1)],
         }),
-    )
-    .unwrap();
+    ));
     assert_eq!(forked.to, SandboxState::Forking);
     assert_eq!(forked.kind, OperationKind::Fork);
 
     assert_eq!(
-        plan_operation(&ctx, &request(OperationBody::Stop))
-            .unwrap()
-            .to,
+        apply_ok(plan_operation(&ctx, &request(OperationBody::Stop))).to,
         SandboxState::Stopping
     );
 
@@ -193,17 +211,13 @@ fn lifecycle_transitions_match_state_machine() {
         &[],
     );
     assert_eq!(
-        plan_operation(&ctx, &request(OperationBody::Kill))
-            .unwrap()
-            .to,
+        apply_ok(plan_operation(&ctx, &request(OperationBody::Kill))).to,
         SandboxState::Stopping
     );
 
     let ctx = context(SandboxState::Failed, CaptureMode::LiveDeferred, None, &[]);
     assert_eq!(
-        plan_operation(&ctx, &request(OperationBody::Recover))
-            .unwrap()
-            .to,
+        apply_ok(plan_operation(&ctx, &request(OperationBody::Recover))).to,
         SandboxState::Stopped
     );
 }
@@ -294,7 +308,7 @@ fn cross_state_operations_are_rejected() {
             &[]
         };
         let ctx = context(state, mode, None, committed_refs);
-        let error = plan_operation(&ctx, &request(body)).expect_err("must reject");
+        let error = plan_operation(&ctx, &request(body)).unwrap_err();
         match error {
             RuntimeError::InvalidState {
                 state: error_state,
@@ -319,7 +333,7 @@ fn busy_returns_busy_and_status_is_read_only() {
             state: SandboxState::Running
         }
     );
-    let status = plan_operation(&ctx, &request(OperationBody::Status)).unwrap();
+    let status = apply_ok(plan_operation(&ctx, &request(OperationBody::Status)));
     assert_eq!(status.to, SandboxState::Running);
     assert!(!status.mutates);
 }
@@ -355,13 +369,12 @@ fn pending_capture_blocks_continue_and_allows_only_retry_or_stop_restore_new_roo
 
     // Restore is the dirty-safety "stop and restore last published" action.
     assert_eq!(
-        plan_operation(
+        apply_ok(plan_operation(
             &ctx,
             &request(OperationBody::Restore {
                 target: checkpoint_ref(1, Some(2)),
             })
-        )
-        .unwrap()
+        ))
         .to,
         SandboxState::Restoring
     );
@@ -375,8 +388,11 @@ fn pending_capture_blocks_continue_and_allows_only_retry_or_stop_restore_new_roo
     let error = plan_operation(&ctx, &request(OperationBody::Stop)).unwrap_err();
     assert!(matches!(error, RuntimeError::InvalidState { .. }));
     let wrong = artifact("op-7", 4, 1);
-    let error =
-        plan_operation(&ctx, &request(OperationBody::Land { artifact: wrong })).unwrap_err();
+    let error = plan_operation(
+        &ctx,
+        &request_with_id("op-7", OperationBody::Land { artifact: wrong }),
+    )
+    .unwrap_err();
     assert!(matches!(error, RuntimeError::InvalidState { .. }));
 
     let invalidated = pending_capture(PendingState::Invalidated, Some(artifact("op-7", 3, 1)));
@@ -387,16 +403,17 @@ fn pending_capture_blocks_continue_and_allows_only_retry_or_stop_restore_new_roo
         &[],
     );
     assert_eq!(
-        plan_operation(&ctx, &request(OperationBody::Stop))
-            .unwrap()
-            .to,
+        apply_ok(plan_operation(&ctx, &request(OperationBody::Stop))).to,
         SandboxState::Stopping
     );
     let error = plan_operation(
         &ctx,
-        &request(OperationBody::Land {
-            artifact: artifact("op-7", 3, 1),
-        }),
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
     )
     .unwrap_err();
     assert!(matches!(error, RuntimeError::InvalidState { .. }));
@@ -409,22 +426,142 @@ fn pending_capture_blocks_continue_and_allows_only_retry_or_stop_restore_new_roo
     );
     let error = plan_operation(
         &ctx,
-        &request(OperationBody::Land {
-            artifact: artifact("op-7", 3, 1),
-        }),
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
     )
     .unwrap_err();
     assert!(matches!(error, RuntimeError::InvalidState { .. }));
 }
 
 #[test]
-fn fs_only_rejects_fork_and_restore_as_not_implemented() {
-    let committed = [checkpoint_ref(1, Some(2))];
+fn land_requires_matching_request_pending_and_artifact_operation_ids() {
+    let pending = pending_capture(PendingState::Captured, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::CapturedPending,
+        CaptureMode::LiveDeferred,
+        Some(&pending),
+        &[],
+    );
+
+    let error = plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-1",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        RuntimeError::OperationIdMismatch {
+            expected: operation_id_named("op-7"),
+            actual: operation_id_named("op-1"),
+        }
+    );
+
+    let error = plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-9", 3, 1),
+            },
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        RuntimeError::OperationIdMismatch {
+            expected: operation_id_named("op-7"),
+            actual: operation_id_named("op-9"),
+        }
+    );
+
+    let transition = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert_eq!(transition.to, SandboxState::CapturedPending);
+}
+
+#[test]
+fn idempotent_mutating_replay_and_operation_id_conflicts() {
+    let recorded_request = request_with_id("op-c", OperationBody::Checkpoint);
+    let recorded_receipt = Receipt::Checkpoint(CheckpointReceipt {
+        op_id: operation_id_named("op-c"),
+        sandbox: handle(1),
+        state: SandboxState::CapturedPending,
+        commit: None,
+        tree_root: hash(10),
+        manifest: Some(hash(3)),
+        manifest_depth: Some(0),
+        runtime_snapshot_ref: None,
+        runtime_compat: None,
+        watermark: CheckpointWatermark::Captured,
+        timings: CheckpointTimings::default(),
+        lineage_advanced: false,
+    });
+    let recorded = vec![RecordedOperation {
+        request: recorded_request.clone(),
+        receipt: recorded_receipt.clone(),
+    }];
+    let mut ctx = OperationContext {
+        state: SandboxState::Stopped,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: None,
+        committed_checkpoints: &[],
+        recorded_operations: &recorded,
+        busy: true,
+    };
+    let replay = match plan_operation(&ctx, &recorded_request).unwrap() {
+        OperationPlan::Replay { op_id, receipt } => (op_id, *receipt),
+        other => panic!("expected replay, got {other:?}"),
+    };
+    assert_eq!(replay.0, operation_id_named("op-c"));
+    assert_eq!(replay.1, recorded_receipt);
+
+    // Same operation id with a different body is a structured conflict.
+    let conflict = plan_operation(&ctx, &request_with_id("op-c", OperationBody::Stop)).unwrap_err();
+    assert!(matches!(
+        conflict,
+        RuntimeError::OperationIdConflict { ref op_id, .. } if op_id == &operation_id_named("op-c")
+    ));
+
+    // Same operation id and body but a different sandbox handle is also a conflict.
+    let mut changed_sandbox = recorded_request.clone();
+    changed_sandbox.sandbox = handle(2);
+    let conflict = plan_operation(&ctx, &changed_sandbox).unwrap_err();
+    assert!(matches!(conflict, RuntimeError::OperationIdConflict { .. }));
+
+    // Same body with a fresh operation id applies normally.
+    ctx.state = SandboxState::Running;
+    ctx.busy = false;
+    let transition = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id("op-d", OperationBody::Checkpoint),
+    ));
+    assert_eq!(transition.to, SandboxState::Checkpointing);
+}
+
+#[test]
+fn fs_only_rejects_fork_restore_restore_mode_rollback_and_memory_land() {
+    let committed = [checkpoint_ref(1, None)];
     let ctx = context(SandboxState::Running, CaptureMode::FsOnly, None, &committed);
     let error = plan_operation(
         &ctx,
         &request(OperationBody::Fork {
-            parent: checkpoint_ref(1, Some(2)),
+            parent: checkpoint_ref(1, None),
             children: vec![handle(1)],
         }),
     )
@@ -434,11 +571,55 @@ fn fs_only_rejects_fork_and_restore_as_not_implemented() {
     let error = plan_operation(
         &ctx,
         &request(OperationBody::Restore {
-            target: checkpoint_ref(1, Some(2)),
+            target: checkpoint_ref(1, None),
         }),
     )
     .unwrap_err();
     assert!(matches!(error, RuntimeError::NotImplemented { .. }));
+
+    let error = plan_operation(
+        &ctx,
+        &request(OperationBody::Rollback {
+            target: checkpoint_ref(1, None),
+            mode: ResumeMode::Restore,
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(error, RuntimeError::NotImplemented { .. }));
+
+    assert_eq!(
+        apply_ok(plan_operation(
+            &ctx,
+            &request(OperationBody::Rollback {
+                target: checkpoint_ref(1, None),
+                mode: ResumeMode::Inplace,
+            })
+        ))
+        .to,
+        SandboxState::Restoring
+    );
+
+    let pending = pending_capture(PendingState::Captured, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::CapturedPending,
+        CaptureMode::FsOnly,
+        Some(&pending),
+        &[],
+    );
+    let error = plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RuntimeError::NotImplemented { ref feature, .. } if feature.contains("memory land in fs_only")
+    ));
 }
 
 #[test]
@@ -463,6 +644,15 @@ fn live_fork_and_restore_require_landed_committed_checkpoint() {
         &ctx,
         &request(OperationBody::Restore {
             target: checkpoint_ref(3, None),
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(error, RuntimeError::InvalidState { .. }));
+    let error = plan_operation(
+        &ctx,
+        &request(OperationBody::Rollback {
+            target: checkpoint_ref(3, None),
+            mode: ResumeMode::Restore,
         }),
     )
     .unwrap_err();
@@ -598,7 +788,7 @@ fn checkpoint_land_rollback_restore_and_fork_receipts_validate() {
     let land = LandReceipt {
         op_id: operation_id(),
         sandbox: handle(1),
-        state: SandboxState::CapturedLanded,
+        state: SandboxState::CapturedPending,
         captured_manifest: hash(3),
         landed_manifest: hash(3),
         manifest_depth: 1,
@@ -679,13 +869,156 @@ fn checkpoint_land_rollback_restore_and_fork_receipts_validate() {
 }
 
 #[test]
+fn land_only_receipt_cannot_occupy_committed_state() {
+    let landed_pending_receipt = CheckpointReceipt {
+        op_id: operation_id_named("op-7"),
+        sandbox: handle(1),
+        state: SandboxState::CapturedPending,
+        commit: None,
+        tree_root: hash(10),
+        manifest: Some(hash(3)),
+        manifest_depth: Some(0),
+        runtime_snapshot_ref: None,
+        runtime_compat: None,
+        watermark: CheckpointWatermark::Landed,
+        timings: CheckpointTimings::default(),
+        lineage_advanced: false,
+    };
+    landed_pending_receipt
+        .validate(CaptureMode::LiveDeferred)
+        .unwrap();
+
+    let mut committed_without_publish = landed_pending_receipt.clone();
+    committed_without_publish.state = SandboxState::CapturedLanded;
+    assert!(committed_without_publish
+        .validate(CaptureMode::LiveDeferred)
+        .is_err());
+
+    let land = LandReceipt {
+        op_id: operation_id_named("op-7"),
+        sandbox: handle(1),
+        state: SandboxState::CapturedPending,
+        captured_manifest: hash(3),
+        landed_manifest: hash(3),
+        manifest_depth: 1,
+        watermark: CheckpointWatermark::Landed,
+    };
+    land.validate().unwrap();
+    let mut committed = land;
+    committed.state = SandboxState::CapturedLanded;
+    assert!(committed.validate().is_err());
+}
+
+#[test]
+fn landed_unpublished_stays_pending_until_cas_publish_commits() {
+    let captured = pending_capture(PendingState::Captured, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::CapturedPending,
+        CaptureMode::LiveDeferred,
+        Some(&captured),
+        &[],
+    );
+    let land = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert_eq!(land.to, SandboxState::CapturedPending);
+
+    let landed = pending_capture(PendingState::Landed, Some(artifact("op-7", 3, 1)));
+    let compat = RuntimeCompat::new("firecracker", "1.14.0", 1 << 30, 2, "machine");
+    let published = PublishedCheckpoint {
+        commit: hash(4),
+        tree: hash(10),
+        manifest: Some(hash(3)),
+        manifest_depth: Some(1),
+        runtime_snapshot_ref: Some(hash(3)),
+        runtime_compat: Some(compat),
+    };
+    let ctx = context(
+        SandboxState::CapturedPending,
+        CaptureMode::LiveDeferred,
+        Some(&landed),
+        &[],
+    );
+    let publish = complete_publish(&ctx, &landed, &published).unwrap();
+    assert_eq!(publish.from, SandboxState::CapturedPending);
+    assert_eq!(publish.to, SandboxState::CapturedLanded);
+    assert!(publish.mutates);
+
+    // Publish cannot skip land, mismatch the captured manifest/depth, or omit compat.
+    let not_landed = pending_capture(PendingState::Captured, Some(artifact("op-7", 3, 1)));
+    assert!(complete_publish(&ctx, &not_landed, &published).is_err());
+
+    let mut wrong_manifest = published.clone();
+    wrong_manifest.manifest = Some(hash(9));
+    wrong_manifest.runtime_snapshot_ref = Some(hash(9));
+    assert!(matches!(
+        complete_publish(&ctx, &landed, &wrong_manifest).unwrap_err(),
+        RuntimeError::PublishConflict { .. }
+    ));
+
+    let mut wrong_depth = published.clone();
+    wrong_depth.manifest_depth = Some(2);
+    assert!(matches!(
+        complete_publish(&ctx, &landed, &wrong_depth).unwrap_err(),
+        RuntimeError::InvalidState { .. }
+    ));
+
+    let mut no_compat = published.clone();
+    no_compat.runtime_compat = None;
+    assert!(matches!(
+        complete_publish(&ctx, &landed, &no_compat).unwrap_err(),
+        RuntimeError::InvalidState { .. }
+    ));
+
+    let ctx_fs_only = context(
+        SandboxState::CapturedPending,
+        CaptureMode::FsOnly,
+        Some(&landed),
+        &[],
+    );
+    assert!(matches!(
+        complete_publish(&ctx_fs_only, &landed, &published).unwrap_err(),
+        RuntimeError::NotImplemented { .. }
+    ));
+}
+
+#[test]
+fn cleanup_depends_on_fetch_state_and_retained_artifact() {
+    let fixture = json_fixture("cleanup_matrix.json");
+    let cases = fixture["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let error: RuntimeError = serde_json::from_value(case["error"].clone()).unwrap();
+        let context: CleanupContext = serde_json::from_value(case["context"].clone()).unwrap();
+        let policy = error.cleanup(&context);
+        assert_eq!(
+            serde_json::to_value(policy).unwrap(),
+            case["expect"],
+            "cleanup matrix case {}",
+            case["name"]
+        );
+        assert!(!error.committed());
+        assert!(!error.lineage_advanced());
+    }
+}
+
+#[test]
 fn structured_errors_never_report_commitment_and_define_cleanup() {
-    let cases: Vec<(RuntimeError, &str, CleanupPolicy)> = vec![
+    let pre = CleanupContext::pre_fetch();
+    let post_retained = CleanupContext::post_fetch(true);
+    let cases: Vec<(RuntimeError, &str, CleanupContext, CleanupPolicy)> = vec![
         (
             RuntimeError::Busy {
                 state: SandboxState::Running,
             },
             "busy",
+            pre,
             CleanupPolicy::NoStateChange,
         ),
         (
@@ -695,6 +1028,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 reason: "x".into(),
             },
             "invalid_state",
+            pre,
             CleanupPolicy::NoStateChange,
         ),
         (
@@ -702,6 +1036,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 detail: "held".into(),
             },
             "writer_lease_held",
+            pre,
             CleanupPolicy::ConfirmLeaseRelease,
         ),
         (
@@ -709,6 +1044,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 detail: "quiesce".into(),
             },
             "guest_quiesce_failed",
+            pre,
             CleanupPolicy::BestEffortResumeFence,
         ),
         (
@@ -716,6 +1052,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 detail: "dirty".into(),
             },
             "dirty_tracking_unavailable",
+            pre,
             CleanupPolicy::BestEffortResumeFence,
         ),
         (
@@ -723,6 +1060,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 detail: "prefault".into(),
             },
             "prefault_unsafe",
+            pre,
             CleanupPolicy::BestEffortResumeFence,
         ),
         (
@@ -733,6 +1071,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 },
             },
             "swap_proof_unavailable",
+            pre,
             CleanupPolicy::BestEffortResumeFence,
         ),
         (
@@ -744,6 +1083,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 },
             },
             "swap_proof_unavailable",
+            pre,
             CleanupPolicy::DiscardRootCaptureResumeFence,
         ),
         (
@@ -751,6 +1091,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 detail: "uncertain".into(),
             },
             "post_fetch_uncertain",
+            post_retained,
             CleanupPolicy::RetainPendingSameArtifactOrStopRestore,
         ),
         (
@@ -758,6 +1099,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 store_consistent: StoreConsistent,
             },
             "land_failed",
+            post_retained,
             CleanupPolicy::RetainPendingSameArtifactOrStopRestore,
         ),
         (
@@ -766,6 +1108,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 current: Some(hash(1)),
             },
             "publish_conflict",
+            post_retained,
             CleanupPolicy::RetainPendingSameArtifactOrStopRestore,
         ),
         (
@@ -773,6 +1116,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 detail: "uffd".into(),
             },
             "uffd_registration_failed",
+            pre,
             CleanupPolicy::AbortRestoreKeepPublished,
         ),
         (
@@ -781,6 +1125,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 status: 137,
             },
             "child_exited",
+            pre,
             CleanupPolicy::IsolateAndReapChild,
         ),
         (
@@ -789,6 +1134,7 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 timeout_ms: 1000,
             },
             "timeout",
+            pre,
             CleanupPolicy::FenceAndReport,
         ),
         (
@@ -796,18 +1142,38 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
                 feature: "fork".into(),
             },
             "not_implemented",
+            pre,
             CleanupPolicy::NoStateChange,
         ),
         (
             RuntimeError::InvalidRequest { reason: "x".into() },
             "invalid_request",
+            pre,
+            CleanupPolicy::NoStateChange,
+        ),
+        (
+            RuntimeError::OperationIdConflict {
+                op_id: operation_id(),
+                reason: "x".into(),
+            },
+            "operation_id_conflict",
+            pre,
+            CleanupPolicy::NoStateChange,
+        ),
+        (
+            RuntimeError::OperationIdMismatch {
+                expected: operation_id(),
+                actual: operation_id_named("op-2"),
+            },
+            "operation_id_mismatch",
+            pre,
             CleanupPolicy::NoStateChange,
         ),
     ];
-    for (error, kind, cleanup) in cases {
+    for (error, kind, context, cleanup) in cases {
         assert!(!error.committed());
         assert!(!error.lineage_advanced());
-        assert_eq!(error.cleanup(), cleanup);
+        assert_eq!(error.cleanup(&context), cleanup);
         let value = serde_json::to_value(&error).unwrap();
         assert_eq!(value["kind"], json!(kind));
         assert!(value.get("lineage_advanced").is_none());

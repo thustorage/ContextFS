@@ -21,7 +21,7 @@
 //!   Invalidate-and-continue is never permitted. CAS refs/commits/manifests
 //!   remain the only committed truth.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1703,11 +1703,19 @@ pub fn pending_resolution(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedOperation {
+    pub request: RuntimeRequest,
+    pub receipt: Receipt,
+}
+
 pub struct OperationContext<'a> {
     pub state: SandboxState,
     pub capture_mode: CaptureMode,
     pub pending: Option<&'a PendingCapture>,
     pub committed_checkpoints: &'a [CheckpointRef],
+    pub recorded_operations: &'a [RecordedOperation],
     pub busy: bool,
 }
 
@@ -1718,6 +1726,16 @@ pub struct StateTransition {
     pub from: SandboxState,
     pub to: SandboxState,
     pub mutates: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum OperationPlan {
+    Apply(StateTransition),
+    Replay {
+        op_id: OperationId,
+        receipt: Box<Receipt>,
+    },
 }
 
 fn invalid_state(state: SandboxState, operation: OperationKind, reason: &str) -> RuntimeError {
@@ -1748,23 +1766,42 @@ fn require_committed(
     Ok(())
 }
 
-/// Pure operation/state constraint check. Cross-state operations are
-/// rejected; concurrent mutations return `Busy(state)`; `CapturedPending`
-/// gates rollback/fork/next checkpoint and (when retryable) stop; an
-/// invalidation/loss never permits continuing the same generation.
+/// Pure operation/state constraint check. Mutating retries with the same
+/// operation id and identical request replay the recorded receipt without
+/// side effects; reusing an operation id with a different request is a
+/// structured conflict. Cross-state operations are rejected; concurrent
+/// mutations return `Busy(state)`; `CapturedPending` gates rollback/fork/next
+/// checkpoint and (when retryable) stop; an invalidation/loss never permits
+/// continuing the same generation.
 pub fn plan_operation(
     ctx: &OperationContext<'_>,
     request: &RuntimeRequest,
-) -> Result<StateTransition, RuntimeError> {
+) -> Result<OperationPlan, RuntimeError> {
     request.validate()?;
     let kind = request.body.kind();
+    if let Some(recorded) = ctx
+        .recorded_operations
+        .iter()
+        .find(|recorded| recorded.request.op_id == request.op_id)
+    {
+        if recorded.request == *request {
+            return Ok(OperationPlan::Replay {
+                op_id: request.op_id.clone(),
+                receipt: Box::new(recorded.receipt.clone()),
+            });
+        }
+        return Err(RuntimeError::OperationIdConflict {
+            op_id: request.op_id.clone(),
+            reason: "operation id is already recorded for a different request body, sandbox, or protocol version".into(),
+        });
+    }
     if kind == OperationKind::Status {
-        return Ok(StateTransition {
+        return Ok(OperationPlan::Apply(StateTransition {
             kind,
             from: ctx.state,
             to: ctx.state,
             mutates: false,
-        });
+        }));
     }
     if ctx.busy {
         return Err(RuntimeError::Busy { state: ctx.state });
@@ -1800,6 +1837,11 @@ pub fn plan_operation(
         (OperationBody::Start, SandboxState::Preparing) => SandboxState::Running,
         (OperationBody::Checkpoint, SandboxState::Running) => SandboxState::Checkpointing,
         (OperationBody::Land { artifact }, SandboxState::CapturedPending) => {
+            if ctx.capture_mode == CaptureMode::FsOnly {
+                return Err(RuntimeError::NotImplemented {
+                    feature: "memory land in fs_only v1 mode (live_deferred only)".into(),
+                });
+            }
             let Some(pending) = ctx.pending else {
                 return Err(invalid_state(
                     ctx.state,
@@ -1807,6 +1849,18 @@ pub fn plan_operation(
                     "land requires a captured pending artifact",
                 ));
             };
+            if request.op_id != pending.operation_id {
+                return Err(RuntimeError::OperationIdMismatch {
+                    expected: pending.operation_id.clone(),
+                    actual: request.op_id.clone(),
+                });
+            }
+            if artifact.operation_id != request.op_id {
+                return Err(RuntimeError::OperationIdMismatch {
+                    expected: request.op_id.clone(),
+                    actual: artifact.operation_id.clone(),
+                });
+            }
             let Some(retained) = pending.retained_capture() else {
                 return Err(invalid_state(
                     ctx.state,
@@ -1821,10 +1875,24 @@ pub fn plan_operation(
                     "land must retry the same operation id and captured manifest",
                 ));
             }
-            SandboxState::CapturedLanded
+            // Landed-but-unpublished remains CapturedPending; only a CAS
+            // publish success may enter CapturedLanded.
+            SandboxState::CapturedPending
         }
-        (OperationBody::Rollback { target, .. }, SandboxState::Running) => {
+        (OperationBody::Rollback { target, mode }, SandboxState::Running) => {
+            if ctx.capture_mode == CaptureMode::FsOnly && *mode == ResumeMode::Restore {
+                return Err(RuntimeError::NotImplemented {
+                    feature: "rollback mode=restore in fs_only v1 mode (live_deferred only)".into(),
+                });
+            }
             require_committed(ctx, target, kind)?;
+            if *mode == ResumeMode::Restore && target.manifest.is_none() {
+                return Err(invalid_state(
+                    ctx.state,
+                    kind,
+                    "rollback mode=restore requires a landed memory manifest",
+                ));
+            }
             SandboxState::Restoring
         }
         (OperationBody::Rollback { .. }, state) => {
@@ -1955,10 +2023,82 @@ pub fn plan_operation(
             ));
         }
     };
-    Ok(StateTransition {
+    Ok(OperationPlan::Apply(StateTransition {
         kind,
         from: ctx.state,
         to,
+        mutates: true,
+    }))
+}
+
+/// Complete a landed-unpublished live capture only after CAS publication
+/// succeeds on the exact captured artifact. Land alone never enters the
+/// committed `CapturedLanded` state.
+pub fn complete_publish(
+    ctx: &OperationContext<'_>,
+    pending: &PendingCapture,
+    published: &PublishedCheckpoint,
+) -> Result<StateTransition, RuntimeError> {
+    if ctx.capture_mode == CaptureMode::FsOnly {
+        return Err(RuntimeError::NotImplemented {
+            feature: "memory publish in fs_only v1 mode (live_deferred only)".into(),
+        });
+    }
+    if ctx.busy {
+        return Err(RuntimeError::Busy { state: ctx.state });
+    }
+    if ctx.state != SandboxState::CapturedPending {
+        return Err(invalid_state(
+            ctx.state,
+            OperationKind::Checkpoint,
+            "publish requires CapturedPending state",
+        ));
+    }
+    if pending.state != PendingState::Landed {
+        return Err(invalid_state(
+            ctx.state,
+            OperationKind::Checkpoint,
+            "publish requires the captured artifact to be landed first",
+        ));
+    }
+    let Some(artifact) = pending.retained_capture() else {
+        return Err(invalid_state(
+            ctx.state,
+            OperationKind::Checkpoint,
+            "publish requires a retained landed capture artifact",
+        ));
+    };
+    if published.commit.is_zero() || published.tree.is_zero() {
+        return Err(RuntimeError::InvalidRequest {
+            reason: "published checkpoint commit and tree must be non-zero".into(),
+        });
+    }
+    if published.manifest != Some(artifact.manifest)
+        || published.runtime_snapshot_ref != Some(artifact.manifest)
+    {
+        return Err(RuntimeError::PublishConflict {
+            expected_old: Some(artifact.manifest),
+            current: published.runtime_snapshot_ref,
+        });
+    }
+    if published.manifest_depth != Some(artifact.manifest_depth) {
+        return Err(invalid_state(
+            ctx.state,
+            OperationKind::Checkpoint,
+            "published CAS manifest depth does not match the landed capture depth",
+        ));
+    }
+    if published.runtime_compat.is_none() {
+        return Err(invalid_state(
+            ctx.state,
+            OperationKind::Checkpoint,
+            "published live_deferred checkpoint requires runtime compat",
+        ));
+    }
+    Ok(StateTransition {
+        kind: OperationKind::Checkpoint,
+        from: ctx.state,
+        to: SandboxState::CapturedLanded,
         mutates: true,
     })
 }
@@ -2052,6 +2192,25 @@ impl CheckpointReceipt {
                 reason: "watermark=published and commit presence must agree".into(),
             });
         }
+        match self.state {
+            SandboxState::CapturedPending => {
+                if self.commit.is_some() || self.watermark == CheckpointWatermark::Published {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason: "CapturedPending receipt is landed-unpublished and must not carry a published commit".into(),
+                    });
+                }
+            }
+            SandboxState::CapturedLanded => {
+                if self.commit.is_none() || self.watermark != CheckpointWatermark::Published {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason:
+                            "CapturedLanded requires a published commit and watermark=published"
+                                .into(),
+                    });
+                }
+            }
+            _ => {}
+        }
         if let Some(depth) = self.manifest_depth {
             if depth > MAX_PARENT_CHAIN_DEPTH {
                 return Err(RuntimeError::InvalidRequest {
@@ -2140,9 +2299,11 @@ impl LandReceipt {
                 reason: "land receipt watermark must be landed".into(),
             });
         }
-        if self.state != SandboxState::CapturedLanded {
+        if self.state != SandboxState::CapturedPending {
             return Err(RuntimeError::InvalidRequest {
-                reason: "land receipt state must be CapturedLanded".into(),
+                reason:
+                    "land receipt state must remain CapturedPending until CAS publication commits"
+                        .into(),
             });
         }
         Ok(())
@@ -2355,9 +2516,40 @@ pub enum CleanupPolicy {
     BestEffortResumeFence,
     DiscardRootCaptureResumeFence,
     RetainPendingSameArtifactOrStopRestore,
+    StopRestoreOrNewSwapSafeRoot,
     AbortRestoreKeepPublished,
     IsolateAndReapChild,
     FenceAndReport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupContext {
+    pub dirty_fetch: FetchState,
+    pub capture_retained: bool,
+}
+
+impl CleanupContext {
+    pub fn pre_fetch() -> Self {
+        Self {
+            dirty_fetch: FetchState::NotIssued,
+            capture_retained: false,
+        }
+    }
+
+    pub fn post_fetch(capture_retained: bool) -> Self {
+        Self {
+            dirty_fetch: FetchState::Issued,
+            capture_retained,
+        }
+    }
+
+    pub fn post_fetch_uncertain(capture_retained: bool) -> Self {
+        Self {
+            dirty_fetch: FetchState::Uncertain,
+            capture_retained,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2414,6 +2606,14 @@ pub enum RuntimeError {
     InvalidRequest {
         reason: String,
     },
+    OperationIdConflict {
+        op_id: OperationId,
+        reason: String,
+    },
+    OperationIdMismatch {
+        expected: OperationId,
+        actual: OperationId,
+    },
 }
 
 impl RuntimeError {
@@ -2426,29 +2626,55 @@ impl RuntimeError {
         false
     }
 
-    pub fn cleanup(&self) -> CleanupPolicy {
+    /// Cleanup policy depends on whether the dirty fetch-and-clear was
+    /// issued and whether the same captured artifact is still retained.
+    /// Before the fetch a best-effort resume fence is allowed; once issued,
+    /// only retained-same-capture retry/blocked-resume or stop/restore/new
+    /// swap-safe root are permitted.
+    pub fn cleanup(&self, context: &CleanupContext) -> CleanupPolicy {
+        fn post_fetch(context: &CleanupContext) -> CleanupPolicy {
+            if context.capture_retained {
+                CleanupPolicy::RetainPendingSameArtifactOrStopRestore
+            } else {
+                CleanupPolicy::StopRestoreOrNewSwapSafeRoot
+            }
+        }
         match self {
             RuntimeError::Busy { .. }
             | RuntimeError::InvalidState { .. }
             | RuntimeError::NotImplemented { .. }
-            | RuntimeError::InvalidRequest { .. } => CleanupPolicy::NoStateChange,
+            | RuntimeError::InvalidRequest { .. }
+            | RuntimeError::OperationIdConflict { .. }
+            | RuntimeError::OperationIdMismatch { .. } => CleanupPolicy::NoStateChange,
             RuntimeError::WriterLeaseHeld { .. } => CleanupPolicy::ConfirmLeaseRelease,
             RuntimeError::GuestQuiesceFailed { .. }
             | RuntimeError::DirtyTrackingUnavailable { .. }
-            | RuntimeError::PrefaultUnsafe { .. }
-            | RuntimeError::SwapProofUnavailable {
-                phase: RootProofPhase::PreCapture,
-                ..
-            } => CleanupPolicy::BestEffortResumeFence,
-            RuntimeError::SwapProofUnavailable {
-                phase: RootProofPhase::PostCapture,
-                ..
-            } => CleanupPolicy::DiscardRootCaptureResumeFence,
+            | RuntimeError::PrefaultUnsafe { .. } => {
+                if context.dirty_fetch == FetchState::NotIssued {
+                    CleanupPolicy::BestEffortResumeFence
+                } else {
+                    post_fetch(context)
+                }
+            }
+            RuntimeError::SwapProofUnavailable { phase, .. } => match phase {
+                RootProofPhase::PreCapture => {
+                    if context.dirty_fetch == FetchState::NotIssued {
+                        CleanupPolicy::BestEffortResumeFence
+                    } else {
+                        post_fetch(context)
+                    }
+                }
+                RootProofPhase::PostCapture => {
+                    if context.dirty_fetch == FetchState::NotIssued {
+                        CleanupPolicy::DiscardRootCaptureResumeFence
+                    } else {
+                        CleanupPolicy::StopRestoreOrNewSwapSafeRoot
+                    }
+                }
+            },
             RuntimeError::PostFetchUncertain { .. }
             | RuntimeError::LandFailed { .. }
-            | RuntimeError::PublishConflict { .. } => {
-                CleanupPolicy::RetainPendingSameArtifactOrStopRestore
-            }
+            | RuntimeError::PublishConflict { .. } => post_fetch(context),
             RuntimeError::UffdRegistrationFailed { .. } => CleanupPolicy::AbortRestoreKeepPublished,
             RuntimeError::ChildExited { .. } => CleanupPolicy::IsolateAndReapChild,
             RuntimeError::Timeout { .. } => CleanupPolicy::FenceAndReport,
@@ -2778,8 +3004,70 @@ fn pending_recovery_outcome(cas: &CasTruth, pending: &PendingCapture) -> Pending
     PendingRecoveryOutcome::StopRestoreOrNewSafeRoot { reason }
 }
 
+fn published_record_map(
+    records: &[PublishedCheckpoint],
+) -> Option<BTreeMap<Hash, &PublishedCheckpoint>> {
+    let mut map = BTreeMap::new();
+    for record in records {
+        if map.insert(record.commit, record).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn cached_receipt_matches_published(
+    receipt: &CheckpointReceipt,
+    published: &PublishedCheckpoint,
+) -> bool {
+    receipt.commit == Some(published.commit)
+        && receipt.tree_root == published.tree
+        && receipt.manifest == published.manifest
+        && receipt.manifest_depth == published.manifest_depth
+        && receipt.runtime_snapshot_ref == published.runtime_snapshot_ref
+        && receipt.runtime_compat == published.runtime_compat
+        && receipt.watermark == CheckpointWatermark::Published
+        && matches!(
+            receipt.state,
+            SandboxState::CapturedLanded | SandboxState::Running
+        )
+}
+
+fn cached_receipt_mismatches(cache: &RuntimeCacheState, cas: &CasTruth) -> bool {
+    let Some(receipt) = &cache.cached_receipt else {
+        return false;
+    };
+    match receipt.commit {
+        Some(commit) => match cas
+            .published
+            .iter()
+            .find(|checkpoint| checkpoint.commit == commit)
+        {
+            Some(published) => !cached_receipt_matches_published(receipt, published),
+            None => true,
+        },
+        None => {
+            if receipt.watermark == CheckpointWatermark::Published {
+                return true;
+            }
+            match &cache.pending {
+                None => true,
+                Some(pending) => match &pending.captured {
+                    Some(artifact) => {
+                        receipt.manifest != Some(artifact.manifest)
+                            || receipt.manifest_depth != Some(artifact.manifest_depth)
+                    }
+                    None => receipt.manifest.is_some(),
+                },
+            }
+        }
+    }
+}
+
 /// Reconcile rebuildable Runtime cache state against CAS truth. CAS wins on
 /// every mismatch; recovery never fabricates publication or advances lineage.
+/// Full published records (tree/manifest/depth/snapshot ref/compat) and cached
+/// receipt metadata are compared, not just head/commit hashes.
 pub fn reconcile_recovery(cas: &CasTruth, cache: &RuntimeCacheState) -> RecoveryReport {
     let cas_commits: BTreeSet<Hash> = cas.published.iter().map(|c| c.commit).collect();
     let mut cache_commits: BTreeSet<Hash> =
@@ -2792,7 +3080,15 @@ pub fn reconcile_recovery(cas: &CasTruth, cache: &RuntimeCacheState) -> Recovery
         cache_commits.insert(commit);
     }
     let orphaned_commits: Vec<Hash> = cache_commits.difference(&cas_commits).copied().collect();
-    let cache_rebuilt = cache.cached_head != cas.head || cache_commits != cas_commits;
+    let records_match = match (
+        published_record_map(&cas.published),
+        published_record_map(&cache.cached_checkpoints),
+    ) {
+        (Some(cas_records), Some(cache_records)) => cas_records == cache_records,
+        _ => false,
+    };
+    let receipt_mismatch = cached_receipt_mismatches(cache, cas);
+    let cache_rebuilt = cache.cached_head != cas.head || !records_match || receipt_mismatch;
     let pending = match &cache.pending {
         Some(pending) => pending_recovery_outcome(cas, pending),
         None => PendingRecoveryOutcome::None,

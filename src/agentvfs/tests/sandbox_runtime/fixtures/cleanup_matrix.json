@@ -1,0 +1,136 @@
+{
+  "cases": [
+    {
+      "name": "prefetch_prefault_unsafe",
+      "error": {"kind": "prefault_unsafe", "detail": "prefault"},
+      "context": {"dirty_fetch": "not_issued", "capture_retained": false},
+      "expect": "best_effort_resume_fence"
+    },
+    {
+      "name": "postfetch_prefault_unsafe_no_retention",
+      "error": {"kind": "prefault_unsafe", "detail": "prefault"},
+      "context": {"dirty_fetch": "issued", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "postfetch_prefault_unsafe_retained",
+      "error": {"kind": "prefault_unsafe", "detail": "prefault"},
+      "context": {"dirty_fetch": "issued", "capture_retained": true},
+      "expect": "retain_pending_same_artifact_or_stop_restore"
+    },
+    {
+      "name": "uncertain_prefault_unsafe_no_retention",
+      "error": {"kind": "prefault_unsafe", "detail": "prefault"},
+      "context": {"dirty_fetch": "uncertain", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "prefetch_dirty_tracking_unavailable",
+      "error": {"kind": "dirty_tracking_unavailable", "detail": "dirty"},
+      "context": {"dirty_fetch": "not_issued", "capture_retained": false},
+      "expect": "best_effort_resume_fence"
+    },
+    {
+      "name": "postfetch_dirty_tracking_unavailable_no_retention",
+      "error": {"kind": "dirty_tracking_unavailable", "detail": "dirty"},
+      "context": {"dirty_fetch": "issued", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "postfetch_dirty_tracking_unavailable_retained",
+      "error": {"kind": "dirty_tracking_unavailable", "detail": "dirty"},
+      "context": {"dirty_fetch": "issued", "capture_retained": true},
+      "expect": "retain_pending_same_artifact_or_stop_restore"
+    },
+    {
+      "name": "prefetch_guest_quiesce_failed",
+      "error": {"kind": "guest_quiesce_failed", "detail": "quiesce"},
+      "context": {"dirty_fetch": "not_issued", "capture_retained": false},
+      "expect": "best_effort_resume_fence"
+    },
+    {
+      "name": "postfetch_guest_quiesce_failed_no_retention",
+      "error": {"kind": "guest_quiesce_failed", "detail": "quiesce"},
+      "context": {"dirty_fetch": "issued", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "prefetch_root_pre_proof",
+      "error": {
+        "kind": "swap_proof_unavailable",
+        "phase": "pre_capture",
+        "failure": {"kind": "missing_proof", "phase": "pre_capture"}
+      },
+      "context": {"dirty_fetch": "not_issued", "capture_retained": false},
+      "expect": "best_effort_resume_fence"
+    },
+    {
+      "name": "prefetch_root_post_proof",
+      "error": {
+        "kind": "swap_proof_unavailable",
+        "phase": "post_capture",
+        "failure": {"kind": "not_clean", "source": "global_meminfo", "used_kib": 1}
+      },
+      "context": {"dirty_fetch": "not_issued", "capture_retained": true},
+      "expect": "discard_root_capture_resume_fence"
+    },
+    {
+      "name": "postfetch_root_post_proof_discards_capture",
+      "error": {
+        "kind": "swap_proof_unavailable",
+        "phase": "post_capture",
+        "failure": {"kind": "not_clean", "source": "global_meminfo", "used_kib": 1}
+      },
+      "context": {"dirty_fetch": "issued", "capture_retained": true},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "postfetch_land_failed_retained",
+      "error": {"kind": "land_failed", "store_consistent": true},
+      "context": {"dirty_fetch": "issued", "capture_retained": true},
+      "expect": "retain_pending_same_artifact_or_stop_restore"
+    },
+    {
+      "name": "postfetch_land_failed_no_retention",
+      "error": {"kind": "land_failed", "store_consistent": true},
+      "context": {"dirty_fetch": "issued", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "postfetch_publish_conflict_retained",
+      "error": {"kind": "publish_conflict", "expected_old": null, "current": null},
+      "context": {"dirty_fetch": "issued", "capture_retained": true},
+      "expect": "retain_pending_same_artifact_or_stop_restore"
+    },
+    {
+      "name": "postfetch_publish_conflict_no_retention",
+      "error": {"kind": "publish_conflict", "expected_old": null, "current": null},
+      "context": {"dirty_fetch": "issued", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "uncertain_post_fetch_uncertain_retained",
+      "error": {"kind": "post_fetch_uncertain", "detail": "uncertain"},
+      "context": {"dirty_fetch": "uncertain", "capture_retained": true},
+      "expect": "retain_pending_same_artifact_or_stop_restore"
+    },
+    {
+      "name": "uncertain_post_fetch_uncertain_no_retention",
+      "error": {"kind": "post_fetch_uncertain", "detail": "uncertain"},
+      "context": {"dirty_fetch": "uncertain", "capture_retained": false},
+      "expect": "stop_restore_or_new_swap_safe_root"
+    },
+    {
+      "name": "prefetch_busy",
+      "error": {"kind": "busy", "state": "running"},
+      "context": {"dirty_fetch": "not_issued", "capture_retained": false},
+      "expect": "no_state_change"
+    },
+    {
+      "name": "postfetch_operation_id_conflict",
+      "error": {"kind": "operation_id_conflict", "op_id": "op-1", "reason": "reused"},
+      "context": {"dirty_fetch": "issued", "capture_retained": true},
+      "expect": "no_state_change"
+    }
+  ]
+}

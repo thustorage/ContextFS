@@ -38,7 +38,7 @@ from adapters_git import (GitCriuAdapter, cumulative_enabled,
                           cumulative_store_root, du_bytes,
                           wait_done_timeout_s)  # noqa: E402
 from adapters_branchfs import BranchfsCriuAdapter  # noqa: E402
-from adapters_fc import FcAgentvfsAdapter  # noqa: E402
+from adapters_fc import FcAgentvfsAdapter, phase0_enabled  # noqa: E402
 from adapters_agentenv import AgentenvFcAdapter  # noqa: E402
 from adapters_deltabox import DeltaboxSimAdapter  # noqa: E402
 from adapters_osworld import OsworldAgentenvAdapter, OsworldFcAdapter, \
@@ -538,6 +538,21 @@ def _cumulative_summary(out_dir):
               f"dedup={a['dedup_ratio']}")
 
 
+def _watch_us(t0, t1):
+    if t0 is None or t1 is None:
+        return None
+    return int((t1 - t0) * 1e6)
+
+
+def _watch_queue_depth(adapter, run_dir, serial_channel):
+    if serial_channel:
+        return getattr(adapter, "_phase0_queue_depth", None)
+    try:
+        return len(list((Path(run_dir) / "run").glob("atverb-*.json")))
+    except OSError:
+        return None
+
+
 def watch_verbs(adapter, run_dir, metrics, stop):
     """Service verbs until stopped. Handler errors become failed metric
     rows and ALWAYS respond — a dead watcher must never strand the driver."""
@@ -545,24 +560,99 @@ def watch_verbs(adapter, run_dir, metrics, stop):
           else file_verb_events(run_dir, stop))
     respond = (adapter.respond if hasattr(adapter, "respond")
                else lambda req, ok, extra=None: default_respond(run_dir, req, ok, extra))
-    for req in events:
-        ok = True
+    p0 = phase0_enabled()
+    serial_channel = hasattr(adapter, "verb_events")
+    channel = "adapter" if serial_channel else "file"
+    watch_path = Path(run_dir) / "phase0-watch.jsonl"
+    watch_buf = []
+
+    def emit(event, label, req, ts, **fields):
+        rec = {"ts": time.monotonic() if ts is None else ts,
+               "phase": "watch", "event": event, "label": label}
+        if req is not None:
+            rec["verb"] = req.get("verb")
+            rec["seq"] = req.get("seq")
+        rec.update(fields)
+        watch_buf.append(rec)
+
+    if p0:
         try:
-            m = adapter.at_verb(req["verb"], req)
-        except Exception as e:  # noqa: BLE001 — failures are data, not hangs
-            m = {"verb": req["verb"], "latency_us": 0, "status": "failed",
-                 "note": f"{type(e).__name__}: {e}"}
-            ok = False
-        respond_extra = m.pop("_respond", None)
-        m["seq"] = req["seq"]
-        m["pc"] = req.get("pc")
-        metrics.append(m)
-        respond(req, ok, respond_extra)
-        if hasattr(adapter, "post_verb"):
-            adapter.post_verb(req, m)
-        if cumulative_enabled():
-            _cumulative_row(adapter, m["seq"], m["verb"])
-        time.sleep(0.05)
+            watch_path.parent.mkdir(parents=True, exist_ok=True)
+            watch_path.write_text("")
+        except OSError:
+            pass
+    prev_loop = None
+    try:
+        for req in events:
+            label = req.get("label") or req.get("verb") or ""
+            if p0:
+                y_ts = time.monotonic()
+                emit("event_yield", label, req, y_ts,
+                     queue_depth=_watch_queue_depth(adapter, run_dir,
+                                                    serial_channel),
+                     channel=channel, wait_us=_watch_us(prev_loop, y_ts))
+                h_ts = time.monotonic()
+                emit("handler_start", label, req, h_ts,
+                     dispatch_us=_watch_us(y_ts, h_ts))
+            ok = True
+            try:
+                m = adapter.at_verb(req["verb"], req)
+            except Exception as e:  # noqa: BLE001 — failures are data, not hangs
+                m = {"verb": req["verb"], "latency_us": 0, "status": "failed",
+                     "note": f"{type(e).__name__}: {e}"}
+                ok = False
+            if p0:
+                he_ts = time.monotonic()
+                emit("handler_end", label, req, he_ts,
+                     duration_us=_watch_us(h_ts, he_ts), ok=ok,
+                     status=m.get("status"))
+            respond_extra = m.pop("_respond", None)
+            m["seq"] = req["seq"]
+            m["pc"] = req.get("pc")
+            metrics.append(m)
+            if p0:
+                r0_ts = time.monotonic()
+                emit("respond_start", label, req, r0_ts)
+            respond(req, ok, respond_extra)
+            if p0:
+                r1_ts = time.monotonic()
+                emit("respond_end", label, req, r1_ts,
+                     duration_us=_watch_us(r0_ts, r1_ts))
+            has_post = hasattr(adapter, "post_verb")
+            if p0:
+                pv0_ts = time.monotonic()
+                emit("post_verb_start", label, req, pv0_ts, hook=has_post)
+            if has_post:
+                adapter.post_verb(req, m)
+            if p0:
+                pv1_ts = time.monotonic()
+                emit("post_verb_end", label, req, pv1_ts,
+                     duration_us=_watch_us(pv0_ts, pv1_ts), hook=has_post)
+            if cumulative_enabled():
+                _cumulative_row(adapter, m["seq"], m["verb"])
+            if p0:
+                sleep0_ts = time.monotonic()
+            time.sleep(0.05)
+            if p0:
+                nl_ts = time.monotonic()
+                prev_loop = nl_ts
+                emit("next_loop", label, req, nl_ts,
+                     body_us=_watch_us(y_ts, sleep0_ts),
+                     sleep_us=_watch_us(sleep0_ts, nl_ts),
+                     loop_us=_watch_us(y_ts, nl_ts),
+                     queue_depth=_watch_queue_depth(adapter, run_dir,
+                                                    serial_channel),
+                     channel=channel)
+    finally:
+        if p0:
+            try:
+                watch_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(watch_path, "a") as fh:
+                    for rec in watch_buf:
+                        fh.write(json.dumps(rec, separators=(",", ":"))
+                                 + "\n")
+            except OSError:
+                pass
 
 
 def main():

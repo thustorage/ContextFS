@@ -24,11 +24,14 @@ Covers (p56 fail-closed + the checkpoint resume fence):
   - success sends exactly ONE Resumed (no fence double-fire)
 """
 import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -76,6 +79,7 @@ _BASE_ENV = {
     "AGENTVFS_FC_LIVE_PREFAULT": None,   # per-test override below
     "AGENTVFS_DEBUG_CK_RM_HOLD_MS": "0",
     "AS_CUMULATIVE": None,
+    "AGENTVFS_PHASE0_METRICS": None,
 }
 
 
@@ -465,6 +469,847 @@ def test_fs_only_checkpoint_fence(tmp):
         assert m["status"] == "ok" and m["ram_free"] is True
         assert a2.ckpt_root["c1"] == "r-1"
         assert len(_resumed(fc_calls2)) == 1
+
+
+def _read_jsonl(path):
+    p = Path(path)
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text().splitlines() if line]
+
+
+def _assert_event_shape(events, phase=None, labels=None):
+    last = None
+    for e in events:
+        assert isinstance(e.get("ts"), (int, float)), e
+        assert "phase" in e and "event" in e and "label" in e, e
+        if phase is not None:
+            assert e["phase"] == phase, e
+        if labels is not None:
+            assert e["label"] in labels, e
+        if last is not None:
+            assert e["ts"] >= last, f"non-monotonic ts: {e} after {last}"
+        last = e["ts"]
+
+
+class _FakeProc:
+    def __init__(self):
+        self.rc = None
+        self.killed = False
+
+    def poll(self):
+        return self.rc
+
+    def kill(self):
+        self.killed = True
+        self.rc = -9
+
+    def wait(self, timeout=None):
+        return 0 if self.rc is None else self.rc
+
+
+def test_phase0_gate_values(_tmp=None):
+    for val, expect in ((None, False), ("0", False), ("true", False),
+                        ("yes", False), ("1", True)):
+        with _env(AGENTVFS_PHASE0_METRICS=val):
+            assert adapters_fc.phase0_enabled() is expect, (val, expect)
+
+
+def test_phase0_default_off_no_difference(tmp):
+    def run_case(root, env_extra):
+        with _env(**dict(_BASE_ENV, **env_extra)):
+            a, fc_calls = _mk_adapter(root)
+            runs = _FakeRuns(
+                plan=_plan(0, json.dumps({"ranges": []}),
+                           "proof=swap-clean scope=global\n"),
+                split=(0, MANIFEST + "\n",
+                       "memstore open: 5 ms (base 1 entries, delta 0 entries)\n"))
+            m = _verb(a, runs)
+            files = sorted(str(p.relative_to(root))
+                           for p in Path(root).rglob("*") if p.is_file())
+            return m, files
+
+    off_root = Path(tmp) / "off"
+    off_root.mkdir()
+    m_off, files_off = run_case(off_root, {})
+    assert not [f for f in files_off
+                if "phase0" in f or f.endswith("prepare.json")
+                or f.endswith(".stderr.log")], files_off
+    off0_root = Path(tmp) / "off0"
+    off0_root.mkdir()
+    m_off0, files_off0 = run_case(off0_root,
+                                  {"AGENTVFS_PHASE0_METRICS": "0"})
+    assert set(m_off) == set(m_off0)
+    assert files_off == files_off0
+    on_root = Path(tmp) / "on"
+    on_root.mkdir()
+    m_on, files_on = run_case(on_root, {"AGENTVFS_PHASE0_METRICS": "1"})
+    assert set(m_off.keys()) == set(m_on.keys()), (
+        set(m_off) ^ set(m_on))
+    timing_keys = {"latency_us", "dump_us", "fs_us", "live_hash_us",
+                   "prefault_us", "dirty_fetch_us"}
+    for k in m_off:
+        if k in timing_keys:
+            continue
+        assert m_off[k] == m_on[k], (k, m_off[k], m_on[k])
+    assert "cell/phase0-events.jsonl" in files_on
+    assert "cell/run/split-c1.stderr.log" in files_on
+    assert "cell/run/prefault-plan-c1.stderr.log" in files_on
+    assert "memstore open: 5 ms" in (
+        on_root / "cell" / "run" / "split-c1.stderr.log").read_text()
+    assert not any("phase0-watch" in f or "prepare.json" in f
+                   for f in files_on)
+
+
+def test_phase0_prepare_events_and_prepare_json(tmp):
+    root = Path(tmp)
+    fixture = root / "fixture"
+    fixture.mkdir()
+    (fixture / "boot.rafs").write_bytes(b"x")
+    run_dir = root / "cell"
+    (run_dir / "run").mkdir(parents=True)
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_DAX="0", AGENTVFS_FC_POOL="0")
+    with _env(**env):
+        a = FcAgentvfsAdapter({"instance": "i", "shape": "linear",
+                               "run_dir": run_dir, "think_cap": 0,
+                               "mirror": str(root), "driver": str(root)})
+        a.sandbox = root / "sandbox"
+        a.act = a.sandbox
+        a._fixture_dir = lambda: fixture
+        a._build_fixture = mock.Mock()
+        a._write_cfg = mock.Mock()
+        a._start_nydusd = mock.Mock(return_value=mock.Mock(pid=111))
+        a._start_fc = mock.Mock(return_value=(mock.Mock(pid=222), 99))
+        a.fc = mock.Mock(return_value="")
+        a._glog_tail = mock.Mock()
+        a._baseline_full = mock.Mock()
+        with mock.patch.object(adapters_fc.os, "access", return_value=True):
+            a.prepare()
+        assert isinstance(a.prepare_s, float) and a.prepare_s >= 0
+        assert a._build_fixture.call_count == 0
+        prep = json.loads((run_dir / "prepare.json").read_text())
+        assert prep["prepare_s"] == a.prepare_s
+        events = _read_jsonl(run_dir / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="prepare", labels={"prepare"})
+        starts = [e["event"] for e in events if e["event"].endswith("_start")]
+        assert starts == [
+            "prepare_start", "fixture_check_start", "uffd_check_start",
+            "sandbox_setup_start", "cfg_write_start", "nydusd_start",
+            "fc_start", "fc_config_start", "boot_wait_start",
+            "settled_wait_start", "baseline_start",
+        ], starts
+        assert events[0]["event"] == "prepare_start"
+        assert events[0]["labels"]["restore_mode"] == "uffd"
+        assert events[0]["labels"]["ckpt_mode"] == "live_sync"
+        assert events[-1]["event"] == "prepare_end"
+        assert events[-1]["prepare_s"] == a.prepare_s
+        assert isinstance(events[-1]["duration_us"], int)
+        assert all(e.get("duration_us", 0) >= 0 for e in events
+                   if e["event"].endswith("_end"))
+
+
+def test_phase0_prepare_failure_flushes_events(tmp):
+    root = Path(tmp)
+    fixture = root / "fixture"
+    fixture.mkdir()
+    (fixture / "boot.rafs").write_bytes(b"x")
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_DAX="0", AGENTVFS_FC_POOL="0")
+
+    def make_adapter(cell):
+        run_dir = root / cell
+        (run_dir / "run").mkdir(parents=True)
+        a = FcAgentvfsAdapter({"instance": "i", "shape": "linear",
+                               "run_dir": run_dir, "think_cap": 0,
+                               "mirror": str(root), "driver": str(root)})
+        a.sandbox = root / f"{cell}-sandbox"
+        a.act = a.sandbox
+        a._fixture_dir = lambda: fixture
+        a._build_fixture = mock.Mock()
+        return a, run_dir
+
+    with _env(**env):
+        a, run_dir = make_adapter("cell")
+        with mock.patch.object(adapters_fc.os, "access", return_value=False):
+            try:
+                a.prepare()
+                raise AssertionError("UFFD permission failure must raise")
+            except RuntimeError as e:
+                assert "/dev/userfaultfd not accessible" in str(e), e
+        events = _read_jsonl(run_dir / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="prepare", labels={"prepare"})
+        assert [e["event"] for e in events] == [
+            "prepare_start", "fixture_check_start", "fixture_check_end",
+            "uffd_check_start", "prepare_error", "prepare_end",
+        ]
+        err = [e for e in events if e["event"] == "prepare_error"][0]
+        assert "RuntimeError" in err["error"]
+        assert "/dev/userfaultfd" in err["error"]
+        end = events[-1]
+        assert end["status"] == "failed"
+        assert "/dev/userfaultfd" in end["error"]
+        assert isinstance(a.prepare_s, float) and a.prepare_s >= 0
+        prep = json.loads((run_dir / "prepare.json").read_text())
+        assert prep["prepare_s"] == a.prepare_s
+        # a failing instrumentation flush must not mask the original error
+        b, run_b = make_adapter("cell2")
+        with mock.patch.object(adapters_fc.os, "access", return_value=False), \
+                mock.patch.object(FcAgentvfsAdapter, "_phase0_flush",
+                                  side_effect=RuntimeError("flush boom")):
+            try:
+                b.prepare()
+                raise AssertionError("UFFD permission failure must raise")
+            except RuntimeError as e:
+                assert "/dev/userfaultfd not accessible" in str(e), e
+                assert "flush boom" not in str(e)
+        assert run_b.exists()
+
+
+def test_phase0_watch_join_timeout_snapshot(tmp):
+    import harness
+    root = Path(tmp)
+    run_dir = root / "cell"
+    (run_dir / "run").mkdir(parents=True)
+
+    class _SlowPostAdapter:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.calls = []
+            self._phase0_queue_depth = 0
+
+        def verb_events(self, stop):
+            yield {"seq": 1, "verb": "checkpoint", "label": "c1"}
+
+        def at_verb(self, verb, req):
+            self.calls.append(("at", verb))
+            return {"verb": verb, "latency_us": 5, "status": "ok",
+                    "store_bytes_delta": 0, "rss_bytes_delta": 0}
+
+        def respond(self, req, ok, extra=None):
+            self.calls.append(("respond", req["seq"], ok))
+
+        def post_verb(self, req, m):
+            self.calls.append(("post-start", req["seq"]))
+            self.entered.set()
+            assert self.release.wait(timeout=5), "release not signaled"
+            self.calls.append(("post-end", req["seq"]))
+
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")
+    with _env(**env):
+        adapter = _SlowPostAdapter()
+        metrics = []
+        stop = threading.Event()
+        journal = harness._WatchJournal(run_dir / "phase0-watch.jsonl")
+        watcher = threading.Thread(
+            target=harness.watch_verbs,
+            args=(adapter, run_dir, metrics, stop, journal), daemon=True)
+        watcher.start()
+        assert adapter.entered.wait(timeout=2), "post_verb never started"
+        # main's join(5) times out while post_verb blocks the watcher
+        harness._stop_watch_verbs(watcher, stop, journal, join_timeout=0.1)
+        assert watcher.is_alive(), "post_verb should still block the watcher"
+        lines = [json.loads(ln) for ln in
+                 (run_dir / "phase0-watch.jsonl").read_text().splitlines()
+                 if ln]
+        _assert_event_shape(lines, phase="watch")
+        assert [e["event"] for e in lines] == [
+            "event_yield", "handler_start", "handler_end",
+            "respond_start", "respond_end", "post_verb_start"], lines
+        adapter.release.set()
+        watcher.join(timeout=2)
+        assert not watcher.is_alive()
+        lines2 = [json.loads(ln) for ln in
+                  (run_dir / "phase0-watch.jsonl").read_text().splitlines()
+                  if ln]
+        _assert_event_shape(lines2, phase="watch")
+        assert [e["event"] for e in lines2] == [
+            "event_yield", "handler_start", "handler_end",
+            "respond_start", "respond_end", "post_verb_start",
+            "post_verb_end", "next_loop"], [e["event"] for e in lines2]
+        assert len(lines2) == 8
+        assert len({e["event"] for e in lines2}) == 8
+        assert len(metrics) == 1
+
+
+def test_phase0_fork_child_done_ts_excludes_cleanup(tmp):
+    root = Path(tmp)
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_POOL="0")
+    with _env(**env):
+        a, _ = _mk_adapter(root)
+        a.fixture = root / "fixture"
+        a.sandbox = root / "sandbox"
+        a.sandbox.mkdir(parents=True)
+        a.act = a.sandbox
+        a.ckpt_snap["c1"] = root / "snap-c1.vmstate"
+        a.ckpt_manifest["c1"] = "b" * 64
+        a.ckpt_seq = {"c1": 2}
+        a.last_ckpt = "c1"
+        a._mem_depth_promote = mock.Mock(return_value=1)
+        a._start_serve_family = mock.Mock(return_value=_FakeProc())
+        a._start_nydusd = mock.Mock(return_value=_FakeProc())
+
+        def fake_start_fc(dir, glog_path=None):
+            d = Path(dir)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "store").mkdir(exist_ok=True)
+            gp = Path(glog_path or (d / "guest.log"))
+            gp.parent.mkdir(parents=True, exist_ok=True)
+            gp.write_text("ASRUN_DONE\n")
+            fd = os.open(os.devnull, os.O_WRONLY)
+            return _FakeProc(), fd
+
+        a._start_fc = fake_start_fc
+        du_times = []
+
+        def slow_sh_out(cmd, **kw):
+            assert os.path.basename(cmd[0]) == "du", cmd
+            du_times.append(time.monotonic())
+            time.sleep(0.35)
+            du_times.append(time.monotonic())
+            return "0\t/store"
+
+        with mock.patch.object(
+                adapters_fc.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                mock.patch.object(adapters_fc, "sh_out",
+                                  side_effect=slow_sh_out):
+            m = a.at_verb("fork", {"label": "f1", "n": 1, "pc": 10,
+                                   "seq": 3})
+        assert m["status"] == "ok"
+        assert len(du_times) == 2
+        assert du_times[1] - du_times[0] >= 0.3
+        events = _read_jsonl(root / "cell" / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="fork", labels={"f1"})
+        cd = [e for e in events if e["event"] == "child_done"][0]
+        assert cd["ts"] <= du_times[0], (cd["ts"], du_times)
+        assert cd["ts"] < du_times[1] - 0.25, (cd["ts"], du_times)
+        fork_start = events[0]
+        assert fork_start["event"] == "fork_start"
+        diff = (cd["ts"] - fork_start["ts"]) - cd["done_us"] / 1e6
+        assert abs(diff) < 0.05, (diff, cd["done_us"])
+        assert cd["done_us"] == m["children"][0]["done_us"]
+
+
+def test_phase0_baseline_events_and_stderr(tmp):
+    root = Path(tmp)
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")
+    with _env(**env):
+        a, _ = _mk_adapter(root)
+        a.sandbox = root / "sandbox"
+        a.sandbox.mkdir(parents=True)
+        a.act = a.sandbox
+        (a.sandbox / "snap-baseline.mem").write_bytes(b"x")
+        fc_calls = []
+        a.fc = lambda method, path, body: (
+            fc_calls.append((method, path, body)) or "")
+
+        def fake_run(argv, **kw):
+            exe = os.path.basename(argv[0])
+            if exe == "store_dump":
+                return subprocess.CompletedProcess(
+                    argv, 0, "branch=main root=abc\n", "")
+            if exe == "memsnap":
+                return subprocess.CompletedProcess(
+                    argv, 0, MANIFEST + "\n",
+                    "memstore open: 4 ms (base 1 entries, delta 0 entries)\n")
+            if exe == "du":
+                return subprocess.CompletedProcess(argv, 0, "1234\t/store\n", "")
+            raise AssertionError(f"unexpected subprocess call: {argv}")
+
+        with mock.patch.object(adapters_fc.subprocess, "run",
+                               side_effect=fake_run):
+            a._baseline_full()
+        a._phase0_flush()
+        assert a.mem_base == MANIFEST
+        rec = json.loads((a.run_dir / "run"
+                          / "prepare-baseline.json").read_text())
+        assert rec["manifest"] == MANIFEST
+        assert rec["fs_root"] == "abc"
+        assert rec["store_bytes"] == 1234
+        assert isinstance(rec["snap_us"], int) and isinstance(rec["split_us"], int)
+        events = _read_jsonl(a.run_dir / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="prepare", labels={"prepare"})
+        assert [e["event"] for e in events] == [
+            "baseline_pause_patch_start", "baseline_pause_patch_end",
+            "baseline_snapshot_create_start", "baseline_snapshot_create_end",
+            "baseline_resume_patch_start", "baseline_resume_patch_end",
+            "baseline_store_dump_start", "baseline_store_dump_end",
+            "baseline_split_start", "baseline_split_end",
+            "baseline_store_du_start", "baseline_store_du_end",
+        ]
+        assert [c[1] for c in fc_calls] == [
+            "/vm", "/snapshot/create", "/vm"]
+        assert fc_calls[0][2] == {"state": "Paused"}
+        assert fc_calls[2][2] == {"state": "Resumed"}
+        assert (a.run_dir / "run" / "split-baseline.stderr.log").read_text() \
+            == "memstore open: 4 ms (base 1 entries, delta 0 entries)\n"
+
+
+def test_phase0_checkpoint_events_and_pause_window(tmp):
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")
+    with _env(**env):
+        a, fc_calls = _mk_adapter(tmp)
+        runs = _FakeRuns(
+            plan=_plan(0, json.dumps({"ranges": []}),
+                       "proof=swap-clean scope=global\n"),
+            split=(0, MANIFEST + "\n",
+                   "memstore open: 12 ms (base 2 entries, delta 1 entries)\n"))
+        m = _verb(a, runs, label="c1", seq=7)
+        assert m["status"] == "ok" and m["snap_type"] == "Diff"
+        events = _read_jsonl(Path(tmp) / "cell" / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="checkpoint", labels={"c1"})
+        names = [e["event"] for e in events]
+        assert names == [
+            "checkpoint_start", "pause_patch_start", "pause_patch_end",
+            "snapshot_create_start", "snapshot_create_end",
+            "runtime_prepare_start", "runtime_prepare_end",
+            "live_memfd_start", "live_memfd_end",
+            "prefault_start", "prefault_end",
+            "capture_split_start", "capture_split_end",
+            "present_census_start", "present_census_end",
+            "resume_patch_start", "resume_patch_end", "pause_window",
+            "runtime_publish_start", "runtime_publish_end",
+            "store_du_start", "store_du_end", "checkpoint_end",
+        ], names
+        start = events[0]
+        assert start["mode"] == "live_sync"
+        assert start["labels"]["restore_mode"] == "uffd"
+        assert start["labels"]["rollback_mode"] in ("restore_uffd",
+                                                    "inplace_fs")
+        assert start["labels"]["ckpt_mode"] == "live_sync"
+        end = events[-1]
+        assert end["mode"] == "live_sync"
+        assert end["status"] == "ok" and end["snap_type"] == "Diff"
+        assert end["latency_us"] == m["latency_us"]
+        assert end["live"] is True and end["full"] is False
+        assert end["defer"] is False
+        pw = [e for e in events if e["event"] == "pause_window"][0]
+        assert pw["label"] == "c1"
+        assert isinstance(pw["full_pause_window_us"], int)
+        assert isinstance(pw["paused_interval_us"], int)
+        assert 0 <= pw["paused_interval_us"] <= pw["full_pause_window_us"]
+        bd = pw["breakdown"]
+        for k in ("pause_patch_us", "snapshot_create_us",
+                  "runtime_prepare_us", "dirty_fetch_us", "prefault_us",
+                  "capture_split_us", "file_split_us",
+                  "present_census_us", "resume_patch_us"):
+            assert k in bd, k
+        for k in ("pause_patch_us", "snapshot_create_us",
+                  "runtime_prepare_us", "prefault_us",
+                  "capture_split_us", "present_census_us",
+                  "resume_patch_us"):
+            assert isinstance(bd[k], int) and bd[k] >= 0, (k, bd[k])
+        assert bd["dirty_fetch_us"] is None and bd["file_split_us"] is None
+        split_err = (Path(tmp) / "cell" / "run"
+                     / "split-c1.stderr.log").read_text()
+        assert "memstore open: 12 ms" in split_err
+        pf_err = (Path(tmp) / "cell" / "run"
+                  / "prefault-plan-c1.stderr.log").read_text()
+        assert "proof=swap-clean" in pf_err
+
+
+def test_phase0_checkpoint_failure_fence_events(tmp):
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")
+    with _env(**env):
+        a, fc_calls = _mk_adapter(tmp)
+        runs = _FakeRuns(plan=_plan(7, "", "gate\n"))
+        try:
+            _verb(a, runs, label="c1", seq=7)
+            raise AssertionError("a nonzero census exit must fail the verb")
+        except RuntimeError as e:
+            assert "plan-exit-7" in str(e), e
+        events = _read_jsonl(Path(tmp) / "cell" / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="checkpoint", labels={"c1"})
+        names = [e["event"] for e in events]
+        assert names[0] == "checkpoint_start"
+        assert "prefault_end" in names
+        assert "resume_fence_start" in names and "resume_fence_end" in names
+        assert names.index("resume_fence_start") > names.index("prefault_end")
+        assert names[-1] == "resume_fence_end"
+
+
+def test_phase0_fs_only_checkpoint_events(tmp):
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_CKPT="fs", AGENTVFS_FC_ROLLBACK="inplace")
+    with _env(**env):
+        a, fc_calls = _mk_adapter(tmp)
+
+        def daemon(method, path, body=None):
+            assert path == "/api/v2/agentvfs/checkpoint"
+            return '{"root": "r-1", "harvest": {}}'
+
+        a.api = daemon
+        m = _verb(a, _FakeRuns())
+        assert m["snap_type"] == "fs-only" and m["ram_free"] is True
+        events = _read_jsonl(Path(tmp) / "cell" / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="checkpoint", labels={"c1"})
+        names = [e["event"] for e in events]
+        assert names == [
+            "checkpoint_start", "pause_patch_start", "pause_patch_end",
+            "fs_checkpoint_start", "fs_checkpoint_end",
+            "resume_patch_start", "resume_patch_end", "pause_window",
+            "store_du_start", "store_du_end", "checkpoint_end",
+        ], names
+        assert events[0]["mode"] == "fs_only"
+        assert events[0]["labels"]["ckpt_mode"] == "fs_only"
+        assert events[-1]["snap_type"] == "fs-only"
+        pw = [e for e in events if e["event"] == "pause_window"][0]
+        assert isinstance(pw["breakdown"]["fs_checkpoint_us"], int)
+        assert 0 <= pw["paused_interval_us"] <= pw["full_pause_window_us"]
+
+
+def test_phase0_rollback_events_and_modes(tmp):
+    root = Path(tmp)
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_ROLLBACK="restore", AGENTVFS_FC_POOL="0")
+    with _env(**env):
+        a, fc_calls = _mk_adapter(root / "restore")
+        a.restore_mode = "uffd"
+        a.ckpt_root["c1"] = "/root-1"
+        a.ckpt_snap["c1"] = root / "snap.vmstate"
+        a.ckpt_manifest["c1"] = "a" * 64
+        a.ckpt_seq = {"c1": 4}
+        a.last_ckpt = "c1"
+        fd0 = os.open(root / "fifo0", os.O_RDWR | os.O_CREAT)
+        fd1 = os.open(root / "fifo1", os.O_RDWR | os.O_CREAT)
+        a.fifo_fd = fd0
+        act = root / "act"
+        act.mkdir()
+        a.api = mock.Mock(return_value='{"ok": true}')
+        a._kill_active = mock.Mock()
+        a._pool_claim = mock.Mock(return_value={
+            "dir": act, "fc": _FakeProc(), "fifo_fd": fd1})
+        a._serve_claim = mock.Mock(return_value=(act, _FakeProc(), True))
+        a._write_cfg = mock.Mock()
+        a._start_nydusd = mock.Mock(return_value=_FakeProc())
+        a.fc = mock.Mock(return_value="")
+        a._mem_depth_promote = mock.Mock()
+        m = a.at_verb("rollback", {"label": "c1", "seq": 5,
+                                   "resume_step": 6})
+        assert m["status"] == "ok" and m["fs_us"] >= 0
+        events = _read_jsonl(root / "restore" / "cell"
+                             / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="rollback", labels={"c1"})
+        names = [e["event"] for e in events]
+        assert names == [
+            "rollback_start", "fs_rollback_api_start",
+            "fs_rollback_api_end", "kill_active_start", "kill_active_end",
+            "pool_claim_start", "pool_claim_end",
+            "serve_claim_start", "serve_claim_end",
+            "cfg_write_start", "cfg_write_end",
+            "nydusd_start", "nydusd_end",
+            "pin_rollback_api_start", "pin_rollback_api_end",
+            "snapshot_load_start", "snapshot_load_end",
+            "go_write_start", "go_write_end",
+            "mem_depth_promote_start", "mem_depth_promote_end",
+            "rollback_end",
+        ], names
+        assert events[0]["mode"] == "restore_uffd"
+        assert events[0]["labels"]["restore_mode"] == "uffd"
+        assert events[0]["labels"]["rollback_mode"] == "restore_uffd"
+        assert events[-1]["mode"] == "restore_uffd"
+        assert events[-1]["latency_us"] == m["latency_us"]
+        assert events[-1]["status"] == "ok"
+        os.close(fd1)
+
+    env2 = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+                AGENTVFS_FC_ROLLBACK="inplace", AGENTVFS_FC_POOL="0")
+    with _env(**env2):
+        a, fc_calls = _mk_adapter(root / "inplace")
+        a.sandbox.mkdir(parents=True, exist_ok=True)
+        (a.sandbox / "guest.log").write_text(
+            "RBDRAIN_SYNCED seq=5 ops=0 stop_ms=1 sync_ms=2\n")
+        a.ckpt_root["c1"] = "/root-1"
+        a.ckpt_seq = {"c1": 4}
+        fd = os.open(root / "fifo", os.O_RDWR | os.O_CREAT)
+        a.fifo_fd = fd
+        a.api = mock.Mock(return_value=json.dumps({
+            "head": "/root-1", "delta": {"ops": [], "open_rewound": []}}))
+        m = a.at_verb("rollback", {"label": "c1", "seq": 5,
+                                   "resume_step": 6})
+        assert m["inplace"] is True and m["status"] == "ok"
+        events = _read_jsonl(root / "inplace" / "cell"
+                             / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="rollback", labels={"c1"})
+        names = [e["event"] for e in events]
+        assert names == [
+            "rollback_start", "drain_wait_start", "drain_wait_end",
+            "inplace_rollback_api_start", "inplace_rollback_api_end",
+            "go_write_start", "go_write_end", "rollback_end",
+        ], names
+        assert events[0]["mode"] == "inplace_fs"
+        assert events[0]["labels"]["rollback_mode"] == "inplace_fs"
+        assert events[0]["drained"] is True
+        assert events[-1]["inplace"] is True
+        assert events[-1]["latency_us"] == m["latency_us"]
+        os.close(fd)
+
+
+def test_phase0_fork_events(tmp):
+    root = Path(tmp)
+    env = dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1",
+               AGENTVFS_FC_POOL="0")
+    with _env(**env):
+        a, fc_calls = _mk_adapter(root)
+        a.fixture = root / "fixture"
+        a.sandbox = root / "sandbox"
+        a.sandbox.mkdir(parents=True)
+        a.act = a.sandbox
+        a.ckpt_snap["c1"] = root / "snap-c1.vmstate"
+        a.ckpt_manifest["c1"] = "b" * 64
+        a.ckpt_seq = {"c1": 2}
+        a.last_ckpt = "c1"
+        a._mem_depth_promote = mock.Mock(return_value=1)
+        a._start_serve_family = mock.Mock(return_value=_FakeProc())
+        a._start_nydusd = mock.Mock(return_value=_FakeProc())
+
+        def fake_start_fc(dir, glog_path=None):
+            gp = Path(glog_path or (Path(dir) / "guest.log"))
+            gp.parent.mkdir(parents=True, exist_ok=True)
+            gp.write_text("ASRUN_DONE\n")
+            fd = os.open(os.devnull, os.O_WRONLY)
+            return _FakeProc(), fd
+
+        a._start_fc = fake_start_fc
+        with mock.patch.object(
+                adapters_fc.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, "", "")):
+            m = a.at_verb("fork", {"label": "f1", "n": 1, "pc": 10,
+                                   "seq": 3})
+        assert m["status"] == "ok"
+        assert m["children"][0]["done"] is True
+        events = _read_jsonl(root / "cell" / "phase0-events.jsonl")
+        _assert_event_shape(events, phase="fork", labels={"f1"})
+        names = [e["event"] for e in events]
+        assert names[0] == "fork_start" and names[-1] == "fork_end"
+        for stage in ("setup", "family_serve", "spawn_join", "go",
+                      "children_wait", "family_serve_wait"):
+            assert f"{stage}_start" in names, (stage, names)
+            assert f"{stage}_end" in names, (stage, names)
+        assert "child_spawn_start" in names and "child_spawn_end" in names
+        assert "child_load_start" in names and "child_load_end" in names
+        assert "child_done" in names
+        main_events = {
+            "fork_start", "setup_start", "setup_end",
+            "family_serve_start", "family_serve_end",
+            "spawn_join_start", "spawn_join_end", "go_start", "go_end",
+            "children_wait_start", "children_wait_end",
+            "family_serve_wait_start", "family_serve_wait_end",
+            "fork_end"}
+        main_order = [n for n in names if n in main_events]
+        assert main_order == [
+            "fork_start", "setup_start", "setup_end",
+            "family_serve_start", "family_serve_end",
+            "spawn_join_start", "spawn_join_end", "go_start", "go_end",
+            "children_wait_start", "children_wait_end",
+            "family_serve_wait_start", "family_serve_wait_end",
+            "fork_end"], main_order
+        start = events[0]
+        assert start["mode"] == "uffd_family_serve"
+        assert start["family_serve"] is True
+        assert start["labels"]["restore_mode"] == "uffd"
+        assert events[-1]["status"] == "ok"
+        assert events[-1]["latency_us"] == m["latency_us"]
+        child_ev = [e for e in events if e["event"] == "child_done"][0]
+        assert child_ev["idx"] == 1 and child_ev["done"] is True
+        assert child_ev["done_us"] == m["children"][0]["done_us"]
+
+
+def test_phase0_watch_events_and_queue(tmp):
+    import harness
+
+    class _WatchAdapter:
+        def __init__(self):
+            self.calls = []
+            self._phase0_queue_depth = 1
+
+        def verb_events(self, stop):
+            yield {"seq": 1, "verb": "checkpoint", "label": "c1"}
+            self._phase0_queue_depth = 0
+            yield {"seq": 2, "verb": "rollback", "label": "r1"}
+
+        def at_verb(self, verb, req):
+            self.calls.append(("at", verb))
+            return {"verb": verb, "latency_us": 5, "status": "ok",
+                    "store_bytes_delta": 0, "rss_bytes_delta": 0}
+
+        def respond(self, req, ok, extra=None):
+            self.calls.append(("respond", req["seq"], ok))
+
+        def post_verb(self, req, m):
+            self.calls.append(("post", req["seq"]))
+
+    for mode, expect_events in (("off", False), ("on", True)):
+        root = Path(tmp) / mode
+        run_dir = root / "cell"
+        (run_dir / "run").mkdir(parents=True)
+        env = dict(_BASE_ENV)
+        if mode == "on":
+            env["AGENTVFS_PHASE0_METRICS"] = "1"
+        with _env(**env):
+            adapter = _WatchAdapter()
+            metrics = []
+            stop = threading.Event()
+            harness.watch_verbs(adapter, run_dir, metrics, stop)
+        assert len(metrics) == 2
+        assert [c[0] for c in adapter.calls] == [
+            "at", "respond", "post", "at", "respond", "post"]
+        p = run_dir / "phase0-watch.jsonl"
+        if not expect_events:
+            assert not p.exists()
+            continue
+        lines = [json.loads(ln) for ln in p.read_text().splitlines() if ln]
+        _assert_event_shape(lines, phase="watch")
+        assert len(lines) == 16, len(lines)
+        for i, (label, seq, verb) in enumerate((
+                ("c1", 1, "checkpoint"), ("r1", 2, "rollback"))):
+            chunk = lines[i * 8:(i + 1) * 8]
+            assert [e["event"] for e in chunk] == [
+                "event_yield", "handler_start", "handler_end",
+                "respond_start", "respond_end", "post_verb_start",
+                "post_verb_end", "next_loop"], [e["event"] for e in chunk]
+            assert all(e["label"] == label and e["seq"] == seq
+                       and e["verb"] == verb for e in chunk)
+            assert chunk[0]["channel"] == "adapter"
+            assert chunk[0]["queue_depth"] == 1 - i
+            assert chunk[-1]["queue_depth"] == 1 - i
+            assert isinstance(chunk[1]["dispatch_us"], int)
+            assert isinstance(chunk[2]["duration_us"], int)
+            assert isinstance(chunk[4]["duration_us"], int)
+            assert isinstance(chunk[6]["duration_us"], int)
+            assert chunk[5]["hook"] is True and chunk[6]["hook"] is True
+            assert chunk[2]["ok"] is True and chunk[2]["status"] == "ok"
+            if i == 0:
+                assert chunk[0]["wait_us"] is None
+            else:
+                assert isinstance(chunk[0]["wait_us"], int)
+            assert isinstance(chunk[-1]["loop_us"], int)
+            assert chunk[-1]["loop_us"] >= chunk[-1]["body_us"] >= 0
+            assert isinstance(chunk[-1]["sleep_us"], int)
+
+    run2 = Path(tmp) / "fileq" / "cell"
+    (run2 / "run").mkdir(parents=True)
+    for i in (1, 2):
+        (run2 / "run" / f"atverb-{i}.json").write_text("{}")
+
+    class _NoVerbAdapter:
+        pass
+
+    assert harness._watch_queue_depth(_NoVerbAdapter(), run2, False) == 2
+
+    with _env(**dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")):
+        a, _ = _mk_adapter(Path(tmp) / "serial")
+        a.sandbox.mkdir(parents=True, exist_ok=True)
+        (a.sandbox / "guest.log").write_text(
+            'ATVERB 1 checkpoint {"label": "c1"}\n'
+            'ATVERB 2 rollback {"label": "r1"}\n')
+        stop = threading.Event()
+        gen = a.verb_events(stop)
+        r1 = next(gen)
+        assert r1["seq"] == 1 and r1["verb"] == "checkpoint"
+        assert a._phase0_queue_depth == 1
+        r2 = next(gen)
+        assert r2["seq"] == 2 and r2["verb"] == "rollback"
+        assert a._phase0_queue_depth == 0
+        gen.close()
+        stop.set()
+
+
+def test_phase0_stderr_saving(tmp):
+    root = Path(tmp)
+
+    class _P:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    with _env(**_BASE_ENV):
+        a, _ = _mk_adapter(root / "off")
+        a.fixture = root / "fixture"
+        calls = []
+
+        def fake_popen(argv, **kw):
+            calls.append(kw)
+            d = Path(argv[argv.index("--sock") + 1]).parent
+            (d / "vhost.sock").touch()
+            (d / "api.sock").touch()
+            return _P()
+
+        d_off = root / "off" / "ny"
+        d_off.mkdir(parents=True)
+        with mock.patch.object(adapters_fc.subprocess, "Popen",
+                               side_effect=fake_popen):
+            a._start_nydusd(d_off)
+        assert calls[-1]["stderr"] == subprocess.DEVNULL
+        assert not (d_off / "nydusd.stderr.log").exists()
+
+    with _env(**dict(_BASE_ENV, AGENTVFS_PHASE0_METRICS="1")):
+        a2, _ = _mk_adapter(root / "on")
+        a2.fixture = root / "fixture"
+        calls = []
+
+        def fake_popen2(argv, **kw):
+            calls.append(kw)
+            d = Path(argv[argv.index("--sock") + 1]).parent
+            (d / "vhost.sock").touch()
+            (d / "api.sock").touch()
+            return _P()
+
+        d_on = root / "on" / "ny"
+        d_on.mkdir(parents=True)
+        with mock.patch.object(adapters_fc.subprocess, "Popen",
+                               side_effect=fake_popen2):
+            a2._start_nydusd(d_on)
+        assert calls[-1]["stderr"] != subprocess.DEVNULL
+        assert calls[-1]["stderr"].closed is True
+        assert (d_on / "nydusd.stderr.log").exists()
+        cp = subprocess.CompletedProcess(
+            ["memsnap"], 0, json.dumps({"version": 4, "depth": 1}),
+            "memstore open: 3 ms (base 1 entries, delta 0 entries)\n")
+        with mock.patch.object(adapters_fc.subprocess, "run",
+                               return_value=cp):
+            info = a2._manifest_head_info("f" * 64)
+        assert info["depth"] == 1
+        a2._phase0_flush()
+        mh = (root / "on" / "cell" / "run"
+              / f"manifest-head-{'f' * 12}.stderr.log")
+        assert "memstore open: 3 ms" in mh.read_text()
+        sb = root / "on" / "sandbox"
+        sb.mkdir()
+        (sb / "nydusd.stderr.log").write_text("main-open\n")
+        (sb / "pool-1").mkdir()
+        (sb / "pool-1" / "nydusd.stderr.log").write_text("pool-open\n")
+        a2.sandbox = sb
+        a2._phase0_archive_nydusd_stderr()
+        run_dir = root / "on" / "cell" / "run"
+        assert (run_dir / "nydusd.stderr.log").read_text() == "main-open\n"
+        assert (run_dir / "nydusd-pool-1.stderr.log").read_text() == "pool-open\n"
+
+        class _DeferProc:
+            returncode = 0
+
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("landed " + "c" * 64 + "\n")
+                self.stderr = io.StringIO("memstore open: 9 ms\n")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        proc = _DeferProc()
+        a2.pending_mem_land = ("c2", "c" * 64, proc, 1, None)
+        out = a2._land_pending_mem()
+        assert out["mem_watermark"] == "landed"
+        a2._phase0_flush()
+        assert "memstore open: 9 ms" in (
+            run_dir / "split-c2.stderr.log").read_text()
 
 
 def main():

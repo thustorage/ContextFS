@@ -279,6 +279,11 @@ STORE_DUMP = os.environ.get(
 FIX = Path(os.environ.get("AGENTVFS_FC_FIXTURE", "/mnt/disk/agentstate/fc-fixture"))
 
 
+def phase0_enabled():
+    """Phase 0 measurement gate: only AGENTVFS_PHASE0_METRICS=1 enables."""
+    return os.environ.get("AGENTVFS_PHASE0_METRICS") == "1"
+
+
 def sh(cmd, check=True, **kw):
     return subprocess.run(cmd, check=check, **kw)
 
@@ -450,6 +455,13 @@ class FcAgentvfsAdapter:
         # window open) must never send a stray Resumed. Rollback/fork
         # pauses don't touch the flag — the fence is checkpoint-scoped.
         self.ckpt_paused = False
+        # Phase 0 measurement (AGENTVFS_PHASE0_METRICS=1 only): prepare
+        # wall plus the event buffer flushed to run_dir/phase0-events.jsonl
+        self.prepare_s = None
+        self._phase0_lock = threading.Lock()
+        self._phase0_buf = []
+        self._phase0_stderr_buf = []
+        self._phase0_queue_depth = 0
 
     def _store(self):
         """The cell's pack store dir (17-F1: AGENTVFS_FC_STORE_BASE override)."""
@@ -777,6 +789,154 @@ class FcAgentvfsAdapter:
             return None
         return None
 
+    @staticmethod
+    def _phase0_us(t0, t1):
+        if t0 is None or t1 is None:
+            return None
+        return int((t1 - t0) * 1e6)
+
+    def _p0_labels(self):
+        restore = self.restore_mode
+        if restore == "file":
+            rollback_mode = "restore_file"
+        elif self._rollback_inplace_enabled():
+            rollback_mode = "inplace_block" if self._block() else "inplace_fs"
+        else:
+            rollback_mode = "restore_uffd"
+        if self.ckpt_fs_only:
+            ckpt_mode = "fs_only"
+        elif self._live() and restore != "file":
+            ckpt_mode = "live_defer" if self._async_land() else "live_sync"
+        else:
+            ckpt_mode = "file"
+        return {
+            "restore_mode": restore,
+            "rollback_mode": rollback_mode,
+            "ckpt_mode": ckpt_mode,
+            "block": self._block(),
+            "dax": self._dax(),
+            "live": self._live(),
+            "track_dirty": self._track_dirty(),
+            "live_prefault": self._live_prefault(),
+            "async_land": self._async_land(),
+            "sparse": self._sparse_enabled(),
+            "pool_size": self.pool_size,
+        }
+
+    def _phase0_event(self, phase, event, label, ts=None, **fields):
+        if not phase0_enabled():
+            return
+        rec = {"ts": time.monotonic() if ts is None else ts,
+               "phase": phase, "event": event, "label": label}
+        rec.update(fields)
+        with self._phase0_lock:
+            self._phase0_buf.append(rec)
+
+    def _phase0_begin(self, phase, stage, label, **fields):
+        if not phase0_enabled():
+            return None
+        t0 = time.monotonic()
+        if stage == phase:
+            labels = self._p0_labels()
+            fields.setdefault("labels", labels)
+            if phase == "checkpoint":
+                fields.setdefault("mode", labels["ckpt_mode"])
+            elif phase == "rollback":
+                fields.setdefault("mode", labels["rollback_mode"])
+        self._phase0_event(phase, f"{stage}_start", label, ts=t0, **fields)
+        return t0
+
+    def _phase0_end(self, phase, stage, label, t0, **fields):
+        if t0 is None:
+            return None
+        t1 = time.monotonic()
+        fields["duration_us"] = self._phase0_us(t0, t1)
+        if stage == phase:
+            labels = self._p0_labels()
+            fields.setdefault("labels", labels)
+            if phase == "checkpoint":
+                fields.setdefault("mode", labels["ckpt_mode"])
+            elif phase == "rollback":
+                fields.setdefault("mode", labels["rollback_mode"])
+        self._phase0_event(phase, f"{stage}_end", label, ts=t1, **fields)
+        return t1
+
+    def _phase0_flush(self):
+        if not phase0_enabled():
+            return
+        with self._phase0_lock:
+            recs = self._phase0_buf
+            stderrs = self._phase0_stderr_buf
+            self._phase0_buf = []
+            self._phase0_stderr_buf = []
+        if not recs and not stderrs:
+            return
+        try:
+            path = Path(self.run_dir) / "phase0-events.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a") as fh:
+                for rec in recs:
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        except OSError:
+            pass
+        for name, text in stderrs:
+            try:
+                path = Path(self.run_dir) / "run" / f"{name}.stderr.log"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "a") as fh:
+                    fh.write(text or "")
+            except OSError:
+                pass
+
+    def _phase0_save_stderr(self, name, text):
+        if not phase0_enabled():
+            return
+        with self._phase0_lock:
+            self._phase0_stderr_buf.append((name, text))
+
+    def _phase0_archive_nydusd_stderr(self):
+        if not phase0_enabled():
+            return
+        import shutil
+        base = Path(self.sandbox)
+        run = Path(self.run_dir) / "run"
+        try:
+            run.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        for src in base.rglob("nydusd.stderr.log"):
+            rel = src.relative_to(base)
+            if len(rel.parts) == 1:
+                dst = run / "nydusd.stderr.log"
+            else:
+                dst = run / ("nydusd-" + "-".join(rel.parts[:-1])
+                             + ".stderr.log")
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
+
+    def _phase0_write_prepare(self):
+        if not phase0_enabled():
+            return
+        try:
+            path = Path(self.run_dir) / "prepare.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"prepare_s": self.prepare_s}) + "\n")
+        except OSError:
+            pass
+
+    def _phase0_pause_window(self, label, pause_t0, paused_t1,
+                             resume_t0, resume_t1, breakdown, ts=None):
+        if pause_t0 is None or paused_t1 is None \
+                or resume_t0 is None or resume_t1 is None:
+            return
+        self._phase0_event(
+            "checkpoint", "pause_window", label, ts=ts,
+            full_pause_window_us=self._phase0_us(pause_t0, resume_t1),
+            paused_interval_us=self._phase0_us(paused_t1, resume_t0),
+            breakdown=breakdown)
+
     def _fixture_bootstrap(self):
         return self.fixture / ("boot-dax.rafs" if self._dax() else "boot.rafs")
 
@@ -1035,10 +1195,21 @@ class FcAgentvfsAdapter:
                 "--bootstrap", str(self._fixture_bootstrap())]
         if self._request_queues() != 1:
             argv += ["--request-queues", str(self._request_queues())]
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, env=env)
+        stderr_arg = subprocess.DEVNULL
+        stderr_fh = None
+        if phase0_enabled():
+            ep = Path(dir) / "nydusd.stderr.log"
+            ep.parent.mkdir(parents=True, exist_ok=True)
+            stderr_fh = open(ep, "ab", buffering=0)
+            stderr_arg = stderr_fh
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=stderr_arg, env=env)
+        finally:
+            if stderr_fh is not None:
+                stderr_fh.close()
         deadline = time.time() + 30
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -1242,6 +1413,41 @@ class FcAgentvfsAdapter:
         sh(argv)
 
     def prepare(self):
+        t_prepare = time.perf_counter()
+        p0_prepare = self._phase0_begin("prepare", "prepare", "prepare")
+        err = None
+        try:
+            self._prepare_stages()
+        except BaseException as exc:  # noqa: BLE001 — re-raised unchanged
+            err = exc
+            try:
+                self._phase0_event(
+                    "prepare", "prepare_error", "prepare",
+                    error=f"{type(exc).__name__}: {exc}")
+            except BaseException:  # noqa: BLE001 — never mask original
+                pass
+            raise
+        finally:
+            try:
+                self.prepare_s = time.perf_counter() - t_prepare
+                if err is None:
+                    self._phase0_end("prepare", "prepare", "prepare",
+                                     p0_prepare, prepare_s=self.prepare_s)
+                else:
+                    self._phase0_end(
+                        "prepare", "prepare", "prepare", p0_prepare,
+                        prepare_s=self.prepare_s, status="failed",
+                        error=f"{type(err).__name__}: {err}")
+                self._phase0_write_prepare()
+            except BaseException:  # noqa: BLE001 — never mask original
+                pass
+            try:
+                self._phase0_flush()
+            except BaseException:  # noqa: BLE001 — never mask original
+                pass
+
+    def _prepare_stages(self):
+        p0 = self._phase0_begin("prepare", "fixture_check", "prepare")
         self.fixture = self._fixture_dir()
         boot = self.fixture / "boot.rafs"
         if not boot.exists() or boot.stat().st_size == 0:
@@ -1251,10 +1457,14 @@ class FcAgentvfsAdapter:
             # DAX pack variant (uncompressed blob); the record fixture stays
             # untouched — separate boot-dax.rafs / blobs-dax / irfs-dax files
             self._build_fixture(dax=True)
+        self._phase0_end("prepare", "fixture_check", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "uffd_check", "prepare")
         if self.restore_mode != "file" and \
                 not os.access("/dev/userfaultfd", os.R_OK | os.W_OK):
             raise RuntimeError("/dev/userfaultfd not accessible; "
                                "run: sudo chmod 0666 /dev/userfaultfd")
+        self._phase0_end("prepare", "uffd_check", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "sandbox_setup", "prepare")
         self.sandbox.mkdir(parents=True, exist_ok=True)
         if self._census():
             # Phase 16 census output dir: one global set covers both
@@ -1267,11 +1477,21 @@ class FcAgentvfsAdapter:
         if self.restore_mode == "file" and self._hugepages():
             raise RuntimeError("AGENTVFS_FC_HUGEPAGES needs uffd mode: FC cannot "
                                "File-load a hugetlbfs-backed snapshot")
+        self._phase0_end("prepare", "sandbox_setup", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "cfg_write", "prepare")
         self._write_cfg(self.sandbox)
+        self._phase0_end("prepare", "cfg_write", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "nydusd", "prepare")
         self.nydusd_proc = self._start_nydusd(self.sandbox)
+        self._phase0_end("prepare", "nydusd", "prepare", p0)
         if self._block():
+            p0 = self._phase0_begin("prepare", "block_prepare", "prepare")
             self._block_prepare()
+            self._phase0_end("prepare", "block_prepare", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "fc", "prepare")
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
+        self._phase0_end("prepare", "fc", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "fc_config", "prepare")
         self.fc("PUT", "/machine-config",
                 # track_dirty_pages ON by default on the fs arm (p64 leg C,
                 # 2026-08-26 owner decision; AGENTVFS_FC_TRACK=0 opts out):
@@ -1404,10 +1624,16 @@ class FcAgentvfsAdapter:
                 "is_root_device": False,
                 "is_read_only": False})
         self.fc("PUT", "/actions", {"action_type": "InstanceStart"})
+        self._phase0_end("prepare", "fc_config", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "boot_wait", "prepare")
         self._glog_tail("ASRUN_BOOT", timeout=180)
+        self._phase0_end("prepare", "boot_wait", "prepare", p0)
         if self.pool_size:
+            p0 = self._phase0_begin("prepare", "pool_spawn", "prepare")
             self._pool_spawn()  # first warm FC; FC-only pool has no fs state
+            self._phase0_end("prepare", "pool_spawn", "prepare", p0)
         if self.restore_mode != "file":
+            p0 = self._phase0_begin("prepare", "settled_wait", "prepare")
             if self._settled_baseline() and self._prefault():
                 # p83: baseline the SETTLED RAM — wait for the guest's
                 # pre-fault to finish (a few seconds after ASRUN_BOOT;
@@ -1417,7 +1643,10 @@ class FcAgentvfsAdapter:
                 # FAILS (ASRUN_WARN, no marker) trips the timeout loudly —
                 # never baseline on unsettled RAM by accident.
                 self._glog_tail("PREFAULT_DONE", timeout=60)
+            self._phase0_end("prepare", "settled_wait", "prepare", p0)
+            p0 = self._phase0_begin("prepare", "baseline", "prepare")
             self._baseline_full()
+            self._phase0_end("prepare", "baseline", "prepare", p0)
 
     def _baseline_full(self):
         """The one-time Full snapshot every Diff chain needs as its root,
@@ -1439,23 +1668,39 @@ class FcAgentvfsAdapter:
         still accounts for them. Rollback never targets the baseline —
         only its manifest anchors the chain (mem_base)."""
         t0 = time.perf_counter()
+        p0 = self._phase0_begin("prepare", "baseline_pause_patch", "prepare")
         self.fc("PATCH", "/vm", {"state": "Paused"})
+        self._phase0_end("prepare", "baseline_pause_patch", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "baseline_snapshot_create", "prepare")
         self.fc("PUT", "/snapshot/create", {
             "snapshot_path": str(self.sandbox / "snap-baseline.vmstate"),
             "mem_file_path": str(self.sandbox / "snap-baseline.mem"),
             "snapshot_type": "Full"})
+        self._phase0_end("prepare", "baseline_snapshot_create", "prepare", p0)
         t_snap = (time.perf_counter() - t0) * 1e6
+        p0 = self._phase0_begin("prepare", "baseline_resume_patch", "prepare")
         self.fc("PATCH", "/vm", {"state": "Resumed"})
+        self._phase0_end("prepare", "baseline_resume_patch", "prepare", p0)
         # the VMM stop committed the fs (DEVICE_STATE save) — pair the root
+        p0 = self._phase0_begin("prepare", "baseline_store_dump", "prepare")
         fs_root = sh_out([STORE_DUMP, str(self._store()), "--branch", self._branch(), "--list"])
         fs_root = re.sub(r"^branch=\S+ root=", "", fs_root.splitlines()[0])
+        self._phase0_end("prepare", "baseline_store_dump", "prepare", p0)
+        p0 = self._phase0_begin("prepare", "baseline_split", "prepare")
         t2 = time.perf_counter()
-        manifest = sh_out([MEMSNAP, "split", "--firecracker",
-                           "--mem-file", str(self.sandbox / "snap-baseline.mem"),
-                           "--vmstate", str(self.sandbox / "snap-baseline.vmstate"),
-                           "--store", str(self._store()),
-                           "--fs-root", fs_root])
+        split_cmd = [MEMSNAP, "split", "--firecracker",
+                     "--mem-file", str(self.sandbox / "snap-baseline.mem"),
+                     "--vmstate", str(self.sandbox / "snap-baseline.vmstate"),
+                     "--store", str(self._store()),
+                     "--fs-root", fs_root]
+        if phase0_enabled():
+            r = subprocess.run(split_cmd, capture_output=True, text=True)
+            manifest = r.stdout.strip()
+            self._phase0_save_stderr("split-baseline", r.stderr)
+        else:
+            manifest = sh_out(split_cmd)
         t_split = (time.perf_counter() - t2) * 1e6
+        self._phase0_end("prepare", "baseline_split", "prepare", p0)
         if not manifest.strip():
             raise RuntimeError("baseline memsnap split produced no manifest")
         (self.sandbox / "snap-baseline.mem").unlink()   # opt 3, as on the verb path
@@ -1464,26 +1709,35 @@ class FcAgentvfsAdapter:
         # first Diff of the chain is depth 1; the every-N full cadence
         # counts from here).
         self.mem_depth = 0
+        p0 = self._phase0_begin("prepare", "baseline_store_du", "prepare")
+        baseline_store_bytes = int(sh_out(
+            ["du", "-sb", str(self._store())]).split()[0])
+        self._phase0_end("prepare", "baseline_store_du", "prepare", p0)
         rec = {"snap_us": int(t_snap), "split_us": int(t_split),
                "manifest": self.mem_base, "fs_root": fs_root,
-               "store_bytes": int(sh_out(
-                   ["du", "-sb", str(self._store())]).split()[0])}
+               "store_bytes": baseline_store_bytes}
         (self.run_dir / "run" / "prepare-baseline.json").write_text(
             json.dumps(rec, indent=1) + "\n")
 
     def verb_events(self, stop):
         """Tail guest.log for ATVERB lines (serial transport)."""
         pat = re.compile(r"^ATVERB (\d+) (\w+) (\{.*\})\s*$", re.M)
+        p0 = phase0_enabled()
         while not stop.is_set():
             try:
                 text = (self.sandbox / "guest.log").read_text(errors="replace")
             except FileNotFoundError:
                 text = ""
-            for m in pat.finditer(text, self.glog_off):
+            matches = pat.finditer(text, self.glog_off)
+            if p0:
+                matches = list(matches)
+            for idx, m in enumerate(matches):
                 self.glog_off = m.end()
                 payload = json.loads(m.group(3))
                 payload["seq"] = int(m.group(1))
                 payload["verb"] = m.group(2)
+                if p0:
+                    self._phase0_queue_depth = len(matches) - idx - 1
                 yield payload
             time.sleep(0.1)
 
@@ -1541,6 +1795,7 @@ class FcAgentvfsAdapter:
                 "post-failure-land"
                 if m.get("status") == "failed" else None) or {})
         if not self.pool_size:
+            self._phase0_flush()
             return
         t0 = time.perf_counter()
         try:
@@ -1560,28 +1815,32 @@ class FcAgentvfsAdapter:
                 m["pool_replenish_us"] = int((time.perf_counter() - t0) * 1e6)
         except Exception as e:  # noqa: BLE001
             m["pool_note"] = f"pool work failed: {type(e).__name__}: {e}"
+        self._phase0_flush()
 
     def at_verb(self, verb, extra):
-        if verb == "checkpoint":
-            try:
-                return self._checkpoint(extra["label"], extra["seq"])
-            except BaseException as e:  # noqa: BLE001 — re-raised below
-                # the resume fence (p56-val): a checkpoint that raised
-                # while it held the guest Paused must leave the guest
-                # RUNNING — watch_verbs records the failed verb row and
-                # posts the GO either way, but a Paused guest could never
-                # take it. The fence is best-effort and never masks the
-                # original exception.
-                self._resume_if_paused(e)
-                raise
-        if verb == "rollback":
-            return self._rollback(extra["label"], extra)
-        if verb == "fork":
-            return self._fork(extra)
-        return {"verb": verb, "latency_us": 0, "status": "failed",
-                "note": f"unknown verb {verb}"}
+        try:
+            if verb == "checkpoint":
+                try:
+                    return self._checkpoint(extra["label"], extra["seq"])
+                except BaseException as e:  # noqa: BLE001 — re-raised below
+                    # the resume fence (p56-val): a checkpoint that raised
+                    # while it held the guest Paused must leave the guest
+                    # RUNNING — watch_verbs records the failed verb row and
+                    # posts the GO either way, but a Paused guest could never
+                    # take it. The fence is best-effort and never masks the
+                    # original exception.
+                    self._resume_if_paused(e, extra.get("label"))
+                    raise
+            if verb == "rollback":
+                return self._rollback(extra["label"], extra)
+            if verb == "fork":
+                return self._fork(extra)
+            return {"verb": verb, "latency_us": 0, "status": "failed",
+                    "note": f"unknown verb {verb}"}
+        finally:
+            self._phase0_flush()
 
-    def _resume_if_paused(self, exc):
+    def _resume_if_paused(self, exc, label=None):
         """Best-effort Resumed for a checkpoint verb that raised with the
         pause window still open (see the ckpt_paused flag). Never raises,
         never re-throws, never swallows the caller's exception — the
@@ -1590,9 +1849,14 @@ class FcAgentvfsAdapter:
         if not self.ckpt_paused:
             return
         self.ckpt_paused = False
+        p0 = self._phase0_begin("checkpoint", "resume_fence",
+                                label if label is not None else "")
         try:
             self.fc("PATCH", "/vm", {"state": "Resumed"})
         except BaseException as fe:  # noqa: BLE001 — best-effort by contract
+            self._phase0_end("checkpoint", "resume_fence",
+                             label if label is not None else "", p0,
+                             error=f"{type(fe).__name__}: {fe}")
             try:
                 print(f"[ckpt-fence] resume PATCH failed too "
                       f"({type(fe).__name__}: {fe}) — guest may stay Paused "
@@ -1601,6 +1865,8 @@ class FcAgentvfsAdapter:
             except BaseException:  # noqa: BLE001 — logging must not mask exc
                 pass
         else:
+            self._phase0_end("checkpoint", "resume_fence",
+                             label if label is not None else "", p0)
             try:
                 print(f"[ckpt-fence] guest resumed after a failed checkpoint "
                       f"verb: {type(exc).__name__}: {exc}", flush=True)
@@ -1748,6 +2014,8 @@ class FcAgentvfsAdapter:
                 shutil.copy2(slog, self.run_dir / "run" / f"serve-{rel}.log")
             except OSError:
                 pass
+        if phase0_enabled():
+            self._phase0_archive_nydusd_stderr()
         from adapters_git import collect_coverage_probes
         collect_coverage_probes(self.run_dir)
         if os.environ.get("AGENTVFS_FC_KEEP"):
@@ -1922,7 +2190,7 @@ class FcAgentvfsAdapter:
             return v not in ("0", "false", "off")
         return True
 
-    def _prefault_live(self, memfd):
+    def _prefault_live(self, memfd, label=None):
         """p56: run the pre-fault leg (see _live_prefault). Census
         (`memsnap prefault-plan`, diagnostics on stderr) →, when the plan
         names any range, PUT /vm/pre-fault-memory on the same curl
@@ -1975,6 +2243,9 @@ class FcAgentvfsAdapter:
                  "--store", str(self._store())],
                 pass_fds=(memfd, pagemap, smaps),
                 capture_output=True, text=True, check=False)
+            p0_pf_name = (f"prefault-plan-{label}" if label
+                          else "prefault-plan")
+            self._phase0_save_stderr(p0_pf_name, r.stderr)
             if r.returncode != 0:
                 # nonzero = the size gate tripped or the census failed —
                 # recorded here; the caller fails the checkpoint CLOSED
@@ -2256,6 +2527,7 @@ class FcAgentvfsAdapter:
                 if ln.startswith("landed "):
                     landed = ln[len("landed "):].strip()
             err = proc.stderr.read()
+            self._phase0_save_stderr(f"split-{label}", err)
             if proc.returncode != 0 or landed != mhash:
                 raise RuntimeError(
                     f"mem land failed (rc={proc.returncode}, "
@@ -2281,9 +2553,16 @@ class FcAgentvfsAdapter:
                 out["mem_land_reason"] = reason
             return out
         if runtime_prepared is not None:
+            p0_pub = self._phase0_begin("checkpoint", "runtime_publish", label,
+                                        where="post_verb_land")
             try:
                 self._runtime_publish(runtime_prepared, mhash)
+                self._phase0_end("checkpoint", "runtime_publish", label,
+                                 p0_pub)
             except Exception as e:  # noqa: BLE001 — post_verb must not strand the guest
+                self._phase0_end("checkpoint", "runtime_publish", label,
+                                 p0_pub,
+                                 error=f"{type(e).__name__}: {str(e)[:200]}")
                 self.pending_mem_land = None
                 out = {
                     "mem_land_error": f"runtime publish: {type(e).__name__}: {str(e)[:300]}",
@@ -2387,8 +2666,15 @@ class FcAgentvfsAdapter:
         no parent-chain walk. The depth consumer at every land/restore/
         fork boundary: restore targets are history labels, so a checkpoint
         count would guess wrong; the manifest itself cannot."""
-        head = sh_out([MEMSNAP, "manifest-head", str(manifest),
-                       str(store or self._store())])
+        cmd = [MEMSNAP, "manifest-head", str(manifest),
+               str(store or self._store())]
+        if phase0_enabled():
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            head = r.stdout.strip()
+            self._phase0_save_stderr(f"manifest-head-{str(manifest)[:12]}",
+                                     r.stderr)
+        else:
+            head = sh_out(cmd)
         info = json.loads(head)
         if info["version"] not in (3, 4):
             raise RuntimeError(
@@ -2523,6 +2809,18 @@ class FcAgentvfsAdapter:
     def _checkpoint(self, label, seq):
         if self.ckpt_fs_only:
             return self._checkpoint_fs_only(label, seq)
+        p0_ckpt = self._phase0_begin("checkpoint", "checkpoint", label)
+        p0_pause_t0 = p0_paused_t1 = None
+        p0_create_t0 = p0_create_t1 = None
+        p0_rp_t0 = p0_rp_t1 = None
+        p0_dirty_t0 = p0_dirty_t1 = None
+        p0_pf_t0 = p0_pf_t1 = None
+        p0_cap_t0 = p0_cap_t1 = None
+        p0_fsplit_t0 = p0_fsplit_t1 = None
+        p0_present_t0 = p0_present_t1 = None
+        p0_resume_t0 = p0_resumed_t1 = None
+        p0_pub_t0 = p0_pub_t1 = None
+        defer = False
         uffd = self.restore_mode != "file"
         # opt 1: in uffd mode mem_base is never None here (the prepare-time
         # baseline Full roots the chain), so every verb-path checkpoint is
@@ -2597,10 +2895,13 @@ class FcAgentvfsAdapter:
                 print(f"[p98] rm-hold engaged after "
                       f"{(time.perf_counter() - tH) * 1e3:.0f}ms — pausing "
                       "into the held request", flush=True)
+        p0_pause_t0 = self._phase0_begin("checkpoint", "pause_patch", label)
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         self.ckpt_paused = True   # the resume fence's window opens
         t1 = time.perf_counter()
+        p0_paused_t1 = self._phase0_end("checkpoint", "pause_patch", label,
+                                        p0_pause_t0)
         harvest = None
         block_root = None
         m_ah = None   # p57: the async-harvest capture fields (knob-armed only)
@@ -2617,6 +2918,8 @@ class FcAgentvfsAdapter:
             # rollback/fork/branch_select/next-commit boundary under the
             # control mutex (see _force_land).
             if self._async_harvest():
+                p0_blk = self._phase0_begin("checkpoint", "block_capture",
+                                            label)
                 tH = time.perf_counter()
                 resp = json.loads(self.api(
                     "POST", "/api/v2/agentvfs/block/capture") or "{}")
@@ -2631,6 +2934,7 @@ class FcAgentvfsAdapter:
                         "capture_seq": resp["seq"],
                         "capture_ms": resp.get("copy_ms", 0),
                         "capture_us": int((time.perf_counter() - tH) * 1e6)}
+                self._phase0_end("checkpoint", "block_capture", label, p0_blk)
                 if pf["rebase"] is not None or pf["land_retry"] is not None:
                     # the pre-pause pairing preflight's visible outcome —
                     # the re-base (state b) and/or a leftover label's land
@@ -2638,6 +2942,8 @@ class FcAgentvfsAdapter:
                     m_ah["pairing_preflight"] = {
                         k: v for k, v in pf.items() if v is not None}
             else:
+                p0_blk = self._phase0_begin("checkpoint", "block_checkpoint",
+                                            label)
                 tH = time.perf_counter()
                 resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
                 block_root = resp.get("root")
@@ -2645,6 +2951,8 @@ class FcAgentvfsAdapter:
                     raise RuntimeError(f"block checkpoint verb failed: {resp}")
                 harvest = resp.get("harvest") or {}
                 harvest["verb_wall_ms"] = int((time.perf_counter() - tH) * 1e3)
+                self._phase0_end("checkpoint", "block_checkpoint", label,
+                                 p0_blk)
         # Leg-2/3 live mode: with the patched vendored FC, snapshot/create
         # runs WITHOUT mem_file_path (STATE-ONLY — the vmstate file is the
         # whole FC artifact; no memory file is written at all) and the
@@ -2665,7 +2973,11 @@ class FcAgentvfsAdapter:
         else:
             create_body["snapshot_type"] = "Full" if full else "Diff"
             create_body["mem_file_path"] = str(self.sandbox / f"snap-{label}.mem")
+        p0_create_t0 = self._phase0_begin("checkpoint", "snapshot_create",
+                                          label)
         resp_create = self.fc("PUT", "/snapshot/create", create_body)
+        p0_create_t1 = self._phase0_end("checkpoint", "snapshot_create", label,
+                                        p0_create_t0)
         if live and resp_create.strip():
             # the patched FC returns an empty body on success (204); a body
             # means an error — almost certainly an UNPATCHED FC rejecting
@@ -2678,7 +2990,11 @@ class FcAgentvfsAdapter:
         if not self._block():
             # DEVICE_STATE save advances the branch inside snapshot/create.
             # Prepare at this same paused instant so expected_old names that commit.
+            p0_rp_t0 = self._phase0_begin("checkpoint", "runtime_prepare",
+                                          label)
             runtime_prepared = self._runtime_prepare()
+            p0_rp_t1 = self._phase0_end("checkpoint", "runtime_prepare", label,
+                                        p0_rp_t0)
         t_snap = (time.perf_counter() - t1) * 1e6
         # TRACK (AGENTVFS_FC_TRACK=1): the true-dirty contract — a live Diff
         # split takes its present set from KVM's own dirty log instead of
@@ -2700,6 +3016,8 @@ class FcAgentvfsAdapter:
         dirty_pages = None
         t_dirty_us = 0
         if live and not full and self._track_dirty():
+            p0_dirty_t0 = self._phase0_begin("checkpoint", "dirty_fetch",
+                                             label)
             tD = time.perf_counter()
             r = subprocess.run(
                 ["curl", "-sS", "-f", "--unix-socket",
@@ -2724,6 +3042,8 @@ class FcAgentvfsAdapter:
             dirty_path = self.act / f"dirty-{label}.json"
             dirty_path.write_text(r.stdout)
             t_dirty_us = int((time.perf_counter() - tD) * 1e6)
+            p0_dirty_t1 = self._phase0_end("checkpoint", "dirty_fetch", label,
+                                           p0_dirty_t0)
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
@@ -2767,7 +3087,10 @@ class FcAgentvfsAdapter:
             # the split runs while Paused: mem_base inheritance, the
             # manifest commit, and the present-page census all see the
             # same frozen instant the snapshot saw.
+            p0_memfd_t0 = self._phase0_begin("checkpoint", "live_memfd",
+                                             label)
             memfd = self._live_memfd()
+            self._phase0_end("checkpoint", "live_memfd", label, p0_memfd_t0)
             try:
                 if self._live_prefault() and not full:
                     # p56: pre-fault the safe absent set BEFORE the split —
@@ -2775,7 +3098,12 @@ class FcAgentvfsAdapter:
                     # re-walk (faulted pages hash fresh; the swapped page is
                     # gone). Parentless fulls skip: no parent manifest → no
                     # inheritance → no staleness to fix (see _prefault_live).
-                    m_pf = self._prefault_live(memfd)
+                    p0_pf_t0 = self._phase0_begin("checkpoint", "prefault",
+                                                  label)
+                    m_pf = self._prefault_live(memfd, label)
+                    p0_pf_t1 = self._phase0_end(
+                        "checkpoint", "prefault", label, p0_pf_t0,
+                        prefault_skipped=m_pf.get("prefault_skipped"))
                     if m_pf["prefault_skipped"] is not None:
                         # fail-closed (p56-val): a skipped prefault means a
                         # re-dirtied page can still be out of RAM — the
@@ -2790,6 +3118,8 @@ class FcAgentvfsAdapter:
                             "live prefault skipped — refusing the split "
                             f"(fail-closed, stale-inherit class): "
                             f"{m_pf['prefault_skipped']}")
+                p0_cap_t0 = self._phase0_begin("checkpoint", "capture_split",
+                                               label)
                 t2 = time.perf_counter()
                 split_cmd = [MEMSNAP, "split", "--firecracker",
                              "--live", "--pid", str(self.fc_proc.pid),
@@ -2833,10 +3163,14 @@ class FcAgentvfsAdapter:
                         text=True, pass_fds=(memfd,), env=split_env)
                     line = proc.stdout.readline()
                     t_split = (time.perf_counter() - t2) * 1e6
+                    p0_cap_t1 = self._phase0_end(
+                        "checkpoint", "capture_split", label, p0_cap_t0,
+                        defer=True)
                     if not line.startswith("captured "):
                         proc.kill()
                         err = proc.stderr.read()
                         proc.wait()
+                        self._phase0_save_stderr(f"split-{label}", err)
                         raise RuntimeError(
                             f"live memsnap split failed "
                             f"(rc={proc.returncode}): {err.strip()[:500]}")
@@ -2850,18 +3184,31 @@ class FcAgentvfsAdapter:
                     r = subprocess.run(split_cmd, pass_fds=(memfd,),
                                        capture_output=True, text=True,
                                        check=False, env=split_env)
+                    t_split = (time.perf_counter() - t2) * 1e6
+                    p0_cap_t1 = self._phase0_end(
+                        "checkpoint", "capture_split", label, p0_cap_t0,
+                        defer=False, returncode=r.returncode)
+                    self._phase0_save_stderr(f"split-{label}", r.stderr)
                     if r.returncode != 0 or not r.stdout.strip():
                         raise RuntimeError(
                             f"live memsnap split failed (rc={r.returncode}): "
                             f"{r.stderr.strip()[:500]}")
                     manifest = r.stdout
-                    t_split = (time.perf_counter() - t2) * 1e6
+                p0_present_t0 = self._phase0_begin("checkpoint",
+                                                   "present_census", label)
                 present_pages = self._live_present_pages(
                     memfd, self._machine_cfg()["mem_size_mib"] * 1024 * 1024)
+                p0_present_t1 = self._phase0_end(
+                    "checkpoint", "present_census", label, p0_present_t0,
+                    present_pages=present_pages)
             finally:
                 os.close(memfd)
+            p0_resume_t0 = self._phase0_begin("checkpoint", "resume_patch",
+                                              label)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
             self.ckpt_paused = False   # the fence's window closes (success)
+            p0_resumed_t1 = self._phase0_end("checkpoint", "resume_patch",
+                                             label, p0_resume_t0)
             if self.pending_mem_land is not None \
                     and self.pending_mem_land[0] == label \
                     and self._land_at_resume():
@@ -2883,6 +3230,8 @@ class FcAgentvfsAdapter:
         else:
             mem = self.sandbox / f"snap-{label}.mem"
             diff_pages = self._sparse_pages(mem) if not full else None
+            p0_fsplit_t0 = self._phase0_begin("checkpoint", "file_split",
+                                              label)
             t2 = time.perf_counter()
             split_cmd = [MEMSNAP, "split", "--firecracker",
                          "--mem-file", str(mem),
@@ -2891,12 +3240,49 @@ class FcAgentvfsAdapter:
                          "--fs-root", fs_root]
             if not full:
                 split_cmd += ["--incremental", "--parent-manifest", self.mem_base]
-            manifest = sh_out(split_cmd, env=split_env)
-            t_split = (time.perf_counter() - t2) * 1e6
+            if phase0_enabled():
+                r = subprocess.run(split_cmd, capture_output=True, text=True,
+                                   env=split_env)
+                manifest = r.stdout.strip()
+                t_split = (time.perf_counter() - t2) * 1e6
+                p0_fsplit_t1 = self._phase0_end(
+                    "checkpoint", "file_split", label, p0_fsplit_t0,
+                    returncode=r.returncode)
+                self._phase0_save_stderr(f"split-{label}", r.stderr)
+            else:
+                manifest = sh_out(split_cmd, env=split_env)
+                t_split = (time.perf_counter() - t2) * 1e6
+                p0_fsplit_t1 = self._phase0_end(
+                    "checkpoint", "file_split", label, p0_fsplit_t0)
+            p0_resume_t0 = self._phase0_begin("checkpoint", "resume_patch",
+                                              label)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
             self.ckpt_paused = False   # the fence's window closes (success)
+            p0_resumed_t1 = self._phase0_end("checkpoint", "resume_patch",
+                                             label, p0_resume_t0)
+        self._phase0_pause_window(
+            label, p0_pause_t0, p0_paused_t1, p0_resume_t0, p0_resumed_t1,
+            {
+                "pause_patch_us": self._phase0_us(p0_pause_t0, p0_paused_t1),
+                "snapshot_create_us": self._phase0_us(p0_create_t0,
+                                                      p0_create_t1),
+                "runtime_prepare_us": self._phase0_us(p0_rp_t0, p0_rp_t1),
+                "dirty_fetch_us": self._phase0_us(p0_dirty_t0, p0_dirty_t1),
+                "prefault_us": self._phase0_us(p0_pf_t0, p0_pf_t1),
+                "capture_split_us": self._phase0_us(p0_cap_t0, p0_cap_t1),
+                "file_split_us": self._phase0_us(p0_fsplit_t0, p0_fsplit_t1),
+                "present_census_us": self._phase0_us(p0_present_t0,
+                                                     p0_present_t1),
+                "resume_patch_us": self._phase0_us(p0_resume_t0,
+                                                   p0_resumed_t1),
+            },
+            ts=p0_resumed_t1)
         if runtime_prepared is not None and self.pending_mem_land is None:
+            p0_pub_t0 = self._phase0_begin("checkpoint", "runtime_publish",
+                                           label)
             self._runtime_publish(runtime_prepared, manifest.strip())
+            p0_pub_t1 = self._phase0_end("checkpoint", "runtime_publish",
+                                         label, p0_pub_t0)
         if self.pending_mem_land is not None \
                 and self.pending_mem_land[0] == label:
             # --defer-land: the fs root committed at the DEVICE_STATE
@@ -2930,7 +3316,10 @@ class FcAgentvfsAdapter:
             # (rollback/fork ride the memserve path); kept in file mode.
             # (live mode writes no mem file at all)
             mem.unlink(missing_ok=True)
+        p0_du_t0 = self._phase0_begin("checkpoint", "store_du", label)
         store_bytes = int(sh_out(["du", "-sb", str(self._store())]).split()[0])
+        p0_du_t1 = self._phase0_end("checkpoint", "store_du", label,
+                                    p0_du_t0)
         m = {
             "verb": "checkpoint", "label": label,
             # metric fields (perop.csv carries latency_us; the A/B compares
@@ -3002,6 +3391,13 @@ class FcAgentvfsAdapter:
             m["mem_land_retry"] = m_mland
         if harvest is not None:
             m["harvest"] = harvest
+        self._phase0_end("checkpoint", "checkpoint", label, p0_ckpt,
+                         status=m["status"], snap_type=m["snap_type"],
+                         live=live, full=full, flatten=flatten,
+                         latency_us=m["latency_us"], defer=bool(defer),
+                         pending_mem_land=bool(
+                             self.pending_mem_land is not None
+                             and self.pending_mem_land[0] == label))
         return m
 
     def _checkpoint_fs_only(self, label, seq):
@@ -3015,22 +3411,43 @@ class FcAgentvfsAdapter:
         and mem_base stays at the last RAM-bearing manifest (the baseline),
         so a later RAM-bearing Diff checkpoint's inheritance is undisturbed.
         """
+        p0_ckpt = self._phase0_begin("checkpoint", "checkpoint", label)
+        p0_pause_t0 = self._phase0_begin("checkpoint", "pause_patch", label)
         t0 = time.perf_counter()
         self.fc("PATCH", "/vm", {"state": "Paused"})
         self.ckpt_paused = True   # the resume fence's window opens
         t1 = time.perf_counter()
+        p0_paused_t1 = self._phase0_end("checkpoint", "pause_patch", label,
+                                        p0_pause_t0)
+        p0_api_t0 = self._phase0_begin("checkpoint", "fs_checkpoint", label)
         resp = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+        p0_api_t1 = self._phase0_end("checkpoint", "fs_checkpoint", label,
+                                     p0_api_t0)
         fs_root = resp.get("root")
         if not fs_root:
             raise RuntimeError(f"fs-only checkpoint verb failed: {resp}")
         harvest = resp.get("harvest")
+        p0_resume_t0 = self._phase0_begin("checkpoint", "resume_patch", label)
         self.fc("PATCH", "/vm", {"state": "Resumed"})
         self.ckpt_paused = False   # the fence's window closes (success)
+        p0_resumed_t1 = self._phase0_end("checkpoint", "resume_patch", label,
+                                         p0_resume_t0)
+        self._phase0_pause_window(
+            label, p0_pause_t0, p0_paused_t1, p0_resume_t0, p0_resumed_t1,
+            {
+                "pause_patch_us": self._phase0_us(p0_pause_t0, p0_paused_t1),
+                "fs_checkpoint_us": self._phase0_us(p0_api_t0, p0_api_t1),
+                "resume_patch_us": self._phase0_us(p0_resume_t0,
+                                                   p0_resumed_t1),
+            },
+            ts=p0_resumed_t1)
         self.ckpt_seq = getattr(self, "ckpt_seq", {})
         self.ckpt_seq[label] = seq
         self.last_ckpt = label
         self.ckpt_root[label] = fs_root
+        p0_du_t0 = self._phase0_begin("checkpoint", "store_du", label)
         store_bytes = int(sh_out(["du", "-sb", str(self._store())]).split()[0])
+        p0_du_t1 = self._phase0_end("checkpoint", "store_du", label, p0_du_t0)
         m = {
             "verb": "checkpoint", "label": label,
             # the RAM-free wall is the pause + the fs-commit verb (no
@@ -3043,6 +3460,9 @@ class FcAgentvfsAdapter:
         }
         if harvest is not None:
             m["harvest"] = harvest
+        self._phase0_end("checkpoint", "checkpoint", label, p0_ckpt,
+                         status="ok", snap_type="fs-only", ram_free=True,
+                         latency_us=m["latency_us"])
         return m
 
     def _rollback(self, label, extra):
@@ -3086,42 +3506,61 @@ class FcAgentvfsAdapter:
         root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         manifest = self.ckpt_manifest[label]
+        p0_rb = self._phase0_begin("rollback", "rollback", label)
+        p0_fs_t0 = self._phase0_begin("rollback", "fs_rollback_api", label)
         t0 = time.perf_counter()
         resp = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_fs = (time.perf_counter() - t0) * 1e6
+        self._phase0_end("rollback", "fs_rollback_api", label, p0_fs_t0)
         # p57: the rollback verb heads the branch ref at the TARGET root
         # (swap_tree's write_ref) — re-base the pairing tracker eagerly so
         # the next armed checkpoint's pre-flight check expects it (a
         # rollback to c_k makes the ref c_k's root by construction).
         self.landed_root = root
+        p0_kill_t0 = self._phase0_begin("rollback", "kill_active", label)
         t1 = time.perf_counter()
         self._kill_active()
+        self._phase0_end("rollback", "kill_active", label, p0_kill_t0)
+        p0_pool_t0 = self._phase0_begin("rollback", "pool_claim", label)
         entry = self._pool_claim()
+        self._phase0_end("rollback", "pool_claim", label, p0_pool_t0)
         if self.fifo_fd is not None:
             os.close(self.fifo_fd)
         self.act = entry["dir"]
         self.fc_proc = entry["fc"]
         self.fifo_fd = entry["fifo_fd"]
+        p0_serve_t0 = self._phase0_begin("rollback", "serve_claim", label)
         tS = time.perf_counter()
         sdir, self.serve_proc, serve_pooled = self._serve_claim(manifest)
         t_serve = (time.perf_counter() - tS) * 1e6
+        self._phase0_end("rollback", "serve_claim", label, p0_serve_t0,
+                         serve_pooled=serve_pooled)
         # the daemon spawns only now: sole RW owner of the shared store,
         # so its open-time recovery can only discard the dead lineage's
         # unfsynced tail — which is precisely the rollback's job
+        p0_cfg_t0 = self._phase0_begin("rollback", "cfg_write", label)
         self._write_cfg(self.act)
+        self._phase0_end("rollback", "cfg_write", label, p0_cfg_t0)
+        p0_nyd_t0 = self._phase0_begin("rollback", "nydusd", label)
         self.nydusd_proc = self._start_nydusd(self.act,
                                                 sdir / "serve-backend.sock")
+        self._phase0_end("rollback", "nydusd", label, p0_nyd_t0)
         # pin the fs ref explicitly (don't rely on the killed daemon's
         # rollback write having fsynced before its recovery)
+        p0_pin_t0 = self._phase0_begin("rollback", "pin_rollback_api", label)
         resp2 = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_claim = (time.perf_counter() - t1) * 1e6
+        self._phase0_end("rollback", "pin_rollback_api", label, p0_pin_t0)
         block_rebind = None
         if self._block():
             # Phase 25: restore the state triple's upper leg — a fresh
             # sparse copy of the checkpoint's upper (vda stays at the
             # lineage's birth image: the physical-stability rule).
+            p0_br_t0 = self._phase0_begin("rollback", "block_rebind", label)
             block_rebind = self._block_rebind_upper(
                 root, extra.get("restore_paths", ()))
+            self._phase0_end("rollback", "block_rebind", label, p0_br_t0)
+        p0_load_t0 = self._phase0_begin("rollback", "snapshot_load", label)
         t3 = time.perf_counter()
         # TRACK: carry dirty tracking across the restore — FC's load body
         # honors track_dirty_pages (the restored VM's guest memory is
@@ -3138,20 +3577,26 @@ class FcAgentvfsAdapter:
             load_body["track_dirty_pages"] = True
         load_resp = self.fc("PUT", "/snapshot/load", load_body)
         t_load = (time.perf_counter() - t3) * 1e6
+        self._phase0_end("rollback", "snapshot_load", label, p0_load_t0)
         resume = extra.get("resume_step")
         # the restored driver is parked at the CHECKPOINT's wait (snapshot
         # state), not the rollback verb's — respond to the checkpoint's seq
         seq_k = self.ckpt_seq[label]
         self._restore_n = getattr(self, "_restore_n", 0) + 1
+        p0_go_t0 = self._phase0_begin("rollback", "go_write", label)
         os.write(self.fifo_fd,
                  f"GO {seq_k} {resume if resume is not None else '-'}"
                  f" lin:restore{self._restore_n}\n".encode())
+        self._phase0_end("rollback", "go_write", label, p0_go_t0)
         # the claimed VM process started from this manifest — the next
         # checkpoint's incremental split inherits against it (and its
         # depth: the restored label may sit anywhere in the chain, so the
         # real manifest head decides, never a checkpoint count)
         self.mem_base = manifest
+        p0_md_t0 = self._phase0_begin("rollback", "mem_depth_promote",
+                                      label)
         self._mem_depth_promote(manifest)
+        self._phase0_end("rollback", "mem_depth_promote", label, p0_md_t0)
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -3164,6 +3609,9 @@ class FcAgentvfsAdapter:
         }
         if block_rebind is not None:
             m["block_rebind"] = block_rebind
+        self._phase0_end("rollback", "rollback", label, p0_rb,
+                         status=m["status"], latency_us=m["latency_us"],
+                         serve_pooled=serve_pooled)
         return m
 
     def _rollback_inplace_enabled(self):
@@ -3238,18 +3686,25 @@ class FcAgentvfsAdapter:
                 f"rollback target {label} has no landed root (the label "
                 "never landed, or its capture vanished in a failed land — "
                 "see the checkpoint record's land_state)")
-        t0 = time.perf_counter()
         # p122: the fs arm's drained path replaces the VM pause with the
         # guest-side quiesce (SIGSTOP sweep + sync, acked before the swap).
         # The pause's p41 anomaly exposure leaves the rollback path with
         # it; the drain's dead-man watchdog (guest, 30 s) is the
         # never-strand backstop.
         fs_drained = self._fs_drain_enabled()
+        p0_rb = self._phase0_begin("rollback", "rollback", label,
+                                   inplace=True, drained=bool(fs_drained))
+        p0_stage = "drain_wait" if fs_drained else "pause_patch"
+        p0_drain_t0 = self._phase0_begin("rollback", p0_stage, label,
+                                         drained=bool(fs_drained))
+        t0 = time.perf_counter()
         fs_drain = None
         if fs_drained:
             fs_drain = self._wait_rb_synced(seq)
         else:
             self.fc("PATCH", "/vm", {"state": "Paused"})
+        self._phase0_end("rollback", p0_stage, label, p0_drain_t0,
+                         drained=bool(fs_drained))
         root = self.ckpt_root[label]
         tail_us = 0
         tail_harvest = None
@@ -3267,12 +3722,17 @@ class FcAgentvfsAdapter:
             # land in the same pause. The daemon's capture verb
             # force-lands the prior capture first (latest-only).
             if self._async_harvest():
+                p0_bc_t0 = self._phase0_begin("rollback", "block_capture",
+                                              label)
                 rep = json.loads(self.api(
                     "POST", "/api/v2/agentvfs/block/capture") or "{}")
+                self._phase0_end("rollback", "block_capture", label, p0_bc_t0)
                 if not rep.get("seq"):
                     raise RuntimeError(f"inplace pre-capture failed: {rep}")
+                p0_bl_t0 = self._phase0_begin("rollback", "block_land", label)
                 landed = json.loads(self.api(
                     "POST", "/api/v2/agentvfs/block/land") or "{}")
+                self._phase0_end("rollback", "block_land", label, p0_bl_t0)
                 if not landed.get("root"):
                     raise RuntimeError(f"inplace pre-capture land failed: {landed}")
                 rep = landed
@@ -3280,11 +3740,17 @@ class FcAgentvfsAdapter:
                 self.pending_capture_seq = None
                 self.landed_root = landed.get("root")
             else:
+                p0_bc_t0 = self._phase0_begin("rollback", "block_checkpoint",
+                                              label)
                 rep = json.loads(self.api("POST", "/api/v2/agentvfs/checkpoint") or "{}")
+                self._phase0_end("rollback", "block_checkpoint", label,
+                                 p0_bc_t0)
                 if not rep.get("root"):
                     raise RuntimeError(f"inplace pre-checkpoint failed: {rep}")
             tail_harvest = rep.get("harvest")
             tail_us = (time.perf_counter() - t0) * 1e6
+        p0_api_t0 = self._phase0_begin("rollback", "inplace_rollback_api",
+                                       label)
         rep = json.loads(self.api("POST", "/api/v2/agentvfs/rollback",
                                   {"root": root, "include_delta": True,
                                    # the fs arm has no rb-pack consumer (the
@@ -3292,6 +3758,7 @@ class FcAgentvfsAdapter:
                                    # assembly; the block arm's guest applies
                                    # from the pack, unchanged.
                                    "include_rb_pack": self._block()}) or "{}")
+        self._phase0_end("rollback", "inplace_rollback_api", label, p0_api_t0)
         ops = (rep.get("delta") or {}).get("ops")
         # Phase 40: the verb's open-fd witness — every file with a WRITABLE
         # handle riding the swap (path, daemon fds, rewound flag) — the
@@ -3321,12 +3788,17 @@ class FcAgentvfsAdapter:
         self.landed_root = root
         t_verb = (time.perf_counter() - t0) * 1e6
         if not fs_drained:
+            p0_resume_t0 = self._phase0_begin("rollback", "resume_patch",
+                                              label)
             self.fc("PATCH", "/vm", {"state": "Resumed"})
+            self._phase0_end("rollback", "resume_patch", label, p0_resume_t0)
         rb_ready = False
         if self._block():
             if pack_manifest:
                 rb_ready = True
             else:
+                p0_chunks_t0 = self._phase0_begin("rollback", "rb_chunks",
+                                                  label)
                 b64 = base64.b64encode(_rb_tsv(ops).encode()).decode()
                 # Chunked + paced ahead of the GO: the guest tty's canonical
                 # line cap (~4095 B) and input queue make a single-line token
@@ -3335,6 +3807,8 @@ class FcAgentvfsAdapter:
                 for i in range(0, len(b64), 3000):
                     os.write(self.fifo_fd, f"RBCHUNK {b64[i:i+3000]}\n".encode())
                     time.sleep(0.008)
+                self._phase0_end("rollback", "rb_chunks", label,
+                                 p0_chunks_t0)
                 rb_ready = True
         resume = extra.get("resume_step")
         self._restore_n = getattr(self, "_restore_n", 0) + 1
@@ -3343,9 +3817,11 @@ class FcAgentvfsAdapter:
         # resolve their mode-conditional expectation (expect_inplace) —
         # a VM restore rewinds the driver's memory and re-pins the flag
         # from THIS GO, so the mode must ride every rollback GO.
+        p0_go_t0 = self._phase0_begin("rollback", "go_write", label)
         os.write(self.fifo_fd,
                  f"GO {seq} {resume if resume is not None else '-'}"
                  f" lin:inplace{self._restore_n}{' rb' if rb_ready else ''}\n".encode())
+        self._phase0_end("rollback", "go_write", label, p0_go_t0)
         if fs_drained:
             # The drain's guarantee window is ack→GO: the guest's 30 s
             # watchdog firing inside it CONTs the workload mid-verb — the
@@ -3356,8 +3832,14 @@ class FcAgentvfsAdapter:
                 raise RuntimeError(
                     "fs drain watchdog fired inside the ack→GO window — "
                     "the drain's closure proof is void")
-        apply_us, drain = self._wait_rb_applied() if self._block() else (0, None)
-        return {
+        if self._block():
+            p0_apply_t0 = self._phase0_begin("rollback", "apply_wait", label)
+            apply_us, drain = self._wait_rb_applied()
+            self._phase0_end("rollback", "apply_wait", label, p0_apply_t0,
+                             apply_us=int(apply_us))
+        else:
+            apply_us, drain = 0, None
+        m = {
             "verb": "rollback", "label": label, "inplace": True,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
             "tail_us": int(tail_us), "verb_us": int(t_verb),
@@ -3382,6 +3864,11 @@ class FcAgentvfsAdapter:
             "open_rewound": open_rewound, "open_rewound_n": len(open_rewound),
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
+        self._phase0_end("rollback", "rollback", label, p0_rb,
+                         status=m["status"], inplace=True,
+                         latency_us=m["latency_us"],
+                         drained=bool(fs_drained))
+        return m
 
     def _rbdrain_enabled(self):
         """Phase 43: the guest-side drain — default ON on the block arm
@@ -3487,20 +3974,32 @@ class FcAgentvfsAdapter:
         root = self.ckpt_root[label]
         vmstate = self.ckpt_snap[label]
         mem = self.sandbox / f"snap-{label}.mem"
+        p0_rb = self._phase0_begin("rollback", "rollback", label)
+        p0_fs_t0 = self._phase0_begin("rollback", "fs_rollback_api", label)
         t0 = time.perf_counter()
         resp = self.api("POST", "/api/v2/agentvfs/rollback", {"root": root})
         t_fs = (time.perf_counter() - t0) * 1e6
+        self._phase0_end("rollback", "fs_rollback_api", label, p0_fs_t0)
         # p57: the rollback verb heads the branch ref at the TARGET root —
         # re-base the pairing tracker (same as the uffd restore flavor).
         self.landed_root = root
+        p0_kill_t0 = self._phase0_begin("rollback", "kill_active", label)
         t1 = time.perf_counter()
         self._kill_active()
+        self._phase0_end("rollback", "kill_active", label, p0_kill_t0)
+        p0_nyd_t0 = self._phase0_begin("rollback", "nydusd", label)
         self.nydusd_proc = self._start_nydusd(self.sandbox)
+        self._phase0_end("rollback", "nydusd", label, p0_nyd_t0)
+        p0_fc_t0 = self._phase0_begin("rollback", "fc", label)
         self.fc_proc, self.fifo_fd = self._start_fc(self.sandbox)
+        self._phase0_end("rollback", "fc", label, p0_fc_t0)
         self.act = self.sandbox
         if self._block():
             # Phase 25: same upper rebind as the uffd path.
+            p0_br_t0 = self._phase0_begin("rollback", "block_rebind", label)
             self._block_rebind_upper(root, extra.get("restore_paths", ()))
+            self._phase0_end("rollback", "block_rebind", label, p0_br_t0)
+        p0_load_t0 = self._phase0_begin("rollback", "snapshot_load", label)
         t2 = time.perf_counter()
         # TRACK: same restore-body flag as the uffd rollback path (the
         # file-mode restore is also a fresh FC process).
@@ -3512,17 +4011,23 @@ class FcAgentvfsAdapter:
             file_load_body["track_dirty_pages"] = True
         load_resp = self.fc("PUT", "/snapshot/load", file_load_body)
         t_load = (time.perf_counter() - t2) * 1e6
+        self._phase0_end("rollback", "snapshot_load", label, p0_load_t0)
         resume = extra.get("resume_step")
         seq_k = self.ckpt_seq[label]
         self._restore_n = getattr(self, "_restore_n", 0) + 1
+        p0_go_t0 = self._phase0_begin("rollback", "go_write", label)
         os.write(self.fifo_fd,
                  f"GO {seq_k} {resume if resume is not None else '-'}"
                  f" lin:restore{self._restore_n}\n".encode())
+        self._phase0_end("rollback", "go_write", label, p0_go_t0)
         # the restored VM's memory == this manifest's content (file mode
         # always Full-splits, but keep the tracker truthful — depth from
         # the real head, as on the uffd path)
         self.mem_base = self.ckpt_manifest[label]
+        p0_md_t0 = self._phase0_begin("rollback", "mem_depth_promote",
+                                      label)
         self._mem_depth_promote(self.mem_base)
+        self._phase0_end("rollback", "mem_depth_promote", label, p0_md_t0)
         m = {
             "verb": "rollback", "label": label,
             "latency_us": int((time.perf_counter() - t0) * 1e6),
@@ -3531,6 +4036,8 @@ class FcAgentvfsAdapter:
             "status": "ok", "rollback_resp": resp[:200],
             "store_bytes_delta": 0, "rss_bytes_delta": 0,
         }
+        self._phase0_end("rollback", "rollback", label, p0_rb,
+                         status=m["status"], latency_us=m["latency_us"])
         return m
 
     # ---------------------------------------------------------- fork
@@ -3592,6 +4099,20 @@ class FcAgentvfsAdapter:
         suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
         fork_len = (len(suffix.read_text().splitlines()) if suffix.exists()
                     else 12)
+        if family:
+            fork_mode = "uffd_family_serve"
+        elif use_uffd:
+            fork_mode = "uffd_per_child_serve"
+        elif self._block():
+            fork_mode = "file_block"
+        else:
+            fork_mode = "file_per_child_serve"
+        p0_fork = self._phase0_begin("fork", "fork", label, n=n,
+                                     fork_len=fork_len, use_uffd=use_uffd,
+                                     family_serve=bool(family),
+                                     restore_mode=self.restore_mode,
+                                     mode=fork_mode)
+        p0_setup_t0 = self._phase0_begin("fork", "setup", label)
         t0 = time.perf_counter()
         children = []
         for i in range(1, n + 1):
@@ -3679,6 +4200,7 @@ class FcAgentvfsAdapter:
                 self._block_restore_paths(copy, extra.get("restore_paths", ()))
                 os.symlink("uppers/upper-copy.img", cimg / "upper.img")
                 c["block_upper_copy"] = copy
+        self._phase0_end("fork", "setup", label, p0_setup_t0)
 
         # p119 family serve: ONE process owns every child's pair. All its
         # sockets are bound before the children spawn (the children's
@@ -3686,18 +4208,26 @@ class FcAgentvfsAdapter:
         # side — c["serve"] stays None so the per-child wait and cleanup
         # skip it.
         if family:
+            p0_fam_t0 = self._phase0_begin("fork", "family_serve", label)
             family_serve = self._start_serve_family(
                 manifest, self._store(), [c["dir"] for c in children],
                 family_log)
+            self._phase0_end("fork", "family_serve", label, p0_fam_t0)
 
         def spawn(c):
             cdir = c["dir"]
+            p0_cs_t0 = self._phase0_begin("fork", "child_spawn", label,
+                                          idx=c["idx"])
             c["serve"] = (self._start_serve(manifest, self._store(), cdir)
                           if use_uffd and family_serve is None else None)
             c["nydusd"] = self._start_nydusd(cdir, cdir / "serve-backend.sock"
                                              if use_uffd else None)
             c["fc"], c["fifo_fd"] = self._start_fc(cdir, cdir / "guest.log")
+            self._phase0_end("fork", "child_spawn", label, p0_cs_t0,
+                             idx=c["idx"])
             tL = time.perf_counter()
+            p0_cl_t0 = self._phase0_begin("fork", "child_load", label,
+                                          idx=c["idx"])
             lr = None
             def do_load():
                 nonlocal lr
@@ -3728,6 +4258,8 @@ class FcAgentvfsAdapter:
                 do_load()
             c["load_us"] = int((time.perf_counter() - tL) * 1e6)
             c["load_resp"] = lr.stdout[:200]
+            self._phase0_end("fork", "child_load", label, p0_cl_t0,
+                             idx=c["idx"])
 
         # spawn+load all children in PARALLEL — the serialized daemon/FC/
         # socket waits were ~1-2 s of the fork wall (agentenv's POST /fork
@@ -3735,6 +4267,7 @@ class FcAgentvfsAdapter:
         # after the joins so the finally below still kills partial spawns.
         # GOs still go out only after ALL loads (the loop below) — resume
         # order semantics unchanged.
+        p0_sj_t0 = self._phase0_begin("fork", "spawn_join", label)
         errs = []
         threads = []
         for c in children:
@@ -3748,6 +4281,7 @@ class FcAgentvfsAdapter:
             t.start()
         for t in threads:
             t.join()
+        self._phase0_end("fork", "spawn_join", label, p0_sj_t0)
         if errs:
             # a spawn error aborts before the run-loop try below: kill the
             # family serve here so the abort cannot orphan it
@@ -3763,6 +4297,7 @@ class FcAgentvfsAdapter:
                 link.unlink()
             os.symlink(self._block_live_upper, link)
         try:
+            p0_go_t0 = self._phase0_begin("fork", "go", label)
             for c in children:
                 # children restore from the parent CHECKPOINT's snapshot —
                 # they wait at that checkpoint's seq, and must resume AFTER
@@ -3770,6 +4305,8 @@ class FcAgentvfsAdapter:
                 seq_k = self.ckpt_seq[parent_ckpt]
                 os.write(c["fifo_fd"],
                          f"GO {seq_k} {extra['pc'] + 1} fork:{fork_len}\n".encode())
+            self._phase0_end("fork", "go", label, p0_go_t0)
+            p0_wait_t0 = self._phase0_begin("fork", "children_wait", label)
             done_deadline = time.time() + wait_done_timeout_s(600)
             per_child = []
             for c in children:
@@ -3791,6 +4328,7 @@ class FcAgentvfsAdapter:
                         break
                     time.sleep(0.5)
                 done_at = time.perf_counter()
+                done_mono = time.monotonic()
                 store_bytes = int(sh_out(["du", "-sb", str(c["dir"] / "store")]).split()[0]) \
                     if (c["dir"] / "store").exists() else 0
                 pss = None
@@ -3827,7 +4365,13 @@ class FcAgentvfsAdapter:
                 }
                 if os.environ.get("AGENTVFS_FC_FORK_PSS") == "1":
                     rec["pss_bytes"] = pss
+                self._phase0_event(
+                    "fork", "child_done", label, ts=done_mono,
+                    idx=c["idx"], done_us=rec["done_us"],
+                    load_us=rec["load_us"], done=rec["done"],
+                    wedged=rec["wedged"])
                 per_child.append(rec)
+            self._phase0_end("fork", "children_wait", label, p0_wait_t0)
             if family_serve is not None:
                 # p119: one wait for the whole family — every child's
                 # fc+nydusd are dead by now, so the family serve's streams
@@ -3835,6 +4379,8 @@ class FcAgentvfsAdapter:
                 # served_bytes comes from the SERVED_CHILD rollup lines
                 # (1-based child = pair order), None where a child has
                 # none.
+                p0_fw_t0 = self._phase0_begin("fork", "family_serve_wait",
+                                              label)
                 try:
                     family_serve.wait(timeout=10)
                 except subprocess.TimeoutExpired:
@@ -3852,6 +4398,7 @@ class FcAgentvfsAdapter:
                 }
                 for rec in per_child:
                     rec["served_bytes"] = served_by_child.get(rec["idx"])
+                self._phase0_end("fork", "family_serve_wait", label, p0_fw_t0)
         finally:
             if family_serve is not None and family_serve.poll() is None:
                 family_serve.kill()
@@ -3874,6 +4421,15 @@ class FcAgentvfsAdapter:
                                           / f"{lf[:-4]}-{label}-c{c['idx']}.log")
                         except OSError:
                             pass
+                if phase0_enabled():
+                    src = c["dir"] / "nydusd.stderr.log"
+                    if src.exists():
+                        try:
+                            _shutil.copy2(
+                                src, self.run_dir / "run"
+                                / f"nydusd-{label}-c{c['idx']}.stderr.log")
+                        except OSError:
+                            pass
                 # AGENTVFS_FC_KEEP keeps the whole sandbox, child stores
                 # included (offline fork-children analysis needs them).
                 if not os.environ.get("AGENTVFS_FC_KEEP"):
@@ -3887,11 +4443,18 @@ class FcAgentvfsAdapter:
                                   / f"serve-family-{label}.log")
                 except OSError:
                     pass
+        latency_us = int((time.perf_counter() - t0) * 1e6)
+        status = "ok" if all(c["done"] for c in per_child) else "failed"
+        self._phase0_end("fork", "fork", label, p0_fork, mode=fork_mode,
+                         status=status, latency_us=latency_us,
+                         children=len(per_child),
+                         children_done=sum(1 for c in per_child
+                                           if c["done"]))
         return {
             "verb": "fork", "label": label, "n": n,
             "resume_step": extra["pc"] + 1, "fork_len": fork_len,
-            "latency_us": int((time.perf_counter() - t0) * 1e6),
-            "status": "ok" if all(c["done"] for c in per_child) else "failed",
+            "latency_us": latency_us,
+            "status": status,
             "children": per_child,
             "store_bytes_delta": sum(c["store_bytes"] for c in per_child),
             "rss_bytes_delta": 0,

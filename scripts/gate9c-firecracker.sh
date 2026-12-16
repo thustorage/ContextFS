@@ -106,10 +106,17 @@ OUT=${OUT:-/tmp/p9c-gate}
 P0=${P0:-/tmp/p0}
 WORK=$P0/workbench
 KVER=$(uname -r)
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
 
 FC_DIR=$ROOT/thirdparty/firecracker
-FC=$FC_DIR/build/cargo_target/debug/firecracker
-UPSTREAM_NYDUSD=$ROOT/thirdparty/nydus/target/debug/nydusd
+if [[ -n ${FC_BIN:-} ]]; then
+  FC=$FC_BIN
+elif [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  FC=$TARGET_ROOT/debug/firecracker
+else
+  FC=$FC_DIR/build/cargo_target/debug/firecracker
+fi
+UPSTREAM_NYDUSD=${UPSTREAM_NYDUSD:-$ROOT/thirdparty/nydus/target/debug/nydusd}
 
 # Frozen budgets (spec, "Gate 9c" — do not retcon; stamp misses).
 # C1's original 1000 ms was found miscalibrated at the first harness run and
@@ -261,8 +268,8 @@ wait_ckpt() { # <nlog> <prev-count> <timeout-s>: wait for one more checkpoint li
 log "building vendored nydusd + store_dump"
 cargo build -p nydusd --manifest-path "$ROOT/Cargo.toml" >&2
 cargo build --bin store_dump --manifest-path "$ROOT/Cargo.toml" >&2
-nydusd=$ROOT/target/debug/nydusd
-store_dump=$ROOT/target/debug/store_dump
+nydusd=$TARGET_ROOT/debug/nydusd
+store_dump=$TARGET_ROOT/debug/store_dump
 
 # The host lacks the libseccomp.so dev symlink; link against a shim inside the
 # firecracker tree (ignored build/ dir) via LIBRARY_PATH (smoke convention).
@@ -270,9 +277,12 @@ if [[ ! -e $FC_DIR/build/seccomp-shim/libseccomp.so ]]; then
   mkdir -p "$FC_DIR/build/seccomp-shim"
   ln -s /lib/x86_64-linux-gnu/libseccomp.so.2 "$FC_DIR/build/seccomp-shim/libseccomp.so"
 fi
-log "building firecracker (subshell cd: the tree's .cargo/config.toml redirects target-dir)"
-( cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-    cargo build >&2 )
+if [[ -z ${FC_BIN:-} ]]; then
+  log "building firecracker (subshell cd: the tree's .cargo/config.toml redirects target-dir)"
+  ( cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+      cargo build >&2 )
+fi
+[[ -x $FC ]] || { echo "missing executable firecracker binary $FC" >&2; exit 1; }
 
 # build the workbench fixture INTO $P0 (the builder's OUT default is /tmp/p0;
 # an ambient OUT from a caller's env would misplace it)

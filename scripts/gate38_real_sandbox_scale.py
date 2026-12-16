@@ -52,8 +52,16 @@ def milliseconds(start: float) -> float:
 
 def short_socket_path(directory: Path, tag: str, kind: str) -> Path:
     digest = hashlib.sha256(str(directory.resolve()).encode("utf-8")).hexdigest()[:16]
-    root = os.environ.get("AGENTVFS_GATE_SOCKET_ROOT", "/tmp")
-    return Path(f"{root}/p147-{digest}-{tag}-{kind}.sock")
+    root = Path(os.environ.get("AGENTVFS_GATE_SOCKET_ROOT", "/tmp"))
+    root.mkdir(parents=True, exist_ok=True)
+    path = Path(f"{root}/p147-{digest}-{tag}-{kind}.sock")
+    encoded = os.fsencode(path)
+    require(
+        len(encoded) < 108,
+        f"UNIX socket path too long ({len(encoded)} bytes; max 107): {path}; "
+        "set AGENTVFS_GATE_SOCKET_ROOT to a shorter directory",
+    )
+    return path
 
 
 class GateSidecar(Sidecar):
@@ -255,12 +263,20 @@ def pack_initramfs(source: Path, output: Path) -> None:
         )
 
 
-def prepare_child(integration_store: Path, base: str, directory: Path, owner: ProcessOwner) -> None:
+def prepare_child(
+    integration_store: Path,
+    base: str,
+    directory: Path,
+    owner: ProcessOwner,
+    sampler: ResourceSampler | None = None,
+) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     sidecar = GateSidecar(str(directory), "prep")
     try:
         sidecar.start()
         owner.track(sidecar.process)
+        if sampler is not None:
+            sampler.register("authority", sidecar.process)
         client = RepoClient(sidecar.socket, timeout=120.0)
         fetched = client.call(
             "fetch",
@@ -649,8 +665,14 @@ def run_agent(
         sandbox.close()
 
 
-def prepare_final_store(integration_store: Path, head: str, directory: Path, owner: ProcessOwner) -> None:
-    prepare_child(integration_store, head, directory, owner)
+def prepare_final_store(
+    integration_store: Path,
+    head: str,
+    directory: Path,
+    owner: ProcessOwner,
+    sampler: ResourceSampler | None = None,
+) -> None:
+    prepare_child(integration_store, head, directory, owner, sampler)
 
 
 def run_case(
@@ -851,7 +873,7 @@ def run_case(
         for index in range(count):
             expected[f"/agents/agent-{index}.txt"] = f"agent-{index}-{run_id}"
         final_dir = case_dir / "final"
-        prepare_final_store(integration_dir / "store", head, final_dir, owner)
+        prepare_final_store(integration_dir / "store", head, final_dir, owner, sampler)
         final_sandbox = Sandbox(
             "final",
             final_dir,
@@ -943,20 +965,22 @@ def main() -> int:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--counts", default=os.environ.get("AGENTVFS_SANDBOX_COUNTS", "2,4,8"))
     parser.add_argument("--fixture", type=Path, default=Path(os.environ.get("P0", "/tmp/p0")))
+    target_root = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+    if "AGENTVFS_FC_BIN" in os.environ:
+        firecracker_default = Path(os.environ["AGENTVFS_FC_BIN"])
+    elif "CARGO_TARGET_DIR" in os.environ:
+        firecracker_default = target_root / "debug/firecracker"
+    else:
+        firecracker_default = REPO_ROOT / "thirdparty/firecracker/build/cargo_target/debug/firecracker"
     parser.add_argument(
         "--nydusd",
         type=Path,
-        default=Path(os.environ.get("AGENTVFS_NYDUSD_BIN", REPO_ROOT / "target/debug/nydusd")),
+        default=Path(os.environ.get("AGENTVFS_NYDUSD_BIN", target_root / "debug/nydusd")),
     )
     parser.add_argument(
         "--firecracker",
         type=Path,
-        default=Path(
-            os.environ.get(
-                "AGENTVFS_FC_BIN",
-                REPO_ROOT / "thirdparty/firecracker/build/cargo_target/debug/firecracker",
-            )
-        ),
+        default=firecracker_default,
     )
     args = parser.parse_args()
     counts = [int(value) for value in args.counts.split(",") if value]

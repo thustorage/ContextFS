@@ -50,7 +50,8 @@
 #            intact): c4's first fetch-on-miss dies loud on verification;
 #            no VERIFY_OK; VMM alive.
 #   Regression block: scripts/gate9d-fc-memcow.sh (43/43),
-#     scripts/gate9c-firecracker.sh (44/44), cargo test -p agentvfs (750),
+#     scripts/gate9c-firecracker.sh (44/44), cargo test -p agentvfs
+#     (>=750 minimum — the last exact pin was 750; the actual count is logged),
 #     clippy --workspace --locked -- -D warnings, Firecracker vmm unit
 #     tests (fs / vhost_user / transport / persist scopes).
 #
@@ -100,9 +101,16 @@ OUT=${OUT:-/tmp/p9e-gate}
 P0=${P0:-/tmp/p0}
 WORK=$P0/workbench
 KVER=$(uname -r)
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
 
 FC_DIR=$ROOT/thirdparty/firecracker
-FC=$FC_DIR/build/cargo_target/debug/firecracker
+if [[ -n ${FC_BIN:-} ]]; then
+  FC=$FC_BIN
+elif [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  FC=$TARGET_ROOT/debug/firecracker
+else
+  FC=$FC_DIR/build/cargo_target/debug/firecracker
+fi
 
 # --- frozen budgets (header block — do not retcon; stamp misses) ---------------
 SPLIT_BUDGET_MS=2000
@@ -252,9 +260,9 @@ fc_must() { # fc_call + abort the run on non-2xx
 log "building memsnap + store_dump + vendored nydusd"
 cargo build -p agentvfs --bin memsnap --bin store_dump --manifest-path "$ROOT/Cargo.toml" >&2
 cargo build -p nydusd --manifest-path "$ROOT/Cargo.toml" >&2
-memsnap=$ROOT/target/debug/memsnap
-store_dump=$ROOT/target/debug/store_dump
-nydusd=$ROOT/target/debug/nydusd
+memsnap=$TARGET_ROOT/debug/memsnap
+store_dump=$TARGET_ROOT/debug/store_dump
+nydusd=$TARGET_ROOT/debug/nydusd
 
 # The serve and the nydusd marked block both go through /dev/userfaultfd
 # (vm.unprivileged_userfaultfd=0 here; 9b's gates chmod 0666'd the node).
@@ -269,11 +277,16 @@ if [[ ! -e $FC_DIR/build/seccomp-shim/libseccomp.so ]]; then
   mkdir -p "$FC_DIR/build/seccomp-shim"
   ln -s /lib/x86_64-linux-gnu/libseccomp.so.2 "$FC_DIR/build/seccomp-shim/libseccomp.so"
 fi
-log "building firecracker (subshell cd: the tree's .cargo/config.toml redirects target-dir)"
-( cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-    cargo build >&2 )
+if [[ -z ${FC_BIN:-} ]]; then
+  log "building firecracker (subshell cd: the tree's .cargo/config.toml redirects target-dir)"
+  ( cd "$FC_DIR" && LIBRARY_PATH="$FC_DIR/build/seccomp-shim${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+      cargo build >&2 )
+fi
+[[ -x $FC ]] || { echo "missing executable firecracker binary $FC" >&2; exit 1; }
 
-"$ROOT/scripts/build-workbench-fixture.sh" >&2
+# build the workbench fixture INTO $P0 (the builder's OUT default is /tmp/p0;
+# an ambient OUT from this gate would misplace it)
+OUT="$P0" "$ROOT/scripts/build-workbench-fixture.sh" >&2
 
 for f in "$P0/vmlinuz" "$P0/boot-workbench.rafs" "$WORK/bench.tar" \
          "$P0/irfs2/bin/busybox" "$P0/irfs2/lib/modules/virtiofs.ko"; do
@@ -1212,16 +1225,17 @@ else
   bad r2_gate9c "(see $OUT/r2-gate9c.log: $(grep '^GATE9C_FAIL' "$OUT/r2-gate9c.log" | head -3 | tr '\n' '|')"
 fi
 
-log "regression r3: cargo test -p agentvfs (750)"
+log "regression r3: cargo test -p agentvfs (>=750 minimum; last exact pin 750)"
 r3_total=0
 if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r3-cargo-test.log" 2>&1; then
   r3_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r3-cargo-test.log" \
              | grep -oE '[0-9]+' | paste -sd+ | bc)
 fi
-if [[ ${r3_total:-0} = 750 ]]; then
-  ok r3_cargo_test "($r3_total tests passed across all targets)"
+echo "  r3 cargo test total passed: ${r3_total:-0} (minimum 750)" >&2
+if [[ ${r3_total:-0} -ge 750 ]]; then
+  ok r3_cargo_test "($r3_total tests passed across all targets; minimum 750)"
 else
-  bad r3_cargo_test "(got ${r3_total:-0} passed, want 750 — see $OUT/r3-cargo-test.log)"
+  bad r3_cargo_test "(got ${r3_total:-0} passed, require >= 750 — see $OUT/r3-cargo-test.log)"
 fi
 
 log "regression r4: cargo clippy --workspace --locked -- -D warnings"

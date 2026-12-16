@@ -1703,6 +1703,9 @@ pub fn pending_resolution(
     }
 }
 
+/// Recorded receipt for a completed mutating request. Multiple entries may
+/// share an operation id across staged continuation (pending `Checkpoint` ->
+/// same-id `Land` -> publish), while unrelated reused ids remain conflicts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedOperation {
@@ -1766,13 +1769,123 @@ fn require_committed(
     Ok(())
 }
 
+fn recorded_land_continuation_matches(
+    recorded: &RecordedOperation,
+    request: &RuntimeRequest,
+    artifact: &CapturedArtifactRef,
+) -> bool {
+    if recorded.request.op_id != request.op_id
+        || recorded.request.sandbox != request.sandbox
+        || recorded.request.protocol_version != request.protocol_version
+        || artifact.operation_id != request.op_id
+    {
+        return false;
+    }
+    match (&recorded.request.body, &recorded.receipt) {
+        (OperationBody::Checkpoint, Receipt::Checkpoint(receipt)) => {
+            receipt.op_id == request.op_id
+                && receipt.sandbox == request.sandbox
+                && receipt.state == SandboxState::CapturedPending
+                && receipt.commit.is_none()
+                && !receipt.lineage_advanced
+                && receipt.watermark != CheckpointWatermark::Published
+                && receipt.manifest == Some(artifact.manifest)
+                && receipt.manifest_depth == Some(artifact.manifest_depth)
+        }
+        (
+            OperationBody::Land {
+                artifact: recorded_artifact,
+            },
+            Receipt::Land(receipt),
+        ) => {
+            recorded_artifact == artifact
+                && receipt.op_id == request.op_id
+                && receipt.sandbox == request.sandbox
+                && receipt.state == SandboxState::CapturedPending
+                && receipt.captured_manifest == artifact.manifest
+                && receipt.landed_manifest == artifact.manifest
+                && receipt.manifest_depth == artifact.manifest_depth
+                && receipt.watermark == CheckpointWatermark::Landed
+        }
+        _ => false,
+    }
+}
+
+fn recorded_publish_entry_matches(
+    recorded: &RecordedOperation,
+    artifact: &CapturedArtifactRef,
+    sandbox: &SandboxHandle,
+    protocol_version: u32,
+) -> bool {
+    if recorded.request.op_id != artifact.operation_id
+        || recorded.request.sandbox != *sandbox
+        || recorded.request.protocol_version != protocol_version
+    {
+        return false;
+    }
+    match (&recorded.request.body, &recorded.receipt) {
+        (OperationBody::Checkpoint, Receipt::Checkpoint(receipt)) => {
+            receipt.op_id == artifact.operation_id
+                && receipt.sandbox == *sandbox
+                && receipt.manifest == Some(artifact.manifest)
+                && receipt.manifest_depth == Some(artifact.manifest_depth)
+                && match receipt.commit {
+                    Some(_) => {
+                        receipt.state == SandboxState::CapturedLanded
+                            && receipt.watermark == CheckpointWatermark::Published
+                    }
+                    None => {
+                        receipt.state == SandboxState::CapturedPending
+                            && !receipt.lineage_advanced
+                            && receipt.watermark != CheckpointWatermark::Published
+                    }
+                }
+        }
+        (
+            OperationBody::Land {
+                artifact: recorded_artifact,
+            },
+            Receipt::Land(receipt),
+        ) if recorded_artifact == artifact => {
+            receipt.op_id == artifact.operation_id
+                && receipt.sandbox == *sandbox
+                && receipt.state == SandboxState::CapturedPending
+                && receipt.captured_manifest == artifact.manifest
+                && receipt.landed_manifest == artifact.manifest
+                && receipt.manifest_depth == artifact.manifest_depth
+                && receipt.watermark == CheckpointWatermark::Landed
+        }
+        _ => false,
+    }
+}
+
+fn recorded_publish_history_matches(
+    ctx: &OperationContext<'_>,
+    artifact: &CapturedArtifactRef,
+) -> bool {
+    let mut same_id = ctx
+        .recorded_operations
+        .iter()
+        .filter(|recorded| recorded.request.op_id == artifact.operation_id);
+    let Some(first) = same_id.next() else {
+        return true;
+    };
+    let sandbox = &first.request.sandbox;
+    let protocol_version = first.request.protocol_version;
+    recorded_publish_entry_matches(first, artifact, sandbox, protocol_version)
+        && same_id.all(|recorded| {
+            recorded_publish_entry_matches(recorded, artifact, sandbox, protocol_version)
+        })
+}
+
 /// Pure operation/state constraint check. Mutating retries with the same
 /// operation id and identical request replay the recorded receipt without
 /// side effects; reusing an operation id with a different request is a
-/// structured conflict. Cross-state operations are rejected; concurrent
-/// mutations return `Busy(state)`; `CapturedPending` gates rollback/fork/next
-/// checkpoint and (when retryable) stop; an invalidation/loss never permits
-/// continuing the same generation.
+/// structured conflict, except for a fully consistent same-id staged `Land`
+/// continuation of a recorded pending `Checkpoint`. Cross-state operations
+/// are rejected; concurrent mutations return `Busy(state)`; `CapturedPending`
+/// gates rollback/fork/next checkpoint and (when retryable) stop; an
+/// invalidation/loss never permits continuing the same generation.
 pub fn plan_operation(
     ctx: &OperationContext<'_>,
     request: &RuntimeRequest,
@@ -1782,18 +1895,34 @@ pub fn plan_operation(
     if let Some(recorded) = ctx
         .recorded_operations
         .iter()
-        .find(|recorded| recorded.request.op_id == request.op_id)
+        .find(|recorded| recorded.request == *request)
     {
-        if recorded.request == *request {
-            return Ok(OperationPlan::Replay {
+        return Ok(OperationPlan::Replay {
+            op_id: request.op_id.clone(),
+            receipt: Box::new(recorded.receipt.clone()),
+        });
+    }
+    let same_id_records: Vec<&RecordedOperation> = ctx
+        .recorded_operations
+        .iter()
+        .filter(|recorded| recorded.request.op_id == request.op_id)
+        .collect();
+    if !same_id_records.is_empty() {
+        let staged_land_continuation = match &request.body {
+            OperationBody::Land { artifact } => {
+                artifact.operation_id == request.op_id
+                    && same_id_records.iter().all(|recorded| {
+                        recorded_land_continuation_matches(recorded, request, artifact)
+                    })
+            }
+            _ => false,
+        };
+        if !staged_land_continuation {
+            return Err(RuntimeError::OperationIdConflict {
                 op_id: request.op_id.clone(),
-                receipt: Box::new(recorded.receipt.clone()),
+                reason: "operation id is already recorded for a different request body, sandbox, or protocol version".into(),
             });
         }
-        return Err(RuntimeError::OperationIdConflict {
-            op_id: request.op_id.clone(),
-            reason: "operation id is already recorded for a different request body, sandbox, or protocol version".into(),
-        });
     }
     if kind == OperationKind::Status {
         return Ok(OperationPlan::Apply(StateTransition {
@@ -2068,6 +2197,12 @@ pub fn complete_publish(
             "publish requires a retained landed capture artifact",
         ));
     };
+    if !recorded_publish_history_matches(ctx, artifact) {
+        return Err(RuntimeError::OperationIdConflict {
+            op_id: pending.operation_id.clone(),
+            reason: "recorded operation history for this operation id is not a matching Checkpoint/Land predecessor of the retained artifact".into(),
+        });
+    }
     if published.commit.is_zero() || published.tree.is_zero() {
         return Err(RuntimeError::InvalidRequest {
             reason: "published checkpoint commit and tree must be non-zero".into(),

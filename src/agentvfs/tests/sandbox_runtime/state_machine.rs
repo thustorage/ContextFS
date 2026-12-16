@@ -1181,6 +1181,212 @@ fn structured_errors_never_report_commitment_and_define_cleanup() {
 }
 
 #[test]
+fn recorded_pending_checkpoint_allows_same_id_land_and_publish() {
+    let compat = RuntimeCompat::new("firecracker", "1.14.0", 1 << 30, 2, "machine");
+    let checkpoint_request = request_with_id("op-7", OperationBody::Checkpoint);
+    let checkpoint_receipt = CheckpointReceipt {
+        op_id: operation_id_named("op-7"),
+        sandbox: handle(1),
+        state: SandboxState::CapturedPending,
+        commit: None,
+        tree_root: hash(10),
+        manifest: Some(hash(3)),
+        manifest_depth: Some(1),
+        runtime_snapshot_ref: None,
+        runtime_compat: None,
+        watermark: CheckpointWatermark::Captured,
+        timings: CheckpointTimings::default(),
+        lineage_advanced: false,
+    };
+    checkpoint_receipt
+        .validate(CaptureMode::LiveDeferred)
+        .unwrap();
+    let recorded_checkpoint = RecordedOperation {
+        request: checkpoint_request.clone(),
+        receipt: Receipt::Checkpoint(checkpoint_receipt.clone()),
+    };
+
+    // Start exactly from the recorded pending Checkpoint state.
+    let pending = pending_capture(PendingState::Captured, Some(artifact("op-7", 3, 1)));
+    let land_request = request_with_id(
+        "op-7",
+        OperationBody::Land {
+            artifact: artifact("op-7", 3, 1),
+        },
+    );
+    let recorded_checkpoint_history = [recorded_checkpoint.clone()];
+    let ctx_land = OperationContext {
+        state: SandboxState::CapturedPending,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: Some(&pending),
+        committed_checkpoints: &[],
+        recorded_operations: &recorded_checkpoint_history,
+        busy: false,
+    };
+    let land = apply_ok(plan_operation(&ctx_land, &land_request));
+    assert_eq!(land.from, SandboxState::CapturedPending);
+    assert_eq!(land.to, SandboxState::CapturedPending);
+    assert!(land.mutates);
+
+    // Publish the landed artifact directly with the recorded pending Checkpoint.
+    let landed_pending = pending_capture(PendingState::Landed, Some(artifact("op-7", 3, 1)));
+    let published = PublishedCheckpoint {
+        commit: hash(4),
+        tree: hash(10),
+        manifest: Some(hash(3)),
+        manifest_depth: Some(1),
+        runtime_snapshot_ref: Some(hash(3)),
+        runtime_compat: Some(compat),
+    };
+    let ctx_publish_checkpoint_only = OperationContext {
+        state: SandboxState::CapturedPending,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: Some(&landed_pending),
+        committed_checkpoints: &[],
+        recorded_operations: &recorded_checkpoint_history,
+        busy: false,
+    };
+    let publish =
+        complete_publish(&ctx_publish_checkpoint_only, &landed_pending, &published).unwrap();
+    assert_eq!(publish.from, SandboxState::CapturedPending);
+    assert_eq!(publish.to, SandboxState::CapturedLanded);
+
+    // Multi-stage history: pending Checkpoint + same-id Land receipt.
+    let land_receipt = LandReceipt {
+        op_id: operation_id_named("op-7"),
+        sandbox: handle(1),
+        state: SandboxState::CapturedPending,
+        captured_manifest: hash(3),
+        landed_manifest: hash(3),
+        manifest_depth: 1,
+        watermark: CheckpointWatermark::Landed,
+    };
+    land_receipt.validate().unwrap();
+    let recorded_land = RecordedOperation {
+        request: land_request.clone(),
+        receipt: Receipt::Land(land_receipt.clone()),
+    };
+    let recorded_history = [recorded_checkpoint.clone(), recorded_land.clone()];
+    let ctx_publish = OperationContext {
+        state: SandboxState::CapturedPending,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: Some(&landed_pending),
+        committed_checkpoints: &[],
+        recorded_operations: &recorded_history,
+        busy: false,
+    };
+    assert_eq!(
+        complete_publish(&ctx_publish, &landed_pending, &published)
+            .unwrap()
+            .to,
+        SandboxState::CapturedLanded
+    );
+
+    // Identical full-request retries still replay their recorded stage receipts.
+    let ctx_replay = OperationContext {
+        state: SandboxState::Stopped,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: Some(&landed_pending),
+        committed_checkpoints: &[],
+        recorded_operations: &recorded_history,
+        busy: true,
+    };
+    match plan_operation(&ctx_replay, &checkpoint_request).unwrap() {
+        OperationPlan::Replay { receipt, .. } => {
+            assert_eq!(*receipt, Receipt::Checkpoint(checkpoint_receipt));
+        }
+        other => panic!("expected Checkpoint replay, got {other:?}"),
+    }
+    match plan_operation(&ctx_replay, &land_request).unwrap() {
+        OperationPlan::Replay { receipt, .. } => {
+            assert_eq!(*receipt, Receipt::Land(land_receipt));
+        }
+        other => panic!("expected Land replay, got {other:?}"),
+    }
+
+    // Unrelated same-id bodies/sandboxes/artifacts remain conflicts.
+    let error =
+        plan_operation(&ctx_land, &request_with_id("op-7", OperationBody::Stop)).unwrap_err();
+    assert!(matches!(error, RuntimeError::OperationIdConflict { .. }));
+
+    let mut changed_sandbox = land_request.clone();
+    changed_sandbox.sandbox = handle(2);
+    let error = plan_operation(&ctx_land, &changed_sandbox).unwrap_err();
+    assert!(matches!(error, RuntimeError::OperationIdConflict { .. }));
+
+    let pending_other_manifest =
+        pending_capture(PendingState::Captured, Some(artifact("op-7", 4, 1)));
+    let ctx_other_manifest = OperationContext {
+        state: SandboxState::CapturedPending,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: Some(&pending_other_manifest),
+        committed_checkpoints: &[],
+        recorded_operations: &recorded_checkpoint_history,
+        busy: false,
+    };
+    let error = plan_operation(
+        &ctx_other_manifest,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 4, 1),
+            },
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(error, RuntimeError::OperationIdConflict { .. }));
+
+    let error = plan_operation(
+        &ctx_land,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-9", 3, 1),
+            },
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(error, RuntimeError::OperationIdConflict { .. }));
+
+    // op-1 still cannot land the op-7 pending artifact.
+    let error = plan_operation(
+        &ctx_land,
+        &request_with_id(
+            "op-1",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(error, RuntimeError::OperationIdMismatch { .. }));
+
+    // Publish rejects unrelated same-id operation history.
+    let conflicting_history = [
+        recorded_checkpoint,
+        RecordedOperation {
+            request: request_with_id("op-7", OperationBody::Stop),
+            receipt: Receipt::Lifecycle(agentvfs::sandbox_runtime::LifecycleReceipt {
+                op_id: operation_id_named("op-7"),
+                sandbox: handle(1),
+                operation: OperationKind::Stop,
+                state: SandboxState::Stopped,
+            }),
+        },
+    ];
+    let ctx_publish_conflict = OperationContext {
+        state: SandboxState::CapturedPending,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: Some(&landed_pending),
+        committed_checkpoints: &[],
+        recorded_operations: &conflicting_history,
+        busy: false,
+    };
+    let error = complete_publish(&ctx_publish_conflict, &landed_pending, &published).unwrap_err();
+    assert!(matches!(error, RuntimeError::OperationIdConflict { .. }));
+}
+
+#[test]
 fn runtime_response_contains_receipt_or_structured_error() {
     let lifecycle = Receipt::Lifecycle(agentvfs::sandbox_runtime::LifecycleReceipt {
         op_id: operation_id(),

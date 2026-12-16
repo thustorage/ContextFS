@@ -848,11 +848,17 @@ if [[ ! -f $vfsbench_dir/tput.bin || $vfsbench_ws != 2000 ]]; then
 fi
 
 # --- 7. RAFS image -------------------------------------------------------------
-nydus_image=$ROOT/thirdparty/nydus/target/debug/nydus-image
-if [[ ! -x $nydus_image ]]; then
+# Resolve nydus-image from the same target root cargo builds into (CARGO_TARGET_DIR
+# when set, else the nydus submodule's default target dir). Explicit binary
+# overrides skip the build; the default path is unchanged when unset.
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/thirdparty/nydus/target}
+nydus_image=${NYDUS_IMAGE_BIN:-${NYDUS_IMAGE:-$TARGET_ROOT/debug/nydus-image}}
+if [[ -z ${NYDUS_IMAGE_BIN:-} && -z ${NYDUS_IMAGE:-} && ! -x $nydus_image ]]; then
   log "building nydus-image (fixture tool)"
-  cargo build --bin nydus-image --manifest-path "$ROOT/thirdparty/nydus/Cargo.toml"
+  cargo build --bin nydus-image --target-dir "$TARGET_ROOT" \
+    --manifest-path "$ROOT/thirdparty/nydus/Cargo.toml"
 fi
+[[ -x $nydus_image ]] || { echo "missing executable nydus-image binary $nydus_image" >&2; exit 1; }
 if [[ $need_rafs = 1 || ! -f $OUT/boot-workbench.rafs ]]; then
   log "packing workbench RAFS image (dir-rafs)"
   mkdir -p "$OUT/blobs"

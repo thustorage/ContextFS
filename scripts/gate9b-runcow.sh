@@ -104,13 +104,32 @@ trap cleanup EXIT
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
 # --- 1. builds + fixture + kernel + stray sweep --------------------------------
-log "building vendored nydusd + store_dump + memsnap"
-cargo build -p nydusd --manifest-path "$ROOT/Cargo.toml"
-cargo build --bin store_dump --bin memsnap --manifest-path "$ROOT/Cargo.toml"
-nydusd=$ROOT/target/debug/nydusd
-store_dump=$ROOT/target/debug/store_dump
-memsnap=$ROOT/target/debug/memsnap
-"$ROOT/scripts/build-workbench-fixture.sh"
+# Binaries follow CARGO_TARGET_DIR (phase0 /mnt/disk portability); explicit
+# binary overrides pin a known-good build and skip the matching cargo build.
+TARGET_ROOT=${CARGO_TARGET_DIR:-$ROOT/target}
+nydusd_override=${NYDUSD_BIN:-${NYDUSD:-}}
+store_dump_override=${STORE_DUMP_BIN:-${STORE_DUMP:-}}
+memsnap_override=${MEMSNAP_BIN:-${MEMSNAP:-}}
+nydusd=${nydusd_override:-$TARGET_ROOT/debug/nydusd}
+store_dump=${store_dump_override:-$TARGET_ROOT/debug/store_dump}
+memsnap=${memsnap_override:-$TARGET_ROOT/debug/memsnap}
+if [[ -z $nydusd_override || -z $store_dump_override || -z $memsnap_override ]]; then
+  log "building vendored nydusd + store_dump + memsnap"
+fi
+if [[ -z $nydusd_override ]]; then
+  cargo build -p nydusd --manifest-path "$ROOT/Cargo.toml"
+fi
+if [[ -z $store_dump_override && -z $memsnap_override ]]; then
+  cargo build --bin store_dump --bin memsnap --manifest-path "$ROOT/Cargo.toml"
+elif [[ -z $store_dump_override ]]; then
+  cargo build --bin store_dump --manifest-path "$ROOT/Cargo.toml"
+elif [[ -z $memsnap_override ]]; then
+  cargo build --bin memsnap --manifest-path "$ROOT/Cargo.toml"
+fi
+for b in "$nydusd" "$store_dump" "$memsnap"; do
+  [[ -x $b ]] || { echo "missing executable binary $b" >&2; exit 1; }
+done
+OUT="$OUT" "$ROOT/scripts/build-workbench-fixture.sh"
 
 if [[ ! -f $OUT/vmlinuz ]]; then
   log "fetching linux-image-$KVER"

@@ -1,0 +1,53 @@
+{
+  "base_fixture": "config_v1_live_deferred.json",
+  "cases": [
+    {
+      "name": "qemu_vmm",
+      "set": ["vmm"],
+      "value": "qemu",
+      "expect": {"kind": "unsupported_in_v1", "field": "vmm", "value": "qemu"}
+    },
+    {
+      "name": "file_capture",
+      "set": ["mem", "capture"],
+      "value": "file",
+      "expect": {"kind": "unsupported_in_v1", "field": "mem.capture", "value": "file"}
+    },
+    {
+      "name": "sync_land",
+      "set": ["mem", "land"],
+      "value": "sync",
+      "expect": {"kind": "unsupported_in_v1", "field": "mem.land", "value": "sync"}
+    },
+    {
+      "name": "block_arm",
+      "set": ["block"],
+      "value": {"images_dir": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/legacy/images", "upper_mb": 64},
+      "expect": {"kind": "unsupported_in_v1", "field": "block", "value": "block"}
+    },
+    {
+      "name": "agentvfs_block",
+      "set": ["agentvfs", "block"],
+      "value": {"images_dir": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/legacy/images"},
+      "expect": {"kind": "unsupported_in_v1", "field": "agentvfs.block", "value": "block"}
+    },
+    {
+      "name": "file_source",
+      "set": ["mem", "source"],
+      "value": "file",
+      "expect": {"kind": "unsupported_in_v1", "field": "mem.source", "value": "file"}
+    },
+    {
+      "name": "legacy_document",
+      "set": ["config_kind"],
+      "value": "legacy_compat",
+      "expect": {"kind": "legacy_compat_document"}
+    },
+    {
+      "name": "missing_root_guard",
+      "set": ["mem", "root_guard"],
+      "value": null,
+      "expect": {"kind": "missing_field", "field": "mem.root_guard"}
+    }
+  ]
+}

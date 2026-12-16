@@ -1,0 +1,692 @@
+{
+  "cases": [
+    {
+      "name": "valid_global_bracket",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "verified",
+        "interval": {
+          "source": "global_meminfo",
+          "identity": {"pid": 4242, "start_time_ticks": 9001},
+          "pause_seq": 7,
+          "started_ns": 1100,
+          "finished_ns": 1900,
+          "capture_started_ns": 1200,
+          "capture_finished_ns": 1800
+        },
+        "dirty_baseline_settle_allowed": true,
+        "resume_allowed": true,
+        "land_allowed": true,
+        "publish_allowed": true
+      }
+    },
+    {
+      "name": "valid_guest_bracket",
+      "pre": {
+        "source": "guest_smaps",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": 2
+      },
+      "post": {
+        "source": "guest_smaps",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": 2
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "verified",
+        "interval": {
+          "source": "guest_smaps",
+          "identity": {"pid": 4242, "start_time_ticks": 9001},
+          "pause_seq": 7,
+          "started_ns": 1100,
+          "finished_ns": 1900,
+          "capture_started_ns": 1200,
+          "capture_finished_ns": 1800
+        },
+        "dirty_baseline_settle_allowed": true,
+        "resume_allowed": true,
+        "land_allowed": true,
+        "publish_allowed": true
+      }
+    },
+    {
+      "name": "post_proof_swap_in_use",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 1024,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {"kind": "not_clean", "source": "global_meminfo", "used_kib": 1024},
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "post_proof_missing",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": null,
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {"kind": "missing_proof", "phase": "post_capture"},
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "pre_proof_missing",
+      "pre": null,
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {"kind": "missing_proof", "phase": "pre_capture"},
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "pre_proof_before_pause",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "proof_before_pause",
+          "phase": "pre_capture",
+          "observed_at_ns": 900,
+          "paused_at_ns": 1000
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "stale_pre_proof",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1000000000,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 6200000000,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 6000000001, "finished_ns": 6100000000},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000000000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "stale_proof",
+          "phase": "pre_capture",
+          "age_ns": 5000000001,
+          "max_age_ns": 5000000000
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "stale_post_proof",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 5000001801,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "stale_proof",
+          "phase": "post_capture",
+          "age_ns": 5000000001,
+          "max_age_ns": 5000000000
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "post_proof_before_capture_finished",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1700,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "proof_not_after_capture",
+          "observed_at_ns": 1700,
+          "capture_finished_ns": 1800
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "pre_proof_after_capture_started",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1250,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "proof_not_before_capture",
+          "observed_at_ns": 1250,
+          "capture_started_ns": 1200
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "pid_changed_between_proofs",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4243, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "pid_mismatch",
+          "phase": "post_capture",
+          "expected": 4242,
+          "actual": 4243
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "starttime_changed_between_proofs",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9002},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "start_time_mismatch",
+          "phase": "post_capture",
+          "expected": 9001,
+          "actual": 9002
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "pause_seq_changed_between_proofs",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 8,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "pause_seq_mismatch",
+          "phase": "post_capture",
+          "expected": 7,
+          "actual": 8
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "source_mismatch",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "guest_smaps",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": 2
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "source_mismatch",
+          "pre": "global_meminfo",
+          "post": "guest_smaps"
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "resumed_before_verification",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": 1950
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {"kind": "resumed_before_verification"},
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "invalid_capture_window",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1800, "finished_ns": 1200},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": false,
+      "expect": {
+        "status": "rejected",
+        "failure": {
+          "kind": "invalid_capture_window",
+          "started_ns": 1800,
+          "finished_ns": 1200
+        },
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "best_effort",
+        "resume_allowed": true,
+        "root_retry_required": true
+      }
+    },
+    {
+      "name": "post_proof_rejected_with_dirty_fetch_already_issued",
+      "pre": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1100,
+        "used_kib": 0,
+        "vmas": null
+      },
+      "post": {
+        "source": "global_meminfo",
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "observed_at_ns": 1900,
+        "used_kib": 1024,
+        "vmas": null
+      },
+      "capture": {"started_ns": 1200, "finished_ns": 1800},
+      "pause": {
+        "identity": {"pid": 4242, "start_time_ticks": 9001},
+        "pause_seq": 7,
+        "paused_at_ns": 1000,
+        "resumed_at_ns": null
+      },
+      "dirty_fetch_issued": true,
+      "expect": {
+        "status": "rejected",
+        "failure": {"kind": "not_clean", "source": "global_meminfo", "used_kib": 1024},
+        "capture_discarded": true,
+        "root_manifest_allowed": false,
+        "land_allowed": false,
+        "publish_allowed": false,
+        "resume_fence": "stop_restore_required",
+        "resume_allowed": false,
+        "root_retry_required": true
+      }
+    }
+  ]
+}

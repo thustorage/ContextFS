@@ -47,6 +47,7 @@ pub mod rename_detect;
 pub mod repository;
 pub mod resource;
 pub mod retention;
+pub mod sandbox_runtime;
 pub mod session_state;
 pub mod structured_merge;
 mod reuse_cache;

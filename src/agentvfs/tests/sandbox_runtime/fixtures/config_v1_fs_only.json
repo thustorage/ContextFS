@@ -1,0 +1,33 @@
+{
+  "sandbox_dir": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/sandbox/fsonly",
+  "store": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/store/fsonly",
+  "branch": "main",
+  "bootstrap": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/fixture/bootstrap.rafs",
+  "nydusd": {
+    "binary": "/usr/local/bin/nydusd",
+    "request_queues": 2,
+    "entry_timeout_ms": 500,
+    "attr_timeout_ms": 500
+  },
+  "vmm": "firecracker",
+  "mem": {
+    "capture": "fs_only"
+  },
+  "socket_dir": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/sock/fsonly",
+  "agentvfs": {
+    "fc_api_sock": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/sock/fsonly/fc.sock"
+  },
+  "pool": {
+    "fc_warm": 0
+  },
+  "timeouts": {
+    "ready_ms": 30000,
+    "quiesce_ms": 45000,
+    "land_ms": 120000,
+    "operation_ms": 600000
+  },
+  "kill_escalation": {
+    "term_grace_ms": 10000,
+    "kill_grace_ms": 5000
+  }
+}

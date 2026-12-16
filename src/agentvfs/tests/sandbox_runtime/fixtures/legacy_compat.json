@@ -1,0 +1,13 @@
+{
+  "config_kind": "legacy_compat",
+  "sandbox_dir": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/legacy/sandbox",
+  "store": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/legacy/store",
+  "branch": "main",
+  "socket_dir": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/legacy/sock",
+  "vmm": "qemu",
+  "capture": "file",
+  "land": "sync",
+  "block": true,
+  "mem_file": "/mnt/disk/pando-sandbox-runtime-phase0/contract0/legacy/mem",
+  "evidence_label": "legacy_regression_only"
+}

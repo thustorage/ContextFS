@@ -1347,6 +1347,21 @@ def test_phase0_measure_run_pss_isolation_and_failures():
         serialized = json.dumps(evidence)
         assert str(marker) not in serialized
         assert evidence["parse_errors"] == []
+        raw = evidence["raw_evidence"]
+        raw_paths = [entry["path"] for entry in raw["files"]]
+        raw_roles = {entry["role"] for entry in raw["files"]}
+        for old_name in ("live-pss.jsonl", "live-pss.summary.json",
+                         "pss.jsonl", "pss.summary.json", "live.jsonl",
+                         "live.summary.json",
+                         f"{cell.name}.live-pss.jsonl",
+                         f"{cell.name}.live-pss.summary.json"):
+            assert not any(old_name in path for path in raw_paths), (
+                old_name, raw_paths)
+        assert "pss_samples" not in raw_roles
+        assert "pss_summary" not in raw_roles
+        assert "pss_samples" in raw["missing"]
+        assert "pss_summary" in raw["missing"]
+        assert raw["disabled_roles"] == ["pss_samples", "pss_summary"]
 
         # Nonzero monitor exit is an explicit driver/evidence failure
         env23 = dict(base_env)
@@ -1414,6 +1429,18 @@ def test_phase0_measure_run_pss_isolation_and_failures():
         out_ok = root / "out-ok"
         runs = []
         for _ in range(2):
+            cell_ok = out_ok / "okmon.agentvfs-fc.linear"
+            cell_ok.mkdir(parents=True, exist_ok=True)
+            (cell_ok / "live-pss.jsonl").write_text(
+                json.dumps(legacy_row) + "\n")
+            (cell_ok / "live-pss.summary.json").write_text(
+                json.dumps(legacy_summary) + "\n")
+            (cell_ok / "live.jsonl").write_text(
+                json.dumps(legacy_row) + "\n")
+            (out_ok / "live-pss.jsonl").write_text(
+                json.dumps(legacy_row) + "\n")
+            (out_ok / "live-pss.summary.json").write_text(
+                json.dumps(legacy_summary) + "\n")
             result = subprocess.run(
                 [sys.executable, str(Path(measure.__file__)),
                  "--adapter", "agentvfs-fc", "--instance", "okmon",
@@ -1437,6 +1464,28 @@ def test_phase0_measure_run_pss_isolation_and_failures():
             assert Path(driver_ok["pss_summary_file"]).is_file()
             assert Path(driver_ok["pss_monitor_log"]).is_file()
             assert not (Path(driver_ok["pss_run_dir"]) / "stop").exists()
+            raw_ok = evidence_ok["raw_evidence"]
+            by_role = {}
+            for entry in raw_ok["files"]:
+                if entry["role"] in ("pss_samples", "pss_summary"):
+                    by_role.setdefault(entry["role"], []).append(
+                        str(Path(entry["path"]).resolve()))
+            assert len(by_role.get("pss_samples", [])) == 1, by_role
+            assert len(by_role.get("pss_summary", [])) == 1, by_role
+            assert by_role["pss_samples"][0] == str(
+                Path(driver_ok["pss_sample_file"]).resolve())
+            assert by_role["pss_summary"][0] == str(
+                Path(driver_ok["pss_summary_file"]).resolve())
+            raw_ok_paths = [entry["path"] for entry in raw_ok["files"]]
+            assert not any(
+                path.endswith("/okmon.agentvfs-fc.linear/live-pss.jsonl")
+                or path.endswith(
+                    "/okmon.agentvfs-fc.linear/live-pss.summary.json")
+                or path.endswith("/okmon.agentvfs-fc.linear/live.jsonl")
+                for path in raw_ok_paths), raw_ok_paths
+            assert "pss_samples" not in raw_ok["missing"]
+            assert "pss_summary" not in raw_ok["missing"]
+            assert raw_ok["disabled_roles"] == []
             runs.append(driver_ok)
         assert runs[0]["pss_run_dir"] != runs[1]["pss_run_dir"]
         assert runs[0]["pss_sample_file"] != runs[1]["pss_sample_file"]
@@ -1525,6 +1574,153 @@ def test_phase0_measure_default_out_dir():
     print("PASS phase0_measure run mode defaults to /mnt/disk output root")
 
 
+def test_phase0_measure_derived_fc_fixture_rules():
+    base_fix = "/mnt/disk/agentstate/fc-fixture"
+    cases = [
+        ("agentvfs-fc", "task001", f"{base_fix}/task001"),
+        ("osworld-agentvfs-fc", "task001", f"{base_fix}/osworld-desktop"),
+        ("osworld-agentvfs-fc", None, f"{base_fix}/osworld-desktop"),
+        ("tb-agentvfs-fc", "task001", f"{base_fix}/tb-task001"),
+        ("ta-agentvfs-fc", "task001", f"{base_fix}/ta-task001"),
+        ("cg-agentvfs-fc", "task001", f"{base_fix}/cg-task001"),
+        ("ab-agentvfs-fc", "task001", f"{base_fix}/ab-task001"),
+    ]
+    for adapter, instance, expected in cases:
+        resolved = measure.resolve_adapter_default_inputs(
+            adapter, instance, {})
+        assert resolved["applicable"] is True, adapter
+        assert resolved["fixtures"]["root"] == expected, (
+            adapter, instance, resolved["fixtures"])
+        assert resolved["errors"] == [], (adapter, resolved["errors"])
+        assert resolved["binaries"]["nydusd"] == (
+            "/home/zzh/agentvfs-public/target/release/nydusd"), adapter
+
+    with temp_root("phase0-measure-derived-") as root:
+        fake_fix = root / "fixture-root"
+        expected_dirs = {
+            "agentvfs-fc": fake_fix / "task001",
+            "osworld-agentvfs-fc": fake_fix / "osworld-desktop",
+            "tb-agentvfs-fc": fake_fix / "tb-task001",
+            "ta-agentvfs-fc": fake_fix / "ta-task001",
+            "cg-agentvfs-fc": fake_fix / "cg-task001",
+            "ab-agentvfs-fc": fake_fix / "ab-task001",
+        }
+        for adapter, fixture_dir in expected_dirs.items():
+            fixture_dir.mkdir(parents=True, exist_ok=True)
+            (fixture_dir / "boot.rafs").write_bytes(adapter.encode())
+            cell = root / f"cell-{adapter}.linear"
+            cell.mkdir()
+            (cell / "summary.json").write_text(json.dumps({
+                "instance": "task001", "adapter": adapter,
+                "shape": "linear"}) + "\n")
+            evidence = measure.build_evidence(
+                cell, env={"AGENTVFS_FC_FIXTURE": str(fake_fix)},
+                repo_root=root / "no-git", errors=[])
+            entry = evidence["provenance"]["fixtures"]["root"]
+            assert entry["path"] == str(fixture_dir), (adapter, entry)
+            assert entry["exists"] is True, (adapter, entry)
+            assert entry["sha256"] == measure._hash_path(
+                fixture_dir)["sha256"], adapter
+            assert not any(
+                item["kind"] == "fixture"
+                for item in evidence["provenance"]["missing_inputs"]), adapter
+
+        # per-instance arms without an instance are explicitly unresolved
+        for adapter in ("agentvfs-fc", "tb-agentvfs-fc", "ta-agentvfs-fc",
+                        "cg-agentvfs-fc", "ab-agentvfs-fc"):
+            resolved = measure.resolve_adapter_default_inputs(
+                adapter, None, {"AGENTVFS_FC_FIXTURE": str(fake_fix)})
+            assert resolved["fixtures"]["root"] is None, adapter
+            assert any("per-instance" in error
+                       for error in resolved["errors"]), (
+                adapter, resolved["errors"])
+
+        # unsupported derived arm: explicit unresolved/error, no wrong hash
+        adapter = "vendor-agentvfs-fc"
+        resolved = measure.resolve_adapter_default_inputs(
+            adapter, "task001", {"AGENTVFS_FC_FIXTURE": str(fake_fix)})
+        assert resolved["applicable"] is True
+        assert resolved["binaries"]["firecracker"], resolved
+        assert resolved["fixtures"]["root"] is None, resolved
+        assert any("unsupported derived FC adapter fixture rule" in error
+                   for error in resolved["errors"]), resolved["errors"]
+        wrong_dir = fake_fix / "task001"
+        assert wrong_dir.is_dir()
+        cell = root / "cell-vendor.linear"
+        cell.mkdir()
+        (cell / "summary.json").write_text(json.dumps({
+            "instance": "task001", "adapter": adapter,
+            "shape": "linear"}) + "\n")
+        evidence = measure.build_evidence(
+            cell, env={"AGENTVFS_FC_FIXTURE": str(fake_fix)},
+            repo_root=root / "no-git", errors=[])
+        entry = evidence["provenance"]["fixtures"]["root"]
+        assert entry["path"] is None, entry
+        assert entry["exists"] is False, entry
+        assert entry["sha256"] is None, entry
+        assert "unsupported derived FC adapter fixture rule" in entry[
+            "error"], entry
+        assert any(item["kind"] == "fixture" and item["name"] == "root"
+                   for item in evidence["provenance"]["missing_inputs"])
+        assert evidence["provenance"]["default_inputs"]["errors"]
+    print("PASS phase0_measure derived FC fixture rules and unresolved errors")
+
+
+def test_phase0_measure_upstream_nydusd_is_independent():
+    with temp_root("phase0-measure-upstream-") as root:
+        upstream = root / "upstream-nydusd"
+        upstream.write_bytes(b"upstream-nydusd-content")
+        upstream_sha = hashlib.sha256(b"upstream-nydusd-content").hexdigest()
+        alt_nydusd = root / "actual-nydusd"
+        alt_nydusd.write_bytes(b"actual-nydusd-content")
+        alt_sha = hashlib.sha256(b"actual-nydusd-content").hexdigest()
+        fake_fix = root / "fixture"
+        inst_dir = fake_fix / "task001"
+        inst_dir.mkdir(parents=True)
+        (inst_dir / "boot.rafs").write_bytes(b"boot")
+        cell = root / "cell.linear"
+        cell.mkdir()
+        (cell / "summary.json").write_text(json.dumps({
+            "instance": "task001", "adapter": "agentvfs-fc",
+            "shape": "linear"}) + "\n")
+        default_nydusd = "/home/zzh/agentvfs-public/target/release/nydusd"
+        env = {
+            "AGENTVFS_FC_FIXTURE": str(fake_fix),
+            "AGENTVFS_UPSTREAM_NYDUSD": str(upstream),
+        }
+        evidence = measure.build_evidence(
+            cell, env=env, repo_root=root / "no-git", errors=[])
+        binaries = evidence["provenance"]["binaries"]
+        assert binaries["nydusd"]["path"] == default_nydusd, binaries
+        if Path(default_nydusd).is_file():
+            assert binaries["nydusd"]["sha256"] == measure._sha256_file(
+                default_nydusd)[0]
+        assert binaries["nydusd"]["path"] != str(upstream)
+        assert binaries["upstream_nydusd"]["path"] == str(upstream)
+        assert binaries["upstream_nydusd"]["exists"] is True
+        assert binaries["upstream_nydusd"]["sha256"] == upstream_sha
+        assert not any(item["name"] == "nydusd" and item["kind"] == "binary"
+                       and item["error"] for item in
+                       evidence["provenance"]["missing_inputs"]
+                       if Path(default_nydusd).is_file())
+
+        # explicit AGENTVFS_NYDUSD_BIN drives nydusd; upstream stays separate
+        env2 = {
+            "AGENTVFS_FC_FIXTURE": str(fake_fix),
+            "AGENTVFS_NYDUSD_BIN": str(alt_nydusd),
+            "AGENTVFS_UPSTREAM_NYDUSD": str(upstream),
+        }
+        evidence2 = measure.build_evidence(
+            cell, env=env2, repo_root=root / "no-git", errors=[])
+        binaries2 = evidence2["provenance"]["binaries"]
+        assert binaries2["nydusd"]["path"] == str(alt_nydusd), binaries2
+        assert binaries2["nydusd"]["sha256"] == alt_sha
+        assert binaries2["upstream_nydusd"]["path"] == str(upstream)
+        assert binaries2["upstream_nydusd"]["sha256"] == upstream_sha
+        assert "AGENTVFS_UPSTREAM_NYDUSD" in evidence2["provenance"]["env"]
+    print("PASS phase0_measure upstream_nydusd does not replace nydusd")
+
+
 def main():
     test_live_pss_roles_and_pid_detail()
     test_live_pss_peak_sampling_and_cli()
@@ -1535,6 +1731,8 @@ def main():
     test_phase0_measure_run_mode_driver()
     test_phase0_measure_env_redaction_allowlist()
     test_phase0_measure_default_binary_fixture_hashes()
+    test_phase0_measure_derived_fc_fixture_rules()
+    test_phase0_measure_upstream_nydusd_is_independent()
     test_phase0_measure_run_pss_isolation_and_failures()
     test_phase0_measure_default_out_dir()
     print("ALL PHASE0 MEASURE TESTS PASS")

@@ -162,11 +162,22 @@ STORE_VERSION_MODES = {
 
 ENV_BINARY_MAP = (
     ("firecracker", ("AGENTVFS_FC_BIN",)),
-    ("nydusd", ("AGENTVFS_NYDUSD_BIN", "AGENTVFS_UPSTREAM_NYDUSD")),
+    ("nydusd", ("AGENTVFS_NYDUSD_BIN",)),
     ("memsnap", ("AGENTVFS_MEMSNAP_BIN",)),
     ("store_dump", ("AGENTVFS_STORE_DUMP_BIN",)),
     ("agentvfs-repo", ("AGENTVFS_AGENTVFS_REPO_BIN", "AGENTVFS_REPO_BIN")),
 )
+EXTRA_ENV_BINARY_MAP = (
+    ("upstream_nydusd", ("AGENTVFS_UPSTREAM_NYDUSD",)),
+)
+FC_FIXTURE_RULES = {
+    "agentvfs-fc": ("instance", ""),
+    "osworld-agentvfs-fc": ("fixed", "osworld-desktop"),
+    "tb-agentvfs-fc": ("prefix", "tb-"),
+    "ta-agentvfs-fc": ("prefix", "ta-"),
+    "cg-agentvfs-fc": ("prefix", "cg-"),
+    "ab-agentvfs-fc": ("prefix", "ab-"),
+}
 
 EXPECTED_EVIDENCE_ROLES = (
     "perop", "verbs_detail", "cell_summary", "prepare", "prepare_baseline",
@@ -387,20 +398,37 @@ def resolve_adapter_default_inputs(adapter, instance, env):
         info["binaries"][role] = value if value else entry["default"]
     assign_name = ADAPTER_FIXTURE_ASSIGNMENT[0]
     entry = parsed.get(assign_name)
-    if entry is None:
+    fixture_rule = FC_FIXTURE_RULES.get(str(adapter)) if adapter else None
+    if fixture_rule is None:
+        message = (
+            f"unsupported derived FC adapter fixture rule for {adapter}; "
+            "cannot resolve default fixture")
         info["fixtures"]["root"] = None
-        info["errors"].append(
+        info["fixture_error"] = message
+        info["errors"].append(message)
+    elif entry is None:
+        info["fixtures"]["root"] = None
+        info["fixture_error"] = (
             f"unresolved adapter default for fixture ({assign_name})")
+        info["errors"].append(info["fixture_error"])
     else:
         base = env.get(entry["env_key"]) or entry["default"]
-        if instance:
-            info["fixtures"]["root"] = str(Path(base) / str(instance))
+        rule_kind, rule_value = fixture_rule
+        if rule_kind == "fixed":
+            info["fixtures"]["root"] = str(Path(base) / rule_value)
         else:
-            info["fixtures"]["root"] = None
-            info["fixture_base"] = base
-            info["errors"].append(
-                f"adapter fixture default {base} is per-instance; "
-                "provide instance or --fixture")
+            if instance:
+                name = (str(instance) if rule_kind == "instance"
+                        else f"{rule_value}{instance}")
+                info["fixtures"]["root"] = str(Path(base) / name)
+            else:
+                message = (
+                    f"adapter fixture default {base} is per-instance; "
+                    "provide instance or --fixture")
+                info["fixtures"]["root"] = None
+                info["fixture_base"] = base
+                info["fixture_error"] = message
+                info["errors"].append(message)
     return info
 
 
@@ -416,17 +444,23 @@ def collect_provenance_inputs(env, binary_specs=None, fixture_specs=None,
                               adapter=None, instance=None):
     resolved = resolve_adapter_default_inputs(adapter, instance, env)
     binary_items = {}
+    if resolved["applicable"]:
+        for role, path in sorted(resolved["binaries"].items()):
+            binary_items[role] = path
     for role, keys in ENV_BINARY_MAP:
+        if role in binary_items:
+            continue
         for key in keys:
             value = env.get(key)
             if value:
                 binary_items[role] = value
                 break
-    if resolved["applicable"]:
-        for role, path in sorted(resolved["binaries"].items()):
-            if role in binary_items:
-                continue
-            binary_items[role] = path
+    for role, keys in EXTRA_ENV_BINARY_MAP:
+        for key in keys:
+            value = env.get(key)
+            if value:
+                binary_items[role] = value
+                break
     for spec in binary_specs or []:
         name, path = _parse_named_path(spec)
         binary_items[name] = path
@@ -451,17 +485,16 @@ def collect_provenance_inputs(env, binary_specs=None, fixture_specs=None,
         name, path = _parse_named_path(spec)
         fixture_items[name] = path
     fixtures = {}
+    fixture_error = resolved.get("fixture_error")
     for name in sorted(fixture_items):
         path = fixture_items[name]
         if path is None:
             entry = _unresolved_input()
+            if fixture_error:
+                entry["error"] = fixture_error
             if fixture_base and name in unresolved_fixture_names:
                 entry["path"] = fixture_base
                 entry["exists"] = Path(fixture_base).exists()
-                entry["error"] = (
-                    "instance unknown; adapter fixture default is "
-                    f"per-instance {fixture_base}/<instance>; "
-                    "provide instance or --fixture")
             fixtures[name] = entry
         else:
             fixtures[name] = _hash_path(path)
@@ -2036,6 +2069,21 @@ def build_pss_evidence(pss_file, pss_summary_file, errors, cell_dir):
     }
 
 
+def _is_pss_artifact_name(name):
+    lower = Path(name).name.lower()
+    if lower.endswith(".summary.json"):
+        if "pss" in lower:
+            return True
+        return lower == "live.summary.json" or lower.endswith(
+            ".live.summary.json")
+    if lower.endswith(".jsonl"):
+        if lower in ("live-pss.jsonl", "pss.jsonl", "live.jsonl"):
+            return True
+        return lower.endswith(
+            (".live-pss.jsonl", ".pss.jsonl", ".live.jsonl"))
+    return False
+
+
 def _infer_raw_role(path):
     name = Path(path).name
     if name == "perop.csv":
@@ -2074,8 +2122,18 @@ def _is_textish(name):
         ".jsonl", ".json", ".csv", ".log", ".txt", ".stderr"))
 
 
-def build_raw_evidence(cell_dir, arts, errors):
+def build_raw_evidence(cell_dir, arts, errors,
+                       disabled_roles=None):
     cell = Path(cell_dir)
+    selected_pss = set()
+    for key in ("pss_samples", "pss_summary"):
+        path = arts.get(key)
+        if path is None:
+            continue
+        try:
+            selected_pss.add(str(Path(path).resolve()))
+        except OSError:
+            selected_pss.add(str(path))
     role_by_path = {}
     for key, path in arts.items():
         if key in ("mem_open_logs",) or path is None:
@@ -2100,6 +2158,14 @@ def build_raw_evidence(cell_dir, arts, errors):
         except OSError:
             resolved = str(path)
         role_by_path[resolved] = role or _infer_raw_role(path)
+    def _pss_selected(path):
+        if not _is_pss_artifact_name(path.name):
+            return True
+        try:
+            return str(path.resolve()) in selected_pss
+        except OSError:
+            return str(path) in selected_pss
+
     paths = []
     if cell.is_dir():
         for root, dirs, names in os.walk(cell):
@@ -2108,7 +2174,10 @@ def build_raw_evidence(cell_dir, arts, errors):
             for name in names:
                 if name == "phase0-evidence.json":
                     continue
-                paths.append(Path(root) / name)
+                candidate = Path(root) / name
+                if not _pss_selected(candidate):
+                    continue
+                paths.append(candidate)
     for path in arts.values():
         if isinstance(path, (list, tuple)):
             candidates = path
@@ -2118,7 +2187,7 @@ def build_raw_evidence(cell_dir, arts, errors):
             if candidate is None:
                 continue
             candidate = Path(candidate)
-            if candidate.is_file():
+            if candidate.is_file() and _pss_selected(candidate):
                 paths.append(candidate)
     entries = []
     seen = set()
@@ -2168,6 +2237,7 @@ def build_raw_evidence(cell_dir, arts, errors):
         "cell_dir": str(cell),
         "files": entries,
         "missing": missing,
+        "disabled_roles": sorted(set(disabled_roles or [])),
         "file_count": len(entries),
     }
 
@@ -2507,7 +2577,7 @@ def build_evidence(cell_dir, *, kind=None, scenario_id=None, labels=None,
                    split_timing_log=None, pss_file=None, pss_summary=None,
                    store_dir=None, repo_root=None, env=None, command=None,
                    driver=None, mem_open_logs=None, errors=None,
-                   discover_pss=True):
+                   discover_pss=True, disabled_evidence_roles=None):
     cell = Path(cell_dir)
     env = dict(os.environ if env is None else env)
     errors = list(errors or [])
@@ -2621,7 +2691,8 @@ def build_evidence(cell_dir, *, kind=None, scenario_id=None, labels=None,
             if idx < len(watch_assignments) else None,
             "store_opens": attributed_opens.get(idx),
         })
-    raw_evidence = build_raw_evidence(cell, arts, errors)
+    raw_evidence = build_raw_evidence(
+        cell, arts, errors, disabled_roles=disabled_evidence_roles)
     binaries, fixtures, default_inputs, missing_inputs = \
         collect_provenance_inputs(
             env, binary_specs=binary_specs, fixture_specs=fixture_specs,
@@ -2992,6 +3063,8 @@ def _run_mode(args, explicit_labels):
         pss_file=pss_out if pss_ok else None,
         pss_summary=pss_summary_out if pss_ok else None,
         discover_pss=False,
+        disabled_evidence_roles=(
+            ["pss_samples", "pss_summary"] if args.no_pss else []),
         store_dir=args.store_dir, repo_root=args.repo_root, env=env,
         command=args._command,
         driver={

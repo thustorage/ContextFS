@@ -216,9 +216,10 @@ fn default_mem_size_mib() -> u64 {
     512
 }
 
-/// Minimal Firecracker boot/VMM settings for an `fs_only` sandbox. Optional
-/// at the contract level so Phase 0 golden configs stay byte-identical; the
-/// `fs_only` backend requires these before spawning a VMM.
+/// Minimal Firecracker boot/VMM settings for a sandbox (fs_only and
+/// live_deferred). Optional at the contract level so Phase 0 golden configs
+/// stay byte-identical; the Firecracker backend requires these before
+/// spawning a VMM.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirecrackerSettings {
@@ -500,12 +501,6 @@ impl RuntimeConfigV1 {
             validate_absolute_path("nydusd.cache_dir", cache_dir)?;
         }
         if let Some(firecracker) = &self.firecracker {
-            if self.mem.capture != CaptureMode::FsOnly {
-                return Err(ConfigError::FieldForbidden {
-                    field: "firecracker".into(),
-                    capture: self.mem.capture,
-                });
-            }
             validate_absolute_path("firecracker.binary", &firecracker.binary)?;
             validate_absolute_path("firecracker.kernel_image", &firecracker.kernel_image)?;
             if let Some(initrd) = &firecracker.initrd {
@@ -534,11 +529,13 @@ impl RuntimeConfigV1 {
         if self.mem.capture == CaptureMode::FsOnly {
             self.derived_sockets()?;
         }
-        if self.agentvfs.dax_window_mib == Some(0) {
-            return Err(ConfigError::InvalidField {
-                field: "agentvfs.dax_window_mib".into(),
-                reason: "must be non-zero when present".into(),
-            });
+        if let Some(dax_window_mib) = self.agentvfs.dax_window_mib {
+            if dax_window_mib < 2 || !dax_window_mib.is_multiple_of(2) {
+                return Err(ConfigError::InvalidField {
+                    field: "agentvfs.dax_window_mib".into(),
+                    reason: "must be at least 2 and a multiple of 2 MiB".into(),
+                });
+            }
         }
         validate_positive("timeouts.ready_ms", self.timeouts.ready_ms)?;
         validate_positive("timeouts.quiesce_ms", self.timeouts.quiesce_ms)?;
@@ -1621,6 +1618,136 @@ impl CapturedArtifactRef {
     }
 }
 
+/// Manifest shape of a persisted pending capture (the contract-level mirror
+/// of the capture module's manifest shape so retries can rebuild the
+/// validation expectation without the in-memory capture child).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingManifestShape {
+    RootDense,
+    DiffDenseFlatten,
+    DiffSparse { parent: Hash },
+}
+
+/// Rebuildable persisted record of an in-flight/partially-completed live
+/// deferred checkpoint. It caches the operation id, prepared tree,
+/// expected-old head, captured artifact, manifest expectation inputs and VM
+/// pause/resume state atomically so a retry or runtime restart can reconcile
+/// against CAS truth without fabricating a publication. CAS refs/commits and
+/// the landed manifest remain the committed truth.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingCheckpointRecord {
+    pub operation_id: OperationId,
+    pub is_root: bool,
+    pub tree: Hash,
+    pub expected_old: Option<Hash>,
+    pub manifest: Hash,
+    pub manifest_depth: u32,
+    pub shape: PendingManifestShape,
+    pub mem_size: u64,
+    pub tail_hash: Hash,
+    pub vmstate: PathBuf,
+    pub store: PathBuf,
+    pub dirty_parent: Option<Hash>,
+    pub dirty_fetch: FetchState,
+    pub state: PendingState,
+    /// VM pause state observed at the last persisted milestone (true while
+    /// the FC is paused inside the capture boundary).
+    pub vm_paused: bool,
+    pub resumed_at_ns: Option<u64>,
+    /// True when a retained-capture resume gate blocked subsequent
+    /// checkpoint boundaries for this generation.
+    pub blocked_subsequent_boundaries: bool,
+    /// True while the owning runtime still holds the deferred capture child
+    /// (process-local; false after a restart).
+    pub capture_retained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl PendingCheckpointRecord {
+    pub fn artifact_ref(&self) -> CapturedArtifactRef {
+        CapturedArtifactRef {
+            operation_id: self.operation_id.clone(),
+            manifest: self.manifest,
+            manifest_depth: self.manifest_depth,
+        }
+    }
+
+    pub fn to_pending_capture(&self) -> PendingCapture {
+        PendingCapture {
+            operation_id: self.operation_id.clone(),
+            state: self.state,
+            dirty_fetch: self.dirty_fetch,
+            captured: Some(self.artifact_ref()),
+            dirty_parent: self.dirty_parent,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        self.artifact_ref().validate()?;
+        if self.tree.is_zero() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "pending checkpoint tree must be non-zero".into(),
+            });
+        }
+        if self.expected_old == Some(Hash([0; 32])) {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "pending checkpoint expected_old must be non-zero when present".into(),
+            });
+        }
+        if self.mem_size == 0 || !self.mem_size.is_multiple_of(4096) {
+            return Err(RuntimeError::InvalidRequest {
+                reason: format!(
+                    "pending checkpoint mem_size {} is not a non-zero page multiple",
+                    self.mem_size
+                ),
+            });
+        }
+        if self.tail_hash.is_zero() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "pending checkpoint tail hash must be non-zero".into(),
+            });
+        }
+        if self.vmstate.as_os_str().is_empty() || self.store.as_os_str().is_empty() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "pending checkpoint vmstate and store paths must be non-empty".into(),
+            });
+        }
+        match &self.shape {
+            PendingManifestShape::RootDense | PendingManifestShape::DiffDenseFlatten => {
+                if self.manifest_depth != 0 {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason: "dense pending manifest requires depth 0".into(),
+                    });
+                }
+            }
+            PendingManifestShape::DiffSparse { parent } => {
+                if parent.is_zero() {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason: "sparse pending manifest parent must be non-zero".into(),
+                    });
+                }
+                if self.manifest_depth == 0 || self.manifest_depth > MAX_PARENT_CHAIN_DEPTH {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason: format!(
+                            "sparse pending manifest depth {} is outside 1..={MAX_PARENT_CHAIN_DEPTH}",
+                            self.manifest_depth
+                        ),
+                    });
+                }
+            }
+        }
+        if self.is_root && !matches!(self.shape, PendingManifestShape::RootDense) {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "root pending capture requires the dense root shape".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OperationBody {
@@ -1631,6 +1758,10 @@ pub enum OperationBody {
     Status,
     Checkpoint,
     Land {
+        artifact: CapturedArtifactRef,
+    },
+    /// Explicit boundary force-land of the same pending captured artifact.
+    ForceLand {
         artifact: CapturedArtifactRef,
     },
     Rollback {
@@ -1656,7 +1787,7 @@ impl OperationBody {
             OperationBody::Start => OperationKind::Start,
             OperationBody::Status => OperationKind::Status,
             OperationBody::Checkpoint => OperationKind::Checkpoint,
-            OperationBody::Land { .. } => OperationKind::Land,
+            OperationBody::Land { .. } | OperationBody::ForceLand { .. } => OperationKind::Land,
             OperationBody::Rollback { .. } => OperationKind::Rollback,
             OperationBody::Restore { .. } => OperationKind::Restore,
             OperationBody::Fork { .. } => OperationKind::Fork,
@@ -1689,7 +1820,9 @@ fn validate_operation_body(body: &OperationBody) -> Result<(), RuntimeError> {
                     reason: error.to_string(),
                 })
         }
-        OperationBody::Land { artifact } => artifact.validate(),
+        OperationBody::Land { artifact } | OperationBody::ForceLand { artifact } => {
+            artifact.validate()
+        }
         OperationBody::Rollback { target, .. } | OperationBody::Restore { target } => {
             validate_checkpoint_ref(target)
         }
@@ -1919,6 +2052,9 @@ fn recorded_land_continuation_matches(
         (
             OperationBody::Land {
                 artifact: recorded_artifact,
+            }
+            | OperationBody::ForceLand {
+                artifact: recorded_artifact,
             },
             Receipt::Land(receipt),
         ) => {
@@ -1967,6 +2103,9 @@ fn recorded_publish_entry_matches(
         }
         (
             OperationBody::Land {
+                artifact: recorded_artifact,
+            }
+            | OperationBody::ForceLand {
                 artifact: recorded_artifact,
             },
             Receipt::Land(receipt),
@@ -2033,7 +2172,7 @@ pub fn plan_operation(
         .collect();
     if !same_id_records.is_empty() {
         let staged_land_continuation = match &request.body {
-            OperationBody::Land { artifact } => {
+            OperationBody::Land { artifact } | OperationBody::ForceLand { artifact } => {
                 artifact.operation_id == request.op_id
                     && same_id_records.iter().all(|recorded| {
                         recorded_land_continuation_matches(recorded, request, artifact)
@@ -2061,7 +2200,22 @@ pub fn plan_operation(
     }
     if let Some(pending) = ctx.pending {
         match kind {
-            OperationKind::Checkpoint | OperationKind::Rollback | OperationKind::Fork => {
+            OperationKind::Checkpoint | OperationKind::Fork => {
+                return Err(invalid_state(
+                    ctx.state,
+                    kind,
+                    "CapturedPending must resolve by retrying the same captured manifest before rollback, fork, or the next checkpoint; invalidate-and-continue is forbidden",
+                ));
+            }
+            OperationKind::Rollback
+                if matches!(
+                    &request.body,
+                    OperationBody::Rollback {
+                        mode: ResumeMode::Inplace,
+                        ..
+                    }
+                ) =>
+            {
                 return Err(invalid_state(
                     ctx.state,
                     kind,
@@ -2089,7 +2243,10 @@ pub fn plan_operation(
         }
         (OperationBody::Start, SandboxState::Preparing) => SandboxState::Running,
         (OperationBody::Checkpoint, SandboxState::Running) => SandboxState::Checkpointing,
-        (OperationBody::Land { artifact }, SandboxState::CapturedPending) => {
+        (
+            OperationBody::Land { artifact } | OperationBody::ForceLand { artifact },
+            SandboxState::CapturedPending | SandboxState::Failed,
+        ) => {
             if ctx.capture_mode == CaptureMode::FsOnly {
                 return Err(RuntimeError::NotImplemented {
                     feature: "memory land in fs_only v1 mode (live_deferred only)".into(),
@@ -2157,7 +2314,10 @@ pub fn plan_operation(
         }
         (
             OperationBody::Restore { target },
-            SandboxState::Running | SandboxState::Stopped | SandboxState::Failed,
+            SandboxState::Running
+            | SandboxState::Stopped
+            | SandboxState::Failed
+            | SandboxState::CapturedPending,
         ) => {
             if ctx.capture_mode == CaptureMode::FsOnly {
                 return Err(RuntimeError::NotImplemented {
@@ -2178,7 +2338,7 @@ pub fn plan_operation(
             return Err(invalid_state(
                 state,
                 kind,
-                "restore requires Running, Stopped, or Failed state",
+                "restore requires Running, Stopped, Failed, or CapturedPending state",
             ));
         }
         (OperationBody::Fork { parent, children }, SandboxState::Running) => {
@@ -2268,11 +2428,11 @@ pub fn plan_operation(
                 "checkpoint requires Running state",
             ));
         }
-        (OperationBody::Land { .. }, state) => {
+        (OperationBody::Land { .. } | OperationBody::ForceLand { .. }, state) => {
             return Err(invalid_state(
                 state,
                 kind,
-                "land requires CapturedPending state",
+                "land requires CapturedPending (or a Failed sandbox retaining a retryable pending capture)",
             ));
         }
     };

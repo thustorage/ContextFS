@@ -162,16 +162,14 @@ fn extended_field_validation_errors_are_structured() {
         "unexpected error: {error:?}"
     );
 
+    // Phase 2 live-deferred sandboxes boot Firecracker, so the typed
+    // firecracker section is accepted for live_deferred configs too (the
+    // Phase 0 golden fixture omits it and still round-trips byte-identically).
     let mut value = live_value();
     value["firecracker"] = json!({"binary": "/usr/bin/fc", "kernel_image": "/mnt/k/vmlinux"});
-    let error = parse_v1_config_value(value).unwrap_err();
-    assert_eq!(
-        error,
-        ConfigError::FieldForbidden {
-            field: "firecracker".into(),
-            capture: CaptureMode::LiveDeferred,
-        }
-    );
+    let config = parse_v1_config_value(value).expect("live_deferred accepts firecracker settings");
+    assert_eq!(config.mem.capture, CaptureMode::LiveDeferred);
+    assert!(config.firecracker.is_some());
 }
 
 #[test]

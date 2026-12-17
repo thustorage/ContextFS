@@ -5,17 +5,20 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use std::time::Instant;
 
-use agentvfs::hash::{object_hash, Hash};
+use agentvfs::commit::RuntimeCompat;
+use agentvfs::hash::{hash_to_hex, object_hash, Hash};
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
-    BackendCall, BackendCheckpointOutcome, BackendCreateOutcome, BackendRecoverOutcome,
-    BackendRollbackOutcome, BackendStartOutcome, BackendStatusOutcome, BackendStopOutcome,
+    BackendCall, BackendCheckpointOutcome, BackendCreateOutcome, BackendLiveCheckpointOutcome,
+    BackendRecoverOutcome, BackendRestoreOutcome, BackendRollbackOutcome, BackendStartOutcome,
+    BackendStatusOutcome, BackendStopOutcome, LiveCheckpointCall, LiveTransactionObserver,
     SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
-    parse_v1_config_value, CasTruth, CheckpointRef, CheckpointTimings, LifecycleReceipt,
-    OperationBody, OperationId, PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken,
+    parse_v1_config_value, CasTruth, CheckpointRef, CheckpointTimings, DirtyMode, FetchState,
+    LifecycleReceipt, OperationBody, OperationId, PendingCheckpointRecord, PendingManifestShape,
+    PendingState, PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken, RootProofPhase,
     RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxId,
-    RUNTIME_PROTOCOL_VERSION,
+    StoreConsistent, SwapProofFailure, RUNTIME_PROTOCOL_VERSION,
 };
 use agentvfs::sandbox_runtime_process::{process_identity, ProcessRecord};
 use serde_json::json;
@@ -247,7 +250,9 @@ pub enum CallKind {
     Start,
     Status,
     Checkpoint,
+    Land,
     Rollback,
+    Restore,
     Stop,
     Kill,
     Recover,
@@ -260,6 +265,23 @@ pub struct CallRecord {
     pub sandbox_id: String,
     pub generation: u64,
     pub target_commit: Option<Hash>,
+    pub target_manifest: Option<Hash>,
+    pub force: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum LiveInjection {
+    GuardRejected { resume_fence_ok: bool },
+    PostFetchNoPending,
+    PostFetchPending { blocked: bool },
+    LandFailed,
+    PublishConflict,
+}
+
+#[derive(Clone, Debug)]
+pub enum LandInjection {
+    PublishConflict,
+    LandFailed,
 }
 
 #[derive(Default)]
@@ -368,6 +390,9 @@ struct TestBackendState {
     cas_override: Option<CasTruth>,
     processes: Vec<ProcessRecord>,
     status_outcome: Option<(bool, Vec<ProcessRecord>)>,
+    live_injection: Option<LiveInjection>,
+    land_injection: Option<LandInjection>,
+    restore_failure: Option<RuntimeError>,
 }
 
 pub struct TestBackend {
@@ -394,6 +419,9 @@ impl TestBackend {
                 cas_override: None,
                 processes: Vec::new(),
                 status_outcome: None,
+                live_injection: None,
+                land_injection: None,
+                restore_failure: None,
             }),
         }
     }
@@ -454,6 +482,18 @@ impl TestBackend {
         lock(&self.state).status_outcome = Some((processes_running, processes));
     }
 
+    pub fn inject_live(&self, injection: LiveInjection) {
+        lock(&self.state).live_injection = Some(injection);
+    }
+
+    pub fn inject_land(&self, injection: LandInjection) {
+        lock(&self.state).land_injection = Some(injection);
+    }
+
+    pub fn set_restore_failure(&self, error: Option<RuntimeError>) {
+        lock(&self.state).restore_failure = error;
+    }
+
     fn key(call: &BackendCall<'_>) -> (String, u64) {
         (
             call.handle.sandbox_id.as_str().to_string(),
@@ -467,12 +507,25 @@ impl TestBackend {
         call: &BackendCall<'_>,
         target_commit: Option<Hash>,
     ) -> Result<(), RuntimeError> {
+        self.enter_full(kind, call, target_commit, None, false)
+    }
+
+    fn enter_full(
+        &self,
+        kind: CallKind,
+        call: &BackendCall<'_>,
+        target_commit: Option<Hash>,
+        target_manifest: Option<Hash>,
+        force: bool,
+    ) -> Result<(), RuntimeError> {
         let record = CallRecord {
             kind,
             op_id: call.op_id.as_str().to_string(),
             sandbox_id: call.handle.sandbox_id.as_str().to_string(),
             generation: call.handle.generation,
             target_commit,
+            target_manifest,
+            force,
         };
         let (failure, gate, rendezvous) = {
             let mut state = lock(&self.state);
@@ -592,7 +645,13 @@ impl SandboxBackend for TestBackend {
         call: &BackendCall<'_>,
         target: &CheckpointRef,
     ) -> Result<BackendRollbackOutcome, RuntimeError> {
-        self.enter(CallKind::Rollback, call, Some(target.commit))?;
+        self.enter_full(
+            CallKind::Rollback,
+            call,
+            Some(target.commit),
+            target.manifest,
+            false,
+        )?;
         let key = Self::key(call);
         let mut state = lock(&self.state);
         state.heads.insert(key, target.commit);
@@ -624,6 +683,327 @@ impl SandboxBackend for TestBackend {
         })
     }
 
+    fn checkpoint_live(
+        &self,
+        call: &LiveCheckpointCall<'_>,
+        observer: &mut dyn LiveTransactionObserver,
+    ) -> Result<BackendLiveCheckpointOutcome, RuntimeError> {
+        let bc = &call.call;
+        self.enter(CallKind::Checkpoint, bc, None)?;
+        let injection = lock(&self.state).live_injection.take();
+        let key = Self::key(bc);
+        let counter = {
+            let mut state = lock(&self.state);
+            let counter = state.counters.entry(key.clone()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        let seed = format!("live:{}:{}:{}", key.0, key.1, counter);
+        let manifest = object_hash(b"test-live-manifest", seed.as_bytes());
+        let tree = object_hash(b"test-live-tree", seed.as_bytes());
+        let tail = object_hash(b"test-live-tail", seed.as_bytes());
+        let mem_size = bc
+            .config
+            .firecracker
+            .as_ref()
+            .map(|fc| fc.mem_size_mib * 1024 * 1024)
+            .unwrap_or(4096);
+        let expected_old = Some(object_hash(b"test-live-old", seed.as_bytes()));
+        let (depth, shape, dirty_parent) = match call.memory_base {
+            Some(base) => (
+                base.depth + 1,
+                PendingManifestShape::DiffSparse {
+                    parent: base.manifest,
+                },
+                Some(base.manifest),
+            ),
+            None => (0, PendingManifestShape::RootDense, None),
+        };
+        let dirty_fetch = if bc.config.mem.dirty == Some(DirtyMode::Union) {
+            FetchState::Issued
+        } else {
+            FetchState::NotIssued
+        };
+        let make_record = |state: PendingState,
+                           vm_paused: bool,
+                           dirty_fetch: FetchState,
+                           blocked: bool,
+                           capture_retained: bool| {
+            PendingCheckpointRecord {
+                operation_id: bc.op_id.clone(),
+                is_root: call.memory_base.is_none(),
+                tree,
+                expected_old,
+                manifest,
+                manifest_depth: depth,
+                shape: shape.clone(),
+                mem_size,
+                tail_hash: tail,
+                vmstate: bc
+                    .config
+                    .sandbox_dir
+                    .join(format!("vmstate-{}.bin", hash_to_hex(&manifest))),
+                store: bc.config.store.clone(),
+                dirty_parent,
+                dirty_fetch,
+                state,
+                vm_paused,
+                resumed_at_ns: if vm_paused { None } else { Some(1) },
+                blocked_subsequent_boundaries: blocked,
+                capture_retained,
+                detail: None,
+            }
+        };
+        match injection {
+            Some(LiveInjection::GuardRejected { resume_fence_ok }) => {
+                observer.dirty_fetch_updated(FetchState::NotIssued);
+                observer.resume_fence(resume_fence_ok);
+                return Err(RuntimeError::SwapProofUnavailable {
+                    phase: RootProofPhase::PostCapture,
+                    failure: SwapProofFailure::MissingProof {
+                        phase: RootProofPhase::PostCapture,
+                    },
+                });
+            }
+            Some(LiveInjection::PostFetchNoPending) => {
+                observer.dirty_fetch_updated(FetchState::Uncertain);
+                return Err(RuntimeError::PostFetchUncertain {
+                    detail: "injected post-fetch failure".into(),
+                });
+            }
+            Some(LiveInjection::PostFetchPending { blocked }) => {
+                observer.dirty_fetch_updated(FetchState::Uncertain);
+                let record = make_record(
+                    PendingState::Captured,
+                    true,
+                    FetchState::Uncertain,
+                    blocked,
+                    true,
+                );
+                observer.pending_updated(&record)?;
+                return Err(RuntimeError::PostFetchUncertain {
+                    detail: "injected retained-capture failure".into(),
+                });
+            }
+            Some(LiveInjection::LandFailed) => {
+                observer.dirty_fetch_updated(dirty_fetch);
+                let mut record =
+                    make_record(PendingState::Lost, false, dirty_fetch, false, false);
+                record.detail = Some("injected land failure".into());
+                observer.pending_updated(&record)?;
+                return Err(RuntimeError::LandFailed {
+                    store_consistent: StoreConsistent,
+                });
+            }
+            Some(LiveInjection::PublishConflict) => {
+                observer.dirty_fetch_updated(dirty_fetch);
+                let captured =
+                    make_record(PendingState::Captured, true, dirty_fetch, false, true);
+                observer.pending_updated(&captured)?;
+                let resumed =
+                    make_record(PendingState::Captured, false, dirty_fetch, false, true);
+                observer.pending_updated(&resumed)?;
+                let landed =
+                    make_record(PendingState::Landed, false, dirty_fetch, false, false);
+                observer.pending_updated(&landed)?;
+                return Err(RuntimeError::PublishConflict {
+                    expected_old,
+                    current: None,
+                });
+            }
+            None => {}
+        }
+        observer.dirty_fetch_updated(dirty_fetch);
+        let captured = make_record(PendingState::Captured, true, dirty_fetch, false, true);
+        observer.pending_updated(&captured)?;
+        let resumed = make_record(PendingState::Captured, false, dirty_fetch, false, true);
+        observer.pending_updated(&resumed)?;
+        let landed = make_record(PendingState::Landed, false, dirty_fetch, false, false);
+        observer.pending_updated(&landed)?;
+        let compat = test_live_compat(bc.config);
+        let commit = object_hash(b"test-live-commit", seed.as_bytes());
+        let published = PublishedCheckpoint {
+            commit,
+            tree,
+            manifest: Some(manifest),
+            manifest_depth: Some(depth),
+            runtime_snapshot_ref: Some(manifest),
+            runtime_compat: Some(compat.clone()),
+        };
+        let processes = {
+            let mut state = lock(&self.state);
+            state
+                .checkpoints
+                .entry(key.clone())
+                .or_default()
+                .push(published);
+            state.heads.insert(key, commit);
+            state.processes.clone()
+        };
+        Ok(BackendLiveCheckpointOutcome {
+            commit,
+            tree_root: tree,
+            manifest,
+            manifest_depth: depth,
+            runtime_compat: compat,
+            timings: CheckpointTimings {
+                pause_us: 1,
+                prepare_fs_us: 1,
+                dirty_fetch_us: 1,
+                prefault_us: 1,
+                capture_us: 1,
+                resume_us: 1,
+                land_us: 1,
+                publish_us: 1,
+                total_us: 1,
+                ..CheckpointTimings::default()
+            },
+            lineage_advanced: true,
+            processes,
+        })
+    }
+
+    fn land_pending(
+        &self,
+        call: &BackendCall<'_>,
+        pending: &PendingCheckpointRecord,
+        force: bool,
+        observer: &mut dyn LiveTransactionObserver,
+    ) -> Result<BackendLiveCheckpointOutcome, RuntimeError> {
+        self.enter_full(
+            CallKind::Land,
+            call,
+            Some(pending.expected_old.unwrap_or(pending.manifest)),
+            Some(pending.manifest),
+            force,
+        )?;
+        let injection = lock(&self.state).land_injection.take();
+        match injection {
+            Some(LandInjection::PublishConflict) => {
+                let mut record = pending.clone();
+                record.state = PendingState::Landed;
+                record.capture_retained = false;
+                record.vm_paused = false;
+                observer.pending_updated(&record)?;
+                return Err(RuntimeError::PublishConflict {
+                    expected_old: pending.expected_old,
+                    current: None,
+                });
+            }
+            Some(LandInjection::LandFailed) => {
+                let mut record = pending.clone();
+                record.state = PendingState::Lost;
+                record.capture_retained = false;
+                record.vm_paused = false;
+                record.detail = Some("injected land failure".into());
+                observer.pending_updated(&record)?;
+                return Err(RuntimeError::LandFailed {
+                    store_consistent: StoreConsistent,
+                });
+            }
+            None => {}
+        }
+        let mut record = pending.clone();
+        record.state = PendingState::Landed;
+        record.capture_retained = false;
+        record.vm_paused = false;
+        record.resumed_at_ns = record.resumed_at_ns.or(Some(1));
+        observer.pending_updated(&record)?;
+        let compat = test_live_compat(call.config);
+        let seed = format!(
+            "land:{}:{}:{}",
+            call.op_id,
+            hash_to_hex(&pending.manifest),
+            pending.manifest_depth
+        );
+        let commit = object_hash(b"test-live-commit", seed.as_bytes());
+        let published = PublishedCheckpoint {
+            commit,
+            tree: pending.tree,
+            manifest: Some(pending.manifest),
+            manifest_depth: Some(pending.manifest_depth),
+            runtime_snapshot_ref: Some(pending.manifest),
+            runtime_compat: Some(compat.clone()),
+        };
+        let key = Self::key(call);
+        let processes = {
+            let mut state = lock(&self.state);
+            state
+                .checkpoints
+                .entry(key.clone())
+                .or_default()
+                .push(published);
+            state.heads.insert(key, commit);
+            state.processes.clone()
+        };
+        Ok(BackendLiveCheckpointOutcome {
+            commit,
+            tree_root: pending.tree,
+            manifest: pending.manifest,
+            manifest_depth: pending.manifest_depth,
+            runtime_compat: compat,
+            timings: CheckpointTimings {
+                land_us: 1,
+                publish_us: 1,
+                total_us: 2,
+                ..CheckpointTimings::default()
+            },
+            lineage_advanced: true,
+            processes,
+        })
+    }
+
+    fn restore(
+        &self,
+        call: &BackendCall<'_>,
+        target: &CheckpointRef,
+    ) -> Result<BackendRestoreOutcome, RuntimeError> {
+        self.enter_full(
+            CallKind::Restore,
+            call,
+            Some(target.commit),
+            target.manifest,
+            false,
+        )?;
+        if let Some(error) = lock(&self.state).restore_failure.take() {
+            return Err(error);
+        }
+        let key = Self::key(call);
+        let depth = {
+            let state = lock(&self.state);
+            state
+                .checkpoints
+                .get(&key)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|checkpoint| checkpoint.commit == target.commit)
+                        .and_then(|checkpoint| checkpoint.manifest_depth)
+                })
+                .unwrap_or(0)
+        };
+        let processes = lock(&self.state).processes.clone();
+        let resume_token = ResumeToken::new(format!("resume-{}", call.op_id)).map_err(|error| {
+            RuntimeError::InvalidRequest {
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(BackendRestoreOutcome {
+            generation: call.handle.generation,
+            resume_token,
+            timings: RecoveryTimings {
+                stop_us: 1,
+                serve_us: 1,
+                fs_us: 1,
+                load_us: 1,
+                resume_us: 1,
+                total_us: 5,
+                ..RecoveryTimings::default()
+            },
+            manifest_depth: depth,
+            processes,
+        })
+    }
+
     fn recover(&self, call: &BackendCall<'_>) -> Result<BackendRecoverOutcome, RuntimeError> {
         self.enter(CallKind::Recover, call, None)?;
         let key = Self::key(call);
@@ -645,6 +1025,21 @@ impl SandboxBackend for TestBackend {
             processes,
         })
     }
+}
+
+pub fn test_live_compat(config: &RuntimeConfigV1) -> RuntimeCompat {
+    let mem_bytes = config
+        .firecracker
+        .as_ref()
+        .map(|fc| fc.mem_size_mib * 1024 * 1024)
+        .unwrap_or(4096);
+    RuntimeCompat::new(
+        "firecracker",
+        "Firecracker test",
+        mem_bytes,
+        1,
+        "{\"arch\":\"x86_64\",\"config\":{\"mem_size_mib\":512,\"vcpu_count\":1}}",
+    )
 }
 
 pub fn mock_checkpoint_commit(sandbox_id: &str, generation: u64, counter: u64) -> Hash {

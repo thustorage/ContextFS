@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use agentvfs::sandbox_runtime::sandbox_runtime_fc::{
     derive_sandbox_paths, derived_sockets_checked, ensure_fifo, firecracker_process_spec,
-    nydusd_process_spec, open_fifo_nonblocking, render_nydusd_config, resolve_nydusd_sources,
-    sandbox_media_paths, write_nydusd_config, FC_MAX_UNIX_SOCKET_BYTES, FIRECRACKER_LOG_FILE,
-    GUEST_FIFO_FILE, GUEST_LOG_FILE, NYDUSD_CONFIG_FILE, NYDUSD_STDERR_LOG_FILE,
+    nydusd_process_spec, nydusd_restore_process_spec, open_fifo_nonblocking, render_nydusd_config,
+    resolve_nydusd_sources, sandbox_media_paths, serve_socket_paths, write_nydusd_config,
+    FC_MAX_UNIX_SOCKET_BYTES, FIRECRACKER_LOG_FILE, GUEST_FIFO_FILE, GUEST_LOG_FILE,
+    MEMSERVE_SOCK_ENV, NYDUSD_CONFIG_FILE, NYDUSD_STDERR_LOG_FILE,
 };
 use agentvfs::sandbox_runtime::MAX_UNIX_SOCKET_PATH_BYTES;
 use agentvfs::sandbox_runtime_process::StdioSpec;
@@ -324,4 +325,77 @@ fn fifo_creation_open_and_roundtrip() {
     assert!(is_fifo(&fifo_path));
     let regular = dir.write_file("not-a-fifo", b"x");
     assert!(ensure_fifo(&regular).is_err());
+}
+
+
+#[test]
+fn live_config_renders_typed_dax_fc_api_sock_and_per_sandbox_restore_env() {
+    let dir = TestDir::new("cfglive");
+    let socket_dir = dir.join("s");
+    let value = json!({
+        "sandbox_dir": dir.join("sb").to_string_lossy(),
+        "store": dir.join("store").to_string_lossy(),
+        "branch": "main",
+        "bootstrap": dir.join("boot.rafs").to_string_lossy(),
+        "nydusd": {"binary": "/usr/bin/nydusd"},
+        "vmm": "firecracker",
+        "firecracker": {
+            "binary": "/usr/bin/firecracker",
+            "kernel_image": dir.join("vmlinuz").to_string_lossy(),
+            "vcpu_count": 1,
+            "mem_size_mib": 512,
+        },
+        "mem": {
+            "capture": "live_deferred",
+            "land": "deferred",
+            "dirty": "union",
+            "prefault": "required",
+            "root_guard": "swap_clean",
+            "sparse": true,
+            "flatten_every": 16,
+        },
+        "socket_dir": socket_dir.to_string_lossy(),
+        "agentvfs": {"dax_window_mib": 64},
+    });
+    let config = parse_config(value);
+    let rendered = render_nydusd_config(&config).expect("render live config");
+    assert_eq!(rendered["agentvfs"]["dax"], json!(true));
+    // Derived fc.sock is passed for exact DAX dirty ingestion when the
+    // typed fc_api_sock is omitted.
+    assert_eq!(
+        rendered["agentvfs"]["fc_api_sock"],
+        json!(socket_dir.join("fc.sock").to_string_lossy())
+    );
+    let state_dir = dir.join("state");
+    let paths = derive_sandbox_paths(&config, &state_dir).unwrap();
+    let boot = nydusd_process_spec(&config, &paths).unwrap();
+    assert!(boot
+        .env
+        .iter()
+        .all(|(key, _)| key != MEMSERVE_SOCK_ENV));
+    assert!(boot
+        .env_removes
+        .iter()
+        .any(|key| key == MEMSERVE_SOCK_ENV));
+    let (front, backend) = serve_socket_paths(&paths);
+    assert_eq!(
+        (front.file_name().unwrap(), backend.file_name().unwrap()),
+        (
+            std::ffi::OsStr::new("srv.sock"),
+            std::ffi::OsStr::new("srvb.sock")
+        )
+    );
+    let restore = nydusd_restore_process_spec(&config, &paths, &backend).unwrap();
+    let env: Vec<(&std::ffi::OsStr, &std::ffi::OsStr)> = restore
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_os_str(), value.as_os_str()))
+        .collect();
+    assert!(env.contains(&(
+        std::ffi::OsStr::new(MEMSERVE_SOCK_ENV),
+        backend.as_os_str()
+    )));
+    // The restore env is per-sandbox ProcessSpec only; the typed config
+    // itself carries no environment knob.
+    assert!(!serde_json::to_string(&config).unwrap().contains(MEMSERVE_SOCK_ENV));
 }

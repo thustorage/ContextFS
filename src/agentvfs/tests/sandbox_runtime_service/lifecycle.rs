@@ -311,7 +311,7 @@ fn kill_and_recover_flow() {
 }
 
 #[test]
-fn phase2_capabilities_stay_not_implemented() {
+fn phase2_boundaries_and_warm_pool_not_implemented() {
     let _guard = serial_guard();
     let dir = TestDir::new("p2");
     let config = fs_only_config(&dir);
@@ -357,7 +357,7 @@ fn phase2_capabilities_stay_not_implemented() {
                 parent: target.clone(),
                 children: vec![handle("child", 1)],
             },
-            "fork in fs_only",
+            "fork in the Phase 2",
         ),
         (
             "p2-rollback-restore",
@@ -383,16 +383,25 @@ fn phase2_capabilities_stay_not_implemented() {
     ))));
     assert_eq!(still_running.state, SandboxState::Running);
 
+    // Phase 2 service accepts live_deferred creation (the backend owns the
+    // live capture/restore boundary); warm pool stays Phase 3.
     let live = live_deferred_config(&dir);
-    let error = expect_error(service.handle_request(create_request(
+    let created = expect_lifecycle(expect_ok(service.handle_request(create_request(
         "p2-live",
         &handle("sb-live", 1),
         &live,
-    )));
-    assert!(
-        matches!(error, RuntimeError::NotImplemented { ref feature } if feature.contains("live_deferred"))
+    ))));
+    assert_eq!(created.state, SandboxState::Preparing);
+    assert_eq!(backend.call_count(CallKind::Create), 2);
+    let live_status = expect_status(expect_ok(service.handle_request(request(
+        "p2-live-status",
+        &handle("sb-live", 1),
+        OperationBody::Status,
+    ))));
+    assert_eq!(
+        live_status.capture_mode,
+        agentvfs::sandbox_runtime::CaptureMode::LiveDeferred
     );
-    assert_eq!(backend.call_count(CallKind::Create), 1);
 
     let mut warm = fs_only_config(&dir);
     warm.pool.fc_warm = 2;
@@ -404,7 +413,7 @@ fn phase2_capabilities_stay_not_implemented() {
     assert!(
         matches!(error, RuntimeError::NotImplemented { ref feature } if feature.contains("warm pool"))
     );
-    assert_eq!(backend.call_count(CallKind::Create), 1);
+    assert_eq!(backend.call_count(CallKind::Create), 2);
 }
 
 #[test]

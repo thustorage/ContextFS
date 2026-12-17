@@ -1,7 +1,10 @@
-//! `agentvfs-sandbox`: Phase 1 UDS Runtime service binary.
+//! `agentvfs-sandbox`: UDS Runtime service binary (Phase 1 `fs_only` plus
+//! Phase 2 single-sandbox live-deferred checkpoint/land/restore/rollback).
 //!
 //! `serve` runs the synchronous line-JSON runtime control server on a `0600`
-//! Unix socket; the remaining forms are a one-shot newline-JSON client.
+//! Unix socket; the remaining forms are a one-shot newline-JSON client
+//! (including `land`/`force-land` and `restore`/`rollback --mode restore`
+//! generation receipts).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,8 @@ fn usage() -> String {
         "       agentvfs-sandbox --socket PATH create --sandbox-id ID --generation N --config FILE [--op-id ID]",
         "       agentvfs-sandbox --socket PATH <status|start|checkpoint|stop|kill|recover> --sandbox-id ID --generation N [--op-id ID]",
         "       agentvfs-sandbox --socket PATH rollback --sandbox-id ID --generation N --target-commit HEX --target-generation N [--target-manifest HEX] [--mode inplace|restore] [--op-id ID]",
+        "       agentvfs-sandbox --socket PATH restore --sandbox-id ID --generation N --target-commit HEX --target-generation N --target-manifest HEX [--op-id ID]",
+        "       agentvfs-sandbox --socket PATH (land|force-land) --sandbox-id ID --generation N --op-id ID --manifest HEX --depth N [--force]",
     ]
     .join("\n")
 }
@@ -63,6 +68,27 @@ fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
         let key = &args[index];
         if !key.starts_with("--") {
             return Err(format!("unexpected argument '{key}'"));
+        }
+        if key == "--force" {
+            let value = match args.get(index + 1).map(String::as_str) {
+                Some("true") => {
+                    index += 2;
+                    "true".to_string()
+                }
+                Some("false") => {
+                    index += 2;
+                    "false".to_string()
+                }
+                Some(next) if !next.starts_with("--") => {
+                    return Err(format!("flag '--force' does not take value '{next}'"));
+                }
+                _ => {
+                    index += 1;
+                    "true".to_string()
+                }
+            };
+            flags.insert(key.clone(), value);
+            continue;
         }
         let Some(value) = args.get(index + 1) else {
             return Err(format!("flag '{key}' requires a value"));
@@ -256,6 +282,72 @@ fn client_line(op: &str, args: &[String]) -> Result<String, String> {
                         "generation": target_generation,
                     },
                     "mode": mode,
+                }),
+            )
+        }
+        "restore" => {
+            reject_unknown_flags(
+                &flags,
+                &[
+                    "--sandbox-id",
+                    "--generation",
+                    "--op-id",
+                    "--target-commit",
+                    "--target-generation",
+                    "--target-manifest",
+                ],
+            )?;
+            let target_commit = require_flag(&flags, "--target-commit")?;
+            let target_generation = parse_u64_flag(&flags, "--target-generation")?;
+            let target_manifest = require_flag(&flags, "--target-manifest")?;
+            build_request(
+                &op_id,
+                &sandbox_id,
+                generation,
+                json!({
+                    "kind": "restore",
+                    "target": {
+                        "commit": target_commit,
+                        "manifest": target_manifest,
+                        "generation": target_generation,
+                    },
+                }),
+            )
+        }
+        "land" | "force-land" => {
+            reject_unknown_flags(
+                &flags,
+                &[
+                    "--sandbox-id",
+                    "--generation",
+                    "--op-id",
+                    "--manifest",
+                    "--depth",
+                    "--force",
+                ],
+            )?;
+            let manifest = require_flag(&flags, "--manifest")?;
+            let depth = parse_u64_flag(&flags, "--depth")?;
+            if depth > u32::MAX as u64 {
+                return Err("--depth must fit in u32".into());
+            }
+            let force = if op == "force-land" {
+                true
+            } else {
+                matches!(flags.get("--force").map(String::as_str), Some("true"))
+            };
+            let kind = if force { "force_land" } else { "land" };
+            build_request(
+                &op_id,
+                &sandbox_id,
+                generation,
+                json!({
+                    "kind": kind,
+                    "artifact": {
+                        "operation_id": op_id,
+                        "manifest": manifest,
+                        "manifest_depth": depth as u32,
+                    },
                 }),
             )
         }

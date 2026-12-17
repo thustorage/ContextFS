@@ -61,6 +61,7 @@ OUT=$B/out
 EVIDENCE=$B/evidence
 STATUS=$B/status
 TOOLS=$B/tools
+TOOLS_BIN=$TOOLS/bin
 FIXTURE=$B/fixture
 FC_TEST_ROOT=$B/fc
 DRIVER=$TOOLS/runtime_fs_only_driver.py
@@ -146,10 +147,84 @@ resolve_fc() {
   return 1
 }
 
-nydusd_bin_path() { echo "$TARGET/$PROFILE/nydusd"; }
-sandbox_bin_path() { echo "$TARGET/$PROFILE/agentvfs-sandbox"; }
-repo_bin_path() { echo "$TARGET/$PROFILE/agentvfs-repo"; }
-store_dump_bin_path() { echo "$TARGET/$PROFILE/store_dump"; }
+built_bin_path() { echo "$TARGET/$PROFILE/$1"; }
+nydusd_bin_path() { echo "$TOOLS_BIN/nydusd"; }
+sandbox_bin_path() { echo "$TOOLS_BIN/agentvfs-sandbox"; }
+repo_bin_path() { echo "$TOOLS_BIN/agentvfs-repo"; }
+store_dump_bin_path() { echo "$TOOLS_BIN/store_dump"; }
+firecracker_bin_path() { echo "$TOOLS_BIN/firecracker"; }
+
+publish_immutable_binaries() {
+  mkdir -p "$TOOLS_BIN" || return 1
+  local name src dst
+  for name in agentvfs-sandbox nydusd agentvfs-repo store_dump; do
+    src=$(built_bin_path "$name")
+    dst="$TOOLS_BIN/$name"
+    if [[ ! -x $src ]]; then
+      log "immutable binaries: missing built $src"
+      return 1
+    fi
+    rm -f "$dst"
+    install -m 0555 "$src" "$dst" || return 1
+    if [[ $(stat -c %i "$src") == $(stat -c %i "$dst") || $(stat -c %h "$dst") != 1 ]]; then
+      log "immutable binaries: $dst is not an independent copy of $src"
+      return 1
+    fi
+  done
+  src=${FC_BIN:-}
+  dst=$(firecracker_bin_path)
+  if [[ -z $src || ! -x $src ]]; then
+    log "immutable binaries: missing firecracker source ${src:-<empty>}"
+    return 1
+  fi
+  if [[ $src != "$dst" ]]; then
+    rm -f "$dst"
+    install -m 0555 "$src" "$dst" || return 1
+    if [[ $(stat -c %i "$src") == $(stat -c %i "$dst") || $(stat -c %h "$dst") != 1 ]]; then
+      log "immutable binaries: $dst is not an independent copy of $src"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+write_binary_copies_manifest() {
+  local out=$1 name src dst
+  : > "$out" || return 1
+  printf 'name\tsource_path\tsource_inode\tcopy_path\tcopy_inode\tlinks\tsha256\n' >> "$out"
+  for pair in \
+    "agentvfs-sandbox:$(built_bin_path agentvfs-sandbox):$(sandbox_bin_path)" \
+    "nydusd:$(built_bin_path nydusd):$(nydusd_bin_path)" \
+    "agentvfs-repo:$(built_bin_path agentvfs-repo):$(repo_bin_path)" \
+    "store_dump:$(built_bin_path store_dump):$(store_dump_bin_path)"; do
+    name=${pair%%:*}
+    src=${pair#*:}
+    dst=${src#*:}
+    src=${src%%:*}
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$name" "$src" "$(stat -c %i "$src")" "$dst" "$(stat -c %i "$dst")" \
+      "$(stat -c %h "$dst")" "$(sha256sum "$dst" | awk '{print $1}')" >> "$out" || return 1
+  done
+  src=${FC_BIN:-}
+  dst=$(firecracker_bin_path)
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "firecracker" "$src" "$(stat -c %i "$src")" "$dst" "$(stat -c %i "$dst")" \
+    "$(stat -c %h "$dst")" "$(sha256sum "$dst" | awk '{print $1}')" >> "$out" || return 1
+}
+
+record_exec_hashes() { # <outfile>
+  local out=$1
+  : > "$out" || return 1
+  local b
+  for b in "$(sandbox_bin_path)" "$(nydusd_bin_path)" "$(firecracker_bin_path)" \
+           "$(repo_bin_path)" "$(store_dump_bin_path)"; do
+    if [[ ! -x $b ]]; then
+      log "record_exec_hashes: missing executable $b"
+      return 1
+    fi
+    printf '%s  %s\n' "$(sha256sum "$b" | awk '{print $1}')" "$b" >> "$out" || return 1
+  done
+}
 
 prepare_tools() {
   local pair name src rc=0
@@ -176,7 +251,10 @@ export_common_env() {
   export AGENTVFS_FC_P0="$P0"
   export AGENTVFS_FC_REQUIRE_REAL=1
   export AGENTVFS_FC_TEST_ROOT="$FC_TEST_ROOT"
-  export AGENTVFS_FC_BIN="$FC_BIN"
+  local fc_exec
+  fc_exec=$(firecracker_bin_path)
+  [[ -x $fc_exec ]] || fc_exec="$FC_BIN"
+  export AGENTVFS_FC_BIN="$fc_exec"
   export AGENTVFS_NYDUSD_BIN="$(nydusd_bin_path)"
   export AGENTVFS_GATE_SOCKET_ROOT="$SOCKETS"
   export AGENTVFS_SANDBOX_BIN="$(sandbox_bin_path)"
@@ -240,6 +318,7 @@ record PSS by role and store-open counts. No performance claim is derived.
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import pathlib
@@ -332,6 +411,14 @@ class CheckError(RuntimeError):
 
 def now_us():
     return int(time.monotonic() * 1_000_000)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def wait_for(pred, timeout, interval=0.02):
@@ -978,6 +1065,7 @@ def main():
     nydusd = pathlib.Path(args.nydusd).resolve()
     firecracker = pathlib.Path(args.firecracker).resolve()
     sandbox = pathlib.Path(args.sandbox).resolve()
+    store_dump = pathlib.Path(args.store_dump).resolve() if args.store_dump else None
     metrics_enabled = bool(args.metrics)
 
     ev = Evidence(base)
@@ -991,6 +1079,8 @@ def main():
         "nydusd_bin": str(nydusd),
         "firecracker_bin": str(firecracker),
         "sandbox_bin": str(sandbox),
+        "store_dump_bin": str(store_dump) if store_dump is not None else None,
+        "binary_hashes": {},
         "instrumentation": metrics_enabled,
         "checks": [],
     }
@@ -999,10 +1089,25 @@ def main():
     sampler = None
     pid_roles = {}
     try:
-        ev.log(f"driver: p0={p0} nydusd={nydusd} firecracker={firecracker} sandbox={sandbox} metrics={metrics_enabled}")
-        for label, path in [("p0", p0), ("nydusd", nydusd), ("firecracker", firecracker), ("sandbox", sandbox)]:
+        ev.log(f"driver: p0={p0} nydusd={nydusd} firecracker={firecracker} sandbox={sandbox} store_dump={store_dump} metrics={metrics_enabled}")
+        for label, path in [("p0", p0), ("nydusd", nydusd), ("firecracker", firecracker),
+                            ("sandbox", sandbox), ("store_dump", store_dump)]:
+            if path is None:
+                continue
             ev.check(f"binary_or_fixture_exists:{label}", path.exists(), str(path))
-        os.chmod(sandbox, os.stat(sandbox).st_mode | 0o111)
+        for label, path in [("nydusd", nydusd), ("firecracker", firecracker),
+                            ("sandbox", sandbox), ("store_dump", store_dump)]:
+            if path is None:
+                continue
+            ev.check(f"binary_executable:{label}", os.access(path, os.X_OK), str(path))
+        binary_paths = {"agentvfs-sandbox": sandbox, "nydusd": nydusd, "firecracker": firecracker}
+        if store_dump is not None:
+            binary_paths["store_dump"] = store_dump
+        binary_hashes = {}
+        for label, path in sorted(binary_paths.items()):
+            binary_hashes[label] = {"path": str(path), "sha256": sha256_file(path)}
+        summary["binary_hashes"] = binary_hashes
+        ev.log("binary hashes: " + json.dumps(binary_hashes, sort_keys=True))
         initrd = build_initrd(base, p0)
         shutil.copyfile(p0 / "boot.rafs", base / "boot.rafs")
         state_dir = base / "state"
@@ -1557,7 +1662,7 @@ stage_preflight() {
   wt_dirty=$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
   kvm_ok && kvm=1 || true
   uffd_ok && uffd=1 || true
-  mkdir -p "$TOOLS" "$TMP" "$SOCKETS" "$FIXTURE" "$FC_TEST_ROOT"
+  mkdir -p "$TOOLS" "$TOOLS_BIN" "$TMP" "$SOCKETS" "$FIXTURE" "$FC_TEST_ROOT"
   write_driver_script
   {
     echo "base=$B"
@@ -1565,12 +1670,15 @@ stage_preflight() {
     echo "tmp=$TMP"
     echo "sockets=$SOCKETS"
     echo "target=$TARGET"
+    echo "tools_bin=$TOOLS_BIN"
     echo "profile=$PROFILE"
     echo "p0=$P0"
-    echo "fc_bin=$FC_BIN"
+    echo "fc_source_bin=$FC_BIN"
+    echo "fc_exec_bin=$(firecracker_bin_path)"
     echo "nydusd_bin=$(nydusd_bin_path)"
     echo "sandbox_bin=$(sandbox_bin_path)"
     echo "repo_bin=$(repo_bin_path)"
+    echo "store_dump_bin=$(store_dump_bin_path)"
     echo "source_base=$src_base"
     echo "branch=$branch"
     echo "worktree=$ROOT"
@@ -1582,9 +1690,15 @@ stage_preflight() {
   hash_files "$EVIDENCE/fixture-hashes.txt" \
     "$P0/vmlinuz" "$P0/boot.rafs" "$P0/irfs2/bin/busybox" \
     "$P0/irfs2/lib/modules/virtiofs.ko" "$P0/rootfs/p0probe"
-  hash_files "$EVIDENCE/binary-hashes.txt" \
-    "$FC_BIN" "$(nydusd_bin_path)" "$(sandbox_bin_path)" \
-    "$(repo_bin_path)" "$(store_dump_bin_path)"
+  if [[ -x $(firecracker_bin_path) && -x $(nydusd_bin_path) && \
+        -x $(sandbox_bin_path) && -x $(repo_bin_path) && \
+        -x $(store_dump_bin_path) ]]; then
+    hash_files "$EVIDENCE/binary-hashes.txt" \
+      "$(firecracker_bin_path)" "$(nydusd_bin_path)" "$(sandbox_bin_path)" \
+      "$(repo_bin_path)" "$(store_dump_bin_path)"
+  else
+    rm -f "$EVIDENCE/binary-hashes.txt"
+  fi
   hash_files "$EVIDENCE/runner-hashes.txt" "$ROOT/scripts/gate50-sandbox-runtime-phase1.sh"
   {
     echo "fixture_hashes=$EVIDENCE/fixture-hashes.txt"
@@ -1599,9 +1713,10 @@ stage_preflight() {
 }
 
 ensure_binaries() {
-  local need=0
-  [[ -x $(nydusd_bin_path) && -x $(sandbox_bin_path) && \
-     -x $(repo_bin_path) && -x $(store_dump_bin_path) ]] || need=1
+  local need=0 name
+  for name in agentvfs-sandbox nydusd agentvfs-repo store_dump; do
+    [[ -x $(built_bin_path "$name") ]] || need=1
+  done
   if [[ $need == 1 ]]; then
     log "build: auto-building $PROFILE runtime binaries"
     local rc=0
@@ -1613,8 +1728,20 @@ ensure_binaries() {
     ) >>"$LOGS/build-auto.log" 2>&1 || rc=$?
     [[ $rc -eq 0 ]] || return "$rc"
   fi
-  [[ -x $(nydusd_bin_path) && -x $(sandbox_bin_path) && \
-     -x $(repo_bin_path) && -x $(store_dump_bin_path) ]]
+  for name in agentvfs-sandbox nydusd agentvfs-repo store_dump; do
+    [[ -x $(built_bin_path "$name") ]] || return 1
+  done
+  if [[ ! -x $(nydusd_bin_path) || ! -x $(sandbox_bin_path) || \
+        ! -x $(repo_bin_path) || ! -x $(store_dump_bin_path) || \
+        ! -x $(firecracker_bin_path) ]]; then
+    publish_immutable_binaries || return 1
+  fi
+  export AGENTVFS_NYDUSD_BIN="$(nydusd_bin_path)"
+  export AGENTVFS_FC_BIN="$(firecracker_bin_path)"
+  export AGENTVFS_SANDBOX_BIN="$(sandbox_bin_path)"
+  [[ -x $(firecracker_bin_path) && -x $(nydusd_bin_path) && \
+     -x $(sandbox_bin_path) && -x $(repo_bin_path) && \
+     -x $(store_dump_bin_path) ]]
 }
 
 stage_build() {
@@ -1632,15 +1759,26 @@ stage_build() {
       --bin agentvfs-sandbox --bin agentvfs-repo --bin store_dump &&
     cargo build --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -p nydusd
   ) >>"$logf" 2>&1 || rc=$?
+  local publish_rc=0
+  if [[ $rc -eq 0 ]]; then
+    publish_immutable_binaries >>"$logf" 2>&1 || publish_rc=$?
+    if [[ $publish_rc -eq 0 ]]; then
+      write_binary_copies_manifest "$EVIDENCE/binary-copies.tsv" >>"$logf" 2>&1 || publish_rc=$?
+    fi
+  fi
   hash_files "$EVIDENCE/binary-hashes.txt" \
-    "$FC_BIN" "$(nydusd_bin_path)" "$(sandbox_bin_path)" \
+    "$(firecracker_bin_path)" "$(nydusd_bin_path)" "$(sandbox_bin_path)" \
     "$(repo_bin_path)" "$(store_dump_bin_path)"
   hash_files "$EVIDENCE/runner-hashes.txt" "$ROOT/scripts/gate50-sandbox-runtime-phase1.sh"
-  if [[ $rc -eq 0 && -x $(sandbox_bin_path) && -x $(nydusd_bin_path) && \
-        -x $(repo_bin_path) && -x $(store_dump_bin_path) ]]; then
-    write_status build PASS 0 "profile=$PROFILE target=$TARGET binaries=sandbox,nydusd,repo,store_dump"
+  if [[ $rc -eq 0 && $publish_rc -eq 0 && \
+        -x $(firecracker_bin_path) && -x $(sandbox_bin_path) && \
+        -x $(nydusd_bin_path) && -x $(repo_bin_path) && \
+        -x $(store_dump_bin_path) ]]; then
+    write_status build PASS 0 "profile=$PROFILE target=$TARGET immutable_copies=$TOOLS_BIN binaries=sandbox,nydusd,repo,store_dump,firecracker"
   else
-    write_status build FAIL "$rc" "profile=$PROFILE see $logf"
+    local fail_rc=$rc
+    if [[ $fail_rc -eq 0 && $publish_rc -ne 0 ]]; then fail_rc=$publish_rc; fi
+    write_status build FAIL "$fail_rc" "profile=$PROFILE rc=$rc publish_rc=$publish_rc see $logf"
   fi
 }
 
@@ -1714,6 +1852,10 @@ stage_fc() {
     return 1
   fi
   mkdir -p "$FC_TEST_ROOT"
+  if ! record_exec_hashes "$EVIDENCE/fc-exec-hashes.txt"; then
+    write_status fc FAIL 1 "exec hash recording failed"
+    return 1
+  fi
   rm -rf "$FC_TEST_ROOT/real-life" "$FC_TEST_ROOT/real-kill" \
          "$FC_TEST_ROOT/real-persist-create" "$FC_TEST_ROOT/real-persist-start"
   run_cargo_target_test fc sandbox_runtime_fc
@@ -1790,9 +1932,11 @@ PY
   if [[ $TEST_RC -eq 0 && $TEST_FAILED -eq 0 && $TEST_PASSED -ge 30 && \
         $real_count -ge 4 && $check_rc -eq 0 ]]; then
     write_status fc PASS 0 \
-      "passed=$TEST_PASSED failed=$TEST_FAILED ignored=$TEST_IGNORED real_kvm=$real_count evidence=$FC_TEST_ROOT"
+      "passed=$TEST_PASSED failed=$TEST_FAILED ignored=$TEST_IGNORED real_kvm=$real_count exec_hashes=$EVIDENCE/fc-exec-hashes.txt evidence=$FC_TEST_ROOT"
   else
-    write_status fc FAIL "${TEST_RC:-$check_rc}" \
+    local fail_rc=$TEST_RC
+    if [[ $fail_rc -eq 0 && $check_rc -ne 0 ]]; then fail_rc=$check_rc; fi
+    write_status fc FAIL "$fail_rc" \
       "passed=$TEST_PASSED failed=$TEST_FAILED real_kvm=$real_count check_rc=$check_rc see $LOGS/fc.log"
   fi
 }
@@ -1880,7 +2024,7 @@ driver_args() { # <base> <metrics>
     --base "$base" \
     --p0 "$P0" \
     --nydusd "$(nydusd_bin_path)" \
-    --firecracker "$FC_BIN" \
+    --firecracker "$(firecracker_bin_path)" \
     --sandbox "$(sandbox_bin_path)" \
     --store-dump "$(store_dump_bin_path)" \
     --metrics "$metrics"
@@ -1901,6 +2045,10 @@ stage_driver() {
   local base="$OUT/driver"
   rm -rf "$base"
   log "driver: real Runtime fs_only lifecycle (agentvfs-sandbox serve --backend fc, UDS)"
+  if ! record_exec_hashes "$EVIDENCE/driver-exec-hashes.txt"; then
+    write_status driver FAIL 1 "exec hash recording failed"
+    return 1
+  fi
   local rc=0
   local -a dargs
   mapfile -t dargs < <(driver_args "$base" 1)
@@ -1912,8 +2060,10 @@ stage_driver() {
   DRIVER_SUMMARY="$EVIDENCE/runtime-fs-only-driver.json" \
     DRIVER_CHECK="$EVIDENCE/driver-check.json" \
     METRICS_OUT="$EVIDENCE/phase1-metrics.json" \
+    DRIVER_EXEC_HASHES="$EVIDENCE/driver-exec-hashes.txt" \
+    BIN_DIR="$TOOLS_BIN" \
     python3 - <<'PY' || vrc=$?
-import json, os, pathlib
+import hashlib, json, os, pathlib
 summary_path = pathlib.Path(os.environ["DRIVER_SUMMARY"])
 check_path = pathlib.Path(os.environ["DRIVER_CHECK"])
 metrics_path = pathlib.Path(os.environ["METRICS_OUT"])
@@ -1995,6 +2145,42 @@ if doc:
                 errors.append(f"PSS role {role} not observed: {roles.get(role)}")
     if not store_opens or store_opens.get("total_store_opens", 0) <= 0:
         errors.append(f"store-open metrics missing: {store_opens}")
+    def sha256_file(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    bin_dir = pathlib.Path(os.environ.get("BIN_DIR", "")).resolve()
+    exec_hashes = {}
+    exec_path = pathlib.Path(os.environ.get("DRIVER_EXEC_HASHES", ""))
+    if not exec_path.is_file():
+        errors.append(f"driver exec hash file missing: {exec_path}")
+    else:
+        for line in exec_path.read_text().splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                exec_hashes[parts[1].strip()] = parts[0]
+    binary_hashes = doc.get("binary_hashes")
+    if not isinstance(binary_hashes, dict) or not binary_hashes:
+        errors.append("driver summary binary_hashes missing")
+    else:
+        for label, info in sorted(binary_hashes.items()):
+            if not isinstance(info, dict) or not info.get("path") or not info.get("sha256"):
+                errors.append(f"driver binary hash entry malformed: {label}: {info}")
+                continue
+            bpath = pathlib.Path(info["path"]).resolve()
+            digest = info["sha256"]
+            if not str(bpath).startswith(str(bin_dir) + "/"):
+                errors.append(f"driver binary {label} not under immutable bin dir: {bpath}")
+            if not bpath.is_file():
+                errors.append(f"driver binary {label} missing: {bpath}")
+                continue
+            current = sha256_file(bpath)
+            if current != digest:
+                errors.append(f"driver binary {label} hash mismatch: recorded={digest[:12]} current={current[:12]}")
+            if exec_hashes.get(str(pathlib.Path(info["path"])) ) != digest:
+                errors.append(f"driver binary {label} not matched by exec hash file: {info['path']}")
     leak_counts = {
         "processes_after_stop": len(leaks.get("sandbox_processes_after_stop", [])),
         "processes_after_shutdown": len(leaks.get("processes_after_shutdown", [])),
@@ -2036,9 +2222,11 @@ print(json.dumps({"driver_ok": not errors, "errors": errors}, indent=2))
 raise SystemExit(0 if not errors else 1)
 PY
   if [[ $rc -eq 0 && $vrc -eq 0 ]]; then
-    write_status driver PASS 0 "result=pass checks=all metrics=$EVIDENCE/phase1-metrics.json evidence=$EVIDENCE/runtime-fs-only-driver.json"
+    write_status driver PASS 0 "result=pass metrics=$EVIDENCE/phase1-metrics.json exec_hashes=$EVIDENCE/driver-exec-hashes.txt evidence=$EVIDENCE/runtime-fs-only-driver.json"
   else
-    write_status driver FAIL "${rc:-$vrc}" "driver_rc=$rc verify_rc=$vrc see $LOGS/driver.log"
+    local fail_rc=$rc
+    if [[ $fail_rc -eq 0 && $vrc -ne 0 ]]; then fail_rc=$vrc; fi
+    write_status driver FAIL "$fail_rc" "driver_rc=$rc verify_rc=$vrc see $LOGS/driver.log"
   fi
 }
 
@@ -2058,11 +2246,14 @@ run_legacy_gate() { # <stage> <script> <pass_regex> <skip_regex> <outname>
   local gdir="$OUT/$outname"
   rm -rf "$gdir"
   mkdir -p "$gdir"
+  local gate_fc
+  gate_fc=$(firecracker_bin_path)
+  [[ -x $gate_fc ]] || gate_fc=$FC_BIN
   local rc=0
   log "$stage: legacy regression gate (NOT Runtime-path evidence) OUT=$gdir bash $script"
   (
     cd "$ROOT" || exit 1
-    OUT="$gdir" P0="$P0" FC_BIN="$FC_BIN" BUILD_PROFILE=debug \
+    OUT="$gdir" P0="$P0" FC_BIN="$gate_fc" BUILD_PROFILE=debug \
       CARGO_TARGET_DIR="$TARGET" TMPDIR="$TMP" \
       PYTHONDONTWRITEBYTECODE=1 AGENTVFS_GATE_SOCKET_ROOT="$SOCKETS" \
       bash "$ROOT/scripts/$script"
@@ -2108,6 +2299,10 @@ abba_one() { # <label> <metrics> <root>
   rm -rf "$base"
   local logf="$LOGS/abba-$label.log"
   log "abba $label metrics=$metrics"
+  if ! record_exec_hashes "$EVIDENCE/abba-$label-exec-hashes.txt"; then
+    echo "1" > "$root/$label.rc"
+    return 1
+  fi
   local rc=0
   local -a dargs
   mapfile -t dargs < <(driver_args "$base" "$metrics")
@@ -2141,11 +2336,18 @@ stage_abba() {
   abba_one B2 1 "$root" || rc=1
   abba_one A2 0 "$root" || rc=1
   local vrc=0
-  ABBA_ROOT="$root" ABBA_OUT="$EVIDENCE/abba.json" \
+  ABBA_ROOT="$root" ABBA_OUT="$EVIDENCE/abba.json" BIN_DIR="$TOOLS_BIN" \
     python3 - <<'PY' || vrc=$?
-import json, os, pathlib, statistics as st
+import hashlib, json, os, pathlib, statistics as st
 root = pathlib.Path(os.environ["ABBA_ROOT"])
 out_path = pathlib.Path(os.environ["ABBA_OUT"])
+bin_dir = pathlib.Path(os.environ.get("BIN_DIR", "")).resolve()
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 labels = [("A1", 0), ("B1", 1), ("B2", 1), ("A2", 0)]
 errors = []
 runs = {}
@@ -2195,6 +2397,24 @@ for label, metrics in labels:
     checks = doc.get("checks", [])
     if not checks or not all(c.get("ok") is True for c in checks):
         errors.append(f"{label}: checks failed/missing")
+    binary_hashes = doc.get("binary_hashes")
+    if not isinstance(binary_hashes, dict) or not binary_hashes:
+        errors.append(f"{label}: binary_hashes missing")
+        binary_hashes = {}
+    else:
+        for bname, info in sorted(binary_hashes.items()):
+            if not isinstance(info, dict) or not info.get("path") or not info.get("sha256"):
+                errors.append(f"{label}: binary hash entry malformed: {bname}: {info}")
+                continue
+            bpath = pathlib.Path(info["path"]).resolve()
+            if not str(bpath).startswith(str(bin_dir) + "/"):
+                errors.append(f"{label}: binary {bname} not under immutable bin dir: {bpath}")
+            if not bpath.is_file():
+                errors.append(f"{label}: binary {bname} missing: {bpath}")
+                continue
+            current = sha256_file(bpath)
+            if current != info["sha256"]:
+                errors.append(f"{label}: binary {bname} hash mismatch: recorded={info['sha256'][:12]} current={current[:12]}")
     runs[label] = {
         "label": label,
         "metrics": "on" if metrics else "off",
@@ -2205,6 +2425,7 @@ for label, metrics in labels:
         "checkpoint_total_median_us": int(st.median(ckpts)) if all(ckpts) else None,
         "commit_shape_ok": shape_ok,
         "commits": commits,
+        "binary_hashes": binary_hashes,
         "pss_sample_count": (pss or {}).get("sample_count") if pss else None,
         "store_opens_total": (store_opens or {}).get("total_store_opens") if store_opens else None,
         "leaks": doc.get("leaks"),
@@ -2248,9 +2469,11 @@ print(json.dumps({"abba_ok": doc["ok"], "errors": errors}, indent=2))
 raise SystemExit(0 if not errors else 1)
 PY
   if [[ $rc -eq 0 && $vrc -eq 0 ]]; then
-    write_status abba PASS 0 "mode=external_instrumentation_off_on order=A1(off),B1(on),B2(on),A2(off) no_improvement_claim=true evidence=$EVIDENCE/abba.json"
+    write_status abba PASS 0 "mode=external_instrumentation_off_on order=A1(off),B1(on),B2(on),A2(off) no_improvement_claim=true exec_hashes=$EVIDENCE/abba-*-exec-hashes.txt evidence=$EVIDENCE/abba.json"
   else
-    write_status abba FAIL "${rc:-$vrc}" "abba_rc=$rc verify_rc=$vrc see $LOGS/abba-verify.log"
+    local fail_rc=$rc
+    if [[ $fail_rc -eq 0 && $vrc -ne 0 ]]; then fail_rc=$vrc; fi
+    write_status abba FAIL "$fail_rc" "abba_rc=$rc verify_rc=$vrc see $LOGS/abba-verify.log"
   fi
 }
 
@@ -2258,7 +2481,7 @@ stage_summary() {
   local vrc=0
   B="$B" EVIDENCE="$EVIDENCE" STATUS="$STATUS" LOGS="$LOGS" ROOT="$ROOT" \
     python3 - <<'PY' || vrc=$?
-import json, os, re, time
+import hashlib, json, os, re, time
 from pathlib import Path
 B = Path(os.environ["B"])
 ev = Path(os.environ["EVIDENCE"])
@@ -2292,6 +2515,87 @@ driver_check = load("driver-check.json")
 metrics = load("phase1-metrics.json")
 abba = load("abba.json")
 fc_evidence = load("fc-evidence-check.json")
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+provenance_errors = []
+provenance_files = {}
+immutable_bin_dir = (B / "tools" / "bin").resolve()
+hash_file_names = ["binary-hashes.txt", "driver-exec-hashes.txt", "fc-exec-hashes.txt"]
+hash_file_names += sorted(p.name for p in ev.glob("abba-*-exec-hashes.txt"))
+for hname in hash_file_names:
+    hp = ev / hname
+    if not hp.is_file():
+        continue
+    entries = 0
+    for line_no, line in enumerate(hp.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        bits = line.split(None, 1)
+        if len(bits) != 2:
+            provenance_errors.append(f"{hname}:{line_no}: malformed hash line")
+            continue
+        digest, fpath = bits[0], bits[1].strip()
+        if fpath.startswith("*"):
+            fpath = fpath[1:]
+        entries += 1
+        fp = Path(fpath)
+        if not fp.is_file():
+            provenance_errors.append(f"{hname}:{line_no}: missing {fpath}")
+            continue
+        actual = sha256_file(fp)
+        if actual != digest:
+            provenance_errors.append(
+                f"{hname}:{line_no}: sha256 mismatch for {fpath} "
+                f"(recorded {digest[:12]} actual {actual[:12]})")
+    if entries == 0:
+        provenance_errors.append(f"{hname}: empty hash file")
+    provenance_files[hname] = {"entries": entries}
+def check_summary_binary_hashes(label, mapping):
+    if not isinstance(mapping, dict) or not mapping:
+        provenance_errors.append(f"{label}: binary_hashes missing")
+        return None
+    keymap = {}
+    for bname, info in sorted(mapping.items()):
+        if not isinstance(info, dict) or not info.get("path") or not info.get("sha256"):
+            provenance_errors.append(f"{label}: binary hash entry malformed: {bname}: {info}")
+            continue
+        bpath = Path(info["path"]).resolve()
+        digest = info["sha256"]
+        if not str(bpath).startswith(str(immutable_bin_dir) + "/"):
+            provenance_errors.append(f"{label}: {bname} executed binary not under tools/bin: {bpath}")
+        if not bpath.is_file():
+            provenance_errors.append(f"{label}: {bname} executed binary missing: {bpath}")
+            continue
+        actual = sha256_file(bpath)
+        if actual != digest:
+            provenance_errors.append(
+                f"{label}: {bname} executed binary hash mismatch "
+                f"(recorded {digest[:12]} actual {actual[:12]})")
+        keymap[bname] = {"path": str(bpath), "sha256": digest}
+    return keymap
+driver_provenance_map = None
+if driver:
+    driver_provenance_map = check_summary_binary_hashes("driver", driver.get("binary_hashes"))
+if abba:
+    abba_maps = {}
+    for label in ("A1", "B1", "B2", "A2"):
+        run = (abba.get("runs") or {}).get(label) or {}
+        bmap = check_summary_binary_hashes(f"abba {label}", run.get("binary_hashes"))
+        if bmap:
+            abba_maps[label] = bmap
+    if len(abba_maps) == 4:
+        rendered = {label: json.dumps(m, sort_keys=True) for label, m in abba_maps.items()}
+        if len(set(rendered.values())) != 1:
+            provenance_errors.append("abba runs executed different binary hash sets")
+    if driver_provenance_map and abba_maps:
+        first = next(iter(abba_maps.values()))
+        if json.dumps(driver_provenance_map, sort_keys=True) != json.dumps(first, sort_keys=True):
+            provenance_errors.append("driver and abba executed different binary hash sets")
 legacy_entries = {}
 for stage in ("gate31", "gate35", "gate31-process"):
     info = stages.get(stage)
@@ -2485,6 +2789,8 @@ if not abba_ok:
     blockers.append("ABBA verification incomplete/failed")
 if driver and driver.get("result") != "pass":
     blockers.append(f"driver failed: {driver.get('error')}")
+for err in provenance_errors:
+    blockers.append(f"binary provenance: {err}")
 summary = {
     "schema_version": "phase1-acceptance-summary-v1",
     "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -2511,6 +2817,12 @@ summary = {
     "fc_evidence": fc_evidence,
     "legacy_gates": legacy_entries,
     "legacy_gates_note": "legacy gates are legacy_regression_only and are not Runtime-path evidence",
+    "provenance": {
+        "ok": not provenance_errors,
+        "errors": provenance_errors,
+        "files": provenance_files,
+        "immutable_bin_dir": str(immutable_bin_dir),
+    },
     "coverage": coverage,
     "blockers": blockers,
     "runtime_path_evidence_claimed": bool(driver and driver.get("result") == "pass"
@@ -2557,6 +2869,10 @@ for stage, info in legacy_entries.items():
 lines += ["", "## Coverage"]
 for req, info in coverage.items():
     lines.append(f"- {req}: {'pass' if info['ok'] else 'MISSING ' + str(info['missing'])}")
+lines += ["", "## Binary provenance",
+          f"- ok={not provenance_errors} immutable_bin_dir=`{immutable_bin_dir}` files={json.dumps(provenance_files, sort_keys=True)}"]
+for err in provenance_errors:
+    lines.append(f"- ERROR: {err}")
 if blockers:
     lines += ["", "## Blockers / unmet items"]
     for b in blockers:
@@ -2564,6 +2880,9 @@ if blockers:
 lines += ["", "Phase 2 is not claimed."]
 (ev / "phase1-acceptance-summary.md").write_text("\n".join(lines) + "\n")
 print("\n".join(lines))
+if provenance_errors:
+    print(json.dumps({"provenance_ok": False, "errors": provenance_errors}, indent=2))
+    raise SystemExit(1)
 PY
   if [[ $vrc -eq 0 ]]; then
     write_status summary PASS 0 "see $EVIDENCE/phase1-acceptance-summary.json / .md"
@@ -2649,10 +2968,155 @@ assert any(b.startswith("stage driver BLOCKED:") for b in doc["blockers"]), doc[
 PY
   printf 'driver_blocked\t0\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
+  # 5) driver execution success + verification failure records rc=1, not 0
+  d="$root/driver-verify-fail"
+  mkdir -p "$d/bin" "$d/fake-target/debug" "$d/tools"
+  for t in cas-digest nydus-image upstream-nydusd; do
+    [[ -x $TOOLS/$t ]] && ln -sf "$TOOLS/$t" "$d/tools/$t"
+  done
+  for b in agentvfs-sandbox nydusd agentvfs-repo store_dump; do
+    printf '#!/bin/sh\nexit 0\n' > "$d/fake-target/debug/$b"
+    chmod +x "$d/fake-target/debug/$b"
+  done
+  printf '#!/bin/sh\nexit 0\n' > "$d/fake-fc"
+  chmod +x "$d/fake-fc"
+  cat > "$d/bin/python3" <<'PYSH'
+#!/bin/bash
+if [[ $# -gt 0 && $1 == *runtime_fs_only_driver.py ]]; then
+  base=""; sandbox=""; nydusd=""; fc=""; sdup=""
+  shift
+  while (($#)); do
+    case "$1" in
+      --base) base=$2; shift 2;;
+      --sandbox) sandbox=$2; shift 2;;
+      --nydusd) nydusd=$2; shift 2;;
+      --firecracker) fc=$2; shift 2;;
+      --store-dump) sdup=$2; shift 2;;
+      --p0|--metrics) shift 2;;
+      *) shift;;
+    esac
+  done
+  mkdir -p "$base"
+  h_sandbox=$(sha256sum "$sandbox" | awk '{print $1}')
+  h_nydusd=$(sha256sum "$nydusd" | awk '{print $1}')
+  h_fc=$(sha256sum "$fc" | awk '{print $1}')
+  h_sdup=$(sha256sum "$sdup" | awk '{print $1}')
+  cat > "$base/summary.json" <<JSON
+{
+  "schema_version": "phase1-runtime-fs-only-driver-v1",
+  "result": "pass",
+  "base": "$base",
+  "binary_hashes": {
+    "agentvfs-sandbox": {"path": "$sandbox", "sha256": "$h_sandbox"},
+    "nydusd": {"path": "$nydusd", "sha256": "$h_nydusd"},
+    "firecracker": {"path": "$fc", "sha256": "$h_fc"},
+    "store_dump": {"path": "$sdup", "sha256": "$h_sdup"}
+  },
+  "checks": [{"name": "create_ok", "ok": true}],
+  "timings": {},
+  "metrics": {"instrumentation": true, "pss": null, "store_opens": null},
+  "leaks": {},
+  "double_writer": {},
+  "boundaries": {}
+}
+JSON
+  exit 0
+fi
+exec /usr/bin/python3 "$@"
+PYSH
+  chmod +x "$d/bin/python3"
+  rc=0
+  (PHASE1_BASE="$d" CARGO_TARGET_DIR="$d/fake-target" FC_BIN="$d/fake-fc" \
+    PATH="$d/bin:$PATH" bash "$script" driver summary) >"$root/driver-verify-fail.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/driver.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/driver.status" 2>/dev/null) == 1 ]] || ok=0
+  grep -q 'verify_rc=1' "$d/status/driver.status" 2>/dev/null || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  python3 - "$d/evidence/phase1-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["driver"]["status"] == "FAIL", doc["stages"]["driver"]
+assert doc["stages"]["driver"]["rc"] == 1, doc["stages"]["driver"]
+assert any(b.startswith("stage driver FAIL:") for b in doc["blockers"]), doc["blockers"]
+PY
+  printf 'driver_verify_fail\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+  # 6) FC execution success + verification failure records check_rc=1, not 0
+  d="$root/fc-verify-fail"
+  mkdir -p "$d/bin" "$d/fake-target/debug" "$d/tools"
+  for t in cas-digest nydus-image upstream-nydusd; do
+    [[ -x $TOOLS/$t ]] && ln -sf "$TOOLS/$t" "$d/tools/$t"
+  done
+  for b in agentvfs-sandbox nydusd agentvfs-repo store_dump; do
+    printf '#!/bin/sh\nexit 0\n' > "$d/fake-target/debug/$b"
+    chmod +x "$d/fake-target/debug/$b"
+  done
+  printf '#!/bin/sh\nexit 0\n' > "$d/fake-fc"
+  chmod +x "$d/fake-fc"
+  cat > "$d/bin/cargo" <<'SH'
+#!/bin/bash
+case "$*" in
+  *sandbox_runtime_fc*)
+    cat <<'OUT'
+test real::real_kvm_fs_only_lifecycle_checkpoint_rollback_stop_recover ... ok
+test real::real_kvm_kill_stop_truth_and_failed_recover_orphan_cleanup ... ok
+test real::real_kvm_create_persist_failure_sigkill_restart_cleanup ... ok
+test real::real_kvm_start_persist_failure_sigkill_restart_cleanup ... ok
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+OUT
+    exit 0;;
+esac
+exit 0
+SH
+  chmod +x "$d/bin/cargo"
+  rc=0
+  (PHASE1_BASE="$d" CARGO_TARGET_DIR="$d/fake-target" FC_BIN="$d/fake-fc" \
+    PATH="$d/bin:$PATH" bash "$script" fc summary) >"$root/fc-verify-fail.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/fc.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/fc.status" 2>/dev/null) == 1 ]] || ok=0
+  grep -q 'check_rc=1' "$d/status/fc.status" 2>/dev/null || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  python3 - "$d/evidence/phase1-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["fc"]["status"] == "FAIL", doc["stages"]["fc"]
+assert doc["stages"]["fc"]["rc"] == 1, doc["stages"]["fc"]
+assert any(b.startswith("stage fc FAIL:") for b in doc["blockers"]), doc["blockers"]
+PY
+  printf 'fc_verify_fail\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+  # 7) summary rejects a current execution-file hash mismatch (must FAIL)
+  d="$root/provenance-mismatch"
+  mkdir -p "$d/tools" "$d/evidence"
+  for t in cas-digest nydus-image upstream-nydusd; do
+    [[ -x $TOOLS/$t ]] && ln -sf "$TOOLS/$t" "$d/tools/$t"
+  done
+  printf 'payload\n' > "$d/payload.bin"
+  bad=$(printf '%064d' 0)
+  printf '%s  %s\n' "$bad" "$d/payload.bin" > "$d/evidence/driver-exec-hashes.txt"
+  rc=0
+  (PHASE1_BASE="$d" bash "$script" summary) >"$root/provenance-mismatch.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/summary.status" 2>/dev/null) == 1 ]] || ok=0
+  python3 - "$d/evidence/phase1-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["provenance"]["ok"] is False, doc["provenance"]
+assert any("sha256 mismatch" in e for e in doc["provenance"]["errors"]), doc["provenance"]
+assert any(b.startswith("binary provenance:") for b in doc["blockers"]), doc["blockers"]
+PY
+  printf 'provenance_mismatch\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
   if [[ $failures -eq 0 ]]; then
-    write_status selftest PASS 0 "cases=4 failures=0 evidence=$tsv"
+    write_status selftest PASS 0 "cases=7 failures=0 evidence=$tsv"
   else
-    write_status selftest FAIL 1 "cases=4 failures=$failures evidence=$tsv"
+    write_status selftest FAIL 1 "cases=7 failures=$failures evidence=$tsv"
   fi
 }
 

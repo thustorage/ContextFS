@@ -3,10 +3,11 @@
 //! deferred memsnap child lifecycle (land / force-land / safe abort), manifest
 //! validation, process-group cleanup and real memfd evidence.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -37,11 +38,12 @@ use agentvfs::sandbox_runtime_capture::{
     DiffCaptureRequest, DiffManifestShape, DirtyUnionLog, LiveSplitArgsRequest,
     ManifestExpectation, ManifestShape, PrefaultOptions, PrefaultPlanOutcome, PrefaultPlanV1,
     PrefaultRangeV1, PrefaultRequest, RootCaptureError, RootProofTracker, SwapProofKind,
-    MAX_CAPTURE_STDERR_BYTES, MAX_LOG_TAIL_BYTES,
+    MAPS_CHILD_FD, MAX_CAPTURE_STDERR_BYTES, MAX_LOG_TAIL_BYTES, MEMFD_CHILD_FD, PAGEMAP_CHILD_FD,
+    SMAPS_CHILD_FD,
 };
 use agentvfs::sandbox_runtime_process::{
-    observe_process, open_verified_pidfd, pidfd_getfd, ProcessObservation, ProcessSpec,
-    ProcessSupervisor, ReadyPolicy, StdioSpec,
+    observe_process, open_verified_pidfd, pidfd_getfd, ProcessError, ProcessObservation,
+    ProcessSpec, ProcessSupervisor, ReadyPolicy, StdioSpec,
 };
 
 const DEFAULT_TEST_ROOT: &str = "/mnt/disk/pando-sandbox-runtime-phase2/capture2";
@@ -689,6 +691,8 @@ fn inherited_fd_spawn_and_piped_stdio() {
         .stdout(StdioSpec::Pipe)
         .stderr(StdioSpec::Pipe)
         .inherit_fd(source.as_raw_fd(), 9);
+    assert!(fd_flags(9).is_none(), "target fd 9 unexpectedly open");
+    let source_flags = fd_flags(source.as_raw_fd()).expect("source open");
     let mut supervisor = ProcessSupervisor::new();
     let handle = supervisor.spawn(&spec).expect("spawn inherited-fd child");
     let mut stdin = supervisor.take_stdin(handle).unwrap().expect("stdin pipe");
@@ -714,6 +718,12 @@ fn inherited_fd_spawn_and_piped_stdio() {
     assert_eq!(out, "hello-fd\nREPLY:ping\n");
     assert_eq!(err, "err\n");
     assert_eq!(supervisor.live_count(), 0);
+    assert!(
+        fd_flags(9).is_none(),
+        "target reservation leaked in parent after spawn"
+    );
+    assert_eq!(fd_flags(source.as_raw_fd()), Some(source_flags));
+    assert_eq!(pread_fd(source.as_raw_fd(), 64), b"hello-fd\n");
 
     // Validation refusals.
     let bad_target = ProcessSpec::new("/bin/true").inherit_fd(source.as_raw_fd(), 2);
@@ -725,13 +735,536 @@ fn inherited_fd_spawn_and_piped_stdio() {
     let collision = ProcessSpec::new("/bin/true")
         .inherit_fd(3, 8)
         .inherit_fd(8, 9);
-    assert!(collision.validate().is_err());
+    assert!(
+        collision.validate().is_ok(),
+        "source/target permutations are normalized instead of rejected"
+    );
     let closed_source = ProcessSpec::new("/bin/true").inherit_fd(99_999, 8);
     assert!(closed_source.validate().is_ok());
     let mut supervisor = ProcessSupervisor::new();
     assert!(supervisor.spawn(&closed_source).is_err());
     assert_eq!(supervisor.live_count(), 0);
     drop(source);
+}
+
+fn fd_flags(fd: RawFd) -> Option<RawFd> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    (flags >= 0).then_some(flags)
+}
+
+fn open_fd_snapshot() -> BTreeSet<RawFd> {
+    (0..512).filter(|&fd| fd_flags(fd).is_some()).collect()
+}
+
+fn pread_fd(fd: RawFd, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let read = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, len, 0) };
+    assert!(
+        read >= 0,
+        "pread fd {fd} failed: {}",
+        std::io::Error::last_os_error()
+    );
+    buf.truncate(read as usize);
+    buf
+}
+
+fn rewind_fd(fd: RawFd) {
+    let rc = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+    assert_eq!(
+        rc,
+        0,
+        "lseek fd {fd} failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// A test-process descriptor placed at an exact low fd number, mirroring a
+/// broker-owned `FD_CLOEXEC` source that may collide with child targets.
+struct FixedTestFd {
+    fd: RawFd,
+}
+
+impl FixedTestFd {
+    fn install(source: RawFd, target: RawFd) -> Self {
+        let existing = unsafe { libc::fcntl(target, libc::F_GETFD) };
+        assert!(
+            existing < 0,
+            "test fd {target} is already open: {}",
+            std::io::Error::last_os_error()
+        );
+        let rc = unsafe { libc::dup2(source, target) };
+        assert_eq!(
+            rc,
+            target,
+            "dup2({source}, {target}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let flags = unsafe { libc::fcntl(target, libc::F_GETFD) };
+        assert!(flags >= 0, "F_GETFD failed for fd {target}");
+        let rc = unsafe { libc::fcntl(target, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        assert_eq!(rc, 0, "F_SETFD failed for fd {target}");
+        Self { fd: target }
+    }
+
+    fn raw(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for FixedTestFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+fn create_test_memfd(name: &str, contents: &[u8]) -> File {
+    let cname = CString::new(name).expect("memfd name");
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            cname.as_ptr() as *const libc::c_char,
+            0u32,
+        )
+    };
+    assert!(
+        fd >= 0,
+        "memfd_create({name:?}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut file = unsafe { File::from_raw_fd(fd as RawFd) };
+    file.write_all(contents).expect("write memfd contents");
+    rewind_fd(file.as_raw_fd());
+    file
+}
+
+fn spawn_capture_pipes(spec: &ProcessSpec) -> (String, String) {
+    let mut supervisor = ProcessSupervisor::new();
+    let handle = supervisor.spawn(spec).expect("spawn capture child");
+    let mut stdout = supervisor
+        .take_stdout(handle)
+        .expect("take stdout")
+        .expect("stdout pipe configured");
+    let mut stderr = supervisor
+        .take_stderr(handle)
+        .expect("take stderr")
+        .expect("stderr pipe configured");
+    let exit = supervisor
+        .wait_exit(handle, Duration::from_secs(10))
+        .expect("wait child exit")
+        .expect("child exited");
+    let mut out = Vec::new();
+    stdout.read_to_end(&mut out).expect("read child stdout");
+    let mut err = Vec::new();
+    stderr.read_to_end(&mut err).expect("read child stderr");
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let err = String::from_utf8_lossy(&err).into_owned();
+    assert!(
+        exit.success(),
+        "child failed: exit={exit:?} stdout={out:?} stderr={err:?}"
+    );
+    assert_eq!(supervisor.live_count(), 0);
+    (out, err)
+}
+
+fn fd_scan_script_body() -> &'static str {
+    "i=3\nwhile [ \"$i\" -le 64 ]; do\n  if [ -e \"/proc/self/fd/$i\" ]; then printf 'OPEN:%s\\n' \"$i\"; fi\n  i=$((i + 1))\ndone\n"
+}
+
+fn parse_open_fds(stdout: &str) -> BTreeSet<RawFd> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("OPEN:"))
+        .map(|value| value.parse::<RawFd>().expect("fd number"))
+        .collect()
+}
+
+fn baseline_child_open_fds() -> BTreeSet<RawFd> {
+    let body = format!("set -e\n{}", fd_scan_script_body());
+    let spec = ProcessSpec::new("/bin/bash")
+        .arg("-c")
+        .arg(body)
+        .stdout(StdioSpec::Pipe)
+        .stderr(StdioSpec::Pipe);
+    let (stdout, stderr) = spawn_capture_pipes(&spec);
+    assert_eq!(stderr, "");
+    parse_open_fds(&stdout)
+}
+
+#[test]
+fn inherited_fd_swap_collision_preserves_sources_and_parent_descriptors() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("inherit-swap");
+    let source10_path = dir.write_file("source10.txt", b"SRC10\n");
+    let source11_path = dir.write_file("source11.txt", b"SRC11\n");
+    let source10 = File::open(&source10_path).unwrap();
+    let source11 = File::open(&source11_path).unwrap();
+    let baseline = baseline_child_open_fds();
+    let slot10 = FixedTestFd::install(source10.as_raw_fd(), 10);
+    let slot11 = FixedTestFd::install(source11.as_raw_fd(), 11);
+
+    let body = format!(
+        "set -e\nprintf 'T10:'\ncat <&10\nprintf 'T11:'\ncat <&11\n{}",
+        fd_scan_script_body()
+    );
+    let spec = ProcessSpec::new("/bin/bash")
+        .arg("-c")
+        .arg(body)
+        .stdout(StdioSpec::Pipe)
+        .stderr(StdioSpec::Pipe)
+        .inherit_fd(slot10.raw(), 11)
+        .inherit_fd(slot11.raw(), 10);
+    let (stdout, stderr) = spawn_capture_pipes(&spec);
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.starts_with("T10:SRC11\nT11:SRC10\n"),
+        "unexpected swap output: {stdout:?}"
+    );
+    let mut expected_open = baseline;
+    expected_open.extend([10, 11]);
+    assert_eq!(
+        parse_open_fds(&stdout),
+        expected_open,
+        "normalized sources leaked into child: {stdout:?}"
+    );
+    for (slot, expected) in [
+        (&slot10, b"SRC10\n".as_slice()),
+        (&slot11, b"SRC11\n".as_slice()),
+    ] {
+        assert_eq!(pread_fd(slot.raw(), 64), expected);
+        let flags = fd_flags(slot.raw()).expect("parent source still open");
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "parent source flags changed");
+    }
+}
+
+#[test]
+fn inherited_fd_four_pair_layouts_permute_without_clobbering() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("inherit-perm");
+    let memfd = create_test_memfd("guest_mem", b"MEMFD\n");
+    let maps = File::open(dir.write_file("maps.txt", b"MAPS\n")).unwrap();
+    let pagemap = File::open(dir.write_file("pagemap.bin", b"PAGEMAP\n")).unwrap();
+    let smaps = File::open(dir.write_file("smaps.txt", b"SMAPS\n")).unwrap();
+    let slot10 = FixedTestFd::install(memfd.as_raw_fd(), 10);
+    let slot11 = FixedTestFd::install(maps.as_raw_fd(), 11);
+    let slot12 = FixedTestFd::install(pagemap.as_raw_fd(), 12);
+    let slot13 = FixedTestFd::install(smaps.as_raw_fd(), 13);
+    let slots = [&slot10, &slot11, &slot12, &slot13];
+    let payloads: [&[u8]; 4] = [b"MEMFD\n", b"MAPS\n", b"PAGEMAP\n", b"SMAPS\n"];
+
+    let mut permutations = Vec::new();
+    for a in 0..4 {
+        for b in 0..4 {
+            if b == a {
+                continue;
+            }
+            for c in 0..4 {
+                if c == a || c == b {
+                    continue;
+                }
+                for d in 0..4 {
+                    if d == a || d == b || d == c {
+                        continue;
+                    }
+                    permutations.push([a, b, c, d]);
+                }
+            }
+        }
+    }
+    assert_eq!(permutations.len(), 24);
+
+    for permutation in permutations {
+        for slot in slots {
+            rewind_fd(slot.raw());
+        }
+        let targets = [10, 11, 12, 13];
+        let mut spec = ProcessSpec::new("/bin/bash")
+            .arg("-c")
+            .arg(
+                "set -e\nprintf 'T10:'\ncat <&10\nprintf 'T11:'\ncat <&11\n\
+                 printf 'T12:'\ncat <&12\nprintf 'T13:'\ncat <&13",
+            )
+            .stdout(StdioSpec::Pipe)
+            .stderr(StdioSpec::Pipe);
+        let mut expected = String::new();
+        for (target, &source_index) in targets.iter().zip(permutation.iter()) {
+            spec = spec.inherit_fd(10 + source_index as RawFd, *target);
+            expected.push_str(&format!(
+                "T{target}:{}",
+                String::from_utf8_lossy(payloads[source_index])
+            ));
+        }
+        let (stdout, stderr) = spawn_capture_pipes(&spec);
+        assert_eq!(stderr, "", "permutation {permutation:?}");
+        assert_eq!(stdout, expected, "permutation {permutation:?}");
+        for (index, slot) in slots.iter().enumerate() {
+            assert_eq!(
+                pread_fd(slot.raw(), 64),
+                payloads[index],
+                "parent source fd was modified for permutation {permutation:?}"
+            );
+            let flags = fd_flags(slot.raw()).expect("parent source still open");
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+    }
+}
+
+#[test]
+fn inherited_fd_multiple_and_duplicate_sources() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("inherit-dup");
+    let alpha = File::open(dir.write_file("alpha.txt", b"ALPHA\n")).unwrap();
+    let beta = File::open(dir.write_file("beta.txt", b"BETA\n")).unwrap();
+    let baseline = baseline_child_open_fds();
+    let slot10 = FixedTestFd::install(alpha.as_raw_fd(), 10);
+    let slot11 = FixedTestFd::install(beta.as_raw_fd(), 11);
+
+    // fd 10 maps to its own target and is duplicated to target 11; fd 11 is
+    // also another pair's target and is duplicated to targets 12 and 13.
+    let mappings = [
+        (slot10.raw(), 10, b"ALPHA\n".as_slice()),
+        (slot10.raw(), 11, b"ALPHA\n".as_slice()),
+        (slot11.raw(), 12, b"BETA\n".as_slice()),
+        (slot11.raw(), 13, b"BETA\n".as_slice()),
+    ];
+    for &(_, target, expected) in &mappings {
+        rewind_fd(slot10.raw());
+        rewind_fd(slot11.raw());
+        let body = format!("set -e\ncat <&{target}\n{}", fd_scan_script_body());
+        let spec = ProcessSpec::new("/bin/bash")
+            .arg("-c")
+            .arg(body)
+            .stdout(StdioSpec::Pipe)
+            .stderr(StdioSpec::Pipe)
+            .inherit_fd(mappings[0].0, mappings[0].1)
+            .inherit_fd(mappings[1].0, mappings[1].1)
+            .inherit_fd(mappings[2].0, mappings[2].1)
+            .inherit_fd(mappings[3].0, mappings[3].1);
+        let (stdout, stderr) = spawn_capture_pipes(&spec);
+        assert_eq!(stderr, "");
+        let expected_text = String::from_utf8_lossy(expected);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.first().copied(), Some(expected_text.trim_end()));
+        let mut expected_open = baseline.clone();
+        expected_open.extend([10, 11, 12, 13]);
+        assert_eq!(
+            parse_open_fds(&stdout),
+            expected_open,
+            "target fd set mismatch: {stdout:?}"
+        );
+    }
+    for (slot, expected) in [
+        (&slot10, b"ALPHA\n".as_slice()),
+        (&slot11, b"BETA\n".as_slice()),
+    ] {
+        assert_eq!(pread_fd(slot.raw(), 64), expected);
+        let flags = fd_flags(slot.raw()).expect("parent source still open");
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+}
+
+#[test]
+fn inherited_fd_invalid_targets_and_spawn_failure_cleanup() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("inherit-fail");
+    let source_path = dir.write_file("source.txt", b"PAYLOAD\n");
+    let source = File::open(&source_path).unwrap();
+    for bad_target in [2, 1, 0, -1] {
+        assert!(ProcessSpec::new("/bin/true")
+            .inherit_fd(source.as_raw_fd(), bad_target)
+            .validate()
+            .is_err());
+    }
+    assert!(ProcessSpec::new("/bin/true")
+        .inherit_fd(-1, 8)
+        .validate()
+        .is_err());
+    assert!(ProcessSpec::new("/bin/true")
+        .inherit_fd(source.as_raw_fd(), 8)
+        .inherit_fd(source.as_raw_fd(), 8)
+        .validate()
+        .is_err());
+    assert!(ProcessSpec::new("/bin/true")
+        .inherit_fd(source.as_raw_fd(), 10)
+        .inherit_fd(source.as_raw_fd(), 11)
+        .validate()
+        .is_ok());
+    assert!(ProcessSpec::new("/bin/true")
+        .inherit_fd(source.as_raw_fd(), 10)
+        .inherit_fd(10, 11)
+        .validate()
+        .is_ok());
+
+    let mut supervisor = ProcessSupervisor::new();
+    let before = open_fd_snapshot();
+    let closed = ProcessSpec::new("/bin/true")
+        .inherit_fd(99_999, 8)
+        .stdout(StdioSpec::Pipe)
+        .stderr(StdioSpec::Pipe);
+    assert!(matches!(
+        supervisor.spawn(&closed),
+        Err(ProcessError::SpawnFailed { .. })
+    ));
+    assert_eq!(supervisor.live_count(), 0);
+    assert_eq!(
+        open_fd_snapshot(),
+        before,
+        "closed-source spawn failure leaked normalized fds"
+    );
+
+    let missing = ProcessSpec::new(dir.join("missing-program"))
+        .inherit_fd(source.as_raw_fd(), 10)
+        .inherit_fd(source.as_raw_fd(), 11)
+        .stdout(StdioSpec::Pipe)
+        .stderr(StdioSpec::Pipe);
+    let before = open_fd_snapshot();
+    let missing_result = supervisor.spawn(&missing);
+    assert!(
+        matches!(missing_result, Err(ProcessError::SpawnFailed { .. })),
+        "unexpected missing-program spawn result: {missing_result:?}"
+    );
+    assert_eq!(supervisor.live_count(), 0);
+    assert_eq!(
+        open_fd_snapshot(),
+        before,
+        "exec failure leaked normalized fds"
+    );
+    assert_eq!(pread_fd(source.as_raw_fd(), 64), b"PAYLOAD\n");
+
+    let mixed = ProcessSpec::new("/bin/true")
+        .inherit_fd(source.as_raw_fd(), 10)
+        .inherit_fd(99_998, 11);
+    let before = open_fd_snapshot();
+    assert!(matches!(
+        supervisor.spawn(&mixed),
+        Err(ProcessError::SpawnFailed { .. })
+    ));
+    assert_eq!(supervisor.live_count(), 0);
+    assert_eq!(
+        open_fd_snapshot(),
+        before,
+        "partial normalization failure leaked fds"
+    );
+    assert_eq!(pread_fd(source.as_raw_fd(), 64), b"PAYLOAD\n");
+}
+
+fn inflate_guest_smaps_swap(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_guest = false;
+    let mut changed = 0usize;
+    for line in text.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        let is_header = first.split_once('-').is_some_and(|(lo, hi)| {
+            !lo.is_empty()
+                && !hi.is_empty()
+                && lo.chars().all(|c| c.is_ascii_hexdigit())
+                && hi.chars().all(|c| c.is_ascii_hexdigit())
+        });
+        if is_header {
+            in_guest = line.contains("memfd:guest_mem");
+        } else if in_guest && line.starts_with("Swap:") {
+            out.push_str("Swap: 4 kB\n");
+            changed += 1;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    assert!(changed > 0, "no guest_mem Swap line in smaps");
+    out
+}
+
+#[test]
+fn inherited_fd_real_prefault_four_fd_collision_layouts() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("inherit-prefault");
+    let mem_size = 16 * PAGE_SIZE;
+    let mut supervisor = ProcessSupervisor::new();
+    let (helper_handle, helper_id) = spawn_memfd_helper(
+        &mut supervisor,
+        &dir,
+        mem_size,
+        &[(0, 0x11), (3, 0x33), (9, 0x99)],
+    );
+    let guest = BrokeredGuestMem::broker(&helper_id, mem_size).expect("broker guest mem");
+    let mut proc = BrokeredProcFds::broker(&helper_id).expect("broker proc fds");
+    proc.rewind_smaps().expect("rewind broker smaps");
+    let smaps_text = proc
+        .read_smaps_bounded(4 * 1024 * 1024)
+        .expect("read broker smaps");
+    let inflated = inflate_guest_smaps_swap(&smaps_text);
+    let smaps_path = dir.write_file("inflated.smaps", inflated.as_bytes());
+    let smaps_file = File::open(&smaps_path).unwrap();
+    let proc_root = dir.join("fake-proc");
+    fs::create_dir_all(&proc_root).unwrap();
+    fs::write(
+        proc_root.join("meminfo"),
+        b"SwapTotal: 1048576 kB\nSwapFree: 0 kB\n",
+    )
+    .unwrap();
+
+    let role_fds = [
+        guest.memfd_fd(),
+        guest.maps_fd(),
+        proc.pagemap_fd(),
+        smaps_file.as_raw_fd(),
+    ];
+    let layouts: [([usize; 4], &str); 3] = [
+        ([0, 1, 2, 3], "identity"),
+        ([1, 2, 3, 0], "cyclic"),
+        ([3, 2, 1, 0], "reversed"),
+    ];
+    for (slots_for_role, label) in layouts {
+        for &role_fd in &role_fds {
+            rewind_fd(role_fd);
+        }
+        let mut fixed = Vec::new();
+        for (role_index, &slot) in slots_for_role.iter().enumerate() {
+            fixed.push(FixedTestFd::install(
+                role_fds[role_index],
+                10 + slot as RawFd,
+            ));
+        }
+        let source_for = |role: usize| 10 + slots_for_role[role] as RawFd;
+        let spec = ProcessSpec::new(MEMSNAP_BIN)
+            .args(["prefault-plan", "--firecracker"])
+            .arg("--pid")
+            .arg(helper_id.pid.to_string())
+            .arg("--memfd-fd")
+            .arg(MEMFD_CHILD_FD.to_string())
+            .arg("--maps-fd")
+            .arg(MAPS_CHILD_FD.to_string())
+            .arg("--mem-size")
+            .arg(mem_size.to_string())
+            .arg("--pagemap-fd")
+            .arg(PAGEMAP_CHILD_FD.to_string())
+            .arg("--smaps-fd")
+            .arg(SMAPS_CHILD_FD.to_string())
+            .env("AGENTVFS_PREFAULT_PROC_ROOT", proc_root.as_os_str())
+            .env("AGENTVFS_PREFAULT_MAX_MIB", "64")
+            .env("AGENTVFS_PREFAULT_SWAP_FLOOR_MIB", "0")
+            .stdin(StdioSpec::Null)
+            .stdout(StdioSpec::Pipe)
+            .stderr(StdioSpec::Pipe)
+            .inherit_fd(source_for(0), MEMFD_CHILD_FD)
+            .inherit_fd(source_for(1), MAPS_CHILD_FD)
+            .inherit_fd(source_for(2), PAGEMAP_CHILD_FD)
+            .inherit_fd(source_for(3), SMAPS_CHILD_FD);
+        let (stdout, stderr) = spawn_capture_pipes(&spec);
+        assert!(
+            stderr.contains("proof=swap-in-use"),
+            "layout {label} did not reach the four-fd census: stderr={stderr:?}"
+        );
+        let plan: PrefaultPlanV1 = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+            panic!("layout {label}: invalid prefault plan {stdout:?}: {error}")
+        });
+        plan.validate().expect("prefault plan validates");
+        drop(fixed);
+    }
+
+    supervisor.kill(helper_handle, 2_000).unwrap();
+    assert_gone(&helper_id);
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,9 @@ use crate::memsnap_prefault::{parse_guest_smaps_swap, parse_swap_evidence};
 #[path = "sandbox_runtime_service.rs"]
 pub mod sandbox_runtime_service;
 
+#[path = "sandbox_runtime_fc.rs"]
+pub mod sandbox_runtime_fc;
+
 /// Runtime control protocol version (bumped on incompatible request shapes).
 pub const RUNTIME_PROTOCOL_VERSION: u32 = 1;
 

@@ -259,14 +259,19 @@ fn serve_binary_rejects_unknown_backend_and_missing_arguments() {
         .arg(&socket)
         .arg("--state-dir")
         .arg(dir.join("state"))
-        .args(["--backend", "fc"])
+        .args(["--backend", "nope"])
         .output()
         .expect("run serve");
     assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown backend 'nope'"), "{stderr}");
+    assert!(stderr.contains("mock, fc"), "{stderr}");
     let output = Command::new(BIN)
         .arg("--help")
         .output()
         .expect("run --help");
     assert_eq!(output.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("agentvfs-sandbox serve"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("agentvfs-sandbox serve"));
+    assert!(stdout.contains("--backend mock|fc"), "{stdout}");
 }
